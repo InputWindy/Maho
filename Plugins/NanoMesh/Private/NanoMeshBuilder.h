@@ -29,6 +29,21 @@
 /// distance-to-planes estimate, so `sqrt(cost)` is a length in object space; the level error is
 /// `max(child errors, this group's worst cost) + KMonotonicStep`, which makes the chain strictly
 /// increasing and therefore makes `{SelfError <= T < ParentError}` a legal cut for every `T`.
+///
+/// Why attributes survive simplification (the multi-stream contract): EVERY per-vertex stream -- the two
+/// legacy ones (`Normal`, `UV0`) and every `ExtraAttributes` entry (`Tangent`, `UV1`, `Color`,
+/// `BoneIndices`, ...) -- is carried through EVERY collapse with the interpolation its
+/// `ENanoInterpolationType` demands:
+///   - `Linear` lerps component-wise at the collapse weight;
+///   - `NormalizedVec3` lerps xyz and re-normalizes, so a normal never decays into a sub-unit vector;
+///   - `TangentVec4` lerps+normalizes xyz but takes the handedness `w` from the DOMINANT endpoint of the
+///     edge (averaging `+1` and `-1` would yield a meaningless `0`, which flips the bitangent sign);
+///   - `DiscreteDominant` copies the dominant endpoint wholesale, so a bone index that was `3.0f` stays
+///     exactly `3.0f` -- it never becomes `4.5f`.
+/// The blend weight is the projection of the new vertex onto the (pre-collapse) edge, so a midpoint
+/// collapse is exactly `0.5f`, a collapse that lands on A keeps A's payload and one that lands on B
+/// takes B's. A vertex that does NOT move keeps its source payload bit for bit (it keeps its asset slot
+/// too), so the zero-crack guarantee of the seam extends to every attribute stream.
 #pragma once
 
 #include <NanoMesh/INanoMesh.h>
@@ -222,6 +237,153 @@ inline constexpr std::uint32_t KInvalidIndex = 0xFFFFFFFFu;
 	return Cone;
 }
 
+// ── attribute streams: validation + the collapse interpolation kernel ───────────────────────────
+
+/// @brief `true` for the documented `ENanoAttributeType` values (`Normal .. Custom0`).
+///
+/// A `static_cast` from an out-of-range byte is the one input a caller can hand us that no other check
+/// would catch: rejecting it here keeps every later `switch` total.
+[[nodiscard]] inline bool IsKnownAttributeType(ENanoAttributeType Type) noexcept
+{
+	switch (Type)
+	{
+	case ENanoAttributeType::Normal:
+	case ENanoAttributeType::Tangent:
+	case ENanoAttributeType::UV0:
+	case ENanoAttributeType::UV1:
+	case ENanoAttributeType::Color:
+	case ENanoAttributeType::BoneIndices:
+	case ENanoAttributeType::BoneWeights:
+	case ENanoAttributeType::Custom0: return true;
+	}
+	return false;
+}
+
+/// @brief `true` when `Interpolation` can legally drive `ComponentCount` floats.
+///
+/// A `NormalizedVec3` stream with two components or a `TangentVec4` stream with three would index past
+/// the payload, so the pairing is validated up front and rejected with `false` instead of read OOB.
+[[nodiscard]] inline bool IsInterpolationCompatible(ENanoInterpolationType Interpolation,
+	std::uint32_t ComponentCount) noexcept
+{
+	switch (Interpolation)
+	{
+	case ENanoInterpolationType::NormalizedVec3: return ComponentCount >= 3u;
+	case ENanoInterpolationType::TangentVec4:    return ComponentCount == 4u;
+	case ENanoInterpolationType::Linear:
+	case ENanoInterpolationType::DiscreteDominant: return ComponentCount >= 1u;
+	}
+	return false;
+}
+
+/// @brief The blend weight of one edge collapse: `0` at `PositionA`, `1` at `PositionB`, otherwise the
+///        projection of the new position onto the edge (a midpoint collapse is exactly `0.5`).
+[[nodiscard]] inline float CollapseWeight(const FVec3& PositionA, const FVec3& PositionB,
+	const FVec3& NewPosition) noexcept
+{
+	const FVec3 Delta    = PositionB - PositionA;
+	const float LengthSq = Delta.LengthSq();
+	if (!(LengthSq > 1.0e-12f))
+	{
+		return 0.0f; // a zero-length edge collapses onto A: A wins every stream
+	}
+	return ClampF(Delta.Dot(NewPosition - PositionA) / LengthSq, 0.0f, 1.0f);
+}
+
+/// @brief Normalizes a blended 3-vector, falling back to the A endpoint and then to `+Z`.
+[[nodiscard]] inline FVec3 NormalizeOrFallback(const FVec3& Candidate, const FVec3& EndpointA) noexcept
+{
+	const FVec3 Unit = Candidate.Normalized();
+	if (Unit.LengthSq() > 0.0f)
+	{
+		return Unit;
+	}
+	const FVec3 Fallback = EndpointA.Normalized();
+	if (Fallback.LengthSq() > 0.0f)
+	{
+		return Fallback;
+	}
+	return FVec3{ 0.0f, 0.0f, 1.0f };
+}
+
+/// @brief Blends EVERY stream of one group mesh between `IdxA` and `IdxB`, writing back into `IdxA`.
+///
+/// In place on purpose: `IdxA` becomes the collapsed vertex and `IdxB` dies with the collapse, so the
+/// two endpoints of the payload are also the source and the destination. Each stream is blended by its
+/// own `ENanoInterpolationType` (see the file header for why handedness and discrete ids are NOT lerped).
+inline void InterpolateAttributes(std::vector<FNanoAttributeStream>& Streams, std::size_t IdxA,
+	std::size_t IdxB, float WeightB) noexcept
+{
+	for (FNanoAttributeStream& Stream : Streams)
+	{
+		const std::uint32_t Count = Stream.ComponentCount;
+		if (Count == 0u)
+		{
+			continue;
+		}
+		float*       A     = Stream.Data.data() + IdxA * Count;
+		const float* B     = Stream.Data.data() + IdxB * Count;
+		const float  Inv   = 1.0f - WeightB;
+
+		switch (Stream.InterpolationType)
+		{
+		case ENanoInterpolationType::Linear:
+		{
+			for (std::uint32_t Component = 0; Component < Count; ++Component)
+			{
+				A[Component] = Inv * A[Component] + WeightB * B[Component];
+			}
+			break;
+		}
+		case ENanoInterpolationType::NormalizedVec3:
+		{
+			// The direction is blended and re-normalized; any extra component (a 4th scalar riding on a
+			// 3-vector semantic) is blended linearly, because it is not part of the direction.
+			const FVec3 EndpointA{ A[0], A[1], A[2] };
+			const FVec3 Blended{ Inv * A[0] + WeightB * B[0], Inv * A[1] + WeightB * B[1],
+				Inv * A[2] + WeightB * B[2] };
+			const FVec3 Unit = NormalizeOrFallback(Blended, EndpointA);
+			A[0] = Unit.X;
+			A[1] = Unit.Y;
+			A[2] = Unit.Z;
+			for (std::uint32_t Component = 3u; Component < Count; ++Component)
+			{
+				A[Component] = Inv * A[Component] + WeightB * B[Component];
+			}
+			break;
+		}
+		case ENanoInterpolationType::TangentVec4:
+		{
+			// xyz is a direction (blend + normalize); w is a SIGN, so it comes from the dominant endpoint
+			// -- 0.5 * (+1 + -1) == 0 would silently destroy the bitangent handedness.
+			const FVec3 EndpointA{ A[0], A[1], A[2] };
+			const FVec3 Blended{ Inv * A[0] + WeightB * B[0], Inv * A[1] + WeightB * B[1],
+				Inv * A[2] + WeightB * B[2] };
+			const FVec3 Unit   = NormalizeOrFallback(Blended, EndpointA);
+			const float Handed = (WeightB < 0.5f) ? A[3] : B[3];
+			A[0] = Unit.X;
+			A[1] = Unit.Y;
+			A[2] = Unit.Z;
+			A[3] = Handed;
+			for (std::uint32_t Component = 4u; Component < Count; ++Component)
+			{
+				A[Component] = Inv * A[Component] + WeightB * B[Component];
+			}
+			break;
+		}
+		case ENanoInterpolationType::DiscreteDominant:
+		{
+			// A bone index (or any id) is a LABEL, not a quantity: copy the dominant endpoint wholesale.
+			const float* Source = (WeightB < 0.5f) ? A : B;
+			float        Copied[KNanoMeshMaxAttributeComponents] = {};
+			std::copy_n(Source, Count, Copied);
+			std::copy_n(Copied, Count, A);
+			break;
+		}
+		}
+	}
+}
+
 // ── Garland-Heckbert quadric ────────────────────────────────────────────────────────────────────
 
 /// @brief A 4x4 symmetric quadric `p^T Q p` stored as its 10 unique coefficients.
@@ -321,11 +483,13 @@ struct FQuadric
 // ── the working simplification mesh ─────────────────────────────────────────────────────────────
 
 /// @brief One vertex of a group's private working copy (never shared with another group).
+///
+/// Only the POSITION lives here: the payload of every attribute stream is kept in the group's SoA mirror
+/// (`FSimplificationMesh::Attributes`), so adding a semantic never means adding a member and the collapse
+/// kernel blends all streams uniformly.
 struct FGroupVertex
 {
 	FVec3 Position{};
-	FVec3 Normal{};
-	FVec2 UV0{};
 
 	FQuadric Quadric{};
 
@@ -349,7 +513,14 @@ struct FSimplificationMesh
 	std::vector<std::uint8_t>               TriangleAlive;
 	std::vector<std::vector<std::uint32_t>> TrianglesOfVertex;
 	std::vector<std::uint32_t>              TriangleCountOfVertex;
-	std::uint32_t                           AliveTriangles = 0;
+
+	/// @brief The group's private SoA mirror of EVERY attribute stream (`Data[LocalVertex * C + c]`).
+	///
+	/// Same metadata (type / interpolation / component count) as the builder's `Streams`, but addressed by
+	/// LOCAL vertex index: a collapse can therefore blend attributes without touching another group.
+	std::vector<FNanoAttributeStream> Attributes;
+
+	std::uint32_t AliveTriangles = 0;
 };
 
 /// @brief One entry of the cost-sorted collapse queue (a validated prediction, re-checked on use).
@@ -502,6 +673,62 @@ private:
 		{
 			return false;
 		}
+		// Every extra stream must be complete, finite, uniquely typed and legal for its interpolation.
+		// `SeenTypes` starts from the two legacy streams, so an `ExtraAttributes` entry that re-declares a
+		// non-empty `Normals` / `UV0` is a duplicate too -- a caller can never smuggle two streams with the
+		// same meaning into one asset.
+		std::uint32_t SeenTypes = 0u;
+		if (!Input.Normals.empty())
+		{
+			SeenTypes |= 1u << static_cast<unsigned>(ENanoAttributeType::Normal);
+		}
+		if (!Input.UV0.empty())
+		{
+			SeenTypes |= 1u << static_cast<unsigned>(ENanoAttributeType::UV0);
+		}
+		for (const FNanoAttributeStreamView& Stream : Input.ExtraAttributes)
+		{
+			if (!IsKnownAttributeType(Stream.AttributeType))
+			{
+				return false;
+			}
+			if (Stream.ComponentCount < 1u || Stream.ComponentCount > KNanoMeshMaxAttributeComponents)
+			{
+				return false;
+			}
+			if (!IsInterpolationCompatible(Stream.InterpolationType, Stream.ComponentCount))
+			{
+				return false;
+			}
+			// The two legacy mirrors (`Asset.Normals` / `Asset.UV0`) are exact copies of those streams, so
+			// their width is fixed by the legacy ABI rather than by the caller.
+			if (Stream.AttributeType == ENanoAttributeType::Normal && Stream.ComponentCount != 3u)
+			{
+				return false;
+			}
+			if (Stream.AttributeType == ENanoAttributeType::UV0 && Stream.ComponentCount != 2u)
+			{
+				return false;
+			}
+			const std::uint32_t TypeBit = 1u << static_cast<unsigned>(Stream.AttributeType);
+			if ((SeenTypes & TypeBit) != 0u)
+			{
+				return false; // a duplicate semantic: two streams claiming one meaning is a silent overwrite
+			}
+			SeenTypes |= TypeBit;
+
+			if (Stream.Data.size() != VertexCount * static_cast<std::size_t>(Stream.ComponentCount))
+			{
+				return false; // never a truncated / over-long stream
+			}
+			for (const float Value : Stream.Data)
+			{
+				if (!std::isfinite(Value))
+				{
+					return false;
+				}
+			}
+		}
 		for (const FVec3& Position : Input.Positions)
 		{
 			if (!IsFinite(Position))
@@ -547,48 +774,153 @@ private:
 		return bAnyRealTriangle;
 	}
 
+	/// @brief The first extra stream with the requested semantic (`nullptr` when absent).
+	[[nodiscard]] static const FNanoAttributeStreamView* FindExtraStream(
+		const std::span<const FNanoAttributeStreamView> Extra, ENanoAttributeType Type) noexcept
+	{
+		for (const FNanoAttributeStreamView& Stream : Extra)
+		{
+			if (Stream.AttributeType == Type)
+			{
+				return &Stream;
+			}
+		}
+		return nullptr;
+	}
+
+	/// @brief Appends one fully materialized stream to the builder's stream table.
+	static void AppendStream(std::vector<FNanoAttributeStream>& OutStreams, ENanoAttributeType Type,
+		ENanoInterpolationType Interpolation, std::uint32_t ComponentCount, std::vector<float>&& Data)
+	{
+		FNanoAttributeStream Stream;
+		Stream.AttributeType     = Type;
+		Stream.InterpolationType = Interpolation;
+		Stream.ComponentCount    = ComponentCount;
+		Stream.Data              = std::move(Data);
+		OutStreams.push_back(std::move(Stream));
+	}
+
+	/// @brief Materializes EVERY input stream into `Streams`, sorted by `ENanoAttributeType`.
+	///
+	/// `ValidateInput` already rejected everything malformed, so this is pure plumbing:
+	///   - `Normal` comes from `Input.Normals` when present, else from an `ExtraAttributes` entry with that
+	///     semantic, else it is DERIVED (area-weighted smooth normals); either way it is stored unit-length;
+	///   - `UV0` comes from `Input.UV0` / that extra, else a zero stream -- an asset ALWAYS has both;
+	///   - every other extra is copied verbatim (its interpolation type is the caller's declaration).
+	/// The table is then sorted, so the output order is a total order (`AttributeType` is unique by
+	/// validation) and two builds of the same input remain byte-identical.
 	void CopyStreams(const FNanoMeshBuildInput& Input)
 	{
+		const std::size_t VertexCount = Input.Positions.size();
 		Asset->Positions.assign(Input.Positions.begin(), Input.Positions.end());
-		Asset->Normals.assign(Input.Positions.size(), FVec3{ 0.0f, 0.0f, 1.0f });
-		Asset->UV0.assign(Input.Positions.size(), FVec2{});
 
-		if (!Input.Normals.empty())
+		const FNanoAttributeStreamView* ExtraNormal =
+			FindExtraStream(Input.ExtraAttributes, ENanoAttributeType::Normal);
+		const FNanoAttributeStreamView* ExtraUv0 =
+			FindExtraStream(Input.ExtraAttributes, ENanoAttributeType::UV0);
+
+		Streams.clear();
+		Streams.reserve(Input.ExtraAttributes.size() + 2u);
+
+		// 1) Normal: explicit -> unit-normalized; absent -> area-weighted smooth normals.
 		{
-			for (std::size_t Index = 0; Index < Input.Normals.size(); ++Index)
+			std::vector<float> Data(VertexCount * 3u, 0.0f);
+			if (!Input.Normals.empty() || ExtraNormal != nullptr)
 			{
-				const FVec3 Candidate = Input.Normals[Index].Normalized();
-				Asset->Normals[Index] = Candidate.LengthSq() > 0.0f ? Candidate : FVec3{ 0.0f, 0.0f, 1.0f };
+				for (std::size_t Index = 0; Index < VertexCount; ++Index)
+				{
+					FVec3 Source{};
+					if (!Input.Normals.empty())
+					{
+						Source = Input.Normals[Index];
+					}
+					else
+					{
+						const std::size_t Base = Index * 3u;
+						Source = FVec3{ ExtraNormal->Data[Base + 0u], ExtraNormal->Data[Base + 1u],
+							ExtraNormal->Data[Base + 2u] };
+					}
+					const FVec3 Candidate = Source.Normalized();
+					const FVec3 Unit = Candidate.LengthSq() > 0.0f ? Candidate : FVec3{ 0.0f, 0.0f, 1.0f };
+					Data[Index * 3u + 0u] = Unit.X;
+					Data[Index * 3u + 1u] = Unit.Y;
+					Data[Index * 3u + 2u] = Unit.Z;
+				}
 			}
-		}
-		else
-		{
-			// Area-weighted smooth normals: a caller may hand us positions + indices only.
-			for (std::size_t Corner = 0; Corner + 2u < Input.Indices.size(); Corner += 3u)
+			else
 			{
-				const std::uint32_t I0 = Input.Indices[Corner + 0u];
-				const std::uint32_t I1 = Input.Indices[Corner + 1u];
-				const std::uint32_t I2 = Input.Indices[Corner + 2u];
-				const FVec3 FaceNormal = (Input.Positions[I1] - Input.Positions[I0])
-					.Cross(Input.Positions[I2] - Input.Positions[I0]);
-				Asset->Normals[I0] += FaceNormal;
-				Asset->Normals[I1] += FaceNormal;
-				Asset->Normals[I2] += FaceNormal;
+				// Area-weighted smooth normals: a caller may hand us positions + indices only.
+				for (std::size_t Corner = 0; Corner + 2u < Input.Indices.size(); Corner += 3u)
+				{
+					const std::uint32_t I0 = Input.Indices[Corner + 0u];
+					const std::uint32_t I1 = Input.Indices[Corner + 1u];
+					const std::uint32_t I2 = Input.Indices[Corner + 2u];
+					const FVec3 FaceNormal = (Input.Positions[I1] - Input.Positions[I0])
+						.Cross(Input.Positions[I2] - Input.Positions[I0]);
+					for (const std::uint32_t Vertex : { I0, I1, I2 })
+					{
+						Data[Vertex * 3u + 0u] += FaceNormal.X;
+						Data[Vertex * 3u + 1u] += FaceNormal.Y;
+						Data[Vertex * 3u + 2u] += FaceNormal.Z;
+					}
+				}
+				for (std::size_t Index = 0; Index < VertexCount; ++Index)
+				{
+					const FVec3 Accumulated{ Data[Index * 3u + 0u], Data[Index * 3u + 1u],
+						Data[Index * 3u + 2u] };
+					const FVec3 Candidate = Accumulated.Normalized();
+					const FVec3 Unit = Candidate.LengthSq() > 0.0f ? Candidate : FVec3{ 0.0f, 0.0f, 1.0f };
+					Data[Index * 3u + 0u] = Unit.X;
+					Data[Index * 3u + 1u] = Unit.Y;
+					Data[Index * 3u + 2u] = Unit.Z;
+				}
 			}
-			for (FVec3& Normal : Asset->Normals)
-			{
-				const FVec3 Candidate = Normal.Normalized();
-				Normal = Candidate.LengthSq() > 0.0f ? Candidate : FVec3{ 0.0f, 0.0f, 1.0f };
-			}
+			AppendStream(Streams, ENanoAttributeType::Normal, ENanoInterpolationType::NormalizedVec3, 3u,
+				std::move(Data));
 		}
 
-		if (!Input.UV0.empty())
+		// 2) UV0: explicit -> as provided, absent -> a zero stream (a UV0 stream ALWAYS exists).
 		{
-			for (std::size_t Index = 0; Index < Input.UV0.size(); ++Index)
+			std::vector<float> Data(VertexCount * 2u, 0.0f);
+			if (!Input.UV0.empty())
 			{
-				Asset->UV0[Index] = Input.UV0[Index];
+				for (std::size_t Index = 0; Index < VertexCount; ++Index)
+				{
+					Data[Index * 2u + 0u] = Input.UV0[Index].X;
+					Data[Index * 2u + 1u] = Input.UV0[Index].Y;
+				}
 			}
+			else if (ExtraUv0 != nullptr)
+			{
+				std::copy_n(ExtraUv0->Data.begin(), VertexCount * 2u, Data.begin());
+			}
+			// A caller-supplied UV0 keeps ITS declared interpolation; the legacy `Input.UV0` span and the
+			// generated zero stream are both plain linear UVs.
+			const ENanoInterpolationType UvInterpolation = (ExtraUv0 != nullptr && Input.UV0.empty())
+				? ExtraUv0->InterpolationType
+				: ENanoInterpolationType::Linear;
+			AppendStream(Streams, ENanoAttributeType::UV0, UvInterpolation, 2u, std::move(Data));
 		}
+
+		// 3) Every remaining semantic verbatim (its declared interpolation rides along untouched).
+		for (const FNanoAttributeStreamView& Extra : Input.ExtraAttributes)
+		{
+			if (Extra.AttributeType == ENanoAttributeType::Normal || Extra.AttributeType == ENanoAttributeType::UV0)
+			{
+				continue; // already materialized above (as the legacy stream or as its own entry)
+			}
+			std::vector<float> Data(Extra.Data.begin(), Extra.Data.end());
+			AppendStream(Streams, Extra.AttributeType, Extra.InterpolationType, Extra.ComponentCount,
+				std::move(Data));
+		}
+
+		// `AttributeType` is unique (validated), so this is a total, reproducible order.
+		std::sort(Streams.begin(), Streams.end(),
+			[](const FNanoAttributeStream& Left, const FNanoAttributeStream& Right)
+			{
+				return static_cast<std::uint8_t>(Left.AttributeType)
+					< static_cast<std::uint8_t>(Right.AttributeType);
+			});
 	}
 
 	// ── step 1: Morton partition into LOD 0 clusters ─────────────────────────────────────────────
@@ -1100,6 +1432,7 @@ private:
 
 		// 1) Private local copy of the group's geometry (global index -> local index).
 		FSimplificationMesh          Mesh;
+		Mesh.Attributes = MakeStreamMirror(Streams);
 		std::unordered_map<std::uint32_t, std::uint32_t> GlobalToLocal;
 		const auto LocalOf = [&Mesh, &GlobalToLocal, this](std::uint32_t Global) -> std::uint32_t
 		{
@@ -1110,10 +1443,18 @@ private:
 			}
 			FGroupVertex Vertex;
 			Vertex.Position    = Asset->Positions[Global];
-			Vertex.Normal      = Asset->Normals[Global];
-			Vertex.UV0         = Asset->UV0[Global];
 			Vertex.SourceIndex = Global;
 			Mesh.Vertices.push_back(Vertex);
+			// Every stream gains one local slot, copied from the source vertex: `Data[Local * C]` holds.
+			for (std::size_t StreamIndex = 0; StreamIndex < Streams.size(); ++StreamIndex)
+			{
+				const FNanoAttributeStream& Source = Streams[StreamIndex];
+				FNanoAttributeStream&       Mirror = Mesh.Attributes[StreamIndex];
+				const std::size_t           Count  = Source.ComponentCount;
+				const std::size_t           Begin  = static_cast<std::size_t>(Global) * Count;
+				Mirror.Data.insert(Mirror.Data.end(), Source.Data.begin() + static_cast<std::ptrdiff_t>(Begin),
+					Source.Data.begin() + static_cast<std::ptrdiff_t>(Begin + Count));
+			}
 			const std::uint32_t Local = static_cast<std::uint32_t>(Mesh.Vertices.size() - 1u);
 			GlobalToLocal[Global]     = Local;
 			return Local;
@@ -1284,8 +1625,7 @@ private:
 			}
 			LocalToGlobal[Vertex] = static_cast<std::uint32_t>(Asset->Positions.size());
 			Asset->Positions.push_back(Working.Position);
-			Asset->Normals.push_back(Working.Normal);
-			Asset->UV0.push_back(Working.UV0);
+			AppendVertexAttributes(Mesh.Attributes, Vertex);
 		}
 
 		OutParentTris.reserve(static_cast<std::size_t>(Mesh.AliveTriangles) * 3u);
@@ -1302,6 +1642,44 @@ private:
 		}
 
 		OutGroupBounds = ComputeGroupBounds(Mesh, OutParentTris);
+	}
+
+	/// @brief The group's private SoA mirror: the SAME stream metadata with an empty payload.
+	///
+	/// Local indices only, so a collapse inside one group can never write into another group's data (the
+	/// seam lock already guarantees the same thing for positions).
+	[[nodiscard]] static std::vector<FNanoAttributeStream> MakeStreamMirror(
+		const std::vector<FNanoAttributeStream>& Source)
+	{
+		std::vector<FNanoAttributeStream> Mirror;
+		Mirror.reserve(Source.size());
+		for (const FNanoAttributeStream& Stream : Source)
+		{
+			FNanoAttributeStream Copy;
+			Copy.AttributeType     = Stream.AttributeType;
+			Copy.InterpolationType = Stream.InterpolationType;
+			Copy.ComponentCount    = Stream.ComponentCount;
+			Mirror.push_back(std::move(Copy));
+		}
+		return Mirror;
+	}
+
+	/// @brief Appends one slot of a group mirror to EVERY global stream (a moved vertex's new asset slot).
+	///
+	/// Called right after `Asset->Positions.push_back`, which is what keeps the invariant
+	/// `Stream.Data.size() == Asset->Positions.size() * Stream.ComponentCount` true for every stream.
+	void AppendVertexAttributes(const std::vector<FNanoAttributeStream>& Mirror, std::size_t LocalVertex)
+	{
+		for (std::size_t StreamIndex = 0; StreamIndex < Streams.size(); ++StreamIndex)
+		{
+			FNanoAttributeStream&       Target = Streams[StreamIndex];
+			const FNanoAttributeStream& Source = Mirror[StreamIndex];
+			const std::size_t           Count  = Target.ComponentCount;
+			const std::size_t           Begin  = LocalVertex * Count;
+			Target.Data.insert(Target.Data.end(),
+				Source.Data.begin() + static_cast<std::ptrdiff_t>(Begin),
+				Source.Data.begin() + static_cast<std::ptrdiff_t>(Begin + Count));
+		}
 	}
 
 	/// @brief The joint sphere of a group: its INPUT vertices plus everything its parents produced.
@@ -1622,13 +2000,10 @@ private:
 		if (SurvivorVertex.bMoved)
 		{
 			// Only a MOVED vertex owns a private asset slot, so blending here never touches a child.
-			const FVec3 Blended = SurvivorVertex.Normal + RemovedVertex.Normal;
-			const FVec3 Unit    = Blended.Normalized();
-			if (Unit.LengthSq() > 0.0f)
-			{
-				SurvivorVertex.Normal = Unit;
-			}
-			SurvivorVertex.UV0 = (SurvivorVertex.UV0 + RemovedVertex.UV0) * 0.5f;
+			// The weight is the projection of the new position onto the (pre-collapse) edge: a collapse that
+			// lands on A keeps A's payload, one that lands on B takes B's, a midpoint is exactly 0.5.
+			const float WeightB = CollapseWeight(PreviousPosition, RemovedVertex.Position, Target);
+			InterpolateAttributes(Mesh.Attributes, Survivor, Removed, WeightB);
 		}
 
 		for (const std::uint32_t Triangle : Shared)
@@ -1679,12 +2054,50 @@ private:
 			HighestLevel = std::max(HighestLevel, Cluster.LodLevel);
 		}
 		Asset->LodCount = HighestLevel + 1u;
+
+		// Publish the streams in their deterministic order (ascending `AttributeType`) and re-derive the two
+		// legacy members FROM them, so `Normals` / `UV0` and `Attributes` can never disagree: an old caller
+		// reads exactly the floats a new one reads out of the streams.
+		Asset->Attributes = std::move(Streams);
+		Streams.clear();
+
+		const std::size_t VertexCount = Asset->Positions.size();
+		Asset->Normals.assign(VertexCount, FVec3{ 0.0f, 0.0f, 1.0f });
+		Asset->UV0.assign(VertexCount, FVec2{});
+		for (const FNanoAttributeStream& Stream : Asset->Attributes)
+		{
+			if (Stream.AttributeType == ENanoAttributeType::Normal && Stream.ComponentCount == 3u)
+			{
+				const std::size_t Count = std::min(VertexCount, Stream.VertexCount());
+				for (std::size_t Vertex = 0; Vertex < Count; ++Vertex)
+				{
+					Asset->Normals[Vertex] = FVec3{ Stream.Data[Vertex * 3u + 0u], Stream.Data[Vertex * 3u + 1u],
+						Stream.Data[Vertex * 3u + 2u] };
+				}
+			}
+			else if (Stream.AttributeType == ENanoAttributeType::UV0 && Stream.ComponentCount == 2u)
+			{
+				const std::size_t Count = std::min(VertexCount, Stream.VertexCount());
+				for (std::size_t Vertex = 0; Vertex < Count; ++Vertex)
+				{
+					Asset->UV0[Vertex] = FVec2{ Stream.Data[Vertex * 2u + 0u], Stream.Data[Vertex * 2u + 1u] };
+				}
+			}
+		}
 	}
 
 	// ── state ───────────────────────────────────────────────────────────────────────────────────
 
 	FNanoMeshAsset*             Asset        = nullptr;
 	std::vector<FWorkingCluster> Level;
+
+	/// @brief EVERY per-vertex attribute stream (`Normal` + `UV0` included), sorted by `AttributeType`.
+	///
+	/// This table is the single source of truth while the build runs: `Streams[s].Data` is indexed
+	/// `[GlobalVertex * ComponentCount]` and `Asset->Positions` is the matching position column, so a vertex
+	/// slot is one entry here and one entry there -- never two parallel bookkeeping schemes.
+	std::vector<FNanoAttributeStream> Streams;
+
 	std::size_t                 LevelFirst   = 0;
 	std::uint32_t               MaxTriangles = 64;
 	std::uint32_t               MaxVertices  = 128;

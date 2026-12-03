@@ -9370,6 +9370,102 @@ struct FNanoMeshTestMesh
 	return Total;
 }
 
+// ── the four EXTRA attribute streams of the multi-stream contract ───────────────────────────────
+//
+// `Tangent` / `UV1` / `Color` / `BoneIndices` are exactly the semantics the pre-multi-stream builder
+// DROPPED on the floor (it only knew `Normals` + `UV0`). Each one is generated from the surface
+// parameterisation, so the assertions can recompute the legal value range instead of hard-coding it,
+// and so every interpolation rule has a stream where a wrong rule is VISIBLE (a lerped handedness of
+// `0` or a lerped bone index of `4.5f` fails immediately).
+
+/// @brief The discrete bone ids the fixture draws from (a blended id would not be a member of this set).
+inline constexpr int KNanoMeshTestBoneIds[] = { 1, 3, 7, 9 };
+
+/// @brief One fixture's four extra SoA arrays plus the views that borrow them.
+struct FNanoMeshExtraStreams
+{
+	std::vector<float> Tangent;     ///< `TangentVec4`, 4 floats/vertex: xyz unit tangent, w = handedness.
+	std::vector<float> UV1;         ///< `Linear`, 2 floats/vertex.
+	std::vector<float> Color;       ///< `Linear`, 4 floats/vertex (RGBA).
+	std::vector<float> BoneIndices; ///< `DiscreteDominant`, 4 integral ids/vertex.
+
+	std::array<Maho::FNanoAttributeStreamView, 4> Views{};
+};
+
+/// @brief Fills the four extra streams for one grid surface.
+///
+/// `Handedness < 0` alternates the tangent `w` between `+1` and `-1` per vertex: that is the only shape
+/// of input that can prove the collapse keeps a SIGN instead of averaging it into a meaningless `0`.
+[[nodiscard]] FNanoMeshExtraStreams MakeNanoMeshExtraStreams(const FNanoMeshTestMesh& Mesh, float Handedness)
+{
+	const std::size_t     VertexCount = Mesh.Positions.size();
+	FNanoMeshExtraStreams Streams;
+	Streams.Tangent.assign(VertexCount * 4u, 0.0f);
+	Streams.UV1.assign(VertexCount * 2u, 0.0f);
+	Streams.Color.assign(VertexCount * 4u, 0.0f);
+	Streams.BoneIndices.assign(VertexCount * 4u, 0.0f);
+
+	for (std::size_t Vertex = 0; Vertex < VertexCount; ++Vertex)
+	{
+		const Maho::FVec2 Uv = (Vertex < Mesh.UV0.size()) ? Mesh.UV0[Vertex] : Maho::FVec2{};
+		// A REAL unit tangent in the XY plane: the unit-length assertion below is not vacuous.
+		const float       Angle   = 2.0f * Maho::KPi * Uv.X;
+		const Maho::FVec3 Tangent = Maho::FVec3{ std::cos(Angle), std::sin(Angle), 0.0f }.Normalized();
+		const float       Handed  = (Handedness < 0.0f && (Vertex % 2u) == 1u) ? -1.0f : 1.0f;
+
+		Streams.Tangent[Vertex * 4u + 0u] = Tangent.X;
+		Streams.Tangent[Vertex * 4u + 1u] = Tangent.Y;
+		Streams.Tangent[Vertex * 4u + 2u] = Tangent.Z;
+		Streams.Tangent[Vertex * 4u + 3u] = Handed;
+
+		Streams.UV1[Vertex * 2u + 0u] = Uv.X * 0.5f + 0.25f;
+		Streams.UV1[Vertex * 2u + 1u] = Uv.Y * 0.5f + 0.25f;
+
+		Streams.Color[Vertex * 4u + 0u] = Uv.X;
+		Streams.Color[Vertex * 4u + 1u] = Uv.Y;
+		Streams.Color[Vertex * 4u + 2u] = 0.5f * (Uv.X + Uv.Y);
+		Streams.Color[Vertex * 4u + 3u] = 1.0f;
+
+		for (std::size_t Component = 0; Component < 4u; ++Component)
+		{
+			Streams.BoneIndices[Vertex * 4u + Component] =
+				static_cast<float>(KNanoMeshTestBoneIds[(Vertex + Component) % 4u]);
+		}
+	}
+	return Streams;
+}
+
+/// @brief Binds the four views to the arrays of `Streams` (call once it lives at its FINAL address).
+void BindNanoMeshExtraViews(FNanoMeshExtraStreams& Streams)
+{
+	const auto MakeView = [](Maho::ENanoAttributeType Type, Maho::ENanoInterpolationType Interpolation,
+		std::uint32_t Components, const std::vector<float>& Data)
+	{
+		Maho::FNanoAttributeStreamView View;
+		View.AttributeType     = Type;
+		View.InterpolationType = Interpolation;
+		View.ComponentCount    = Components;
+		View.Data              = std::span<const float>(Data.data(), Data.size());
+		return View;
+	};
+
+	Streams.Views[0] = MakeView(Maho::ENanoAttributeType::Tangent, Maho::ENanoInterpolationType::TangentVec4,
+		4u, Streams.Tangent);
+	Streams.Views[1] = MakeView(Maho::ENanoAttributeType::UV1, Maho::ENanoInterpolationType::Linear, 2u,
+		Streams.UV1);
+	Streams.Views[2] = MakeView(Maho::ENanoAttributeType::Color, Maho::ENanoInterpolationType::Linear, 4u,
+		Streams.Color);
+	Streams.Views[3] = MakeView(Maho::ENanoAttributeType::BoneIndices,
+		Maho::ENanoInterpolationType::DiscreteDominant, 4u, Streams.BoneIndices);
+}
+
+/// @brief Binds the fixture's four views into a build input (the spans borrow `Streams`).
+void AttachNanoMeshExtraStreams(Maho::FNanoMeshBuildInput& Input, const FNanoMeshExtraStreams& Streams)
+{
+	Input.ExtraAttributes =
+		std::span<const Maho::FNanoAttributeStreamView>(Streams.Views.data(), Streams.Views.size());
+}
+
 } // namespace
 
 void TestNanoMeshPlugin()
@@ -9816,6 +9912,358 @@ void TestNanoMeshPlugin()
 		}
 		Expect(bIdentical,
 			"NanoMesh: two builds of the same input agree byte for byte (counts, indices, bounds, errors)");
+	}
+
+	// ── Part A: the generic SoA attribute streams (Tangent / UV1 / Color / BoneIndices) ─────────
+	//
+	// The pre-multi-stream builder knew exactly two attribute streams (`Normals` + `UV0`). Everything below
+	// is the new contract: ANY number of extra SoA streams survive simplification with the interpolation
+	// they declare -- unit vectors stay unit length, tangent HANDEDNESS is never averaged across an edge,
+	// discrete bone ids never leave the input id set -- and two builds stay byte-identical.
+	{
+		FNanoMeshExtraStreams Extras = MakeNanoMeshExtraStreams(Source, 1.0f);
+		BindNanoMeshExtraViews(Extras);
+
+		const std::span<const Maho::FNanoAttributeStreamView> ExtraViews(Extras.Views.data(),
+			Extras.Views.size());
+		const auto MakeStreamedInput = [&Source](std::string_view Name,
+			const std::span<const Maho::FNanoAttributeStreamView> Views)
+		{
+			Maho::FNanoMeshBuildInput Streamed = MakeNanoMeshTestInput(Source, Name);
+			Streamed.ExtraAttributes           = Views;
+			return Streamed;
+		};
+
+		// ── negative validation: every malformed extra stream is refused, leaving NO asset ──────
+		{
+			Maho::FNanoMeshAsset Rejected;
+			{
+				auto Views    = Extras.Views;
+				Views[0].Data = std::span<const float>(Extras.Tangent.data(), Extras.Tangent.size() - 4u);
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamTruncated", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid() && Rejected.Attributes.empty(),
+					"NanoMesh: an extra stream whose length is not VertexCount * ComponentCount is rejected");
+			}
+			{
+				auto Views                 = Extras.Views;
+				Views[1].AttributeType     = Maho::ENanoAttributeType::Tangent; // a second `Tangent`
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamDuplicate", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: a duplicate AttributeType across extra streams is rejected");
+			}
+			{
+				auto Views              = Extras.Views;
+				Views[2].ComponentCount = 0u;
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamZeroWidth", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: an extra stream with ComponentCount == 0 is rejected");
+			}
+			{
+				auto Views              = Extras.Views;
+				Views[1].ComponentCount = 5u; // wider than a float4: out of `[1, 4]`
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamTooWide", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: an extra stream with ComponentCount > 4 is rejected");
+			}
+			{
+				auto Views              = Extras.Views;
+				Views[0].ComponentCount = 3u; // `TangentVec4` driven by 3 floats would read past the payload
+				// Exactly `VertexCount * 3` floats, so the LENGTH is legal and only the interpolation pairing
+				// can reject this stream.
+				Views[0].Data = std::span<const float>(Extras.Tangent.data(),
+					Extras.Tangent.size() * 3u / 4u);
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamBadInterp", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: an interpolation type that does not fit the stream width is rejected");
+			}
+			{
+				std::vector<float> NaNColor = Extras.Color;
+				NaNColor[9]                 = std::numeric_limits<float>::quiet_NaN();
+				auto Views    = Extras.Views;
+				Views[2].Data = std::span<const float>(NaNColor.data(), NaNColor.size());
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamNaN", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: a non-finite value in ANY extra stream is rejected");
+			}
+			{
+				// A `Normal` stream never may be 4 wide: `Asset.Normals` is an exact FVec3 mirror of it.
+				auto Views                  = Extras.Views;
+				Views[3].AttributeType      = Maho::ENanoAttributeType::Normal;
+				Views[3].InterpolationType  = Maho::ENanoInterpolationType::NormalizedVec3;
+				Views[3].ComponentCount     = 4u;
+				Expect(!NanoMesh->BuildClusterHierarchy(MakeStreamedInput("StreamWideNormal", Views), Options,
+						   Rejected)
+						&& !Rejected.IsValid(),
+					"NanoMesh: a Normal stream that is not exactly 3 floats is rejected (legacy mirror width)");
+			}
+			{
+				// A non-empty `Input.Normals` and an extra `Normal` stream are the SAME semantic twice.
+				FNanoMeshTestMesh WithNormals = MakeNanoMeshTestGrid(4u);
+				WithNormals.Normals.assign(WithNormals.Positions.size(), Maho::FVec3{ 0.0f, 0.0f, 1.0f });
+				Maho::FNanoMeshBuildInput Conflicting =
+					MakeNanoMeshTestInput(WithNormals, "StreamNormalConflict");
+
+				std::vector<float> NormalData(WithNormals.Positions.size() * 3u, 0.0f);
+				Maho::FNanoAttributeStreamView NormalView;
+				NormalView.AttributeType     = Maho::ENanoAttributeType::Normal;
+				NormalView.InterpolationType = Maho::ENanoInterpolationType::NormalizedVec3;
+				NormalView.ComponentCount    = 3u;
+				NormalView.Data = std::span<const float>(NormalData.data(), NormalData.size());
+				Conflicting.ExtraAttributes =
+					std::span<const Maho::FNanoAttributeStreamView>(&NormalView, 1u);
+
+				Expect(!NanoMesh->BuildClusterHierarchy(Conflicting, Options, Rejected) && !Rejected.IsValid(),
+					"NanoMesh: an extra `Normal` conflicting with a non-empty `Normals` is rejected");
+			}
+		}
+
+		// ── the real multi-stream build ────────────────────────────────────────────────────────
+		Maho::FNanoMeshBuildInput StreamedInput = MakeStreamedInput("SandboxNanoMultiStream", ExtraViews);
+		Maho::FNanoMeshAsset      Multi;
+		Expect(NanoMesh->BuildClusterHierarchy(StreamedInput, Options, Multi) && Multi.IsValid(),
+			"NanoMesh: a 16x16 grid with Tangent + UV1 + Color + BoneIndices extra streams builds");
+
+		const Maho::FNanoAttributeStream* NormalStream = Multi.FindAttribute(Maho::ENanoAttributeType::Normal);
+		const Maho::FNanoAttributeStream* TangentStream =
+			Multi.FindAttribute(Maho::ENanoAttributeType::Tangent);
+		const Maho::FNanoAttributeStream* Uv0Stream  = Multi.FindAttribute(Maho::ENanoAttributeType::UV0);
+		const Maho::FNanoAttributeStream* Uv1Stream  = Multi.FindAttribute(Maho::ENanoAttributeType::UV1);
+		const Maho::FNanoAttributeStream* ColorStream = Multi.FindAttribute(Maho::ENanoAttributeType::Color);
+		const Maho::FNanoAttributeStream* BoneStream =
+			Multi.FindAttribute(Maho::ENanoAttributeType::BoneIndices);
+
+		Expect(NormalStream != nullptr && Uv0Stream != nullptr,
+			"NanoMesh: the asset ALWAYS carries Normal and UV0 (the legacy contract is a build-time fact)");
+		Expect(TangentStream != nullptr && Uv1Stream != nullptr && ColorStream != nullptr
+				&& BoneStream != nullptr,
+			"NanoMesh: HasAttribute reports all four extra streams (Tangent / UV1 / Color / BoneIndices)");
+		Expect(!Multi.HasAttribute(Maho::ENanoAttributeType::BoneWeights)
+				&& !Multi.HasAttribute(Maho::ENanoAttributeType::Custom0),
+			"NanoMesh: HasAttribute is a real lookup (an absent semantic is nullptr, not 'always true')");
+		Expect(Multi.Attributes.size() == 6u,
+			"NanoMesh: exactly 6 streams exist (Normal + UV0 + the 4 extras), never a duplicated slot");
+
+		{
+			bool bAscending = true;
+			for (std::size_t Stream = 1; Stream < Multi.Attributes.size(); ++Stream)
+			{
+				bAscending = bAscending
+					&& static_cast<std::uint8_t>(Multi.Attributes[Stream - 1u].AttributeType)
+						< static_cast<std::uint8_t>(Multi.Attributes[Stream].AttributeType);
+			}
+			Expect(bAscending,
+				"NanoMesh: Attributes are stored in ascending AttributeType order (a deterministic layout)");
+		}
+		{
+			bool bWidthsExact = true;
+			for (const Maho::FNanoAttributeStream& Stream : Multi.Attributes)
+			{
+				bWidthsExact = bWidthsExact && Stream.ComponentCount >= 1u && Stream.ComponentCount <= 4u
+					&& Stream.Data.size() == Multi.Positions.size() * Stream.ComponentCount;
+			}
+			Expect(bWidthsExact,
+				"NanoMesh: EVERY stream is exactly VertexCount * ComponentCount floats (parents included)");
+		}
+		{
+			// The legacy mirrors must be EXACTLY the stream floats, not a re-derived approximation.
+			bool bMirrorsExact = Multi.Normals.size() == Multi.Positions.size()
+				&& Multi.UV0.size() == Multi.Positions.size() && NormalStream != nullptr
+				&& Uv0Stream != nullptr;
+			if (bMirrorsExact)
+			{
+				for (std::size_t Vertex = 0; Vertex < Multi.Positions.size(); ++Vertex)
+				{
+					bMirrorsExact = bMirrorsExact
+						&& NormalStream->Data[Vertex * 3u + 0u] == Multi.Normals[Vertex].X
+						&& NormalStream->Data[Vertex * 3u + 1u] == Multi.Normals[Vertex].Y
+						&& NormalStream->Data[Vertex * 3u + 2u] == Multi.Normals[Vertex].Z
+						&& Uv0Stream->Data[Vertex * 2u + 0u] == Multi.UV0[Vertex].X
+						&& Uv0Stream->Data[Vertex * 2u + 1u] == Multi.UV0[Vertex].Y;
+				}
+			}
+			Expect(bMirrorsExact,
+				"NanoMesh: `Normals` / `UV0` are exact mirrors of the Normal / UV0 streams (100% compatible)");
+		}
+
+		// ── per-vertex value contract, asserted BOTH globally and on the collapsed parents ──────
+		if (NormalStream != nullptr && TangentStream != nullptr && Uv1Stream != nullptr
+			&& ColorStream != nullptr && BoneStream != nullptr && NormalStream->ComponentCount == 3u
+			&& TangentStream->ComponentCount == 4u && Uv1Stream->ComponentCount == 2u
+			&& ColorStream->ComponentCount == 4u && BoneStream->ComponentCount == 4u)
+		{
+			float Uv1Low = std::numeric_limits<float>::max();
+			float Uv1High = std::numeric_limits<float>::lowest();
+			for (const float Value : Extras.UV1)
+			{
+				Uv1Low  = std::min(Uv1Low, Value);
+				Uv1High = std::max(Uv1High, Value);
+			}
+			float ColorLow  = std::numeric_limits<float>::max();
+			float ColorHigh = std::numeric_limits<float>::lowest();
+			for (const float Value : Extras.Color)
+			{
+				ColorLow  = std::min(ColorLow, Value);
+				ColorHigh = std::max(ColorHigh, Value);
+			}
+
+			const float ValueEpsilon = 1.0e-5f;
+			const std::size_t ParentFirst = Multi.Positions.size() > SourceVertices
+				? SourceVertices
+				: Multi.Positions.size();
+			std::size_t ParentVertices = 0;
+
+			bool bTangentUnit     = true;
+			bool bHandednessExact = true;
+			bool bNormalUnit      = true;
+			bool bUv1InRange      = true;
+			bool bColorInRange    = true;
+			bool bBonesDiscrete   = true;
+			bool bParentTangent   = true;
+			bool bParentBones     = true;
+
+			for (std::size_t Vertex = 0; Vertex < Multi.Positions.size(); ++Vertex)
+			{
+				const float*    TangentValues = TangentStream->Data.data() + Vertex * 4u;
+				const Maho::FVec3 TangentXyz{ TangentValues[0], TangentValues[1], TangentValues[2] };
+				const bool bVertexTangentUnit = std::fabs(TangentXyz.Length() - 1.0f) < 1.0e-3f;
+				const bool bVertexHanded = TangentValues[3] == 1.0f;
+				bTangentUnit           = bTangentUnit && bVertexTangentUnit;
+				bHandednessExact       = bHandednessExact && bVertexHanded;
+
+				const Maho::FVec3 NormalValues{ NormalStream->Data[Vertex * 3u + 0u],
+					NormalStream->Data[Vertex * 3u + 1u], NormalStream->Data[Vertex * 3u + 2u] };
+				bNormalUnit = bNormalUnit && std::fabs(NormalValues.Length() - 1.0f) < 1.0e-3f;
+
+				bool bVertexUv1 = true;
+				for (std::size_t Component = 0; Component < 2u; ++Component)
+				{
+					const float Value = Uv1Stream->Data[Vertex * 2u + Component];
+					bVertexUv1 = bVertexUv1 && std::isfinite(Value) && Value >= Uv1Low - ValueEpsilon
+						&& Value <= Uv1High + ValueEpsilon;
+				}
+				bUv1InRange = bUv1InRange && bVertexUv1;
+
+				bool bVertexColor = true;
+				for (std::size_t Component = 0; Component < 4u; ++Component)
+				{
+					const float Value = ColorStream->Data[Vertex * 4u + Component];
+					bVertexColor = bVertexColor && std::isfinite(Value) && Value >= ColorLow - ValueEpsilon
+						&& Value <= ColorHigh + ValueEpsilon;
+				}
+				bColorInRange = bColorInRange && bVertexColor;
+
+				bool bVertexBones = true;
+				for (std::size_t Component = 0; Component < 4u; ++Component)
+				{
+					const float Value   = BoneStream->Data[Vertex * 4u + Component];
+					bool        bMember = false;
+					for (const int Id : KNanoMeshTestBoneIds)
+					{
+						bMember = bMember || Value == static_cast<float>(Id);
+					}
+					bVertexBones = bVertexBones && bMember;
+				}
+				bBonesDiscrete = bBonesDiscrete && bVertexBones;
+
+				if (Vertex >= ParentFirst)
+				{
+					++ParentVertices;
+					bParentTangent = bParentTangent && bVertexTangentUnit && bVertexHanded;
+					bParentBones   = bParentBones && bVertexBones;
+				}
+			}
+
+			bool bAllFinite = true;
+			for (const Maho::FNanoAttributeStream& Stream : Multi.Attributes)
+			{
+				for (const float Value : Stream.Data)
+				{
+					bAllFinite = bAllFinite && std::isfinite(Value);
+				}
+			}
+
+			Expect(ParentVertices > 0,
+				"NanoMesh: the simplification really created parent vertices (the multi-stream fixture is not LOD 0)");
+			Expect(bNormalUnit,
+				"NanoMesh: every Normal stream vector is still unit length (NormalizedVec3 re-normalizes)");
+			Expect(bTangentUnit,
+				"NanoMesh: every tangent xyz is still a unit vector (|len - 1| < 1e-3) after simplification");
+			Expect(bHandednessExact && bParentTangent,
+				"NanoMesh: every tangent w is EXACTLY +1.0f, parents included (no fractional handedness)");
+			Expect(bUv1InRange && bColorInRange,
+				"NanoMesh: UV1 and Color stay inside the input value range (a Linear blend cannot escape it)");
+			Expect(bBonesDiscrete && bParentBones,
+				"NanoMesh: EVERY BoneIndices component is an input id -- a discrete stream never becomes a fraction");
+			Expect(bAllFinite, "NanoMesh: not one float of any stream is NaN / inf");
+		}
+
+		// ── handedness conservation: alternating +/-1 must survive as a SIGN, never as 0 ────────
+		{
+			FNanoMeshExtraStreams Alternating = MakeNanoMeshExtraStreams(Source, -1.0f);
+			BindNanoMeshExtraViews(Alternating);
+			Maho::FNanoMeshBuildInput AlternatingInput = MakeNanoMeshTestInput(Source, "SandboxNanoHanded");
+			AttachNanoMeshExtraStreams(AlternatingInput, Alternating);
+
+			Maho::FNanoMeshAsset Handed;
+			Expect(NanoMesh->BuildClusterHierarchy(AlternatingInput, Options, Handed) && Handed.IsValid(),
+				"NanoMesh: the alternating-handedness fixture builds");
+
+			const Maho::FNanoAttributeStream* HandedTangent =
+				Handed.FindAttribute(Maho::ENanoAttributeType::Tangent);
+			bool bSignOnly = HandedTangent != nullptr && HandedTangent->ComponentCount == 4u
+				&& HandedTangent->Data.size() == Handed.Positions.size() * 4u;
+			if (bSignOnly)
+			{
+				for (std::size_t Vertex = 0; Vertex < Handed.Positions.size(); ++Vertex)
+				{
+					const float Sign = HandedTangent->Data[Vertex * 4u + 3u];
+					bSignOnly        = bSignOnly && (Sign == 1.0f || Sign == -1.0f);
+				}
+			}
+			Expect(bSignOnly,
+				"NanoMesh: tangent handedness stays exactly +/-1 across every collapse (averaging would give 0)");
+		}
+
+		// ── determinism: two builds agree BYTE for BYTE in every stream ─────────────────────────
+		{
+			Maho::FNanoMeshAsset Again;
+			Expect(NanoMesh->BuildClusterHierarchy(StreamedInput, Options, Again) && Again.IsValid(),
+				"NanoMesh: the multi-stream input builds a second time");
+
+			bool bIdentical = Again.Attributes.size() == Multi.Attributes.size()
+				&& Again.Positions.size() == Multi.Positions.size();
+			if (bIdentical)
+			{
+				for (std::size_t Stream = 0; Stream < Multi.Attributes.size(); ++Stream)
+				{
+					const Maho::FNanoAttributeStream& Left  = Multi.Attributes[Stream];
+					const Maho::FNanoAttributeStream& Right = Again.Attributes[Stream];
+					bIdentical = bIdentical && Left.AttributeType == Right.AttributeType
+						&& Left.InterpolationType == Right.InterpolationType
+						&& Left.ComponentCount == Right.ComponentCount
+						&& Left.Data.size() == Right.Data.size();
+					if (bIdentical && !Left.Data.empty())
+					{
+						bIdentical = std::memcmp(Left.Data.data(), Right.Data.data(),
+										 Left.Data.size() * sizeof(float))
+							== 0;
+					}
+				}
+			}
+			Expect(bIdentical,
+				"NanoMesh: two builds of the multi-stream input are byte-identical in every attribute stream");
+		}
+
+		// ── backward compatibility: a legacy input yields exactly the two historical streams ────
+		Expect(Asset.Attributes.size() == 2u && Asset.HasAttribute(Maho::ENanoAttributeType::Normal)
+				&& Asset.HasAttribute(Maho::ENanoAttributeType::UV0),
+			"NanoMesh: a legacy input (positions + UV0 only) yields exactly the Normal + UV0 streams");
 	}
 
 	// ── an option clamp never produces an illegal cluster (a caller may pass nonsense) ──────────

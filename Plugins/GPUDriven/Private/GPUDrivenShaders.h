@@ -681,12 +681,25 @@ void main()
 }
 )GLSL";
 
-/// @brief The vertex stage of the MDI draw: `gl_InstanceIndex` selects the instance record.
+/// @brief The `#version` + optional stream `#define`s of the DEFAULT vertex stage (always the first line).
+///
+/// The default body is assembled as `KVertexShaderHeader + [#define ...] + KVertexShaderBody`, exactly like
+/// the fragment stage: `#version 450` must be the first token (glslang rejects anything before it), so the
+/// header is its own literal and no caller can prepend to it. The two optional defines are what turn the
+/// stream SET into a shader variant:
+///   - `GD_VERTEX_TANGENT` declares `location = 3` (`vec4`), bound when the pool's geometry carries a
+///     tangent element (`GetVertexAttributeLocation(Tangent) == 3`);
+///   - `GD_VERTEX_COLOR` declares `location = 5` (`vec4`), bound when the geometry carries a colour
+///     element, and forwards it to the fragment stage which MULTIPLIES it into the lit result -- that is
+///     the only way a readback can prove the vertex-colour stream really reached the shader.
+inline constexpr std::string_view KVertexShaderHeader = R"GLSL(#version 450
+)GLSL";
+
+/// @brief The DEFAULT vertex body: instance transform + the quantized position / normal / UV decode.
 ///
 /// This is the whole point of the pipeline: no per-object uniform, no per-object push constant, no
-/// per-object bind. The same five attributes + one storage buffer serve every draw the cull pass emits.
-inline constexpr std::string_view KVertexShader = R"GLSL(#version 450
-
+/// per-object bind. The same attributes + one storage buffer serve every draw the cull pass emits.
+inline constexpr std::string_view KVertexShaderBody = R"GLSL(
 struct Instance
 {
   mat4 Model;
@@ -699,6 +712,12 @@ struct Instance
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec2 aNormal;
 layout(location = 2) in vec2 aUV;
+#ifdef GD_VERTEX_TANGENT
+layout(location = 3) in vec4 aTangent;
+#endif
+#ifdef GD_VERTEX_COLOR
+layout(location = 5) in vec4 aColor;
+#endif
 
 struct MeshRange
 {
@@ -737,6 +756,18 @@ layout(location = 2) out vec4 vTint;
 layout(location = 3) out vec2 vUV;
 // Flat: a material id must never be interpolated across a triangle.
 layout(location = 4) flat out uint vMaterial;
+#ifdef GD_VERTEX_COLOR
+// The interpolated vertex colour (location 5, the canonical `Color` location). The fragment stage
+// multiplies it in, so a blue vertex stream is visible in a pixel readback.
+layout(location = 5) out vec4 vVertexColor;
+#endif
+#ifdef GD_VERTEX_TANGENT
+// The world-space tangent frame axis (`location = 3` in, `location = 6` out). It is forwarded to the
+// fragment stage so the stream is CONSUMED by the interface: a vertex attribute the shader never reads
+// is dead code that glslang removes, and the validation layer then reports the pipeline's unused
+// `location = 3` binding as a warning.
+layout(location = 6) out vec4 vTangent;
+#endif
 
 void main()
 {
@@ -751,7 +782,61 @@ void main()
   vTint   = Inst.Tint;
   vUV       = aUV;
   vMaterial = Inst.Meta.w;
+#ifdef GD_VERTEX_COLOR
+  vVertexColor = aColor;
+#endif
+#ifdef GD_VERTEX_TANGENT
+  vTangent = vec4(normalize(mat3(Inst.Model) * aTangent.xyz), aTangent.w);
+#endif
   gl_Position = pc.uViewProj * World;
+}
+)GLSL";
+
+/// @brief The POSITION-ONLY vertex stage (depth prepass / shadow map): ONE stream, 8 B per vertex.
+///
+/// It declares exactly one input (`location = 0`) and writes exactly `gl_Position`: no normal, no UV, no
+/// tangent, no colour. The pipeline it feeds owns NO colour attachment and NO fragment stage at all, so a
+/// depth-only pass pays for one 8 B/vertex stream and one depth write instead of five streams and a
+/// fragment shader. The instance transform / range decode are the SAME arithmetic as the default body --
+/// an object drawn by the prepass lands at exactly the depth the opaque pass would have written.
+inline constexpr std::string_view KVertexShaderPositionOnly = R"GLSL(#version 450
+
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;
+  uvec4 Meta;
+};
+
+struct MeshRange
+{
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags (bit 0 = ClusterLOD)
+  vec4  Min;          // xyz = object-space AABB minimum, w = SelfError
+  vec4  Extent;       // xyz = object-space AABB extent, w = ParentError
+  vec4  LocalBounds;  // xyz = cluster local sphere centre, w = radius
+  vec4  ParentBounds; // xyz = parent group local sphere centre, w = radius
+};
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+
+// THE one input this pass binds (UNORM16x4 = 8 B/vertex; the fragment stage is absent).
+layout(location = 0) in vec3 aPosition;
+
+layout(push_constant) uniform Push
+{
+  mat4 uViewProj;
+  vec4 uLightDir;
+  vec4 uCameraPos;
+} pc;
+
+void main()
+{
+  const Instance Inst = uInstances[gl_InstanceIndex];
+  const MeshRange Range = uRanges[Inst.Meta.x];
+  const vec3 Local = Range.Min.xyz + aPosition * Range.Extent.xyz;
+  gl_Position = pc.uViewProj * (Inst.Model * vec4(Local, 1.0));
 }
 )GLSL";
 
@@ -770,6 +855,18 @@ layout(location = 1) in vec3 vWorld;
 layout(location = 2) in vec4 vTint;
 layout(location = 3) in vec2 vUV;
 layout(location = 4) flat in uint vMaterial;
+#ifdef GD_VERTEX_COLOR
+// The vertex-colour stream (location 5) forwarded by the vertex stage. Multiplied into the lit result
+// below, so a mesh whose `Color` attribute is blue produces blue pixels -- and NOTHING else in this
+// shader can: the material is the white default and the instance tint is white.
+layout(location = 5) in vec4 vVertexColor;
+#endif
+#ifdef GD_VERTEX_TANGENT
+// The world-space tangent forwarded from `location = 3` (the stream the factory binds). Consumed here so
+// the vertex interface is complete; the shading model is a single Lambert term today, so the frame is
+// carried for the normal-mapping pass that will use it.
+layout(location = 6) in vec4 vTangent;
+#endif
 
 struct Material
 {
@@ -810,7 +907,16 @@ void main()
     Albedo = texture(uAlbedo[nonuniformEXT(Mat.AlbedoSlot)], vUV).rgb;
   }
 #endif
-  const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * (0.22 + 0.78 * NdotL)
+#ifdef GD_VERTEX_COLOR
+  // The ONE non-neutral factor this frame may carry: a vertex-colour stream bound through
+  // `IVertexFactory` (`location = 5`). Multiplying by exactly 1.0 for a stream-less mesh is exact, so every
+  // pre-existing assertion keeps its byte-exact colour.
+  const vec3 VertexColor = clamp(vVertexColor.rgb, 0.0, 1.0);
+#else
+  const vec3 VertexColor = vec3(1.0);
+#endif
+  const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * VertexColor
+                    * (0.22 + 0.78 * NdotL)
                     + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));
 }

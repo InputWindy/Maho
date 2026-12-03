@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +39,54 @@ inline constexpr std::uint32_t KCountBinding     = KStorageBufferBindingBase + 3
 
 /// @brief How many Set 0 storage buffers every pipeline here declares (so one layout serves all).
 inline constexpr std::uint32_t KGPUDrivenStorageBufferCount = 4;
+
+// ── The optional multi-stream bits the draw pipeline keys on ───────────────────────────────
+
+/// @brief `FDrawPipelineKey::StreamMask` bit 0: the pool's geometry carries a `Tangent` element.
+inline constexpr std::uint32_t KStreamMaskTangent = 1u;
+
+/// @brief `FDrawPipelineKey::StreamMask` bit 1: the pool's geometry carries a `Color` element.
+inline constexpr std::uint32_t KStreamMaskColor = 2u;
+
+/// @brief The bounds of the default (neutral) values the lazy extension streams are filled with.
+///
+/// A tangent's `w` is the handedness (+1), never 0 (a 0 handedness makes a TBN frame degenerate); a vertex
+/// colour's neutral value is opaque WHITE, which is the multiplicative identity of the shading term.
+inline constexpr FVec4 KDefaultTangent{ 1.0f, 0.0f, 0.0f, 1.0f };
+inline constexpr FVec4 KDefaultColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+// ── `DrawPipeline`'s cache key ──────────────────────────────────────────────────────────────
+
+/// @brief One PSO of the draw stage: the exact input contract it was compiled for.
+///
+/// The key is the FULL contract on purpose. The previous code cached ONE handle keyed by the two
+/// attachment formats, so the frame that first switched a view to `PositionOnly` (or to a geometry that
+/// had just gained a tangent / colour stream) silently rebound the opaque pipeline -- a vertex layout that
+/// declares five attributes against a draw that binds one stream is a validation error, not a slower frame.
+struct FDrawPipelineKey
+{
+	ERHIFormat             ColorFormat = ERHIFormat::Unknown;
+	ERHIFormat             DepthFormat = ERHIFormat::Unknown;
+	EVertexFactoryPassType PassType    = EVertexFactoryPassType::Default;
+	std::uint32_t          StreamMask  = 0;
+	const void*            FactoryTypeId = nullptr;
+
+	[[nodiscard]] bool operator==(const FDrawPipelineKey& Rhs) const noexcept
+	{
+		return ColorFormat == Rhs.ColorFormat && DepthFormat == Rhs.DepthFormat
+			&& PassType == Rhs.PassType && StreamMask == Rhs.StreamMask
+			&& FactoryTypeId == Rhs.FactoryTypeId;
+	}
+};
+
+/// @brief One cached draw PSO plus the SPIR-V of the variants it was built from.
+struct FDrawPipelineEntry
+{
+	FDrawPipelineKey          Key{};
+	FRHIPipelineHandle        Pipeline{};
+	std::vector<std::uint32_t> VertexSpirv;
+	std::vector<std::uint32_t> FragmentSpirv; ///< Empty for `PositionOnly` (no fragment stage at all).
+};
 
 // ── `binding = 13`: one mesh range (std430, 80 B stride) ────────────────────────────────────
 
@@ -433,6 +482,50 @@ struct FGPUDrivenViewState
 	std::string ColorTargetName;
 	std::string DepthTargetName;
 	bool        bActive = false;
+
+	/// @brief `true` when this view is a PURE POSITION depth pass (`FGPUDrivenViewDesc::bDepthOnly`).
+	///
+	/// Such a view owns no colour attachment and derives its pipeline from
+	/// `EVertexFactoryPassType::PositionOnly` (one 8 B/vertex stream, no fragment stage).
+	bool        bDepthOnly = false;
+};
+
+// ── The built-in vertex factory (`IVertexFactory`) ──────────────────────────────────────────
+
+/// @brief The pool's built-in vertex-binding policy: `Default` = every live stream, `PositionOnly` = one.
+///
+/// This is the object that replaces the hand-written `Bindings[3] / Attributes[3]` arrays and the
+/// hand-written `BindVertexBuffer(0..2) + BindIndexBuffer` calls: the pipeline's vertex-input state is
+/// DERIVED (`BuildInputLayout`) and the draw state is BOUND (`BindStreams`) from the SAME `FMeshGeometry`,
+/// so the two can never disagree.
+///
+/// Contract details:
+///   - `PositionOnly` produces exactly ONE binding (stream 0, the position stream, 8 B stride) and ONE
+///     attribute (`location = 0`, the stream's own `UNorm16x4` format) -- a depth prepass reads one stream;
+///   - `Default` produces `Position (loc 0)`, `Normal (loc 1)`, `UV0 (loc 2)` and, when the geometry really
+///     carries them, `Tangent (loc 3)` / `Color (loc 5)` -- the canonical locations of
+///     `GetVertexAttributeLocation`, so a shader that declares them agrees with every other factory;
+///   - the binding slot of an attribute is its COMPACT index in that list (0, 1, 2, ...), never the
+///     attribute type ordinal, which is what lets `BindStreams` bind the exact slots the PSO declared.
+class FGPUDrivenVertexFactory final : public Maho::IVertexFactory
+{
+public:
+	[[nodiscard]] const void* GetTypeId() const noexcept override;
+	[[nodiscard]] std::string_view GetName() const noexcept override;
+	[[nodiscard]] bool SupportsGeometry(const FMeshGeometry& Geometry,
+		EVertexFactoryPassType PassType = EVertexFactoryPassType::Default) const noexcept override;
+	[[nodiscard]] bool BuildInputLayout(const FMeshGeometry& Geometry,
+		EVertexFactoryPassType PassType, FVertexInputLayout& OutLayout) const override;
+	bool BindStreams(IRHICommandList& Commands, const FMeshGeometry& Geometry,
+		EVertexFactoryPassType PassType = EVertexFactoryPassType::Default) const override;
+
+	/// @brief The attribute list a pass type derives from `Geometry`, in binding-slot order.
+	///
+	/// Both `BuildInputLayout` and `BindStreams` walk exactly this list, which is what guarantees the
+	/// pipeline's slot N and the draw's slot N name the same stream.
+	/// @return How many attributes were appended (0 when a required one is missing).
+	[[nodiscard]] static std::size_t CollectAttributes(const FMeshGeometry& Geometry,
+		EVertexFactoryPassType PassType, std::span<EVertexAttributeType> OutAttributes) noexcept;
 };
 
 // ── The module ───────────────────────────────────────────────────────────────────────────────
@@ -502,6 +595,7 @@ class FGPUDrivenModule final
 	, public Maho::IGPUDrivenStageRegistry
 	, public Maho::IGPUDrivenMaterialRegistry
 	, public Maho::IGPUDrivenHzbProbe
+	, public Maho::IGPUDrivenVertexFactoryAccess
 {
 public:
 	FGPUDrivenModule();
@@ -570,16 +664,35 @@ public:
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
+	// ── IGPUDrivenVertexFactoryAccess (P3.4: the pool AS a standard `FMeshGeometry`) ─────
+	[[nodiscard]] FMeshGeometry GetPoolGeometry() const noexcept override;
+	[[nodiscard]] const IVertexFactory* GetActiveVertexFactory() const noexcept override;
+	void SetVertexFactory(const IVertexFactory* CustomFactory) override;
+
+	/// @brief Rebuilds `FGPUDrivenGeometry`-shaped value: every LIVE pool stream + the shared index buffer.
+	///
+	/// Position / Normal / UV0 always; Tangent / Color only once a registration carried one (the lazy
+	/// extension-stream policy: a pool that never sees a tangent reports 3 streams and uploaded 0 extra
+	/// bytes, which is what keeps P1.2's exact byte-count assertion green).
+	[[nodiscard]] FMeshGeometry BuildPoolGeometry() const noexcept;
+
 	/// @brief Emits one `GPUDriven.Draw` pass. Both two-phase draws are the same call, `bClear` apart.
 	///
 	/// @return The pass's task handle, so the caller can chain the depth / HZB / Phase-2 passes AFTER the
 	///         first draw (an unparented chain reads a pyramid the frame never ordered against the draw).
 	/// @param ViewBlock The view uniform block: the CPU fallback (Mobile 1.1) replays the SAME frustum the
 	///                  cull kernel would have tested, so it must not re-derive one.
+	/// @param Pipeline  The PSO this draw uses (derived from `Geometry` + `PassType` + `StreamMask`).
+	/// @param Geometry  The pool snapshot the factory derives the vertex bindings from.
+	/// @param Factory   The vertex factory that binds the streams (never `nullptr`; the caller owns it).
+	/// @param PassType  `Default` (all streams + fragment stage) or `PositionOnly` (depth-only pipeline).
+	/// @param bDepthOnly When true the pass owns NO colour attachment (and the pipeline has no FS).
 	FTaskHandle AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
 		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
 		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
-		const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent, bool bClear, std::string_view Name);
+		const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent, bool bClear, std::string_view Name,
+		FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry, EVertexFactoryPassType PassType,
+		const IVertexFactory* Factory, bool bDepthOnly);
 
 	/// @brief The whole post-draw occlusion chain for view 0: depth->RGBA8, the HZB levels, the Phase-2
 	///        re-test of the deferred queue, and the second draw that appends what it recovers.
@@ -596,7 +709,8 @@ public:
 		FRDGBufferHandle Count, FTaskHandle Draw1Task, FRDGTextureHandle PreviousHzbGraph,
 		const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock,
 		std::uint32_t ViewIndex, std::size_t Slot, std::size_t ChainParity, bool bChainReady,
-		std::string_view SecondDrawName);
+		std::string_view SecondDrawName, FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry,
+		EVertexFactoryPassType PassType, const IVertexFactory* Factory);
 
 	/// @brief Calls the registered `IGPUDrivenStageHook::OnStageRecord` hooks of ONE stage, in the order
 	///        they were registered to it.
@@ -680,8 +794,42 @@ private:
 	/// @brief Compiles the cull / draw shaders and creates both pipelines (needs `IRenderService` up).
 	bool CreatePipelines();
 
-	/// @brief Creates the DRAW pipeline for the owner's actual attachment formats (cached by format).
-	bool EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat DepthFormat);
+	/// @brief Creates (or reuses) the DRAW pipeline for one `(formats, pass type, stream mask, factory)`.
+	///
+	/// Keyed by the FULL input contract, not only the attachment formats: a depth-only pass and a
+	/// multi-stream pass against the SAME targets must never share a handle (their vertex layouts and
+	/// shader variants differ), and neither may a custom factory's layout. The PSO itself stays cached by
+	/// the renderer, so a repeated frame is a cache hit with no shader work.
+	bool EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFormat ColorFormat,
+		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask);
+
+	/// @brief The cached PSO for exactly this input contract, or an invalid handle.
+	[[nodiscard]] FRHIPipelineHandle FindDrawPipeline(ERHIFormat ColorFormat,
+		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask) const noexcept;
+
+	/// @brief The stream-mask bits `EnsureDrawPipeline` / the shader variants key on.
+	[[nodiscard]] static std::uint32_t MakeStreamMask(const FMeshGeometry& Geometry) noexcept
+	{
+		std::uint32_t Mask = 0;
+		if (Geometry.FindElement(EVertexAttributeType::Tangent) != nullptr)
+		{
+			Mask |= KStreamMaskTangent;
+		}
+		if (Geometry.FindElement(EVertexAttributeType::Color) != nullptr)
+		{
+			Mask |= KStreamMaskColor;
+		}
+		return Mask;
+	}
+
+	/// @brief Lazily creates the optional `Tangent` / `Color` pool buffers and back-fills every resident
+	///        vertex with the neutral default (`Tangent = {1,0,0,1}`, `Color = {1,1,1,1}`).
+	///
+	/// The lazy half is a hard requirement: until the first registration that carries one of those streams
+	/// the pool allocates nothing and uploads nothing for it, so a scene that never uses them pays ZERO
+	/// bytes -- which is what keeps P1.2's exact `272 B per cube` assertion true. The back-fill half is the
+	/// other requirement: enabling the stream must not change what an already-registered mesh renders.
+	bool EnableExtensionStreams(bool bTangent, bool bColor);
 
 	/// @brief Pushes the mesh range table to the GPU (called after a successful `RegisterMesh`).
 	bool UploadMeshRanges();
@@ -701,10 +849,17 @@ private:
 	bool          bResourcesReady   = false;
 	bool          bIndirectSupported = false;
 
-	// ── The mega pool (CPU mirror + the four shared GPU buffers) ─────────────────────────
+	// ── The mega pool (CPU mirror + the shared GPU buffers) ─────────────────────────────
+	//
+	// FIVE SoA streams: the three quantized ones every mesh has (Position / Normal / UV0) and two OPTIONAL
+	// float4 streams (Tangent / Color). The optional pair is allocated and uploaded LAZILY -- only once a
+	// registration carries the stream -- so a pool that never uses them pays 0 B of memory and 0 B of
+	// upload, which is exactly the shape P1.2's byte counter asserts.
 	std::vector<FGPUDrivenQuantizedPosition> PoolPositions;
 	std::vector<FGPUDrivenQuantizedNormal>   PoolNormals;
 	std::vector<std::uint32_t>               PoolUV0;   ///< packed UNORM16 x2
+	std::vector<FVec4>                       PoolTangents; ///< EMPTY until the tangent stream is enabled
+	std::vector<FVec4>                       PoolColors;   ///< EMPTY until the colour stream is enabled
 	std::vector<std::uint32_t>               PoolIndices;
 	std::vector<FGPUDrivenMeshRangeGpu> Ranges;
 
@@ -757,6 +912,14 @@ private:
 	FRHIBufferHandle NormalBuffer{};
 	FRHIBufferHandle UVBuffer{};
 	FRHIBufferHandle IndexBuffer{};
+
+	/// @brief The OPTIONAL extension streams (`Float4` each). Created only by `EnableExtensionStreams`.
+	FRHIBufferHandle TangentBuffer{};
+	FRHIBufferHandle ColorBuffer{};
+
+	/// @brief `true` once a registration carried a tangent / colour stream (and the buffer exists).
+	bool bTangentStreamActive = false;
+	bool bColorStreamActive   = false;
 
 	std::size_t VertexCapacity = 0;
 	std::size_t IndexCapacity  = 0;
@@ -822,16 +985,27 @@ private:
 	// ── Pipelines / shader blobs ─────────────────────────────────────────────────────────
 	FRHIComputePipelineHandle CullPipeline{};
 	FRHIComputePipelineHandle ScatterPipeline{};
-	FRHIPipelineHandle        DrawPipeline{};
+
+	/// @brief Every draw PSO this module has built, keyed by its FULL vertex-input contract.
+	///
+	/// A small vector (not a map) on purpose: the live set is a handful of entries (two pass types x the
+	/// stream combinations x the attachment formats a project actually uses), so a linear scan is both
+	/// faster and allocation-free in the steady state, and the cache never re-hashes a pointer key.
+	std::vector<FDrawPipelineEntry> DrawPipelines;
+
 	std::vector<std::uint32_t> CullSpirv;
 	std::vector<std::uint32_t> ScatterSpirv;
-	std::vector<std::uint32_t> VertexSpirv;
-	std::vector<std::uint32_t> FragmentSpirv;
 	bool                       bPipelinesReady = false;
 
-	/// @brief The attachment formats the current `DrawPipeline` was built for (a change rebuilds it).
-	ERHIFormat DrawColorFormat = ERHIFormat::Unknown;
-	ERHIFormat DrawDepthFormat = ERHIFormat::Unknown;
+	// ── The vertex factory (P3.4) ────────────────────────────────────────────────────────
+	/// @brief The built-in policy: `Default` binds every live stream, `PositionOnly` binds position only.
+	FGPUDrivenVertexFactory BuiltinVertexFactory;
+
+	/// @brief A project-supplied policy (may be `nullptr`, in which case the built-in one is used).
+	///
+	/// A RAW pointer by contract: the registering module owns the object and must clear it before it
+	/// unloads (its vtable lives in that module). The plugin never destroys it.
+	const IVertexFactory* CustomVertexFactory = nullptr;
 
 	/// @brief The ring slot whose count buffer holds the most recent cull result.
 	std::size_t LastCullSlot = 0;

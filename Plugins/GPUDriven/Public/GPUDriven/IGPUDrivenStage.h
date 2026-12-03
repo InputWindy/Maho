@@ -24,6 +24,10 @@
 
 #include <Core/Module/ServiceRegistry.h>
 #include <RHI/IRHI.h>
+// The engine's multi-stream vertex ABI (`FMeshGeometry` + `IVertexFactory`). Header-only: this header
+// declares the pool-geometry snapshot and the factory swap, and NOTHING here links `Render.lib` (see
+// `Plugins/GPUDriven/CMakeLists.txt`: `Render.Interfaces` is an INTERFACE target).
+#include <Render/VertexFactory.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -284,6 +288,53 @@ public:
 	/// this instead of guessing from the feature level.
 	[[nodiscard]] virtual bool IsBindlessMaterialsSupported() const noexcept = 0;
 };
+
+/// @brief The mega pool as a standard engine `FMeshGeometry`, plus the vertex-binding policy in effect.
+///
+/// Why this is a SEPARATE service from `IGPUDrivenService`: the geometry snapshot and the factory are
+/// render-side concepts (`<Render/VertexFactory.h>`), while the instance / range ABI stays GPU-type free.
+/// A consumer that only publishes instances must not be forced to pull the vertex pipeline in.
+///
+/// The three calls are the whole contract of Part B's "the layout is DATA, the binding policy is an
+/// INTERFACE" claim:
+///   - `GetPoolGeometry()` answers what the GPU actually holds RIGHT NOW: one SoA stream per live
+///     attribute (Position / Normal / UV0 always, Tangent / Color once a registered mesh carried them),
+///     the shared index buffer and the counts. A depth prepass and the opaque pass receive the SAME value
+///     and derive two different pipeline layouts from it.
+///   - `GetActiveVertexFactory()` answers HOW those streams are bound. The built-in
+///     `FGPUDrivenVertexFactory` binds `Position` only for `PositionOnly` and
+///     Position + Normal + UV0 (+ Tangent / Color when present) for `Default`.
+///   - `SetVertexFactory()` replaces that policy (`nullptr` restores the built-in one), so a project can
+///     plug in a skinning / instancing / packed factory without this plugin changing.
+///
+/// @warning The factory is DYNAMIC state owned by the caller: `SetVertexFactory` stores the raw pointer
+///          and never destroys it, so the registering module must call `SetVertexFactory(nullptr)` before
+///          it unloads (its vtable lives in that module) -- the same contract `IVertexFactory` documents.
+class IGPUDrivenVertexFactoryAccess
+{
+public:
+	virtual ~IGPUDrivenVertexFactoryAccess() = default;
+
+	/// @brief The current mega pool assembled into the engine's standard multi-stream geometry value.
+	/// @note A pure snapshot: the handles are 8-byte values, so the result stays valid until the pool
+	///       grows (which re-creates the buffers). Query it at setup time, never mid-pass.
+	[[nodiscard]] virtual FMeshGeometry GetPoolGeometry() const noexcept = 0;
+
+	/// @brief The factory every draw and every derived pipeline layout goes through (never `nullptr`).
+	[[nodiscard]] virtual const IVertexFactory* GetActiveVertexFactory() const noexcept = 0;
+
+	/// @brief Installs a custom factory. `nullptr` switches back to the built-in `FGPUDrivenVertexFactory`.
+	///
+	/// The next frame derives its pipeline layouts from the new policy (the PSO cache is keyed by the
+	/// factory's type token, so switching never reuses another factory's layout).
+	virtual void SetVertexFactory(const IVertexFactory* CustomFactory) = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the pool-geometry / vertex-factory access surface.
+[[nodiscard]] inline IGPUDrivenVertexFactoryAccess* GetGPUDrivenVertexFactoryAccess() noexcept
+{
+	return GetService<IGPUDrivenVertexFactoryAccess>();
+}
 
 /// @brief A frame-boundary DEBUG probe for the HZB pyramid (implemented by `GPUDriven.dll`).
 ///

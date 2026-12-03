@@ -4221,6 +4221,346 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 		}
 
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		// P3.4: multi-stream geometry + IVertexFactory + a PositionOnly depth pass (end to end)
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		//
+		// The three claims Part B makes, each one machine-checkable:
+		//   1. the pool IS a standard `FMeshGeometry` and the ACTIVE `IVertexFactory` derives the input
+		//      layout from it: `PositionOnly` yields EXACTLY one binding / one attribute (8 B/vertex) while
+		//      `Default` yields the three mandatory streams;
+		//   2. a `NanoMesh` asset that carries `Tangent` + `Color` really reaches the MegaPool (the geometry
+		//      grows to five streams) and its vertex colour reaches the PIXELS through the `location = 5`
+		//      attribute stream -- the material is the white default and the instance tint is white, so a
+		//      blue readback can only come from the vertex-colour stream;
+		//   3. `bDepthOnly = true` renders a genuine depth-only pass (no colour attachment, no fragment
+		//      stage) from ONE vertex stream, and it adds ZERO validation errors.
+		{
+			Maho::IGPUDrivenVertexFactoryAccess* const FactoryAccess =
+				Maho::GetGPUDrivenVertexFactoryAccess();
+			Checks.Expect(FactoryAccess != nullptr,
+				"P3.4: IGPUDrivenVertexFactoryAccess resolved anonymously");
+
+			if (FactoryAccess != nullptr)
+			{
+				const Maho::IVertexFactory* const Factory = FactoryAccess->GetActiveVertexFactory();
+				Checks.Expect(Factory != nullptr && !Factory->GetName().empty(),
+					"P3.4: the active vertex factory is the built-in one (non-null and named)");
+				// The swap round-trip: a project may install its own policy, and `nullptr` returns to the
+				// built-in one. Both directions must answer the SAME handle they were told about.
+				FactoryAccess->SetVertexFactory(Factory);
+				Checks.Expect(FactoryAccess->GetActiveVertexFactory() == Factory,
+					"P3.4: SetVertexFactory installs the caller's factory");
+				FactoryAccess->SetVertexFactory(nullptr);
+				Checks.Expect(FactoryAccess->GetActiveVertexFactory() == Factory,
+					"P3.4: SetVertexFactory(nullptr) restores the built-in factory");
+
+				const Maho::FMeshGeometry BaseGeometry = FactoryAccess->GetPoolGeometry();
+				Checks.Expect(BaseGeometry.IsValid()
+						&& BaseGeometry.FindElement(Maho::EVertexAttributeType::Position) != nullptr
+						&& BaseGeometry.FindElement(Maho::EVertexAttributeType::Normal) != nullptr
+						&& BaseGeometry.FindElement(Maho::EVertexAttributeType::UV0) != nullptr,
+					"P3.4: GetPoolGeometry() is a valid FMeshGeometry carrying Position / Normal / UV0");
+
+				Maho::FVertexInputLayout PositionLayout{};
+				Checks.Expect(Factory != nullptr
+						&& Factory->BuildInputLayout(BaseGeometry,
+							Maho::EVertexFactoryPassType::PositionOnly, PositionLayout),
+					"P3.4: the factory derives a PositionOnly layout from the pool geometry");
+				Checks.Expect(PositionLayout.Bindings.size() == 1u
+						&& PositionLayout.Attributes.size() == 1u
+						&& PositionLayout.Bindings[0].Stride == 8u
+						&& PositionLayout.Attributes[0].Location == 0u,
+					"P3.4: PositionOnly binds EXACTLY ONE stream (8 B/vertex, location 0)");
+
+				Maho::FVertexInputLayout DefaultLayout{};
+				Checks.Expect(Factory != nullptr
+						&& Factory->BuildInputLayout(BaseGeometry,
+							Maho::EVertexFactoryPassType::Default, DefaultLayout),
+					"P3.4: the factory derives a Default layout from the same geometry");
+				Checks.Expect(DefaultLayout.Bindings.size()
+						== DefaultLayout.Attributes.size()
+						&& DefaultLayout.Bindings.size() >= 3u,
+					"P3.4: Default binds every mandatory stream (Position / Normal / UV0)");
+
+				// A geometry with no streams must be REJECTED (never a pipeline reading an unbound input).
+				const Maho::FMeshGeometry NoGeometry{};
+				Checks.Expect(Factory == nullptr
+						|| !Factory->BuildInputLayout(NoGeometry,
+							Maho::EVertexFactoryPassType::Default, DefaultLayout),
+					"P3.4: an empty geometry yields no layout at all (the caller skips the draw)");
+
+				// ── A 16x16 NanoMesh with a TANGENT and a PURE BLUE vertex colour ──────────────
+				constexpr std::uint32_t KGridSide  = 16u;
+				constexpr std::uint32_t KVertexSide = KGridSide + 1u;
+				constexpr float         KHalfSize  = 2.0f;
+				std::vector<Maho::FVec3>   SurfacePositions;
+				std::vector<Maho::FVec2>   SurfaceUV0;
+				std::vector<std::uint32_t> SurfaceIndices;
+				SurfacePositions.reserve(static_cast<std::size_t>(KVertexSide) * KVertexSide);
+				for (std::uint32_t Row = 0; Row < KVertexSide; ++Row)
+				{
+					for (std::uint32_t Column = 0; Column < KVertexSide; ++Column)
+					{
+						const float U = static_cast<float>(Column) / static_cast<float>(KGridSide);
+						const float V = static_cast<float>(Row) / static_cast<float>(KGridSide);
+						SurfacePositions.push_back(Maho::FVec3{ (U * 2.0f - 1.0f) * KHalfSize,
+							(V * 2.0f - 1.0f) * KHalfSize,
+							0.35f * std::sin(3.14159265f * U) * std::cos(3.14159265f * V) });
+						SurfaceUV0.push_back(Maho::FVec2{ U, V });
+					}
+				}
+				for (std::uint32_t Row = 0; Row < KGridSide; ++Row)
+				{
+					for (std::uint32_t Column = 0; Column < KGridSide; ++Column)
+					{
+						const std::uint32_t TopLeft     = Row * KVertexSide + Column;
+						const std::uint32_t TopRight    = TopLeft + 1u;
+						const std::uint32_t BottomLeft  = TopLeft + KVertexSide;
+						const std::uint32_t BottomRight = BottomLeft + 1u;
+						SurfaceIndices.insert(SurfaceIndices.end(),
+							{ TopLeft, BottomLeft, TopRight, TopRight, BottomLeft, BottomRight });
+					}
+				}
+
+				// The two EXTRA streams the pool has never seen before. The colour is the ONLY blue source
+				// of the frame below (white default material, white instance tint).
+				std::vector<float> TangentData;
+				std::vector<float> ColorData;
+				TangentData.reserve(SurfacePositions.size() * 4u);
+				ColorData.reserve(SurfacePositions.size() * 4u);
+				for (std::size_t Vertex = 0; Vertex < SurfacePositions.size(); ++Vertex)
+				{
+					TangentData.insert(TangentData.end(), { 1.0f, 0.0f, 0.0f, 1.0f });
+					ColorData.insert(ColorData.end(), { 0.05f, 0.15f, 0.95f, 1.0f });
+				}
+
+				Maho::FNanoAttributeStreamView ExtraViews[2]{};
+				ExtraViews[0].AttributeType     = Maho::ENanoAttributeType::Tangent;
+				ExtraViews[0].InterpolationType = Maho::ENanoInterpolationType::TangentVec4;
+				ExtraViews[0].ComponentCount    = 4;
+				ExtraViews[0].Data              = TangentData;
+				ExtraViews[1].AttributeType     = Maho::ENanoAttributeType::Color;
+				ExtraViews[1].InterpolationType = Maho::ENanoInterpolationType::Linear;
+				ExtraViews[1].ComponentCount    = 4;
+				ExtraViews[1].Data              = ColorData;
+
+				Maho::INanoMeshService* const MultiNanoMesh = Maho::GetNanoMesh();
+				Maho::FNanoMeshAsset          MultiAsset;
+				bool                          bMultiBuilt = false;
+				if (MultiNanoMesh != nullptr)
+				{
+					Maho::FNanoMeshBuildInput MultiInput{};
+					MultiInput.Positions       = SurfacePositions;
+					MultiInput.UV0             = SurfaceUV0;
+					MultiInput.Indices         = SurfaceIndices;
+					MultiInput.ExtraAttributes = std::span<const Maho::FNanoAttributeStreamView>(
+						ExtraViews, 2u);
+					MultiInput.DebugName = "P3.4.MultiStreamSurface";
+
+					Maho::FNanoMeshBuildOptions MultiOptions{};
+					MultiOptions.MaxClusterTriangles = 64;
+					MultiOptions.MaxClusterVertices  = 128;
+					MultiOptions.MaxLodLevels        = 8;
+					MultiOptions.TargetReduction     = 0.5f;
+					bMultiBuilt = MultiNanoMesh->BuildClusterHierarchy(MultiInput, MultiOptions,
+						MultiAsset);
+				}
+				Checks.Expect(bMultiBuilt && MultiAsset.IsValid()
+						&& MultiAsset.HasAttribute(Maho::ENanoAttributeType::Tangent)
+						&& MultiAsset.HasAttribute(Maho::ENanoAttributeType::Color),
+					"P3.4: the builder carried the Tangent + Color attribute streams into the asset");
+
+				const std::size_t PoolVerticesBeforeMulti = Driven->GetPoolVertexCount();
+				Maho::FGPUDrivenNanoMeshHandle MultiHandle{};
+				if (bMultiBuilt)
+				{
+					MultiHandle = Driven->RegisterNanoMesh(MultiAsset);
+				}
+				Checks.Expect(MultiHandle.IsValid(),
+					"P3.4: RegisterNanoMesh accepted the multi-stream asset");
+				Checks.Expect(Driven->GetPoolVertexCount()
+						== PoolVerticesBeforeMulti + MultiAsset.Positions.size(),
+					"P3.4: the multi-stream asset is still ONE shared pool window");
+
+				// THE geometry really grew: the lazy extension streams were created by the registration and
+				// the snapshot reports all five element types the factory can bind.
+				const Maho::FMeshGeometry MultiGeometry = FactoryAccess->GetPoolGeometry();
+				Checks.Expect(MultiGeometry.StreamCount == 5u
+						&& MultiGeometry.FindElement(Maho::EVertexAttributeType::Tangent) != nullptr
+						&& MultiGeometry.FindElement(Maho::EVertexAttributeType::Color) != nullptr,
+					"P3.4: the pool geometry now carries FIVE streams (Tangent + Color included)");
+
+				Maho::FVertexInputLayout MultiLayout{};
+				Checks.Expect(Factory == nullptr
+						|| (Factory->BuildInputLayout(MultiGeometry,
+								Maho::EVertexFactoryPassType::Default, MultiLayout)
+							&& MultiLayout.Bindings.size() == 5u
+							&& MultiLayout.Attributes.size() == 5u),
+					"P3.4: the Default layout binds all five streams once the geometry carries them");
+
+				// One instance per cluster: the cluster cut decides what is drawn, exactly like P3.3.
+				Maho::FGPUDrivenInstanceDesc MultiTemplate{};
+				MultiTemplate.Model      = Maho::FMat4::Identity();
+				MultiTemplate.Tint       = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+				MultiTemplate.Bucket     = 0;
+				MultiTemplate.MaterialId = 0; // the built-in WHITE default material: no colour of its own
+				MultiTemplate.UserData   = 3401u;
+				std::vector<Maho::FGPUDrivenInstanceDesc> MultiInstances;
+				Driven->AppendNanoMeshInstances(MultiHandle, MultiTemplate, MultiInstances);
+				Checks.Expect(MultiInstances.size() == MultiAsset.Clusters.size(),
+					"P3.4: one GPU instance per cluster of the multi-stream asset");
+
+				Driven->SetView(View);
+				Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+				Driven->SetInstances(MultiInstances);
+
+				std::uint64_t MultiFrame = 210u;
+				const auto    RunMultiFrame = [&]()
+				{
+					const Maho::FFrameAdvance MultiAdv = Tasks.Advance(BaseFrame + MultiFrame);
+					++MultiFrame;
+					Render.BuildFrame(Tasks, MultiAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+					RHI.WaitIdle();
+				};
+				RunMultiFrame();
+				RunMultiFrame();
+				// One more frame: the colour target is ring-buffered by slot and the readback below
+				// samples SLOT 0. Three frames guarantee every slot (and therefore slot 0) holds THIS
+				// scene instead of whatever the previous test left there.
+				RunMultiFrame();
+
+				std::size_t            BluePixels = 0;
+				std::size_t            MultiLit   = 0;
+				const Maho::FRHITextureHandle MultiTarget =
+					Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+				{
+					std::uint32_t            MultiWidth  = 0;
+					std::uint32_t            MultiHeight = 0;
+					std::vector<std::byte>   MultiPixels;
+					if (MultiTarget.IsValid()
+						&& RHI.ReadbackTexture(MultiTarget, MultiWidth, MultiHeight, MultiPixels,
+							Maho::ERHITextureState::ColorAttachment))
+					{
+						for (std::size_t Index = 0; Index + 3u < MultiPixels.size(); Index += 4u)
+						{
+							const int R = std::to_integer<int>(MultiPixels[Index + 0u]);
+							const int G = std::to_integer<int>(MultiPixels[Index + 1u]);
+							const int B = std::to_integer<int>(MultiPixels[Index + 2u]);
+							if (R > 10 || G > 10 || B > 10)
+							{
+								++MultiLit;
+							}
+							if (B > 40 && B > R * 2 && B > G * 2)
+							{
+								++BluePixels;
+							}
+						}
+					}
+				}
+				std::printf("[P3.4] clusters=%zu lit=%zu blue=%zu\n", MultiAsset.Clusters.size(),
+					MultiLit, BluePixels);
+				Checks.Expect(MultiLit > 100u,
+					"P3.4: the multi-stream NanoMesh really rasterized into the colour target");
+				Checks.Expect(BluePixels > 100u,
+					"P3.4: the BLUE vertex-colour stream reached the pixels through IVertexFactory "
+					"(white material + white tint: nothing else could produce blue)");
+
+				// ── PositionOnly depth view: one stream, no colour attachment, no fragment stage ──
+				Maho::FRHITextureDesc DepthOnlyDesc{};
+				DepthOnlyDesc.Width     = 128;
+				DepthOnlyDesc.Height    = 128;
+				DepthOnlyDesc.MipLevels = 1;
+				DepthOnlyDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+				DepthOnlyDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment
+					| Maho::ERHITextureUsage::Sampled;
+				DepthOnlyDesc.DebugName = "P3.4DepthOnly";
+				const bool bDepthTarget =
+					Render.CreateOrResizeRenderTarget("P3.4DepthOnly", DepthOnlyDesc);
+				Checks.Expect(bDepthTarget,
+					"P3.4: the temporary depth render target for the depth-only view exists");
+
+				Maho::FGPUDrivenViewDesc DepthOnlyView{};
+				DepthOnlyView.ViewProj  = View.ViewProj;
+				DepthOnlyView.CameraPos = View.CameraPos;
+				DepthOnlyView.LightDir  = View.LightDir;
+				for (std::uint32_t Plane = 0; Plane < Maho::KGPUDrivenFrustumPlaneCount; ++Plane)
+				{
+					DepthOnlyView.FrustumPlanes[Plane] = View.FrustumPlanes[Plane];
+				}
+				DepthOnlyView.DepthTargetName = "P3.4DepthOnly";
+				DepthOnlyView.bDepthOnly      = true;
+				// A depth-only view needs NO colour target at all -- that is the point.
+				DepthOnlyView.ColorTargetName = {};
+				Checks.Expect(Driven->SetViews(std::span<const Maho::FGPUDrivenViewDesc>(&DepthOnlyView,
+							1u)) == 1u,
+					"P3.4: the bDepthOnly view is accepted without a colour target");
+
+				const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+				// Three frames, one per ring slot: the readback below samples slot 0's depth image, so
+				// every slot has to have been rendered by THIS pass first (a slot nobody rendered is
+				// still in `UNDEFINED`, and reading it is both wrong and a validation error).
+				RunMultiFrame();
+				RunMultiFrame();
+				RunMultiFrame();
+				const std::uint64_t ValidationAfter = RHI.GetValidationErrorCount();
+				Checks.Expect(ValidationAfter == ValidationBefore,
+					"P3.4: the PositionOnly frame recorded ZERO new validation errors");
+				Checks.Expect(Driven->GetLastFrameStats().DrawCalls > 0u,
+					"P3.4: the depth-only view really issued draws");
+
+				std::vector<std::byte> DepthRgba8;
+				const Maho::FRHITextureHandle DepthOnlyTexture =
+					Render.GetRenderTargetTexture("P3.4DepthOnly", 0);
+				const bool bConverted = HzbProbe != nullptr && DepthOnlyTexture.IsValid()
+					&& HzbProbe->ConvertDepthAndRead(DepthOnlyTexture, 128u, 128u, DepthRgba8);
+				Checks.Expect(bConverted && DepthRgba8.size() == 128u * 128u * 4u,
+					"P3.4: the depth-only target converted into a 128x128 RGBA8 image");
+				if (bConverted && DepthRgba8.size() == 128u * 128u * 4u)
+				{
+					std::size_t BackgroundPixels = 0;
+					std::size_t GeometryPixels   = 0;
+					for (std::size_t Index = 0; Index + 3u < DepthRgba8.size(); Index += 4u)
+					{
+						const int High = std::to_integer<int>(DepthRgba8[Index + 0u]);
+						const int Low  = std::to_integer<int>(DepthRgba8[Index + 1u]);
+						if (High == 255 && Low == 255)
+						{
+							++BackgroundPixels; // the cleared far plane (depth == 1.0)
+						}
+						else
+						{
+							++GeometryPixels;
+						}
+					}
+					Checks.Expect(BackgroundPixels > 0u,
+						"P3.4: the depth-only target was cleared to the far plane");
+					Checks.Expect(GeometryPixels > 100u,
+						"P3.4: the PositionOnly pass WROTE geometry depth (the image is not all 255)");
+				}
+
+				// ── Restore the opaque view + scene, then release the multi-stream asset ─────────
+				// `SetView` + `SetRenderTargets` (NOT `SetViews`) is deliberate: `SetViews` takes the target
+				// names from the descriptors it is handed, and the demo's `View` carries neither, which
+				// would leave view 0 inactive and silently skip every later frame.
+				Driven->SetView(View);
+				Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+				Driven->SetInstances(Culled);
+				Checks.Expect(Driven->GetViewCount() == 1u,
+					"P3.4: the single opaque view was restored (one view, one target pair)");
+				RunMultiFrame();
+				RunMultiFrame();
+				RunMultiFrame();
+				(void)Render.DestroyRenderTarget("P3.4DepthOnly");
+
+				Checks.Expect(Driven->UnregisterNanoMesh(MultiHandle),
+					"P3.4: the multi-stream NanoMesh window was returned");
+				Checks.Expect(Driven->GetPoolVertexCount() == PoolVerticesBeforeMulti,
+					"P3.4: the pool footprint is exactly where it started (zero leak)");
+			}
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// Both device classes must RASTERIZE here. On Vulkan 1.1 the RHI's indirect entry points are

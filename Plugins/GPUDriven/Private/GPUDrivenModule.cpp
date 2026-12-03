@@ -14,6 +14,7 @@
 #include "GPUDrivenInternal.h"
 #include "GPUDrivenShaders.h"
 
+#include <Core/Base/TypeToken.h>
 #include <GPUDriven/Hzb.h>
 #include <Log/ILog.h>
 
@@ -21,6 +22,8 @@
 #include <cmath>
 #include <cstring>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace Maho::GPUDriven
@@ -69,6 +72,46 @@ void ComputeExtent(std::span<const FVec3> Positions, FVec3& OutMin, FVec3& OutEx
 		(std::max)(Maximum.Y - Minimum.Y, 0.0f), (std::max)(Maximum.Z - Minimum.Z, 0.0f) };
 }
 
+/// @brief Assembles the DEFAULT vertex stage for one stream mask (`#version` first, then the defines).
+[[nodiscard]] std::string BuildVertexShaderSource(std::uint32_t StreamMask)
+{
+	std::string Source;
+	Source.reserve(Detail::KVertexShaderHeader.size() + Detail::KVertexShaderBody.size() + 64u);
+	Source.append(Detail::KVertexShaderHeader);
+	if ((StreamMask & KStreamMaskTangent) != 0u)
+	{
+		Source.append("#define GD_VERTEX_TANGENT 1\n");
+	}
+	if ((StreamMask & KStreamMaskColor) != 0u)
+	{
+		Source.append("#define GD_VERTEX_COLOR 1\n");
+	}
+	Source.append(Detail::KVertexShaderBody);
+	return Source;
+}
+
+/// @brief Assembles the fragment stage: the bindless / plain header, then the same stream defines + body.
+[[nodiscard]] std::string BuildFragmentShaderSource(bool bBindless, std::uint32_t StreamMask)
+{
+	std::string Source;
+	Source.reserve(Detail::KFragmentShaderHeaderBindless.size() + Detail::KFragmentShaderBody.size() + 64u);
+	Source.append(bBindless ? Detail::KFragmentShaderHeaderBindless
+							: Detail::KFragmentShaderHeaderPlain);
+	if ((StreamMask & KStreamMaskTangent) != 0u)
+	{
+		// The matching input for the vertex stage's `location = 6` tangent output: the two stages must
+		// declare the same interface for the variant, or the frame's interfaces disagree per stage.
+		Source.append("#define GD_VERTEX_TANGENT 1\n");
+	}
+	if ((StreamMask & KStreamMaskColor) != 0u)
+	{
+		// AFTER `#version` / the `#extension` line (both headers put them first), BEFORE any token.
+		Source.append("#define GD_VERTEX_COLOR 1\n");
+	}
+	Source.append(Detail::KFragmentShaderBody);
+	return Source;
+}
+
 } // namespace
 
 // ----------------------------------------------------------------------------------------------
@@ -101,6 +144,266 @@ void FGPUDrivenDrawFeature::ReleaseResources(IRHI& RHI)
 void FGPUDrivenDrawFeature::SetupPasses(IRDGBuilder& RDG, const FFrameAdvance& Adv)
 {
 	Owner.SetupPassesForFrame(RDG, Adv);
+}
+
+// ----------------------------------------------------------------------------------------------
+// The built-in vertex factory (`IVertexFactory`): the pipeline layout AND the draw state
+// ----------------------------------------------------------------------------------------------
+
+namespace
+{
+
+/// @brief The attribute list `PassType` derives from a geometry, in the factory's binding-slot order.
+///
+/// `true` when every REQUIRED attribute is present; `Tangent` / `Color` are appended only when the
+/// geometry carries them, because a `Default` pass must keep working on a 3-stream pool (the depth-only
+/// and pre-Part-B shapes) while using all five streams the moment they exist.
+[[nodiscard]] bool CollectFactoryAttributes(const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType, std::array<EVertexAttributeType, 5>& OutTypes,
+	std::size_t& OutCount) noexcept
+{
+	OutCount = 0;
+	const auto Required = [&](EVertexAttributeType Type) -> bool
+	{
+		if (Geometry.FindElement(Type) == nullptr)
+		{
+			return false;
+		}
+		OutTypes[OutCount++] = Type;
+		return true;
+	};
+
+	if (!Required(EVertexAttributeType::Position))
+	{
+		return false;
+	}
+	if (PassType == EVertexFactoryPassType::PositionOnly)
+	{
+		return true;
+	}
+	if (!Required(EVertexAttributeType::Normal) || !Required(EVertexAttributeType::UV0))
+	{
+		return false;
+	}
+	// OPTIONAL extension streams: present only after a registration carried them.
+	if (Geometry.FindElement(EVertexAttributeType::Tangent) != nullptr)
+	{
+		OutTypes[OutCount++] = EVertexAttributeType::Tangent;
+	}
+	if (Geometry.FindElement(EVertexAttributeType::Color) != nullptr)
+	{
+		OutTypes[OutCount++] = EVertexAttributeType::Color;
+	}
+	return true;
+}
+
+} // namespace
+
+std::size_t FGPUDrivenVertexFactory::CollectAttributes(const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType, std::span<EVertexAttributeType> OutAttributes) noexcept
+{
+	std::array<EVertexAttributeType, 5> Types{};
+	std::size_t                         Count = 0;
+	if (!CollectFactoryAttributes(Geometry, PassType, Types, Count))
+	{
+		return 0;
+	}
+	if (OutAttributes.size() < Count)
+	{
+		return 0;
+	}
+	for (std::size_t Index = 0; Index < Count; ++Index)
+	{
+		OutAttributes[Index] = Types[Index];
+	}
+	return Count;
+}
+
+const void* FGPUDrivenVertexFactory::GetTypeId() const noexcept
+{
+	// The process-unique token of THIS type: the draw-PSO cache keys on it, so a project factory and the
+	// built-in one can never collide even when both produce a 3-binding layout.
+	return TypeToken<FGPUDrivenVertexFactory>();
+}
+
+std::string_view FGPUDrivenVertexFactory::GetName() const noexcept
+{
+	return "GPUDriven.BuiltinVertexFactory";
+}
+
+bool FGPUDrivenVertexFactory::SupportsGeometry(const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType) const noexcept
+{
+	std::array<EVertexAttributeType, 5> Types{};
+	std::size_t                         Count = 0;
+	if (!CollectFactoryAttributes(Geometry, PassType, Types, Count) || Count == 0)
+	{
+		return false;
+	}
+	if (!Geometry.IndexBuffer.IsValid())
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < Count; ++Index)
+	{
+		const FVertexStreamElement* const Element = Geometry.FindElement(Types[Index]);
+		if (Element == nullptr || Element->StreamIndex >= Geometry.StreamCount)
+		{
+			return false;
+		}
+		if (!Geometry.Streams[Element->StreamIndex].IsValid())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool FGPUDrivenVertexFactory::BuildInputLayout(const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType, FVertexInputLayout& OutLayout) const
+{
+	OutLayout.Bindings.clear();
+	OutLayout.Attributes.clear();
+
+	std::array<EVertexAttributeType, 5> Types{};
+	std::size_t                         Count = 0;
+	if (!CollectFactoryAttributes(Geometry, PassType, Types, Count) || Count == 0)
+	{
+		return false;
+	}
+
+	for (std::size_t Index = 0; Index < Count; ++Index)
+	{
+		const EVertexAttributeType          Type    = Types[Index];
+		const FVertexStreamElement* const   Element = Geometry.FindElement(Type);
+		if (Element == nullptr || Element->StreamIndex >= Geometry.StreamCount)
+		{
+			OutLayout.Bindings.clear();
+			OutLayout.Attributes.clear();
+			return false;
+		}
+		const FVertexStream& Stream = Geometry.Streams[Element->StreamIndex];
+		if (!Stream.IsValid())
+		{
+			OutLayout.Bindings.clear();
+			OutLayout.Attributes.clear();
+			return false;
+		}
+
+		// COMPACT slot == the attribute's index in this list. The pipeline state and the draw state derive
+		// it from the same walk, so slot N of the PSO and slot N of `BindStreams` are the same stream.
+		const std::uint32_t Binding = static_cast<std::uint32_t>(Index);
+		OutLayout.Bindings.push_back(FRHIVertexBinding{ Binding, Stream.Stride, Stream.bPerInstance });
+		OutLayout.Attributes.push_back(FRHIVertexAttribute{
+			GetVertexAttributeLocation(Type), Binding, Element->Format, Element->Offset });
+	}
+	return true;
+}
+
+bool FGPUDrivenVertexFactory::BindStreams(IRHICommandList& Commands, const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType) const
+{
+	std::array<EVertexAttributeType, 5> Types{};
+	std::size_t                         Count = 0;
+	if (!CollectFactoryAttributes(Geometry, PassType, Types, Count) || Count == 0
+		|| !Geometry.IndexBuffer.IsValid())
+	{
+		return false;
+	}
+
+	// Validate the WHOLE list before binding anything: a half-bound draw would be a pipeline/layout
+	// mismatch whose validation error points at the draw instead of at the geometry that caused it.
+	for (std::size_t Index = 0; Index < Count; ++Index)
+	{
+		const FVertexStreamElement* const Element = Geometry.FindElement(Types[Index]);
+		if (Element == nullptr || Element->StreamIndex >= Geometry.StreamCount
+			|| !Geometry.Streams[Element->StreamIndex].IsValid())
+		{
+			return false;
+		}
+	}
+
+	for (std::size_t Index = 0; Index < Count; ++Index)
+	{
+		const FVertexStreamElement* const Element = Geometry.FindElement(Types[Index]);
+		const FVertexStream&              Stream  = Geometry.Streams[Element->StreamIndex];
+		Commands.BindVertexBuffer(static_cast<std::uint32_t>(Index), Stream.Buffer, Stream.Offset);
+	}
+	Commands.BindIndexBuffer(Geometry.IndexBuffer, 0, Geometry.bIndex32);
+	return true;
+}
+
+// ----------------------------------------------------------------------------------------------
+// The pool geometry snapshot + the factory selection
+// ----------------------------------------------------------------------------------------------
+
+FMeshGeometry FGPUDrivenModule::BuildPoolGeometry() const noexcept
+{
+	FMeshGeometry Geometry{};
+	Geometry.IndexBuffer = IndexBuffer;
+	Geometry.IndexCount  = static_cast<std::uint32_t>(IndexAllocator.GetAllocatedElements());
+	Geometry.VertexCount = static_cast<std::uint32_t>(VertexAllocator.GetAllocatedElements());
+	Geometry.bIndex32    = true;
+
+	const auto Append = [&Geometry](EVertexAttributeType Type, FRHIBufferHandle Buffer,
+							std::uint32_t Stride, ERHIVertexFormat Format) noexcept
+	{
+		if (!Buffer.IsValid() || Geometry.StreamCount >= FMeshGeometry::KMaxStreams
+			|| Geometry.ElementCount >= FMeshGeometry::KMaxElements)
+		{
+			return;
+		}
+		const std::uint32_t StreamIndex = Geometry.StreamCount;
+		Geometry.Streams[StreamIndex]   = FVertexStream{ Buffer, 0, Stride, false };
+		Geometry.Elements[Geometry.ElementCount] = FVertexStreamElement{ Type, StreamIndex, Format, 0 };
+		++Geometry.StreamCount;
+		++Geometry.ElementCount;
+	};
+
+	// The three mandatory streams: their strides are the QUANTIZED sizes (`IGPUDriven.h`'s codecs), never
+	// the `Float3 / Float3 / Float2` sizes `GetVertexAttributeByteSize` reports -- the geometry carries what
+	// the GPU really holds, which is exactly why the layout is DATA and not a hard-coded struct.
+	Append(EVertexAttributeType::Position, PositionBuffer,
+		static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedPosition)), ERHIVertexFormat::UNorm16x4);
+	Append(EVertexAttributeType::Normal, NormalBuffer,
+		static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedNormal)), ERHIVertexFormat::SNorm16x2);
+	Append(EVertexAttributeType::UV0, UVBuffer, static_cast<std::uint32_t>(sizeof(std::uint32_t)),
+		ERHIVertexFormat::UNorm16x2);
+
+	// The optional pair, only while the lazy policy has actually created them. A pool that never saw a
+	// tangent / colour therefore reports 3 streams -- and allocated / uploaded nothing for the other two.
+	if (bTangentStreamActive)
+	{
+		Append(EVertexAttributeType::Tangent, TangentBuffer, static_cast<std::uint32_t>(sizeof(FVec4)),
+			ERHIVertexFormat::Float4);
+	}
+	if (bColorStreamActive)
+	{
+		Append(EVertexAttributeType::Color, ColorBuffer, static_cast<std::uint32_t>(sizeof(FVec4)),
+			ERHIVertexFormat::Float4);
+	}
+	return Geometry;
+}
+
+FMeshGeometry FGPUDrivenModule::GetPoolGeometry() const noexcept
+{
+	return BuildPoolGeometry();
+}
+
+const IVertexFactory* FGPUDrivenModule::GetActiveVertexFactory() const noexcept
+{
+	return (CustomVertexFactory != nullptr) ? CustomVertexFactory
+											: static_cast<const IVertexFactory*>(&BuiltinVertexFactory);
+}
+
+void FGPUDrivenModule::SetVertexFactory(const IVertexFactory* CustomFactory)
+{
+	CustomVertexFactory = CustomFactory;
+	// The PSO cache is keyed by the factory's type token, so the entries of the previous policy stay valid
+	// for it and a switch back is a cache hit instead of a recompile. Nothing is destroyed here: the
+	// renderer owns the PSOs.
+	MAHO_LOG_INFO("GPUDriven", "active vertex factory: '{}'",
+		GetActiveVertexFactory()->GetName());
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -180,6 +483,23 @@ bool FGPUDrivenModule::Startup(FModuleContext& Context)
 	}
 	bInstalled = true;
 
+	// The pool-geometry / vertex-factory surface. A separate service because it names `<Render/VertexFactory.h>`
+	// while `IGPUDrivenService` stays GPU-type free; the failed branch unregisters everything this call did.
+	if (!Context.Services.Register<IGPUDrivenVertexFactoryAccess>(
+			static_cast<IGPUDrivenVertexFactoryAccess*>(this)))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenVertexFactoryAccess slot was already taken");
+		bInstalled = false;
+		(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+			static_cast<IGPUDrivenMaterialRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
+			static_cast<IGPUDrivenStageRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
+		(void)RenderService->UnregisterFeature(&Feature);
+		return false;
+	}
+
 	MAHO_LOG_INFO("GPUDriven", "installed: Scene3D draw feature + service + stage registry (features={})",
 		RenderService->GetFeatureCount());
 	return true;
@@ -202,7 +522,13 @@ void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 	Hooks = FGPUDrivenHookTable{};
 	bInstalled = false;
 
+	// The factory pointer is the CALLER's object: clearing it here means a later reload never walks a
+	// vtable that belonged to the module the host just unloaded.
+	SetVertexFactory(nullptr);
+
 	(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+	(void)Context.Services.Unregister<IGPUDrivenVertexFactoryAccess>(
+		static_cast<IGPUDrivenVertexFactoryAccess*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
 		static_cast<IGPUDrivenMaterialRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
@@ -483,6 +809,19 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 		}
 		*Buffer = {};
 	}
+	// The OPTIONAL extension streams: destroyed only when they were ever created, and the flags reset so a
+	// later `Initialize` starts from the documented zero-byte lazy state instead of believing the (now
+	// destroyed) tangent buffer still exists.
+	for (FRHIBufferHandle* Buffer : { &TangentBuffer, &ColorBuffer })
+	{
+		if (Buffer->IsValid())
+		{
+			InRHI.DestroyBuffer(*Buffer);
+		}
+		*Buffer = {};
+	}
+	bTangentStreamActive = false;
+	bColorStreamActive   = false;
 	for (FRHIBufferHandle& Buffer : SceneBuffers)
 	{
 		if (Buffer.IsValid())
@@ -569,6 +908,8 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	PoolPositions.clear();
 	PoolNormals.clear();
 	PoolUV0.clear();
+	PoolTangents.clear();
+	PoolColors.clear();
 	PoolIndices.clear();
 	Ranges.clear();
 	InstanceTable.clear();
@@ -638,6 +979,8 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	FRHIBufferHandle NewNormal{};
 	FRHIBufferHandle NewUV{};
 	FRHIBufferHandle NewIndex{};
+	FRHIBufferHandle NewTangent{};
+	FRHIBufferHandle NewColor{};
 
 	// ONE descriptor per stream: reusing the position descriptor for the normal stream is how the pool used
 	// to allocate 8 B per normal (the QUANTIZED normal is 4 B), i.e. exactly twice the video memory it
@@ -674,12 +1017,36 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 		Desc.DebugName = "GPUDriven.PoolIndex";
 		NewIndex = RHI->CreateBuffer(Desc);
 	}
+	// The OPTIONAL streams keep their lazy contract across a grow: a pool that never enabled them still
+	// creates nothing here (and P1.2's exact byte count stays untouched). Once enabled, the new buffers are
+	// re-filled by the whole-pool upload the growth path performs immediately after this function.
+	if (bTangentStreamActive)
+	{
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec4);
+		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
+			| ERHIBufferUsage::Storage;
+		Desc.DebugName = "GPUDriven.PoolTangent";
+		NewTangent = RHI->CreateBuffer(Desc);
+	}
+	if (bColorStreamActive)
+	{
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec4);
+		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
+			| ERHIBufferUsage::Storage;
+		Desc.DebugName = "GPUDriven.PoolColor";
+		NewColor = RHI->CreateBuffer(Desc);
+	}
 
-	if (!NewPosition.IsValid() || !NewNormal.IsValid() || !NewUV.IsValid() || !NewIndex.IsValid())
+	if (!NewPosition.IsValid() || !NewNormal.IsValid() || !NewUV.IsValid() || !NewIndex.IsValid()
+		|| (bTangentStreamActive && !NewTangent.IsValid())
+		|| (bColorStreamActive && !NewColor.IsValid()))
 	{
 		MAHO_LOG_ERROR("GPUDriven", "pool growth failed: {} vertices / {} indices", NewVertexCapacity,
 			NewIndexCapacity);
-		for (FRHIBufferHandle* Buffer : { &NewPosition, &NewNormal, &NewUV, &NewIndex })
+		for (FRHIBufferHandle* Buffer :
+			{ &NewPosition, &NewNormal, &NewUV, &NewIndex, &NewTangent, &NewColor })
 		{
 			if (Buffer->IsValid())
 			{
@@ -689,7 +1056,8 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 		return false;
 	}
 
-	for (FRHIBufferHandle* Buffer : { &PositionBuffer, &NormalBuffer, &UVBuffer, &IndexBuffer })
+	for (FRHIBufferHandle* Buffer :
+		{ &PositionBuffer, &NormalBuffer, &UVBuffer, &IndexBuffer, &TangentBuffer, &ColorBuffer })
 	{
 		if (Buffer->IsValid())
 		{
@@ -700,6 +1068,8 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	NormalBuffer   = NewNormal;
 	UVBuffer       = NewUV;
 	IndexBuffer    = NewIndex;
+	TangentBuffer  = NewTangent;
+	ColorBuffer    = NewColor;
 	VertexCapacity = NewVertexCapacity;
 	IndexCapacity  = NewIndexCapacity;
 
@@ -712,6 +1082,16 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	PoolNormals.resize(VertexCapacity);
 	PoolUV0.resize(VertexCapacity);
 	PoolIndices.resize(IndexCapacity);
+	// A grown extension stream must be neutral (not value-initialised garbage) for every vertex that was
+	// already resident: the growth path re-uploads the whole stream right after this function.
+	if (bTangentStreamActive)
+	{
+		PoolTangents.resize(VertexCapacity, KDefaultTangent);
+	}
+	if (bColorStreamActive)
+	{
+		PoolColors.resize(VertexCapacity, KDefaultColor);
+	}
 	return true;
 }
 
@@ -744,8 +1124,19 @@ bool FGPUDrivenModule::UploadPool()
 		return bOk;
 	};
 
-	if (!Upload(PositionBuffer, PoolPositions) || !Upload(NormalBuffer, PoolNormals)
-		|| !Upload(UVBuffer, PoolUV0) || !Upload(IndexBuffer, PoolIndices))
+	bool bUploaded = Upload(PositionBuffer, PoolPositions) && Upload(NormalBuffer, PoolNormals)
+		&& Upload(UVBuffer, PoolUV0) && Upload(IndexBuffer, PoolIndices);
+	// Only an ENABLED extension stream is pushed: an empty `PoolTangents` (the lazy default) uploads
+	// nothing at all, so enabling them later never re-charges a pool that does not use them.
+	if (bUploaded && bTangentStreamActive)
+	{
+		bUploaded = Upload(TangentBuffer, PoolTangents);
+	}
+	if (bUploaded && bColorStreamActive)
+	{
+		bUploaded = Upload(ColorBuffer, PoolColors);
+	}
+	if (!bUploaded)
 	{
 		MAHO_LOG_ERROR("GPUDriven", "pool upload failed ({} vertices / {} indices)",
 			PoolPositions.size(), PoolIndices.size());
@@ -779,10 +1170,23 @@ bool FGPUDrivenModule::UploadPoolWindow(std::size_t VertexOffset, std::size_t Ve
 		return bOk;
 	};
 
-	return UploadWindow(PositionBuffer, PoolPositions, VertexOffset, VertexCount)
+	bool bUploaded = UploadWindow(PositionBuffer, PoolPositions, VertexOffset, VertexCount)
 		&& UploadWindow(NormalBuffer, PoolNormals, VertexOffset, VertexCount)
 		&& UploadWindow(UVBuffer, PoolUV0, VertexOffset, VertexCount)
 		&& UploadWindow(IndexBuffer, PoolIndices, IndexOffset, IndexCount);
+
+	// A window of an ENABLED extension stream is always written -- with the mesh's own values when it
+	// carried the stream, and with the neutral default when it did not. Skipping the second case would
+	// leave the newly allocated window holding whatever the previous mesh left there.
+	if (bUploaded && bTangentStreamActive && PoolTangents.size() >= VertexOffset + VertexCount)
+	{
+		bUploaded = UploadWindow(TangentBuffer, PoolTangents, VertexOffset, VertexCount);
+	}
+	if (bUploaded && bColorStreamActive && PoolColors.size() >= VertexOffset + VertexCount)
+	{
+		bUploaded = UploadWindow(ColorBuffer, PoolColors, VertexOffset, VertexCount);
+	}
+	return bUploaded;
 }
 
 bool FGPUDrivenModule::AcquirePoolWindow(std::size_t VertexCount, std::size_t IndexCount,
@@ -834,6 +1238,84 @@ bool FGPUDrivenModule::AcquirePoolWindow(std::size_t VertexCount, std::size_t In
 		}
 		OutVertexBase = 0;
 		OutIndexBase  = 0;
+		return false;
+	}
+	return true;
+}
+
+// ---- The OPTIONAL multi-stream extension (Tangent / Color), lazily materialized -----------------
+
+bool FGPUDrivenModule::EnableExtensionStreams(bool bTangent, bool bColor)
+{
+	if (RHI == nullptr)
+	{
+		return false;
+	}
+	const bool bNeedTangent = bTangent && !bTangentStreamActive;
+	const bool bNeedColor   = bColor && !bColorStreamActive;
+	if (!bNeedTangent && !bNeedColor)
+	{
+		return true;
+	}
+	// The caller has already acquired its window, so the pool (and therefore the stream length every live
+	// vertex needs a default for) exists by now. A zero capacity here means the call came out of order.
+	if (VertexCapacity == 0)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "extension stream requested before the pool had a capacity");
+		return false;
+	}
+
+	// Both streams are `Float4` (16 B/vertex) with a NEUTRAL default: white for the colour (the
+	// multiplicative identity of the shading term) and `{1,0,0,1}` for the tangent (a usable basis whose
+	// handedness is +1, never a degenerate 0). Back-filling every RESIDENT vertex is what makes "enable
+	// the stream" invisible to a mesh registered before it existed.
+	const auto Enable = [this](const char* DebugName, std::vector<FVec4>& Mirror, FRHIBufferHandle& Buffer,
+							bool& bActive, const FVec4& Default) -> bool
+	{
+		const std::uint64_t Bytes = static_cast<std::uint64_t>(VertexCapacity) * sizeof(FVec4);
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = Bytes;
+		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
+			| ERHIBufferUsage::Storage;
+		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+		Desc.DebugName = DebugName;
+		const FRHIBufferHandle Created = RHI->CreateBuffer(Desc);
+		if (!Created.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the '{}' pool stream could not be created", DebugName);
+			return false;
+		}
+
+		Mirror.assign(VertexCapacity, Default);
+		const bool bUploaded = RHI->UploadBuffer(Created,
+			std::as_bytes(std::span<const FVec4>(Mirror.data(), Mirror.size())));
+		if (!bUploaded)
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the '{}' pool stream could not be back-filled", DebugName);
+			RHI->DestroyBuffer(Created);
+			Mirror.clear();
+			return false;
+		}
+		UploadedBytesTotal += Bytes;
+
+		if (Buffer.IsValid())
+		{
+			RHI->DestroyBuffer(Buffer);
+		}
+		Buffer  = Created;
+		bActive = true;
+		return true;
+	};
+
+	if (bNeedTangent
+		&& !Enable("GPUDriven.PoolTangent", PoolTangents, TangentBuffer, bTangentStreamActive,
+			KDefaultTangent))
+	{
+		return false;
+	}
+	if (bNeedColor
+		&& !Enable("GPUDriven.PoolColor", PoolColors, ColorBuffer, bColorStreamActive, KDefaultColor))
+	{
 		return false;
 	}
 	return true;
@@ -927,7 +1409,9 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 		return KGPUDrivenInvalidMeshId;
 	}
 	if (Desc.Positions.empty() || Desc.Indices.empty() || (Desc.Indices.size() % 3u) != 0u
-		|| Desc.Normals.size() != Desc.Positions.size() || Desc.UV0.size() != Desc.Positions.size())
+		|| Desc.Normals.size() != Desc.Positions.size() || Desc.UV0.size() != Desc.Positions.size()
+		|| (!Desc.Tangents.empty() && Desc.Tangents.size() != Desc.Positions.size())
+		|| (!Desc.Colors.empty() && Desc.Colors.size() != Desc.Positions.size()))
 	{
 		MAHO_LOG_WARN("GPUDriven", "RegisterMesh rejected a degenerate descriptor ('{}')",
 			Desc.DebugName);
@@ -966,6 +1450,16 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	}
 
 	// The CPU mirror is the pool's capacity, so a window can be written in place.
+	//
+	// The OPTIONAL streams are enabled FIRST (they resize their mirrors to the pool's capacity and
+	// back-fill every resident vertex with the neutral default), so the per-vertex writes below can
+	// address `VertexBase + Index` in all five mirrors without a second resize.
+	if (!EnableExtensionStreams(!Desc.Tangents.empty(), !Desc.Colors.empty()))
+	{
+		VertexAllocator.Free(VertexBase, VertexCount);
+		IndexAllocator.Free(FirstIndex, IndexCount);
+		return KGPUDrivenInvalidMeshId;
+	}
 	PoolPositions.resize(VertexCapacity);
 	PoolNormals.resize(VertexCapacity);
 	PoolUV0.resize(VertexCapacity);
@@ -980,6 +1474,15 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 		PoolPositions[VertexBase + Index] = QuantizePosition(Desc.Positions[Index], MeshMin, MeshExtent);
 		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(Desc.Normals[Index]);
 		PoolUV0[VertexBase + Index]       = PackUV(Desc.UV0[Index]);
+		if (bTangentStreamActive)
+		{
+			PoolTangents[VertexBase + Index] = Desc.Tangents.empty() ? KDefaultTangent
+																	: Desc.Tangents[Index];
+		}
+		if (bColorStreamActive)
+		{
+			PoolColors[VertexBase + Index] = Desc.Colors.empty() ? KDefaultColor : Desc.Colors[Index];
+		}
 	}
 	std::copy(Desc.Indices.begin(), Desc.Indices.end(), PoolIndices.begin() + static_cast<std::ptrdiff_t>(FirstIndex));
 
@@ -1072,6 +1575,14 @@ void FGPUDrivenModule::ClearMeshes()
 	PoolNormals.assign(VertexCapacity, FGPUDrivenQuantizedNormal{});
 	PoolUV0.assign(VertexCapacity, 0u);
 	PoolIndices.assign(IndexCapacity, 0u);
+	if (bTangentStreamActive)
+	{
+		PoolTangents.assign(VertexCapacity, KDefaultTangent);
+	}
+	if (bColorStreamActive)
+	{
+		PoolColors.assign(VertexCapacity, KDefaultColor);
+	}
 	// Re-seed the allocators with the capacity they already own, so the retained buffers stay usable.
 	VertexAllocator.GrowTo(VertexCapacity);
 	IndexAllocator.GrowTo(IndexCapacity);
@@ -1147,6 +1658,36 @@ FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterNanoMesh(const FNanoMeshAsset
 	}
 
 	// The CPU mirror is the pool's capacity, so the window can be written in place.
+	//
+	// MULTI-STREAM (P3.4): the optional `Tangent` / `Color` streams come straight out of the NanoMesh
+	// asset's generic attribute table, so `NanoMesh -> MegaPool -> IVertexFactory -> shader` is one path
+	// with no hand-written conversion. A stream that is present but not exactly 4 floats wide (a colour
+	// stored as RGB, a custom layout) is treated as ABSENT instead of being misread as something else.
+	const FNanoAttributeStream* const TangentStream = Asset.FindAttribute(ENanoAttributeType::Tangent);
+	const FNanoAttributeStream* const ColorStream   = Asset.FindAttribute(ENanoAttributeType::Color);
+	const bool bHasTangents = TangentStream != nullptr && TangentStream->ComponentCount == 4u
+		&& TangentStream->Data.size() == VertexCount * 4u;
+	const bool bHasColors = ColorStream != nullptr && ColorStream->ComponentCount == 4u
+		&& ColorStream->Data.size() == VertexCount * 4u;
+	if (TangentStream != nullptr && !bHasTangents)
+	{
+		MAHO_LOG_WARN("GPUDriven",
+			"RegisterNanoMesh: the Tangent stream is not a 4-component / vertex-count array; using the "
+			"neutral default");
+	}
+	if (ColorStream != nullptr && !bHasColors)
+	{
+		MAHO_LOG_WARN("GPUDriven",
+			"RegisterNanoMesh: the Color stream is not a 4-component / vertex-count array; using the "
+			"neutral default");
+	}
+	if (!EnableExtensionStreams(bHasTangents, bHasColors))
+	{
+		VertexAllocator.Free(VertexBase, VertexCount);
+		IndexAllocator.Free(IndexBase, IndexCount);
+		return Handle;
+	}
+
 	PoolPositions.resize(VertexCapacity);
 	PoolNormals.resize(VertexCapacity);
 	PoolUV0.resize(VertexCapacity);
@@ -1166,6 +1707,30 @@ FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterNanoMesh(const FNanoMeshAsset
 		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(
 			bHasNormals ? Asset.Normals[Index] : FallbackNormal);
 		PoolUV0[VertexBase + Index]       = PackUV(bHasUV0 ? Asset.UV0[Index] : FVec2{});
+		if (bTangentStreamActive)
+		{
+			if (bHasTangents)
+			{
+				const float* const Source = TangentStream->Data.data() + Index * 4u;
+				PoolTangents[VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
+			}
+			else
+			{
+				PoolTangents[VertexBase + Index] = KDefaultTangent;
+			}
+		}
+		if (bColorStreamActive)
+		{
+			if (bHasColors)
+			{
+				const float* const Source = ColorStream->Data.data() + Index * 4u;
+				PoolColors[VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
+			}
+			else
+			{
+				PoolColors[VertexBase + Index] = KDefaultColor;
+			}
+		}
 	}
 	std::copy(Asset.Indices.begin(), Asset.Indices.end(),
 		PoolIndices.begin() + static_cast<std::ptrdiff_t>(IndexBase));
@@ -1659,11 +2224,18 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 	FRDGTextureHandle Depth, FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph,
 	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Dependency,
 	const FGPUDrivenDrawPush& DrawPush, const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent,
-	bool bClear, std::string_view Name)
+	bool bClear, std::string_view Name, FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry,
+	EVertexFactoryPassType PassType, const IVertexFactory* Factory, bool bDepthOnly)
 {
+	// `Geometry` / `Factory` / `Pipeline` are captured BY VALUE: the pool may grow between setup and
+	// execution, and a frame must draw with the layout its PSO was compiled for. The factory is a raw
+	// pointer by `IVertexFactory`'s own contract (the module-level pointer is what `SetVertexFactory`
+	// swaps), so capturing the pointer keeps the policy alive for exactly as long as the contract says.
+	const IVertexFactory* const FactoryPtr = Factory;
 	return Rdg.AddPass(Name,
 		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, ViewBlock,
-			Extent, bClear](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly](
+			IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
 			if (Dependency.IsValid())
 			{
@@ -1673,24 +2245,29 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
 			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
-			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
+			if (!bDepthOnly)
+			{
+				Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
+			}
+			// A depth-only pass still needs a depth target: it is the ONLY attachment it owns.
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
 			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, ViewBlock,
-					   Extent, bClear](const FRDGPassContext& Context)
+					   Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly](
+					   const FRDGPassContext& Context)
 			{
 				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
 				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
 				const FRHIBufferHandle CountBuffer    = Context.GetRHIBuffer(Count);
 				if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
-					|| !DrawPipeline.IsValid())
+					|| !Pipeline.IsValid() || FactoryPtr == nullptr)
 				{
 					return;
 				}
 
 				IRHICommandList& List = Context.CommandList;
 				FRHIRenderingColorAttachment ColorAttachment{};
-				ColorAttachment.Texture    = Context.GetRHITexture(Color);
+				ColorAttachment.Texture    = bDepthOnly ? FRHITextureHandle{} : Context.GetRHITexture(Color);
 				ColorAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
 				ColorAttachment.StoreOp    = ERHIStoreOp::Store;
 				ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
@@ -1702,23 +2279,32 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 				DepthAttachment.ClearDepth = 1.0f;
 
 				FRHIRenderingInfo Info{};
-				Info.RenderArea       = Extent;
-				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				Info.RenderArea = Extent;
+				// ZERO colour attachments for a depth-only pass: the pipeline was created with
+				// `ColorFormat == Unknown`, and an attachment array of one against that is a validation
+				// error on Desktop / a render-pass mismatch on Mobile.
+				Info.ColorAttachments = bDepthOnly
+					? std::span<const FRHIRenderingColorAttachment>{}
+					: std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
 				Info.DepthAttachment  = &DepthAttachment;
 				List.BeginRendering(Info);
 				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
 					static_cast<float>(Extent.Height));
 				List.SetScissor(0, 0, Extent.Width, Extent.Height);
 
-				List.BindPipeline(DrawPipeline);
+				List.BindPipeline(Pipeline);
 				List.BindStorageBuffer(0, InstanceBuffer);
 				List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
 				List.BindStorageBuffer(2, MaterialBuffer);
-				List.BindVertexBuffer(0, PositionBuffer, 0);
-				List.BindVertexBuffer(1, NormalBuffer, 0);
-				List.BindVertexBuffer(2, UVBuffer, 0);
-				List.BindIndexBuffer(IndexBuffer, 0, true);
-				List.PushConstants(DrawPipeline, 0, KDrawPushBytes, &DrawPush);
+				// THE vertex streams + the index buffer come from the FACTORY, not from three hard-coded
+				// `BindVertexBuffer` calls: the SAME geometry binds one stream for `PositionOnly` and five
+				// for `Default`, and the slots are the compact ones the PSO's layout declared.
+				if (!FactoryPtr->BindStreams(List, Geometry, PassType))
+				{
+					List.EndRendering();
+					return;
+				}
+				List.PushConstants(Pipeline, 0, KDrawPushBytes, &DrawPush);
 				// ONE multi-draw per bucket (P2.2): the cull pass already compacted each render state into
 				// its own window of `CommandBuffer`, so the CPU issues a FIXED number of calls.
 				constexpr std::uint32_t KBucketStride =
@@ -2200,6 +2786,7 @@ void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
 	}
 	Target.LightDir  = InView.LightDir;
 	Target.CameraPos = InView.CameraPos;
+	Target.bDepthOnly = InView.bDepthOnly;
 	if (!InView.ColorTargetName.empty())
 	{
 		Target.ColorTargetName.assign(InView.ColorTargetName);
@@ -2208,7 +2795,10 @@ void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
 	{
 		Target.DepthTargetName.assign(InView.DepthTargetName);
 	}
-	Target.bActive = true;
+	Target.bDepthOnly = InView.bDepthOnly;
+	// A depth-only view needs a DEPTH target and nothing else: its colour attachment does not exist, so
+	// requiring a colour target name here would silently deactivate it.
+	Target.bActive = Target.bDepthOnly ? !Target.DepthTargetName.empty() : true;
 	ViewCount      = (std::max)(ViewCount, 1u);
 }
 
@@ -2230,7 +2820,10 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 		Target.CameraPos = Source.CameraPos;
 		Target.ColorTargetName.assign(Source.ColorTargetName);
 		Target.DepthTargetName.assign(Source.DepthTargetName);
-		Target.bActive = !Target.ColorTargetName.empty() && !Target.DepthTargetName.empty();
+		Target.bDepthOnly = Source.bDepthOnly;
+		// A `PositionOnly` view owns no colour target: its liveness is the depth target alone.
+		Target.bActive = !Target.DepthTargetName.empty()
+			&& (Target.bDepthOnly || !Target.ColorTargetName.empty());
 
 		// Each view owns one counter per ring slot; they are created here because the view set is
 		// configured AFTER `Initialize` (which only knows view 0).
@@ -2276,7 +2869,8 @@ void FGPUDrivenModule::SetRenderTargets(std::string_view ColorTargetNameIn,
 {
 	Views[0].ColorTargetName.assign(ColorTargetNameIn);
 	Views[0].DepthTargetName.assign(DepthTargetNameIn);
-	Views[0].bActive = !Views[0].ColorTargetName.empty() && !Views[0].DepthTargetName.empty();
+	Views[0].bActive = !Views[0].DepthTargetName.empty()
+		&& (Views[0].bDepthOnly || !Views[0].ColorTargetName.empty());
 	ViewCount        = (std::max)(ViewCount, 1u);
 }
 
@@ -2427,22 +3021,10 @@ bool FGPUDrivenModule::CreatePipelines()
 		return false;
 	}
 
-	// The fragment stage is assembled from a header + the shared body: the bindless variant needs
-	// `#extension` / a sampler array, and `#version 450` MUST stay the first token of the source. Building
-	// the header as its own literal is what makes that a structural guarantee instead of a convention.
-	std::string FragmentSource;
-	FragmentSource.reserve(Detail::KFragmentShaderHeaderBindless.size()
-		+ Detail::KFragmentShaderBody.size());
-	FragmentSource.append(bBindlessMaterials ? Detail::KFragmentShaderHeaderBindless
-											 : Detail::KFragmentShaderHeaderPlain);
-	FragmentSource.append(Detail::KFragmentShaderBody);
-
-	if (!Render->CompileGlslStageToSpirv(Detail::KVertexShader, EShaderStageType::Vertex, VertexSpirv)
-		|| !Render->CompileGlslStageToSpirv(FragmentSource, EShaderStageType::Fragment, FragmentSpirv))
-	{
-		MAHO_LOG_ERROR("GPUDriven", "the draw stages failed to compile");
-		return false;
-	}
+	// The DRAW stages are NOT compiled here: their source depends on the pass type and on which optional
+	// streams the geometry carries (`GD_VERTEX_TANGENT` / `GD_VERTEX_COLOR`), so they are compiled per
+	// `(PassType, StreamMask)` variant inside `EnsureDrawPipeline` -- the only place that knows which
+	// variant the frame is about to use.
 
 	// The scatter kernel that folds this frame's changed rows into the resident scene (P1.1).
 	if (!Render->CompileGlslStageToSpirv(Detail::KScatterShader, EShaderStageType::Compute, ScatterSpirv))
@@ -2464,67 +3046,129 @@ bool FGPUDrivenModule::CreatePipelines()
 
 	bPipelinesReady = true;
 	MAHO_LOG_INFO("GPUDriven",
-		"cull + scatter kernels + draw stages compiled ({} / {} / {} SPIR-V words)", CullSpirv.size(),
-		ScatterSpirv.size(), VertexSpirv.size() + FragmentSpirv.size());
+		"cull + scatter kernels compiled ({} / {} SPIR-V words); draw variants are built lazily",
+		CullSpirv.size(), ScatterSpirv.size());
 	return true;
 }
 
-bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat DepthFormat)
+FRHIPipelineHandle FGPUDrivenModule::FindDrawPipeline(ERHIFormat ColorFormat,
+	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask) const noexcept
 {
-	if (DrawPipeline.IsValid() && ColorFormat == DrawColorFormat && DepthFormat == DrawDepthFormat)
+	const IVertexFactory* const Factory = GetActiveVertexFactory();
+	const FDrawPipelineKey      Key{ ColorFormat, DepthFormat, PassType, StreamMask,
+		(Factory != nullptr) ? Factory->GetTypeId() : nullptr };
+	for (const FDrawPipelineEntry& Entry : DrawPipelines)
 	{
-		return true;
+		if (Entry.Key == Key)
+		{
+			return Entry.Pipeline;
+		}
 	}
-	if (Render == nullptr)
+	return {};
+}
+
+bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFormat ColorFormat,
+	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask)
+{
+	if (Render == nullptr || RHI == nullptr)
+	{
+		return false;
+	}
+	const IVertexFactory* const Factory = GetActiveVertexFactory();
+	if (Factory == nullptr)
 	{
 		return false;
 	}
 
-	// QUANTIZED streams (P1.3): 8 B positions + 4 B octahedral normals + 4 B UVs = 16 B per vertex, down from
-	// 32 B. The vertex stage decodes all three (see `IGPUDriven.h` for the canonical codec).
-	const FRHIVertexBinding Bindings[3] = {
-		{ 0u, static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedPosition)), false },
-		{ 1u, static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedNormal)), false },
-		{ 2u, 4u, false },
-	};
-	const FRHIVertexAttribute Attributes[3] = {
-		{ 0u, 0u, ERHIVertexFormat::UNorm16x4, 0u },
-		{ 1u, 1u, ERHIVertexFormat::SNorm16x2, 0u },
-		{ 2u, 2u, ERHIVertexFormat::UNorm16x2, 0u },
-	};
+	const bool             bDepthOnly = (PassType == EVertexFactoryPassType::PositionOnly);
+	const ERHIFormat       EffectiveColor = bDepthOnly ? ERHIFormat::Unknown : ColorFormat;
+	const FDrawPipelineKey Key{ EffectiveColor, DepthFormat, PassType, StreamMask,
+		Factory->GetTypeId() };
+	for (const FDrawPipelineEntry& Entry : DrawPipelines)
+	{
+		if (Entry.Key == Key)
+		{
+			return Entry.Pipeline.IsValid();
+		}
+	}
+
+	// THE layout comes from the FACTORY, never from a hand-written array: `PositionOnly` compacts to one
+	// binding (8 B stride), `Default` binds the three mandatory streams plus whichever optional ones the
+	// geometry carries. A factory that cannot serve this geometry means "skip the draw", not "create a
+	// pipeline whose shader reads an unbound location".
+	if (!Factory->SupportsGeometry(Geometry, PassType))
+	{
+		return false;
+	}
+	FVertexInputLayout Layout{};
+	if (!Factory->BuildInputLayout(Geometry, PassType, Layout) || Layout.Bindings.empty()
+		|| Layout.Attributes.empty())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the vertex factory '{}' produced no layout for pass {}",
+			Factory->GetName(), static_cast<int>(PassType));
+		return false;
+	}
+
+	FDrawPipelineEntry Entry{};
+	Entry.Key = Key;
+
+	// One shader VARIANT per input contract: `PositionOnly` declares position only and has NO fragment
+	// stage at all; `Default` declares the three mandatory streams and opts into the optional ones with
+	// `GD_VERTEX_TANGENT` / `GD_VERTEX_COLOR` (the colour variant is what forwards the vertex colour into
+	// the fragment stage, i.e. what makes a pixel readback able to prove the stream reached the shader).
+	const std::string VertexSource = bDepthOnly
+		? std::string(Detail::KVertexShaderPositionOnly)
+		: BuildVertexShaderSource(StreamMask);
+	if (!Render->CompileGlslStageToSpirv(VertexSource, EShaderStageType::Vertex, Entry.VertexSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the vertex stage failed to compile (pass={}, mask={})",
+			static_cast<int>(PassType), StreamMask);
+		return false;
+	}
+	if (!bDepthOnly)
+	{
+		const std::string FragmentSource = BuildFragmentShaderSource(bBindlessMaterials, StreamMask);
+		if (!Render->CompileGlslStageToSpirv(FragmentSource, EShaderStageType::Fragment,
+				Entry.FragmentSpirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the fragment stage failed to compile (mask={})", StreamMask);
+			return false;
+		}
+	}
 
 	FRHIGraphicsPipelineDesc Desc{};
-	Desc.VertexSpirv             = VertexSpirv;
-	Desc.FragmentSpirv           = FragmentSpirv;
-	Desc.VertexBindings          = Bindings;
-	Desc.VertexAttributes        = Attributes;
-	Desc.ColorFormat             = ColorFormat;
-	Desc.DepthFormat             = DepthFormat;
-	Desc.PushConstantBytes       = KDrawPushBytes;
+	Desc.VertexSpirv       = std::span<const std::uint32_t>(Entry.VertexSpirv);
+	Desc.FragmentSpirv     = std::span<const std::uint32_t>(Entry.FragmentSpirv);
+	Desc.VertexBindings    = Layout.Bindings;
+	Desc.VertexAttributes  = Layout.Attributes;
+	Desc.ColorFormat       = EffectiveColor;
+	Desc.DepthFormat       = DepthFormat;
+	Desc.PushConstantBytes = KDrawPushBytes;
 	// binding 12 = instance table, binding 13 = mesh ranges (the quantized position decode needs `Min` /
-	// `Extent` per range, which only the range table carries).
-	Desc.StorageBufferBindingCount = 3; // 12 = instances, 13 = ranges, 14 = materials
-	// P2.1b: the albedo table is the GLOBAL Set 1 bindless set, so the material record only carries an
-	// index into it. A device without descriptor indexing keeps the plain variant (no set 1 at all).
-	Desc.bUseBindlessSet1        = bBindlessMaterials;
-	Desc.bDepthTest              = (DepthFormat != ERHIFormat::Unknown);
-	Desc.bDepthWrite             = (DepthFormat != ERHIFormat::Unknown);
-	Desc.DepthCompareOp          = ERHICompareOp::Less;
+	// `Extent` per range, which only the range table carries), 14 = the material table.
+	Desc.StorageBufferBindingCount = 3;
+	// P2.1b: the albedo table is the GLOBAL Set 1 bindless set. A depth-only pipeline has no fragment stage
+	// to sample it, so declaring Set 1 there would be an unused descriptor set (and a needless layout).
+	Desc.bUseBindlessSet1 = !bDepthOnly && bBindlessMaterials;
+	Desc.bDepthTest       = (DepthFormat != ERHIFormat::Unknown);
+	Desc.bDepthWrite      = (DepthFormat != ERHIFormat::Unknown);
+	Desc.DepthCompareOp   = ERHICompareOp::Less;
 	// The pool is shared by every instance, so the plugin cannot assume a winding: a mirrored instance
 	// transform would flip it. Culling is therefore off and the fragment stage stays two-sided.
-	Desc.CullMode                = ERHICullMode::None;
-	Desc.DebugName               = "GPUDriven.Draw";
+	Desc.CullMode  = ERHICullMode::None;
+	Desc.DebugName = bDepthOnly ? "GPUDriven.Draw.PositionOnly" : "GPUDriven.Draw";
 
 	const FRHIPipelineHandle Created = Render->GetOrCreateGraphicsPipeline(Desc);
 	if (!Created.IsValid())
 	{
-		MAHO_LOG_ERROR("GPUDriven", "the draw pipeline could not be created (color={} depth={})",
-			static_cast<int>(ColorFormat), static_cast<int>(DepthFormat));
+		MAHO_LOG_ERROR("GPUDriven",
+			"the draw pipeline could not be created (color={} depth={} pass={} mask={})",
+			static_cast<int>(EffectiveColor), static_cast<int>(DepthFormat),
+			static_cast<int>(PassType), StreamMask);
 		return false;
 	}
-	DrawPipeline    = Created;
-	DrawColorFormat = ColorFormat;
-	DrawDepthFormat = DepthFormat;
+	Entry.Pipeline = Created;
+	DrawPipelines.push_back(std::move(Entry));
 	return true;
 }
 
@@ -2563,19 +3207,18 @@ void FGPUDrivenModule::ReleasePipelineResources()
 
 	CullPipeline     = {};
 	ScatterPipeline  = {};
-	DrawPipeline     = {};
+	// The draw PSOs themselves belong to the renderer's cache (never destroyed here), but the VARIANT
+	// table -- key, handle and the SPIR-V it was built from -- is this module's bookkeeping and dies with
+	// the device: keeping it would make a re-initialised module believe a destroyed PSO still exists.
+	DrawPipelines.clear();
 	MeshRangeBuffer  = {};
 	// The byte count is a lie once the buffer is gone: `UploadMeshRanges` re-creates the buffer when the
 	// handle is invalid, but a stale capacity would make a later "does it fit?" test compare against a
 	// destroyed allocation.
 	MeshRangeCapacityBytes = 0;
 	bPipelinesReady  = false;
-	DrawColorFormat  = ERHIFormat::Unknown;
-	DrawDepthFormat  = ERHIFormat::Unknown;
 	CullSpirv.clear();
 	ScatterSpirv.clear();
-	VertexSpirv.clear();
-	FragmentSpirv.clear();
 }
 
 bool FGPUDrivenModule::UploadMeshRanges()
@@ -2899,6 +3542,13 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	// ---- Prepare: the dirty uploads and the scatter have been recorded ----
 	RecordStageHooks(RDG, EGPUDrivenStageType::Prepare, Payload);
 
+	// ONE geometry snapshot per frame: every view derives its own pipeline layout from it through the
+	// ACTIVE factory, so a depth-only view and the opaque pass consume the same streams but bind one vs.
+	// five. The mask is what selects the vertex/fragment shader variant of the default pass.
+	const FMeshGeometry  PoolGeometry = BuildPoolGeometry();
+	const IVertexFactory* const ActiveFactory = GetActiveVertexFactory();
+	const std::uint32_t StreamMask = MakeStreamMask(PoolGeometry);
+
 	for (std::uint32_t ViewIndex = 0; ViewIndex < ViewCount; ++ViewIndex)
 	{
 		const FGPUDrivenViewState& View = Views[ViewIndex];
@@ -2906,8 +3556,10 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		{
 			continue;
 		}
-		const FRDGTextureHandle Color0 = RDG.ImportRenderTarget(View.ColorTargetName);
-		const FRHIExtent2D ViewExtent = RDG.GetTextureExtent(Color0);
+		// A depth-only view has no colour target: its EXTENT comes from the depth target, and asking the
+		// RDG for the empty colour name would log "no render target of that name" every frame.
+		const FRDGTextureHandle Depth0 = RDG.ImportRenderTarget(View.DepthTargetName);
+		const FRHIExtent2D ViewExtent = RDG.GetTextureExtent(Depth0);
 
 		// The HZB chain is a VIEW-0 structure: `AddOcclusionChainAndPhase2` only builds it when
 		// `ViewIndex == 0`. Doing the parity flip and the auto-arm per view therefore (a) flipped the parity
@@ -2916,9 +3568,12 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		// a different extent. That is a cross-view mis-cull, not an optimisation.
 		// Build into THIS frame's parity, sample the OTHER one: with `FramesInFlight == 1` the ring slot is
 		// always the same, so the parity is what keeps the read and the write on different textures.
+		// A depth-only view never owns the chain: the chain is a COLOUR-side structure (it converts the
+		// opaque depth and feeds the Phase-2 recovery of the colour draw), and running it for a prepass
+		// would consume the parity the opaque view needs.
 		const std::size_t ChainParity = HzbParity;
 		bool bViewChainReady = false;
-		if (ViewIndex == 0u)
+		if (ViewIndex == 0u && !View.bDepthOnly)
 		{
 			bViewChainReady = bOcclusionEnabled && EnsureHzbChain(ViewExtent.Width, ViewExtent.Height);
 			const std::size_t SampleParity = 1u - ChainParity;
@@ -2937,15 +3592,32 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 		// Only view 0 may sample an occluder. Every other view culls with the test explicitly DISARMED
 		// (`Params.w == 0`, no occluder graph), which is what the cull kernel reads as "frustum only".
-		const bool bViewOcclusion = (ViewIndex == 0u) && bOcclusionEnabled && HzbOccluder.IsValid();
+		const bool bViewOcclusion = (ViewIndex == 0u) && !View.bDepthOnly && bOcclusionEnabled
+			&& HzbOccluder.IsValid();
 
-		const FRDGTextureHandle Color = RDG.ImportRenderTarget(View.ColorTargetName);
+		const FRDGTextureHandle Color = View.bDepthOnly ? FRDGTextureHandle{}
+													   : RDG.ImportRenderTarget(View.ColorTargetName);
 		const FRDGTextureHandle Depth = RDG.ImportRenderTarget(View.DepthTargetName);
-		if (!Color.IsValid() || !Depth.IsValid())
+		if ((!View.bDepthOnly && !Color.IsValid()) || !Depth.IsValid())
 		{
 			continue;
 		}
-		if (!EnsureDrawPipeline(RDG.GetTextureFormat(Color), RDG.GetTextureFormat(Depth)))
+
+		// THE pass type: a depth-only view binds ONE stream and uses a pipeline with no colour attachment
+		// and no fragment stage; every other view uses the full multi-stream policy of the active factory.
+		const EVertexFactoryPassType PassType = View.bDepthOnly ? EVertexFactoryPassType::PositionOnly
+																: EVertexFactoryPassType::Default;
+		const std::uint32_t          ViewStreamMask = View.bDepthOnly ? 0u : StreamMask;
+		const ERHIFormat             ColorFormat =
+			View.bDepthOnly ? ERHIFormat::Unknown : RDG.GetTextureFormat(Color);
+		if (!EnsureDrawPipeline(PoolGeometry, ColorFormat, RDG.GetTextureFormat(Depth), PassType,
+				ViewStreamMask))
+		{
+			continue;
+		}
+		const FRHIPipelineHandle DrawPipeline =
+			FindDrawPipeline(ColorFormat, RDG.GetTextureFormat(Depth), PassType, ViewStreamMask);
+		if (!DrawPipeline.IsValid() || ActiveFactory == nullptr)
 		{
 			continue;
 		}
@@ -3082,7 +3754,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		DrawPush.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
 		DrawPush.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
 
-		const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
+		const FRHIExtent2D Extent = View.bDepthOnly ? RDG.GetTextureExtent(Depth)
+												 : RDG.GetTextureExtent(Color);
 
 		// ---- Cull / Classify / Args: the traversal ran, the visible set is bucketed, the indirect
 		// arguments are the pass's own write. The three stages see progressively more of the payload. ----
@@ -3109,21 +3782,20 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 
 		const FTaskHandle Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands,
-			Count, CullTask, DrawPush, ViewBlock, Extent, true, KDrawNames[ViewIndex]);
+			Count, CullTask, DrawPush, ViewBlock, Extent, true, KDrawNames[ViewIndex], DrawPipeline,
+			PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
 
 		// ---- Draw: the consumer's shading hook, after the engine's minimal draw is recorded ----
 		RecordStageHooks(RDG, EGPUDrivenStageType::Draw, Payload);
 
-		// The two-phase loop is the INTERNAL auto-arm mode ONLY, and it belongs to view 0 alone: the chain,
-		// the parity and the pyramid are one per frame, built from view 0's depth. An explicitly armed
-		// occluder (a unit test's fixed pyramid, a baked static HZB) must keep Phase 1 semantics pure:
-		// running the frame-internal chain there would re-test the same instances against this frame's
-		// (empty) depth and silently recover exactly what the caller wanted rejected.
-		if (ViewIndex == 0u && !bOccluderExplicit)
+		// A depth-only view has no colour attachment, so the two-phase colour loop (depth -> HZB -> Phase-2
+		// recovery -> second colour draw) does not apply to it at all.
+		if (ViewIndex == 0u && !bOccluderExplicit && !View.bDepthOnly)
 		{
 			(void)AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
 				Draw1Task, PreviousHzbGraph, DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity,
-				bViewChainReady, KDraw2Names[ViewIndex]);
+				bViewChainReady, KDraw2Names[ViewIndex], DrawPipeline, PoolGeometry, PassType,
+				ActiveFactory);
 		}
 	}
 
@@ -3146,7 +3818,9 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Draw1Task,
 	FRDGTextureHandle PreviousHzbGraph, const FGPUDrivenDrawPush& DrawPush,
 	FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex,
-	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName)
+	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName,
+	FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry, EVertexFactoryPassType PassType,
+	const IVertexFactory* Factory)
 {
 	const std::uint32_t MipCount = (std::min)(HzbPyramidMipLevels,
 		static_cast<std::uint32_t>(KMaxHzbLevels));
@@ -3329,7 +4003,7 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 		});
 
 	(void)AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Phase2Task, DrawPush,
-		ViewBlock, Extent, false, SecondDrawName);
+		ViewBlock, Extent, false, SecondDrawName, Pipeline, Geometry, PassType, Factory, false);
 	return true;
 }
 

@@ -9,6 +9,12 @@
 #                                                           `RegisterNanoMesh` takes an `FNanoMeshAsset` by
 #                                                            const&, so `NanoMesh.dll` is resolved at RUN time
 #                                                            through `Maho::GetNanoMesh()`, never at link time)
+#                   RHI.Interfaces                           (the stage contract names FRHI handles; header-only)
+#                   Render.Interfaces                        (the public `IGPUDrivenStage.h` now names the
+#                                                            engine's `FMeshGeometry` / `IVertexFactory` so a
+#                                                            consumer can ask for the pool geometry and swap the
+#                                                            vertex factory -- PURE HEADERS, no `.lib`, so the
+#                                                            import table below is unchanged)
 #   PRIVATE_DEPS    RHI.Interfaces Render.Interfaces Log.Interfaces   (header-only)
 #   => `dumpbin /DEPENDENTS GPUDriven.dll` == MahoCore.dll + CRT + KERNEL32.dll
 #
@@ -33,6 +39,7 @@ maho_add_plugin(
 		Math
 		NanoMesh.Interfaces
 		RHI.Interfaces
+		Render.Interfaces
 	PRIVATE_DEPS
 		RHI.Interfaces
 		Render.Interfaces

@@ -222,6 +222,21 @@ struct FGPUDrivenMeshDesc
 	/// @brief Texture coordinates, parallel to `Positions`.
 	std::span<const FVec2> UV0;
 
+	/// @brief Optional tangents (`xyz` = unit tangent, `w` = handedness +/-1), parallel to `Positions`.
+	///
+	/// An EMPTY span means "this mesh has no tangent stream": the pool fills the stream's default
+	/// `{1, 0, 0, 1}` for its window, so a `Tangent` attribute location still decodes to a usable basis.
+	/// The FIRST registration that carries one lazily creates the tangent pool buffer and back-fills the
+	/// vertices already resident, which is what keeps a pool that never sees a tangent at zero extra bytes.
+	std::span<const FVec4> Tangents;
+
+	/// @brief Optional vertex colours (linear RGBA), parallel to `Positions`.
+	///
+	/// An EMPTY span means "no vertex colour": the pool fills the default opaque white `{1, 1, 1, 1}`,
+	/// which is the neutral value a fragment stage multiplies in (so a mesh registered before the colour
+	/// stream existed renders exactly as it did). Lazily allocated for the same reason as `Tangents`.
+	std::span<const FVec4> Colors;
+
 	/// @brief 32-bit index list (three per triangle), indexing this mesh's OWN vertices (0-based).
 	std::span<const std::uint32_t> Indices;
 
@@ -302,10 +317,21 @@ struct FGPUDrivenViewDesc
 	FVec3 CameraPos{};
 
 	/// @brief Persistent colour target this view draws into (must exist via `CreateOrResizeRenderTarget`).
+	///
+	/// IGNORED when `bDepthOnly` is true: a depth-only view owns no colour attachment at all.
 	std::string_view ColorTargetName;
 
 	/// @brief Persistent depth target this view draws into.
 	std::string_view DepthTargetName;
+
+	/// @brief `true` renders this view as a PURE POSITION depth pass (depth prepass / shadow map).
+	///
+	/// The view then binds exactly ONE vertex stream (`Position`, 8 B/vertex) through
+	/// `EVertexFactoryPassType::PositionOnly`, uses a depth-only pipeline with no colour attachment and
+	/// no fragment stage, and never touches `ColorTargetName`. It is the machine-checkable form of "the
+	/// same `FMeshGeometry` can be drawn as `Default` by the opaque pass and as `PositionOnly` by a depth
+	/// prepass without paying for the three streams it never reads".
+	bool bDepthOnly = false;
 };
 
 /// @brief One in-place instance update: the slot to overwrite plus the new value.

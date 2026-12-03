@@ -16,6 +16,13 @@
 ///   - **Deterministic by construction.** The same input + options always produce a byte-identical
 ///     asset (Morton sort, index tie-breaks, cost tie-breaks are all total orders), so a cooked asset
 ///     can be hashed, diffed and reproduced on another machine.
+///   - **Generic SoA attribute streams.** `Normals` / `UV0` are just the two historical convenience
+///     streams: a caller may hand the builder ANY number of extra per-vertex float streams (`Tangent`,
+///     `UV1`, `Color`, bone indices / weights, `Custom0`, ...) and the builder carries every one of them
+///     through the QEM edge collapses according to its declared `ENanoInterpolationType` -- unit vectors
+///     are re-normalized, tangents keep their discrete handedness, discrete ids are never averaged. The
+///     semantic enum deliberately MIRRORS the `EVertexAttributeType` ordinals instead of including
+///     `<Render/VertexFactory.h>`, so this header stays inside the pure-CPU boundary.
 ///   - **Trivially copyable values across the DLL.** Every record that crosses the module boundary is a
 ///     POD; the container (`FNanoMeshAsset`) is a plain value with `std::vector` storage, returned by
 ///     reference through the caller's own object -- no allocation of a foreign type ever crosses.
@@ -64,11 +71,75 @@ inline constexpr std::uint32_t KNanoMeshInvalidGroup = 0xFFFFFFFFu;
 /// @brief The `ParentError` of a top-level cluster: never replaced, so a cut at any budget keeps it.
 inline constexpr float KNanoMeshRootParentError = 1.0e30f;
 
+/// @brief Hard upper bound on the component count of one attribute stream (a float4 is the widest).
+inline constexpr std::uint32_t KNanoMeshMaxAttributeComponents = 4;
+
+/// @brief Semantic identity of a per-vertex attribute stream.
+///
+/// The ordinals MIRROR `EVertexAttributeType` (`Plugins/Render/Public/Render/VertexFactory.h`) without
+/// pulling `<Render/VertexFactory.h>` or `<RHI/IRHI.h>` into this pure-CPU plugin: a renderer can map
+/// `static_cast<EVertexAttributeType>(static_cast<std::uint8_t>(NanoType))` and then ask
+/// `GetVertexAttributeLocation` for the shader location, while `NanoMesh.dll` keeps its
+/// `MahoCore.dll + CRT + KERNEL32.dll` import table.
+enum class ENanoAttributeType : std::uint8_t
+{
+	Normal      = 1, ///< 3 floats (unit vector, re-normalized on edge collapse).
+	Tangent     = 2, ///< 4 floats (xyz = unit tangent, w = handedness +/-1).
+	UV0         = 3, ///< 2 floats.
+	UV1         = 4, ///< 2 floats.
+	Color       = 5, ///< 4 floats (RGBA).
+	BoneIndices = 6, ///< 4 floats or packed indices (discrete dominant on collapse).
+	BoneWeights = 7, ///< 4 floats (linear + re-normalize sum on collapse).
+	Custom0     = 8, ///< 1..4 floats (caller-defined).
+};
+
+/// @brief How one attribute stream is carried through a QEM edge collapse.
+enum class ENanoInterpolationType : std::uint8_t
+{
+	Linear           = 0, ///< Component-wise lerp (UV0 / UV1 / Color / Custom0).
+	NormalizedVec3   = 1, ///< Lerp xyz then normalize (Normal).
+	TangentVec4      = 2, ///< Lerp xyz then normalize; keep dominant endpoint's handedness w (+/-1).
+	DiscreteDominant = 3, ///< Copy from the dominant endpoint without blending (BoneIndices / ids).
+};
+
+/// @brief Non-owning view of one INPUT attribute stream: a SoA float array of
+///        `VertexCount * ComponentCount` floats, vertex-major (`Data[Vertex * ComponentCount + c]`).
+struct FNanoAttributeStreamView
+{
+	ENanoAttributeType     AttributeType     = ENanoAttributeType::UV0;
+	ENanoInterpolationType InterpolationType = ENanoInterpolationType::Linear;
+	std::uint32_t          ComponentCount    = 0; ///< 1..4
+	std::span<const float> Data;                  ///< Exact length == VertexCount * ComponentCount.
+};
+
+/// @brief Owned OUTPUT attribute stream stored inside `FNanoMeshAsset` (same layout as the view).
+struct FNanoAttributeStream
+{
+	ENanoAttributeType     AttributeType     = ENanoAttributeType::UV0;
+	ENanoInterpolationType InterpolationType = ENanoInterpolationType::Linear;
+	std::uint32_t          ComponentCount    = 0; ///< 1..4
+	std::vector<float>     Data;                  ///< Exact length == VertexCount * ComponentCount.
+
+	/// @brief Number of vertices this stream describes (`0` for a malformed stream).
+	[[nodiscard]] std::size_t VertexCount() const noexcept
+	{
+		return (ComponentCount == 0u) ? 0u : (Data.size() / ComponentCount);
+	}
+};
+
 /// @brief The flat vertex / index streams a caller hands the builder (all in object space).
 ///
 /// `Normals` and `UV0` may be EMPTY (the builder derives smooth normals / zero UVs), but when they are
 /// provided they MUST match `Positions.size()` exactly -- a mismatched stream is rejected with `false`
 /// instead of being silently truncated.
+///
+/// `ExtraAttributes` carries every stream BEYOND the two legacy ones (`Tangent`, `UV1`, `Color`,
+/// `BoneIndices`, ...). Each entry is validated before anything is written: `ComponentCount` must be in
+/// `[1, 4]`, `Data.size()` must be exactly `Positions.size() * ComponentCount`, every value must be
+/// finite, the type must be a known `ENanoAttributeType`, the type may appear only ONCE across
+/// `ExtraAttributes` (and must not collide with a non-empty legacy `Normals` / `UV0` stream), and the
+/// interpolation type must fit the width (`NormalizedVec3` needs 3+ components, `TangentVec4` exactly
+/// 4). Any violation is a hard `false` -- never a silent truncation or a reordering.
 struct FNanoMeshBuildInput
 {
 	std::span<const FVec3>         Positions;
@@ -76,6 +147,9 @@ struct FNanoMeshBuildInput
 	std::span<const FVec2>         UV0;
 	std::span<const std::uint32_t> Indices;  ///< 3 per triangle, indexing `Positions`.
 	std::string_view               DebugName; ///< Diagnostics only; never affects the result.
+
+	/// @brief Every extra per-vertex stream, carried through simplification (may be empty).
+	std::span<const FNanoAttributeStreamView> ExtraAttributes;
 };
 
 /// @brief The build knobs. Every field is clamped into its documented range by the builder.
@@ -113,8 +187,9 @@ struct FNanoNormalCone
 
 /// @brief One cluster of the DAG: a triangle range in `FNanoMeshAsset::Indices`.
 ///
-/// The range indexes `FNanoMeshAsset::Positions` / `Normals` / `UV0` DIRECTLY (`VertexOffset == 0`
-/// by the global-addressing convention), so the whole `Indices` array is one contiguous GPU upload.
+/// The range indexes `FNanoMeshAsset::Positions` and EVERY `FNanoMeshAsset::Attributes` stream DIRECTLY
+/// (`VertexOffset == 0` by the global-addressing convention): one vertex index addresses the same slot in
+/// all of them, so the whole `Indices` array is one contiguous GPU upload and so is each stream.
 struct FNanoCluster
 {
 	std::uint32_t FirstIndex   = 0;  ///< Offset into `FNanoMeshAsset::Indices`.
@@ -150,12 +225,20 @@ struct FNanoClusterGroup
 };
 
 /// @brief The whole cooked asset: shared vertex streams + cluster-contiguous indices + the DAG tables.
+///
+/// `Attributes` is the FULL, uniform view of every per-vertex stream the builder produced -- always
+/// including `Normal` and `UV0` (derived when the caller did not supply them) -- sorted by ascending
+/// `ENanoAttributeType` so two builds of the same input are byte-identical. `Normals` / `UV0` remain as
+/// mirrored legacy views of those two streams (exactly the same floats), so every pre-existing consumer
+/// keeps working unchanged.
 struct FNanoMeshAsset
 {
 	std::vector<FVec3>         Positions;
-	std::vector<FVec3>         Normals;
-	std::vector<FVec2>         UV0;
-	std::vector<std::uint32_t> Indices;  ///< Cluster after cluster: directly GPU-uploadable.
+	std::vector<FVec3>         Normals; ///< MIRROR of the `ENanoAttributeType::Normal` stream.
+	std::vector<FVec2>         UV0;     ///< MIRROR of the `ENanoAttributeType::UV0` stream.
+	std::vector<std::uint32_t> Indices; ///< Cluster after cluster: directly GPU-uploadable.
+
+	std::vector<FNanoAttributeStream> Attributes; ///< Ascending `ENanoAttributeType`, always has Normal + UV0.
 
 	std::vector<FNanoCluster>      Clusters;
 	std::vector<FNanoClusterGroup> Groups;
@@ -166,6 +249,25 @@ struct FNanoMeshAsset
 
 	[[nodiscard]] bool IsValid() const noexcept { return !Clusters.empty() && !Indices.empty(); }
 
+	/// @brief Finds one stream by semantic identity (`nullptr` when the asset does not carry it).
+	[[nodiscard]] const FNanoAttributeStream* FindAttribute(ENanoAttributeType Type) const noexcept
+	{
+		for (const FNanoAttributeStream& Stream : Attributes)
+		{
+			if (Stream.AttributeType == Type)
+			{
+				return &Stream;
+			}
+		}
+		return nullptr;
+	}
+
+	/// @brief `true` when the asset carries the stream `Type`.
+	[[nodiscard]] bool HasAttribute(ENanoAttributeType Type) const noexcept
+	{
+		return FindAttribute(Type) != nullptr;
+	}
+
 	/// @brief Drops every stream (the service leaves no storage behind on unload).
 	void Clear() noexcept
 	{
@@ -173,6 +275,7 @@ struct FNanoMeshAsset
 		Normals.clear();
 		UV0.clear();
 		Indices.clear();
+		Attributes.clear();
 		Clusters.clear();
 		Groups.clear();
 		LodCount   = 0;
@@ -234,7 +337,12 @@ static_assert(std::is_trivially_copyable_v<FNanoBoundingSphere>
 		&& std::is_trivially_copyable_v<FNanoClusterGroup>,
 	"Every NanoMesh record that crosses the DLL boundary must stay trivially copyable");
 static_assert(std::is_trivially_copyable_v<FNanoMeshBuildInput>
-		&& std::is_trivially_copyable_v<FNanoMeshBuildOptions>,
-	"The build input / options are pure value structs: a caller may pass them by value");
+		&& std::is_trivially_copyable_v<FNanoMeshBuildOptions>
+		&& std::is_trivially_copyable_v<FNanoAttributeStreamView>,
+	"The build input / options / attribute-stream VIEW are pure value structs: a caller may pass them by value");
+static_assert(static_cast<std::uint8_t>(ENanoAttributeType::Normal) == 1u
+		&& static_cast<std::uint8_t>(ENanoAttributeType::Tangent) == 2u
+		&& static_cast<std::uint8_t>(ENanoAttributeType::UV0) == 3u,
+	"`ENanoAttributeType` mirrors the `EVertexAttributeType` ordinals a renderer maps onto locations");
 
 } // namespace Maho
