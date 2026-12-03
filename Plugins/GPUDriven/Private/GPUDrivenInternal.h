@@ -90,7 +90,7 @@ struct FGPUDrivenInstanceGpu
 	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
 	std::uint32_t UserData  = 0;
 	std::uint32_t Bucket    = 0;
-	std::uint32_t Reserved1 = 0;
+	std::uint32_t MaterialId = 0;
 };
 
 inline constexpr std::uint32_t KInstanceBytes = 112;
@@ -233,7 +233,7 @@ struct FGPUDrivenScatterEntry
 	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
 	std::uint32_t UserData  = 0;
 	std::uint32_t Bucket    = 0;
-	std::uint32_t Reserved4 = 0;
+	std::uint32_t MaterialId = 0;
 };
 
 inline constexpr std::uint32_t KScatterEntryBytes = 128;
@@ -387,6 +387,19 @@ struct FGPUDrivenViewState
 
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
+/// @brief One material on the GPU (std430, 64 B).
+struct FGPUDrivenMaterialGpu
+{
+	FVec4 BaseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+	FVec4 Params;   // x = roughness, y = metalness, z / w = reserved for P2.1b
+	FVec4 Emissive{ 0.0f, 0.0f, 0.0f, 0.0f };
+	FVec4 Reserved;
+};
+
+inline constexpr std::uint32_t KMaterialRecordBytes = 64;
+static_assert(sizeof(FGPUDrivenMaterialGpu) == KMaterialRecordBytes,
+	"FGPUDrivenMaterialGpu must stay exactly 64 B (vec4 x4)");
+
 class FGPUDrivenModule;
 
 /// @brief The `Scene3D`-stage feature that records the cull compute pass and the one MDI draw.
@@ -417,6 +430,7 @@ class FGPUDrivenModule final
 	: public Maho::IModule
 	, public Maho::IGPUDrivenService
 	, public Maho::IGPUDrivenStageRegistry
+	, public Maho::IGPUDrivenMaterialRegistry
 {
 public:
 	FGPUDrivenModule();
@@ -465,6 +479,14 @@ public:
 	[[nodiscard]] std::string_view GetHookName(EGPUDrivenStageType Stage,
 		std::size_t Index) const noexcept override;
 	[[nodiscard]] bool HasHook(EGPUDrivenStageType Stage) const noexcept override;
+
+	// ---- IGPUDrivenMaterialRegistry -----------------------------------------------------
+	[[nodiscard]] std::uint32_t RegisterMaterial(const FGPUDrivenMaterialDesc& Desc) override;
+	void                        UnregisterMaterial(std::uint32_t MaterialId) override;
+	[[nodiscard]] std::size_t   GetMaterialCount() const noexcept override;
+
+	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
+	bool UploadMaterials();
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
@@ -641,6 +663,12 @@ private:
 	std::uint64_t FrameCounter = 0;
 
 	/// @brief The stage-hook table (frame-static; `RegisterHook` is a setup-time call).
+	// ---- Materials (P2.1a) --------------------------------------------------------------
+	std::vector<FGPUDrivenMaterialGpu> MaterialRecords;
+	std::vector<bool>                  MaterialLive;
+	FRHIBufferHandle                   MaterialBuffer{};
+	std::uint64_t                      MaterialBufferCapacity = 0;
+
 	FGPUDrivenHookTable Hooks;
 
 	/// @brief `true` between `Startup` and `Shutdown`: the registry only accepts hooks while installed.

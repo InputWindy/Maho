@@ -214,6 +214,8 @@ layout(location = 0) out vec3 vNormal;
 layout(location = 1) out vec3 vWorld;
 layout(location = 2) out vec4 vTint;
 layout(location = 3) out vec2 vUV;
+// Flat: a material id must never be interpolated across a triangle.
+layout(location = 4) flat out uint vMaterial;
 
 void main()
 {
@@ -226,7 +228,8 @@ void main()
   vNormal = mat3(Inst.Model) * DecodeOctahedral(aNormal);
   vWorld  = World.xyz;
   vTint   = Inst.Tint;
-  vUV     = aUV;
+  vUV       = aUV;
+  vMaterial = Inst.Meta.w;
   gl_Position = pc.uViewProj * World;
 }
 )GLSL";
@@ -241,6 +244,17 @@ layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec3 vWorld;
 layout(location = 2) in vec4 vTint;
 layout(location = 3) in vec2 vUV;
+layout(location = 4) flat in uint vMaterial;
+
+// The material table (P2.1a): one 64 B record per registered material.
+struct Material
+{
+  vec4 BaseColor;
+  vec4 Params;    // x = roughness, y = metalness
+  vec4 Emissive;  // rgb = linear emission, a = intensity
+  vec4 Reserved;
+};
+layout(set = 0, binding = 14) readonly buffer MaterialTable { Material uMaterials[]; };
 
 layout(push_constant) uniform Push
 {
@@ -258,7 +272,11 @@ void main()
   const float NdotL = max(dot(N, L), 0.0);
   // A constant ambient keeps a back-facing triangle visible, so "the draw landed" is testable from any
   // camera pose instead of only from a lit one.
-  const vec3 Linear = vTint.rgb * (0.22 + 0.78 * NdotL);
+  // Per-instance material: the base colour comes from the table, the instance tint still multiplies on top,
+  // so a per-object colour never costs another material.
+  const Material Mat = uMaterials[vMaterial];
+  const vec3 Linear = Mat.BaseColor.rgb * vTint.rgb * (0.22 + 0.78 * NdotL)
+                    + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));
 }
 )GLSL";

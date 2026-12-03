@@ -147,6 +147,18 @@ bool FGPUDrivenModule::Startup(FModuleContext& Context)
 		(void)RenderService->UnregisterFeature(&Feature);
 		return false;
 	}
+	if (!Context.Services.Register<IGPUDrivenMaterialRegistry>(
+			static_cast<IGPUDrivenMaterialRegistry*>(this)))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenMaterialRegistry slot was already taken");
+		(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+		static_cast<IGPUDrivenMaterialRegistry*>(this));
+	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
+			static_cast<IGPUDrivenStageRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
+		(void)RenderService->UnregisterFeature(&Feature);
+		return false;
+	}
 	bInstalled = true;
 
 	MAHO_LOG_INFO("GPUDriven", "installed: Scene3D draw feature + service + stage registry (features={})",
@@ -171,6 +183,8 @@ void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 	Hooks = FGPUDrivenHookTable{};
 	bInstalled = false;
 
+	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+		static_cast<IGPUDrivenMaterialRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
 		static_cast<IGPUDrivenStageRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
@@ -220,6 +234,19 @@ bool FGPUDrivenModule::Initialize(std::uint32_t InMaxInstances, std::uint32_t In
 
 	InstanceTable.reserve(MaxInstances);
 	Ranges.reserve(MaxMeshRanges);
+
+	// Material 0 is the built-in default: the fragment stage indexes the table for EVERY instance, so the
+	// buffer must never be empty on the first frame.
+	if (MaterialRecords.empty())
+	{
+		FGPUDrivenMaterialDesc DefaultMaterial{};
+		DefaultMaterial.DebugName = "Default";
+		if (RegisterMaterial(DefaultMaterial) == KGPUDrivenInvalidMaterialId)
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the default material could not be registered");
+			return false;
+		}
+	}
 
 	bResourcesReady = true;
 	MAHO_LOG_INFO("GPUDriven",
@@ -778,6 +805,93 @@ std::uint64_t FGPUDrivenModule::GetUploadedBytesTotal() const noexcept
 	return UploadedBytesTotal;
 }
 
+// ---- Materials (P2.1a) --------------------------------------------------------------------
+
+bool FGPUDrivenModule::UploadMaterials()
+{
+	if (RHI == nullptr || MaterialRecords.empty())
+	{
+		return true;
+	}
+	const std::uint64_t Required =
+		static_cast<std::uint64_t>(MaterialRecords.size()) * KMaterialRecordBytes;
+	if (!MaterialBuffer.IsValid() || Required > MaterialBufferCapacity)
+	{
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = (Required > MaterialBufferCapacity) ? (Required * 2u) : MaterialBufferCapacity;
+		Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+		Desc.DebugName = "GPUDriven.Materials";
+		const FRHIBufferHandle NewBuffer = RHI->CreateBuffer(Desc);
+		if (!NewBuffer.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "material buffer creation failed ({} records)",
+				MaterialRecords.size());
+			return false;
+		}
+		if (MaterialBuffer.IsValid())
+		{
+			RHI->DestroyBuffer(MaterialBuffer);
+		}
+		MaterialBuffer         = NewBuffer;
+		MaterialBufferCapacity = Desc.SizeBytes;
+	}
+	return RHI->UploadBuffer(MaterialBuffer,
+		std::as_bytes(std::span<const FGPUDrivenMaterialGpu>(MaterialRecords.data(),
+			MaterialRecords.size())));
+}
+
+std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& Desc)
+{
+	std::size_t Slot = MaterialRecords.size();
+	for (std::size_t Candidate = 0; Candidate < MaterialLive.size(); ++Candidate)
+	{
+		if (!MaterialLive[Candidate])
+		{
+			Slot = Candidate;
+			break;
+		}
+	}
+
+	FGPUDrivenMaterialGpu Record{};
+	Record.BaseColor = Desc.BaseColor;
+	Record.Params    = FVec4{ Desc.Roughness, Desc.Metalness, 0.0f, 0.0f };
+	Record.Emissive  = Desc.Emissive;
+	if (Slot < MaterialRecords.size())
+	{
+		MaterialRecords[Slot] = Record;
+		MaterialLive[Slot]    = true;
+	}
+	else
+	{
+		MaterialRecords.push_back(Record);
+		MaterialLive.push_back(true);
+	}
+	if (!UploadMaterials())
+	{
+		return KGPUDrivenInvalidMaterialId;
+	}
+	return static_cast<std::uint32_t>(Slot);
+}
+
+void FGPUDrivenModule::UnregisterMaterial(std::uint32_t MaterialId)
+{
+	if (MaterialId < MaterialLive.size())
+	{
+		MaterialLive[MaterialId] = false;
+	}
+}
+
+std::size_t FGPUDrivenModule::GetMaterialCount() const noexcept
+{
+	std::size_t Live = 0;
+	for (const bool bLive : MaterialLive)
+	{
+		Live += bLive ? 1u : 0u;
+	}
+	return Live;
+}
+
 // ----------------------------------------------------------------------------------------------
 // The GPU scene
 // ----------------------------------------------------------------------------------------------
@@ -796,6 +910,7 @@ FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
 		: KGPUDrivenInvalidMeshId;
 	Target.UserData  = Source.UserData;
 	Target.Bucket    = (std::min)(Source.Bucket, static_cast<std::uint32_t>(KGPUDrivenBucketCount - 1));
+	Target.MaterialId = (Source.MaterialId < MaterialRecords.size()) ? Source.MaterialId : 0u;
 	return Target;
 }
 
@@ -863,6 +978,7 @@ void FGPUDrivenModule::BuildScatterBatch(bool bForceFull)
 		Entry.MeshRange = Source.MeshRange;
 		Entry.UserData  = Source.UserData;
 		Entry.Bucket    = Source.Bucket;
+		Entry.MaterialId = Source.MaterialId;
 		DeltaScratch.push_back(Entry);
 	};
 
@@ -1164,7 +1280,7 @@ bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat Dep
 	Desc.PushConstantBytes       = KDrawPushBytes;
 	// binding 12 = instance table, binding 13 = mesh ranges (the quantized position decode needs `Min` /
 	// `Extent` per range, which only the range table carries).
-	Desc.StorageBufferBindingCount = 2;
+	Desc.StorageBufferBindingCount = 3; // 12 = instances, 13 = ranges, 14 = materials
 	Desc.bDepthTest              = (DepthFormat != ERHIFormat::Unknown);
 	Desc.bDepthWrite             = (DepthFormat != ERHIFormat::Unknown);
 	Desc.DepthCompareOp          = ERHICompareOp::Less;
@@ -1197,6 +1313,15 @@ void FGPUDrivenModule::ReleasePipelineResources()
 	{
 		RHI->DestroyBuffer(MeshRangeBuffer);
 	}
+	if (RHI != nullptr && MaterialBuffer.IsValid())
+	{
+		RHI->DestroyBuffer(MaterialBuffer);
+	}
+	MaterialBuffer         = {};
+	MaterialBufferCapacity = 0;
+	MaterialRecords.clear();
+	MaterialLive.clear();
+
 	CullPipeline     = {};
 	ScatterPipeline  = {};
 	DrawPipeline     = {};
@@ -1628,6 +1753,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.BindPipeline(DrawPipeline);
 					List.BindStorageBuffer(0, InstanceBuffer);
 					List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
+					List.BindStorageBuffer(2, MaterialBuffer);
 					List.BindVertexBuffer(0, PositionBuffer, 0);
 					List.BindVertexBuffer(1, NormalBuffer, 0);
 					List.BindVertexBuffer(2, UVBuffer, 0);

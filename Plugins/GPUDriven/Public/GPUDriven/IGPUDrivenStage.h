@@ -219,6 +219,53 @@ public:
 	[[nodiscard]] virtual bool HasHook(EGPUDrivenStageType Stage) const noexcept = 0;
 };
 
+/// @brief The `RegisterMaterial` failure sentinel (`>= 0` is a valid id).
+inline constexpr std::uint32_t KGPUDrivenInvalidMaterialId = 0xFFFFFFFFu;
+
+/// @brief One registered material: the surface parameters the fragment stage reads.
+///
+/// The GPU side is a 64 B SSBO record addressed by the instance's `MaterialId`. Step P2.1a carries only the
+/// scalar parameters (base colour / roughness / metalness / emission); the bindless albedo slot is added by
+/// P2.1b so the two halves are verified independently.
+struct FGPUDrivenMaterialDesc
+{
+	/// @brief Linear RGBA base colour.
+	FVec4 BaseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+	/// @brief `rgb` = linear emission, `a` = intensity (added to the lit colour).
+	FVec4 Emissive{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+	/// @brief Roughness / metalness (carried for the shading model).
+	float Roughness = 0.5f;
+	float Metalness = 0.0f;
+
+	/// @brief Diagnostic name (`"Concrete"`); never a lookup key.
+	std::string_view DebugName;
+};
+
+/// @brief The material table (implemented by `GPUDriven.dll`, resolved anonymously).
+class IGPUDrivenMaterialRegistry
+{
+public:
+	virtual ~IGPUDrivenMaterialRegistry() = default;
+
+	/// @brief Registers a material and returns its DENSE `MaterialId` (0 is the built-in default).
+	/// @return `MaterialId >= 0`, or `KGPUDrivenInvalidMaterialId` when the table cannot grow.
+	[[nodiscard]] virtual std::uint32_t RegisterMaterial(const FGPUDrivenMaterialDesc& Desc) = 0;
+
+	/// @brief Releases a material id (safe to call twice); the record stays readable until reused.
+	virtual void UnregisterMaterial(std::uint32_t MaterialId) = 0;
+
+	/// @brief How many materials are live right now.
+	[[nodiscard]] virtual std::size_t GetMaterialCount() const noexcept = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the material registry (`nullptr` when not installed).
+[[nodiscard]] inline IGPUDrivenMaterialRegistry* GetGPUDrivenMaterialRegistry() noexcept
+{
+	return GetService<IGPUDrivenMaterialRegistry>();
+}
+
 /// @brief Anonymous cross-DLL lookup of the stage-hook registry (`nullptr` when not installed).
 [[nodiscard]] inline IGPUDrivenStageRegistry* GetGPUDrivenStageRegistry() noexcept
 {

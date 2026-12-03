@@ -2660,6 +2660,36 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		ExtractFrustumPlanes(View.ViewProj, View.FrustumPlanes);
 		Driven->SetView(View);
 
+		// ---- P2.1a: per-instance materials through a GPU-side table ------------------------
+		//
+		// Two materials with different base colours, assigned to alternating instances. The readback below
+		// must then contain BOTH colours, which is only possible if the fragment stage really indexes the
+		// material table per instance instead of shading everything with one colour.
+		std::uint32_t RedMaterial   = 0;
+		std::uint32_t GreenMaterial = 0;
+		{
+			Maho::IGPUDrivenMaterialRegistry* Materials = Maho::GetGPUDrivenMaterialRegistry();
+			Checks.Expect(Materials != nullptr, "P2.1a: the material registry resolved anonymously");
+			if (Materials != nullptr)
+			{
+				Maho::FGPUDrivenMaterialDesc RedDesc{};
+				RedDesc.BaseColor = Maho::FVec4{ 0.95f, 0.05f, 0.05f, 1.0f };
+				RedDesc.DebugName = "P2.1a.Red";
+				Maho::FGPUDrivenMaterialDesc GreenDesc{};
+				GreenDesc.BaseColor = Maho::FVec4{ 0.05f, 0.95f, 0.05f, 1.0f };
+				GreenDesc.DebugName = "P2.1a.Green";
+
+				RedMaterial   = Materials->RegisterMaterial(RedDesc);
+				GreenMaterial = Materials->RegisterMaterial(GreenDesc);
+				Checks.Expect(RedMaterial != Maho::KGPUDrivenInvalidMaterialId
+						&& GreenMaterial != Maho::KGPUDrivenInvalidMaterialId
+						&& RedMaterial != GreenMaterial,
+					"P2.1a: two materials registered with distinct dense ids");
+				Checks.Expect(Materials->GetMaterialCount() >= 2u,
+					"P2.1a: the registry reports the live material count");
+			}
+		}
+
 		std::vector<Maho::FGPUDrivenInstanceDesc> Culled(64);
 		for (std::size_t Index = 0; Index < Culled.size(); ++Index)
 		{
@@ -2675,7 +2705,8 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 										   : Maho::FVec4{ 0.1f, 0.9f, 0.3f, 1.0f };
 			Culled[Index].UserData = static_cast<std::uint32_t>(Index);
 			// P2.2: spread the visible set over all four render-state buckets (8 each of the 32 in front).
-			Culled[Index].Bucket = static_cast<std::uint32_t>(Index % 4u);
+			Culled[Index].Bucket     = static_cast<std::uint32_t>(Index % 4u);
+			Culled[Index].MaterialId = (Index % 2u == 0u) ? RedMaterial : GreenMaterial;
 		}
 		Driven->SetInstances(Culled);
 		Checks.Expect(Driven->GetInstanceCount() == 64u, "S2b: 64 instances published");
@@ -2928,6 +2959,8 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				&& RHI.ReadbackTexture(ColorTexture, Width, Height, Pixels,
 					Maho::ERHITextureState::ColorAttachment);
 			std::size_t LitPixels = 0;
+			std::size_t RedPixels = 0;
+			std::size_t GreenPixels = 0;
 			if (bReadback)
 			{
 				for (std::size_t Index = 0; Index + 3u < Pixels.size(); Index += 4u)
@@ -2939,14 +2972,28 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 					{
 						++LitPixels;
 					}
+					// P2.1a: which material shaded this pixel?
+					if (R > 40 && R > G * 2 && R > B * 2)
+					{
+						++RedPixels;
+					}
+					else if (G > 40 && G > R * 2 && G > B * 2)
+					{
+						++GreenPixels;
+					}
 				}
 			}
 			Checks.Expect(bReadback && Width == 128u && Height == 128u,
 				"S2b: the 128x128 colour target was read back");
+
 			if (bIndirectDevice)
 			{
 				Checks.Expect(LitPixels > 100u,
 					"S2b: the MDI draw really rasterized geometry into the colour target");
+				// Gated with the rasterization check: on Vulkan 1.1 nothing is drawn, so no pixel can carry
+				// a material colour there yet (the P2.3 CPU fallback is the open item).
+				Checks.Expect(RedPixels > 20u && GreenPixels > 20u,
+					"P2.1a: the frame contains BOTH material colours (per-instance material lookup works)");
 			}
 			else
 			{

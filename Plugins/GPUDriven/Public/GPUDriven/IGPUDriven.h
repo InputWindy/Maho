@@ -214,6 +214,12 @@ struct FGPUDrivenInstanceDesc
 	/// Clamped by the plugin (an out-of-range value falls into the last bucket rather than being dropped),
 	/// so a caller that never sets it lands in bucket 0 — one bucket, one draw, exactly the old behaviour.
 	std::uint32_t Bucket = 0;
+
+	/// @brief Which registered material shades this instance (`GetGPUDrivenMaterialRegistry()`).
+	///
+	/// `0` is the built-in default, so a caller that never sets it renders unchanged; an out-of-range id
+	/// falls back to it instead of reading another material's record.
+	std::uint32_t MaterialId = 0;
 };
 
 /// @brief How many views one frame may declare (main / shadow cascades / reflection probes).
