@@ -96,10 +96,14 @@ FGPUDrivenCullView      176 B   Planes[6] + ViewProj + CameraPos      （UBO，�
 ### 5.1 Bindless 材质贴图（P2.1b）
 
 **现状**：材质表（64 B SSBO）+ 每实例 `MaterialId` + `flat` varying **已工作**，只是没有贴图采样。
-**起点**：`GPUDrivenModule.cpp` 的 `RegisterMaterial()` —— 加回 `Albedo`/`Sampler` 字段，
-调 `RHI->RegisterBindlessTexture()` 把槽位写进 `Record.Params.Z`。
+**当前代码状态（第 38 轮核实）**：`GPUDrivenModule.cpp:931` 是
+`std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc&)`，**没有 Albedo 字段**；
+`GPUDrivenShaders.h` 里**没有** `uBindlessTextures` / `nonuniformEXT`（bindless 变体已回滚）。
+**起点**：`RegisterMaterial()` 加回 `Albedo`/`Sampler`，调 `RHI->RegisterBindlessTexture()` 把槽位写进
+`Record.Params.Z`（`Params` 的 z 分量在布局里已预留，注释写着 "reserved for P2.1b"）。
 **着色器**：`GPUDrivenShaders.h` 的 `KFragmentShader`，用 `#ifdef GD_BINDLESS_MATERIALS` 包住
-`#extension GL_EXT_nonuniform_qualifier` + `sampler2D uBindlessTextures[]` + `texture(...nonuniformEXT(slot))`。
+`#extension GL_EXT_nonuniform_qualifier` + `sampler2D uBindlessTextures[]` + `texture(...nonuniformEXT(slot))` ——
+**这个宏目前不存在，需要新建**。
 管线侧 `Desc.bUseBindlessSet1 = caps.bBindless`（PSO 缓存的 key **已包含**这个 flag，验证过）。
 **已知障碍**：启用后出现 `VUID-vkCmdDraw-None-09600`（采样图布局 `UNDEFINED`）。
 最后定位到「**同一张纹理被两个导入句柄使用**」，与 P3.2f 的 HZB 双缓冲是同一类问题 —— 先按奇偶双缓冲思路排查。
@@ -107,6 +111,10 @@ FGPUDrivenCullView      176 B   Planes[6] + ViewProj + CameraPos      （UBO，�
 ### 5.2 Mobile（Vulkan 1.1）CPU 回退（P2.3）
 
 **现状**：Mobile 档 `DrawIndexedIndirectCount` 是 no-op，测试显式断言"什么都不画"。
+**当前代码状态（第 38 轮核实）**：`AddDrawPass()` 约第 1195 行是
+`if (bIndirectSupported) { … DrawIndexedIndirectCount … }`，**else 分支并不存在**（第 35 轮的实现已回滚）。
+所以这里不是"填空位"，是从零加一条 CPU 路径。
+
 **第 35 轮已尝试并回滚**（记录实测结果，避免下一个人重跑）：
 - CPU 剔除实现写完了（`AddDrawPass` 的 `else` 分支：复用 `FGPUDrivenCullView` 平面 → 写 `CpuCommandScratch`
   → `UploadBuffer` → `DrawIndexedIndirect`），编译通过、0 warning；
@@ -136,8 +144,11 @@ BVH 的收益要到 10⁶ 才明显。**如果没到那个量级，不建议做*
 **未做，但只差配置**。DefaultGame 的 `MeshFeature` 已经具备全部能力（见 4.3 的验证）。
 JimaoGame 需要两步：
 1. 在它的启动模块表里加 `"GPUDriven"`（对照 `Samples/AgentHost/Private/Main.cpp` 的 `Config.StartupModules`）；
-2. 打开 `r.GPUDriven.Instances`（或在 headless 里设 `MAHO_GPU_DRIVEN=1`）。
-它的渲染特性是否叫 `MeshFeature` 需要确认——如果不是，复制 `PublishToGPUDriven()` 这个函数即可（约 90 行，自包含）。
+2. 打开 `r.GPUDriven.Instances`（或在 headless 里设 `MAHO_GPU_DRIVEN=1`，
+   读取点见 `MeshFeatureModule.cpp:611`）。
+它的渲染特性是否叫 `MeshFeature` 需要确认——如果不是，复制 `PublishToGPUDriven()`
+（`MeshFeatureModule.cpp:222`，约 90 行，自包含）即可；同文件 `:210` 的
+`IsGPUDrivenRequestedByEnvironment()` 是环境变量钩子，复制时一并带上。
 
 ---
 
