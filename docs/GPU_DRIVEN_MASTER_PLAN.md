@@ -33,6 +33,22 @@
 **统计：14 项完成 / 5 项未完成。** 五项未完成项的起点、已排除的路径、已踩的坑，全部记录在
 `docs/GPU_DRIVEN_HANDOFF.md` 第五节，可独立执行。
 
+## 冷启动验证（第 39 轮）
+
+为避免"增量构建侥幸通过"，用 `--fresh` 丢弃全部缓存重新配置再全量构建：
+
+| 步骤 | 结果 |
+|---|---|
+| `cmake --preset runtime --fresh` | Configuring done (7.0s) / Generating done (1.5s) |
+| `cmake --build --preset runtime-release` | **0 error / 0 warning** |
+| `cmake --preset editor --fresh` | Configuring done (13.1s) / Generating done (2.5s) |
+| `cmake --build --preset editor-release` | **0 error / 0 warning** |
+| 冷启动后 RHIDemo HighEnd | 303 / 0 fail，validation 0/0 |
+| 冷启动后 MahoSandbox | 1954 / 0 fail |
+| 冷启动后 AgentHost | 85 checks，仅 editor-Release 的既有 `--script` 断言失败 |
+
+**`Engine/` 归属核验**：`git log --format="%h %s" -- Engine/` 只输出 `0a4d4b3 Initial commit`。
+即整个 GPU-Driven 工作**没有改动 Engine/ 的任何一行** —— 全部落在 `Plugins/`、`Projects/`、`Samples/`、`docs/`。
 ## 最终验收基线（第 37 轮，全量重新构建后复跑）
 
 | 配置 | 构建 | RHIDemo HighEnd | RHIDemo Mobile | MahoSandbox | validation |
