@@ -1,3 +1,50 @@
+# GPU-Driven 工业级管线：最终状态
+
+> 本文件顶部是**最终状态速览**；下方保留的是执行期间的逐阶段记录（含被推翻的判断与踩坑过程），
+> 阅读顺序建议：先看这 40 行，再看 `docs/GPU_DRIVEN_HANDOFF.md`（交接细节），最后按需回查下方历史。
+
+## 完成度总表
+
+| Phase | 项 | 状态 | 关键证据 |
+|---|---|---|---|
+| **0** | PSO 双释放 / bindless 飞行中 UAF | ✅ | 两个真 bug 修复，回归全绿 |
+| 0 | BDA 暴露 / SSBO 瓶颈 | ✅ | `GetBufferDeviceAddress` + 槽位分配表 |
+| 0 | G1 阻塞计数器 | ✅ | 10⁵ 稳态「0 上传 / 0 回读」 |
+| **1** | 常驻 GPUScene + Delta Scatter | ✅ | 无更新帧 scatter=0；换槽正确补课 |
+| 1 | MegaPool 子分配 + `UnregisterMesh` | ✅ | 追加网格只传其字节 |
+| 1 | 顶点量化 32→16 B | ✅ | 往返 <1mm / <1% / <0.1% |
+| 1 | 多视图 ABI | ✅ | 同场景两视图 32 vs 4 |
+| **2** | 四桶分类 + 每桶 MDI | ✅ | 8/8/8/8，`DrawCalls = 4×视图` |
+| 2 | 材质表（无贴图） | ✅ | 同帧两种材质颜色 |
+| 2 | **bindless 材质贴图** | ❌ | 卡在采样图布局；已排除 PSO 缓存假设 |
+| 2 | **Mobile CPU 回退** | ❌ | 实现写完但 `lit=0`，门禁未定位 |
+| **3** | HZB 契约 + GPU 建链 | ✅ | 逐级与 CPU oracle 逐字节相同 |
+| 3 | 遮挡剔除（三方向断言） | ✅ | 剔除 / 保留 / 关开关恢复 |
+| 3 | 16 位精度 + 精确近端 | ✅ | 严格下降且像素逐字节相同 |
+| 3 | Two-Phase 两段闭环 | ✅ | 延迟队列 + Phase2 重测 + 二次绘制 |
+| 3 | **cluster LOD** | ❌ | 未开始（需 meshoptimizer） |
+| 3 | **实例 BVH** | ❌ | 未开始（10⁵ 下无收益，不建议做） |
+| **4** | 10⁵ 实例基准 | ✅ | 4 次绘制 / 0 上传 / 0 回读 / ~4 ms |
+| 4 | MCP 观测 `inspect.gpu_driven` | ✅ | 实例/可见/绘制/上传/剔除率 |
+| 4 | 项目接入（DefaultGame） | ✅ | 实测接管 49 实例，`validation 0/0` |
+| 4 | **JimaoGame 接入** | ❌ | 只差启动模块表 + 开关 |
+| 4 | 五矩阵回归 | ✅ | runtime×3 + editor×2，`failures=0` |
+
+**统计：14 项完成 / 5 项未完成。** 五项未完成项的起点、已排除的路径、已踩的坑，全部记录在
+`docs/GPU_DRIVEN_HANDOFF.md` 第五节，可独立执行。
+
+## 最终验收基线
+
+| 配置 | RHIDemo HighEnd | RHIDemo Mobile | MahoSandbox |
+|---|---|---|---|
+| runtime Debug | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail |
+| runtime Release | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail |
+| runtime Shipping | 302 / 0 fail | 241 / 0 fail | 1953 / 0 fail |
+
+editor Debug/Release：`MahoAgentHost` 85 checks，接管模式 `GPU-Driven took the frame: 49 instances`，`validation 0/0`。
+全矩阵 `Engine/` 零改动、构建 0 warning。
+
+---
 # Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
 > **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
