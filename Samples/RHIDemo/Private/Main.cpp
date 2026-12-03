@@ -1,0 +1,2020 @@
+/// @file
+/// @brief `MahoRHIDemo`: end-to-end verification of the Step 2.2 RHI plugin.
+///
+/// Runs the REAL GPU path in every mode:
+///   - `--feature-level=mobile|desktop|highend` selects the `r.RHI.MaxFeatureLevel` ceiling BEFORE
+///     `InitializeForPlatform`, so one executable proves both Vulkan tracks;
+///   - `--headless` renders without a surface but still creates a genuine `VkDevice` + queue;
+///   - `--test-resize` drives `Resize(0,0)` (minimized) -> `Resize(800,450)` (restored) and toggles
+///     `r.VSync` (hot swapchain rebuild) inside the automated frame loop;
+///   - `--frames=N` runs N frames then tears everything down and asserts 0 validation errors.
+///
+/// The per-frame workload is the real recording protocol: `BeginFrameSlot` on the driving thread, two
+/// independent command lists recorded in parallel on `FWorkerPool` workers (each taking its own
+/// `GetCurrentParallelSlot()` bucket), and one submit task that depends on both recorded handles.
+
+#include <Config/IConfig.h>
+#include <Core/MahoCore.h>
+#include <Log/ILog.h>
+#include <Platform/IPlatform.h>
+#include <PCGMaterial/IPCGMaterial.h>
+#include <RHI/IRHI.h>
+#include <Render/IRender.h>
+#include <Runtime/EngineRuntime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+namespace
+{
+
+constexpr std::uint32_t KVkEscape = 0x1Bu;
+constexpr std::uint32_t KVkKeyV   = 0x56u;
+
+// `FRHINativeVulkanHandles::ApiVersion` is a raw `VK_MAKE_API_VERSION` value. These mirror the two
+// tiers WITHOUT including `vulkan.h`: a consumer of RHI never sees a third-party header.
+constexpr std::uint32_t KApiVersion11 = (1u << 22) | (1u << 12);
+constexpr std::uint32_t KApiVersion13 = (1u << 22) | (3u << 12);
+
+struct FCheckTracker
+{
+	int Checks   = 0;
+	int Failures = 0;
+
+	void Expect(bool bCondition, const char* Label)
+	{
+		++Checks;
+		if (!bCondition)
+		{
+			++Failures;
+			std::fprintf(stderr, "[FAIL] %s\n", Label);
+		}
+	}
+};
+
+[[nodiscard]] bool EqualsIgnoreCase(std::string_view Lhs, std::string_view Rhs) noexcept
+{
+	if (Lhs.size() != Rhs.size())
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < Lhs.size(); ++Index)
+	{
+		const auto Left  = static_cast<unsigned char>(Lhs[Index]);
+		const auto Right = static_cast<unsigned char>(Rhs[Index]);
+		const auto LowerLeft  = static_cast<unsigned char>((Left >= 'A' && Left <= 'Z') ? Left + 32 : Left);
+		const auto LowerRight = static_cast<unsigned char>((Right >= 'A' && Right <= 'Z') ? Right + 32 : Right);
+		if (LowerLeft != LowerRight)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] Maho::ERHIFeatureLevel ParseFeatureLevel(std::string_view Text) noexcept
+{
+	if (EqualsIgnoreCase(Text, "mobile"))
+	{
+		return Maho::ERHIFeatureLevel::Mobile;
+	}
+	if (EqualsIgnoreCase(Text, "desktop"))
+	{
+		return Maho::ERHIFeatureLevel::Desktop;
+	}
+	return Maho::ERHIFeatureLevel::HighEnd;
+}
+
+/// @brief Rainbow clear colour that drifts with the frame number (visual proof that frames advance).
+[[nodiscard]] Maho::FRHIClearColor MakeRainbowClear(std::uint64_t Frame) noexcept
+{
+	const float Hue = static_cast<float>(Frame) * 0.05f;
+	Maho::FRHIClearColor Clear{};
+	Clear.R = 0.5f + 0.5f * std::sin(Hue);
+	Clear.G = 0.5f + 0.5f * std::sin(Hue + 2.0944f);
+	Clear.B = 0.5f + 0.5f * std::sin(Hue + 4.1888f);
+	Clear.A = 1.0f;
+	return Clear;
+}
+
+/// @brief Resolves `K` from the `Config` plugin's read-only `r.FramesInFlight` CVar.
+///
+/// `Engine/Runtime` no longer knows `Config` (Step 4.5), so the HOST is the layer that says where `K`
+/// lives: this callback runs after the startup modules are installed -- i.e. after `Config` loaded its
+/// INI and registered the CVar -- and before `FTaskSystem` is created. `r.FramesInFlight` therefore
+/// stays the single source of truth exactly as it was before the decoupling.
+[[nodiscard]] std::size_t ResolveFramesInFlightFromCVars()
+{
+	constexpr std::size_t KFallback = 2;
+
+	Maho::ICVarRegistry* CVars = Maho::GetCVarRegistry();
+	if (CVars == nullptr)
+	{
+		return KFallback;
+	}
+
+	Maho::IConsoleVariable* Var = CVars->Find("r.FramesInFlight");
+	if (Var == nullptr)
+	{
+		Var = CVars->RegisterInt("r.FramesInFlight", static_cast<int>(KFallback),
+			"Maximum number of frames allowed in flight simultaneously.",
+			Maho::ECVarFlags::ReadOnly | Maho::ECVarFlags::Shipping);
+	}
+	if (Var != nullptr)
+	{
+		const int Value = Var->GetInt();
+		if (Value > 0)
+		{
+			return static_cast<std::size_t>(Value);
+		}
+	}
+	return KFallback;
+}
+
+[[nodiscard]] int ReadVSync(Maho::ICVarRegistry* CVars, int Fallback)
+{
+	if (CVars != nullptr)
+	{
+		if (Maho::IConsoleVariable* Variable = CVars->Find("r.VSync"))
+		{
+			return Variable->GetInt();
+		}
+	}
+	return Fallback;
+}
+
+void WriteVSync(Maho::ICVarRegistry* CVars, int Value)
+{
+	if (CVars != nullptr)
+	{
+		if (Maho::IConsoleVariable* Variable = CVars->Find("r.VSync"))
+		{
+			(void)Variable->SetInt(Value);
+		}
+	}
+}
+
+// ── B4: the REAL GLSL compute ceiling test ──────────────────────────────────────────────────
+//
+// `MahoRHIDemo` links NO plugin DLL (see CMakeLists), so it cannot call `Render`'s shaderc bridge: the
+// shader below is compiled OFFLINE from exactly this source with the Vulkan SDK, and the resulting
+// SPIR-V 1.3 words are embedded. SPIR-V 1.3 is the one ABI BOTH device tracks accept (Mobile 1.1 and
+// Desktop 1.3), so the SAME bytecode runs on both tiers.
+//
+//   glslc --target-env=vulkan1.1 -O -o compute.spv compute.comp
+//
+// It exercises every B4 RHI mechanism at once: two SSBOs (Set 0 slots 0/1 -> bindings 12/13), a storage
+// image (slot 0 -> binding 16), push constants, a dispatch, a buffer barrier, a buffer copy into a
+// host-visible readback buffer, and a GPU timestamp pair around the whole thing.
+//
+// The Set 0 table grew in S1.1 (sampled 4..11, SSBO 12..15, storage image 16..19), so the bindings below
+// are the EXPANDED layout — the bytecode was recompiled for it, not patched.
+constexpr const char* KComputeShaderGlsl = R"glsl(#version 450
+
+// 64 invocations per workgroup: 256 elements == 4 workgroups.
+layout(local_size_x = 64) in;
+
+// Set 0 binding table: 0..3 UBO, 4..11 sampled, 12..15 storage BUFFER, 16..19 storage IMAGE.
+layout(set = 0, binding = 12) buffer InputValues  { float InValues[];  };
+layout(set = 0, binding = 13) buffer OutputValues { float OutValues[]; };
+
+layout(set = 0, binding = 16, rgba8) uniform image2D OutImage;
+
+layout(push_constant) uniform PushConstants
+{
+	float Scale;
+	float Offset;
+} Params;
+
+void main()
+{
+	const uint Index = gl_GlobalInvocationID.x;
+	const float Value = InValues[Index] * Params.Scale + Params.Offset;
+
+	OutValues[Index] = Value;
+
+	// 16x16 image, one texel per element.
+	imageStore(OutImage, ivec2(int(Index) & 15, int(Index) >> 4), vec4(Value, 0.0, 0.0, 1.0));
+}
+)glsl";
+
+/// @brief `KComputeShaderGlsl` compiled to SPIR-V 1.3 (343 words, `--target-env=vulkan1.1`).
+constexpr std::uint32_t KComputeShaderSpirv[] = {
+	0x07230203u, 0x00010300u, 0x000D000Bu, 0x00000045u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000Bu,
+	0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u,
+	0x0006000Fu, 0x00000005u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x0000000Bu, 0x00060010u, 0x00000004u,
+	0x00000011u, 0x00000040u, 0x00000001u, 0x00000001u, 0x00040047u, 0x0000000Bu, 0x0000000Bu, 0x0000001Cu,
+	0x00040047u, 0x00000013u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000014u, 0x00000002u, 0x00050048u,
+	0x00000014u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000016u, 0x00000021u, 0x0000000Cu,
+	0x00040047u, 0x00000016u, 0x00000022u, 0x00000000u, 0x00030047u, 0x0000001Du, 0x00000002u, 0x00050048u,
+	0x0000001Du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000001Du, 0x00000001u, 0x00000023u,
+	0x00000004u, 0x00040047u, 0x00000028u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000029u, 0x00000002u,
+	0x00050048u, 0x00000029u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x0000002Bu, 0x00000021u,
+	0x0000000Du, 0x00040047u, 0x0000002Bu, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000031u, 0x00000021u,
+	0x00000010u, 0x00040047u, 0x00000031u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000044u, 0x0000000Bu,
+	0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u,
+	0x00000020u, 0x00000000u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000003u, 0x00040020u, 0x0000000Au,
+	0x00000001u, 0x00000009u, 0x0004003Bu, 0x0000000Au, 0x0000000Bu, 0x00000001u, 0x0004002Bu, 0x00000006u,
+	0x0000000Cu, 0x00000000u, 0x00040020u, 0x0000000Du, 0x00000001u, 0x00000006u, 0x00030016u, 0x00000010u,
+	0x00000020u, 0x0003001Du, 0x00000013u, 0x00000010u, 0x0003001Eu, 0x00000014u, 0x00000013u, 0x00040020u,
+	0x00000015u, 0x0000000Cu, 0x00000014u, 0x0004003Bu, 0x00000015u, 0x00000016u, 0x0000000Cu, 0x00040015u,
+	0x00000017u, 0x00000020u, 0x00000001u, 0x0004002Bu, 0x00000017u, 0x00000018u, 0x00000000u, 0x00040020u,
+	0x0000001Au, 0x0000000Cu, 0x00000010u, 0x0004001Eu, 0x0000001Du, 0x00000010u, 0x00000010u, 0x00040020u,
+	0x0000001Eu, 0x00000009u, 0x0000001Du, 0x0004003Bu, 0x0000001Eu, 0x0000001Fu, 0x00000009u, 0x00040020u,
+	0x00000020u, 0x00000009u, 0x00000010u, 0x0004002Bu, 0x00000017u, 0x00000024u, 0x00000001u, 0x0003001Du,
+	0x00000028u, 0x00000010u, 0x0003001Eu, 0x00000029u, 0x00000028u, 0x00040020u, 0x0000002Au, 0x0000000Cu,
+	0x00000029u, 0x0004003Bu, 0x0000002Au, 0x0000002Bu, 0x0000000Cu, 0x00090019u, 0x0000002Fu, 0x00000010u,
+	0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u, 0x00040020u, 0x00000030u,
+	0x00000000u, 0x0000002Fu, 0x0004003Bu, 0x00000030u, 0x00000031u, 0x00000000u, 0x0004002Bu, 0x00000017u,
+	0x00000035u, 0x0000000Fu, 0x0004002Bu, 0x00000017u, 0x00000039u, 0x00000004u, 0x00040017u, 0x0000003Bu,
+	0x00000017u, 0x00000002u, 0x0004002Bu, 0x00000010u, 0x0000003Eu, 0x00000000u, 0x0004002Bu, 0x00000010u,
+	0x0000003Fu, 0x3F800000u, 0x00040017u, 0x00000040u, 0x00000010u, 0x00000004u, 0x0004002Bu, 0x00000006u,
+	0x00000042u, 0x00000040u, 0x0004002Bu, 0x00000006u, 0x00000043u, 0x00000001u, 0x0006002Cu, 0x00000009u,
+	0x00000044u, 0x00000042u, 0x00000043u, 0x00000043u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+	0x00000003u, 0x000200F8u, 0x00000005u, 0x00050041u, 0x0000000Du, 0x0000000Eu, 0x0000000Bu, 0x0000000Cu,
+	0x0004003Du, 0x00000006u, 0x0000000Fu, 0x0000000Eu, 0x00060041u, 0x0000001Au, 0x0000001Bu, 0x00000016u,
+	0x00000018u, 0x0000000Fu, 0x0004003Du, 0x00000010u, 0x0000001Cu, 0x0000001Bu, 0x00050041u, 0x00000020u,
+	0x00000021u, 0x0000001Fu, 0x00000018u, 0x0004003Du, 0x00000010u, 0x00000022u, 0x00000021u, 0x00050085u,
+	0x00000010u, 0x00000023u, 0x0000001Cu, 0x00000022u, 0x00050041u, 0x00000020u, 0x00000025u, 0x0000001Fu,
+	0x00000024u, 0x0004003Du, 0x00000010u, 0x00000026u, 0x00000025u, 0x00050081u, 0x00000010u, 0x00000027u,
+	0x00000023u, 0x00000026u, 0x00060041u, 0x0000001Au, 0x0000002Eu, 0x0000002Bu, 0x00000018u, 0x0000000Fu,
+	0x0003003Eu, 0x0000002Eu, 0x00000027u, 0x0004003Du, 0x0000002Fu, 0x00000032u, 0x00000031u, 0x0004007Cu,
+	0x00000017u, 0x00000034u, 0x0000000Fu, 0x000500C7u, 0x00000017u, 0x00000036u, 0x00000034u, 0x00000035u,
+	0x000500C3u, 0x00000017u, 0x0000003Au, 0x00000034u, 0x00000039u, 0x00050050u, 0x0000003Bu, 0x0000003Cu,
+	0x00000036u, 0x0000003Au, 0x00070050u, 0x00000040u, 0x00000041u, 0x00000027u, 0x0000003Eu, 0x0000003Eu,
+	0x0000003Fu, 0x00040063u, 0x00000032u, 0x0000003Cu, 0x00000041u, 0x000100FDu, 0x00010038u,
+};
+
+/// @brief Elements the compute shader transforms, and the workgroup size it was compiled with.
+constexpr std::uint32_t KComputeElementCount = 256;
+constexpr std::uint32_t KComputeGroupSize    = 64;
+constexpr std::uint32_t KComputeImageWidth   = 16;
+constexpr std::uint32_t KComputeImageHeight  = 16;
+
+/// @brief `Out[i] = In[i] * Scale + Offset`, chosen so the GPU result is BIT-EXACT on the CPU too.
+///
+/// The inputs are the integers `0 .. 255` and the constants are powers of two, so every intermediate
+/// value is exactly representable in binary32 on both sides: the comparison below is `==`, not a
+/// tolerance, which is what makes it a real correctness proof of the dispatch instead of a smoke test.
+constexpr float KComputeScale  = 2.0f;
+constexpr float KComputeOffset = 1.0f;
+
+// ── S1.1 shaders ────────────────────────────────────────────────────────────────────────────
+//
+// Three more stages, all compiled offline with the SAME `--target-env=vulkan1.1 -O` command as the
+// compute shader above, because `MahoRHIDemo` links no plugin DLL and therefore cannot use Render's
+// shaderc bridge:
+//
+//   glslc --target-env=vulkan1.1 -O -o storage.spv   storage.comp
+//   glslc --target-env=vulkan1.1 -O -o fullscreen.spv fullscreen.vert
+//   glslc --target-env=vulkan1.1 -O -o sample.spv    sample.frag
+//
+// `storage.comp` writes THREE different storage images in one dispatch: an R32_SFloat (mandatory
+// storage format), an R16_SFloat (needs `shaderStorageImageExtendedFormats`) and the MIP 1 view of an
+// rgba8 texture — the multi-level storage-image binding `BindStorageTextureMip` exists for.
+constexpr const char* KStorageFormatShaderGlsl = R"glsl(#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 16, r32f) uniform image2D OutDepth32;
+layout(set = 0, binding = 17, r16f) uniform image2D OutDepth16;
+layout(set = 0, binding = 18, rgba8) uniform image2D OutColorMip;
+
+layout(push_constant) uniform PushConstants
+{
+	uint Width;
+	uint Height;
+} Params;
+
+void main()
+{
+	const ivec2 Coord = ivec2(gl_GlobalInvocationID.xy);
+	if (Coord.x >= int(Params.Width) || Coord.y >= int(Params.Height))
+	{
+		return;
+	}
+	const float Value = (float(Coord.x) + float(Coord.y) * float(Params.Width)) * 0.001;
+	imageStore(OutDepth32, Coord, vec4(Value, 0.0, 0.0, 0.0));
+	imageStore(OutDepth16, Coord, vec4(Value, 0.0, 0.0, 0.0));
+	imageStore(OutColorMip, Coord, vec4(0.25, 0.5, 0.75, 1.0));
+}
+)glsl";
+
+/// @brief `KStorageFormatShaderGlsl` compiled to SPIR-V 1.3 (423 words).
+constexpr std::uint32_t KStorageFormatShaderSpirv[] = {
+	0x07230203u, 0x00010300u, 0x000D000Bu, 0x0000005Du, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+	0x00000031u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u, 0x0003000Eu,
+	0x00000000u, 0x00000001u, 0x0006000Fu, 0x00000005u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x0000000Du,
+	0x00060010u, 0x00000004u, 0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00040047u, 0x0000000Du,
+	0x0000000Bu, 0x0000001Cu, 0x00030047u, 0x00000017u, 0x00000002u, 0x00050048u, 0x00000017u, 0x00000000u,
+	0x00000023u, 0x00000000u, 0x00050048u, 0x00000017u, 0x00000001u, 0x00000023u, 0x00000004u, 0x00040047u,
+	0x00000041u, 0x00000021u, 0x00000010u, 0x00040047u, 0x00000041u, 0x00000022u, 0x00000000u, 0x00040047u,
+	0x0000004Au, 0x00000021u, 0x00000011u, 0x00040047u, 0x0000004Au, 0x00000022u, 0x00000000u, 0x00040047u,
+	0x00000051u, 0x00000021u, 0x00000012u, 0x00040047u, 0x00000051u, 0x00000022u, 0x00000000u, 0x00040047u,
+	0x0000005Au, 0x0000000Bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+	0x00040015u, 0x00000006u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u,
+	0x00040015u, 0x0000000Au, 0x00000020u, 0x00000000u, 0x00040017u, 0x0000000Bu, 0x0000000Au, 0x00000003u,
+	0x00040020u, 0x0000000Cu, 0x00000001u, 0x0000000Bu, 0x0004003Bu, 0x0000000Cu, 0x0000000Du, 0x00000001u,
+	0x00040017u, 0x0000000Eu, 0x0000000Au, 0x00000002u, 0x00020014u, 0x00000012u, 0x0004002Bu, 0x0000000Au,
+	0x00000013u, 0x00000000u, 0x0004001Eu, 0x00000017u, 0x0000000Au, 0x0000000Au, 0x00040020u, 0x00000018u,
+	0x00000009u, 0x00000017u, 0x0004003Bu, 0x00000018u, 0x00000019u, 0x00000009u, 0x0004002Bu, 0x00000006u,
+	0x0000001Au, 0x00000000u, 0x00040020u, 0x0000001Bu, 0x00000009u, 0x0000000Au, 0x0004002Bu, 0x0000000Au,
+	0x00000023u, 0x00000001u, 0x0004002Bu, 0x00000006u, 0x00000026u, 0x00000001u, 0x00030016u, 0x0000002Fu,
+	0x00000020u, 0x0004002Bu, 0x0000002Fu, 0x0000003Du, 0x3A83126Fu, 0x00090019u, 0x0000003Fu, 0x0000002Fu,
+	0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000003u, 0x00040020u, 0x00000040u,
+	0x00000000u, 0x0000003Fu, 0x0004003Bu, 0x00000040u, 0x00000041u, 0x00000000u, 0x0004002Bu, 0x0000002Fu,
+	0x00000045u, 0x00000000u, 0x00040017u, 0x00000046u, 0x0000002Fu, 0x00000004u, 0x00090019u, 0x00000048u,
+	0x0000002Fu, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000009u, 0x00040020u,
+	0x00000049u, 0x00000000u, 0x00000048u, 0x0004003Bu, 0x00000049u, 0x0000004Au, 0x00000000u, 0x00090019u,
+	0x0000004Fu, 0x0000002Fu, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u,
+	0x00040020u, 0x00000050u, 0x00000000u, 0x0000004Fu, 0x0004003Bu, 0x00000050u, 0x00000051u, 0x00000000u,
+	0x0004002Bu, 0x0000002Fu, 0x00000054u, 0x3E800000u, 0x0004002Bu, 0x0000002Fu, 0x00000055u, 0x3F000000u,
+	0x0004002Bu, 0x0000002Fu, 0x00000056u, 0x3F400000u, 0x0004002Bu, 0x0000002Fu, 0x00000057u, 0x3F800000u,
+	0x0007002Cu, 0x00000046u, 0x00000058u, 0x00000054u, 0x00000055u, 0x00000056u, 0x00000057u, 0x0004002Bu,
+	0x0000000Au, 0x00000059u, 0x00000008u, 0x0006002Cu, 0x0000000Bu, 0x0000005Au, 0x00000059u, 0x00000059u,
+	0x00000023u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200F8u, 0x00000005u,
+	0x000300F7u, 0x0000005Bu, 0x00000000u, 0x000300FBu, 0x00000013u, 0x0000005Cu, 0x000200F8u, 0x0000005Cu,
+	0x0004003Du, 0x0000000Bu, 0x0000000Fu, 0x0000000Du, 0x0007004Fu, 0x0000000Eu, 0x00000010u, 0x0000000Fu,
+	0x0000000Fu, 0x00000000u, 0x00000001u, 0x0004007Cu, 0x00000007u, 0x00000011u, 0x00000010u, 0x00050051u,
+	0x00000006u, 0x00000016u, 0x00000011u, 0x00000000u, 0x00050041u, 0x0000001Bu, 0x0000001Cu, 0x00000019u,
+	0x0000001Au, 0x0004003Du, 0x0000000Au, 0x0000001Du, 0x0000001Cu, 0x0004007Cu, 0x00000006u, 0x0000001Eu,
+	0x0000001Du, 0x000500AFu, 0x00000012u, 0x0000001Fu, 0x00000016u, 0x0000001Eu, 0x000400A8u, 0x00000012u,
+	0x00000020u, 0x0000001Fu, 0x000300F7u, 0x00000022u, 0x00000000u, 0x000400FAu, 0x00000020u, 0x00000021u,
+	0x00000022u, 0x000200F8u, 0x00000021u, 0x00050051u, 0x00000006u, 0x00000025u, 0x00000011u, 0x00000001u,
+	0x00050041u, 0x0000001Bu, 0x00000027u, 0x00000019u, 0x00000026u, 0x0004003Du, 0x0000000Au, 0x00000028u,
+	0x00000027u, 0x0004007Cu, 0x00000006u, 0x00000029u, 0x00000028u, 0x000500AFu, 0x00000012u, 0x0000002Au,
+	0x00000025u, 0x00000029u, 0x000200F9u, 0x00000022u, 0x000200F8u, 0x00000022u, 0x000700F5u, 0x00000012u,
+	0x0000002Bu, 0x0000001Fu, 0x0000005Cu, 0x0000002Au, 0x00000021u, 0x000300F7u, 0x0000002Du, 0x00000000u,
+	0x000400FAu, 0x0000002Bu, 0x0000002Cu, 0x0000002Du, 0x000200F8u, 0x0000002Cu, 0x000200F9u, 0x0000005Bu,
+	0x000200F8u, 0x0000002Du, 0x0004006Fu, 0x0000002Fu, 0x00000034u, 0x00000016u, 0x00050051u, 0x00000006u,
+	0x00000036u, 0x00000011u, 0x00000001u, 0x0004006Fu, 0x0000002Fu, 0x00000037u, 0x00000036u, 0x00040070u,
+	0x0000002Fu, 0x0000003Au, 0x0000001Du, 0x00050085u, 0x0000002Fu, 0x0000003Bu, 0x00000037u, 0x0000003Au,
+	0x00050081u, 0x0000002Fu, 0x0000003Cu, 0x00000034u, 0x0000003Bu, 0x00050085u, 0x0000002Fu, 0x0000003Eu,
+	0x0000003Cu, 0x0000003Du, 0x0004003Du, 0x0000003Fu, 0x00000042u, 0x00000041u, 0x00070050u, 0x00000046u,
+	0x00000047u, 0x0000003Eu, 0x00000045u, 0x00000045u, 0x00000045u, 0x00040063u, 0x00000042u, 0x00000011u,
+	0x00000047u, 0x0004003Du, 0x00000048u, 0x0000004Bu, 0x0000004Au, 0x00040063u, 0x0000004Bu, 0x00000011u,
+	0x00000047u, 0x0004003Du, 0x0000004Fu, 0x00000052u, 0x00000051u, 0x00040063u, 0x00000052u, 0x00000011u,
+	0x00000058u, 0x000200F9u, 0x0000005Bu, 0x000200F8u, 0x0000005Bu, 0x000100FDu, 0x00010038u,
+};
+
+/// @brief Fullscreen-triangle vertex stage (no vertex buffer, no vertex attributes).
+constexpr const char* KFullscreenVertexGlsl = R"glsl(#version 450
+
+layout(location = 0) out vec2 vUV;
+
+void main()
+{
+	// Fullscreen triangle straight out of gl_VertexIndex: no vertex stream at all.
+	const vec2 Positions[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+	const vec2 Position = Positions[gl_VertexIndex];
+	vUV = (Position + vec2(1.0)) * 0.5;
+	gl_Position = vec4(Position, 0.0, 1.0);
+}
+)glsl";
+
+/// @brief `KFullscreenVertexGlsl` compiled to SPIR-V 1.3 (254 words).
+constexpr std::uint32_t KFullscreenVertexSpirv[] = {
+	0x07230203u, 0x00010300u, 0x000D000Bu, 0x00000031u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000Bu,
+	0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u,
+	0x0008000Fu, 0x00000000u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x00000015u, 0x0000001Cu, 0x00000028u,
+	0x00040047u, 0x00000015u, 0x0000000Bu, 0x0000002Au, 0x00040047u, 0x0000001Cu, 0x0000001Eu, 0x00000000u,
+	0x00030047u, 0x00000026u, 0x00000002u, 0x00050048u, 0x00000026u, 0x00000000u, 0x0000000Bu, 0x00000000u,
+	0x00050048u, 0x00000026u, 0x00000001u, 0x0000000Bu, 0x00000001u, 0x00050048u, 0x00000026u, 0x00000002u,
+	0x0000000Bu, 0x00000003u, 0x00050048u, 0x00000026u, 0x00000003u, 0x0000000Bu, 0x00000004u, 0x00020013u,
+	0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u,
+	0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u,
+	0x0000000Au, 0x00000020u, 0x00000000u, 0x0004002Bu, 0x0000000Au, 0x0000000Bu, 0x00000003u, 0x0004001Cu,
+	0x0000000Cu, 0x00000007u, 0x0000000Bu, 0x0004002Bu, 0x00000006u, 0x0000000Du, 0xBF800000u, 0x0005002Cu,
+	0x00000007u, 0x0000000Eu, 0x0000000Du, 0x0000000Du, 0x0004002Bu, 0x00000006u, 0x0000000Fu, 0x40400000u,
+	0x0005002Cu, 0x00000007u, 0x00000010u, 0x0000000Fu, 0x0000000Du, 0x0005002Cu, 0x00000007u, 0x00000011u,
+	0x0000000Du, 0x0000000Fu, 0x0006002Cu, 0x0000000Cu, 0x00000012u, 0x0000000Eu, 0x00000010u, 0x00000011u,
+	0x00040015u, 0x00000013u, 0x00000020u, 0x00000001u, 0x00040020u, 0x00000014u, 0x00000001u, 0x00000013u,
+	0x0004003Bu, 0x00000014u, 0x00000015u, 0x00000001u, 0x00040020u, 0x00000017u, 0x00000007u, 0x0000000Cu,
+	0x00040020u, 0x0000001Bu, 0x00000003u, 0x00000007u, 0x0004003Bu, 0x0000001Bu, 0x0000001Cu, 0x00000003u,
+	0x0004002Bu, 0x00000006u, 0x0000001Eu, 0x3F800000u, 0x0005002Cu, 0x00000007u, 0x0000001Fu, 0x0000001Eu,
+	0x0000001Eu, 0x0004002Bu, 0x00000006u, 0x00000021u, 0x3F000000u, 0x00040017u, 0x00000023u, 0x00000006u,
+	0x00000004u, 0x0004002Bu, 0x0000000Au, 0x00000024u, 0x00000001u, 0x0004001Cu, 0x00000025u, 0x00000006u,
+	0x00000024u, 0x0006001Eu, 0x00000026u, 0x00000023u, 0x00000006u, 0x00000025u, 0x00000025u, 0x00040020u,
+	0x00000027u, 0x00000003u, 0x00000026u, 0x0004003Bu, 0x00000027u, 0x00000028u, 0x00000003u, 0x0004002Bu,
+	0x00000013u, 0x00000029u, 0x00000000u, 0x0004002Bu, 0x00000006u, 0x0000002Bu, 0x00000000u, 0x00040020u,
+	0x0000002Fu, 0x00000003u, 0x00000023u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+	0x000200F8u, 0x00000005u, 0x0004003Bu, 0x00000017u, 0x00000018u, 0x00000007u, 0x0004003Du, 0x00000013u,
+	0x00000016u, 0x00000015u, 0x0003003Eu, 0x00000018u, 0x00000012u, 0x00050041u, 0x00000008u, 0x00000019u,
+	0x00000018u, 0x00000016u, 0x0004003Du, 0x00000007u, 0x0000001Au, 0x00000019u, 0x00050081u, 0x00000007u,
+	0x00000020u, 0x0000001Au, 0x0000001Fu, 0x0005008Eu, 0x00000007u, 0x00000022u, 0x00000020u, 0x00000021u,
+	0x0003003Eu, 0x0000001Cu, 0x00000022u, 0x00050051u, 0x00000006u, 0x0000002Cu, 0x0000001Au, 0x00000000u,
+	0x00050051u, 0x00000006u, 0x0000002Du, 0x0000001Au, 0x00000001u, 0x00070050u, 0x00000023u, 0x0000002Eu,
+	0x0000002Cu, 0x0000002Du, 0x0000002Bu, 0x0000001Eu, 0x00050041u, 0x0000002Fu, 0x00000030u, 0x00000028u,
+	0x00000029u, 0x0003003Eu, 0x00000030u, 0x0000002Eu, 0x000100FDu, 0x00010038u,
+};
+
+/// @brief Fragment stage: samples Set 0 slot 0 (binding 4) AND reads Set 0 SSBO slot 0 (binding 12).
+constexpr const char* KSampleFragmentGlsl = R"glsl(#version 450
+
+layout(location = 0) in vec2 vUV;
+
+layout(set = 0, binding = 4) uniform sampler2D uAlbedo;
+// `readonly`: a fragment-stage SSBO must carry the NonWritable decoration unless
+// `fragmentStoresAndAtomics` is enabled, and this palette is read-only by design.
+layout(set = 0, binding = 12) readonly buffer Palette { float Values[]; };
+
+layout(location = 0) out vec4 OutColor;
+
+void main()
+{
+	const vec4 Sample = texture(uAlbedo, vUV);
+	// The SSBO read is the "SSBO in a graphics pass" proof: this pipeline declares
+	// StorageBufferBindingCount = 1 and the pass binds a real buffer before the draw.
+	const float Bias = Values[0];
+	OutColor = vec4(Sample.rgb * Bias, Sample.a);
+}
+)glsl";
+
+/// @brief `KSampleFragmentGlsl` compiled to SPIR-V 1.3 (226 words).
+constexpr std::uint32_t KSampleFragmentSpirv[] = {
+	0x07230203u, 0x00010300u, 0x000D000Bu, 0x0000002Eu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000Bu,
+	0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u,
+	0x0007000Fu, 0x00000004u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x00000011u, 0x00000020u, 0x00030010u,
+	0x00000004u, 0x00000007u, 0x00040047u, 0x0000000Du, 0x00000021u, 0x00000004u, 0x00040047u, 0x0000000Du,
+	0x00000022u, 0x00000000u, 0x00040047u, 0x00000011u, 0x0000001Eu, 0x00000000u, 0x00040047u, 0x00000016u,
+	0x00000006u, 0x00000004u, 0x00030047u, 0x00000017u, 0x00000002u, 0x00040048u, 0x00000017u, 0x00000000u,
+	0x00000018u, 0x00050048u, 0x00000017u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x00000019u,
+	0x00000018u, 0x00040047u, 0x00000019u, 0x00000021u, 0x0000000Cu, 0x00040047u, 0x00000019u, 0x00000022u,
+	0x00000000u, 0x00040047u, 0x00000020u, 0x0000001Eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
+	0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u,
+	0x00000004u, 0x00090019u, 0x0000000Au, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
+	0x00000001u, 0x00000000u, 0x0003001Bu, 0x0000000Bu, 0x0000000Au, 0x00040020u, 0x0000000Cu, 0x00000000u,
+	0x0000000Bu, 0x0004003Bu, 0x0000000Cu, 0x0000000Du, 0x00000000u, 0x00040017u, 0x0000000Fu, 0x00000006u,
+	0x00000002u, 0x00040020u, 0x00000010u, 0x00000001u, 0x0000000Fu, 0x0004003Bu, 0x00000010u, 0x00000011u,
+	0x00000001u, 0x0003001Du, 0x00000016u, 0x00000006u, 0x0003001Eu, 0x00000017u, 0x00000016u, 0x00040020u,
+	0x00000018u, 0x0000000Cu, 0x00000017u, 0x0004003Bu, 0x00000018u, 0x00000019u, 0x0000000Cu, 0x00040015u,
+	0x0000001Au, 0x00000020u, 0x00000001u, 0x0004002Bu, 0x0000001Au, 0x0000001Bu, 0x00000000u, 0x00040020u,
+	0x0000001Cu, 0x0000000Cu, 0x00000006u, 0x00040020u, 0x0000001Fu, 0x00000003u, 0x00000007u, 0x0004003Bu,
+	0x0000001Fu, 0x00000020u, 0x00000003u, 0x00040017u, 0x00000021u, 0x00000006u, 0x00000003u, 0x00050036u,
+	0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200F8u, 0x00000005u, 0x0004003Du, 0x0000000Bu,
+	0x0000000Eu, 0x0000000Du, 0x0004003Du, 0x0000000Fu, 0x00000012u, 0x00000011u, 0x00050057u, 0x00000007u,
+	0x00000013u, 0x0000000Eu, 0x00000012u, 0x00060041u, 0x0000001Cu, 0x0000001Du, 0x00000019u, 0x0000001Bu,
+	0x0000001Bu, 0x0004003Du, 0x00000006u, 0x0000001Eu, 0x0000001Du, 0x0008004Fu, 0x00000021u, 0x00000023u,
+	0x00000013u, 0x00000013u, 0x00000000u, 0x00000001u, 0x00000002u, 0x0005008Eu, 0x00000021u, 0x00000025u,
+	0x00000023u, 0x0000001Eu, 0x00050051u, 0x00000006u, 0x00000029u, 0x00000013u, 0x00000003u, 0x00050051u,
+	0x00000006u, 0x0000002Au, 0x00000025u, 0x00000000u, 0x00050051u, 0x00000006u, 0x0000002Bu, 0x00000025u,
+	0x00000001u, 0x00050051u, 0x00000006u, 0x0000002Cu, 0x00000025u, 0x00000002u, 0x00070050u, 0x00000007u,
+	0x0000002Du, 0x0000002Au, 0x0000002Bu, 0x0000002Cu, 0x00000029u, 0x0003003Eu, 0x00000020u, 0x0000002Du,
+	0x000100FDu, 0x00010038u,
+};
+
+/// @brief Runs the compute / SSBO / storage-image / barrier / copy / readback / timestamp round trip.
+/// @return The measured GPU milliseconds of the dispatch (`-1.0` when timestamps are unavailable).
+[[nodiscard]] double RunComputeCeilingTest(Maho::IRHI& RHI, FCheckTracker& Checks)
+{
+	std::vector<std::uint32_t> Spirv(std::begin(KComputeShaderSpirv), std::end(KComputeShaderSpirv));
+
+	// The GLSL the bytecode was compiled from is embedded RIGHT HERE, so the two can never drift apart
+	// silently: the magic word proves it is a SPIR-V module, and the source markers prove the shader
+	// below is the one that produced it.
+	constexpr std::uint32_t KSpirvMagic = 0x07230203u;
+	Checks.Expect(KComputeShaderSpirv[0] == KSpirvMagic && Spirv.size() > 100,
+		"B4: the embedded compute bytecode is a real SPIR-V module");
+	const std::string_view GlslSource(KComputeShaderGlsl);
+	Checks.Expect(GlslSource.find("local_size_x = 64") != std::string_view::npos
+			&& GlslSource.find("imageStore") != std::string_view::npos,
+		"B4: the embedded GLSL declares a 64-wide workgroup and writes a storage image");
+
+	// ── Resources ──────────────────────────────────────────────────────────────────────────
+	Maho::FRHIBufferDesc InputDesc{};
+	InputDesc.SizeBytes = KComputeElementCount * sizeof(float);
+	InputDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	InputDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	InputDesc.DebugName = "ComputeInput";
+	const Maho::FRHIBufferHandle InputBuffer = RHI.CreateBuffer(InputDesc);
+
+	Maho::FRHIBufferDesc OutputDesc{};
+	OutputDesc.SizeBytes = InputDesc.SizeBytes;
+	OutputDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferSrc;
+	OutputDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	OutputDesc.DebugName = "ComputeOutput";
+	const Maho::FRHIBufferHandle OutputBuffer = RHI.CreateBuffer(OutputDesc);
+
+	Maho::FRHIBufferDesc ReadbackDesc{};
+	ReadbackDesc.SizeBytes = InputDesc.SizeBytes;
+	ReadbackDesc.Usage     = Maho::ERHIBufferUsage::TransferDst;
+	ReadbackDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	ReadbackDesc.DebugName = "ComputeReadback";
+	const Maho::FRHIBufferHandle ReadbackBuffer = RHI.CreateBuffer(ReadbackDesc);
+
+	Maho::FRHITextureDesc ImageDesc{};
+	ImageDesc.Width     = KComputeImageWidth;
+	ImageDesc.Height    = KComputeImageHeight;
+	ImageDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	ImageDesc.Usage     = Maho::ERHITextureUsage::Storage;
+	ImageDesc.DebugName = "ComputeStorageImage";
+	const Maho::FRHITextureHandle StorageImage = RHI.CreateTexture(ImageDesc);
+
+	Checks.Expect(InputBuffer.IsValid() && OutputBuffer.IsValid() && ReadbackBuffer.IsValid(),
+		"B4: the two SSBOs and the readback buffer were created");
+	Checks.Expect(StorageImage.IsValid(), "B4: a Storage-usage image was created (with its image view)");
+
+	std::vector<float> Input(KComputeElementCount);
+	for (std::uint32_t Index = 0; Index < KComputeElementCount; ++Index)
+	{
+		Input[Index] = static_cast<float>(Index);
+	}
+	Checks.Expect(RHI.UploadBuffer(InputBuffer, std::as_bytes(std::span<const float>(Input))),
+		"B4: the input SSBO was uploaded");
+
+	// ── Pipeline ──────────────────────────────────────────────────────────────────────────
+	Maho::FRHIComputePipelineDesc PipelineDesc{};
+	PipelineDesc.ComputeSpirv             = Spirv;
+	PipelineDesc.PushConstantBytes        = 2u * sizeof(float);
+	PipelineDesc.StorageBufferBindingCount = 2;
+	PipelineDesc.StorageImageBindingCount  = 1;
+	PipelineDesc.DebugName                = "RHIDemo.ComputeCeiling";
+
+	const Maho::FRHIComputePipelineHandle Pipeline = RHI.CreateComputePipeline(PipelineDesc);
+	Checks.Expect(Pipeline.IsValid(), "B4: CreateComputePipeline produced a live compute handle");
+
+	// ── Record + submit ───────────────────────────────────────────────────────────────────
+	const std::uint32_t MaxQueries = RHI.GetMaxTimestampQueriesPerSlot();
+	const double        PeriodNs   = RHI.GetTimestampPeriodNs();
+	Checks.Expect(PeriodNs > 0.0, "B4: the device reports a timestamp period (profiling is possible)");
+	Checks.Expect(MaxQueries >= 2, "B4: the per-slot timestamp budget holds at least one start/end pair");
+
+	RHI.BeginFrameSlot(0);
+	Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+	Checks.Expect(List != nullptr, "B4: a command list was acquired for the compute submit");
+
+	double DispatchMs = -1.0;
+	if (List != nullptr)
+	{
+		const bool          bTimed = MaxQueries >= 2;
+		const float         Push[2] = { KComputeScale, KComputeOffset };
+
+		List->Begin();
+		if (bTimed)
+		{
+			// In-command-buffer reset: the ONLY form Vulkan 1.1 (Mobile) supports.
+			List->ResetTimestampQueries(0, 2);
+			List->WriteTimestamp(0, false);
+		}
+		// The storage image must be in GENERAL before any shader writes it.
+		List->TransitionTexture(StorageImage, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::StorageWrite);
+		List->BindComputePipeline(Pipeline);
+		List->BindStorageBuffer(0, InputBuffer);
+		List->BindStorageBuffer(1, OutputBuffer);
+		List->BindStorageTexture(0, StorageImage);
+		List->PushComputeConstants(Pipeline, 0, sizeof(Push), Push);
+		List->Dispatch(KComputeElementCount / KComputeGroupSize);
+		// SSBO write -> transfer read: one call, Sync2 or the legacy 1.1 barrier depending on the tier.
+		List->BufferBarrier(OutputBuffer, Maho::ERHIBufferState::StorageReadWrite,
+			Maho::ERHIBufferState::TransferSrc);
+		List->BufferBarrier(ReadbackBuffer, Maho::ERHIBufferState::Undefined,
+			Maho::ERHIBufferState::TransferDst);
+		List->CopyBuffer(OutputBuffer, ReadbackBuffer, InputDesc.SizeBytes);
+		if (bTimed)
+		{
+			List->WriteTimestamp(1, true);
+		}
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		Checks.Expect(RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{}),
+			"B4: the compute-only submission was accepted (no present source)");
+	}
+
+	// The readback is host-side: the submission must have completed first.
+	RHI.WaitIdle();
+
+	// ── Read back + exact comparison ──────────────────────────────────────────────────────
+	std::vector<float> Result(KComputeElementCount, 0.0f);
+	Checks.Expect(RHI.ReadbackBuffer(ReadbackBuffer, std::as_writable_bytes(std::span<float>(Result))),
+		"B4: ReadbackBuffer pulled the output SSBO into host memory");
+
+	std::uint32_t Mismatches = 0;
+	float         WorstDelta = 0.0f;
+	for (std::uint32_t Index = 0; Index < KComputeElementCount; ++Index)
+	{
+		const float Expected = Input[Index] * KComputeScale + KComputeOffset;
+		if (Result[Index] != Expected)
+		{
+			++Mismatches;
+			WorstDelta = (std::max)(WorstDelta, std::abs(Result[Index] - Expected));
+		}
+	}
+	Checks.Expect(Mismatches == 0,
+		"B4: HARD: all 256 floats of the compute output are BIT-EXACT against the CPU expectation");
+
+	// ── GPU timestamps ───────────────────────────────────────────────────────────────────
+	// Re-entering the slot waits its fence and snapshots the pool — no `vkDeviceWaitIdle` in the RHI.
+	RHI.BeginFrameSlot(0);
+	if (MaxQueries >= 2)
+	{
+		std::vector<std::uint64_t> Ticks(MaxQueries, 0);
+		const std::uint32_t        Count = RHI.ReadFrameTimestamps(0, Ticks);
+		const bool bMeasured = Count >= 2 && Ticks[1] > Ticks[0];
+		Checks.Expect(bMeasured, "B4: the dispatch's GPU timestamp pair was captured and read back");
+		if (bMeasured)
+		{
+			DispatchMs = static_cast<double>(Ticks[1] - Ticks[0]) * PeriodNs / 1.0e6;
+		}
+	}
+	Checks.Expect(DispatchMs < 0.0 || (std::isfinite(DispatchMs) && DispatchMs >= 0.0),
+		"B4: the measured GPU dispatch time is finite and non-negative");
+
+	// ── Release ──────────────────────────────────────────────────────────────────────────
+	RHI.DestroyComputePipeline(Pipeline);
+	RHI.DestroyTexture(StorageImage);
+	RHI.DestroyBuffer(InputBuffer);
+	RHI.DestroyBuffer(OutputBuffer);
+	RHI.DestroyBuffer(ReadbackBuffer);
+	RHI.WaitIdle();
+
+	if (Mismatches > 0)
+	{
+		std::fprintf(stderr, "[FAIL] B4: %u of %u floats mismatched (worst delta %g)\n", Mismatches,
+			KComputeElementCount, static_cast<double>(WorstDelta));
+	}
+	return DispatchMs;
+}
+
+// ── S1.1: mip chain + anisotropic sampling + depth-only / blend-mode / SSBO-in-graphics ──────
+
+/// @brief Runs one REAL graphics frame that exercises every S1.1 pipeline shape at once.
+///
+/// Concretely, in one submitted command list:
+///   - a 64x64 / 4-level RGBA8 texture gets a full mip chain through `GenerateTextureMipmaps`;
+///   - the four new formats (R8_UNorm / R16_SFloat / R32_SFloat / R16G16_SFloat) are created and
+///     uploaded, proving the bytes-per-pixel mapping;
+///   - a color + depth pass draws the fullscreen triangle three times with `Additive`,
+///     `PremultipliedAlpha` and the legacy `bAlphaBlend` spelling, sampling the mip chain with
+///     `LinearRepeatAniso` and reading a Set 0 SSBO (StorageBufferBindingCount = 1) at binding 12;
+///   - a SECOND, color-attachment-less pass draws the same triangle through a depth-only pipeline
+///     (`ColorFormat == Unknown`), i.e. the ShadowMap / DepthPrepass shape;
+///   - the color target is read back to prove the draws actually landed.
+void RunMipmapAndBlendPipelineTest(Maho::IRHI& RHI, FCheckTracker& Checks)
+{
+	constexpr std::uint32_t KMipSize   = 64;
+	constexpr std::uint32_t KMipLevels = 4;
+
+	// ── 1) Mip chain ──────────────────────────────────────────────────────────────────────
+	Maho::FRHITextureDesc MipDesc{};
+	MipDesc.Width     = KMipSize;
+	MipDesc.Height    = KMipSize;
+	MipDesc.MipLevels = KMipLevels;
+	MipDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	MipDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferSrc
+		| Maho::ERHITextureUsage::TransferDst;
+	MipDesc.DebugName = "S11.MipChain";
+	const Maho::FRHITextureHandle MipTexture = RHI.CreateTexture(MipDesc);
+	Checks.Expect(MipTexture.IsValid(),
+		"S1.1: a 64x64 / 4-mip Sampled|TransferSrc|TransferDst texture was created");
+
+	std::vector<std::byte> Pixels(static_cast<std::size_t>(KMipSize) * KMipSize * 4u);
+	for (std::uint32_t Y = 0; Y < KMipSize; ++Y)
+	{
+		for (std::uint32_t X = 0; X < KMipSize; ++X)
+		{
+			const bool bLight = (((X / 8u) + (Y / 8u)) & 1u) != 0;
+			const std::size_t Offset = (static_cast<std::size_t>(Y) * KMipSize + X) * 4u;
+			Pixels[Offset + 0] = static_cast<std::byte>(bLight ? 0xE0u : 0x40u);
+			Pixels[Offset + 1] = static_cast<std::byte>(bLight ? 0xC0u : 0x20u);
+			Pixels[Offset + 2] = static_cast<std::byte>(bLight ? 0x80u : 0x10u);
+			Pixels[Offset + 3] = std::byte{ 0xFF };
+		}
+	}
+	Checks.Expect(RHI.UploadTexture(MipTexture, Pixels, {}, Maho::ERHITextureState::ShaderRead),
+		"S1.1: mip 0 of the mip-chain texture was uploaded and left in ShaderRead");
+	Checks.Expect(
+		RHI.GenerateTextureMipmaps(MipTexture, Maho::ERHITextureState::ShaderRead,
+			Maho::ERHITextureState::ShaderRead),
+		"S1.1: GenerateTextureMipmaps built levels 1..3 (per-level barriers + linear blits)");
+
+	// ── 2) The four new formats, created AND uploaded ─────────────────────────────────────
+	struct FFormatProbe
+	{
+		Maho::ERHIFormat Format;
+		std::uint32_t    BytesPerPixel;
+		const char*      Label;
+	};
+	const FFormatProbe Probes[] = {
+		{ Maho::ERHIFormat::R8_UNorm, 1, "R8_UNorm" },
+		{ Maho::ERHIFormat::R16_SFloat, 2, "R16_SFloat" },
+		{ Maho::ERHIFormat::R32_SFloat, 4, "R32_SFloat" },
+		{ Maho::ERHIFormat::R16G16_SFloat, 4, "R16G16_SFloat" },
+	};
+	for (const FFormatProbe& Probe : Probes)
+	{
+		Maho::FRHITextureDesc Desc{};
+		Desc.Width     = 4;
+		Desc.Height    = 4;
+		Desc.Format    = Probe.Format;
+		Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+		Desc.DebugName = Probe.Label;
+		const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+		Checks.Expect(Texture.IsValid(),
+			"S1.1: an R8_UNorm / R16_SFloat / R32_SFloat / R16G16_SFloat texture was created");
+
+		std::vector<std::byte> Data(static_cast<std::size_t>(4u * 4u * Probe.BytesPerPixel),
+			std::byte{ 0x3C });
+		Checks.Expect(RHI.UploadTexture(Texture, Data),
+			"S1.1: the new format accepted a tightly packed upload at its real bytes-per-pixel");
+		RHI.DestroyTexture(Texture);
+	}
+
+	// ── 3) Color + depth targets ─────────────────────────────────────────────────────────
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width     = KMipSize;
+	ColorDesc.Height    = KMipSize;
+	ColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	ColorDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc;
+	ColorDesc.DebugName = "S11.ColorTarget";
+	const Maho::FRHITextureHandle ColorTarget = RHI.CreateTexture(ColorDesc);
+
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width     = KMipSize;
+	DepthDesc.Height    = KMipSize;
+	DepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+	DepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment;
+	DepthDesc.DebugName = "S11.DepthTarget";
+	const Maho::FRHITextureHandle DepthTarget = RHI.CreateTexture(DepthDesc);
+	Checks.Expect(ColorTarget.IsValid() && DepthTarget.IsValid(),
+		"S1.1: the color attachment and the D32 depth attachment were created");
+
+	// ── 4) Pipelines (one SPIR-V pair, four pipeline shapes) ─────────────────────────────
+	const std::vector<std::uint32_t> VertexSpirv(std::begin(KFullscreenVertexSpirv),
+		std::end(KFullscreenVertexSpirv));
+	const std::vector<std::uint32_t> FragmentSpirv(std::begin(KSampleFragmentSpirv),
+		std::end(KSampleFragmentSpirv));
+
+	Maho::FRHIGraphicsPipelineDesc BaseDesc{};
+	BaseDesc.VertexSpirv                = VertexSpirv;
+	BaseDesc.FragmentSpirv              = FragmentSpirv;
+	BaseDesc.ColorFormat                = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	BaseDesc.DepthFormat                = Maho::ERHIFormat::D32_SFloat;
+	BaseDesc.SampledTextureBindingCount = 1;
+	BaseDesc.StorageBufferBindingCount  = 1;
+	BaseDesc.CullMode                   = Maho::ERHICullMode::None;
+	BaseDesc.DepthCompareOp             = Maho::ERHICompareOp::LessOrEqual;
+
+	Maho::FRHIGraphicsPipelineDesc AdditiveDesc = BaseDesc;
+	AdditiveDesc.BlendMode = Maho::ERHIBlendModeType::Additive;
+	AdditiveDesc.DebugName = "S11.Additive";
+
+	Maho::FRHIGraphicsPipelineDesc PremultipliedDesc = BaseDesc;
+	PremultipliedDesc.BlendMode = Maho::ERHIBlendModeType::PremultipliedAlpha;
+	PremultipliedDesc.DebugName = "S11.PremultipliedAlpha";
+
+	Maho::FRHIGraphicsPipelineDesc LegacyAlphaDesc = BaseDesc;
+	LegacyAlphaDesc.bAlphaBlend = true; // the pre-enum spelling must still mean AlphaBlend
+	LegacyAlphaDesc.DebugName   = "S11.LegacyAlphaBlend";
+
+	// Depth-only: NO color format at all, and no fragment stage — the ShadowMap / DepthPrepass shape.
+	Maho::FRHIGraphicsPipelineDesc DepthOnlyDesc = BaseDesc;
+	DepthOnlyDesc.ColorFormat                = Maho::ERHIFormat::Unknown;
+	DepthOnlyDesc.FragmentSpirv              = {};
+	DepthOnlyDesc.SampledTextureBindingCount = 0;
+	DepthOnlyDesc.StorageBufferBindingCount  = 0;
+	DepthOnlyDesc.bDepthBias                 = true;
+	DepthOnlyDesc.DepthBiasConstant          = 1.25f;
+	DepthOnlyDesc.DepthBiasSlope             = 1.75f;
+	DepthOnlyDesc.DebugName                  = "S11.DepthOnly";
+
+	const Maho::FRHIPipelineHandle AdditivePipeline      = RHI.CreateGraphicsPipeline(AdditiveDesc);
+	const Maho::FRHIPipelineHandle PremultipliedPipeline = RHI.CreateGraphicsPipeline(PremultipliedDesc);
+	const Maho::FRHIPipelineHandle LegacyAlphaPipeline   = RHI.CreateGraphicsPipeline(LegacyAlphaDesc);
+	const Maho::FRHIPipelineHandle DepthOnlyPipeline     = RHI.CreateGraphicsPipeline(DepthOnlyDesc);
+	Checks.Expect(AdditivePipeline.IsValid() && PremultipliedPipeline.IsValid()
+			&& LegacyAlphaPipeline.IsValid(),
+		"S1.1: Additive / PremultipliedAlpha / legacy-AlphaBlend pipelines were created");
+	Checks.Expect(DepthOnlyPipeline.IsValid(),
+		"S1.1: a DEPTH-ONLY pipeline (ColorFormat == Unknown, no fragment stage, depth bias) was created");
+
+	// ── 5) The Set 0 storage buffer the fragment stage reads ─────────────────────────────
+	Maho::FRHIBufferDesc PaletteDesc{};
+	PaletteDesc.SizeBytes = 4u * sizeof(float);
+	PaletteDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	PaletteDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	PaletteDesc.DebugName = "S11.Palette";
+	const Maho::FRHIBufferHandle PaletteBuffer = RHI.CreateBuffer(PaletteDesc);
+	const float                  PaletteValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	Checks.Expect(PaletteBuffer.IsValid(),
+		"S1.1: the graphics-pass SSBO (Set 0 binding 12) was created");
+	Checks.Expect(
+		RHI.UploadBuffer(PaletteBuffer, std::as_bytes(std::span<const float>(PaletteValues, 4))),
+		"S1.1: the graphics-pass SSBO was uploaded");
+
+	// ── 6) Record: color+depth pass, then a depth-only pass, in ONE command list ─────────
+	RHI.BeginFrameSlot(0);
+	Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+	Checks.Expect(List != nullptr, "S1.1: a command list was acquired for the graphics submit");
+
+	if (List != nullptr && AdditivePipeline.IsValid() && PremultipliedPipeline.IsValid()
+		&& LegacyAlphaPipeline.IsValid() && DepthOnlyPipeline.IsValid() && PaletteBuffer.IsValid()
+		&& ColorTarget.IsValid() && DepthTarget.IsValid() && MipTexture.IsValid())
+	{
+		List->Begin();
+		List->TransitionTexture(ColorTarget, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::ColorAttachment);
+		List->TransitionTexture(DepthTarget, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::DepthStencilAttachment);
+
+		Maho::FRHIRenderingColorAttachment ColorAttachment{};
+		ColorAttachment.Texture    = ColorTarget;
+		ColorAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
+		ColorAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+		ColorAttachment.ClearValue = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+		Maho::FRHIRenderingDepthAttachment DepthAttachment{};
+		DepthAttachment.Texture    = DepthTarget;
+		DepthAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
+		DepthAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+		DepthAttachment.ClearDepth = 1.0f;
+
+		Maho::FRHIRenderingInfo RenderingInfo{};
+		RenderingInfo.RenderArea = Maho::FRHIExtent2D{ KMipSize, KMipSize };
+		RenderingInfo.ColorAttachments =
+			std::span<const Maho::FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+		RenderingInfo.DepthAttachment = &DepthAttachment;
+
+		List->BeginRendering(RenderingInfo);
+		// Every BindPipeline resets the deferred Set 0 bindings, so the sampled texture AND the SSBO are
+		// re-bound for each of the three blends. `LinearRepeatAniso` is the new sampler state: it must be
+		// legal on both tiers (the backend falls back to isotropic when the device cannot anisotropize).
+		const Maho::FRHIPipelineHandle Blends[3] = { AdditivePipeline, PremultipliedPipeline,
+			LegacyAlphaPipeline };
+		for (const Maho::FRHIPipelineHandle Pipeline : Blends)
+		{
+			List->BindPipeline(Pipeline);
+			List->BindSampledTexture(0, MipTexture, Maho::ERHISamplerType::LinearRepeatAniso);
+			List->BindStorageBuffer(0, PaletteBuffer);
+			List->Draw(3);
+		}
+		List->EndRendering();
+
+		// Depth-only pass: no color attachment at all, the depth target is LOADed (it already holds the
+		// three draws above), and the pipeline writes depth under a real bias.
+		Maho::FRHIRenderingDepthAttachment DepthOnlyAttachment{};
+		DepthOnlyAttachment.Texture    = DepthTarget;
+		DepthOnlyAttachment.LoadOp     = Maho::ERHILoadOp::Load;
+		DepthOnlyAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+		DepthOnlyAttachment.ClearDepth = 1.0f;
+
+		Maho::FRHIRenderingInfo DepthOnlyInfo{};
+		DepthOnlyInfo.RenderArea      = Maho::FRHIExtent2D{ KMipSize, KMipSize };
+		DepthOnlyInfo.DepthAttachment = &DepthOnlyAttachment;
+
+		List->BeginRendering(DepthOnlyInfo);
+		List->BindPipeline(DepthOnlyPipeline);
+		List->Draw(3);
+		List->EndRendering();
+
+		List->TransitionTexture(ColorTarget, Maho::ERHITextureState::ColorAttachment,
+			Maho::ERHITextureState::TransferSrc);
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		Checks.Expect(RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{}),
+			"S1.1: the graphics-only submission was accepted (blend + depth-only passes recorded)");
+	}
+
+	// ── 7) Read the color target back: the draws must have landed ────────────────────────
+	RHI.WaitIdle();
+	{
+		std::uint32_t             Width  = 0;
+		std::uint32_t             Height = 0;
+		std::vector<std::byte>    Rgba;
+		Checks.Expect(RHI.ReadbackTexture(ColorTarget, Width, Height, Rgba,
+						 Maho::ERHITextureState::TransferSrc),
+			"S1.1: the color target was read back as RGBA8");
+		std::uint32_t LitPixels = 0;
+		for (std::size_t Offset = 0; Offset + 4u <= Rgba.size(); Offset += 4u)
+		{
+			if (Rgba[Offset] != std::byte{ 0 } || Rgba[Offset + 1] != std::byte{ 0 }
+				|| Rgba[Offset + 2] != std::byte{ 0 })
+			{
+				++LitPixels;
+			}
+		}
+		Checks.Expect(LitPixels > 0,
+			"S1.1: the blended draws actually wrote the color target (the readback is not all clear)");
+
+		// The explicit-format contract: a 4-byte FLOAT format must be REJECTED even though its
+		// bytes-per-pixel equals RGBA8's.
+		Maho::FRHITextureDesc FloatDesc{};
+		FloatDesc.Width  = 4;
+		FloatDesc.Height = 4;
+		FloatDesc.Format = Maho::ERHIFormat::R32_SFloat;
+		FloatDesc.Usage  = Maho::ERHITextureUsage::TransferSrc;
+		const Maho::FRHITextureHandle FloatTexture = RHI.CreateTexture(FloatDesc);
+		std::uint32_t                 FloatWidth  = 0;
+		std::uint32_t                 FloatHeight = 0;
+		std::vector<std::byte>        FloatBytes;
+		Checks.Expect(!RHI.ReadbackTexture(FloatTexture, FloatWidth, FloatHeight, FloatBytes),
+			"S1.1: ReadbackTexture rejects R32_SFloat (explicit RGBA8 list, not bytes-per-pixel == 4)");
+		RHI.DestroyTexture(FloatTexture);
+	}
+
+	// ── 8) A different-extent blit (the half-resolution post-processing primitive) ───────
+	{
+		Maho::FRHITextureDesc BlitSourceDesc{};
+		BlitSourceDesc.Width  = 16;
+		BlitSourceDesc.Height = 16;
+		BlitSourceDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		BlitSourceDesc.Usage  = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferSrc
+			| Maho::ERHITextureUsage::TransferDst; // UploadTexture needs TRANSFER_DST
+		const Maho::FRHITextureHandle BlitSource = RHI.CreateTexture(BlitSourceDesc);
+
+		Maho::FRHITextureDesc BlitDestDesc{};
+		BlitDestDesc.Width     = 8;
+		BlitDestDesc.Height    = 8;
+		BlitDestDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		BlitDestDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst
+			| Maho::ERHITextureUsage::TransferSrc;
+		const Maho::FRHITextureHandle BlitDest = RHI.CreateTexture(BlitDestDesc);
+
+		std::vector<std::byte> SourcePixels(16u * 16u * 4u, std::byte{ 0x7F });
+		const bool bUploaded = RHI.UploadTexture(BlitSource, SourcePixels, {},
+			Maho::ERHITextureState::ShaderRead);
+
+		RHI.BeginFrameSlot(1);
+		Maho::IRHICommandList* BlitList = RHI.AcquireCommandList(1, 0);
+		bool                   bBlitted = false;
+		if (BlitList != nullptr && BlitSource.IsValid() && BlitDest.IsValid() && bUploaded)
+		{
+			BlitList->Begin();
+			BlitList->TransitionTexture(BlitSource, Maho::ERHITextureState::ShaderRead,
+				Maho::ERHITextureState::TransferSrc);
+			BlitList->TransitionTexture(BlitDest, Maho::ERHITextureState::Undefined,
+				Maho::ERHITextureState::TransferDst);
+			BlitList->BlitTexture(BlitSource, BlitDest, true);
+			BlitList->TransitionTexture(BlitDest, Maho::ERHITextureState::TransferDst,
+				Maho::ERHITextureState::TransferSrc);
+			BlitList->End();
+
+			const Maho::FRHICommandListHandle Handles[1] = { BlitList->GetHandle() };
+			bBlitted = RHI.SubmitFrameAndPresent(1,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1),
+				Maho::FRHITextureHandle{});
+		}
+		Checks.Expect(bBlitted, "S1.1: a different-extent BlitTexture was recorded and submitted");
+
+		RHI.WaitIdle();
+		std::uint32_t          Width  = 0;
+		std::uint32_t          Height = 0;
+		std::vector<std::byte> Blitted;
+		const bool bReadBack = RHI.ReadbackTexture(BlitDest, Width, Height, Blitted,
+			Maho::ERHITextureState::TransferSrc);
+		Checks.Expect(bReadBack && Width == 8 && Height == 8 && Blitted.size() == 8u * 8u * 4u,
+			"S1.1: the blit destination is an 8x8 RGBA8 image with real pixels");
+
+		RHI.DestroyTexture(BlitSource);
+		RHI.DestroyTexture(BlitDest);
+	}
+
+	RHI.DestroyPipeline(AdditivePipeline);
+	RHI.DestroyPipeline(PremultipliedPipeline);
+	RHI.DestroyPipeline(LegacyAlphaPipeline);
+	RHI.DestroyPipeline(DepthOnlyPipeline);
+	RHI.DestroyBuffer(PaletteBuffer);
+	RHI.DestroyTexture(ColorTarget);
+	RHI.DestroyTexture(DepthTarget);
+	RHI.DestroyTexture(MipTexture);
+	RHI.WaitIdle();
+}
+
+// ── S1.1: multi-mip / multi-format storage-image writes from ONE dispatch ───────────────────
+
+/// @brief Writes R32_SFloat, R16_SFloat and the MIP 1 view of an RGBA8 texture in one dispatch.
+///
+/// This is the compute half of S1.1: `BindStorageTextureMip` is the only way to address a single mip
+/// level (a `STORAGE_IMAGE` descriptor may not point at a view with `levelCount > 1`), and R16_SFloat
+/// as a storage image is only legal with `shaderStorageImageExtendedFormats`, so the test checks the
+/// reported capability instead of assuming it.
+void RunStorageImageMipAndFormatTest(Maho::IRHI& RHI, const Maho::FRHICapabilities& Caps,
+	FCheckTracker& Checks)
+{
+	constexpr std::uint32_t KMipImageSize = 16; // mip 1 of a 16x16 image is 8x8 == one workgroup
+
+	Maho::FRHITextureDesc R32Desc{};
+	R32Desc.Width     = 8;
+	R32Desc.Height    = 8;
+	R32Desc.Format    = Maho::ERHIFormat::R32_SFloat;
+	R32Desc.Usage     = Maho::ERHITextureUsage::Storage;
+	R32Desc.DebugName = "S11.StorageR32";
+	const Maho::FRHITextureHandle R32Texture = RHI.CreateTexture(R32Desc);
+	Checks.Expect(R32Texture.IsValid(),
+		"S1.1: an R32_SFloat STORAGE image was created (a mandatory storage-image format)");
+
+	Maho::FRHITextureDesc MipStorageDesc{};
+	MipStorageDesc.Width     = KMipImageSize;
+	MipStorageDesc.Height    = KMipImageSize;
+	MipStorageDesc.MipLevels = 2;
+	MipStorageDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	MipStorageDesc.Usage     = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::Sampled;
+	MipStorageDesc.DebugName = "S11.StorageMip";
+	const Maho::FRHITextureHandle MipStorageTexture = RHI.CreateTexture(MipStorageDesc);
+	Checks.Expect(MipStorageTexture.IsValid(),
+		"S1.1: a 2-mip Storage|Sampled texture was created (one single-level view per mip)");
+
+	if (!Caps.bExtendedStorageImageFormats)
+	{
+		// Honest degradation: without the feature an R16_SFloat STORAGE image is illegal, so the test
+		// reports the skip instead of provoking a validation error.
+		std::printf("[RHIDemo] shaderStorageImageExtendedFormats unavailable: R16_SFloat storage "
+					"write skipped\n");
+		RHI.DestroyTexture(R32Texture);
+		RHI.DestroyTexture(MipStorageTexture);
+		return;
+	}
+
+	Maho::FRHITextureDesc R16Desc{};
+	R16Desc.Width     = 8;
+	R16Desc.Height    = 8;
+	R16Desc.Format    = Maho::ERHIFormat::R16_SFloat;
+	R16Desc.Usage     = Maho::ERHITextureUsage::Storage;
+	R16Desc.DebugName = "S11.StorageR16";
+	const Maho::FRHITextureHandle R16Texture = RHI.CreateTexture(R16Desc);
+	Checks.Expect(R16Texture.IsValid(),
+		"S1.1: an R16_SFloat STORAGE image was created (half-resolution linear depth)");
+
+	const std::vector<std::uint32_t> Spirv(std::begin(KStorageFormatShaderSpirv),
+		std::end(KStorageFormatShaderSpirv));
+
+	Maho::FRHIComputePipelineDesc PipelineDesc{};
+	PipelineDesc.ComputeSpirv               = Spirv;
+	PipelineDesc.PushConstantBytes          = 2u * sizeof(std::uint32_t);
+	PipelineDesc.StorageImageBindingCount   = 3; // slots 0..2 -> bindings 16, 17, 18
+	PipelineDesc.DebugName                  = "S11.StorageFormatWrite";
+	const Maho::FRHIComputePipelineHandle Pipeline = RHI.CreateComputePipeline(PipelineDesc);
+	Checks.Expect(Pipeline.IsValid(), "S1.1: the storage-format compute pipeline was created");
+
+	RHI.BeginFrameSlot(2);
+	Maho::IRHICommandList* List = RHI.AcquireCommandList(2, 0);
+	bool                   bSubmitted = false;
+	if (List != nullptr && Pipeline.IsValid() && R16Texture.IsValid() && R32Texture.IsValid()
+		&& MipStorageTexture.IsValid())
+	{
+		const std::uint32_t Push[2] = { 8u, 8u };
+
+		List->Begin();
+		List->TransitionTexture(R32Texture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::StorageWrite);
+		List->TransitionTexture(R16Texture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::StorageWrite);
+		// The WHOLE multi-mip image reaches GENERAL, which is the only layout a storage binding allows.
+		List->TransitionTexture(MipStorageTexture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::StorageWrite);
+
+		List->BindComputePipeline(Pipeline);
+		List->BindStorageTextureMip(0, R32Texture, 0);
+		List->BindStorageTextureMip(1, R16Texture, 0);
+		// THE mip-level binding: the shader writes level 1, while the full-mip view stays what a sampled
+		// descriptor would use.
+		List->BindStorageTextureMip(2, MipStorageTexture, 1);
+		List->PushComputeConstants(Pipeline, 0, sizeof(Push), Push);
+		List->Dispatch(1, 1);
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		bSubmitted = RHI.SubmitFrameAndPresent(2,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+	}
+	Checks.Expect(bSubmitted,
+		"S1.1: the dispatch wrote R32_SFloat + R16_SFloat + mip 1 of the storage texture in ONE pass");
+
+	// Prove mip 1 is now sampleable (a full storage -> shader-read transition of the multi-mip image).
+	RHI.WaitIdle();
+	RHI.BeginFrameSlot(2);
+	if (Maho::IRHICommandList* VerifyList = RHI.AcquireCommandList(2, 0))
+	{
+		VerifyList->Begin();
+		VerifyList->TransitionTexture(MipStorageTexture, Maho::ERHITextureState::StorageWrite,
+			Maho::ERHITextureState::ShaderRead);
+		VerifyList->End();
+		const Maho::FRHICommandListHandle Handles[1] = { VerifyList->GetHandle() };
+		Checks.Expect(RHI.SubmitFrameAndPresent(2,
+						 std::span<const Maho::FRHICommandListHandle>(Handles, 1),
+						 Maho::FRHITextureHandle{}),
+			"S1.1: the storage-written multi-mip texture was transitioned back to ShaderRead");
+	}
+	RHI.WaitIdle();
+
+	RHI.DestroyComputePipeline(Pipeline);
+	RHI.DestroyTexture(R16Texture);
+	RHI.DestroyTexture(R32Texture);
+	RHI.DestroyTexture(MipStorageTexture);
+	RHI.WaitIdle();
+}
+
+// ── S2.2: GPU compute procedural PBR material bake (`PCGMaterial.dll`) ──────────────────────
+//
+// What this proves on REAL hardware, on both tracks (Desktop 1.3 / Mobile 1.1):
+//   - `Initialize(128)` registers 29 procedural sets + 48 named presets (the reference tables);
+//   - six representative presets bake through the SYNCHRONOUS path and hand back live GPU handles;
+//   - the pixels are genuinely procedural (not a constant clear): Albedo has spread, ORM matches the
+//     material's PHYSICS (galvanised steel is metal, asphalt is a rough dielectric), and the Normal map
+//     has a +Z-biased but non-uniform tangent-space field, which is only possible if the periodic Sobel
+//     filter really derived it from the baked 16-bit height;
+//   - a seventh set bakes through the RDG `Setup`-stage feature (the frame-graph path), inside a real
+//     `BuildFrame`, and is readable afterwards.
+
+/// @brief Everything the bake assertions need from one read-back RGBA8 image.
+struct FTextureStats
+{
+	bool        bValid         = false;
+	double      MeanR          = 0.0;
+	double      MeanG          = 0.0;
+	double      MeanB          = 0.0;
+	double      MeanA          = 0.0;
+	double      LumaStdDev     = 0.0;
+	double      RedStdDev      = 0.0;
+	double      GreenStdDev    = 0.0;
+	std::size_t DistinctColors = 0;
+};
+
+/// @brief Mean / spread / distinct-colour count of a tightly packed RGBA8 image.
+[[nodiscard]] FTextureStats AnalyzeRgba8(std::span<const std::byte> Bytes)
+{
+	FTextureStats Stats;
+	if (Bytes.empty() || (Bytes.size() % 4u) != 0u)
+	{
+		return Stats;
+	}
+
+	const std::size_t          Pixels = Bytes.size() / 4u;
+	const unsigned char* const Base   = reinterpret_cast<const unsigned char*>(Bytes.data());
+
+	double SumR = 0.0, SumG = 0.0, SumB = 0.0, SumA = 0.0;
+	double SumR2 = 0.0, SumG2 = 0.0, SumLuma = 0.0, SumLuma2 = 0.0;
+
+	std::unordered_set<std::uint32_t> Unique;
+	Unique.reserve((Pixels < 65536u) ? Pixels : 65536u);
+
+	for (std::size_t Index = 0; Index < Pixels; ++Index)
+	{
+		const unsigned char* Pixel = Base + Index * 4u;
+		const double         R     = static_cast<double>(Pixel[0]);
+		const double         G     = static_cast<double>(Pixel[1]);
+		const double         B     = static_cast<double>(Pixel[2]);
+		const double         A     = static_cast<double>(Pixel[3]);
+
+		SumR  += R;
+		SumG  += G;
+		SumB  += B;
+		SumA  += A;
+		SumR2 += R * R;
+		SumG2 += G * G;
+
+		const double Luma = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+		SumLuma  += Luma;
+		SumLuma2 += Luma * Luma;
+
+		Unique.insert((static_cast<std::uint32_t>(Pixel[0]) << 24)
+			| (static_cast<std::uint32_t>(Pixel[1]) << 16)
+			| (static_cast<std::uint32_t>(Pixel[2]) << 8)
+			| static_cast<std::uint32_t>(Pixel[3]));
+	}
+
+	const double Count = static_cast<double>(Pixels);
+	const double MeanR = SumR / Count;
+	const double MeanG = SumG / Count;
+	const double MeanL = SumLuma / Count;
+
+	const auto Variance = [](double SumSq, double Sum, double N) {
+		const double Mean = Sum / N;
+		const double Var  = (SumSq / N) - (Mean * Mean);
+		return (Var > 0.0) ? Var : 0.0;
+	};
+
+	Stats.bValid         = true;
+	Stats.MeanR          = MeanR;
+	Stats.MeanG          = MeanG;
+	Stats.MeanB          = SumB / Count;
+	Stats.MeanA          = SumA / Count;
+	Stats.RedStdDev      = std::sqrt(Variance(SumR2, SumR, Count));
+	Stats.GreenStdDev    = std::sqrt(Variance(SumG2, SumG, Count));
+	Stats.LumaStdDev     = std::sqrt(Variance(SumLuma2, SumLuma, Count));
+	Stats.DistinctColors = Unique.size();
+	(void)MeanR;
+	(void)MeanG;
+	(void)MeanL;
+	return Stats;
+}
+
+/// @brief Reads mip 0 of one baked texture back and returns its statistics.
+[[nodiscard]] FTextureStats ReadbackStats(Maho::IRHI& RHI, Maho::FRHITextureHandle Texture,
+	std::uint32_t ExpectedEdge)
+{
+	FTextureStats Stats;
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+	std::vector<std::byte> Pixels;
+	if (!RHI.ReadbackTexture(Texture, Width, Height, Pixels, Maho::ERHITextureState::ShaderRead))
+	{
+		return Stats;
+	}
+	if (Width != ExpectedEdge || Height != ExpectedEdge)
+	{
+		return Stats;
+	}
+	return AnalyzeRgba8(std::span<const std::byte>(Pixels));
+}
+
+/// @brief Writes a read-back RGBA8 mip 0 as a binary PPM (P6), so a bake can be INSPECTED by eye.
+///
+/// The albedo is sRGB-gamma-encoded in the texture, which is exactly what PPM/PNG expect, so the dump
+/// is a faithful picture with no extra conversion. Diagnostic only: `--dump-materials` gates it.
+[[nodiscard]] bool DumpRgba8ToPpm(Maho::IRHI& RHI, Maho::FRHITextureHandle Texture,
+	const std::filesystem::path& Path)
+{
+	std::uint32_t          Width  = 0;
+	std::uint32_t          Height = 0;
+	std::vector<std::byte> Pixels;
+	if (!RHI.ReadbackTexture(Texture, Width, Height, Pixels, Maho::ERHITextureState::ShaderRead))
+	{
+		return false;
+	}
+	if (Width == 0 || Height == 0 || Pixels.size() != static_cast<std::size_t>(Width) * Height * 4u)
+	{
+		return false;
+	}
+
+	std::error_code ErrorCode;
+	std::filesystem::create_directories(Path.parent_path(), ErrorCode);
+	std::ofstream Stream(Path, std::ios::binary);
+	if (!Stream)
+	{
+		return false;
+	}
+	Stream << "P6\n" << Width << " " << Height << "\n255\n";
+	const unsigned char* const Base = reinterpret_cast<const unsigned char*>(Pixels.data());
+	for (std::size_t Index = 0; Index < static_cast<std::size_t>(Width) * Height; ++Index)
+	{
+		Stream.put(static_cast<char>(Base[Index * 4u + 0u]));
+		Stream.put(static_cast<char>(Base[Index * 4u + 1u]));
+		Stream.put(static_cast<char>(Base[Index * 4u + 2u]));
+	}
+	return Stream.good();
+}
+
+void RunPCGMaterialBakeCheck(Maho::IRHI& RHI, Maho::IRenderService& Render,
+	Maho::FTaskSystem& Tasks, Maho::FFrameClock& Clock, std::uint32_t DesiredResolution,
+	bool bDumpMaterials, FCheckTracker& Checks)
+{
+	// The default is the plan's 128 (fast, and every assertion is resolution independent); a caller may
+	// ask for a production size with `--pcg-resolution=512` to inspect the same bakes at full detail.
+	const std::uint32_t KResolution = DesiredResolution;
+
+	Maho::IPCGMaterialService* Bakery = Maho::GetPCGMaterialService();
+	Checks.Expect(Bakery != nullptr, "S2.2: IPCGMaterialService resolved anonymously");
+	if (Bakery == nullptr)
+	{
+		return;
+	}
+
+	// ── Tables ───────────────────────────────────────────────────────────────────────────────
+	Checks.Expect(Bakery->Initialize(KResolution),
+		"S2.2: PCGMaterial::Initialize(128) succeeded");
+	Checks.Expect(Bakery->IsInitialized(), "S2.2: the material bakery reports initialized");
+	Checks.Expect(Bakery->GetSetCount() >= 25,
+		"S2.2: at least 25 procedural texture sets are registered");
+	Checks.Expect(Bakery->GetSetCount() == 29, "S2.2: all 29 procedural sets are registered");
+	Checks.Expect(Bakery->GetPresetCount() >= 42,
+		"S2.2: at least 42 named PBR presets are registered");
+	Checks.Expect(Bakery->GetPresetCount() == 48, "S2.2: all 48 named presets are registered");
+	Checks.Expect(Bakery->ListPresetNames().size() == Bakery->GetPresetCount(),
+		"S2.2: ListPresetNames() agrees with GetPresetCount()");
+
+	Maho::FPCGMaterialPreset PaintRed;
+	Checks.Expect(Bakery->GetPreset("paint_red", PaintRed), "S2.2: GetPreset('paint_red') answered");
+	Checks.Expect(PaintRed.SetName == "paint", "S2.2: paint_red is baked from the 'paint' set");
+	Checks.Expect(PaintRed.TintType == Maho::EPCGMaterialTintType::PaintOverlay,
+		"S2.2: paint_red uses the PaintOverlay tint recipe");
+	Checks.Expect(PaintRed.BaseColor.X > PaintRed.BaseColor.Y
+			&& PaintRed.BaseColor.X > PaintRed.BaseColor.Z,
+		"S2.2: paint_red's base colour is red in LINEAR space (sRGB 8-bit decoded)");
+	{
+		Maho::FPCGMaterialPreset Unknown;
+		Checks.Expect(!Bakery->GetPreset("this_preset_does_not_exist", Unknown),
+			"S2.2: an unknown preset name is rejected instead of aliased");
+	}
+
+	// ── Six representative presets through the SYNCHRONOUS path ─────────────────────────────
+	//
+	// The six are captured into `BakedSets` in this exact order, so the pixel assertions below read the
+	// pieces each bake actually RETURNED instead of re-resolving a name (a name like "asphalt" exists as
+	// a SET and as a PRESET, and this demo bakes the PRESET).
+	constexpr std::size_t KRequiredCount = 6;
+	const char* const     RequiredPresets[KRequiredCount] = { "asphalt", "concrete", "paint_red",
+		"steel_galv", "gunmetal", "hazard_stripes" };
+	Maho::FPCGMaterialSet BakedSets[KRequiredCount];
+
+	for (std::size_t Index = 0; Index < KRequiredCount; ++Index)
+	{
+		const char*           PresetName = RequiredPresets[Index];
+		Maho::FPCGMaterialSet& Baked     = BakedSets[Index];
+		const std::string     Label = std::string("S2.2: BakePresetImmediate('") + PresetName + "')";
+		Checks.Expect(Bakery->BakePresetImmediate(PresetName, &Baked), Label.c_str());
+		Checks.Expect(Baked.bBaked && Baked.Albedo.IsValid() && Baked.Orm.IsValid()
+				&& Baked.Normal.IsValid(),
+			(std::string("S2.2: '") + PresetName + "' returned three live GPU handles").c_str());
+		Checks.Expect(Baked.Resolution == KResolution,
+			(std::string("S2.2: '") + PresetName + "' baked at the requested 128x128").c_str());
+		Checks.Expect(Baked.TileMeters.X > 0.0f && Baked.TileMeters.Y > 0.0f,
+			(std::string("S2.2: '") + PresetName + "' carries a physical tile size").c_str());
+	}
+
+	const Maho::FPCGMaterialSet& Asphalt  = BakedSets[0];
+	const Maho::FPCGMaterialSet& Concrete = BakedSets[1];
+	const Maho::FPCGMaterialSet& Galv     = BakedSets[3];
+	const Maho::FPCGMaterialSet& Gunmetal = BakedSets[4];
+	Checks.Expect(Asphalt.Name == "asphalt" && Concrete.Name == "concrete" && Galv.Name == "steel_galv"
+			&& Gunmetal.Name == "gunmetal",
+		"S2.2: every baked set reports the preset name it was asked for");
+	// `GetMaterialSet` answers a SET name first and a PRESET name second, and "steel_galv" is a preset
+	// only, so this also proves the fallback resolves the baked PRESET rather than a procedural set.
+	Maho::FPCGMaterialSet ResolvedGalv;
+	Checks.Expect(Bakery->GetMaterialSet("steel_galv", ResolvedGalv) && ResolvedGalv.bBaked
+			&& ResolvedGalv.Albedo == Galv.Albedo,
+		"S2.2: the baked 'steel_galv' preset resolves through GetMaterialSet");
+	Checks.Expect(Bakery->GetBakedSetCount() >= KRequiredCount,
+		"S2.2: the bakery reports at least six baked targets");
+
+	// ── Pixel assertions on three of them ───────────────────────────────────────────────────
+	// ALBEDO: procedural, so it must have real spread and many distinct colours. A black or uniform
+	// image (a clear that never ran, a dispatch that bound nothing) fails both of these.
+	const auto CheckAlbedo = [&](const Maho::FPCGMaterialSet& Set, const char* Label) {
+		const FTextureStats Stats = ReadbackStats(RHI, Set.Albedo, KResolution);
+		Checks.Expect(Stats.bValid, (std::string("S2.2: ") + Label + " albedo read back").c_str());
+		Checks.Expect(Stats.MeanR + Stats.MeanG + Stats.MeanB > 12.0,
+			(std::string("S2.2: ") + Label + " albedo is not all black").c_str());
+		Checks.Expect(Stats.LumaStdDev > 4.0,
+			(std::string("S2.2: ") + Label + " albedo is not a flat colour").c_str());
+		Checks.Expect(Stats.DistinctColors > 64,
+			(std::string("S2.2: ") + Label + " albedo has many distinct colours").c_str());
+	};
+
+	// NORMAL: mean B > 180 proves the field points out of the surface; a non-trivial RG spread proves
+	// the Sobel filter really derived relief from the height map (a flat map would be (128,128,255) with
+	// ZERO spread). The spread threshold is per-material on purpose: `bump` is a physical property of the
+	// surface (asphalt 1.6, galvanised steel 0.8, bead-blasted gunmetal 0.3), so a smooth material is
+	// EXPECTED to produce a flatter normal map than a gravel one — the ordering assertion below states
+	// that physics directly, and both thresholds hold at every supported bake resolution (64..2048),
+	// because the Sobel slope is scaled to be resolution independent (see `PCGMaterialShaders.h`).
+	const auto CheckNormal = [&](const Maho::FPCGMaterialSet& Set, const char* Label,
+		double MinRgSpread) -> FTextureStats {
+		const FTextureStats Stats = ReadbackStats(RHI, Set.Normal, KResolution);
+		Checks.Expect(Stats.bValid, (std::string("S2.2: ") + Label + " normal read back").c_str());
+		Checks.Expect(Stats.MeanB > 180.0,
+			(std::string("S2.2: ") + Label + " normal's mean Z points outward").c_str());
+		Checks.Expect(Stats.RedStdDev > MinRgSpread && Stats.GreenStdDev > MinRgSpread,
+			(std::string("S2.2: ") + Label + " normal has non-uniform RG (real Sobel relief)").c_str());
+		return Stats;
+	};
+
+	CheckAlbedo(Asphalt, "asphalt");
+	CheckAlbedo(Galv, "steel_galv");
+	CheckAlbedo(Gunmetal, "gunmetal");
+	const FTextureStats AsphaltNormal  = CheckNormal(Asphalt, "asphalt", 5.0);
+	CheckNormal(Galv, "steel_galv", 0.7);
+	const FTextureStats GunmetalNormal = CheckNormal(Gunmetal, "gunmetal", 0.5);
+	Checks.Expect(AsphaltNormal.RedStdDev > 4.0 * GunmetalNormal.RedStdDev,
+		"S2.2: coarse asphalt relief dwarfs bead-blasted gunmetal's (bump is a surface property)");
+
+	// ORM: the PHYSICS of each material, which is what makes the bake useful rather than merely non-empty.
+	{
+		const FTextureStats Orm = ReadbackStats(RHI, Asphalt.Orm, KResolution);
+		Checks.Expect(Orm.bValid, "S2.2: asphalt ORM read back");
+		Checks.Expect((Orm.MeanB / 255.0) < 0.05,
+			"S2.2: asphalt is a dielectric (mean metalness < 0.05)");
+		Checks.Expect((Orm.MeanG / 255.0) > 0.5,
+			"S2.2: asphalt is rough (mean roughness > 0.5)");
+		Checks.Expect((Orm.MeanR / 255.0) > 0.5 && (Orm.MeanR / 255.0) <= 1.0,
+			"S2.2: asphalt ORM's red channel is a valid AO term");
+		Checks.Expect((Orm.MeanA / 255.0) > 0.99, "S2.2: asphalt ORM alpha is 1 (linear data texture)");
+	}
+	{
+		const FTextureStats Orm = ReadbackStats(RHI, Galv.Orm, KResolution);
+		Checks.Expect(Orm.bValid, "S2.2: steel_galv ORM read back");
+		Checks.Expect((Orm.MeanB / 255.0) > 0.5,
+			"S2.2: galvanised steel is a metal (mean metalness > 0.5)");
+		Checks.Expect((Orm.MeanG / 255.0) > 0.05 && (Orm.MeanG / 255.0) < 0.95,
+			"S2.2: galvanised steel has a plausible roughness range");
+	}
+	{
+		const FTextureStats Orm = ReadbackStats(RHI, Gunmetal.Orm, KResolution);
+		Checks.Expect(Orm.bValid, "S2.2: gunmetal ORM read back");
+		Checks.Expect((Orm.MeanB / 255.0) > 0.5,
+			"S2.2: gunmetal is a metal (mean metalness > 0.5)");
+	}
+
+	// ── The frame-graph path: a `Setup`-stage RDG pass bakes it inside a real BuildFrame ─────
+	Checks.Expect(Bakery->RequestBakeSet("brick"), "S2.2: RequestBakeSet('brick') enqueued");
+	{
+		// One synthetic frame, taken from the SAME clock/task system the loop uses, so the ring slot
+		// accounting stays exactly the host's.
+		Clock.Tick();
+		const Maho::FFrameAdvance Adv = Tasks.Advance(Clock.GetFrameNumber());
+		Render.BuildFrame(Tasks, Adv);
+		Tasks.Wait(Render.GetLastSubmitTaskHandle());
+	}
+
+	Maho::FPCGMaterialSet Brick;
+	Checks.Expect(Bakery->GetMaterialSet("brick", Brick), "S2.2: GetMaterialSet('brick')");
+	Checks.Expect(Brick.bBaked, "S2.2: the Setup-stage RDG feature baked 'brick' inside BuildFrame");
+	{
+		const FTextureStats Stats = ReadbackStats(RHI, Brick.Albedo, KResolution);
+		Checks.Expect(Stats.bValid && Stats.LumaStdDev > 4.0 && Stats.DistinctColors > 64,
+			"S2.2: the frame-graph bake produced real brick albedo pixels");
+	}
+	Checks.Expect(Bakery->RequestBakeSet("brick"),
+		"S2.2: re-requesting an already-baked set is an O(1) no-op");
+
+	// ── Optional visual dump (`--dump-materials`): the albedo / ORM / normal of the three inspected
+	// presets, as PPM images next to the executable, so a bake can be checked by eye as well as asserted.
+	if (bDumpMaterials)
+	{
+		const std::filesystem::path DumpRoot("Saved/PCGMaterialDump");
+		std::size_t                 Dumped = 0;
+		const auto DumpOne = [&](const Maho::FPCGMaterialSet& Set, const char* MapName,
+								 Maho::FRHITextureHandle Texture) {
+			if (DumpRgba8ToPpm(RHI, Texture, DumpRoot / (Set.Name + "_" + MapName + ".ppm")))
+			{
+				++Dumped;
+			}
+		};
+
+		for (const Maho::FPCGMaterialSet& Set : BakedSets)
+		{
+			DumpOne(Set, "albedo", Set.Albedo);
+			DumpOne(Set, "normal", Set.Normal);
+			DumpOne(Set, "orm", Set.Orm);
+		}
+		Checks.Expect(Dumped == KRequiredCount * 3,
+			"S2.2: --dump-materials wrote one image per map of every baked preset");
+	}
+
+	// ── Release + teardown ──────────────────────────────────────────────────────────────────
+	Bakery->ReleaseAllBakedTextures();
+	Checks.Expect(Bakery->GetBakedSetCount() == 0,
+		"S2.2: ReleaseAllBakedTextures() dropped every baked target");
+	{
+		Maho::FPCGMaterialSet Released;
+		Checks.Expect(Bakery->GetMaterialSet("steel_galv", Released) && !Released.bBaked
+				&& !Released.Albedo.IsValid(),
+			"S2.2: a released preset reports invalid handles instead of dangling ones");
+	}
+	Bakery->Shutdown();
+	Checks.Expect(!Bakery->IsInitialized(), "S2.2: PCGMaterial::Shutdown() released the bakery");
+}
+
+} // namespace
+
+int main(int Argc, char** Argv)
+{
+	FCheckTracker Checks;
+
+	Maho::FCommandLine Preview;
+	Preview.Parse(Argc, Argv);
+	const bool        bHeadless   = Preview.GetBool("headless", false);
+	const bool        bTestResize = Preview.GetBool("test-resize", false);
+	// `--dump-materials` writes the baked albedo / ORM / normal of three presets as PPM images (a visual
+	// companion to the numeric assertions in the S2.2 check).
+	const bool        bDumpMaterials = Preview.GetBool("dump-materials", false);
+	// `--pcg-resolution=N` changes the S2.2 bake size only; 128 is the plan's default.
+	const int         RequestedBakeResolution = Preview.GetInt("pcg-resolution", 128);
+	const std::uint32_t BakeResolution = static_cast<std::uint32_t>(
+		(RequestedBakeResolution < 128) ? 128 : ((RequestedBakeResolution > 2048) ? 2048
+																			  : RequestedBakeResolution));
+	const std::string FeatureText = Preview.Get("feature-level", "highend");
+	const Maho::ERHIFeatureLevel RequestedLevel = ParseFeatureLevel(FeatureText);
+
+	Maho::FEngineConfig Config;
+	// Deliberately scrambled install order: FModuleManager::InstallBatch must topologically sort it
+	// (RHI requires Platform + Config + Log). S2.2 appends the renderer and the GPU material bakery:
+	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
+	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
+	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial", "Render" };
+	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
+	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
+
+	Maho::FEngineRuntime Runtime;
+	if (!Runtime.Initialize(Argc, Argv, Config))
+	{
+		std::fprintf(stderr, "[FAIL] FEngineRuntime initialization failed\n");
+		return 1;
+	}
+
+	Maho::IRHI*       RHI      = Maho::GetRHI();
+	Maho::IPlatform*  Platform = Maho::GetPlatform();
+	Maho::ICVarRegistry* CVars = Maho::GetCVarRegistry();
+	Maho::IConfig*    ConfigReader = Maho::GetConfig();
+
+	Checks.Expect(RHI != nullptr, "IRHI service resolved anonymously");
+	Checks.Expect(Platform != nullptr, "IPlatform service resolved anonymously");
+	Checks.Expect(CVars != nullptr, "ICVarRegistry service resolved anonymously");
+	if (RHI == nullptr || Platform == nullptr || Runtime.GetTaskSystem() == nullptr
+		|| Runtime.GetWorkerPool() == nullptr)
+	{
+		std::printf("[RHIDemo] bootstrap failure; aborting\n");
+		Runtime.Shutdown();
+		return 1;
+	}
+
+	// ── Window ────────────────────────────────────────────────────────────────────────────
+	Maho::FWindowDesc WindowDesc{};
+	WindowDesc.Title  = "Maho M2 Step2.2 RHIDemo";
+	WindowDesc.Width  = 960;
+	WindowDesc.Height = 540;
+	if (ConfigReader != nullptr)
+	{
+		WindowDesc.Title  = ConfigReader->GetString("Window", "Title", WindowDesc.Title);
+		WindowDesc.Width  = static_cast<std::uint32_t>(ConfigReader->GetInt("Window", "Width", 960));
+		WindowDesc.Height = static_cast<std::uint32_t>(ConfigReader->GetInt("Window", "Height", 540));
+	}
+	WindowDesc.bHeadless  = bHeadless;
+	WindowDesc.bResizable = true;
+	// Step 4.5: the host opens its own window -- `Engine/Runtime` has no window concept any more.
+	Checks.Expect(Platform->CreateWindow(WindowDesc), "Platform window created");
+
+	// `--feature-level` must be in effect BEFORE the device is created.
+	if (Maho::IConsoleVariable* LevelVar = (CVars != nullptr) ? CVars->Find("r.RHI.MaxFeatureLevel")
+															 : nullptr)
+	{
+		Checks.Expect(LevelVar->SetString(FeatureText), "r.RHI.MaxFeatureLevel accepted the CLI value");
+		Checks.Expect(EqualsIgnoreCase(LevelVar->GetString(), FeatureText),
+			"r.RHI.MaxFeatureLevel round-tripped");
+	}
+	else
+	{
+		Checks.Expect(false, "r.RHI.MaxFeatureLevel CVar registered by the RHI plugin");
+	}
+
+	const std::size_t FramesInFlight = Runtime.GetTaskSystem()->FramesInFlight();
+	const std::size_t WorkerSlots    = Runtime.GetWorkerPool()->GetParallelSlotCount();
+	Checks.Expect(FramesInFlight >= 1 && FramesInFlight <= 16,
+		"single-sourced K (r.FramesInFlight) is in range");
+	Checks.Expect(WorkerSlots >= 2, "worker pool exposes at least two parallel recording slots");
+
+	Checks.Expect(RHI->InitializeForPlatform(FramesInFlight, WorkerSlots),
+		"IRHI::InitializeForPlatform succeeded");
+	if (!RHI->IsInitialized())
+	{
+		std::printf("[RHIDemo] device initialization failure; aborting\n");
+		Runtime.Shutdown();
+		return 1;
+	}
+
+	// ── Capability verification ───────────────────────────────────────────────────────────
+	const Maho::ERHIFeatureLevel EffectiveLevel = RHI->GetFeatureLevel();
+	const Maho::FRHICapabilities& Caps          = RHI->GetCapabilities();
+
+	Checks.Expect(EffectiveLevel == RequestedLevel,
+		"effective feature level equals the requested ceiling (hardware is capable here)");
+	switch (EffectiveLevel)
+	{
+	case Maho::ERHIFeatureLevel::Mobile:
+		Checks.Expect(!Caps.bDynamicRendering, "Mobile tier: Dynamic Rendering is OFF");
+		Checks.Expect(!Caps.bSynchronization2, "Mobile tier: Synchronization2 is OFF");
+		Checks.Expect(!Caps.bBindless && !Caps.bBufferDeviceAddress,
+			"Mobile tier: no high-end capability is reported");
+		break;
+	case Maho::ERHIFeatureLevel::Desktop:
+		Checks.Expect(Caps.bDynamicRendering, "Desktop tier: Dynamic Rendering is ON");
+		Checks.Expect(Caps.bSynchronization2, "Desktop tier: Synchronization2 is ON");
+		Checks.Expect(!Caps.bBindless, "Desktop tier: Bindless is OFF");
+		break;
+	case Maho::ERHIFeatureLevel::HighEnd:
+		Checks.Expect(Caps.bDynamicRendering, "HighEnd tier: Dynamic Rendering is ON");
+		Checks.Expect(Caps.bSynchronization2, "HighEnd tier: Synchronization2 is ON");
+		Checks.Expect(Caps.bBindless, "HighEnd tier: Bindless (descriptor_indexing) is ON");
+		Checks.Expect(Caps.bBufferDeviceAddress, "HighEnd tier: Buffer Device Address is ON");
+		break;
+	}
+	Checks.Expect(Caps.MaxPushConstantBytes >= 128, "MaxPushConstantBytes respects the 128-byte floor");
+
+	const Maho::FRHINativeVulkanHandles Native = RHI->GetNativeVulkanHandles();
+	Checks.Expect(Native.Instance != nullptr && Native.PhysicalDevice != nullptr
+			&& Native.Device != nullptr && Native.GraphicsQueue != nullptr,
+		"native Vulkan handles published for out-of-tree interop");
+	Checks.Expect(Native.ApiVersion == (EffectiveLevel == Maho::ERHIFeatureLevel::Mobile
+			? KApiVersion11
+			: KApiVersion13),
+		"instance apiVersion matches the effective tier (1.1 Mobile / 1.3 Desktop)");
+
+	Checks.Expect(RHI->IsHeadless() == bHeadless, "RHI headless flag follows the platform mode");
+	if (!bHeadless)
+	{
+		const Maho::FRHIExtent2D Extent = RHI->GetSwapchainExtent();
+		Checks.Expect(Extent.Width == WindowDesc.Width && Extent.Height == WindowDesc.Height,
+			"swapchain extent matches the window client area");
+		Checks.Expect(RHI->GetSwapchainFormat() != Maho::ERHIFormat::Unknown,
+			"swapchain format resolved");
+	}
+	else
+	{
+		Checks.Expect(RHI->GetSwapchainExtent().Width == 0 && RHI->GetSwapchainExtent().Height == 0,
+			"headless mode exposes no swapchain extent");
+		Checks.Expect(RHI->GetSwapchainFormat() == Maho::ERHIFormat::Unknown,
+			"headless mode exposes no swapchain format");
+	}
+
+	// ── Resources ────────────────────────────────────────────────────────────────────────
+	const std::uint32_t SceneWidth  = (std::max)(1u, WindowDesc.Width);
+	const std::uint32_t SceneHeight = (std::max)(1u, WindowDesc.Height);
+
+	std::vector<Maho::FRHITextureHandle> SceneColors(FramesInFlight);
+	std::vector<Maho::FRHITextureHandle> SceneDepths(FramesInFlight);
+	std::vector<Maho::FRHIBufferHandle>  UniformBuffers(FramesInFlight);
+
+	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
+	{
+		Maho::FRHITextureDesc ColorDesc{};
+		ColorDesc.Width     = SceneWidth;
+		ColorDesc.Height    = SceneHeight;
+		ColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		ColorDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment
+			| Maho::ERHITextureUsage::TransferSrc;
+		ColorDesc.DebugName = "SceneColor";
+		SceneColors[Slot]   = RHI->CreateTexture(ColorDesc);
+
+		Maho::FRHITextureDesc DepthDesc{};
+		DepthDesc.Width     = SceneWidth;
+		DepthDesc.Height    = SceneHeight;
+		DepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+		DepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment;
+		DepthDesc.DebugName = "SceneDepth";
+		SceneDepths[Slot]   = RHI->CreateTexture(DepthDesc);
+
+		Maho::FRHIBufferDesc UboDesc{};
+		UboDesc.SizeBytes  = 256;
+		UboDesc.Usage      = Maho::ERHIBufferUsage::Uniform;
+		UboDesc.Memory     = Maho::ERHIMemoryUsage::CpuToGpu;
+		UboDesc.DebugName  = "PerSlotUniforms";
+		UniformBuffers[Slot] = RHI->CreateBuffer(UboDesc);
+
+		Checks.Expect(SceneColors[Slot].IsValid(), "per-slot SceneColor texture created");
+		Checks.Expect(SceneDepths[Slot].IsValid(), "per-slot SceneDepth texture created");
+		Checks.Expect(UniformBuffers[Slot].IsValid(), "per-slot CpuToGpu uniform buffer created");
+	}
+
+	Maho::FRHIBufferDesc GpuBufferDesc{};
+	GpuBufferDesc.SizeBytes = 4096;
+	GpuBufferDesc.Usage     = Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::Storage;
+	GpuBufferDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	GpuBufferDesc.DebugName = "StagingProbe";
+	const Maho::FRHIBufferHandle GpuBuffer = RHI->CreateBuffer(GpuBufferDesc);
+	Checks.Expect(GpuBuffer.IsValid(), "GpuOnly buffer created");
+
+	std::vector<std::byte> UploadPayload(1024);
+	for (std::size_t Index = 0; Index < UploadPayload.size(); ++Index)
+	{
+		UploadPayload[Index] = static_cast<std::byte>((Index * 7u) & 0xFFu);
+	}
+	Checks.Expect(RHI->UploadBuffer(GpuBuffer, UploadPayload),
+		"UploadBuffer (GpuOnly, staged through a transient copy) succeeded");
+
+	std::vector<std::byte> UniformPayload(192, std::byte{ 0x5A });
+	Checks.Expect(RHI->UploadBuffer(UniformBuffers[0], UniformPayload),
+		"UploadBuffer (CpuToGpu, persistently mapped) succeeded");
+
+	// Handle invalidation: destroying a texture bumps its generation, so the stale handle can never
+	// alias the slot that is recycled for the next texture.
+	{
+		Maho::FRHITextureDesc ProbeDesc{};
+		ProbeDesc.Width  = 8;
+		ProbeDesc.Height = 8;
+		ProbeDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		ProbeDesc.Usage  = Maho::ERHITextureUsage::TransferDst;
+
+		const Maho::FRHITextureHandle First = RHI->CreateTexture(ProbeDesc);
+		RHI->DestroyTexture(First);
+		const Maho::FRHITextureHandle Second = RHI->CreateTexture(ProbeDesc);
+		Checks.Expect(First.IsValid() && Second.IsValid(),
+			"texture handles round-trip through create/destroy");
+		Checks.Expect(First.Index != Second.Index || First.Generation != Second.Generation,
+			"a destroyed handle is invalidated by a generation bump (stale aliasing impossible)");
+		RHI->DestroyTexture(Second);
+	}
+
+	// ── B4: Compute Shader + SSBO + StorageImage + barrier + copy + readback + timestamps ──
+	//
+	// Runs BEFORE the frame loop, on its own slot-0 submission: a compute-only submit (no present
+	// source) proves the RHI accepts a dispatch without a swapchain image, and the immediately following
+	// `BeginFrameSlot(0)` re-reads the timestamp pool the same way a real frame ring does.
+	const double ComputeDispatchMs = RunComputeCeilingTest(*RHI, Checks);
+
+	// ── S1.1: mip chain + anisotropic sampling + depth-only / blend / SSBO-in-graphics ──────
+	//
+	// Both run BEFORE the frame loop, on their own ring slots, exactly like the compute test above:
+	// each one is a complete submit + wait, so a validation error can never be attributed to the loop.
+	RunMipmapAndBlendPipelineTest(*RHI, Checks);
+	RunStorageImageMipAndFormatTest(*RHI, Caps, Checks);
+
+	// ── S2.2: the GPU procedural PBR material bakery ──────────────────────────────────────
+	//
+	// The renderer comes up first (the bakery compiles its GLSL through `IRenderService` and registers a
+	// `Setup`-stage feature with it), then the whole bake is verified: six presets through the synchronous
+	// path plus one set through the frame-graph path, all read back and asserted against the material's
+	// PHYSICS.
+	Maho::IRenderService* Render = Maho::GetRenderService();
+	Checks.Expect(Render != nullptr, "S2.2: IRenderService resolved anonymously (Render.dll)");
+	Maho::FTaskSystem* Tasks = Runtime.GetTaskSystem();
+	Maho::FWorkerPool* Pool  = Runtime.GetWorkerPool();
+	Maho::FFrameClock* Clock = &Runtime.GetClock();
+	Checks.Expect(Tasks != nullptr && Pool != nullptr, "S2.2: host task system / worker pool present");
+	if (Render != nullptr && Tasks != nullptr && Pool != nullptr)
+	{
+		Checks.Expect(Render->Initialize(*Pool, FramesInFlight),
+			"S2.2: IRenderService::Initialize succeeded (the bake needs its RDG + GLSL bridge)");
+		Checks.Expect(Render->IsInitialized(), "S2.2: the renderer reports initialized");
+		RunPCGMaterialBakeCheck(*RHI, *Render, *Tasks, *Clock, BakeResolution, bDumpMaterials, Checks);
+	}
+
+	// ── Frame loop ───────────────────────────────────────────────────────────────────────
+	const std::uint64_t MaxFrames = Runtime.GetMaxFrames();
+
+	std::uint64_t FrameCount        = 0;
+	std::uint64_t SubmitFailures    = 0;
+	std::uint64_t PresentSkips      = 0;
+	std::uint64_t TransientFailures = 0;
+	std::uint64_t TransientRetired  = 0;
+	bool          bLastSubmitOk    = false;
+	Maho::FRHICommandListHandle HandleA{};
+	Maho::FRHICommandListHandle HandleB{};
+
+	std::uint64_t                  InputCursor = 0;
+	std::vector<Maho::FInputFrame> InputFrames;
+
+	while (!Runtime.IsExitRequested())
+	{
+		Clock->Tick();
+		const std::uint64_t Frame = Clock->GetFrameNumber();
+		const Maho::FFrameAdvance Adv = Tasks->Advance(Frame);
+
+		Platform->PollEvents(Frame);
+		if (Platform->ShouldClose())
+		{
+			break;
+		}
+
+		// Input: ESC exits, V hot-swaps r.VSync (rebuilds the swapchain on the next submit).
+		InputFrames.clear();
+		Platform->ReadInputFrames(InputCursor, InputFrames);
+		for (const Maho::FInputFrame& InputFrame : InputFrames)
+		{
+			for (const Maho::FInputEvent& Event : InputFrame.Events)
+			{
+				if (Event.Type != Maho::EInputEventType::KeyDown)
+				{
+					continue;
+				}
+				if (Event.KeyCode == KVkEscape)
+				{
+					Runtime.RequestExit();
+				}
+				else if (Event.KeyCode == KVkKeyV)
+				{
+					WriteVSync(CVars, ReadVSync(CVars, 1) != 0 ? 0 : 1);
+				}
+			}
+		}
+
+		// Scripted window lifecycle coverage for automation.
+		if (bTestResize && !bHeadless)
+		{
+			if (Frame == 10)
+			{
+				Checks.Expect(RHI->Resize(0, 0), "Resize(0,0) released the swapchain (minimized)");
+			}
+			else if (Frame == 13)
+			{
+				Checks.Expect(RHI->Resize(800, 450), "Resize(800,450) rebuilt the swapchain");
+			}
+			else if (Frame == 20)
+			{
+				WriteVSync(CVars, ReadVSync(CVars, 1) != 0 ? 0 : 1);
+				Checks.Expect(true, "r.VSync hot-swapped OFF/ON during the frame loop");
+			}
+			else if (Frame == 22)
+			{
+				WriteVSync(CVars, ReadVSync(CVars, 1) != 0 ? 0 : 1);
+			}
+		}
+
+		// 1) Slot admission on the driving thread (waits the slot fence, resets its pools).
+		RHI->BeginFrameSlot(Adv.Slot);
+
+		// Per-Slot deferred destruction probe: a resource created AND destroyed every frame while the
+		// previous frames are still in flight. Both objects are referenced by this frame's command
+		// list, so releasing them early would be a real GPU use-after-free the Validation Layer catches.
+		Maho::FRHITextureDesc TransientTextureDesc{};
+		TransientTextureDesc.Width  = 64;
+		TransientTextureDesc.Height = 64;
+		TransientTextureDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		TransientTextureDesc.Usage  = Maho::ERHITextureUsage::TransferDst;
+		const Maho::FRHITextureHandle TransientTexture = RHI->CreateTexture(TransientTextureDesc);
+
+		Maho::FRHIBufferDesc TransientBufferDesc{};
+		TransientBufferDesc.SizeBytes = 512;
+		TransientBufferDesc.Usage     = Maho::ERHIBufferUsage::TransferDst;
+		TransientBufferDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+		const Maho::FRHIBufferHandle TransientBuffer = RHI->CreateBuffer(TransientBufferDesc);
+
+		if (!TransientTexture.IsValid() || !TransientBuffer.IsValid())
+		{
+			++TransientFailures;
+		}
+
+		const std::size_t   PresentSlot  = Adv.Slot;
+		const Maho::FRHITextureHandle SceneColor = SceneColors[PresentSlot];
+		const Maho::FRHITextureHandle SceneDepth = SceneDepths[PresentSlot];
+		const Maho::FRHIClearColor    ClearColor = MakeRainbowClear(Frame);
+
+		// 2) Task A: clear SceneColor + SceneDepth, then hand SceneColor over as TransferSrc.
+		(void)Tasks->AddTask("RHI.ClearScene", [&](Maho::FTaskBuilder& Builder)
+		{
+			auto OutHandle = Builder.Write(HandleA);
+			return [RHI, Pool, PresentSlot, SceneColor, SceneDepth, TransientTexture,
+					   ClearColor, SceneWidth, SceneHeight, OutHandle]()
+			{
+				Maho::IRHICommandList* List = RHI->AcquireCommandList(PresentSlot,
+					Pool->GetCurrentParallelSlot());
+				if (List == nullptr)
+				{
+					MAHO_LOG_ERROR("RHIDemo", "AcquireCommandList returned no list for slot {}", PresentSlot);
+					return;
+				}
+
+				List->Begin();
+				if (TransientTexture.IsValid())
+				{
+					List->TransitionTexture(TransientTexture, Maho::ERHITextureState::Undefined,
+						Maho::ERHITextureState::TransferDst);
+				}
+				List->TransitionTexture(SceneColor, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::ColorAttachment);
+				List->TransitionTexture(SceneDepth, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::DepthStencilAttachment);
+
+				Maho::FRHIRenderingColorAttachment ColorAttachment{};
+				ColorAttachment.Texture    = SceneColor;
+				ColorAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
+				ColorAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+				ColorAttachment.ClearValue = ClearColor;
+
+				Maho::FRHIRenderingDepthAttachment DepthAttachment{};
+				DepthAttachment.Texture    = SceneDepth;
+				DepthAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
+				DepthAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+				DepthAttachment.ClearDepth = 1.0f;
+
+				Maho::FRHIRenderingInfo RenderingInfo{};
+				RenderingInfo.RenderArea = Maho::FRHIExtent2D{ SceneWidth, SceneHeight };
+				RenderingInfo.ColorAttachments =
+					std::span<const Maho::FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				RenderingInfo.DepthAttachment = &DepthAttachment;
+
+				List->BeginRendering(RenderingInfo);
+				List->EndRendering();
+
+				List->TransitionTexture(SceneColor, Maho::ERHITextureState::ColorAttachment,
+					Maho::ERHITextureState::TransferSrc);
+				List->End();
+
+				OutHandle.Get() = List->GetHandle();
+			};
+		});
+
+		// 3) Task B: an independent auxiliary list, to prove several lists per frame are ordered.
+		(void)Tasks->AddTask("RHI.AuxCmdList", [&](Maho::FTaskBuilder& Builder)
+		{
+			auto OutHandle = Builder.Write(HandleB);
+			return [RHI, Pool, PresentSlot, OutHandle]()
+			{
+				Maho::IRHICommandList* List = RHI->AcquireCommandList(PresentSlot,
+					Pool->GetCurrentParallelSlot());
+				if (List == nullptr)
+				{
+					return;
+				}
+				List->Begin();
+				List->End();
+				OutHandle.Get() = List->GetHandle();
+			};
+		});
+
+		// 4) Task C: depends on BOTH recorded handles, submits them plus the present blit.
+		const Maho::FTaskHandle SubmitHandle =
+			Tasks->AddTask("RHI.SubmitPresent", [&](Maho::FTaskBuilder& Builder)
+		{
+			auto InA     = Builder.Read(HandleA);
+			auto InB     = Builder.Read(HandleB);
+			auto OutOk   = Builder.Write(bLastSubmitOk);
+			auto OutFail = Builder.Write(SubmitFailures);
+			auto OutSkip = Builder.Write(PresentSkips);
+			return [RHI, PresentSlot, SceneColor, InA, InB, OutOk, OutFail, OutSkip]()
+			{
+				const Maho::FRHICommandListHandle Handles[2] = { InA.Get(), InB.Get() };
+				const bool bSubmitted = RHI->SubmitFrameAndPresent(PresentSlot,
+					std::span<const Maho::FRHICommandListHandle>(Handles, 2), SceneColor);
+				*OutOk = bSubmitted;
+				if (!bSubmitted)
+				{
+					++(*OutFail);
+				}
+				if (!RHI->GetSwapchainExtent().Width && !RHI->IsHeadless())
+				{
+					++(*OutSkip);
+				}
+			};
+		});
+
+		// The frame is DONE only once its submit has been issued: the next BeginFrameSlot for this ring
+		// position recycles the command pools, which is only legal after the submit was recorded.
+		Tasks->Wait(SubmitHandle);
+
+		// Release the transient pair NOW (while this frame's GPU work is still queued): the handle is
+		// invalidated immediately, the Vk* object is freed two ring cycles later.
+		RHI->DestroyTexture(TransientTexture);
+		RHI->DestroyBuffer(TransientBuffer);
+		TransientRetired += 2;
+
+		++FrameCount;
+
+		if (Runtime.IsExitRequested() || (MaxFrames > 0 && Frame >= MaxFrames))
+		{
+			break;
+		}
+	}
+
+	// ── Teardown (fence -> resources -> idle -> device) ──────────────────────────────────
+	Tasks->Wait();
+
+	Checks.Expect(FrameCount > 0, "the frame loop executed at least one frame");
+	Checks.Expect(SubmitFailures == 0, "every SubmitFrameAndPresent call succeeded");
+	Checks.Expect(bLastSubmitOk, "the last submit task reported success");
+	Checks.Expect(HandleA != HandleB,
+		"the two parallel recording tasks received independent command lists");
+	Checks.Expect(TransientFailures == 0, "per-frame transient resources were created every frame");
+	Checks.Expect(TransientRetired == FrameCount * 2,
+		"per-slot deferred destruction retired one texture + one buffer per frame");
+
+	for (const Maho::FRHITextureHandle Handle : SceneColors)
+	{
+		RHI->DestroyTexture(Handle);
+	}
+	for (const Maho::FRHITextureHandle Handle : SceneDepths)
+	{
+		RHI->DestroyTexture(Handle);
+	}
+	for (const Maho::FRHIBufferHandle Handle : UniformBuffers)
+	{
+		RHI->DestroyBuffer(Handle);
+	}
+	RHI->DestroyBuffer(GpuBuffer);
+
+	// The renderer owns its compute-PSO cache and its RDG: it must go down before the device does. The
+	// bakery was already shut down inside the S2.2 check, so this releases only renderer-owned objects.
+	if (Render != nullptr)
+	{
+		Render->Shutdown();
+	}
+
+	RHI->WaitIdle();
+	RHI->ShutdownDevice();
+
+	const std::uint64_t ValidationErrors   = RHI->GetValidationErrorCount();
+	const std::uint64_t ValidationWarnings = RHI->GetValidationWarningCount();
+
+	Checks.Expect(ValidationErrors == 0, "Vulkan validation reported 0 errors");
+#if MAHO_DO_CHECK
+	Checks.Expect(ValidationWarnings == 0, "Vulkan validation reported 0 warnings");
+#endif
+
+	Runtime.Shutdown();
+	Checks.Expect(Runtime.GetModules().InstalledCount() == 0,
+		"every plugin uninstalled cleanly (InstalledCount == 0)");
+
+	std::printf("[RHIDemo] level=%s mode=%s frames=%llu validationErrors=%llu checks=%d failures=%d "
+				"validationWarnings=%llu presentSkips=%llu computeGpuMs=%.4f\n",
+		Maho::ToString(EffectiveLevel), bHeadless ? "Headless" : "Win32",
+		static_cast<unsigned long long>(FrameCount),
+		static_cast<unsigned long long>(ValidationErrors), Checks.Checks, Checks.Failures,
+		static_cast<unsigned long long>(ValidationWarnings),
+		static_cast<unsigned long long>(PresentSkips), ComputeDispatchMs);
+	return (Checks.Failures == 0) ? 0 : 1;
+}

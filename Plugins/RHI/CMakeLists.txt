@@ -1,0 +1,37 @@
+# Anonymous RHI plugin: Vulkan 1.3 (Desktop / HighEnd) + Vulkan 1.1 (Mobile) backend.
+#
+# Third-party isolation is a build-level guarantee here, not a convention:
+#   - `Vulkan::Vulkan` is linked PRIVATE, so no consumer inherits the import library;
+#   - `vulkan/vulkan.h`, `vma/vk_mem_alloc.h` and `Windows.h` only ever appear under Private/;
+#   - `Public/RHI/IRHI.h` stays zero-third-party (only `Core/` + the C++ standard library).
+# The generated `RHI.Interfaces` target (created by maho_add_plugin) carries include paths only, so
+# consuming RHI never puts `RHI.dll` into a PE import table.
+find_package(Vulkan REQUIRED)
+
+maho_add_plugin(
+	NAME RHI
+	TYPE Runtime
+	HEADERS
+		Public/RHI/IRHI.h
+	SOURCES
+		Private/VulkanContext.cpp
+		Private/VulkanRenderPassCache.cpp
+		Private/VulkanSwapchain.cpp
+		Private/VulkanResources.cpp
+		Private/VulkanCommandList.cpp
+		Private/VulkanRHIModule.cpp
+	PRIVATE_DEPS
+		Platform.Interfaces
+		Config.Interfaces
+		Log.Interfaces
+)
+
+target_link_libraries(RHI PRIVATE Vulkan::Vulkan)
+
+if(WIN32)
+	target_compile_definitions(RHI PRIVATE
+		VK_USE_PLATFORM_WIN32_KHR=1
+		WIN32_LEAN_AND_MEAN
+		NOMINMAX
+	)
+endif()

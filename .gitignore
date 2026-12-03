@@ -1,0 +1,109 @@
+# ==============================================================================
+# Maho (AI-Native C++20 / Vulkan Game Engine) — .gitignore
+# ==============================================================================
+
+# --- Build & CMake outputs ---
+build/
+out/
+Intermediate/
+Binaries/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# --- Visual Studio / MSVC / Rider / CLion / VS Code ---
+.vs/
+.vscode/
+.idea/
+.cache/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.vcproj
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.VC.VC.opendb
+ipch/
+x64/
+Win32/
+Debug/
+Release/
+Shipping/
+RelWithDebInfo/
+MinSizeRel/
+
+# --- Compiled binaries, objects, debug symbols & caches ---
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.exp
+*.lib
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.tlog
+*.log
+*.lastbuildstate
+*.pch
+*.gch
+*.sbr
+*.bsc
+*.res
+*.aps
+*.ncb
+*.opt
+*.plg
+*.positions
+
+# --- Runtime generated artifacts, logs, traces, shadow-copy DLLs & captures ---
+Saved/
+!Saved/Scenes/
+!Saved/Scenes/*.mscene
+*.trace.json
+imgui.ini
+*.dmp
+*.mdmp
+*.crash
+
+# --- Python / tooling caches ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- OS & editor temp files ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# --- Local scratch / legacy leftover directories ---
+.bird/
+Example/

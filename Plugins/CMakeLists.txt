@@ -1,0 +1,46 @@
+# The ENGINE-MECHANISM plugins. Every one of them is zero-app-assumption:
+#   Common/    Paths, Name, Config, Log   (infrastructure services)
+#   Platform/  the OS surface (window / input / message pump)
+#   Math/      header-only vector / matrix math (INTERFACE)
+#   Physics/   the light physical mechanism: static AABBs, raycast, LOS, capsule slide (no app concept)
+#   ECS/       the multi-instance ECS data container (NO world / system / phase concept)
+#   Asset/     the FORMAT-FREE asynchronous asset mechanism (bytes + caller codec + catalog)
+#   RHI/       the Vulkan device (no engine type above it)
+#   Render/    the FLAT RDG + named persistent targets + factory/PSO mechanism (no topology)
+#   UI/        the declarative component-tree registry (cannot draw)
+#   Script/    the language-AGNOSTIC scripting host (zero Lua, zero sol2, zero third-party)
+#   LuaScript/ the Lua backend for Script (ANONYMOUS; the only target that sees Lua 5.4 + sol2)
+#
+# Nothing concrete lives here: standard assets, the 3D render kit, components, the scene mirror, the UI
+# translator and the whole editor suite are project-side and live under
+# `Maho/Projects/DefaultGame/Plugins/`.
+#
+# Order matters only for `target_link_libraries` forward references: a plugin that names another
+# plugin's header-only `*.Interfaces` target in its INTERFACE_DEPS / PRIVATE_DEPS must be configured
+# AFTER that target exists. Nothing here changes the runtime install order -- that is
+# `StartupModules` + each module's own `Dependencies` array.
+add_subdirectory(Common)
+add_subdirectory(Platform)
+add_subdirectory(Math)
+# `Physics` needs only `Math` (its Public header's value vectors) and `Log.Interfaces` (Private sources),
+# so it is configured right after `Math` and before every consumer of `Physics.Interfaces`.
+add_subdirectory(Physics)
+add_subdirectory(ECS)
+add_subdirectory(RHI)
+# `Asset` is format-free and links NO Math: it is configured before `Render`, whose `.Interfaces`
+# target is then a pure include path as well.
+add_subdirectory(Asset)
+add_subdirectory(Render)
+add_subdirectory(UI)
+# `Script` is the language-agnostic host; `LuaScript` is a backend of it and therefore names
+# `Script.Interfaces` in its PRIVATE_DEPS -- so it MUST be configured after `Script` exists.
+# The build order has nothing to do with the RUNTIME install order (that is each module's own
+# `Dependencies` array: `LuaScript -> Script -> Log`).
+add_subdirectory(Script)
+add_subdirectory(LuaScript)
+
+# `GameEngine/` holds the ENGINE-side content mechanisms (`PCG/PCGGeom`, ...). It is configured LAST on
+# purpose: every one of those plugins names `Math` (and, for its Private sources, `Log.Interfaces`) in
+# its dependency list, so those header-only `.Interfaces` targets must already exist. Nothing here
+# depends on `Projects/DefaultGame/`, and no project-side target may be reachable from this directory.
+add_subdirectory(GameEngine)

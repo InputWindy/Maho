@@ -1,0 +1,86 @@
+add_executable(MahoSandbox
+	Private/Main.cpp
+)
+
+# B3: every self-built EXE compiles the global `operator new` override, so this executable's own `new`s
+# (and those of every std container instantiated here) are accounted by -- and released through --
+# MahoCore's `FMemory`, exactly like every plugin DLL it loads. This is what makes the cross-DLL heap
+# test in `TestMemoryFoundation()` a real proof instead of a formality.
+maho_attach_global_new(MahoSandbox)
+
+# Notice: MahoSandbox does NOT link SandboxPlugin / Log / Config / Paths / ECS / GameWorld / SceneMirror /
+# Asset / Reflect / Archive! It only depends on build order so those DLLs are present next to
+# MahoSandbox.exe for anonymous runtime Install/Uninstall (the plugins are resolved purely through
+# `Maho::GetService<IECSService>()` / `Maho::GetService<IGameWorld>()` /
+# `Maho::GetService<ISceneMirror>()` / `Maho::GetService<IAssetService>()` /
+# `Maho::GetReflectRegistry()` / `Maho::GetArchiveService()`). Linking them would create a load-time
+# import, which would defeat both the anonymous-plugin model and clean FreeLibrary teardown.
+#
+# `Asset` / `StandardAssets` are in the dependency list because `GameWorld` declares them as RUNTIME
+# dependencies (its `SpawnPrefab` resolves `.masset` guids through `IAssetService` when it is installed);
+# `TestGenericAssetPluginStandalone` additionally installs `Asset.dll` ALONE (no Platform, no RHI, no
+# Render) and drives the whole generic codec pipeline.
+#
+# `VFS` is a build-order dependency only as well: `TestVFSPlugin` installs `VFS.dll` ALONE first (mount
+# table, `.mpak`, custom backend) and then boots `Asset` / `LuaScript` / `Config` next to it to prove the
+# cross-plugin `.mpak` loop end to end.
+#
+# `Reflect` / `Archive` (B2) are the same kind of build-order-only entry: `TestReflectAndArchivePlugin`
+# installs them through the same scrambled `InstallBatch` and drives every field type through both
+# backends, then proves the `StandardAssets` / `GameWorld` registrations are withdrawn on unload.
+#
+# `Transaction` / `FileWatch` (B5) are build-order-only as well: `TestTransactionAndFileWatchPlugin`
+# installs both next to `Reflect` / `Archive` / `Script` / `LuaScript` / `Asset` and proves the undo/redo
+# history AND the end-to-end auto-hot-reload loop (a Chinese-named directory is watched, an on-disk
+# `.lua` / `.masset` edit is captured, and the captured path drives `ReloadModule` / `ReloadAssetAsync`).
+# `Physics` / `ScriptBindings` (S1.2) are build-order-only too: `TestPhysicsPlugin` installs `Physics.dll`
+# on its own and drives raycast / LOS / capsule movement, while `TestScriptBindingsAndVfsRequire` mounts
+# a VFS and runs the WHOLE `World.*` / `Input.*` / `Physics.*` / `UI.*` surface from a Lua chunk loaded by
+# a VFS `require`, then proves the bindings withdraw cleanly on unload.
+#
+# `PCGGeom` (S2.1) is the same kind of build-order-only entry: `TestPCGGeomPlugin` installs the engine's
+# procedural geometry plugin ALONE (no Log, no Platform, no RHI, no Render) and drives every primitive,
+# the polygon triangulator, the vertex weathering, the batcher, the rig and the analytic 2-bone IK.
+#
+# `PCGTex2D` / `PCGAudio` (S2.3) are build-order-only as well: `TestPCGTex2DAndAudioPlugins` installs each
+# one ALONE and drives the whole CPU bake / synthesis surface. `PCGAudio` is started in its SILENT mode, so
+# the sandbox asserts on the REAL software mixer output (`MixFramesForTest`) on a machine with no sound
+# card at all -- no device, no audio thread, no test-only mock.
+add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
+	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
+	Physics ScriptBindings PCGGeom PCGTex2D PCGAudio)
+
+# Header-only interface targets ONLY: include paths, zero plugin .lib imports.
+target_link_libraries(MahoSandbox PRIVATE
+	MahoCore
+	Math
+	Components
+	Paths.Interfaces
+	Config.Interfaces
+	SceneMirror.Interfaces
+	ECS.Interfaces
+	GameWorld.Interfaces
+	Asset.Interfaces
+	StandardAssets.Interfaces
+	RenderKit.Interfaces
+	RHI.Interfaces
+	Render.Interfaces
+	Platform.Interfaces
+	UI.Interfaces
+	Script.Interfaces
+	VFS.Interfaces
+	Reflect.Interfaces
+	Archive.Interfaces
+	Transaction.Interfaces
+	FileWatch.Interfaces
+	Physics.Interfaces
+	ScriptBindings.Interfaces
+	PCGGeom.Interfaces
+	PCGTex2D.Interfaces
+	PCGAudio.Interfaces
+)
+target_include_directories(MahoSandbox PRIVATE
+	"${CMAKE_CURRENT_SOURCE_DIR}/Public"
+	"${CMAKE_SOURCE_DIR}/Samples/SandboxInterfaces/Public"
+)
+target_compile_features(MahoSandbox PRIVATE cxx_std_20)
