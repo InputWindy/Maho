@@ -102,11 +102,14 @@ public:
 		Out.push_back(Primitive);
 	}
 
-	/// @brief Centres `Value` on `CentreX` (the 5x7 face advances `11 * Scale` per glyph).
+	/// @brief Centres `Value` on `CentreX`.
+	/// @note The advance MUST match the renderer's glyph advance (`12 * Scale`, see
+	///       `FJimaoRenderModule::BuildHudInstances`): a stale `11` drifted every centred label
+	///       further right the longer it was, which is what made the results rows overlap.
 	void TextCentred(float CentreX, float Y, float Scale, const std::string& Value,
 		const FVec4& Color)
 	{
-		const float Width = 11.0f * Scale * static_cast<float>(Value.size());
+		const float Width = 12.0f * Scale * static_cast<float>(Value.size());
 		Text(CentreX - Width * 0.5f, Y, Scale, Value, Color);
 	}
 

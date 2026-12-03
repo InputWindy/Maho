@@ -1,4 +1,4 @@
-﻿/// @file
+/// @file
 /// @brief Every GLSL source of the Jimao render pipeline, as string literals.
 ///
 /// Why literals: `JimaoRender.dll` links NO shader compiler. It hands these strings to
@@ -812,7 +812,8 @@ void main()
     float interior = jiInteriorAmount(vWorldPos);
     float envScale = mix(1.0, 0.22, interior);
     vec3 f0 = mix(vec3(0.04), albedo, metalness);
-    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, roughness) * albedo * (1.0 - metalness) * ao * envScale;
+    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, roughness) * albedo * (1.0 - metalness) * ao * envScale
+        * vec3(0.82, 0.80, 0.76); // warm + reduce the dawn sky's blue ambient
     vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, roughness, f0) * ao * envScale
         * mix(1.0, 0.25, bSign);
 
@@ -820,9 +821,15 @@ void main()
     vec3 specularDirect = jiDirectLight(n, toCamera, toSun, albedo, roughness, metalness,
         sunRadiance * shadow, diffuseDirect);
 
-    // ---- the harbour's cold fill: everything not facing the sun picks up the slate sky ----
-    vec3 fillLight = mix(vec3(0.028, 0.030, 0.036), vec3(0.075, 0.082, 0.100), 0.5 + 0.5 * n.y)
-        * ao * envScale;
+    // ---- the harbour's fill: a NEUTRAL floor, not a second sky ----
+    //
+    // This used to be a slate-blue constant (0.028/0.030/0.036 -> 0.075/0.082/0.100) added to every
+    // surface on top of the baked sky IBL, unshadowed. Two ambient terms stacked turned the whole
+    // frame into a blue wash -- dark props glowed blue in shadow, because the additive fill ignored
+    // the sun term entirely. The IBL already carries the sky's colour, so what is left here is a
+    // small, nearly achromatic bounce that only keeps pure black from appearing.
+    vec3 fillLight = mix(vec3(0.022, 0.021, 0.020), vec3(0.048, 0.046, 0.043), 0.5 + 0.5 * n.y)
+        * ao * envScale * 0.55;
 
     vec3 color = diffuseIbl + specularIbl + diffuseDirect + specularDirect + albedo * fillLight;
 
@@ -843,7 +850,7 @@ void main()
 
     // ---- interior dust + distance haze ----
     float distCam = max(vViewDepth, 1e-3);
-    vec3 hazeColor = mix(vec3(0.055, 0.070, 0.095), uScene.SunColor.rgb * 0.22, 0.35);
+    vec3 hazeColor = mix(vec3(0.062, 0.064, 0.070), uScene.SunColor.rgb * 0.20, 0.40);
     float haze = 1.0 - exp(-max(distCam - 12.0, 0.0) * 0.0022);
     color = mix(color, hazeColor, haze * mix(0.55, 0.16, interior));
     if (interior > 0.5)
@@ -1110,7 +1117,7 @@ void main()
 
     // ---- distance haze, matching the scene pass ----
     float haze = 1.0 - exp(-max(gDist - 12.0, 0.0) * 0.0022);
-    color = mix(color, vec3(0.055, 0.070, 0.095), haze * 0.55);
+    color = mix(color, vec3(0.062, 0.064, 0.070), haze * 0.45);
 
     OutColor = vec4(max(color, vec3(0.0)), 1.0);
 }
@@ -1869,7 +1876,9 @@ void main()
     float ao = mix(1.0, aov.r, 0.85);
     vec3 volumetric = aov.gba;
 
-    vec3 color = hdr * mix(0.55, 1.0, ao) + bloom * 0.42 + volumetric;
+    // Bloom is a broad additive term, so a blue sky makes it a blue VEIL over the whole frame.
+    // Lower and warm-tinted: the glow stays around the sun instead of tinting the shadows.
+    vec3 color = hdr * mix(0.55, 1.0, ao) + bloom * vec3(0.26) * vec3(1.08, 1.0, 0.90) + volumetric;
 
     // ---- procedural sun glare + lens ghosts (only when the sun is on screen) ----
     vec4 sunClip = uScene.ViewProj * vec4(uScene.CameraPos.xyz + uScene.SunDir.xyz * 800.0, 1.0);
@@ -1891,7 +1900,7 @@ void main()
 
     float exposure = uScene.PostParams.x * 0.80;
     color *= exposure;
-    color = mix(color, color * vec3(0.96, 1.0, 1.05), 0.18);
+    color = mix(color, color * vec3(0.98, 1.0, 1.02), 0.10);
     float damage = uScene.PostParams.y;
     float low = uScene.PostParams.z;
 
