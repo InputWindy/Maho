@@ -695,6 +695,12 @@ void main()
 // scales the whole ambient contribution linearly.
 inline constexpr float KJimaoSkyLightScale = 0.0f;
 
+/// @brief How much of the SKY the wet surfaces are allowed to mirror (1.0 = a full mirror).
+///
+/// The diffuse skylight being off does not stop a puddle from reflecting the sky, and on a wet apron
+/// that reflection covers a large part of the frame -- which is exactly where the cyan cast came from.
+inline constexpr float KJimaoSkySpecularScale = 0.35f;
+
 inline constexpr const char* KSceneFragment = R"GLSL(
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec3 vNormal;
@@ -713,6 +719,7 @@ layout(set = 0, binding = 8) uniform sampler2D uEnvMap;
 layout(location = 0) out vec4 OutColor;
 
 #define JI_SKY_LIGHT 0.0
+#define JI_SKY_SPECULAR 0.35
 
 void main()
 {
@@ -938,6 +945,7 @@ layout(set = 0, binding = 8) uniform sampler2D uShadowMap;
 layout(set = 0, binding = 9) uniform sampler2D uEnvMap;
 
 #define JI_SKY_LIGHT 0.0
+#define JI_SKY_SPECULAR 0.35
 layout(location = 0) out vec4 OutColor;
 
 // 16-tap B-spline bicubic: the puddle mask is a 512 px map over 80 m, so bilinear would band badly.
@@ -1122,7 +1130,11 @@ void main()
     vec3 specularDirect = jiDirectLight(n, toCamera, toSun, alb, rough, metalness,
         uScene.SunColor.rgb * shadow, diffuseDirect);
     vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb * mix(0.22, 0.42, puddle) * JI_SKY_LIGHT;
-    vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0);
+    // The wet apron is a near-mirror, so it was mirroring a CYAN sky across the whole yard -- that is
+    // the "blue skylight" the player sees, and it is a specular term, not the diffuse ambient that
+    // JI_SKY_LIGHT already switched off. Keep the highlights, cut the mirror and warm what remains.
+    vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0) * JI_SKY_SPECULAR
+        * vec3(1.0, 0.97, 0.92);
     // Grazing-angle sheen: a wet apron is almost white at the horizon.
     float grazing = pow(1.0 - max(dot(n, toCamera), 0.0), 5.0);
     specularIbl *= mix(0.75, 1.5, puddle);
@@ -1207,6 +1219,7 @@ layout(set = 0, binding = 5) uniform sampler2D uDetailN;
 layout(set = 0, binding = 6) uniform sampler2D uEnvMap;
 
 #define JI_SKY_LIGHT 0.0
+#define JI_SKY_SPECULAR 0.35
 layout(location = 0) out vec4 OutColor;
 
 void main()
@@ -1268,7 +1281,8 @@ void main()
     vec3 specularDirect = jiDirectLight(n, toCamera, toSun, alb, rough, 0.0,
         uScene.SunColor.rgb, diffuseDirect);
     vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb * JI_SKY_LIGHT;
-    vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0) * spark;
+    vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0) * spark * JI_SKY_SPECULAR
+        * vec3(1.0, 0.97, 0.92);
     vec3 color = diffuseIbl + specularIbl + diffuseDirect + specularDirect;
     // Sun glitter on the swell crests (the reference's "----" highlight).
     float glitter = pow(max(dot(reflect(-toCamera, n), toSun), 0.0), 220.0) * spark;
