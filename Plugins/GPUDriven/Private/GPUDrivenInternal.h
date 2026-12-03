@@ -509,6 +509,12 @@ public:
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
+	/// @brief Emits one `GPUDriven.Draw` pass. Both two-phase draws are the same call, Clear apart.
+	void AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
+		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
+		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
+		FRHIExtent2D Extent, bool bClear, std::string_view Name);
+
 	/// @brief Creates (or re-creates on an extent change) the double-buffered depth mirror + pyramid.
 	bool EnsureHzbChain(std::uint32_t Width, std::uint32_t Height);
 

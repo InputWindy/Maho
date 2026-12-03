@@ -1102,6 +1102,89 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 	return true;
 }
 
+void FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
+	FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
+	FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
+	FRHIExtent2D Extent, bool bClear, std::string_view Name)
+{
+	(void)Rdg.AddPass(Name,
+		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, Extent, bClear](
+			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			if (Dependency.IsValid())
+			{
+				Pass.GetTaskBuilder().DependsOn(Dependency);
+			}
+			Pass.ReadBuffer(Commands, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
+			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+
+			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, Extent, bClear](
+					   const FRDGPassContext& Context)
+			{
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
+				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
+				const FRHIBufferHandle CountBuffer    = Context.GetRHIBuffer(Count);
+				if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
+					|| !DrawPipeline.IsValid())
+				{
+					return;
+				}
+
+				IRHICommandList& List = Context.CommandList;
+				FRHIRenderingColorAttachment ColorAttachment{};
+				ColorAttachment.Texture    = Context.GetRHITexture(Color);
+				ColorAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
+				ColorAttachment.StoreOp    = ERHIStoreOp::Store;
+				ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+				FRHIRenderingDepthAttachment DepthAttachment{};
+				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
+				DepthAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
+				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
+				DepthAttachment.ClearDepth = 1.0f;
+
+				FRHIRenderingInfo Info{};
+				Info.RenderArea       = Extent;
+				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				Info.DepthAttachment  = &DepthAttachment;
+				List.BeginRendering(Info);
+				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
+					static_cast<float>(Extent.Height));
+				List.SetScissor(0, 0, Extent.Width, Extent.Height);
+
+				List.BindPipeline(DrawPipeline);
+				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
+				List.BindStorageBuffer(2, MaterialBuffer);
+				List.BindVertexBuffer(0, PositionBuffer, 0);
+				List.BindVertexBuffer(1, NormalBuffer, 0);
+				List.BindVertexBuffer(2, UVBuffer, 0);
+				List.BindIndexBuffer(IndexBuffer, 0, true);
+				List.PushConstants(DrawPipeline, 0, KDrawPushBytes, &DrawPush);
+				// ONE multi-draw per bucket (P2.2): the cull pass already compacted each render state into
+				// its own window of `CommandBuffer`, so the CPU issues a FIXED number of calls.
+				constexpr std::uint32_t KBucketStride =
+					static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand));
+				const std::uint64_t BucketWindowBytes =
+					static_cast<std::uint64_t>(MaxInstances) * KBucketStride;
+				if (bIndirectSupported)
+				{
+					for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
+					{
+						List.DrawIndexedIndirectCount(CommandBuffer, BucketWindowBytes * Bucket,
+							CountBuffer, static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket,
+							MaxInstances, KBucketStride);
+					}
+				}
+				List.EndRendering();
+			};
+		});
+}
+
 bool FGPUDrivenModule::EnsureHzbPipelines()
 {
 	if (RHI == nullptr || Render == nullptr)
@@ -2222,77 +2305,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		DrawPush.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
 
 		const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
-		(void)RDG.AddPass(KDrawNames[ViewIndex],
-			[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask, DrawPush,
-				Extent](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-			{
-				Pass.GetTaskBuilder().DependsOn(CullTask);
-				Pass.ReadBuffer(Commands, ERHIBufferState::IndirectRead);
-				Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
-				Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
-				Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
-				Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
-
-				return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush,
-						   Extent](const FRDGPassContext& Context)
-				{
-					const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
-					const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
-					const FRHIBufferHandle CountBuffer     = Context.GetRHIBuffer(Count);
-					if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
-						|| !DrawPipeline.IsValid())
-					{
-						return;
-					}
-
-					IRHICommandList& List = Context.CommandList;
-					FRHIRenderingColorAttachment ColorAttachment{};
-					ColorAttachment.Texture    = Context.GetRHITexture(Color);
-					ColorAttachment.LoadOp     = ERHILoadOp::Clear;
-					ColorAttachment.StoreOp    = ERHIStoreOp::Store;
-					ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
-
-					FRHIRenderingDepthAttachment DepthAttachment{};
-					DepthAttachment.Texture    = Context.GetRHITexture(Depth);
-					DepthAttachment.LoadOp     = ERHILoadOp::Clear;
-					DepthAttachment.StoreOp    = ERHIStoreOp::Store;
-					DepthAttachment.ClearDepth = 1.0f;
-
-					FRHIRenderingInfo Info{};
-					Info.RenderArea       = Extent;
-					Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
-					Info.DepthAttachment  = &DepthAttachment;
-					List.BeginRendering(Info);
-					List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
-						static_cast<float>(Extent.Height));
-					List.SetScissor(0, 0, Extent.Width, Extent.Height);
-
-					List.BindPipeline(DrawPipeline);
-					List.BindStorageBuffer(0, InstanceBuffer);
-					List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
-					List.BindStorageBuffer(2, MaterialBuffer);
-					List.BindVertexBuffer(0, PositionBuffer, 0);
-					List.BindVertexBuffer(1, NormalBuffer, 0);
-					List.BindVertexBuffer(2, UVBuffer, 0);
-					List.BindIndexBuffer(IndexBuffer, 0, true);
-					List.PushConstants(DrawPipeline, 0, KDrawPushBytes, &DrawPush);
-					// ONE multi-draw per bucket (P2.2): the cull pass already compacted each render state
-					// into its own window of `CommandBuffer`, so the CPU issues a FIXED number of calls no
-					// matter how many instances or materials the frame holds.
-					constexpr std::uint32_t KBucketStride =
-						static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand));
-					const std::uint64_t BucketWindowBytes =
-						static_cast<std::uint64_t>(MaxInstances) * KBucketStride;
-					for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
-					{
-						List.DrawIndexedIndirectCount(CommandBuffer,
-							BucketWindowBytes * Bucket, CountBuffer,
-							static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket, MaxInstances,
-							KBucketStride);
-					}
-					List.EndRendering();
-				};
-			});
+		AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask, DrawPush,
+			Extent, true, KDrawNames[ViewIndex]);
 		// ---- P3.2c: build THIS frame's pyramid into `ChainParity` (depth -> RGBA8 -> 4 levels) ----
 		if (ViewIndex == 0u && bChainReady && HzbChain[ChainParity][1].IsValid())
 		{
