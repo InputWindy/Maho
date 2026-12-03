@@ -141,5 +141,16 @@ public:
 - 之后的 S1–S6（顶点压缩、bindless 材质、BVH/HZB、排序、项目接入、性能守卫、交付）**顺序不变**，
   只是每一项现在都挂在某个阶段的 hook 上，而不是散落成 Pass。
 
-**新增的必须项**：`FGPUDrivenHookTable` 的自检——注册缺失、阶段序号非法、hook 返回名重复，
-在 `Initialize` 就失败并打印哪个阶段缺谁（工业引擎的"配置错误在启动期爆，不在帧里爆"）。
+## 七、落地顺序（S0′ / S1′ 详细任务）
+
+| # | 任务 | 交付 | 验收 |
+|---|---|---|---|
+| T0′.1 | `EGPUDrivenStageType` + `FGPUDrivenFramePayload` + `IGPUDrivenStageHook` + `FGPUDrivenHookTable`（注册/校验/按序号固定槽位） | 公开 ABI 增量 | 阶段号非法 / 重名 / 缺 `Draw` 在 `Initialize` 期失败并打印 |
+| T0′.2 | `FGPUDrivenPipeline`：阶段机本体，每阶段一个 `AddPass("GPUDriven.<Stage>")`，统一声明资源 | 阶段机 | Chrome trace 能按阶段读出 4–6 个节点 |
+| T0′.3 | 把 2b 的三趟 Pass 改写成 `Prepare → Cull → Args → Draw` | 重构 | **改造前后回读逐像素一致** + 32/64 断言不变 |
+| T0′.4 | hook 卫生守卫：`bInHook` 标记 + RHI 侧断言「hook 内不得 Readback/WaitIdle/写 engine 缓冲」 | 断言 | 故意违规的负向用例能触发 |
+| T1′.1 | 默认 `Draw` hook（现 Lambert）迁到 `RenderKit`，`GPUDriven` 只交可见缓冲 | 迁移 | 无 Draw hook 时链路仍可测（内置最小 draw） |
+| T1′.2 | CPU `Cull` 实现（Mobile 回退），与 GPU 实现同一接口 | 第二实现 | Mobile 画面非空且与 Desktop 结构一致 |
+| T1′.3 | 统计走 `Post` 阶段 + N 帧延迟计数器 | 延迟计数器 | 稳态帧阻塞回读 = 0 |
+
+**这一组做完（≈5–7 人日）才动顶点压缩/材质/BVH**——否则每一项都会返工两次。
