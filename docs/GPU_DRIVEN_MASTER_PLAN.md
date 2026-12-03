@@ -154,6 +154,13 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.2c 黄金断言的阻塞点（第 20 轮，已验证并回滚）**：
+> 试图用探针在帧间「取上一帧深度 → 建金字塔 → 武装下一帧」时，出现 **10 条 validation error + 5 条断言失败**。
+> 根因：探针内部会 `BeginFrameSlot(0)` + `SubmitFrameAndPresent` **手工提交**，夹在渲染器自己的帧序列中间，
+> 扰动了槽位记账与交换链状态。
+> **结论：HZB 建链必须作为帧图内的 Pass 存在**（与 `GPUDriven.Scatter` 同级），不能用帧外探针驱动；
+> 探针只保留给"不跑帧"的独立验证（P3.1/P3.2b 已证明它在那里的价值）。
+> 本轮只保留新增的 `GetBuiltLevel()` ABI（供帧内 Pass 完成后被外部查询），其余全部回滚。
 > **P3.2 已接通（第 18/19 轮）**：cull 采样 HZB（`binding 4`）做遮挡拒绝，三方向断言（全近剔除 / 全远保留 / 关开关恢复）全绿；并新增 **depth → RGBA8 转换**（`KDepthToColorShader`，探针 `ConvertDepthAndRead`），实测 128×128 深度图转换后既有清除的远平面（255）也有真实几何（<255），证明这条桥可用。剩余：把转换结果喂给 HZB 建链并做 Phase1/Phase2 两段闭环 + 黄金断言（开/关遮挡逐像素相同）。
 >
 > **P3.2 前置重构已完成（第 17 轮）**：剔除阶段的常量从 112 B push constant 挪到 **FGPUDrivenCullView UBO（binding 0，160 B）** —— 视锥 6 平面 + ViewProj，后者是遮挡测试把实例包围体投影成屏幕矩形所必需的。push 只剩 16 B 的 FGPUDrivenCullPush（x 实例数 / y 每桶容量 / z range 数 / w 遮挡开关位）。

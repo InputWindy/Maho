@@ -510,7 +510,9 @@ public:
 		std::vector<std::vector<std::byte>>& OutLevels) override;
 	void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) override;
 	bool ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
-		std::uint32_t Height, std::vector<std::byte>& OutRgba8) override;;
+		std::uint32_t Height, std::vector<std::byte>& OutRgba8) override;
+	[[nodiscard]] bool GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& OutTexture,
+		std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept override;;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);

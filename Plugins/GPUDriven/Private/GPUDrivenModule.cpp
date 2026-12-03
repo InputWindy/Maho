@@ -1190,6 +1190,22 @@ bool FGPUDrivenModule::ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_
 		ERHITextureState::StorageWrite);
 }
 
+bool FGPUDrivenModule::GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& OutTexture,
+	std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept
+{
+	OutTexture = {};
+	OutWidth   = 0;
+	OutHeight  = 0;
+	if (Level >= HzbLevelCount || Level >= KMaxHzbLevels || !HzbLevels[Level].IsValid())
+	{
+		return false;
+	}
+	OutTexture = HzbLevels[Level];
+	OutWidth   = (std::max)(1u, HzbWidth >> Level);
+	OutHeight  = (std::max)(1u, HzbHeight >> Level);
+	return true;
+}
+
 void FGPUDrivenModule::SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled)
 {
 	HzbOccluder        = HzbTexture;

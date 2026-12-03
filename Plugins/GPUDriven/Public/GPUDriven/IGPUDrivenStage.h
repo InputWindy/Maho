@@ -294,6 +294,14 @@ public:
 	/// @return `false` when the device cannot record the conversion or the readback fails.
 	virtual bool ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
 		std::uint32_t Height, std::vector<std::byte>& OutRgba8) = 0;
+
+	/// @brief The texture of the most recently built level (`Level == 0` is the source).
+	///
+	/// Exposed so a caller can ARM the cull with the REAL pyramid instead of a synthetic one -- the
+	/// production path embeds the same build in the frame graph, and this accessor is what lets the
+	/// regression drive it without a second implementation.
+	[[nodiscard]] virtual bool GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& OutTexture,
+		std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the HZB debug probe (`nullptr` when not installed).
