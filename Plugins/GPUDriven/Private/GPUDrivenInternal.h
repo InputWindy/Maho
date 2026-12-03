@@ -1,0 +1,224 @@
+/// @file
+/// @brief Private shared state of `GPUDriven.dll`: the exact std430 GPU layouts the cull / draw shaders
+///        declare, the Set 0 binding arithmetic, the module class and the `Scene3D` render feature.
+///
+/// Why the layouts are `static_assert`ed here (the same rule `JimaoRenderInternal.h` follows): the
+/// shaders are GLSL string literals, so nothing in the compiler can check that a C++ struct matches a
+/// `layout(std430)` buffer. Pinning the byte size (and keeping every member a `vec4` / `mat4` / `uvec4`
+/// so std430 needs no padding decision) is the only thing that keeps a silently-misaligned instance
+/// table from producing a wrong image with ZERO validation errors.
+///
+/// Set 0 groups this plugin uses (fixed by `IRHI.h` §KMax*Bindings, never overlapping):
+///   StorageBuffer  binding 12 = instances   13 = mesh ranges   14 = draw commands   15 = draw count
+#pragma once
+
+#include <Core/Module/Module.h>
+#include <GPUDriven/IGPUDriven.h>
+#include <RHI/IRHI.h>
+#include <Render/IRender.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Maho::GPUDriven
+{
+
+// ── Set 0 storage-buffer slots (the four fixed groups of `IRHI.h`) ───────────────────────────
+
+inline constexpr std::uint32_t KInstanceBinding = KStorageBufferBindingBase + 0; ///< 12
+inline constexpr std::uint32_t KMeshRangeBinding = KStorageBufferBindingBase + 1; ///< 13
+inline constexpr std::uint32_t KCommandBinding   = KStorageBufferBindingBase + 2; ///< 14
+inline constexpr std::uint32_t KCountBinding     = KStorageBufferBindingBase + 3; ///< 15
+
+/// @brief How many Set 0 storage buffers every pipeline here declares (so one layout serves all).
+inline constexpr std::uint32_t KGPUDrivenStorageBufferCount = 4;
+
+// ── `binding = 13`: one mesh range (std430, 32 B stride) ────────────────────────────────────
+
+/// @brief One window of the mega pool: the exact fields a `VkDrawIndexedIndirectCommand` addresses.
+struct FGPUDrivenMeshRangeGpu
+{
+	/// @brief First index of this mesh inside the SHARED index buffer.
+	std::uint32_t FirstIndex = 0;
+
+	/// @brief Index count of this mesh (three per triangle).
+	std::uint32_t IndexCount = 0;
+
+	/// @brief Base vertex of this mesh inside the SHARED vertex streams.
+	std::uint32_t VertexBase = 0;
+
+	/// @brief Opaque per-range payload (`DebugName` hash, a material id, ...); unused by the shaders.
+	std::uint32_t UserData = 0;
+
+	/// @brief Object-space bound centre (world space is derived by the instance transform).
+	FVec3 BoundsCenter{};
+
+	/// @brief Object-space bound radius.
+	float BoundsRadius = 0.0f;
+};
+
+inline constexpr std::uint32_t KMeshRangeBytes = 32;
+static_assert(sizeof(FGPUDrivenMeshRangeGpu) == KMeshRangeBytes,
+	"FGPUDrivenMeshRangeGpu must stay exactly 32 B (std430: uvec4 + vec4)");
+
+// ── `binding = 12`: one instance (std430, 112 B stride) ─────────────────────────────────────
+
+/// @brief The GPU mirror of `FGPUDrivenInstanceDesc` (vec4-quantized so a `memcpy` is std430-legal).
+struct FGPUDrivenInstanceGpu
+{
+	/// @brief Object-to-world transform.
+	FMat4 Model;
+
+	/// @brief Linear RGBA tint.
+	FVec4 Tint{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+	/// @brief `xyz` = world bound centre, `w` = world bound radius (`<= 0` disables culling).
+	FVec4 Bounds;
+
+	/// @brief `x` = mesh range index, `y` = the caller's `UserData`, `z` / `w` = reserved (padding).
+	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
+	std::uint32_t UserData  = 0;
+	std::uint32_t Reserved0 = 0;
+	std::uint32_t Reserved1 = 0;
+};
+
+inline constexpr std::uint32_t KInstanceBytes = 112;
+static_assert(sizeof(FGPUDrivenInstanceGpu) == KInstanceBytes,
+	"FGPUDrivenInstanceGpu must stay exactly 112 B (mat4 + vec4 x2 + uvec4)");
+static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceGpu>,
+	"the instance table is one raw memcpy / UploadBuffer");
+
+// ── The module ───────────────────────────────────────────────────────────────────────────────
+
+class FGPUDrivenModule;
+
+/// @brief The `Scene3D`-stage feature that records the cull compute pass and the one MDI draw.
+///
+/// It is a thin adapter: `GetStage()` is a single value, and the renderer's per-stage walk (never the
+/// module install order) is what orders this draw after the camera / scene update.
+class FGPUDrivenDrawFeature final : public IRenderFeature
+{
+public:
+	explicit FGPUDrivenDrawFeature(FGPUDrivenModule& InOwner);
+
+	[[nodiscard]] std::string_view GetName() const noexcept override { return "GPUDriven.Draw"; }
+	[[nodiscard]] ERenderFeatureStage GetStage() const noexcept override
+	{
+		return ERenderFeatureStage::Scene3D;
+	}
+
+	bool InitializeResources(IRenderService& Render, IRHI& RHI) override;
+	void ReleaseResources(IRHI& RHI) override;
+	void SetupPasses(IRDGBuilder& RDG, const FFrameAdvance& Adv) override;
+
+private:
+	FGPUDrivenModule& Owner;
+};
+
+/// @brief The anonymous `GPUDriven` module: `IModule` lifecycle plus the whole `IGPUDrivenService`.
+class FGPUDrivenModule final
+	: public Maho::IModule
+	, public Maho::IGPUDrivenService
+{
+public:
+	FGPUDrivenModule();
+	~FGPUDrivenModule() override;
+
+	FGPUDrivenModule(const FGPUDrivenModule&)            = delete;
+	FGPUDrivenModule& operator=(const FGPUDrivenModule&) = delete;
+
+	// ── IModule ───────────────────────────────────────────────────────────────────────────
+	bool Startup(FModuleContext& Context) override;
+	void Shutdown(FModuleContext& Context) override;
+
+	// ── IGPUDrivenService ─────────────────────────────────────────────────────────────────
+	bool Initialize(std::uint32_t InMaxInstances = 65536,
+		std::uint32_t InMaxMeshRanges = 4096) override;
+	void Shutdown() override;
+	[[nodiscard]] bool IsInitialized() const noexcept override;
+	[[nodiscard]] bool IsIndirectSupported() const noexcept override;
+
+	std::uint32_t RegisterMesh(const FGPUDrivenMeshDesc& Desc) override;
+	void          ClearMeshes() override;
+	[[nodiscard]] std::size_t GetMeshRangeCount() const noexcept override;
+	[[nodiscard]] std::size_t GetPoolVertexCount() const noexcept override;
+
+	void SetInstances(std::span<const FGPUDrivenInstanceDesc> Instances) override;
+	[[nodiscard]] std::size_t GetInstanceCount() const noexcept override;
+	void SetView(const FGPUDrivenViewDesc& View) override;
+	void SetRenderTargets(std::string_view ColorTargetName,
+		std::string_view DepthTargetName) override;
+
+	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
+	bool GetGpuVisibleCount(std::uint32_t& OutVisible) override;
+
+	// ── Called by the draw feature ────────────────────────────────────────────────────────
+	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
+	void ReleaseGpuResources(IRHI& InRHI);
+	void SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv);
+
+private:
+	friend class FGPUDrivenDrawFeature;
+
+	/// @brief Grows the four CPU-side pool arrays and re-creates the GPU buffers when needed.
+	bool EnsurePoolCapacity(std::size_t RequiredVertices, std::size_t RequiredIndices);
+
+	/// @brief Pushes the whole CPU pool to the GPU (`UploadBuffer`, frame boundary only).
+	bool UploadPool();
+
+	/// @brief Creates one instance buffer per ring slot (`Storage | TransferDst`).
+	bool CreateSlotBuffers(std::size_t SlotCount);
+
+	void ReleaseSlotBuffers();
+
+	/// @brief `true` when at least one range and one instance are published (nothing to draw otherwise).
+	[[nodiscard]] bool HasWork() const noexcept;
+
+	IRenderService* Render = nullptr;
+	IRHI*           RHI    = nullptr;
+
+	FGPUDrivenDrawFeature Feature;
+
+	// ── Configuration / lifetime ─────────────────────────────────────────────────────────
+	std::uint32_t MaxInstances  = 0;
+	std::uint32_t MaxMeshRanges = 0;
+	std::size_t   SlotCount     = 0;
+	bool          bResourcesReady   = false;
+	bool          bIndirectSupported = false;
+
+	// ── The mega pool (CPU mirror + the four shared GPU buffers) ─────────────────────────
+	std::vector<FVec3>                  PoolPositions;
+	std::vector<FVec3>                  PoolNormals;
+	std::vector<FVec2>                  PoolUV0;
+	std::vector<std::uint32_t>          PoolIndices;
+	std::vector<FGPUDrivenMeshRangeGpu> Ranges;
+
+	FRHIBufferHandle PositionBuffer{};
+	FRHIBufferHandle NormalBuffer{};
+	FRHIBufferHandle UVBuffer{};
+	FRHIBufferHandle IndexBuffer{};
+
+	std::size_t VertexCapacity = 0;
+	std::size_t IndexCapacity  = 0;
+
+	// ── The GPU scene ────────────────────────────────────────────────────────────────────
+	static constexpr std::size_t KMaxSlots = 16;
+	std::array<FRHIBufferHandle, KMaxSlots> InstanceBuffers{};
+
+	/// @brief CPU mirror of the instance table (rebuilt by `SetInstances`).
+	std::vector<FGPUDrivenInstanceGpu> InstanceTable;
+
+	FGPUDrivenViewDesc  View{};
+	std::string         ColorTargetName;
+	std::string         DepthTargetName;
+	FGPUDrivenFrameStats LastStats{};
+
+	/// @brief Frames / draws / culls routed through this plugin (diagnostics for the acceptance run).
+	std::uint64_t FrameCounter = 0;
+};
+
+} // namespace Maho::GPUDriven

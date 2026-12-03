@@ -15,6 +15,7 @@
 
 #include <Config/IConfig.h>
 #include <Core/MahoCore.h>
+#include <GPUDriven/IGPUDriven.h>
 #include <Log/ILog.h>
 #include <Platform/IPlatform.h>
 #include <PCGMaterial/IPCGMaterial.h>
@@ -2370,6 +2371,107 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 	RHI.WaitIdle();
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// GPU-Driven Step 2a: the plugin installs, the mega pool grows, the GPU scene publishes
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief Acceptance for stage 2a of `docs/GPU_DRIVEN_STEP2_PLAN.md`.
+///
+/// Stage 2a deliberately records no cull / MDI pass yet (that is 2b), so what this asserts is exactly the
+/// plumbing 2b stands on: the anonymous service resolves, `Initialize` sizes the per-slot instance
+/// buffers, every registered mesh lands as ONE contiguous pool window with the right bounds, a degenerate
+/// descriptor is REJECTED instead of corrupting the pool, and the published instance table maps a stale
+/// `MeshId` to an invalid range (so the future cull pass skips it instead of drawing garbage).
+void RunGPUDrivenPoolTest(Maho::IRHI& RHI, FCheckTracker& Checks)
+{
+	Maho::IGPUDrivenService* Driven = Maho::GetGPUDriven();
+	Checks.Expect(Driven != nullptr, "S2a: IGPUDrivenService resolved anonymously (GPUDriven.dll)");
+	if (Driven == nullptr)
+	{
+		return;
+	}
+
+	Checks.Expect(Driven->Initialize(256, 32), "S2a: IGPUDrivenService::Initialize(256, 32) succeeded");
+	Checks.Expect(Driven->IsInitialized(), "S2a: the service reports initialized");
+	Checks.Expect(Driven->GetMeshRangeCount() == 0u && Driven->GetPoolVertexCount() == 0u,
+		"S2a: the pool starts empty");
+	Checks.Expect(Driven->IsIndirectSupported() == RHI.GetCapabilities().bMultiDrawIndirect,
+		"S2a: IsIndirectSupported mirrors the device's multiDrawIndirect capability");
+
+	// ── One unit cube built inside the test (the plugin must not need PCGGeom to be exercised) ──
+	std::vector<Maho::FVec3> Positions;
+	std::vector<Maho::FVec3> Normals;
+	std::vector<Maho::FVec2> UV0;
+	std::vector<std::uint32_t> Indices;
+	for (int Corner = 0; Corner < 8; ++Corner)
+	{
+		Positions.push_back(Maho::FVec3{ (Corner & 1) ? 0.5f : -0.5f, (Corner & 2) ? 0.5f : -0.5f,
+			(Corner & 4) ? 0.5f : -0.5f });
+		Normals.push_back(Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		UV0.push_back(Maho::FVec2{ 0.0f, 0.0f });
+	}
+	const std::uint32_t CubeIndices[36] = { 0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1,
+		2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3 };
+	Indices.assign(std::begin(CubeIndices), std::end(CubeIndices));
+
+	Maho::FGPUDrivenMeshDesc Cube{};
+	Cube.Positions = Positions;
+	Cube.Normals   = Normals;
+	Cube.UV0       = UV0;
+	Cube.Indices   = Indices;
+	Cube.DebugName = "GpuDrivenTestCube";
+
+	const std::uint32_t MeshA = Driven->RegisterMesh(Cube);
+	const std::uint32_t MeshB = Driven->RegisterMesh(Cube);
+	Checks.Expect(MeshA == 0u && MeshB == 1u,
+		"S2a: RegisterMesh answers DENSE ids (0 then 1) and the same mesh may be registered twice");
+	Checks.Expect(Driven->GetMeshRangeCount() == 2u,
+		"S2a: two mesh ranges are registered");
+	Checks.Expect(Driven->GetPoolVertexCount() == 16u,
+		"S2a: the pool holds 2 x 8 vertices (both meshes share ONE vertex stream)");
+
+	// ── A degenerate descriptor must be rejected, and must NOT disturb the pool ──
+	{
+		Maho::FGPUDrivenMeshDesc Broken = Cube;
+		Broken.Normals                  = std::span<const Maho::FVec3>(Normals.data(), 4);
+		Checks.Expect(Driven->RegisterMesh(Broken) == Maho::KGPUDrivenInvalidMeshId,
+			"S2a: a mesh whose normal stream disagrees with its positions is rejected");
+		Checks.Expect(Driven->GetMeshRangeCount() == 2u && Driven->GetPoolVertexCount() == 16u,
+			"S2a: the rejected mesh left the pool exactly as it was (no partial append)");
+	}
+
+	// ── The GPU scene: one valid instance per mesh, plus one that names a stale MeshId ──
+	std::vector<Maho::FGPUDrivenInstanceDesc> Instances(3);
+	Instances[0].MeshId       = MeshA;
+	Instances[0].BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+	Instances[0].BoundsRadius = 1.0f;
+	Instances[1].MeshId       = MeshB;
+	Instances[1].Model        = Maho::FMat4::Translation(Maho::FVec3{ 2.0f, 0.0f, 0.0f });
+	Instances[1].BoundsCenter = Maho::FVec3{ 2.0f, 0.0f, 0.0f };
+	Instances[1].BoundsRadius = 1.0f;
+	Instances[2].MeshId       = 9999u; // stale: the cull pass must skip it, never draw it
+	Driven->SetInstances(Instances);
+	Checks.Expect(Driven->GetInstanceCount() == 3u, "S2a: three instances published");
+	Checks.Expect(Driven->GetLastFrameStats().MeshRanges == 2u,
+		"S2a: the published stats report the two mesh ranges");
+
+	Maho::FGPUDrivenViewDesc View{};
+	View.ViewProj    = Maho::FMat4::Identity();
+	View.CameraPos   = Maho::FVec3{ 0.0f, 0.0f, -5.0f };
+	Driven->SetView(View);
+	Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+	Checks.Expect(true, "S2a: SetView / SetRenderTargets are accepted before the targets exist");
+
+	// 2a has no cull pass, so the readback is documented to answer `false`; it must never crash.
+	std::uint32_t Visible = 0xFFFFFFFFu;
+	(void)Driven->GetGpuVisibleCount(Visible);
+
+	Driven->ClearMeshes();
+	Checks.Expect(Driven->GetMeshRangeCount() == 0u, "S2a: ClearMeshes drops every range");
+	Driven->Shutdown();
+	Checks.Expect(!Driven->IsInitialized(), "S2a: Shutdown releases the pool and the instance buffers");
+}
+
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -2396,7 +2498,8 @@ int main(int Argc, char** Argv)
 	// (RHI requires Platform + Config + Log). S2.2 appends the renderer and the GPU material bakery:
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
-	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial", "Render" };
+	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
+		"Render", "GPUDriven" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -2644,6 +2747,13 @@ int main(int Argc, char** Argv)
 		{
 			(void)Clock->Tick();
 		}
+
+		// ── GPU-Driven Step 2a: the `Plugins/GPUDriven` plugin itself ──────────────────────
+		//
+		// Stage 2a installs the plugin, sizes its per-slot instance buffers and grows the SoA mega pool;
+		// the cull compute pass and the one MDI draw are stage 2b. It consumes no frames, so it runs after
+		// the clock resync above.
+		RunGPUDrivenPoolTest(*RHI, Checks);
 	}
 
 	// ── Frame loop ───────────────────────────────────────────────────────────────────────

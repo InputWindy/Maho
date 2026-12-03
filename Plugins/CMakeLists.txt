@@ -31,6 +31,10 @@ add_subdirectory(RHI)
 # target is then a pure include path as well.
 add_subdirectory(Asset)
 add_subdirectory(Render)
+# `GPUDriven` builds on the indirect / bindless primitives Step 1 added to `RHI` and on the RDG buffer
+# tracking in `Render`, so it is configured only after both header-only interface targets exist. It is a
+# pure mechanism (mesh ranges + instances + a cull count), never a project concern.
+add_subdirectory(GPUDriven)
 add_subdirectory(UI)
 # `Script` is the language-agnostic host; `LuaScript` is a backend of it and therefore names
 # `Script.Interfaces` in its PRIVATE_DEPS -- so it MUST be configured after `Script` exists.

@@ -13,7 +13,7 @@ add_executable(MahoRHIDemo
 maho_attach_global_new(MahoRHIDemo)
 
 # Build-order only: guarantees the DLLs land next to the executable before it is run.
-add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial)
+add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -25,6 +25,7 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	RHI.Interfaces
 	Render.Interfaces
 	PCGMaterial.Interfaces
+	GPUDriven.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 
