@@ -2361,94 +2361,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
 		AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask, DrawPush,
 			Extent, true, KDrawNames[ViewIndex]);
-		// ---- P3.2c: build THIS frame's pyramid into `ChainParity` (depth -> RGBA8 -> 4 levels) ----
-		if (ViewIndex == 0u && bChainReady && HzbChain[ChainParity][1].IsValid())
-		{
-			const std::uint32_t ExtentW = ViewExtent.Width;
-			const std::uint32_t ExtentH = ViewExtent.Height;
-			const FRDGTextureHandle Mirror0 = RDG.ImportExternalTexture("GPUDriven.DepthColor",
-				HzbChain[ChainParity][0], [&]
-				{
-					FRHITextureDesc D{};
-					D.Width     = ExtentW;
-					D.Height    = ExtentH;
-					D.MipLevels = 1;
-					D.Format    = ERHIFormat::R8G8B8A8_UNorm;
-					D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
-						| ERHITextureUsage::TransferSrc;
-					return D;
-				}(), ERHITextureState::Undefined);
-			if (Mirror0.IsValid())
-			{
-				HzbParityBuilt[ChainParity] = true;
-				const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
-				(void)RDG.AddPass("GPUDriven.DepthToColor",
-					[this, Depth, Mirror0, Params, ExtentW, ExtentH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-					{
-						Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
-						Pass.WriteTexture(Mirror0, ERHITextureState::StorageWrite);
-						return [this, Depth, Mirror0, Params, ExtentW, ExtentH](const FRDGPassContext& Context)
-						{
-							IRHICommandList& List = Context.CommandList;
-							if (!DepthToColorPipeline.IsValid())
-							{
-								return;
-							}
-							List.BindComputePipeline(DepthToColorPipeline);
-							List.BindSampledTexture(0, Context.GetRHITexture(Depth), ERHISamplerType::NearestClamp);
-							List.BindStorageTexture(0, Context.GetRHITexture(Mirror0));
-							List.PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
-							List.Dispatch((ExtentW + 7u) / 8u, (ExtentH + 7u) / 8u, 1u);
-						};
-					});
-
-				for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
-				{
-					FRHITextureDesc LevelDesc{};
-					LevelDesc.Width     = (std::max)(1u, ExtentW >> Level);
-					LevelDesc.Height    = (std::max)(1u, ExtentH >> Level);
-					LevelDesc.MipLevels = 1;
-					LevelDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
-					LevelDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
-						| ERHITextureUsage::TransferSrc;
-					const FRDGTextureHandle Destination = RDG.ImportExternalTexture("GPUDriven.HzbChain",
-						HzbChain[ChainParity][Level], LevelDesc, ERHITextureState::Undefined);
-					if (!Destination.IsValid())
-					{
-						break;
-					}
-					const FRDGTextureHandle Source = (Level == 1u)
-						? Mirror0 : RDG.ImportExternalTexture("GPUDriven.HzbChain",
-							HzbChain[ChainParity][Level - 1u], LevelDesc, ERHITextureState::Undefined);
-					const std::uint32_t LevelParams[4] = { LevelDesc.Width, LevelDesc.Height,
-						(Level == 1u) ? ExtentW : (std::max)(1u, ExtentW >> (Level - 1u)),
-						(Level == 1u) ? ExtentH : (std::max)(1u, ExtentH >> (Level - 1u)) };
-					if (!Source.IsValid())
-					{
-						break;
-					}
-					(void)RDG.AddPass("GPUDriven.HzbBuild",
-						[this, Source, Destination, LevelParams](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-						{
-							Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
-							Pass.WriteTexture(Destination, ERHITextureState::StorageWrite);
-							return [this, Source, Destination, LevelParams](const FRDGPassContext& Context)
-							{
-								IRHICommandList& List = Context.CommandList;
-								if (!HzbPipeline.IsValid())
-								{
-									return;
-								}
-								List.BindComputePipeline(HzbPipeline);
-								List.BindStorageTexture(0, Context.GetRHITexture(Source));
-								List.BindStorageTexture(1, Context.GetRHITexture(Destination));
-								List.PushComputeConstants(HzbPipeline, 0, 16u, LevelParams);
-								List.Dispatch((LevelParams[0] + 7u) / 8u, (LevelParams[1] + 7u) / 8u, 1u);
-							};
-						});
-				}
-			}
-		}
+		AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
+			DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity, bChainReady, "GPUDriven.Draw2");
 	}
 
 	bPassesRecorded     = true;
@@ -2458,6 +2372,182 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	LastStats.DrawCalls = static_cast<std::uint32_t>(ViewCount) * KGPUDrivenBucketCount;
 }
 
+void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color,
+	FRDGTextureHandle Depth, FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph,
+	FRDGBufferHandle Commands, FRDGBufferHandle Count, const FGPUDrivenDrawPush& DrawPush,
+	FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex,
+	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName)
+{
+	if (!bChainReady || ViewIndex != 0u || !HzbChain[ChainParity][1].IsValid() || RHI == nullptr)
+	{
+		return;
+	}
+
+	const std::uint32_t ExtentW = Extent.Width;
+	const std::uint32_t ExtentH = Extent.Height;
+		const FRDGTextureHandle Mirror0 = RDG.ImportExternalTexture("GPUDriven.DepthColor",
+			HzbChain[ChainParity][0], [&]
+			{
+				FRHITextureDesc D{};
+				D.Width     = ExtentW;
+				D.Height    = ExtentH;
+				D.MipLevels = 1;
+				D.Format    = ERHIFormat::R8G8B8A8_UNorm;
+				D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+					| ERHITextureUsage::TransferSrc;
+				return D;
+			}(), ERHITextureState::Undefined);
+		if (Mirror0.IsValid())
+		{
+			HzbParityBuilt[ChainParity] = true;
+			const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
+			(void)RDG.AddPass("GPUDriven.DepthToColor",
+				[this, Depth, Mirror0, Params, ExtentW, ExtentH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+				{
+					Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
+					Pass.WriteTexture(Mirror0, ERHITextureState::StorageWrite);
+					return [this, Depth, Mirror0, Params, ExtentW, ExtentH](const FRDGPassContext& Context)
+					{
+						IRHICommandList& List = Context.CommandList;
+						if (!DepthToColorPipeline.IsValid())
+						{
+							return;
+						}
+						List.BindComputePipeline(DepthToColorPipeline);
+						List.BindSampledTexture(0, Context.GetRHITexture(Depth), ERHISamplerType::NearestClamp);
+						List.BindStorageTexture(0, Context.GetRHITexture(Mirror0));
+						List.PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
+						List.Dispatch((ExtentW + 7u) / 8u, (ExtentH + 7u) / 8u, 1u);
+					};
+				});
+
+			// The Phase-2 re-test reads level 1 of THIS frame's chain. It must reuse the graph handle the
+			// build pass produced: importing the same texture a second time under another name gives the
+			// RDG two independent state machines on one image, which is exactly the bug that made the
+			// "closed" two-phase loop observe stale contents.
+			FRDGTextureHandle Level1Graph{};
+			for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
+			{
+				FRHITextureDesc LevelDesc{};
+				LevelDesc.Width     = (std::max)(1u, ExtentW >> Level);
+				LevelDesc.Height    = (std::max)(1u, ExtentH >> Level);
+				LevelDesc.MipLevels = 1;
+				LevelDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+				LevelDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+					| ERHITextureUsage::TransferSrc;
+				const FRDGTextureHandle Destination = RDG.ImportExternalTexture("GPUDriven.HzbChain",
+					HzbChain[ChainParity][Level], LevelDesc, ERHITextureState::Undefined);
+				if (!Destination.IsValid())
+				{
+					break;
+				}
+				const FRDGTextureHandle Source = (Level == 1u)
+					? Mirror0 : RDG.ImportExternalTexture("GPUDriven.HzbChain",
+						HzbChain[ChainParity][Level - 1u], LevelDesc, ERHITextureState::Undefined);
+				const std::uint32_t LevelParams[4] = { LevelDesc.Width, LevelDesc.Height,
+					(Level == 1u) ? ExtentW : (std::max)(1u, ExtentW >> (Level - 1u)),
+					(Level == 1u) ? ExtentH : (std::max)(1u, ExtentH >> (Level - 1u)) };
+				if (!Source.IsValid())
+				{
+					break;
+				}
+				(void)RDG.AddPass("GPUDriven.HzbBuild",
+					[this, Source, Destination, LevelParams](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
+						Pass.WriteTexture(Destination, ERHITextureState::StorageWrite);
+						return [this, Source, Destination, LevelParams](const FRDGPassContext& Context)
+						{
+							IRHICommandList& List = Context.CommandList;
+							if (!HzbPipeline.IsValid())
+							{
+								return;
+							}
+							List.BindComputePipeline(HzbPipeline);
+							List.BindStorageTexture(0, Context.GetRHITexture(Source));
+							List.BindStorageTexture(1, Context.GetRHITexture(Destination));
+							List.PushComputeConstants(HzbPipeline, 0, 16u, LevelParams);
+							List.Dispatch((LevelParams[0] + 7u) / 8u, (LevelParams[1] + 7u) / 8u, 1u);
+						};
+					});
+			}
+		}
+	// ---- Phase 2: re-test the deferred queue against the pyramid we just built, then draw again ----
+	//
+	// Phase 1 rejected those instances against the PREVIOUS frame's depth. A camera that moved may have
+	// revealed them, so every rejection was queued; this pass re-tests the queue with the CURRENT pyramid
+	// and appends whatever is provably visible into its bucket's command window. The second draw replays
+	// the accepted set (idempotent) plus these recoveries.
+	if (!Phase2Pipeline.IsValid())
+	{
+		return;
+	}
+	const FRHITextureDesc LevelDesc = [&]
+	{
+		FRHITextureDesc D{};
+		D.Width     = (std::max)(1u, ExtentW >> 1u);
+		D.Height    = (std::max)(1u, ExtentH >> 1u);
+		D.MipLevels = 1;
+		D.Format    = ERHIFormat::R8G8B8A8_UNorm;
+		D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+		return D;
+	}();
+	const FRDGTextureHandle CurrentHzb = RDG.ImportExternalTexture("GPUDriven.Phase2Hzb",
+		HzbChain[ChainParity][1], LevelDesc, ERHITextureState::StorageWrite);
+	if (!CurrentHzb.IsValid())
+	{
+		return;
+	}
+
+	const std::uint32_t Phase2Params[4] = { static_cast<std::uint32_t>(InstanceTable.size()),
+		static_cast<std::uint32_t>(MaxInstances), static_cast<std::uint32_t>(Ranges.size()), 0u };
+	const FTaskHandle Phase2Task = RDG.AddPass("GPUDriven.Phase2Cull",
+		[this, Scene, MeshRangesGraph, Commands, Count, Phase2Params, CurrentHzb, ViewBlock, ViewIndex,
+			Slot](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(Commands, ERHIBufferState::StorageReadWrite);
+			Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
+			Pass.ReadTexture(CurrentHzb, ERHITextureState::ShaderRead);
+			return [this, Scene, MeshRangesGraph, Commands, Count, Phase2Params, CurrentHzb, ViewBlock,
+					   ViewIndex, Slot](const FRDGPassContext& Context)
+			{
+				IRHICommandList& List = Context.CommandList;
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
+				const FRHIBufferHandle RangeBuffer    = Context.GetRHIBuffer(MeshRangesGraph);
+				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
+				const FRHIBufferHandle CountBuffer    = Context.GetRHIBuffer(Count);
+				if (!InstanceBuffer.IsValid() || !RangeBuffer.IsValid() || !CommandBuffer.IsValid()
+					|| !CountBuffer.IsValid() || !Phase2Pipeline.IsValid())
+				{
+					return;
+				}
+				// Same view block the cull used: the re-test must agree with Phase 1 on the frustum, the
+				// projection and the eye position, or it would "recover" instances the frustum rejects.
+				if (CullViewBuffers[ViewIndex][Slot].IsValid() && RHI != nullptr)
+				{
+					(void)RHI->UploadBuffer(CullViewBuffers[ViewIndex][Slot],
+						std::as_bytes(std::span<const FGPUDrivenCullView>(&ViewBlock, 1)));
+				}
+				List.BindComputePipeline(Phase2Pipeline);
+				List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
+				List.BindSampledTexture(0, Context.GetRHITexture(CurrentHzb),
+					ERHISamplerType::NearestClamp);
+				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindStorageBuffer(1, RangeBuffer);
+				List.BindStorageBuffer(2, CommandBuffer);
+				List.BindStorageBuffer(3, CountBuffer);
+				List.PushComputeConstants(Phase2Pipeline, 0, 16u, Phase2Params);
+				List.Dispatch((static_cast<std::uint32_t>(MaxInstances) + 63u) / 64u, 1u, 1u);
+			};
+		});
+
+	AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Phase2Task, DrawPush,
+		Extent, false, SecondDrawName);
+}
+
+
 } // namespace Maho::GPUDriven
 
 /// The three plugins this DLL cannot come up without. Every one is resolved through `GetService<T>()`,
@@ -2465,3 +2555,4 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 static constexpr const char* KGPUDrivenDependencies[] = { "Render", "RHI", nullptr };
 
 MAHO_IMPLEMENT_MODULE(::Maho::GPUDriven::FGPUDrivenModule, "GPUDriven", KGPUDrivenDependencies)
+

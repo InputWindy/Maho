@@ -515,6 +515,17 @@ public:
 		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
 		FRHIExtent2D Extent, bool bClear, std::string_view Name);
 
+	/// @brief The whole post-draw occlusion chain for view 0: depth->RGBA8, the HZB levels, the Phase-2
+	///        re-test of the deferred queue, and the second draw that appends what it recovers.
+	///
+	/// One METHOD instead of an inline block: it has to sit inside a four-deep loop nest, and adding passes
+	/// there by text insertion is how the Phase-2 wiring was silently lost twice.
+	void AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color, FRDGTextureHandle Depth,
+		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
+		FRDGBufferHandle Count, const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent,
+		const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex, std::size_t Slot,
+		std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName);
+
 	/// @brief Creates (or re-creates on an extent change) the double-buffered depth mirror + pyramid.
 	bool EnsureHzbChain(std::uint32_t Width, std::uint32_t Height);
 
