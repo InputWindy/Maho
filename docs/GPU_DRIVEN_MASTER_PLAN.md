@@ -1,7 +1,21 @@
 # Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
 > **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
-> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**P2.1b 仍阻塞（第二次尝试已回滚，仓库停在 P2.1a 全绿状态 `f3a28a5`）**：
+> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**P2.1b 根因假设（下一轮的第一个实验，只需一次构建）**：
+两轮失败的校验报文都指向「**描述符里那张图属于别的资源**」——
+第 10 轮 `expects TRANSFER_SRC, current COLOR_ATTACHMENT`，本轮 `expects COLOR_ATTACHMENT, current UNDEFINED`。
+报文里 "expects" 的布局取自**描述符写入时**的图像状态，而它既不是 `SHADER_READ_ONLY` 也不是我传的那张 4×4 贴图 ——
+说明 fragment 阶段读到的**不是 Set 1 的采样图**，而是把 **Set 0 的某个描述符当成了 sampler2D**。
+
+最可能的原因：**`IRenderService::GetOrCreateGraphicsPipeline` 返回了缓存里一条"没有 Set 1"的管线**。
+`Plugins/GPUDriven` 的 `EnsureDrawPipeline` 自己只按 `(colorFormat, depthFormat)` 缓存，
+而渲染器 PSO 缓存的 key 是否真的覆盖 `bUseBindlessSet1`，只有 Step 1 的单元测试声称覆盖过。
+
+**实验（一次构建即可判定）**：把 Draw 管线改成 `RHI->CreateGraphicsPipeline(Desc)`（插件自有，绕过缓存），
+并在销毁时 `RHI->DestroyPipeline`。
+- 校验错误消失 → 确认是 PSO 缓存 key 未覆盖 Set 1，修缓存即可；
+- 仍然复现 → 问题在 `FVulkanCommandList::BindPipeline` 的 Set 1 绑定点（`firstSet = 1` 是否被管线布局接受）。
+**P2.1b 仍阻塞（第二次尝试已回滚，仓库停在 P2.1a 全绿状态 `f3a28a5`）**：
 启用 bindless 变体后拿到确切的校验报文 ——
 `VUID-vkCmdDraw-None-09600: expects VkImage … to be in layout COLOR_ATTACHMENT_OPTIMAL, current layout is UNDEFINED`。
 即 **Set 1 采样图在 draw 时的实际布局是 UNDEFINED**，与描述符写入时的记录不一致。
