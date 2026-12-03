@@ -113,11 +113,16 @@ struct FGPUDrivenCullView
 
 	/// @brief The view-projection the cull pass uses to derive each instance's screen rectangle.
 	FMat4 ViewProj;
+
+	/// @brief `xyz` = eye position. The occlusion test needs it to walk the bound TOWARD the camera by its
+	///        radius; deriving the near depth from `radius / w` instead over-estimates it by an order of
+	///        magnitude and silently disables the test.
+	FVec4 CameraPos{};
 };
 
-inline constexpr std::uint32_t KCullViewBytes = 160;
+inline constexpr std::uint32_t KCullViewBytes = 176;
 static_assert(sizeof(FGPUDrivenCullView) == KCullViewBytes,
-	"FGPUDrivenCullView must stay exactly 160 B (vec4 x6 + mat4)");
+	"FGPUDrivenCullView must stay exactly 176 B (vec4 x6 + mat4 + vec4)");
 
 /// @brief The cull kernel's push block: `x` = instance count, `y` = per-bucket capacity,
 ///        `z` = mesh range count, `w` = occlusion enabled (`0` / `1`).

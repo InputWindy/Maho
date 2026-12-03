@@ -2763,7 +2763,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			for (std::size_t Index = 0; Index < static_cast<std::size_t>(KSize) * KSize; ++Index)
 			{
 				Pixels[Index * 4u + 0u] = static_cast<std::byte>(SourceBytes[Index]);
-				Pixels[Index * 4u + 1u] = std::byte{ 0 };
+				// The pyramid input is the 16-bit hi/lo encoding: byte*257 = (byte << 8) | byte, so the
+				// same byte lands in BOTH channels and a decode of hi*256+lo reproduces byte*257 exactly.
+				Pixels[Index * 4u + 1u] = static_cast<std::byte>(SourceBytes[Index]);
 				Pixels[Index * 4u + 2u] = std::byte{ 0 };
 				Pixels[Index * 4u + 3u] = std::byte{ 0xFF };
 			}
@@ -2786,7 +2788,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 					{
 						SourceFloats[Index] = static_cast<float>(SourceBytes[Index]) / 255.0f;
 					}
-					const Maho::GPUDriven::Hzb::FHzbPyramid Reference =
+					const Maho::GPUDriven::Hzb::FHzbPyramid Reference_ =
 						Maho::GPUDriven::Hzb::BuildPyramid(SourceFloats, KSize, KSize);
 
 					int Mismatches = 0;
@@ -2805,11 +2807,13 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 							for (std::uint32_t X = 0; X < Width; ++X)
 							{
 								const std::size_t Pixel = (static_cast<std::size_t>(Y) * Width + X) * 4u;
-								const int GpuByte = std::to_integer<int>(GpuLevels[Level][Pixel]);
-								const int CpuByte = static_cast<int>(
-									Reference.Levels[Level].Depth[static_cast<std::size_t>(Y) * Width + X]
-									* 255.0f + 0.5f);
-								if (GpuByte != CpuByte)
+								// R = high byte, G = low byte of the 16-bit fixed point depth.
+								const int Gpu16 = std::to_integer<int>(GpuLevels[Level][Pixel]) * 256
+									+ std::to_integer<int>(GpuLevels[Level][Pixel + 1u]);
+								const float Reference =
+									Reference_.Levels[Level].Depth[static_cast<std::size_t>(Y) * Width + X];
+								const int Cpu16 = static_cast<int>(Reference * 65535.0f + 0.5f);
+								if (Gpu16 != Cpu16)
 								{
 									++Mismatches;
 								}
@@ -3235,6 +3239,20 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				return Pixels;
 			};
 
+			// A BIG blocker in front of the line of cubes, so the armed run provably culls more. With the
+			// 16-bit R/G pyramid the 4 m and 6 m depths are finally distinguishable (they were both 249/255
+			// at 8 bits, which silently disabled the whole test).
+			std::vector<Maho::FGPUDrivenInstanceDesc> BlockedScene = Culled;
+			Maho::FGPUDrivenInstanceDesc Blocker{};
+			Blocker.MeshId       = MeshA;
+			Blocker.BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 2.5f };
+			Blocker.BoundsRadius = 2.5f;
+			Blocker.Bucket       = 0;
+			Blocker.Model        = Maho::FMat4::Scale(Maho::FVec3{ 5.0f, 5.0f, 1.0f })
+				* Maho::FMat4::Translation(Maho::FVec3{ 0.0f, 0.0f, 2.5f });
+			BlockedScene.push_back(Blocker);
+			Driven->SetInstances(BlockedScene);
+
 			RunGolden(true);
 			std::uint32_t VisibleArmed = 0;
 			(void)Driven->GetGpuVisibleCount(0u, VisibleArmed);
@@ -3249,10 +3267,18 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				"P3.2c: both golden runs produced a colour target of the same size");
 			Checks.Expect(ArmedPixels == PlainPixels,
 				"P3.2c: arming HZB occlusion changed NO pixel (zero false negatives)");
-			Checks.Expect(VisibleArmed <= VisiblePlain,
-				"P3.2c: the armed run culls at least as many instances as the plain one");
+			Checks.Expect(VisibleArmed < VisiblePlain,
+				"P3.2d: a real occluder makes the armed run cull STRICTLY more instances");
 
 			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Restore = 30u; Restore < 33u; ++Restore)
+			{
+				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
+				Render.BuildFrame(Tasks, RestoreAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
 		}
 
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.

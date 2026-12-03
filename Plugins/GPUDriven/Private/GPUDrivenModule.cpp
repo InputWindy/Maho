@@ -2110,7 +2110,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		{
 			ViewBlock.Planes[Plane] = View.Planes[Plane];
 		}
-		ViewBlock.ViewProj = View.ViewProj;
+		ViewBlock.ViewProj   = View.ViewProj;
+		ViewBlock.CameraPos  = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
 
 		FGPUDrivenCullPush CullPush{};
 		CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),

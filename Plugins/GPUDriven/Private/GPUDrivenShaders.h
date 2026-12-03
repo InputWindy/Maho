@@ -98,8 +98,11 @@ void main()
   {
     return;
   }
-  const vec2 Uv = (vec2(Pix) + 0.5) / vec2(float(pc.uParams.x), float(pc.uParams.y));
-  imageStore(uOut, Pix, vec4(textureLod(uDepth, Uv, 0.0).r, 0.0, 0.0, 1.0));
+  const vec2  Uv      = (vec2(Pix) + 0.5) / vec2(float(pc.uParams.x), float(pc.uParams.y));
+  // 16-bit fixed point in R (high) / G (low): an 8-bit value cannot separate 4 m from 6 m under a
+  // 0.1..100 perspective projection (both land on 249/255), which silently disables occlusion culling.
+  const uint  Depth16 = uint(clamp(textureLod(uDepth, Uv, 0.0).r, 0.0, 1.0) * 65535.0 + 0.5);
+  imageStore(uOut, Pix, vec4(float(Depth16 >> 8u) / 255.0, float(Depth16 & 255u) / 255.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -129,7 +132,7 @@ void main()
     return;
   }
 
-  float Maximum = 0.0;
+  uint Maximum = 0u;
   for (int OffsetY = 0; OffsetY < 2; ++OffsetY)
   {
     for (int OffsetX = 0; OffsetX < 2; ++OffsetX)
@@ -137,11 +140,13 @@ void main()
       const ivec2 Src = Dst * 2 + ivec2(OffsetX, OffsetY);
       if (Src.x < int(pc.uParams.z) && Src.y < int(pc.uParams.w))
       {
-        Maximum = max(Maximum, imageLoad(uSrc, Src).r);
+        const vec4 Texel = imageLoad(uSrc, Src);
+        const uint Depth16 = uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0));
+        Maximum = max(Maximum, Depth16);
       }
     }
   }
-  imageStore(uDst, Dst, vec4(Maximum, 0.0, 0.0, 1.0));
+  imageStore(uDst, Dst, vec4(float(Maximum >> 8u) / 255.0, float(Maximum & 255u) / 255.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -187,6 +192,7 @@ layout(set = 0, binding = 0) uniform CullView
 {
   vec4 uPlanes[6]; // xyz = unit inward normal, w = d (inside when dot(n, p) + d >= 0)
   mat4 uViewProj;
+  vec4 uCameraPos;
 } uView;
 
 // Level 0 of the hierarchical-Z pyramid (P3.2). Sampled, not a storage image: the cull only reads it.
@@ -233,9 +239,16 @@ void main()
     if (Clip.w > 0.0)
     {
       const vec2  Uv       = clamp(Clip.xy / Clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
-      const float Occluder = textureLod(uHzb, Uv, 0.0).r;
-      const float NearZ    = clamp(Clip.z / Clip.w, 0.0, 1.0) - Radius / max(Clip.w, 1.0e-3);
-      if (NearZ > Occluder)
+      const vec4  OccTexel = textureLod(uHzb, Uv, 0.0);
+      const uint  Occluder = uint(round(OccTexel.r * 255.0)) * 256u + uint(round(OccTexel.g * 255.0));
+      // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the
+      // bound can produce, which is what makes the test conservative. A `radius / w` shortcut is wrong by
+      // an order of magnitude (w is distance, not the depth gradient).
+      const vec3  ToEye    = normalize(uView.uCameraPos.xyz - Inst.Bounds.xyz);
+      const vec4  NearClip = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEye * Radius, 1.0);
+      const float NearZ    = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
+      const uint  Near16   = uint(NearZ * 65535.0);
+      if (Near16 > Occluder)
       {
         return; // the whole bound is behind what the depth buffer already covers here
       }
