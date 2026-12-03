@@ -244,6 +244,25 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ---
 
+## 三·补二、Phase 2 后半段（重测 + 补画）的工具性教训（第 27 轮）
+
+第 27 轮尝试在 `SetupPassesForFrame` 的 **per-view 循环尾部**插入 `GPUDriven.Phase2Cull` + 第二次 Draw，
+连续 3 次构建失败，全部是**作用域问题**（`ViewIndex`/`bChainReady`/`ChainParity` 不在作用域内、
+`Commands`/`Count` 捕获失败），说明插入点落在了循环之外。
+
+**根因**：该循环体已有 ~250 行、嵌套 4 层，用「按行号/按文本锚点插入」的方式往里塞代码不可靠。
+
+**下次的正确做法（务必照做）**：
+1. 先把循环体里的「绘制」提取成 `void FGPUDrivenModule::AddDrawPass(IRDGBuilder& RDG, const FDrawArgs& Args, bool bClear)`；
+2. 再把「建链 + Phase2Cull + 第二次 Draw」写成另一个方法 `AddPostDrawPasses(...)`；
+3. 循环体里只留一行调用。
+
+这样第二次 Draw 只是换个参数调用同一个方法（`bClear = false` + `LoadOp::Load`），既不用复制 60 行，
+也不会再出作用域问题。**不要在长函数里靠文本插入加 Pass。**
+
+**Phase 2 已有的半成品（已提交 `1e93d57`）**：延迟队列（`uCounts[4]` 全局 + 命令缓冲尾部列表）与
+`GetGpuDeferredCount()` 观测口，两条断言（被遮挡时入队 1、不遮挡时入队 0）已绿。
+**缺的只有消费端**：Phase2Cull（重测）+ 第二次 Draw。
 ## 三·补、Phase 2 剩余两项的处理决定（第 13 轮）
 
 P2.1b（bindless 材质）与 P2.3（Mobile 回退）都需要 ≥1 个完整轮次才能安全落地，而 P2.1b 已连续占用 3 轮。
