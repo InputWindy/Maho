@@ -33,6 +33,27 @@
 **统计：14 项完成 / 5 项未完成。** 五项未完成项的起点、已排除的路径、已踩的坑，全部记录在
 `docs/GPU_DRIVEN_HANDOFF.md` 第五节，可独立执行。
 
+## 最终验收基线（第 37 轮，全量重新构建后复跑）
+
+| 配置 | 构建 | RHIDemo HighEnd | RHIDemo Mobile | MahoSandbox | validation |
+|---|---|---|---|---|---|
+| runtime Debug | ✅ 0 warn | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail | 0/0 |
+| runtime Release | ✅ 0 warn | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail | 0/0 |
+| runtime Shipping | ✅ 0 warn | 302 / 0 fail | 241 / 0 fail | 1953 / 0 fail | 0/0 |
+| editor Debug | ✅ 0 warn | AgentHost 85 / **0 fail** | — | — | 0/0 |
+| editor Release | ✅ 0 warn | AgentHost 85 / 1 fail | — | — | 0/0 |
+
+editor 两种模式都验过：默认模式 `features=4`；`MAHO_GPU_DRIVEN=1` 时日志出现
+`GPU-Driven took the frame: 49 instances published to the plugin`，两种模式 `validation 0/0`。
+
+**关于 editor Release 的那 1 条失败**——本轮做了归因实验：
+
+> 断言 `--script: the scripted ECS entity really left its spawn height` 要求
+> `ScriptMaxDeviation > 0.05`。Release 三次复跑均为 `scriptMaxDev=0.039`（**稳定失败，不是 flake**），
+> Debug 为 0.060（通过）。
+> **把 `GPUDriven` 从 `StartupModules` 移除后重新构建，该断言仍然失败** ——
+> 因此它与本管线**无关**，是 Release 构建下脚本/物理时序的既有差异。
+> （上一轮把它记成 flake 是错的，本轮已更正。）
 ## 最终验收基线
 
 | 配置 | RHIDemo HighEnd | RHIDemo Mobile | MahoSandbox |
