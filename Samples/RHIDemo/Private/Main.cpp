@@ -2447,7 +2447,10 @@ void ExtractFrustumPlanes(const Maho::FMat4& Matrix, Maho::FVec4 OutPlanes[6])
 	OutPlanes[5] = Normalize(Maho::FVec4{ R3.X - R2.X, R3.Y - R2.Y, R3.Z - R2.Z, R3.W - R2.W });
 }
 
-/// @brief A minimal stage hook used to prove the registry's rules (`S0'`): it creates nothing.
+/// @brief A minimal stage hook used to prove the registry's rules (`S0'`) AND the real call chain.
+///
+/// It creates nothing, but it COUNTS: `RecordCount` is the machine-checkable form of "the stage machine
+/// really walks the hook table per frame", which the registry-only assertions could not observe.
 class FRHIDemoStageHook final : public Maho::IGPUDrivenStageHook
 {
 public:
@@ -2461,7 +2464,17 @@ public:
 	[[nodiscard]] std::string_view GetName() const noexcept override { return Name; }
 	bool OnStageResources(Maho::IRenderService&, Maho::IRHI&) override { return true; }
 	void OnStageRelease(Maho::IRHI&) override {}
-	void OnStageRecord(Maho::IRDGBuilder&, const Maho::FGPUDrivenFramePayload&) override {}
+	void OnStageRecord(Maho::IRDGBuilder&, const Maho::FGPUDrivenFramePayload& InPayload) override
+	{
+		++RecordCount;
+		LastPayload = InPayload;
+	}
+
+	/// @brief How many frames walked this hook's stage (written once per recorded frame).
+	std::uint32_t RecordCount = 0;
+
+	/// @brief The payload of the LAST call, so the assertions can also check what it carried.
+	Maho::FGPUDrivenFramePayload LastPayload{};
 
 private:
 	Maho::EGPUDrivenStageType Stage;
@@ -3294,6 +3307,185 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 			RHI.WaitIdle();
 		}
+
+		// ---- P3.2f: the two-phase loop really RECOVERS a deferred instance ----
+		//
+		// Phase 1 tests against the PREVIOUS frame's pyramid. Three frames with a Blocker in front fill BOTH
+		// parities' level 1 with the blocker's near depth; the fourth frame removes the blocker, so Phase 1
+		// must DEFER the Target while Phase 2 -- re-testing against the pyramid built from THIS frame's
+		// (empty) depth -- must recover it, and the second draw must put it back on screen.
+		//
+		// This is the assertion the pipeline never had: `deferred` alone only proves the queue fills, and a
+		// queue nobody drains is exactly the "visible=0, deferred=1" stall this test is written against.
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			Maho::FGPUDrivenInstanceDesc Target{};
+			Target.MeshId       = MeshA;
+			Target.BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Target.BoundsRadius = 0.5f;
+			Target.Model        = Maho::FMat4::Identity();
+
+			Maho::FGPUDrivenInstanceDesc Blocker{};
+			Blocker.MeshId       = MeshA;
+			Blocker.BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 2.5f };
+			Blocker.BoundsRadius = 2.5f;
+			Blocker.Model        = Maho::FMat4::Scale(Maho::FVec3{ 5.0f, 5.0f, 1.0f })
+				* Maho::FMat4::Translation(Maho::FVec3{ 0.0f, 0.0f, 2.5f });
+
+			// Auto two-phase mode: an EMPTY handle plus `enabled` is what arms the frame-internal chain
+			// (an explicit handle would mean "Phase 1 only", which is the P3.2 unit-test mode).
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, true);
+
+			const auto RunPhaseFrame = [&](std::uint64_t Offset)
+			{
+				const Maho::FFrameAdvance PhaseAdv = Tasks.Advance(BaseFrame + Offset);
+				Render.BuildFrame(Tasks, PhaseAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+			};
+
+			const std::vector<Maho::FGPUDrivenInstanceDesc> Blocked{ Target, Blocker };
+			Driven->SetInstances(Blocked);
+			for (std::uint64_t Offset = 34u; Offset < 37u; ++Offset)
+			{
+				RunPhaseFrame(Offset);
+			}
+
+			// Frame 4: the blocker is gone. Phase 1 samples the pyramid from the frame BEFORE this one.
+			const std::vector<Maho::FGPUDrivenInstanceDesc> TargetOnly{ Target };
+			Driven->SetInstances(TargetOnly);
+			RunPhaseFrame(37u);
+
+			std::uint32_t PhaseDeferred = 0xFFFFFFFFu;
+			std::uint32_t PhaseVisible  = 0xFFFFFFFFu;
+			const bool bDeferredRead = Driven->GetGpuDeferredCount(0u, PhaseDeferred);
+			const bool bVisibleRead  = Driven->GetGpuVisibleCount(0u, PhaseVisible);
+			Checks.Expect(bDeferredRead && PhaseDeferred == 1u,
+				"P3.2f: Phase 1 DEFERRED the instance the previous frame's pyramid occluded");
+			Checks.Expect(bVisibleRead && PhaseVisible == 1u,
+				"P3.2f: Phase 2 RECOVERED it against this frame's pyramid (the deferred queue is really "
+				"drained, never a one-way drop)");
+
+			std::uint32_t          PhaseWidth  = 0;
+			std::uint32_t          PhaseHeight = 0;
+			std::vector<std::byte> PhasePixels;
+			std::uint32_t          PhaseLit = 0;
+			const Maho::FRHITextureHandle PhaseColour =
+				Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+			if (PhaseColour.IsValid()
+				&& RHI.ReadbackTexture(PhaseColour, PhaseWidth, PhaseHeight, PhasePixels,
+					Maho::ERHITextureState::ColorAttachment))
+			{
+				for (std::size_t Index = 0; Index + 3u < PhasePixels.size(); Index += 4u)
+				{
+					if (std::to_integer<int>(PhasePixels[Index]) > 10
+						|| std::to_integer<int>(PhasePixels[Index + 1u]) > 10
+						|| std::to_integer<int>(PhasePixels[Index + 2u]) > 10)
+					{
+						++PhaseLit;
+					}
+				}
+			}
+			Checks.Expect(PhaseLit > 20u,
+				"P3.2f: the SECOND draw really rasterized the recovered instance into the colour target");
+
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Restore = 38u; Restore < 40u; ++Restore)
+			{
+				RunPhaseFrame(Restore);
+			}
+		}
+
+		// ---- P3.2e: CONSERVATIVE HZB sampling (a partially covered bound is never culled) ----
+		//
+		// The single-texel test this replaces sampled ONE texel at the bound's projected centre. A narrow
+		// occluder covering only that centre then rejected the whole bound even though its silhouette was
+		// still on screen. An 8x1 occluder whose LEFT half is near and RIGHT half is far makes the
+		// difference observable: the bound's centre lands in the near half, its screen rectangle reaches
+		// into the far half, and only the conservative (8-corner AABB + max-of-5-samples) version keeps it.
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			const auto MakeStripOccluder = [&RHI](bool bFarRightHalf)
+			{
+				Maho::FRHITextureDesc Desc{};
+				Desc.Width     = 8;
+				Desc.Height    = 1;
+				Desc.MipLevels = 1;
+				Desc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+				Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst
+					| Maho::ERHITextureUsage::Storage;
+				Desc.DebugName = "P3.2e.HzbStrip";
+				const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+				std::vector<std::byte> Bytes(8u * 4u, std::byte{ 0 });
+				for (std::uint32_t Column = 0; Column < 8u; ++Column)
+				{
+					const bool bFar = bFarRightHalf && Column >= 4u;
+					// 16-bit fixed point: near == 0/0, far == 255/255 (the same encoding the cull decodes).
+					Bytes[Column * 4u + 0u] = bFar ? std::byte{ 0xFF } : std::byte{ 0 };
+					Bytes[Column * 4u + 1u] = bFar ? std::byte{ 0xFF } : std::byte{ 0 };
+					Bytes[Column * 4u + 3u] = std::byte{ 0xFF };
+				}
+				if (Texture.IsValid())
+				{
+					(void)RHI.UploadTexture(Texture, Bytes);
+				}
+				return Texture;
+			};
+
+			// One wide bound whose CENTRE is inside the near half (-1.0 -> U ~= 0.36) but whose radius
+			// pushes the screen rectangle across the middle of the strip.
+			std::vector<Maho::FGPUDrivenInstanceDesc> Wide(1);
+			Wide[0].MeshId       = MeshA;
+			Wide[0].BoundsCenter = Maho::FVec3{ -1.0f, 0.0f, 0.0f };
+			Wide[0].BoundsRadius = 2.0f;
+			Wide[0].Model        = Maho::FMat4::Translation(Wide[0].BoundsCenter);
+			Driven->SetInstances(Wide);
+
+			const Maho::FRHITextureHandle AllNearStrip = MakeStripOccluder(false);
+			const Maho::FRHITextureHandle HalfFarStrip = MakeStripOccluder(true);
+			Checks.Expect(AllNearStrip.IsValid() && HalfFarStrip.IsValid(),
+				"P3.2e: both 8x1 occluder strips uploaded (all-near control / near-left + far-right)");
+
+			std::uint32_t StripSeen = 0xFFFFFFFFu;
+			const auto RunStripFrame = [&](std::uint64_t Offset, Maho::FRHITextureHandle Hzb)
+			{
+				HzbProbe->SetOcclusionSource(Hzb, true);
+				const Maho::FFrameAdvance StripAdv = Tasks.Advance(BaseFrame + Offset);
+				Render.BuildFrame(Tasks, StripAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+				(void)Driven->GetGpuVisibleCount(0u, StripSeen);
+			};
+
+			RunStripFrame(40u, AllNearStrip);
+			Checks.Expect(StripSeen == 0u,
+				"P3.2e: an all-near strip still culls the bound (so the conservative case below is not "
+				"passing because culling is disabled)");
+			RunStripFrame(41u, HalfFarStrip);
+			Checks.Expect(StripSeen == 1u,
+				"P3.2e: a bound whose screen rectangle crosses into a FAR texel is KEPT (8-corner AABB + "
+				"max-of-5 samples, not one centre texel)");
+
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+			if (AllNearStrip.IsValid())
+			{
+				RHI.DestroyTexture(AllNearStrip);
+			}
+			if (HalfFarStrip.IsValid())
+			{
+				RHI.DestroyTexture(HalfFarStrip);
+			}
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Restore = 42u; Restore < 45u; ++Restore)
+			{
+				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
+				Render.BuildFrame(Tasks, RestoreAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+		}
+
 		// ---- P4.1: the 100k-instance benchmark (the "is it industrial" number) ----
 		//
 		// A 316x316 grid of instances in front of the camera. The claims worth asserting are NOT "it is fast"
@@ -3390,11 +3582,152 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			RHI.WaitIdle();
 		}
 
+		// ---- P2.1b: per-material BINDLESS albedo textures (two colours in ONE frame) ----
+		//
+		// P2.1a proved the material TABLE is indexed per instance; this proves its ALBEDO half. Two
+		// materials carry a pure WHITE base colour and the instances a pure WHITE tint, so red and green
+		// pixels can only exist if the fragment stage really sampled the two registered 4x4 textures through
+		// the Set 1 bindless table. It is also the regression for the `float` slot overflow: with the slot
+		// stored in a float, `0xFFFFFFFFu` rounded to 2^32 and `uint(...)` read it back as 0 -- the first
+		// live texture -- so every untextured material silently wore another material's albedo.
+		Maho::IGPUDrivenMaterialRegistry* MaterialRegistry = Maho::GetGPUDrivenMaterialRegistry();
+		Checks.Expect(MaterialRegistry != nullptr, "P2.1b: the material registry resolved anonymously");
+		if (MaterialRegistry != nullptr)
+		{
+			Checks.Expect(
+				MaterialRegistry->IsBindlessMaterialsSupported() == RHI.GetCapabilities().bBindless,
+				"P2.1b: IsBindlessMaterialsSupported mirrors the device's bindless capability");
+		}
+		if (MaterialRegistry != nullptr && RHI.GetCapabilities().bBindless)
+		{
+			const auto MakeSolidAlbedo = [&RHI](const char* Name, bool bRed)
+			{
+				Maho::FRHITextureDesc Desc{};
+				Desc.Width     = 4;
+				Desc.Height    = 4;
+				Desc.MipLevels = 1;
+				Desc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+				Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+				Desc.DebugName = Name;
+				const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+				std::vector<std::byte> Pixels(4u * 4u * 4u, std::byte{ 0 });
+				for (std::size_t Offset = 0; Offset + 4u <= Pixels.size(); Offset += 4u)
+				{
+					Pixels[Offset + (bRed ? 0u : 1u)] = std::byte{ 0xFF };
+					Pixels[Offset + 3u]               = std::byte{ 0xFF };
+				}
+				if (Texture.IsValid())
+				{
+					(void)RHI.UploadTexture(Texture, Pixels);
+				}
+				return Texture;
+			};
+
+			const Maho::FRHITextureHandle RedAlbedo   = MakeSolidAlbedo("P2.1b.RedAlbedo", true);
+			const Maho::FRHITextureHandle GreenAlbedo = MakeSolidAlbedo("P2.1b.GreenAlbedo", false);
+			Checks.Expect(RedAlbedo.IsValid() && GreenAlbedo.IsValid(),
+				"P2.1b: the two 4x4 albedo textures were created and uploaded");
+
+			Maho::FGPUDrivenMaterialDesc RedDesc{};
+			RedDesc.BaseColor = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f }; // WHITE: the texture is the colour
+			RedDesc.Albedo    = RedAlbedo;
+			RedDesc.Sampler   = Maho::ERHISamplerType::NearestClamp;
+			RedDesc.DebugName = "P2.1b.Red";
+			Maho::FGPUDrivenMaterialDesc GreenDesc{};
+			GreenDesc.BaseColor = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+			GreenDesc.Albedo    = GreenAlbedo;
+			GreenDesc.Sampler   = Maho::ERHISamplerType::NearestClamp;
+			GreenDesc.DebugName = "P2.1b.Green";
+
+			const std::uint32_t RedTextured   = MaterialRegistry->RegisterMaterial(RedDesc);
+			const std::uint32_t GreenTextured = MaterialRegistry->RegisterMaterial(GreenDesc);
+			Checks.Expect(RedTextured != Maho::KGPUDrivenInvalidMaterialId
+					&& GreenTextured != Maho::KGPUDrivenInvalidMaterialId && RedTextured != GreenTextured,
+				"P2.1b: two albedo materials registered with distinct dense ids");
+
+			std::vector<Maho::FGPUDrivenInstanceDesc> Textured = Culled;
+			for (std::size_t Index = 0; Index < Textured.size(); ++Index)
+			{
+				// WHITE tint: with the 0.9/0.5/0.2 tint the readback could not tell a textured material
+				// from a tinted one, which is the exact ambiguity this frame exists to remove.
+				Textured[Index].Tint       = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+				Textured[Index].MaterialId = (Index % 2u == 0u) ? RedTextured : GreenTextured;
+			}
+			Driven->SetInstances(Textured);
+			for (std::uint64_t Offset = 150u; Offset < 153u; ++Offset)
+			{
+				const Maho::FFrameAdvance TexAdv = Tasks.Advance(BaseFrame + Offset);
+				Render.BuildFrame(Tasks, TexAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+
+			std::uint32_t          TexWidth  = 0;
+			std::uint32_t          TexHeight = 0;
+			std::vector<std::byte> TexPixels;
+			std::size_t            TexRed   = 0;
+			std::size_t            TexGreen = 0;
+			std::size_t            TexLit   = 0;
+			const Maho::FRHITextureHandle TexTarget =
+				Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+			if (TexTarget.IsValid()
+				&& RHI.ReadbackTexture(TexTarget, TexWidth, TexHeight, TexPixels,
+					Maho::ERHITextureState::ColorAttachment))
+			{
+				for (std::size_t Index = 0; Index + 3u < TexPixels.size(); Index += 4u)
+				{
+					const int R = std::to_integer<int>(TexPixels[Index + 0u]);
+					const int G = std::to_integer<int>(TexPixels[Index + 1u]);
+					const int B = std::to_integer<int>(TexPixels[Index + 2u]);
+					if (R > 10 || G > 10 || B > 10)
+					{
+						++TexLit;
+					}
+					if (R > 40 && R > G * 2 && R > B * 2)
+					{
+						++TexRed;
+					}
+					else if (G > 40 && G > R * 2 && G > B * 2)
+					{
+						++TexGreen;
+					}
+				}
+			}
+			Checks.Expect(TexLit > 100u,
+				"P2.1b: the textured frame rasterized geometry into the colour target");
+			Checks.Expect(TexRed > 20u && TexGreen > 20u,
+				"P2.1b: BOTH albedo textures were sampled in the SAME frame (red and green dominate "
+				"different pixels, and only the bindless table can produce either)");
+
+			// Zero leak: the materials release their bindless slots, then the textures go.
+			MaterialRegistry->UnregisterMaterial(RedTextured);
+			MaterialRegistry->UnregisterMaterial(GreenTextured);
+			if (RedAlbedo.IsValid())
+			{
+				RHI.DestroyTexture(RedAlbedo);
+			}
+			if (GreenAlbedo.IsValid())
+			{
+				RHI.DestroyTexture(GreenAlbedo);
+			}
+
+			// Restore the P2.1a scene so the assertions below still read a material-coloured frame.
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Offset = 160u; Offset < 163u; ++Offset)
+			{
+				const Maho::FFrameAdvance TexRestore = Tasks.Advance(BaseFrame + Offset);
+				Render.BuildFrame(Tasks, TexRestore);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
-		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in
-		// this RHI: nothing is rasterized there YET. That is the plan's Phase 2 (P2.3) CPU-fallback hole,
-		// recorded here as an explicit expectation instead of a silent pass or a false failure.
+		// Both device classes must RASTERIZE here. On Vulkan 1.1 the RHI's indirect entry points are
+		// documented no-ops, so the plugin drives its own CPU-cull fallback and submits one `DrawIndexed`
+		// per surviving instance (P2.3); the assertion is therefore identical in kind on both tiers and
+		// differs only in what it proves about the submission path (one MDI vs N direct draws).
 		{
 			const bool bIndirectDevice = RHI.GetCapabilities().bMultiDrawIndirect;
 			const Maho::FRHITextureHandle ColorTexture =
@@ -3437,19 +3770,79 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			{
 				Checks.Expect(LitPixels > 100u,
 					"S2b: the MDI draw really rasterized geometry into the colour target");
-				// Gated with the rasterization check: on Vulkan 1.1 nothing is drawn, so no pixel can carry
-				// a material colour there yet (the P2.3 CPU fallback is the open item).
 				Checks.Expect(RedPixels > 20u && GreenPixels > 20u,
 					"P2.1a: the frame contains BOTH material colours (per-instance material lookup works)");
 			}
 			else
 			{
-				// Phase 2 P2.3 replaces this branch with the CPU-cull fallback (which must rasterize).
+				// P2.3: Mobile (Vulkan 1.1) has NO indirect path at all -- `DrawIndexedIndirect` and
+				// `DrawIndexedIndirectCount` are both safe no-op stubs there -- so the plugin culls on the
+				// CPU and issues `DrawIndexed` per surviving instance. Nothing here is "expected to be
+				// empty": the fallback must draw the SAME geometry with the SAME material colours.
 				Checks.Expect(!Driven->IsIndirectSupported(),
 					"S2b (Mobile): the plugin reports indirect UNSUPPORTED on Vulkan 1.1");
-				Checks.Expect(LitPixels == 0u,
-					"S2b (Mobile): MDI is a no-op there, so the target holds only the clear (P2.3 fallback "
-					"is the open item)");
+				Checks.Expect(LitPixels > 100u,
+					"P2.3 (Mobile): the CPU-cull + DrawIndexed fallback really rasterized geometry");
+				Checks.Expect(RedPixels > 20u && GreenPixels > 20u,
+					"P2.3 (Mobile): the fallback draw carries BOTH per-instance material colours");
+				Checks.Expect(Driven->GetLastFrameStats().Visible > 0u
+						&& Driven->GetLastFrameStats().DrawCalls > 0u,
+					"P2.3 (Mobile): the CPU cull reported the surviving instances and their draw calls");
+			}
+		}
+
+		// ── S0'': the stage machine really CALLS the registered hooks ─────────────────────────
+		//
+		// The registry test above proved the TABLE's rules; it could not prove that anything ever walks it,
+		// and a table nobody reads is the same as no table at all. One hook on `Post` (the last stage, so it
+		// is reached by every frame that records at all) is registered, three real frames are driven, and the
+		// hook's own counter must read exactly three: any wiring that calls it per view, per pass, per bucket
+		// or not at all is a different number.
+		//
+		// It runs LAST so its frame numbers sit above every earlier block's, which is what
+		// `FTaskSystem::Advance` requires (strictly increasing).
+		{
+			Maho::IGPUDrivenStageRegistry* Stages = Maho::GetGPUDrivenStageRegistry();
+			Checks.Expect(Stages != nullptr, "S0'': the stage registry resolved for the call-chain probe");
+			if (Stages != nullptr)
+			{
+				FRHIDemoStageHook PostHook(Maho::EGPUDrivenStageType::Post, "Demo.Post.Counted");
+				Checks.Expect(Stages->RegisterHook(PostHook) == Maho::EGPUDrivenHookResult::Accepted,
+					"S0'': a Post hook is accepted by the registry");
+				for (std::uint64_t Offset = 170u; Offset < 173u; ++Offset)
+				{
+					const Maho::FFrameAdvance HookAdv = Tasks.Advance(BaseFrame + Offset);
+					Render.BuildFrame(Tasks, HookAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				}
+				RHI.WaitIdle();
+				Checks.Expect(PostHook.RecordCount == 3u,
+					"S0'': OnStageRecord ran ONCE per frame for three frames (the stage machine walks the "
+					"hook table, it is not a decorative registry)");
+				Checks.Expect(PostHook.LastPayload.InstanceCount == 64u
+						&& PostHook.LastPayload.MeshRangeCount >= 2u,
+					"S0'': the payload a hook receives carries the frame's real counts");
+				Checks.Expect(PostHook.LastPayload.Slot < 16u && PostHook.LastPayload.Frame > 0u,
+					"S0'': the payload a hook receives names the ring slot and the frame it belongs to");
+				Checks.Expect(Stages->UnregisterHook(PostHook) == Maho::EGPUDrivenHookResult::Accepted,
+					"S0'': the counted hook is removable again");
+
+				// The traversal stages must be walked too, so one `Cull` hook is observed in the same way.
+				FRHIDemoStageHook CullHook(Maho::EGPUDrivenStageType::Cull, "Demo.Cull.Counted");
+				Checks.Expect(Stages->RegisterHook(CullHook) == Maho::EGPUDrivenHookResult::Accepted,
+					"S0'': a Cull hook is accepted by the registry");
+				{
+					const Maho::FFrameAdvance CullAdv = Tasks.Advance(BaseFrame + 173u);
+					Render.BuildFrame(Tasks, CullAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				}
+				RHI.WaitIdle();
+				Checks.Expect(CullHook.RecordCount == 1u,
+					"S0'': the Cull stage is walked as well (one call for a one-view frame)");
+				Checks.Expect(CullHook.LastPayload.VisibleCount.IsValid(),
+					"S0'': the Cull payload hands out the real GPU draw counter");
+				Checks.Expect(Stages->UnregisterHook(CullHook) == Maho::EGPUDrivenHookResult::Accepted,
+					"S0'': the Cull hook is removable again");
 			}
 		}
 

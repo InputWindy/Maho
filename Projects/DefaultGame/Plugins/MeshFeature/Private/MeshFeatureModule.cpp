@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -81,6 +82,91 @@ static_assert(sizeof(FObjectPushConstants) == KObjectPushConstantBytes,
 static_assert(std::is_trivially_copyable_v<FSceneUniform>
 		&& std::is_trivially_copyable_v<FObjectPushConstants>,
 	"uniform / push-constant payloads must be POD for a raw memcpy upload");
+
+/// @brief Gribb-Hartmann frustum extraction for `FMat4`'s column-major `M * v` convention.
+///
+/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the NEAR plane is row 2 itself
+/// (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the far plane is `row3 - row2`. Every plane is
+/// normalized to `{xyz = unit normal, w = d}` with "inside" being `dot(n, p) + d >= 0`, which is exactly the
+/// convention `FGPUDrivenViewDesc::FrustumPlanes` documents.
+///
+/// The plugin's cull kernel tests `dot(plane.xyz, center) + plane.w < -radius` per plane, so publishing SIX
+/// ZERO planes (the old behaviour) silently disabled frustum culling for every device: a plane of all zeros
+/// admits everything.
+void ExtractFrustumPlanes(const Maho::FMat4& Matrix,
+	Maho::FVec4 (&OutPlanes)[Maho::KGPUDrivenFrustumPlaneCount]) noexcept
+{
+	const auto Row = [&Matrix](int Index)
+	{
+		return Maho::FVec4{ Matrix.At(0, Index), Matrix.At(1, Index), Matrix.At(2, Index),
+			Matrix.At(3, Index) };
+	};
+	const Maho::FVec4 R0 = Row(0);
+	const Maho::FVec4 R1 = Row(1);
+	const Maho::FVec4 R2 = Row(2);
+	const Maho::FVec4 R3 = Row(3);
+
+	const auto Normalize = [](const Maho::FVec4& Plane)
+	{
+		const float Length = std::sqrt(Plane.X * Plane.X + Plane.Y * Plane.Y + Plane.Z * Plane.Z);
+		if (!(Length > 1.0e-6f))
+		{
+			return Maho::FVec4{ 0.0f, 0.0f, 0.0f, 1.0f }; // admits everything, never a NaN plane
+		}
+		return Maho::FVec4{ Plane.X / Length, Plane.Y / Length, Plane.Z / Length, Plane.W / Length };
+	};
+
+	OutPlanes[0] = Normalize(Maho::FVec4{ R3.X + R0.X, R3.Y + R0.Y, R3.Z + R0.Z, R3.W + R0.W });
+	OutPlanes[1] = Normalize(Maho::FVec4{ R3.X - R0.X, R3.Y - R0.Y, R3.Z - R0.Z, R3.W - R0.W });
+	OutPlanes[2] = Normalize(Maho::FVec4{ R3.X + R1.X, R3.Y + R1.Y, R3.Z + R1.Z, R3.W + R1.W });
+	OutPlanes[3] = Normalize(Maho::FVec4{ R3.X - R1.X, R3.Y - R1.Y, R3.Z - R1.Z, R3.W - R1.W });
+	OutPlanes[4] = Normalize(R2);
+	OutPlanes[5] = Normalize(Maho::FVec4{ R3.X - R2.X, R3.Y - R2.Y, R3.Z - R2.Z, R3.W - R2.W });
+}
+
+/// @brief The LONGEST of the three basis-vector lengths of `Matrix` (the uniform-scale magnitude).
+///
+/// A bound that ignores the transform's scale is wrong in both directions: a 10x-scaled prop is culled while
+/// it still covers the screen, and a shrunk one keeps a bound far larger than its geometry.
+[[nodiscard]] float MaxBasisLength(const Maho::FMat4& Matrix) noexcept
+{
+	const auto ColumnLength = [&Matrix](int Column)
+	{
+		const float X = Matrix.At(Column, 0);
+		const float Y = Matrix.At(Column, 1);
+		const float Z = Matrix.At(Column, 2);
+		return std::sqrt(X * X + Y * Y + Z * Z);
+	};
+	return (std::max)(ColumnLength(0), (std::max)(ColumnLength(1), ColumnLength(2)));
+}
+
+/// @brief `true` when two published instances are IDENTICAL (the "nothing moved this frame" test).
+///
+/// Bit-exact on purpose: a transform that did not change is bit-identical, and an epsilon compare would let
+/// a genuinely moving object be skipped once it drifted by less than the threshold.
+[[nodiscard]] bool SameInstance(const Maho::FGPUDrivenInstanceDesc& A,
+	const Maho::FGPUDrivenInstanceDesc& B) noexcept
+{
+	if (A.Tint.X != B.Tint.X || A.Tint.Y != B.Tint.Y || A.Tint.Z != B.Tint.Z || A.Tint.W != B.Tint.W
+		|| A.BoundsCenter.X != B.BoundsCenter.X || A.BoundsCenter.Y != B.BoundsCenter.Y
+		|| A.BoundsCenter.Z != B.BoundsCenter.Z || A.BoundsRadius != B.BoundsRadius
+		|| A.MeshId != B.MeshId || A.UserData != B.UserData || A.Bucket != B.Bucket
+		|| A.MaterialId != B.MaterialId)
+	{
+		return false;
+	}
+	for (int Column = 0; Column < 4; ++Column)
+	{
+		for (int Row = 0; Row < 4; ++Row)
+		{
+			if (A.Model.At(Column, Row) != B.Model.At(Column, Row))
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
 
 /// @brief Vertex stage: object transform + scene view-projection, world normal / tangent / colour
 ///        forwarded.
@@ -275,12 +361,43 @@ public:
 			Instance.Tint         = Primitive.BaseColor;
 			Instance.BoundsCenter = Maho::FVec3{ Primitive.ObjectMatrix.At(3, 0),
 				Primitive.ObjectMatrix.At(3, 1), Primitive.ObjectMatrix.At(3, 2) };
-			Instance.BoundsRadius = 0.87f; // the cube's half-diagonal: a unit cube's bound
+			// The builtin cube's half-DIAGONAL times the transform's own scale: a bound that ignores the
+			// scale culls a 10x prop while it still covers the screen (and over-bounds a shrunk one).
+			Instance.BoundsRadius = 0.87f * MaxBasisLength(Primitive.ObjectMatrix);
 			Instance.Bucket       = 0;
 			Instance.UserData     = Primitive.EntityIndex;
 			Instances.push_back(Instance);
 		}
-		Driven->SetInstances(Instances);
+
+		// INCREMENTAL publish. `SetInstances` is the level-load path: it republishes the whole table, which
+		// resets every ring slot's resident scene. A steady frame that moved ten objects must instead publish
+		// ten rows, so the GPU scene keeps its residency and the scatter uploads 10 x 128 B instead of
+		// 100k x 112 B. The count and the per-entry comparison decide which path this frame takes.
+		if (Instances.size() != LastPublishedInstances.size())
+		{
+			Driven->SetInstances(Instances);
+			LastPublishedInstances = Instances;
+		}
+		else
+		{
+			std::vector<Maho::FGPUDrivenInstanceUpdate> Updates;
+			for (std::size_t Index = 0; Index < Instances.size(); ++Index)
+			{
+				if (SameInstance(LastPublishedInstances[Index], Instances[Index]))
+				{
+					continue;
+				}
+				Maho::FGPUDrivenInstanceUpdate Update{};
+				Update.Index    = static_cast<std::uint32_t>(Index);
+				Update.Instance = Instances[Index];
+				Updates.push_back(Update);
+			}
+			if (!Updates.empty())
+			{
+				Driven->UpdateInstances(Updates);
+				LastPublishedInstances = Instances;
+			}
+		}
 
 		// The plugin draws into the SAME targets the feature would have used, so a project swaps renderers
 		// by flipping one CVar instead of rewiring its frame graph.
@@ -291,6 +408,9 @@ public:
 		Maho::FGPUDrivenViewDesc View{};
 		View.ViewProj = Maho::FMat4::Perspective(Snapshot.Camera.FovYRadians, Aspect,
 			Snapshot.Camera.NearZ, Snapshot.Camera.FarZ) * Snapshot.Camera.ViewMatrix;
+		// The six inward planes the cull kernel tests. Publishing zeros (the previous behaviour) meant the
+		// plugin could never reject anything by frustum, so half the pipeline's culling was dead on arrival.
+		ExtractFrustumPlanes(View.ViewProj, View.FrustumPlanes);
 		View.CameraPos       = Snapshot.Camera.Position;
 		View.ColorTargetName = Maho::KRTScene3DColor;
 		View.DepthTargetName = Maho::KRTScene3DDepth;
@@ -338,6 +458,8 @@ private:
 	/// @brief One-shot: the first published frame logs the hand-off, so a headless run can prove it.
 	bool                                      bPublishedOnce = false;
 	bool                                      bCvarProbeLogged = false;
+	/// @brief Last frame's published instance list (the incremental-publish comparison baseline).
+	std::vector<Maho::FGPUDrivenInstanceDesc> LastPublishedInstances;
 };
 
 bool FMeshFeatureModule::Startup(Maho::FModuleContext& Context)
@@ -574,6 +696,8 @@ void FMeshFeatureModule::ReleaseResources(Maho::IRHI& InRHI)
 	Render          = nullptr;
 	RHI             = nullptr;
 	VertexFactoryPtr = nullptr;
+	// The published baseline belongs to the plugin's instance table, which a re-plug starts from scratch.
+	LastPublishedInstances.clear();
 }
 
 void FMeshFeatureModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)

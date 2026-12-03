@@ -225,9 +225,13 @@ inline constexpr std::uint32_t KGPUDrivenInvalidMaterialId = 0xFFFFFFFFu;
 
 /// @brief One registered material: the surface parameters the fragment stage reads.
 ///
-/// The GPU side is a 64 B SSBO record addressed by the instance's `MaterialId`. Step P2.1a carries only the
-/// scalar parameters (base colour / roughness / metalness / emission); the bindless albedo slot is added by
-/// P2.1b so the two halves are verified independently.
+/// The GPU side is a 64 B SSBO record addressed by the instance's `MaterialId`. P2.1a carries the scalar
+/// parameters (base colour / roughness / metalness / emission); P2.1b adds the BINDLESS albedo slot, which
+/// the plugin resolves at registration time through `IRHI::RegisterBindlessTexture`.
+///
+/// @warning The albedo slot travels to the GPU as a `uint32`, NEVER as a `float`: `0xFFFFFFFFu` (the "no
+///          texture" sentinel) is not representable in a 32-bit float, so storing it through a float
+///          rounds it to 2^32 and the shader reads back `0` -- i.e. the first live texture of the table.
 struct FGPUDrivenMaterialDesc
 {
 	/// @brief Linear RGBA base colour.
@@ -239,6 +243,16 @@ struct FGPUDrivenMaterialDesc
 	/// @brief Roughness / metalness (carried for the shading model).
 	float Roughness = 0.5f;
 	float Metalness = 0.0f;
+
+	/// @brief Optional albedo texture, sampled through the bindless Set 1 table (P2.1b).
+	///
+	/// An INVALID handle means "no texture": the material stays a flat `BaseColor` surface and the record
+	/// carries the `KInvalidBindlessIndex` sentinel, which the fragment stage tests before sampling. The
+	/// texture must outlive the material registration.
+	FRHITextureHandle Albedo{};
+
+	/// @brief Sampler paired with `Albedo` at `RegisterBindlessTexture` time.
+	ERHISamplerType Sampler = ERHISamplerType::LinearRepeat;
 
 	/// @brief Diagnostic name (`"Concrete"`); never a lookup key.
 	std::string_view DebugName;
@@ -255,10 +269,20 @@ public:
 	[[nodiscard]] virtual std::uint32_t RegisterMaterial(const FGPUDrivenMaterialDesc& Desc) = 0;
 
 	/// @brief Releases a material id (safe to call twice); the record stays readable until reused.
+	///
+	/// The bindless albedo slot this material owned is released with it (`UnregisterBindlessTexture`), so a
+	/// register / unregister cycle leaves the Set 1 table exactly as it found it.
 	virtual void UnregisterMaterial(std::uint32_t MaterialId) = 0;
 
 	/// @brief How many materials are live right now.
 	[[nodiscard]] virtual std::size_t GetMaterialCount() const noexcept = 0;
+
+	/// @brief `true` when the device really samples the bindless albedo table (HighEnd / Desktop).
+	///
+	/// `false` on Mobile (Vulkan 1.1), where the Set 1 descriptor-indexing table does not exist: a material
+	/// registered there keeps its `BaseColor` and simply carries no albedo slot, so a caller can branch on
+	/// this instead of guessing from the feature level.
+	[[nodiscard]] virtual bool IsBindlessMaterialsSupported() const noexcept = 0;
 };
 
 /// @brief A frame-boundary DEBUG probe for the HZB pyramid (implemented by `GPUDriven.dll`).

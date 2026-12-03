@@ -104,8 +104,12 @@ static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceGpu>,
 /// @brief The cull kernel's per-frame VIEW block, bound as a uniform buffer (binding 0).
 ///
 /// Why not push constants: the cull pass needs the six planes AND the full `ViewProj` (the occlusion test
-/// projects the instance bound into screen space), which is 160 B -- past the 128 B guaranteed floor. The
-/// remaining per-dispatch values stay in `FGPUDrivenCullParams` (16 B).
+/// projects the instance bound into screen space), which is 160 B -- past the 128 B guaranteed floor.
+///
+/// `Params` is the frame's scalar tuple (`x` = instance count, `y` = per-bucket capacity, `z` = mesh range
+/// count, `w` = occlusion armed). It travels HERE, not in a push block, so the Phase-1 cull and the Phase-2
+/// re-test read ONE source of truth for it -- and because this block is already uploaded once per view per
+/// frame by the cull, the re-test has nothing extra to bind.
 struct FGPUDrivenCullView
 {
 	/// @brief `xyz` = unit inward normal, `w` = `d` (inside when `dot(n, p) + d >= 0`).
@@ -118,14 +122,21 @@ struct FGPUDrivenCullView
 	///        radius; deriving the near depth from `radius / w` instead over-estimates it by an order of
 	///        magnitude and silently disables the test.
 	FVec4 CameraPos{};
+
+	/// @brief `x` = instance count, `y` = per-bucket capacity, `z` = range count, `w` = occlusion armed.
+	FVec4 Params{};
 };
 
-inline constexpr std::uint32_t KCullViewBytes = 176;
+inline constexpr std::uint32_t KCullViewBytes = 192;
 static_assert(sizeof(FGPUDrivenCullView) == KCullViewBytes,
-	"FGPUDrivenCullView must stay exactly 176 B (vec4 x6 + mat4 + vec4)");
+	"FGPUDrivenCullView must stay exactly 192 B (vec4 x7 + mat4 + vec4)");
 
-/// @brief The cull kernel's push block: `x` = instance count, `y` = per-bucket capacity,
-///        `z` = mesh range count, `w` = occlusion enabled (`0` / `1`).
+/// @brief The frame's scalar tuple: `x` = instance count, `y` = per-bucket capacity,
+///        `z` = mesh range count, `w` = occlusion armed (`0` / `1`).
+///
+/// It is NOT a push block any more: both cull kernels read it out of `FGPUDrivenCullView::Params`, so the
+/// value the Phase-1 cull tests and the value the Phase-2 re-test re-derives from are literally the same
+/// bytes. This struct stays as the CPU-side packing helper (16 B, vec4-compatible).
 struct FGPUDrivenCullPush
 {
 	FVec4 Params{};
@@ -407,17 +418,37 @@ struct FGPUDrivenViewState
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 /// @brief One material on the GPU (std430, 64 B).
+///
+/// The albedo slot is a `std::uint32_t` member, not a component of a `float` vec4: `KInvalidBindlessIndex`
+/// is `0xFFFFFFFFu`, which does NOT survive a round trip through a 32-bit float (it rounds to 2^32 and the
+/// shader's `uint(...)` conversion then reads `0` -- the first live texture of the table).
 struct FGPUDrivenMaterialGpu
 {
+	/// @brief Linear RGBA base colour.
 	FVec4 BaseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
-	FVec4 Params;   // x = roughness, y = metalness, z / w = reserved for P2.1b
+
+	/// @brief `rgb` = linear emission, `a` = intensity.
 	FVec4 Emissive{ 0.0f, 0.0f, 0.0f, 0.0f };
-	FVec4 Reserved;
+
+	/// @brief Roughness / metalness (carried for the shading model).
+	float Roughness = 0.5f;
+	float Metalness = 0.0f;
+
+	/// @brief The bindless Set 1 slot of this material's albedo, or `KInvalidBindlessIndex` (exact uint32).
+	std::uint32_t AlbedoSlot = KInvalidBindlessIndex;
+
+	/// @brief Reserved flags (`0` today); keeps the record 16-byte aligned for the trailing vec4.
+	std::uint32_t Flags = 0;
+
+	/// @brief Reserved tail (keeps the stride at exactly 64 B).
+	FVec4 Reserved{};
 };
 
 inline constexpr std::uint32_t KMaterialRecordBytes = 64;
 static_assert(sizeof(FGPUDrivenMaterialGpu) == KMaterialRecordBytes,
-	"FGPUDrivenMaterialGpu must stay exactly 64 B (vec4 x4)");
+	"FGPUDrivenMaterialGpu must stay exactly 64 B (vec4 x3 + 2 floats + 2 uints)");
+static_assert(offsetof(FGPUDrivenMaterialGpu, AlbedoSlot) == 40,
+	"the albedo slot sits at byte 40 in the GLSL `struct Material` too: a shifted offset reads Flags as a slot");
 
 class FGPUDrivenModule;
 
@@ -505,26 +536,46 @@ public:
 	[[nodiscard]] std::uint32_t RegisterMaterial(const FGPUDrivenMaterialDesc& Desc) override;
 	void                        UnregisterMaterial(std::uint32_t MaterialId) override;
 	[[nodiscard]] std::size_t   GetMaterialCount() const noexcept override;
+	[[nodiscard]] bool          IsBindlessMaterialsSupported() const noexcept override;
 
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
 	/// @brief Emits one `GPUDriven.Draw` pass. Both two-phase draws are the same call, `bClear` apart.
-	void AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
+	///
+	/// @return The pass's task handle, so the caller can chain the depth / HZB / Phase-2 passes AFTER the
+	///         first draw (an unparented chain reads a pyramid the frame never ordered against the draw).
+	/// @param ViewBlock The view uniform block: the CPU fallback (Mobile 1.1) replays the SAME frustum the
+	///                  cull kernel would have tested, so it must not re-derive one.
+	FTaskHandle AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
 		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
 		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
-		FRHIExtent2D Extent, bool bClear, std::string_view Name);
+		const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent, bool bClear, std::string_view Name);
 
 	/// @brief The whole post-draw occlusion chain for view 0: depth->RGBA8, the HZB levels, the Phase-2
 	///        re-test of the deferred queue, and the second draw that appends what it recovers.
 	///
 	/// One METHOD instead of an inline block: it has to sit inside a four-deep loop nest, and adding passes
 	/// there by text insertion is how the Phase-2 wiring was silently lost twice.
-	void AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color, FRDGTextureHandle Depth,
+	/// @param Draw1Task The first draw's task: the depth conversion must observe THAT draw's writes, and
+	///                  every level of the chain hangs off the level before it.
+	/// @param PreviousHzbGraph The pyramid Phase 1 sampled (its `OccluderGraph`): Phase 2 re-derives the
+	///                  deferred set as "occluded by this one, not occluded by the current one".
+	/// @return `true` when the chain (and the second draw) was recorded.
+	bool AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color, FRDGTextureHandle Depth,
 		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
-		FRDGBufferHandle Count, const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent,
-		const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex, std::size_t Slot,
-		std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName);
+		FRDGBufferHandle Count, FTaskHandle Draw1Task, FRDGTextureHandle PreviousHzbGraph,
+		const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock,
+		std::uint32_t ViewIndex, std::size_t Slot, std::size_t ChainParity, bool bChainReady,
+		std::string_view SecondDrawName);
+
+	/// @brief Calls the registered `IGPUDrivenStageHook::OnStageRecord` hooks of ONE stage, in the order
+	///        they were registered to it.
+	///
+	/// The stage machine's only per-stage entry point: every one of the seven stages goes through here, so
+	/// a hook's "am I called?" answer is the payload the plugin really produced and not a private copy.
+	void RecordStageHooks(IRDGBuilder& RDG, EGPUDrivenStageType Stage,
+		const FGPUDrivenFramePayload& Payload);
 
 	/// @brief Creates (or re-creates on an extent change) the double-buffered depth mirror + pyramid.
 	bool EnsureHzbChain(std::uint32_t Width, std::uint32_t Height);
@@ -721,8 +772,18 @@ private:
 	// ---- Materials (P2.1a) --------------------------------------------------------------
 	std::vector<FGPUDrivenMaterialGpu> MaterialRecords;
 	std::vector<bool>                  MaterialLive;
+
+	/// @brief Per material id: the bindless Set 1 slot it owns (`KInvalidBindlessIndex` when none).
+	///
+	/// Kept beside the record (not inside it) because it is the ONLY thing `UnregisterMaterial` has to hand
+	/// back to the RHI: the GPU mirror is rewritten on every upload, so the ownership ledger lives here.
+	std::vector<std::uint32_t>         MaterialBindlessSlots;
+
 	FRHIBufferHandle                   MaterialBuffer{};
 	std::uint64_t                      MaterialBufferCapacity = 0;
+
+	/// @brief `true` when the device exposes the Set 1 bindless table (HighEnd / Desktop).
+	bool                               bBindlessMaterials = false;
 
 	/// @brief Per-VIEW, per-slot `FGPUDrivenCullView` (uniform buffer, persistently mapped).
 	///

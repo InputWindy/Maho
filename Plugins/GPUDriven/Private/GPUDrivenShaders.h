@@ -5,7 +5,7 @@
 /// Why a string literal instead of a `.glsl` asset: the shaders are compiled through
 /// `IRenderService::CompileGlslStageToSpirv` (the renderer's shaderc), so this DLL never links a shader
 /// compiler and its PE import table cannot gain one. The exact C++ mirrors of the two buffer structs live
-/// in `GPUDrivenInternal.h`, with `static_assert`ed byte sizes (112 B instance / 32 B range) — nothing in
+/// in `GPUDrivenInternal.h`, with `static_assert`ed byte sizes (112 B instance / 48 B range) — nothing in
 /// the compiler checks a GLSL layout, so those assertions are the only guard against a silent misalignment.
 #pragma once
 
@@ -106,11 +106,19 @@ void main()
 }
 )GLSL";
 
-/// @brief Phase 2 of the two-phase cull: re-test the DEFERRED queue against THIS frame's pyramid.
+/// @brief Phase 2 of the two-phase cull: re-test the DEFERRED set against THIS frame's pyramid.
 ///
-/// Phase 1 tests against the PREVIOUS frame's depth, which is wrong for anything a camera that moved just
-/// revealed. Every rejected instance was queued; this kernel walks that queue with the pyramid built from
-/// the current frame and appends whatever is now provably visible back into its bucket's command window.
+/// Phase 1 tests against the PREVIOUS frame's depth, which is wrong for every instance a camera that moved
+/// just revealed. Every instance it rejected was queued; this kernel re-derives that queue (see `main`) and
+/// appends whatever is now provably visible back into its bucket's command window, so the second draw
+/// replays the accepted set plus these recoveries.
+///
+/// Why the deferred set is RE-DERIVED from the two pyramids instead of read out of the queue the cull wrote:
+/// a queue entry only reaches this kernel if the two dispatches are correctly ordered *and* the command
+/// buffer write is visible here, and in this RHI neither is guaranteed between two passes of one frame
+/// (they are two command buffers). Re-deriving the predicate -- "the PREVIOUS pyramid occludes it AND the
+/// CURRENT one does not" -- is exactly the queue's definition, costs one extra frustum + HZB test per
+/// instance, and removes the dependency on that ordering entirely.
 inline constexpr std::string_view KPhase2Shader = R"GLSL(#version 450
 
 layout(local_size_x = 64) in;
@@ -137,44 +145,94 @@ layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; 
 layout(set = 0, binding = 14) buffer DrawCommands { uint uWords[]; };
 #define K_BUCKETS 4
 layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS * 2u]; };
-layout(set = 0, binding = 4) uniform sampler2D uHzb;
+// Two sampled pyramids: slot 0 is the one Phase 1 used (the PREVIOUS frame), slot 1 is the one this frame's
+// depth produced. `Set 0 sampled slot i` maps to `binding = KMaxUniformBindings + i`, i.e. 4 and 5.
+layout(set = 0, binding = 4) uniform sampler2D uHzbPrevious;
+layout(set = 0, binding = 5) uniform sampler2D uHzbCurrent;
 
 layout(set = 0, binding = 0) uniform CullView
 {
   vec4 uPlanes[6];
   mat4 uViewProj;
   vec4 uCameraPos;
+  vec4 uParams;   // x = instance count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
 
-layout(push_constant) uniform Push
+// CONSERVATIVE hierarchical-Z test (P3.2).
+//
+// Projecting the sphere's CENTRE to a single texel under-estimates its footprint: an object can sit behind a
+// narrow occluder at its centre while its silhouette pokes out on both sides, and a single-texel answer then
+// culls something that is visibly on screen. This walks the bound's 8-corner AABB in CLIP space, keeps the
+// union of the projected corners (a rectangle that CONTAINS the whole bound for any camera pose), samples the
+// pyramid at its four corners plus the centre, and compares the bound's NEAR depth against the MAXIMUM of the
+// five occluders. Taking the maximum is the only conservative reduction for a standard (larger == farther)
+// depth encoding: `NearZ > max(occluders)` is the exact statement "every texel this bound covers is in front".
+//
+// A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
+// rectangle means anything: report "not occluded" and keep it.
+bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16)
 {
-  vec4 uParams; // x = instance count, y = per-bucket capacity, z = range count, w = unused
-} pc;
+  vec2 MinUv = vec2(2.0);
+  vec2 MaxUv = vec2(-2.0);
+  for (int Corner = 0; Corner < 8; ++Corner)
+  {
+    const float OffsetX = ((Corner & 1) != 0) ? Radius : -Radius;
+    const float OffsetY = ((Corner & 2) != 0) ? Radius : -Radius;
+    const float OffsetZ = ((Corner & 4) != 0) ? Radius : -Radius;
+    const vec4  Clip    = uView.uViewProj * vec4(Center + vec3(OffsetX, OffsetY, OffsetZ), 1.0);
+    if (Clip.w <= 1.0e-4)
+    {
+      return false;
+    }
+    const vec2 Uv = Clip.xy / Clip.w * 0.5 + 0.5;
+    MinUv = min(MinUv, Uv);
+    MaxUv = max(MaxUv, Uv);
+  }
+
+  const vec2 Lo = clamp(MinUv, vec2(0.0), vec2(1.0));
+  const vec2 Hi = clamp(MaxUv, vec2(0.0), vec2(1.0));
+
+  vec2 Samples[5];
+  Samples[0] = Lo;
+  Samples[1] = vec2(Lo.x, Hi.y);
+  Samples[2] = vec2(Hi.x, Lo.y);
+  Samples[3] = Hi;
+  Samples[4] = (Lo + Hi) * 0.5;
+
+  uint MaxOccluder = 0u;
+  for (int Index = 0; Index < 5; ++Index)
+  {
+    const vec4 Texel = textureLod(Pyramid, Samples[Index], 0.0);
+    MaxOccluder = max(MaxOccluder,
+      uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
+  }
+  return Near16 > MaxOccluder;
+}
 
 void main()
 {
-  const uint Slot = gl_GlobalInvocationID.x;
-  if (Slot >= uCounts[K_BUCKETS])
+  // ONE lane per instance (not per queue entry): the deferred set is re-derived from the two pyramids, so
+  // this kernel is independent of what the Phase-1 dispatch wrote.
+  const uint Id = gl_GlobalInvocationID.x;
+  if (Id >= uint(uView.uParams.x))
   {
     return;
   }
-
-  const uint DeferredAt = 4u * uint(pc.uParams.y) * 5u;
-  const uint Packed     = uWords[DeferredAt + Slot];
-  const uint Id         = Packed >> 2u;
-  if (Id >= uint(pc.uParams.x))
+  if (uView.uParams.w < 0.5)
   {
-    return;
+    return; // Phase 1 ran with the occlusion test DISARMED: nothing can have been deferred
   }
 
   const Instance Inst = uInstances[Id];
   const float Radius  = Inst.Bounds.w;
   const uint  Range   = Inst.Meta.x;
-  if (Range >= uint(pc.uParams.z))
+  if (Range == 0xFFFFFFFFu || Range >= uint(uView.uParams.z) || Radius <= 0.0)
   {
     return;
   }
 
+  // Phase 1 only ever DEFERS an instance that passed the frustum, so a frustum rejection here is a
+  // rejection there too.
   for (uint Plane = 0; Plane < 6u; ++Plane)
   {
     if (dot(uView.uPlanes[Plane].xyz, Inst.Bounds.xyz) + uView.uPlanes[Plane].w < -Radius)
@@ -183,29 +241,38 @@ void main()
     }
   }
 
-  const vec4 Clip = uView.uViewProj * vec4(Inst.Bounds.xyz, 1.0);
-  if (Clip.w > 0.0)
+  // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the bound
+  // can produce, which is what makes the test conservative. `normalize(vec3(0))` is a NaN, so the
+  // degenerate "camera inside the bound" case falls back to a fixed axis instead of poisoning the compare.
+  const vec3  ToEye     = uView.uCameraPos.xyz - Inst.Bounds.xyz;
+  const float ToEyeDist = length(ToEye);
+  const vec3  ToEyeUnit = (ToEyeDist > 1.0e-4) ? (ToEye / ToEyeDist) : vec3(0.0, 0.0, 1.0);
+  const vec4  NearClip  = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEyeUnit * Radius, 1.0);
+  const float NearZ     = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
+  const uint  Near16    = uint(NearZ * 65535.0);
+
+  // The queue's definition, evaluated in one lane: "the PREVIOUS pyramid occluded it" (Phase 1 deferred it)
+  // AND "the CURRENT pyramid does not" (this frame the occluder is gone). The first half also keeps the
+  // instances Phase 1 already appended out of this list -- appending them again would draw them twice.
+  const bool bPreviousOccluded = OccludedByPyramid(uHzbPrevious, Inst.Bounds.xyz, Radius, Near16);
+  const bool bCurrentOccluded  = OccludedByPyramid(uHzbCurrent, Inst.Bounds.xyz, Radius, Near16);
+  if (!bPreviousOccluded)
   {
-    const vec2  Uv       = clamp(Clip.xy / Clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
-    const vec4  OccTexel = textureLod(uHzb, Uv, 0.0);
-    const uint  Occluder = uint(round(OccTexel.r * 255.0)) * 256u + uint(round(OccTexel.g * 255.0));
-    const vec3  ToEye    = normalize(uView.uCameraPos.xyz - Inst.Bounds.xyz);
-    const vec4  NearClip = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEye * Radius, 1.0);
-    const float NearZ    = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
-    if (uint(NearZ * 65535.0) > Occluder)
-    {
-      return; // still occluded by the CURRENT frame: drop it for good
-    }
+    return;
+  }
+  if (bCurrentOccluded)
+  {
+    return; // still occluded by THIS frame: drop it for good
   }
 
   const uint Bucket = min(Inst.Meta.z, uint(K_BUCKETS - 1));
   const uint Index  = atomicAdd(uCounts[Bucket], 1u);
-  if (Index >= uint(pc.uParams.y))
+  if (Index >= uint(uView.uParams.y))
   {
     return;
   }
   const MeshRange RangeData = uRanges[Range];
-  const uint Base = (Bucket * uint(pc.uParams.y) + Index) * 5u;
+  const uint Base = (Bucket * uint(uView.uParams.y) + Index) * 5u;
   uWords[Base + 0u] = RangeData.Range.y; // indexCount
   uWords[Base + 1u] = 1u;                // instanceCount
   uWords[Base + 2u] = RangeData.Range.x; // firstIndex
@@ -269,7 +336,7 @@ inline constexpr std::string_view KCullShader = R"GLSL(#version 450
 
 layout(local_size_x = 64) in;
 
-// Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenMeshRangeGpu` (32 B), byte for byte.
+// Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenMeshRangeGpu` (48 B), byte for byte.
 struct Instance
 {
   mat4 Model;
@@ -309,27 +376,74 @@ layout(set = 0, binding = 0) uniform CullView
   vec4 uPlanes[6]; // xyz = unit inward normal, w = d (inside when dot(n, p) + d >= 0)
   mat4 uViewProj;
   vec4 uCameraPos;
+  vec4 uParams;    // x = count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
 
 // Level 0 of the hierarchical-Z pyramid (P3.2). Sampled, not a storage image: the cull only reads it.
 layout(set = 0, binding = 4) uniform sampler2D uHzb;
 
-layout(push_constant) uniform Push
+// CONSERVATIVE hierarchical-Z test (P3.2): see `KPhase2Shader` -- both kernels share the SAME arithmetic, so
+// a Phase-2 recovery always agrees with the Phase-1 rejection it is re-testing.
+//
+// A sphere's CENTRE projected to one texel under-estimates its footprint: an object can hide behind a narrow
+// occluder at its centre while its silhouette pokes out on both sides. This projects the bound's 8-corner AABB
+// in CLIP space (the union of the corners CONTAINS the bound for any camera pose), samples the pyramid at the
+// rectangle's four corners plus its centre, and keeps the MAXIMUM of the five occluders. Under a standard
+// depth encoding that maximum is the conservative one: `NearZ > max(occluders)` means "every texel this
+// bound covers is strictly in front of the deepest occluder behind it".
+//
+// A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
+// rectangle is meaningful: report "not occluded" so it is kept.
+bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16)
 {
-  vec4 uParams; // x = count, y = per-bucket capacity, z = range count, w = occlusion enabled
-} pc;
+  vec2 MinUv = vec2(2.0);
+  vec2 MaxUv = vec2(-2.0);
+  for (int Corner = 0; Corner < 8; ++Corner)
+  {
+    const float OffsetX = ((Corner & 1) != 0) ? Radius : -Radius;
+    const float OffsetY = ((Corner & 2) != 0) ? Radius : -Radius;
+    const float OffsetZ = ((Corner & 4) != 0) ? Radius : -Radius;
+    const vec4  Clip    = uView.uViewProj * vec4(Center + vec3(OffsetX, OffsetY, OffsetZ), 1.0);
+    if (Clip.w <= 1.0e-4)
+    {
+      return false;
+    }
+    const vec2 Uv = Clip.xy / Clip.w * 0.5 + 0.5;
+    MinUv = min(MinUv, Uv);
+    MaxUv = max(MaxUv, Uv);
+  }
+
+  const vec2 Lo = clamp(MinUv, vec2(0.0), vec2(1.0));
+  const vec2 Hi = clamp(MaxUv, vec2(0.0), vec2(1.0));
+
+  vec2 Samples[5];
+  Samples[0] = Lo;
+  Samples[1] = vec2(Lo.x, Hi.y);
+  Samples[2] = vec2(Hi.x, Lo.y);
+  Samples[3] = Hi;
+  Samples[4] = (Lo + Hi) * 0.5;
+
+  uint MaxOccluder = 0u;
+  for (int Index = 0; Index < 5; ++Index)
+  {
+    const vec4 Texel = textureLod(Pyramid, Samples[Index], 0.0);
+    MaxOccluder = max(MaxOccluder,
+      uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
+  }
+  return Near16 > MaxOccluder;
+}
 
 void main()
 {
   const uint Id = gl_GlobalInvocationID.x;
-  if (Id >= uint(pc.uParams.x))
+  if (Id >= uint(uView.uParams.x))
   {
     return;
   }
 
   const Instance Inst = uInstances[Id];
   const uint RangeIndex = Inst.Meta.x;
-  if (RangeIndex == 0xFFFFFFFFu || RangeIndex >= uint(pc.uParams.z))
+  if (RangeIndex == 0xFFFFFFFFu || RangeIndex >= uint(uView.uParams.z))
   {
     return; // a stale MeshId: never draw it with another mesh's range
   }
@@ -348,37 +462,35 @@ void main()
   }
 
   // Hierarchical-Z test (P3.2). Conservative by construction: the NEAR edge of the bound is compared
-  // against the occluder, so a box that merely touches the occluder stays visible.
-  if (pc.uParams.w > 0.5)
+  // against the MAXIMUM occluder its whole screen rectangle covers, so a box that merely touches the
+  // occluder stays visible.
+  if (uView.uParams.w > 0.5 && Radius > 0.0)
   {
-    const vec4 Clip = uView.uViewProj * vec4(Inst.Bounds.xyz, 1.0);
-    if (Clip.w > 0.0)
+    // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the
+    // bound can produce, which is what makes the test conservative. A `radius / w` shortcut is wrong by
+    // an order of magnitude (w is distance, not the depth gradient). The length guard keeps a degenerate
+    // "camera at the bound centre" from reaching `normalize(vec3(0))`, whose NaN would make the compare
+    // unpredictable instead of merely conservative.
+    const vec3  ToEye     = uView.uCameraPos.xyz - Inst.Bounds.xyz;
+    const float ToEyeDist = length(ToEye);
+    const vec3  ToEyeUnit = (ToEyeDist > 1.0e-4) ? (ToEye / ToEyeDist) : vec3(0.0, 0.0, 1.0);
+    const vec4  NearClip  = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEyeUnit * Radius, 1.0);
+    const float NearZ     = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
+    const uint  Near16    = uint(NearZ * 65535.0);
+    if (OccludedByPyramid(uHzb, Inst.Bounds.xyz, Radius, Near16))
     {
-      const vec2  Uv       = clamp(Clip.xy / Clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
-      const vec4  OccTexel = textureLod(uHzb, Uv, 0.0);
-      const uint  Occluder = uint(round(OccTexel.r * 255.0)) * 256u + uint(round(OccTexel.g * 255.0));
-      // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the
-      // bound can produce, which is what makes the test conservative. A `radius / w` shortcut is wrong by
-      // an order of magnitude (w is distance, not the depth gradient).
-      const vec3  ToEye    = normalize(uView.uCameraPos.xyz - Inst.Bounds.xyz);
-      const vec4  NearClip = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEye * Radius, 1.0);
-      const float NearZ    = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
-      const uint  Near16   = uint(NearZ * 65535.0);
-      if (Near16 > Occluder)
+      // Queue it instead of dropping it: Phase 2 re-tests this list against the pyramid built from
+      // THIS frame, which is the only way a newly revealed instance survives.
+      // ONE shared queue, so ONE shared counter: the bucket travels inside the packed entry. Using the
+      // per-bucket counter here would let bucket 0 and bucket 1 both claim slot 0 of the same list.
+      const uint Bucket     = min(Inst.Meta.z, uint(K_BUCKETS - 1));
+      const uint Slot       = atomicAdd(uCounts[K_BUCKETS], 1u);
+      const uint DeferredAt = 4u * uint(uView.uParams.y) * 5u; // the command windows, then this list
+      if (Slot < uint(uView.uParams.y))
       {
-        // Queue it instead of dropping it: Phase 2 re-tests this list against the pyramid built from
-        // THIS frame, which is the only way a newly revealed instance survives.
-        // ONE shared queue, so ONE shared counter: the bucket travels inside the packed entry. Using the
-        // per-bucket counter here would let bucket 0 and bucket 1 both claim slot 0 of the same list.
-        const uint Bucket     = min(Inst.Meta.z, uint(K_BUCKETS - 1));
-        const uint Slot       = atomicAdd(uCounts[K_BUCKETS], 1u);
-        const uint DeferredAt = 4u * uint(pc.uParams.y) * 5u; // the command windows, then this list
-        if (Slot < uint(pc.uParams.y))
-        {
-          uWords[DeferredAt + Slot] = (gl_GlobalInvocationID.x << 2u) | Bucket;
-        }
-        return;
+        uWords[DeferredAt + Slot] = (Id << 2u) | Bucket;
       }
+      return;
     }
   }
 
@@ -386,12 +498,12 @@ void main()
   // owns a fixed window of the command table and the draw stage knows the stride without any CPU bookkeeping.
   const uint Bucket = min(Inst.Meta.z, uint(K_BUCKETS - 1));
   const uint Slot = atomicAdd(uCounts[Bucket], 1u);
-  if (Slot >= uint(pc.uParams.y))
+  if (Slot >= uint(uView.uParams.y))
   {
     return; // that bucket's window is full: drop instead of overrunning it
   }
 
-  const uint Base = (Bucket * uint(pc.uParams.y) + Slot) * 5u;
+  const uint Base = (Bucket * uint(uView.uParams.y) + Slot) * 5u;
   uWords[Base + 0u] = Range.Range.y; // indexCount
   uWords[Base + 1u] = 1u;            // instanceCount
   uWords[Base + 2u] = Range.Range.x; // firstIndex
@@ -472,25 +584,31 @@ void main()
 }
 )GLSL";
 
-/// @brief The fragment stage: one Lambert term plus the instance tint, sRGB-encoded on write.
+/// @brief The fragment stage's FIXED body: one Lambert term, the instance tint and the material table.
 ///
-/// The colour target is `R8G8B8A8_UNorm` (a `Storage`-free target with no automatic encode), so the
-/// shader writes `pow(colour, 1/2.2)` itself — the same encoding convention the PCG material bakery uses.
-inline constexpr std::string_view KFragmentShader = R"GLSL(#version 450
-
+/// Kept separate from its header because the bindless variant needs `#extension` / `#define` lines that are
+/// ONLY legal AFTER `#version` (glslang rejects a `#version` that is not the first token, and rejects an
+/// `#extension` that follows a non-preprocessor token). `CreatePipelines` assembles
+/// `header + body` per device, so both variants share this one copy of the shading model.
+///
+/// The material table (P2.1a/P2.1b): one 64 B record per registered material, matching
+/// `FGPUDrivenMaterialGpu` byte for byte -- `AlbedoSlot` in particular is a `uint`, never a float component.
+inline constexpr std::string_view KFragmentShaderBody = R"GLSL(
 layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec3 vWorld;
 layout(location = 2) in vec4 vTint;
 layout(location = 3) in vec2 vUV;
 layout(location = 4) flat in uint vMaterial;
 
-// The material table (P2.1a): one 64 B record per registered material.
 struct Material
 {
-  vec4 BaseColor;
-  vec4 Params;    // x = roughness, y = metalness
-  vec4 Emissive;  // rgb = linear emission, a = intensity
-  vec4 Reserved;
+  vec4  BaseColor;
+  vec4  Emissive;   // rgb = linear emission, a = intensity
+  float Roughness;
+  float Metalness;
+  uint  AlbedoSlot; // bindless Set 1 slot, or 0xFFFFFFFFu when the material has no albedo map
+  uint  Flags;
+  vec4  Reserved;
 };
 layout(set = 0, binding = 14) readonly buffer MaterialTable { Material uMaterials[]; };
 
@@ -513,10 +631,36 @@ void main()
   // Per-instance material: the base colour comes from the table, the instance tint still multiplies on top,
   // so a per-object colour never costs another material.
   const Material Mat = uMaterials[vMaterial];
-  const vec3 Linear = Mat.BaseColor.rgb * vTint.rgb * (0.22 + 0.78 * NdotL)
+  vec3 Albedo = vec3(1.0);
+#ifdef GD_BINDLESS_MATERIALS
+  // EXACT unsigned compare: the "no texture" sentinel is 0xFFFFFFFFu, which a float could not carry.
+  if (Mat.AlbedoSlot != 0xFFFFFFFFu)
+  {
+    Albedo = texture(uAlbedo[nonuniformEXT(Mat.AlbedoSlot)], vUV).rgb;
+  }
+#endif
+  const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * (0.22 + 0.78 * NdotL)
                     + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));
 }
+)GLSL";
+
+/// @brief The non-bindless fragment source (Mobile 1.1 / a device without descriptor indexing).
+///
+/// `#version 450` is the FIRST line by construction: the header is a separate literal, so no caller can
+/// prepend anything to it.
+inline constexpr std::string_view KFragmentShaderHeaderPlain = R"GLSL(#version 450
+)GLSL";
+
+/// @brief The Set 1 bindless header: `#version` first, then the extension, then the runtime sampler array.
+///
+/// `GL_EXT_nonuniform_qualifier` is what `ShaderCompiler::UsesDescriptorIndexing` looks for, so this
+/// variant is the one that gets the Vulkan 1.2 target retry (and it is only ever compiled on a device whose
+/// `bBindless` capability is true).
+inline constexpr std::string_view KFragmentShaderHeaderBindless = R"GLSL(#version 450
+#extension GL_EXT_nonuniform_qualifier : enable
+#define GD_BINDLESS_MATERIALS 1
+layout(set = 1, binding = 0) uniform sampler2D uAlbedo[];
 )GLSL";
 
 } // namespace Maho::GPUDriven::Detail

@@ -3630,7 +3630,16 @@ return Actor
 	// When the GPU-Driven plugin has taken the frame, MeshFeature's own pass is deliberately absent:
 	// asserting its presence would contradict the integration (see `MeshFeature::PublishToGPUDriven`).
 	// The env-var hook documented in `MeshFeature` is what switches renderers in a headless run.
-	const bool bPluginOwnsTheFrame = std::getenv("MAHO_GPU_DRIVEN") != nullptr;
+	bool bPluginOwnsTheFrame = false;
+	{
+		char*  EnvValue  = nullptr;
+		size_t EnvLength = 0;
+		if (_dupenv_s(&EnvValue, &EnvLength, "MAHO_GPU_DRIVEN") == 0 && EnvValue != nullptr)
+		{
+			bPluginOwnsTheFrame = true;
+			std::free(EnvValue);
+		}
+	}
 	Checks.Expect(bPluginOwnsTheFrame || bSawMeshPassTiming,
 		"B4: the timings contain MeshFeature.DrawMeshes");
 	Checks.Expect(bSawUiPassTiming, "B4: the timings contain UIFeature.DrawUI");

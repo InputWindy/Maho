@@ -86,10 +86,15 @@ bool FGPUDrivenDrawFeature::InitializeResources(IRenderService& Render, IRHI& RH
 
 void FGPUDrivenDrawFeature::ReleaseResources(IRHI& RHI)
 {
-	// Nothing is owned by the feature itself: the pool, the instance buffers and the pipelines belong to
-	// the module, which releases them in its own `Shutdown` (the renderer unregisters features BEFORE it
-	// tears its caches down, so destroying handles here would free what the module still reports).
-	(void)RHI;
+	// The feature owns no handle of its own, but the module does: the mega pool, the per-slot scene /
+	// delta / count / cull-view buffers, the mesh range and material tables and every HZB texture. The
+	// renderer calls this BEFORE `RHI::Shutdown`, while the module's own `Shutdown` runs AFTER the device
+	// is gone -- so releasing only there left every one of those handles alive when the RHI's reclaimer
+	// ran (`Shutdown reclaimed N leaked GPU resource handle(s)`).
+	//
+	// `ReleaseGpuResources` is idempotent (it clears each handle as it destroys it), so the later
+	// module-level call is a no-op, and it deliberately does NOT destroy the renderer-cached PSOs.
+	Owner.ReleaseGpuResources(RHI);
 }
 
 void FGPUDrivenDrawFeature::SetupPasses(IRDGBuilder& RDG, const FFrameAdvance& Adv)
@@ -303,6 +308,8 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 	RHI    = &InRHI;
 
 	bIndirectSupported = InRHI.GetCapabilities().bMultiDrawIndirect;
+	// P2.1b: the Set 1 bindless albedo table only exists where descriptor indexing does (HighEnd / Desktop).
+	bBindlessMaterials = InRHI.GetCapabilities().bBindless;
 
 	// The all-far fallback the cull binds when no occluder is armed: the layout ALWAYS declares the sampled
 	// slot, and an unbound descriptor is a validation error even when the shader skips the fetch.
@@ -495,9 +502,9 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	{
 		for (FRHIBufferHandle& Buffer : ViewBuffers)
 		{
-			if (Buffer.IsValid() && RHI != nullptr)
+			if (Buffer.IsValid())
 			{
-				RHI->DestroyBuffer(Buffer);
+				InRHI.DestroyBuffer(Buffer);
 			}
 			Buffer = {};
 		}
@@ -569,7 +576,38 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	VertexCapacity = 0;
 	IndexCapacity  = 0;
 	SlotCount      = 0;
+	DeltaCapacityBytes = 0;
 	bResourcesReady = false;
+
+	// The CPU-side bookkeeping has to go with the handles, otherwise a hot reload / a second `Initialize`
+	// starts with a table that claims work the (destroyed) buffers never did:
+	//   * `SlotSequence[slot] != 0` would tell the scatter "this slot's resident scene is already at that
+	//     sequence", so the fresh scene buffer would never be filled;
+	//   * a surviving `BatchLog` entry would be replayed into a scene whose previous batches are gone;
+	//   * a stale `ViewCount` would import render targets for views nobody published since;
+	//   * `RangeLive` / the allocators would hand out windows of a pool that no longer exists.
+	BatchLog.clear();
+	DeltaScratch.clear();
+	ScatterUpload.clear();
+	SceneSequence       = 0;
+	SlotSequence        = {};
+	PendingUpdates.clear();
+	bFullRebuildPending = false;
+	RangeLive.clear();
+	RangeVertexCount.clear();
+	VertexAllocator.Reset();
+	IndexAllocator.Reset();
+	LastStats        = FGPUDrivenFrameStats{};
+	ViewCount        = 0;
+	for (FGPUDrivenViewState& View : Views)
+	{
+		View = FGPUDrivenViewState{};
+	}
+	LastCullSlot       = 0;
+	bPassesRecorded    = false;
+	bBindlessMaterials = false;
+	FrameCommandBuffer = {};
+	HzbParity          = 0;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -600,6 +638,9 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	FRHIBufferHandle NewUV{};
 	FRHIBufferHandle NewIndex{};
 
+	// ONE descriptor per stream: reusing the position descriptor for the normal stream is how the pool used
+	// to allocate 8 B per normal (the QUANTIZED normal is 4 B), i.e. exactly twice the video memory it
+	// needs and a stride that disagrees with the vertex attribute the pipeline declares.
 	{
 		FRHIBufferDesc Desc{};
 		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FGPUDrivenQuantizedPosition);
@@ -607,12 +648,18 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 			| ERHIBufferUsage::Storage;
 		Desc.DebugName = "GPUDriven.PoolPosition";
 		NewPosition = RHI->CreateBuffer(Desc);
+	}
+	{
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FGPUDrivenQuantizedNormal);
+		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
+			| ERHIBufferUsage::Storage;
 		Desc.DebugName = "GPUDriven.PoolNormal";
 		NewNormal = RHI->CreateBuffer(Desc);
 	}
 	{
 		FRHIBufferDesc Desc{};
-		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FGPUDrivenQuantizedNormal);
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(std::uint32_t);
 		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
 			| ERHIBufferUsage::Storage;
 		Desc.DebugName = "GPUDriven.PoolUV0";
@@ -971,18 +1018,48 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 	}
 
 	FGPUDrivenMaterialGpu Record{};
-	Record.BaseColor = Desc.BaseColor;
-	Record.Params    = FVec4{ Desc.Roughness, Desc.Metalness, 0.0f, 0.0f };
-	Record.Emissive  = Desc.Emissive;
+	Record.BaseColor  = Desc.BaseColor;
+	Record.Emissive   = Desc.Emissive;
+	Record.Roughness  = Desc.Roughness;
+	Record.Metalness  = Desc.Metalness;
+	Record.AlbedoSlot = KInvalidBindlessIndex;
+	Record.Flags      = 0;
+
+	// P2.1b: the albedo goes into the Set 1 bindless table and the MATERIAL keeps the exact `uint32` slot.
+	// A device without descriptor indexing (Mobile 1.1) simply has no table: the material keeps its
+	// `BaseColor` and carries the sentinel, which the fragment stage tests before sampling.
+	std::uint32_t BindlessSlot = KInvalidBindlessIndex;
+	if (bBindlessMaterials && Desc.Albedo.IsValid() && RHI != nullptr)
+	{
+		BindlessSlot = RHI->RegisterBindlessTexture(Desc.Albedo, Desc.Sampler);
+		if (BindlessSlot == KInvalidBindlessIndex)
+		{
+			MAHO_LOG_WARN("GPUDriven", "material '{}' could not claim a bindless albedo slot", Desc.DebugName);
+		}
+	}
+	Record.AlbedoSlot = BindlessSlot;
+
+	// A recycled slot must NOT inherit the previous material's bindless ownership: release it first, or the
+	// table leaks one slot per register/unregister cycle.
+	const std::uint32_t ReleasedSlot = (Slot < MaterialBindlessSlots.size())
+		? MaterialBindlessSlots[Slot]
+		: KInvalidBindlessIndex;
+	if (ReleasedSlot != KInvalidBindlessIndex && RHI != nullptr)
+	{
+		RHI->UnregisterBindlessTexture(ReleasedSlot);
+	}
+
 	if (Slot < MaterialRecords.size())
 	{
-		MaterialRecords[Slot] = Record;
-		MaterialLive[Slot]    = true;
+		MaterialRecords[Slot]       = Record;
+		MaterialLive[Slot]          = true;
+		MaterialBindlessSlots[Slot] = BindlessSlot;
 	}
 	else
 	{
 		MaterialRecords.push_back(Record);
 		MaterialLive.push_back(true);
+		MaterialBindlessSlots.push_back(BindlessSlot);
 	}
 	if (!UploadMaterials())
 	{
@@ -993,10 +1070,33 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 
 void FGPUDrivenModule::UnregisterMaterial(std::uint32_t MaterialId)
 {
-	if (MaterialId < MaterialLive.size())
+	if (MaterialId >= MaterialLive.size())
 	{
-		MaterialLive[MaterialId] = false;
+		return;
 	}
+	MaterialLive[MaterialId] = false;
+
+	// Zero leak: the bindless slot this material owns goes back to the RHI table, and the record keeps the
+	// sentinel so a GPU row that still names this (now dead) id samples nothing instead of another
+	// material's texture.
+	if (MaterialId < MaterialBindlessSlots.size())
+	{
+		if (MaterialBindlessSlots[MaterialId] != KInvalidBindlessIndex && RHI != nullptr)
+		{
+			RHI->UnregisterBindlessTexture(MaterialBindlessSlots[MaterialId]);
+		}
+		MaterialBindlessSlots[MaterialId] = KInvalidBindlessIndex;
+	}
+	if (MaterialId < MaterialRecords.size())
+	{
+		MaterialRecords[MaterialId].AlbedoSlot = KInvalidBindlessIndex;
+		(void)UploadMaterials();
+	}
+}
+
+bool FGPUDrivenModule::IsBindlessMaterialsSupported() const noexcept
+{
+	return bBindlessMaterials;
 }
 
 // ---- HZB probe (P3.1) ---------------------------------------------------------------------
@@ -1132,14 +1232,15 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 	return true;
 }
 
-void FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
-	FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
-	FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
-	FRHIExtent2D Extent, bool bClear, std::string_view Name)
+FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color,
+	FRDGTextureHandle Depth, FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph,
+	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Dependency,
+	const FGPUDrivenDrawPush& DrawPush, const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent,
+	bool bClear, std::string_view Name)
 {
-	(void)Rdg.AddPass(Name,
-		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, Extent, bClear](
-			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+	return Rdg.AddPass(Name,
+		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, ViewBlock,
+			Extent, bClear](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
 			if (Dependency.IsValid())
 			{
@@ -1152,8 +1253,8 @@ void FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FR
 			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
-			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, Extent, bClear](
-					   const FRDGPassContext& Context)
+			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, ViewBlock,
+					   Extent, bClear](const FRDGPassContext& Context)
 			{
 				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
 				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
@@ -1208,6 +1309,66 @@ void FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FR
 						List.DrawIndexedIndirectCount(CommandBuffer, BucketWindowBytes * Bucket,
 							CountBuffer, static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket,
 							MaxInstances, KBucketStride);
+					}
+				}
+				else
+				{
+					// MOBILE (Vulkan 1.1) CPU fallback (P2.3).
+					//
+					// Both indirect entry points are documented no-ops on that tier, so nothing the cull
+					// kernel wrote is ever executed: the plugin has to submit the visible set itself. The
+					// predicate is the SAME one `KCullShader` evaluates -- the six published planes against
+					// the world bound sphere -- and `DrawIndexed`'s `FirstInstance` becomes
+					// `gl_InstanceIndex`, so the vertex stage still reads `uInstances[InstanceIndex]` and
+					// the material/tint lookup is unchanged.
+					//
+					// No extra buffer is allocated: the loop walks the CPU mirror (`InstanceTable`) and the
+					// range table, both of which the plugin already keeps resident.
+					std::uint32_t VisibleCount  = 0;
+					std::uint32_t DrawCallCount = 0;
+					for (std::size_t Index = 0; Index < InstanceTable.size(); ++Index)
+					{
+						const FGPUDrivenInstanceGpu& Instance = InstanceTable[Index];
+						if (Instance.MeshRange >= Ranges.size())
+						{
+							continue; // a stale / dead range is never drawn
+						}
+						const FGPUDrivenMeshRangeGpu& Range = Ranges[Instance.MeshRange];
+						if (Range.IndexCount == 0u)
+						{
+							continue;
+						}
+						const float Radius = Instance.Bounds.W;
+						if (Radius > 0.0f)
+						{
+							bool bOutside = false;
+							for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
+							{
+								const FVec4& P = ViewBlock.Planes[Plane];
+								if (P.X * Instance.Bounds.X + P.Y * Instance.Bounds.Y
+										+ P.Z * Instance.Bounds.Z + P.W < -Radius)
+								{
+									bOutside = true;
+									break;
+								}
+							}
+							if (bOutside)
+							{
+								continue;
+							}
+						}
+						List.DrawIndexed(Range.IndexCount, 1u, Range.FirstIndex,
+							static_cast<std::int32_t>(Range.VertexBase),
+							static_cast<std::uint32_t>(Index));
+						++VisibleCount;
+						++DrawCallCount;
+					}
+					// Reported only for a single-view frame: two views record in PARALLEL, and the second
+					// writer would make the counter meaningless instead of merely stale.
+					if (ViewCount <= 1u)
+					{
+						LastStats.Visible   = VisibleCount;
+						LastStats.DrawCalls = DrawCallCount;
 					}
 				}
 				List.EndRendering();
@@ -1270,9 +1431,9 @@ bool FGPUDrivenModule::EnsureHzbPipelines()
 		}
 		FRHIComputePipelineDesc Desc{};
 		Desc.ComputeSpirv               = Phase2Spirv;
-		Desc.PushConstantBytes          = 16u;
+		Desc.PushConstantBytes          = 0; // the frame's scalars ride in `FGPUDrivenCullView::Params`
 		Desc.UniformBindingCount        = 1;
-		Desc.SampledTextureBindingCount = 1;
+		Desc.SampledTextureBindingCount = 2; // slot 0 = previous pyramid, slot 1 = this frame's
 		Desc.StorageBufferBindingCount  = 4;
 		Desc.DebugName                  = "GPUDriven.Phase2Cull";
 		Phase2Pipeline = Render->GetOrCreateComputePipeline(Desc);
@@ -1438,8 +1599,12 @@ bool FGPUDrivenModule::GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& Out
 
 void FGPUDrivenModule::SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled)
 {
-	HzbOccluder        = HzbTexture;
-	bOcclusionEnabled  = bEnabled;
+	HzbOccluder       = HzbTexture;
+	bOcclusionEnabled = bEnabled;
+	// The third state is what makes the two modes distinguishable, and forgetting it is why this switch
+	// used to be dead: an EXPLICIT occluder (a unit test's fixed pyramid, a baked static HZB) means "run
+	// Phase 1 only", while an EMPTY handle plus `bEnabled` means "run the full frame-internal chain".
+	bOccluderExplicit = bEnabled && HzbTexture.IsValid();
 }
 
 std::size_t FGPUDrivenModule::GetMaterialCount() const noexcept
@@ -1799,7 +1964,7 @@ bool FGPUDrivenModule::CreatePipelines()
 	}
 	FRHIComputePipelineDesc CullDesc{};
 	CullDesc.ComputeSpirv             = CullSpirv;
-	CullDesc.PushConstantBytes        = KCullPushBytes;
+	CullDesc.PushConstantBytes        = 0; // the frame's scalars ride in `FGPUDrivenCullView::Params`
 	CullDesc.UniformBindingCount      = 1; // binding 0 = FGPUDrivenCullView
 	CullDesc.SampledTextureBindingCount = 1; // binding 4 = the HZB occluder
 	CullDesc.StorageBufferBindingCount = KGPUDrivenStorageBufferCount;
@@ -1811,9 +1976,18 @@ bool FGPUDrivenModule::CreatePipelines()
 		return false;
 	}
 
+	// The fragment stage is assembled from a header + the shared body: the bindless variant needs
+	// `#extension` / a sampler array, and `#version 450` MUST stay the first token of the source. Building
+	// the header as its own literal is what makes that a structural guarantee instead of a convention.
+	std::string FragmentSource;
+	FragmentSource.reserve(Detail::KFragmentShaderHeaderBindless.size()
+		+ Detail::KFragmentShaderBody.size());
+	FragmentSource.append(bBindlessMaterials ? Detail::KFragmentShaderHeaderBindless
+											 : Detail::KFragmentShaderHeaderPlain);
+	FragmentSource.append(Detail::KFragmentShaderBody);
+
 	if (!Render->CompileGlslStageToSpirv(Detail::KVertexShader, EShaderStageType::Vertex, VertexSpirv)
-		|| !Render->CompileGlslStageToSpirv(Detail::KFragmentShader, EShaderStageType::Fragment,
-			FragmentSpirv))
+		|| !Render->CompileGlslStageToSpirv(FragmentSource, EShaderStageType::Fragment, FragmentSpirv))
 	{
 		MAHO_LOG_ERROR("GPUDriven", "the draw stages failed to compile");
 		return false;
@@ -1879,6 +2053,9 @@ bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat Dep
 	// binding 12 = instance table, binding 13 = mesh ranges (the quantized position decode needs `Min` /
 	// `Extent` per range, which only the range table carries).
 	Desc.StorageBufferBindingCount = 3; // 12 = instances, 13 = ranges, 14 = materials
+	// P2.1b: the albedo table is the GLOBAL Set 1 bindless set, so the material record only carries an
+	// index into it. A device without descriptor indexing keeps the plain variant (no set 1 at all).
+	Desc.bUseBindlessSet1        = bBindlessMaterials;
 	Desc.bDepthTest              = (DepthFormat != ERHIFormat::Unknown);
 	Desc.bDepthWrite             = (DepthFormat != ERHIFormat::Unknown);
 	Desc.DepthCompareOp          = ERHICompareOp::Less;
@@ -1915,6 +2092,19 @@ void FGPUDrivenModule::ReleasePipelineResources()
 	{
 		RHI->DestroyBuffer(MaterialBuffer);
 	}
+	// P2.1b: every bindless albedo slot this module claimed goes back to the RHI table BEFORE the buffer
+	// dies, so a shutdown leaves the Set 1 table exactly as it was found (no leaked descriptor slot).
+	if (RHI != nullptr)
+	{
+		for (const std::uint32_t BindlessSlot : MaterialBindlessSlots)
+		{
+			if (BindlessSlot != KInvalidBindlessIndex)
+			{
+				RHI->UnregisterBindlessTexture(BindlessSlot);
+			}
+		}
+	}
+	MaterialBindlessSlots.clear();
 	MaterialBuffer         = {};
 	MaterialBufferCapacity = 0;
 	MaterialRecords.clear();
@@ -1924,6 +2114,10 @@ void FGPUDrivenModule::ReleasePipelineResources()
 	ScatterPipeline  = {};
 	DrawPipeline     = {};
 	MeshRangeBuffer  = {};
+	// The byte count is a lie once the buffer is gone: `UploadMeshRanges` re-creates the buffer when the
+	// handle is invalid, but a stale capacity would make a later "does it fit?" test compare against a
+	// destroyed allocation.
+	MeshRangeCapacityBytes = 0;
 	bPipelinesReady  = false;
 	DrawColorFormat  = ERHIFormat::Unknown;
 	DrawDepthFormat  = ERHIFormat::Unknown;
@@ -2077,6 +2271,27 @@ bool FGPUDrivenModule::HasHook(EGPUDrivenStageType Stage) const noexcept
 // Frame hook: upload -> cull -> one MDI draw
 // ----------------------------------------------------------------------------------------------
 
+void FGPUDrivenModule::RecordStageHooks(IRDGBuilder& RDG, EGPUDrivenStageType Stage,
+	const FGPUDrivenFramePayload& Payload)
+{
+	const auto StageIndex = static_cast<std::size_t>(Stage);
+	if (StageIndex >= KGPUDrivenStageCount || Hooks.Counts[StageIndex] == 0u)
+	{
+		return;
+	}
+	// Iterate by INDEX and re-check the count: a hook is allowed to unregister itself (or a peer) from
+	// inside `OnStageRecord`, and the table must not be walked past its live prefix when it does.
+	for (std::size_t Slot = 0; Slot < Hooks.Counts[StageIndex] && Slot < KGPUDrivenMaxHooksPerStage; ++Slot)
+	{
+		IGPUDrivenStageHook* const Hook = Hooks.Slots[StageIndex][Slot];
+		if (Hook == nullptr)
+		{
+			continue;
+		}
+		Hook->OnStageRecord(RDG, Payload);
+	}
+}
+
 void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv)
 {
 	++FrameCounter;
@@ -2091,6 +2306,22 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	const std::size_t Slot = (std::min)(static_cast<std::size_t>(Adv.Slot),
 		(SlotCount > 0) ? (SlotCount - 1u) : 0u);
 	LastCullSlot = Slot;
+
+	// The stage payload: ONE value that each stage fills a little more and hands to `RecordStageHooks`.
+	//
+	// The RDG transients (`Commands`, `VisibleList`, `Buckets`) are frame-local and have no RHI handle at
+	// setup time, so they stay `{}` here; the handles a hook can actually use are the plugin-owned buffers
+	// (`Instances` = this slot's resident scene, `MeshRanges`, `VisibleCount` = this view's counters).
+	FGPUDrivenFramePayload Payload{};
+	Payload.Slot           = Slot;
+	Payload.Frame          = Adv.Frame;
+	Payload.InstanceCount  = static_cast<std::uint32_t>(InstanceTable.size());
+	Payload.MeshRangeCount = static_cast<std::uint32_t>(Ranges.size());
+	Payload.Instances      = SceneBuffers[Slot];
+	Payload.MeshRanges     = MeshRangeBuffer;
+
+	// ---- Gather: this frame's instances and ranges are published; hooks may inspect them ----
+	RecordStageHooks(RDG, EGPUDrivenStageType::Gather, Payload);
 
 	// ONE resident scene feeds EVERY view: a shadow cascade and the main camera cull the same instance
 	// table, which is the point of a multi-view pipeline (no per-view duplicate upload).
@@ -2211,6 +2442,11 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		"GPUDriven.Cull.1", "GPUDriven.Cull.2", "GPUDriven.Cull.3" };
 	static constexpr const char* KDrawNames[KGPUDrivenMaxViews] = { "GPUDriven.Draw.0",
 		"GPUDriven.Draw.1", "GPUDriven.Draw.2", "GPUDriven.Draw.3" };
+	static constexpr const char* KDraw2Names[KGPUDrivenMaxViews] = { "GPUDriven.Draw2.0",
+		"GPUDriven.Draw2.1", "GPUDriven.Draw2.2", "GPUDriven.Draw2.3" };
+
+	// ---- Prepare: the dirty uploads and the scatter have been recorded ----
+	RecordStageHooks(RDG, EGPUDrivenStageType::Prepare, Payload);
 
 	for (std::uint32_t ViewIndex = 0; ViewIndex < ViewCount; ++ViewIndex)
 	{
@@ -2221,21 +2457,33 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 		const FRDGTextureHandle Color0 = RDG.ImportRenderTarget(View.ColorTargetName);
 		const FRHIExtent2D ViewExtent = RDG.GetTextureExtent(Color0);
-		const bool bChainReady = bOcclusionEnabled
-			&& EnsureHzbChain(ViewExtent.Width, ViewExtent.Height);
+
+		// The HZB chain is a VIEW-0 structure: `AddOcclusionChainAndPhase2` only builds it when
+		// `ViewIndex == 0`. Doing the parity flip and the auto-arm per view therefore (a) flipped the parity
+		// twice per frame whenever two views were active -- i.e. not at all -- and (b) let view 1 cull its
+		// instances against the pyramid VIEW 0 had just built: a different camera, a different depth buffer,
+		// a different extent. That is a cross-view mis-cull, not an optimisation.
 		// Build into THIS frame's parity, sample the OTHER one: with `FramesInFlight == 1` the ring slot is
 		// always the same, so the parity is what keeps the read and the write on different textures.
-		const std::size_t ChainParity  = HzbParity;
-		const std::size_t SampleParity = 1u - ChainParity;
-		if (bChainReady && !bOccluderExplicit && HzbParityBuilt[SampleParity]
-			&& HzbChain[SampleParity][1].IsValid())
+		const std::size_t ChainParity = HzbParity;
+		bool bViewChainReady = false;
+		if (ViewIndex == 0u)
 		{
-			HzbOccluder = HzbChain[SampleParity][1];
+			bViewChainReady = bOcclusionEnabled && EnsureHzbChain(ViewExtent.Width, ViewExtent.Height);
+			const std::size_t SampleParity = 1u - ChainParity;
+			if (bViewChainReady && !bOccluderExplicit && HzbParityBuilt[SampleParity]
+				&& HzbChain[SampleParity][1].IsValid())
+			{
+				HzbOccluder = HzbChain[SampleParity][1];
+			}
+			if (HzbChainWidth != 0u)
+			{
+				HzbParity = 1u - HzbParity;
+			}
 		}
-		if (HzbChainWidth != 0u)
-		{
-			HzbParity = 1u - HzbParity;
-		}
+		// Only view 0 may sample an occluder. Every other view culls with the test explicitly DISARMED
+		// (`Params.w == 0`, no occluder graph), which is what the cull kernel reads as "frustum only".
+		const bool bViewOcclusion = (ViewIndex == 0u) && bOcclusionEnabled && HzbOccluder.IsValid();
 
 		const FRDGTextureHandle Color = RDG.ImportRenderTarget(View.ColorTargetName);
 		const FRDGTextureHandle Depth = RDG.ImportRenderTarget(View.DepthTargetName);
@@ -2282,11 +2530,14 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		FGPUDrivenCullPush CullPush{};
 		CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),
 			static_cast<float>(MaxInstances), static_cast<float>(Ranges.size()),
-			(bOcclusionEnabled && HzbOccluder.IsValid()) ? 1.0f : 0.0f };
+			bViewOcclusion ? 1.0f : 0.0f };
+		// ONE source of truth for the frame's scalars: the view block both kernels already read. The push
+		// block is kept in the descriptor for diagnostics but the kernels read `uView.uParams`.
+		ViewBlock.Params = CullPush.Params;
 		const std::uint32_t Groups = static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
 
 		FRDGTextureHandle OccluderGraph{};
-		if (bChainReady && !bOccluderExplicit && HzbOccluder.IsValid())
+		if (bViewOcclusion)
 		{
 			FRHITextureDesc OccluderDesc{};
 			OccluderDesc.Width     = (std::max)(1u, ViewExtent.Width >> 1);
@@ -2294,8 +2545,17 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			OccluderDesc.MipLevels = 1;
 			OccluderDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
 			OccluderDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+			// The entry layout is the SAME in both modes, and it is `ShaderRead` because that is what the
+			// previous frame really left behind:
+			//   * an EXPLICIT occluder was handed in by a caller and `UploadTexture` left it `ShaderRead`;
+			//   * the frame-internal chain's LAST use of level 1 is the Phase-2 SAMPLED re-test, so that
+			//     level also ends a frame in `ShaderRead`.
+			// Declaring `StorageWrite` here (the level's WRITE state earlier in the chain) asked the RDG for
+			// a `StorageWrite -> ShaderRead` transition on an image that was already `ShaderRead`, and the
+			// mismatched old layout is what validation rejected.
+			const ERHITextureState InitialState = ERHITextureState::ShaderRead;
 			OccluderGraph = RDG.ImportExternalTexture("GPUDriven.Occluder", HzbOccluder, OccluderDesc,
-				ERHITextureState::Undefined);
+				InitialState);
 		}
 
 		const FTaskHandle CullTask = RDG.AddPass(KCullNames[ViewIndex],
@@ -2348,7 +2608,6 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.BindStorageBuffer(1, RangeBuffer);
 					List.BindStorageBuffer(2, CommandBuffer);
 					List.BindStorageBuffer(3, CountBuffer);
-					List.PushComputeConstants(CullPipeline, 0, KCullPushBytes, &CullPush);
 					List.Dispatch(Groups, 1, 1);
 				};
 			});
@@ -2359,28 +2618,76 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		DrawPush.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
 
 		const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
-		AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask, DrawPush,
-			Extent, true, KDrawNames[ViewIndex]);
-		AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
-			DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity, bChainReady, "GPUDriven.Draw2");
+
+		// ---- Cull / Classify / Args: the traversal ran, the visible set is bucketed, the indirect
+		// arguments are the pass's own write. The three stages see progressively more of the payload. ----
+		Payload.VisibleCount = CountBuffers[ViewIndex][Slot];
+		Payload.BucketCount  = KGPUDrivenBucketCount;
+		RecordStageHooks(RDG, EGPUDrivenStageType::Cull, Payload);
+		RecordStageHooks(RDG, EGPUDrivenStageType::Classify, Payload);
+		RecordStageHooks(RDG, EGPUDrivenStageType::Args, Payload);
+
+		// Phase 2 re-derives the deferred set from BOTH pyramids, so it needs the one Phase 1 sampled. When the
+		// occlusion test was disarmed (or no pyramid exists yet) it binds the all-far fallback instead: the
+		// layout always declares the slot, and an unbound descriptor is a validation error.
+		FRDGTextureHandle PreviousHzbGraph = OccluderGraph;
+		if (!PreviousHzbGraph.IsValid())
+		{
+			FRHITextureDesc FallbackDesc{};
+			FallbackDesc.Width     = 1;
+			FallbackDesc.Height    = 1;
+			FallbackDesc.MipLevels = 1;
+			FallbackDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+			FallbackDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+			PreviousHzbGraph = RDG.ImportExternalTexture("GPUDriven.HzbFallback", HzbFallback, FallbackDesc,
+				ERHITextureState::ShaderRead);
+		}
+
+		const FTaskHandle Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands,
+			Count, CullTask, DrawPush, ViewBlock, Extent, true, KDrawNames[ViewIndex]);
+
+		// ---- Draw: the consumer's shading hook, after the engine's minimal draw is recorded ----
+		RecordStageHooks(RDG, EGPUDrivenStageType::Draw, Payload);
+
+		// The two-phase loop is the INTERNAL auto-arm mode ONLY, and it belongs to view 0 alone: the chain,
+		// the parity and the pyramid are one per frame, built from view 0's depth. An explicitly armed
+		// occluder (a unit test's fixed pyramid, a baked static HZB) must keep Phase 1 semantics pure:
+		// running the frame-internal chain there would re-test the same instances against this frame's
+		// (empty) depth and silently recover exactly what the caller wanted rejected.
+		if (ViewIndex == 0u && !bOccluderExplicit)
+		{
+			(void)AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
+				Draw1Task, PreviousHzbGraph, DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity,
+				bViewChainReady, KDraw2Names[ViewIndex]);
+		}
 	}
 
 	bPassesRecorded     = true;
 	LastStats.Scattered = static_cast<std::uint32_t>(ScatterCount);
 	// ONE multi-draw per bucket per view: the CPU submission count is a CONSTANT, never a function of the
 	// instance or material count (the G2 "submission is O(1)" gate).
-	LastStats.DrawCalls = static_cast<std::uint32_t>(ViewCount) * KGPUDrivenBucketCount;
+	if (bIndirectSupported)
+	{
+		LastStats.DrawCalls = static_cast<std::uint32_t>(ViewCount) * KGPUDrivenBucketCount;
+	}
+
+	// ---- Post: the frame's statistics are final; the only stage allowed to touch the CPU (delayed) ----
+	Payload.VisibleCount = CountBuffers[0][Slot];
+	RecordStageHooks(RDG, EGPUDrivenStageType::Post, Payload);
 }
 
-void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color,
+bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureHandle Color,
 	FRDGTextureHandle Depth, FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph,
-	FRDGBufferHandle Commands, FRDGBufferHandle Count, const FGPUDrivenDrawPush& DrawPush,
+	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Draw1Task,
+	FRDGTextureHandle PreviousHzbGraph, const FGPUDrivenDrawPush& DrawPush,
 	FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex,
 	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName)
 {
-	if (!bChainReady || ViewIndex != 0u || !HzbChain[ChainParity][1].IsValid() || RHI == nullptr)
+	if (!bChainReady || ViewIndex != 0u || !HzbChain[ChainParity][1].IsValid() || RHI == nullptr
+		|| !DepthToColorPipeline.IsValid() || !HzbPipeline.IsValid() || !Phase2Pipeline.IsValid()
+		|| !PreviousHzbGraph.IsValid())
 	{
-		return;
+		return false;
 	}
 
 	const std::uint32_t ExtentW = Extent.Width;
@@ -2405,9 +2712,17 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 		{
 			HzbParityBuilt[ChainParity] = true;
 			const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
-			(void)RDG.AddPass("GPUDriven.DepthToColor",
-				[this, Depth, Mirror0, Params, ExtentW, ExtentH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			LastChainTask = RDG.AddPass("GPUDriven.DepthToColor",
+				[this, Depth, Mirror0, Params, ExtentW, ExtentH, Draw1Task](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 				{
+					// The depth mirror must observe the FIRST draw. Without this edge the conversion is free
+					// to run before that draw wrote the depth it converts, the pyramid is then built from the
+					// previous frame's clear, and Phase 2 "recovers" nothing -- which is exactly the symptom
+					// (`visible=0, deferred=1`) the two-phase loop was stuck on.
+					if (Draw1Task.IsValid())
+					{
+						Pass.GetTaskBuilder().DependsOn(Draw1Task);
+					}
 					Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
 					Pass.WriteTexture(Mirror0, ERHITextureState::StorageWrite);
 					return [this, Depth, Mirror0, Params, ExtentW, ExtentH](const FRDGPassContext& Context)
@@ -2427,6 +2742,13 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 
 			// The Phase-2 re-test reads level 1 of THIS frame's chain, through the SAME graph handle the
 			// build pass produced (a second import of one texture is a second state machine on it).
+			//
+			// The chain is a real DEPENDENCY CHAIN, not four independent passes: each level reads the
+			// graph handle the level before it WROTE and hangs off that level's task. Importing each source
+			// again under a fresh name (the old shape) gave the RDG a second state machine per texture, so
+			// nothing ordered level N after level N-1 and the pyramid was read while it was still empty.
+			FRDGTextureHandle PreviousLevel = Mirror0;
+			FTaskHandle       PreviousTask  = LastChainTask;
 			for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
 			{
 				FRHITextureDesc LevelDesc{};
@@ -2446,9 +2768,7 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				{
 					Level1Graph = Destination;
 				}
-				const FRDGTextureHandle Source = (Level == 1u)
-					? Mirror0 : RDG.ImportExternalTexture("GPUDriven.HzbChain",
-						HzbChain[ChainParity][Level - 1u], LevelDesc, ERHITextureState::Undefined);
+				const FRDGTextureHandle Source = PreviousLevel;
 				const std::uint32_t LevelParams[4] = { LevelDesc.Width, LevelDesc.Height,
 					(Level == 1u) ? ExtentW : (std::max)(1u, ExtentW >> (Level - 1u)),
 					(Level == 1u) ? ExtentH : (std::max)(1u, ExtentH >> (Level - 1u)) };
@@ -2456,9 +2776,14 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				{
 					break;
 				}
+				const FTaskHandle SourceTask = PreviousTask;
 				LastChainTask = RDG.AddPass("GPUDriven.HzbBuild",
-					[this, Source, Destination, LevelParams](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					[this, Source, Destination, LevelParams, SourceTask](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
+						if (SourceTask.IsValid())
+						{
+							Pass.GetTaskBuilder().DependsOn(SourceTask);
+						}
 						Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
 						Pass.WriteTexture(Destination, ERHITextureState::StorageWrite);
 						return [this, Source, Destination, LevelParams](const FRDGPassContext& Context)
@@ -2475,6 +2800,8 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 							List.Dispatch((LevelParams[0] + 7u) / 8u, (LevelParams[1] + 7u) / 8u, 1u);
 						};
 					});
+				PreviousLevel = Destination;
+				PreviousTask  = LastChainTask;
 			}
 		}
 	// ---- Phase 2: re-test the deferred queue against the pyramid we just built, then draw again ----
@@ -2485,30 +2812,37 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	// the accepted set (idempotent) plus these recoveries.
 	if (!Phase2Pipeline.IsValid())
 	{
-		return;
+		return false;
 	}
 	// Reuse the handle the build pass produced. Importing the SAME texture again under another name gives
 	// the RDG a second state machine on one image -- the level still holds `StorageWrite` state, the second
 	// import claims `Undefined`, and the re-test reads stale contents (or is never ordered after the build).
-	if (!Level1Graph.IsValid())
+	if (!Level1Graph.IsValid() || !LastChainTask.IsValid())
 	{
-		return;
+		return false;
 	}
 	const FRDGTextureHandle CurrentHzb = Level1Graph;
 
-	const std::uint32_t Phase2Params[4] = { static_cast<std::uint32_t>(InstanceTable.size()),
-		static_cast<std::uint32_t>(MaxInstances), static_cast<std::uint32_t>(Ranges.size()), 0u };
+	const std::uint32_t Phase2Groups =
+		static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
 	const FTaskHandle Phase2Task = RDG.AddPass("GPUDriven.Phase2Cull",
-		[this, Scene, MeshRangesGraph, Commands, Count, Phase2Params, CurrentHzb, ViewBlock, ViewIndex,
-			Slot](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		[this, Scene, MeshRangesGraph, Commands, Count, Phase2Groups, CurrentHzb, PreviousHzbGraph,
+			ViewIndex, Slot, LastChainTask](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
+			// The re-test MUST run after the whole pyramid chain: it samples the level that chain wrote.
+			Pass.GetTaskBuilder().DependsOn(LastChainTask);
 			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			// The kernel only APPENDS recovered commands and bumps the per-bucket counters: it never reads
+			// the Phase-1 queue, which is what keeps it independent of the cull's command buffer.
 			Pass.ReadBuffer(Commands, ERHIBufferState::StorageReadWrite);
+			Pass.WriteBuffer(Commands, ERHIBufferState::StorageReadWrite);
+			Pass.ReadBuffer(Count, ERHIBufferState::StorageReadWrite);
 			Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
 			Pass.ReadTexture(CurrentHzb, ERHITextureState::ShaderRead);
-			return [this, Scene, MeshRangesGraph, Commands, Count, Phase2Params, CurrentHzb, ViewBlock,
-					   ViewIndex, Slot](const FRDGPassContext& Context)
+			Pass.ReadTexture(PreviousHzbGraph, ERHITextureState::ShaderRead);
+			return [this, Scene, MeshRangesGraph, Commands, Count, Phase2Groups, CurrentHzb,
+					   PreviousHzbGraph, ViewIndex, Slot](const FRDGPassContext& Context)
 			{
 				IRHICommandList& List = Context.CommandList;
 				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
@@ -2520,28 +2854,28 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				{
 					return;
 				}
-				// Same view block the cull used: the re-test must agree with Phase 1 on the frustum, the
-				// projection and the eye position, or it would "recover" instances the frustum rejects.
-				if (CullViewBuffers[ViewIndex][Slot].IsValid() && RHI != nullptr)
-				{
-					(void)RHI->UploadBuffer(CullViewBuffers[ViewIndex][Slot],
-						std::as_bytes(std::span<const FGPUDrivenCullView>(&ViewBlock, 1)));
-				}
+				// The view block is NOT re-uploaded here. The Phase-1 cull of THIS frame already wrote this
+				// `CullViewBuffers[view][slot]` from the same `ViewBlock`, and pass bodies of several views
+				// record in PARALLEL: a second upload would race with the other view's cull and could hand
+				// the re-test a different frustum than the one that produced the deferred set.
 				List.BindComputePipeline(Phase2Pipeline);
 				List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
-				List.BindSampledTexture(0, Context.GetRHITexture(CurrentHzb),
+				// Sampled Set 0 slot 0 = the pyramid Phase 1 used, slot 1 = the one this frame built.
+				List.BindSampledTexture(0, Context.GetRHITexture(PreviousHzbGraph),
+					ERHISamplerType::NearestClamp);
+				List.BindSampledTexture(1, Context.GetRHITexture(CurrentHzb),
 					ERHISamplerType::NearestClamp);
 				List.BindStorageBuffer(0, InstanceBuffer);
 				List.BindStorageBuffer(1, RangeBuffer);
 				List.BindStorageBuffer(2, CommandBuffer);
 				List.BindStorageBuffer(3, CountBuffer);
-				List.PushComputeConstants(Phase2Pipeline, 0, 16u, Phase2Params);
-				List.Dispatch((static_cast<std::uint32_t>(MaxInstances) + 63u) / 64u, 1u, 1u);
+				List.Dispatch((Phase2Groups > 0u) ? Phase2Groups : 1u, 1u, 1u);
 			};
 		});
 
-	AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Phase2Task, DrawPush,
-		Extent, false, SecondDrawName);
+	(void)AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Phase2Task, DrawPush,
+		ViewBlock, Extent, false, SecondDrawName);
+	return true;
 }
 
 
