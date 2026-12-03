@@ -147,11 +147,24 @@ bool FGPUDrivenModule::Startup(FModuleContext& Context)
 		(void)RenderService->UnregisterFeature(&Feature);
 		return false;
 	}
+	if (!Context.Services.Register<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this)))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenHzbProbe slot was already taken");
+		(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+			static_cast<IGPUDrivenMaterialRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
+			static_cast<IGPUDrivenStageRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
+		(void)RenderService->UnregisterFeature(&Feature);
+		return false;
+	}
 	if (!Context.Services.Register<IGPUDrivenMaterialRegistry>(
 			static_cast<IGPUDrivenMaterialRegistry*>(this)))
 	{
 		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenMaterialRegistry slot was already taken");
-		(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+		(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
 		static_cast<IGPUDrivenMaterialRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
 			static_cast<IGPUDrivenStageRegistry*>(this));
@@ -183,6 +196,7 @@ void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 	Hooks = FGPUDrivenHookTable{};
 	bInstalled = false;
 
+	(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
 		static_cast<IGPUDrivenMaterialRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
@@ -880,6 +894,139 @@ void FGPUDrivenModule::UnregisterMaterial(std::uint32_t MaterialId)
 	{
 		MaterialLive[MaterialId] = false;
 	}
+}
+
+// ---- HZB probe (P3.1) ---------------------------------------------------------------------
+
+bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
+	std::uint32_t SourceHeight, std::uint32_t LevelCount,
+	std::vector<std::vector<std::byte>>& OutLevels)
+{
+	OutLevels.clear();
+	if (RHI == nullptr || Render == nullptr || !Source.IsValid() || SourceWidth == 0u
+		|| SourceHeight == 0u || LevelCount < 2u || LevelCount > KMaxHzbLevels)
+	{
+		return false;
+	}
+
+	// The kernel and the per-level textures are created once and kept: the probe is a diagnostic, so its
+	// lifetime is the process, not the frame.
+	if (!HzbPipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KHzbShader, EShaderStageType::Compute, HzbSpirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the HZB kernel failed to compile");
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv              = HzbSpirv;
+		Desc.PushConstantBytes         = 16u;
+		Desc.StorageImageBindingCount  = 2; // slot 0 = source, slot 1 = destination
+		Desc.DebugName                 = "GPUDriven.Hzb";
+		HzbPipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!HzbPipeline.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the HZB pipeline could not be created");
+			return false;
+		}
+	}
+
+	if (HzbLevelCount != LevelCount || HzbWidth != SourceWidth || HzbHeight != SourceHeight)
+	{
+		for (FRHITextureHandle& Level : HzbLevels)
+		{
+			if (Level.IsValid())
+			{
+				RHI->DestroyTexture(Level);
+			}
+			Level = {};
+		}
+		for (std::uint32_t Index = 1; Index < LevelCount; ++Index)
+		{
+			FRHITextureDesc Desc{};
+			Desc.Width     = (std::max)(1u, SourceWidth >> Index);
+			Desc.Height    = (std::max)(1u, SourceHeight >> Index);
+			Desc.MipLevels = 1;
+			Desc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+			Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+				| ERHITextureUsage::TransferSrc;
+			Desc.DebugName = "GPUDriven.HzbLevel";
+			HzbLevels[Index] = RHI->CreateTexture(Desc);
+			if (!HzbLevels[Index].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "HZB level {} creation failed", Index);
+				return false;
+			}
+		}
+		HzbLevelCount = LevelCount;
+		HzbWidth      = SourceWidth;
+		HzbHeight     = SourceHeight;
+	}
+
+	// Record the chain on a manual command list: the source is in `ShaderRead` (it was uploaded), and each
+	// dispatch reads level L-1 as a storage image and writes level L.
+	{
+		RHI->BeginFrameSlot(0);
+		IRHICommandList* List = RHI->AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		for (std::uint32_t Index = 1; Index < LevelCount; ++Index)
+		{
+			const bool bFromSource = (Index == 1u);
+			if (bFromSource)
+			{
+				List->TransitionTexture(Source, ERHITextureState::ShaderRead, ERHITextureState::StorageWrite);
+			}
+			else
+			{
+				List->TransitionTexture(HzbLevels[Index - 1u], ERHITextureState::StorageWrite,
+					ERHITextureState::StorageWrite);
+			}
+			List->TransitionTexture(HzbLevels[Index], ERHITextureState::Undefined,
+				ERHITextureState::StorageWrite);
+
+			const std::uint32_t DstWidth  = (std::max)(1u, SourceWidth >> Index);
+			const std::uint32_t DstHeight = (std::max)(1u, SourceHeight >> Index);
+			const std::uint32_t SrcWidth  = (std::max)(1u, SourceWidth >> (Index - 1u));
+			const std::uint32_t SrcHeight = (std::max)(1u, SourceHeight >> (Index - 1u));
+			const std::uint32_t Params[4] = { DstWidth, DstHeight, SrcWidth, SrcHeight };
+
+			List->BindComputePipeline(HzbPipeline);
+			List->BindStorageTexture(0, bFromSource ? Source : HzbLevels[Index - 1u]);
+			List->BindStorageTexture(1, HzbLevels[Index]);
+			List->PushComputeConstants(HzbPipeline, 0, 16u, Params);
+			List->Dispatch((DstWidth + 7u) / 8u, (DstHeight + 7u) / 8u, 1u);
+		}
+		List->End();
+
+		const FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		if (!RHI->SubmitFrameAndPresent(0,
+				std::span<const FRHICommandListHandle>(Handles, 1), FRHITextureHandle{}))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "HZB probe: the submission was rejected");
+			return false;
+		}
+		RHI->WaitIdle();
+	}
+
+	// Level 0 is the CALLER's data (it uploaded it), so only the generated levels are read back.
+	OutLevels.clear();
+	OutLevels.resize(LevelCount);
+	for (std::uint32_t Index = 1; Index < LevelCount; ++Index)
+	{
+		std::uint32_t Width  = 0;
+		std::uint32_t Height = 0;
+		if (!RHI->ReadbackTexture(HzbLevels[Index], Width, Height, OutLevels[Index],
+				ERHITextureState::StorageWrite))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "HZB probe: level {} readback failed", Index);
+			return false;
+		}
+	}
+	return true;
 }
 
 std::size_t FGPUDrivenModule::GetMaterialCount() const noexcept

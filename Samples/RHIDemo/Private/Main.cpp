@@ -2730,6 +2730,102 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				"P3.1: a full-screen rectangle clamps to the top level, never past it");
 		}
 
+		// ---- P3.1-GPU: the compute kernel must reproduce the CPU pyramid exactly ----
+		//
+		// A known 8x8 depth grid is uploaded into an RGBA8 texture (depth in R), the plugin downsamples it
+		// with its compute kernel, and every level is read back and compared BYTE FOR BYTE against
+		// `Hzb::BuildPyramid`. Same contract, two implementations -- the CPU one is the oracle.
+		{
+			Maho::IGPUDrivenHzbProbe* HzbProbe = Maho::GetGPUDrivenHzbProbe();
+			Checks.Expect(HzbProbe != nullptr, "P3.1-GPU: the HZB probe resolved anonymously");
+
+			constexpr std::uint32_t KSize = 8u;
+			const std::uint8_t SourceBytes[KSize * KSize] = {
+				10, 200, 30, 40, 50, 60, 70, 80,
+				90, 100, 110, 120, 130, 140, 150, 160,
+				170, 180, 190, 20, 210, 220, 230, 240,
+				25, 35, 45, 55, 65, 75, 85, 95,
+				105, 115, 125, 135, 145, 155, 165, 175,
+				185, 195, 205, 215, 225, 235, 245, 15,
+				5, 250, 240, 230, 220, 210, 200, 190,
+				180, 170, 160, 150, 140, 130, 120, 110 };
+
+			Maho::FRHITextureDesc SourceDesc{};
+			SourceDesc.Width     = KSize;
+			SourceDesc.Height    = KSize;
+			SourceDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+			SourceDesc.Usage     = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::Sampled
+				| Maho::ERHITextureUsage::TransferDst;
+			SourceDesc.DebugName = "P3.1.HzbSource";
+			const Maho::FRHITextureHandle SourceTexture = RHI.CreateTexture(SourceDesc);
+
+			std::vector<std::byte> Pixels(static_cast<std::size_t>(KSize) * KSize * 4u);
+			for (std::size_t Index = 0; Index < static_cast<std::size_t>(KSize) * KSize; ++Index)
+			{
+				Pixels[Index * 4u + 0u] = static_cast<std::byte>(SourceBytes[Index]);
+				Pixels[Index * 4u + 1u] = std::byte{ 0 };
+				Pixels[Index * 4u + 2u] = std::byte{ 0 };
+				Pixels[Index * 4u + 3u] = std::byte{ 0xFF };
+			}
+			Checks.Expect(SourceTexture.IsValid() && RHI.UploadTexture(SourceTexture, Pixels),
+				"P3.1-GPU: the 8x8 source depth grid uploaded");
+
+			std::vector<std::vector<std::byte>> GpuLevels;
+			if (HzbProbe != nullptr && SourceTexture.IsValid())
+			{
+				constexpr std::uint32_t KLevels = 4u;
+				const bool bBuilt = HzbProbe->BuildAndRead(SourceTexture, KSize, KSize, KLevels, GpuLevels);
+				Checks.Expect(bBuilt && GpuLevels.size() == KLevels,
+					"P3.1-GPU: the pyramid chain built and every level was read back");
+
+				if (bBuilt && GpuLevels.size() == KLevels)
+				{
+					// CPU oracle over the same bytes (input is 8-bit exact, so the comparison is exact).
+					float SourceFloats[KSize * KSize] = {};
+					for (std::size_t Index = 0; Index < static_cast<std::size_t>(KSize) * KSize; ++Index)
+					{
+						SourceFloats[Index] = static_cast<float>(SourceBytes[Index]) / 255.0f;
+					}
+					const Maho::GPUDriven::Hzb::FHzbPyramid Reference =
+						Maho::GPUDriven::Hzb::BuildPyramid(SourceFloats, KSize, KSize);
+
+					int Mismatches = 0;
+					// Level 0 is the caller's own data; the kernel output starts at level 1.
+					for (std::uint32_t Level = 1; Level < KLevels; ++Level)
+					{
+						const std::uint32_t Width  = (std::max)(1u, KSize >> Level);
+						const std::uint32_t Height = (std::max)(1u, KSize >> Level);
+						if (GpuLevels[Level].size() != static_cast<std::size_t>(Width) * Height * 4u)
+						{
+							++Mismatches;
+							continue;
+						}
+						for (std::uint32_t Y = 0; Y < Height; ++Y)
+						{
+							for (std::uint32_t X = 0; X < Width; ++X)
+							{
+								const std::size_t Pixel = (static_cast<std::size_t>(Y) * Width + X) * 4u;
+								const int GpuByte = std::to_integer<int>(GpuLevels[Level][Pixel]);
+								const int CpuByte = static_cast<int>(
+									Reference.Levels[Level].Depth[static_cast<std::size_t>(Y) * Width + X]
+									* 255.0f + 0.5f);
+								if (GpuByte != CpuByte)
+								{
+									++Mismatches;
+								}
+							}
+						}
+					}
+					Checks.Expect(Mismatches == 0,
+						"P3.1-GPU: every level matches the CPU oracle byte for byte");
+				}
+			}
+			if (SourceTexture.IsValid())
+			{
+				RHI.DestroyTexture(SourceTexture);
+			}
+		}
+
 		std::vector<Maho::FGPUDrivenInstanceDesc> Culled(64);
 		for (std::size_t Index = 0; Index < Culled.size(); ++Index)
 		{

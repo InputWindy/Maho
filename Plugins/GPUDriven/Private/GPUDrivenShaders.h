@@ -74,6 +74,48 @@ void main()
 }
 )GLSL";
 
+/// @brief The HZB downsample kernel: one level per dispatch, 2x2 MAX, clamp-to-edge on odd extents.
+///
+/// Mirrors `Hzb::BuildPyramid` exactly -- including the rule that a partially covered block IGNORES its
+/// missing children (clamp-to-edge) instead of treating them as `1.0`, which would saturate every odd level
+/// and silently disable culling there. RGBA8 with the value in R is deliberate: `ReadbackTexture` only
+/// accepts RGBA8, and that is what lets the regression compare this kernel against the CPU reference.
+inline constexpr std::string_view KHzbShader = R"GLSL(#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 16, rgba8) uniform readonly image2D uSrc;
+layout(set = 0, binding = 17, rgba8) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform Push
+{
+  uvec4 uParams; // x = dst width, y = dst height, z = src width, w = src height
+} pc;
+
+void main()
+{
+  const ivec2 Dst = ivec2(gl_GlobalInvocationID.xy);
+  if (Dst.x >= int(pc.uParams.x) || Dst.y >= int(pc.uParams.y))
+  {
+    return;
+  }
+
+  float Maximum = 0.0;
+  for (int OffsetY = 0; OffsetY < 2; ++OffsetY)
+  {
+    for (int OffsetX = 0; OffsetX < 2; ++OffsetX)
+    {
+      const ivec2 Src = Dst * 2 + ivec2(OffsetX, OffsetY);
+      if (Src.x < int(pc.uParams.z) && Src.y < int(pc.uParams.w))
+      {
+        Maximum = max(Maximum, imageLoad(uSrc, Src).r);
+      }
+    }
+  }
+  imageStore(uDst, Dst, vec4(Maximum, 0.0, 0.0, 1.0));
+}
+)GLSL";
+
 /// @brief The per-instance cull kernel (`local_size_x = 64`: one lane per instance).
 ///
 /// Contract: an instance whose `MeshRange` is the invalid sentinel or out of range is SKIPPED (never drawn

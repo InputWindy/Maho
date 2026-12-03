@@ -431,6 +431,7 @@ class FGPUDrivenModule final
 	, public Maho::IGPUDrivenService
 	, public Maho::IGPUDrivenStageRegistry
 	, public Maho::IGPUDrivenMaterialRegistry
+	, public Maho::IGPUDrivenHzbProbe
 {
 public:
 	FGPUDrivenModule();
@@ -487,6 +488,12 @@ public:
 
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
+
+	// ---- IGPUDrivenHzbProbe --------------------------------------------------------------
+	/// @brief Builds the HZB chain from `Source` and reads every level back (blocking; debug only).
+	bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
+		std::uint32_t SourceHeight, std::uint32_t LevelCount,
+		std::vector<std::vector<std::byte>>& OutLevels) override;;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
@@ -668,6 +675,15 @@ private:
 	std::vector<bool>                  MaterialLive;
 	FRHIBufferHandle                   MaterialBuffer{};
 	std::uint64_t                      MaterialBufferCapacity = 0;
+
+	// ---- HZB (P3.1) ---------------------------------------------------------------------
+	static constexpr std::size_t KMaxHzbLevels = 12;
+	std::array<FRHITextureHandle, KMaxHzbLevels> HzbLevels{};
+	std::uint32_t                     HzbLevelCount = 0;
+	std::uint32_t                     HzbWidth      = 0;
+	std::uint32_t                     HzbHeight     = 0;
+	FRHIComputePipelineHandle         HzbPipeline{};
+	std::vector<std::uint32_t>        HzbSpirv;
 
 	FGPUDrivenHookTable Hooks;
 

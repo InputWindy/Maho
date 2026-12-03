@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 #include <type_traits>
 
 namespace Maho
@@ -259,6 +260,31 @@ public:
 	/// @brief How many materials are live right now.
 	[[nodiscard]] virtual std::size_t GetMaterialCount() const noexcept = 0;
 };
+
+/// @brief A frame-boundary DEBUG probe for the HZB pyramid (implemented by `GPUDriven.dll`).
+///
+/// Separate from the production service on purpose: it BLOCKS (build + readback) and its only caller is the
+/// regression that compares the GPU kernel against `Hzb::BuildPyramid`.
+class IGPUDrivenHzbProbe
+{
+public:
+	virtual ~IGPUDrivenHzbProbe() = default;
+
+	/// @brief Downsamples `Source` (RGBA8, depth in R) into `LevelCount` levels and reads every one back.
+	/// @param Source      Level-0 texture. RGBA8 -- never a depth format: `ReadbackTexture` only accepts
+	///                    RGBA8, and exact readback is what makes the comparison against the CPU exact.
+	/// @param LevelCount  How many levels to build (level 0 is the source itself, so `>= 2`).
+	/// @param OutLevels   One tightly packed RGBA8 buffer per level, index == level (`OutLevels[0]` = source).
+	virtual bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
+		std::uint32_t SourceHeight, std::uint32_t LevelCount,
+		std::vector<std::vector<std::byte>>& OutLevels) = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the HZB debug probe (`nullptr` when not installed).
+[[nodiscard]] inline IGPUDrivenHzbProbe* GetGPUDrivenHzbProbe() noexcept
+{
+	return GetService<IGPUDrivenHzbProbe>();
+}
 
 /// @brief Anonymous cross-DLL lookup of the material registry (`nullptr` when not installed).
 [[nodiscard]] inline IGPUDrivenMaterialRegistry* GetGPUDrivenMaterialRegistry() noexcept
