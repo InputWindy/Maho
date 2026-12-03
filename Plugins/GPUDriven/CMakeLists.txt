@@ -17,6 +17,7 @@ maho_add_plugin(
 	HEADERS
 		Public/GPUDriven/IGPUDriven.h
 		Public/GPUDriven/IGPUDrivenStage.h
+		Public/GPUDriven/Hzb.h
 		Private/GPUDrivenInternal.h
 		Private/GPUDrivenShaders.h
 	SOURCES

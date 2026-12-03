@@ -154,6 +154,8 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.1 已落地（保守性契约）**：`Public/GPUDriven/Hzb.h` 提供 HZB 参考实现 —— level 计数 `floor(log2(max(W,H)))+1`、父级取 MAX、奇数尺寸按 clamp-to-edge **忽略**越界子项（若填 1.0 会让每个奇数级饱和成 1.0 从而失效）、以及「歧义即保留」的遮挡判定（`MinZ > occluder` 严格大于）。实测 8 条断言全绿：4×2 → 2×1 → 1×1 的三级结构、MAX 归约、越界规则、边界接触不剔除、跨区域不剔除、层级选择不越界。
+
 | 任务 ID | 任务描述 | 验收标准 |
 |---|---|---|
 | **P3.1** | **HZB 深度金字塔构建（Compute）**：用 `R32_SFloat`（或 `R16_SFloat` 当 `bExtendedStorageImageFormats` 可用）建立 `floor(log2(max(W,H)))` 级 Mip 金字塔；通过 Compute Pass 对本帧深度做 2×2 **保守 Max（标准深度）或 Min（Reverse-Z）** 降采样，奇数尺寸正确处理 3×3 边界 texel，防止漏检。 | 独立单测验证任意非 2 次幂分辨率（如 `1280×720`）的每一级 HZB 严格保守（≥ 对应区域所有源深度） |

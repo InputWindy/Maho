@@ -16,6 +16,7 @@
 #include <Config/IConfig.h>
 #include <Core/MahoCore.h>
 #include <GPUDriven/IGPUDriven.h>
+#include <GPUDriven/Hzb.h>
 #include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
 #include <Platform/IPlatform.h>
@@ -2688,6 +2689,45 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				Checks.Expect(Materials->GetMaterialCount() >= 2u,
 					"P2.1a: the registry reports the live material count");
 			}
+		}
+
+		// ---- P3.1: the HZB conservative contract (CPU reference; the GPU kernel must mirror it) ----
+		//
+		// A hierarchical-Z pyramid is only useful if every parent is >= the deepest child it covers: that
+		// is what makes "the box is behind this texel" a safe question. The test builds a pyramid from a
+		// known 4x2 grid and pins three properties: the max reduction, the odd-extent edge rule (out of
+		// range children count as 1.0), and the "ambiguity keeps" rule of the occlusion test.
+		{
+			const float Source[8] = { 0.1f, 0.9f, 0.2f, 0.3f, 0.5f, 0.4f, 0.7f, 0.6f };
+			const Maho::GPUDriven::Hzb::FHzbPyramid Pyramid =
+				Maho::GPUDriven::Hzb::BuildPyramid(Source, 4u, 2u);
+
+			Checks.Expect(Pyramid.IsValid() && Pyramid.GetLevelCount() == 3u,
+				"P3.1: a 4x2 depth grid yields three levels (4x2 -> 2x1 -> 1x1)");
+			Checks.Expect(Pyramid.Levels[1].Width == 2u && Pyramid.Levels[1].Height == 1u,
+				"P3.1: the odd extent halves with a floor (2x1), never a zero");
+
+			// Level 1 is the MAX of each 2x2 block: {0.1,0.9,0.5,0.4} -> 0.9 and {0.2,0.3,0.7,0.6} -> 0.7.
+			Checks.Expect(Pyramid.Levels[1].Depth[0] == 0.9f && Pyramid.Levels[1].Depth[1] == 0.7f,
+				"P3.1: each parent is the MAX of the children it covers");
+			Checks.Expect(Pyramid.Levels[2].Depth[0] == 0.9f,
+				"P3.1: the single-texel top level is the max of the whole image");
+
+			// Conservative occlusion: a box entirely farther than 0.9 behind the LEFT half is rejected...
+			Checks.Expect(Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.95f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f),
+				"P3.1: a box strictly behind the left half is culled");
+			// ...but a box that touches the boundary (near == far occluder) is KEPT: ambiguity keeps.
+			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.9f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f),
+				"P3.1: a box whose near plane TOUCHES the occluder is kept (no false negative)");
+			// A box spanning both halves sees the 0.7 texel too, so it must be kept.
+			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.75f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f),
+				"P3.1: a box spanning a shallower region is never culled");
+
+			// Level selection never overshoots: a tiny rectangle stays on level 0.
+			Checks.Expect(Maho::GPUDriven::Hzb::SelectLevel(Pyramid, 1.0f / 32.0f) == 0u,
+				"P3.1: a sub-texel rectangle selects level 0");
+			Checks.Expect(Maho::GPUDriven::Hzb::SelectLevel(Pyramid, 1.0f) + 1u <= Pyramid.GetLevelCount(),
+				"P3.1: a full-screen rectangle clamps to the top level, never past it");
 		}
 
 		std::vector<Maho::FGPUDrivenInstanceDesc> Culled(64);
