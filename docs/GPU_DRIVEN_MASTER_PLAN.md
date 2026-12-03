@@ -154,6 +154,10 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.2 前置重构已完成（第 17 轮）**：剔除阶段的常量从 112 B push constant 挪到 **FGPUDrivenCullView UBO（binding 0，160 B）** —— 视锥 6 平面 + ViewProj，后者是遮挡测试把实例包围体投影成屏幕矩形所必需的。push 只剩 16 B 的 FGPUDrivenCullPush（x 实例数 / y 每桶容量 / z range 数 / w 遮挡开关位）。
+> 注意：该 UBO 必须 **per-view × per-slot** —— 多视图并行录制时共用一个缓冲会让最后一个写入者决定所有视图的视锥（本轮踩到并修掉，3 条多视图断言曾因此变红）。
+> 下一轮：在 cull 里加 HZB 采样分支（inding 4 的 sampler2D），用上一轮已验证的金字塔做遮挡拒绝。
+>
 > **P3.1-GPU 实现配方（下一轮按此机械执行，第 15 轮已把脚手架搭到一半后回滚）**：
 > 1. **格式**：HZB 各级用 `R8G8B8A8_UNorm`（R 通道存深度）。原因：`ReadbackTexture` 的
 >    `IsCapturableRgba8Format` **只接受 4 个 RGBA8 格式**（`VulkanResources.cpp:75`），

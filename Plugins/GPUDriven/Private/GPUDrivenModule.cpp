@@ -365,6 +365,21 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			}
 			DeltaCapacityBytes = Desc.SizeBytes;
 		}
+		if (!CullViewBuffers[0][Slot].IsValid())
+		{
+			FRHIBufferDesc ViewBufferDesc{};
+			ViewBufferDesc.SizeBytes = KCullViewBytes;
+			ViewBufferDesc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+			ViewBufferDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
+			ViewBufferDesc.DebugName = "GPUDriven.CullView";
+			CullViewBuffers[0][Slot] = RHI->CreateBuffer(ViewBufferDesc);
+			if (!CullViewBuffers[0][Slot].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "cull view buffer creation failed (slot={})", Slot);
+				ReleaseSlotBuffers();
+				return false;
+			}
+		}
 		if (!CountBuffers[0][Slot].IsValid())
 		{
 			// Per (view, slot) draw counter. View 0 is created here; `SetViews` creates the rest, because
@@ -376,7 +391,22 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
 			Desc.DebugName = "GPUDriven.DrawCount";
 			CountBuffers[0][Slot] = RHI->CreateBuffer(Desc);
-			if (!CountBuffers[0][Slot].IsValid())
+			if (!CullViewBuffers[0][Slot].IsValid())
+		{
+			FRHIBufferDesc ViewBufferDesc{};
+			ViewBufferDesc.SizeBytes = KCullViewBytes;
+			ViewBufferDesc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+			ViewBufferDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
+			ViewBufferDesc.DebugName = "GPUDriven.CullView";
+			CullViewBuffers[0][Slot] = RHI->CreateBuffer(ViewBufferDesc);
+			if (!CullViewBuffers[0][Slot].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "cull view buffer creation failed (slot={})", Slot);
+				ReleaseSlotBuffers();
+				return false;
+			}
+		}
+		if (!CountBuffers[0][Slot].IsValid())
 			{
 				MAHO_LOG_ERROR("GPUDriven", "draw counter creation failed (slot={})", Slot);
 				ReleaseSlotBuffers();
@@ -404,6 +434,17 @@ void FGPUDrivenModule::ReleaseSlotBuffers()
 			RHI->DestroyBuffer(Buffer);
 		}
 		Buffer = {};
+	}
+	for (auto& ViewBuffers : CullViewBuffers)
+	{
+		for (FRHIBufferHandle& Buffer : ViewBuffers)
+		{
+			if (Buffer.IsValid() && RHI != nullptr)
+			{
+				RHI->DestroyBuffer(Buffer);
+			}
+			Buffer = {};
+		}
 	}
 	for (auto& ViewSlots : CountBuffers)
 	{
@@ -443,6 +484,17 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 			InRHI.DestroyBuffer(Buffer);
 		}
 		Buffer = {};
+	}
+	for (auto& ViewBuffers : CullViewBuffers)
+	{
+		for (FRHIBufferHandle& Buffer : ViewBuffers)
+		{
+			if (Buffer.IsValid() && RHI != nullptr)
+			{
+				RHI->DestroyBuffer(Buffer);
+			}
+			Buffer = {};
+		}
 	}
 	for (auto& ViewSlots : CountBuffers)
 	{
@@ -1218,6 +1270,15 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
 			Desc.DebugName = "GPUDriven.DrawCount";
 			CountBuffers[Index][Slot] = RHI->CreateBuffer(Desc);
+			if (!CullViewBuffers[Index][Slot].IsValid())
+			{
+				FRHIBufferDesc ViewDesc{};
+				ViewDesc.SizeBytes = KCullViewBytes;
+				ViewDesc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+				ViewDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
+				ViewDesc.DebugName = "GPUDriven.CullView";
+				CullViewBuffers[Index][Slot] = RHI->CreateBuffer(ViewDesc);
+			}
 		}
 	}
 	for (std::uint32_t Index = Accepted; Index < KGPUDrivenMaxViews; ++Index)
@@ -1351,6 +1412,7 @@ bool FGPUDrivenModule::CreatePipelines()
 	FRHIComputePipelineDesc CullDesc{};
 	CullDesc.ComputeSpirv             = CullSpirv;
 	CullDesc.PushConstantBytes        = KCullPushBytes;
+	CullDesc.UniformBindingCount      = 1; // binding 0 = FGPUDrivenCullView
 	CullDesc.StorageBufferBindingCount = KGPUDrivenStorageBufferCount;
 	CullDesc.DebugName                = "GPUDriven.Cull";
 	CullPipeline = Render->GetOrCreateComputePipeline(CullDesc);
@@ -1798,17 +1860,23 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			continue;
 		}
 
-		FGPUDrivenCullPush CullPush{};
+		// The VIEW block goes into a uniform buffer (planes + ViewProj = 160 B, past the push floor); the
+		// per-dispatch values stay in the 16 B push constant.
+		FGPUDrivenCullView ViewBlock{};
 		for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
 		{
-			CullPush.Planes[Plane] = View.Planes[Plane];
+			ViewBlock.Planes[Plane] = View.Planes[Plane];
 		}
+		ViewBlock.ViewProj = View.ViewProj;
+
+		FGPUDrivenCullPush CullPush{};
 		CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),
-			static_cast<float>(MaxInstances), static_cast<float>(Ranges.size()), 0.0f };
+			static_cast<float>(MaxInstances), static_cast<float>(Ranges.size()),
+			0.0f /* occlusion (P3.2) not wired yet */ };
 		const std::uint32_t Groups = static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
 
 		const FTaskHandle CullTask = RDG.AddPass(KCullNames[ViewIndex],
-			[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups](
+			[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups, ViewBlock, ViewIndex, Slot](
 				IRDGPassBuilder& Pass) -> FRDGExecuteFn
 			{
 				Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
@@ -1817,7 +1885,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
 
 				return [this, Scene, MeshRangesGraph, Count, Commands, CullPush,
-						   Groups](const FRDGPassContext& Context)
+						   Groups, ViewBlock, ViewIndex, Slot](const FRDGPassContext& Context)
 				{
 					IRHICommandList& List = Context.CommandList;
 					const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
@@ -1836,7 +1904,16 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.BufferBarrier(CountBuffer, ERHIBufferState::TransferDst,
 						ERHIBufferState::StorageReadWrite);
 
+					// The slot's cull-view buffer was fenced by the admission task, so a mapped write here is
+					// stall-free (the same argument the instance scatter uses).
+					if (CullViewBuffers[ViewIndex][Slot].IsValid() && RHI != nullptr)
+					{
+						(void)RHI->UploadBuffer(CullViewBuffers[ViewIndex][Slot],
+							std::as_bytes(std::span<const FGPUDrivenCullView>(&ViewBlock, 1)));
+					}
+
 					List.BindComputePipeline(CullPipeline);
+					List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
 					List.BindStorageBuffer(0, InstanceBuffer);
 					List.BindStorageBuffer(1, RangeBuffer);
 					List.BindStorageBuffer(2, CommandBuffer);

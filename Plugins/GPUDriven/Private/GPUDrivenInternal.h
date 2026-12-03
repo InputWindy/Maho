@@ -101,19 +101,33 @@ static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceGpu>,
 
 // ── Push constants ───────────────────────────────────────────────────────────────────────────
 
-/// @brief The cull kernel's block: six planes + one `vec4` of counts (112 B, inside the 128 B floor).
-struct FGPUDrivenCullPush
+/// @brief The cull kernel's per-frame VIEW block, bound as a uniform buffer (binding 0).
+///
+/// Why not push constants: the cull pass needs the six planes AND the full `ViewProj` (the occlusion test
+/// projects the instance bound into screen space), which is 160 B -- past the 128 B guaranteed floor. The
+/// remaining per-dispatch values stay in `FGPUDrivenCullParams` (16 B).
+struct FGPUDrivenCullView
 {
 	/// @brief `xyz` = unit inward normal, `w` = `d` (inside when `dot(n, p) + d >= 0`).
 	FVec4 Planes[KGPUDrivenFrustumPlaneCount]{};
 
-	/// @brief `x` = instance count, `y` = max instances, `z` = mesh range count, `w` = unused.
+	/// @brief The view-projection the cull pass uses to derive each instance's screen rectangle.
+	FMat4 ViewProj;
+};
+
+inline constexpr std::uint32_t KCullViewBytes = 160;
+static_assert(sizeof(FGPUDrivenCullView) == KCullViewBytes,
+	"FGPUDrivenCullView must stay exactly 160 B (vec4 x6 + mat4)");
+
+/// @brief The cull kernel's push block: `x` = instance count, `y` = per-bucket capacity,
+///        `z` = mesh range count, `w` = occlusion enabled (`0` / `1`).
+struct FGPUDrivenCullPush
+{
 	FVec4 Params{};
 };
 
-inline constexpr std::uint32_t KCullPushBytes = 112;
-static_assert(sizeof(FGPUDrivenCullPush) == KCullPushBytes,
-	"FGPUDrivenCullPush must stay exactly 112 B (vec4 x7)");
+inline constexpr std::uint32_t KCullPushBytes = 16;
+static_assert(sizeof(FGPUDrivenCullPush) == KCullPushBytes, "the cull push block is one vec4");
 
 /// @brief The draw pipeline's block: `ViewProj` + light + camera (96 B, inside the 128 B floor).
 struct FGPUDrivenDrawPush
@@ -675,6 +689,13 @@ private:
 	std::vector<bool>                  MaterialLive;
 	FRHIBufferHandle                   MaterialBuffer{};
 	std::uint64_t                      MaterialBufferCapacity = 0;
+
+	/// @brief Per-VIEW, per-slot `FGPUDrivenCullView` (uniform buffer, persistently mapped).
+	///
+	/// It must be per view: several views cull the same scene in one frame, and their passes record in
+	/// PARALLEL -- a shared buffer would be written by every view and the last writer would decide the
+	/// frustum for all of them.
+	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> CullViewBuffers{};
 
 	// ---- HZB (P3.1) ---------------------------------------------------------------------
 	static constexpr std::size_t KMaxHzbLevels = 12;

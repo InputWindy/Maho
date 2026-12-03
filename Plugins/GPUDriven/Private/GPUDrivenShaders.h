@@ -152,10 +152,17 @@ layout(set = 0, binding = 14) writeonly buffer DrawCommands { uint uWords[]; };
 #define K_BUCKETS 4
 layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS]; };
 
+// The VIEW block lives in a uniform buffer: planes + ViewProj is 160 B, past the 128 B push floor, and
+// the occlusion test needs the projection to derive each instance s screen rectangle.
+layout(set = 0, binding = 0) uniform CullView
+{
+  vec4 uPlanes[6]; // xyz = unit inward normal, w = d (inside when dot(n, p) + d >= 0)
+  mat4 uViewProj;
+} uView;
+
 layout(push_constant) uniform Push
 {
-  vec4 uPlanes[6]; // xyz = unit inward normal, w = d   (inside when dot(n, p) + d >= 0)
-  vec4 uParams;    // x = instance count, y = max instances, z = mesh range count, w = unused
+  vec4 uParams; // x = count, y = per-bucket capacity, z = range count, w = occlusion enabled
 } pc;
 
 void main()
@@ -179,7 +186,7 @@ void main()
   {
     for (int Plane = 0; Plane < 6; ++Plane)
     {
-      if (dot(pc.uPlanes[Plane].xyz, Inst.Bounds.xyz) + pc.uPlanes[Plane].w < -Radius)
+      if (dot(uView.uPlanes[Plane].xyz, Inst.Bounds.xyz) + uView.uPlanes[Plane].w < -Radius)
       {
         return; // fully outside this plane
       }
