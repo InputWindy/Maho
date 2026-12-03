@@ -1,6 +1,11 @@
-# Maho — GPU-Driven 作为「内置管线 + 阶段 Hook」（类比硬件光追管线）
+# Maho — GPU-Driven 作为「内置管线 + 阶段 Hook」（历史草案，已归档）
 
-> **结论先写**：GPU-Driven 不在 `IRenderFeature` 的 4 个帧阶段里各插一脚，而是**自己就是一条内置管线**，
+> ⚠️ **本文档已合并并被 [`GPU_DRIVEN_MASTER_PLAN.md`](GPU_DRIVEN_MASTER_PLAN.md) 取代**。  
+> 原因：经架构评审确认，线性 7 阶段机无法承载 Two-Phase HZB Occlusion Culling（`Phase1 Draw → Build HZB → Phase2 Cull → Phase2 Draw`），且给 Hook 暴露裸 `IRDGBuilder&` 与“禁止 Hook 自行声明读写”的纪律自相矛盾。最新权威架构（内置 Two-Phase + Multi-View 管线 + 3 个正交 Hook 切点）请统一参阅 [`GPU_DRIVEN_MASTER_PLAN.md`](GPU_DRIVEN_MASTER_PLAN.md)。
+
+---
+
+> **原结论**：GPU-Driven 不在 `IRenderFeature` 的 4 个帧阶段里各插一脚，而是**自己就是一条内置管线**，
 > 由**一个** `IRenderFeature` 承载（挂在 `Scene3D`），内部有**固定的执行阶段序列**，每个阶段只对消费方开放
 > 「可编程 / 可配置」的 hook——这正是 `VK_KHR_ray_tracing_pipeline` 在硬件里的形态：
 > 遍历与调度是固定的，RayGen / Intersect / AnyHit / ClosestHit / Miss 是可编程的，SBT 决定谁在哪个阶段跑。

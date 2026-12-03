@@ -23,6 +23,7 @@
 #include "VulkanTypes.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -114,8 +115,7 @@ struct FVulkanPipeline
 	std::uint32_t    StorageImageBindingCount   = 0;
 	std::uint32_t    PushConstantBytes   = 0;
 	/// @brief `true` when the pipeline layout includes Set 1 (the global Bindless texture table).
-	bool             bUseBindlessSet1    = false;
-	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
+	bool             bUseBindlessSet1    = false;	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
 	bool             bCompute            = false;
 };
 
@@ -344,6 +344,23 @@ public:
 
 	[[nodiscard]] std::size_t GetPendingDeleteCount() const;
 
+	/// @brief BLOCKING one-shot uploads performed so far (staging copy + fence wait).
+	///
+	/// A `CpuToGpu` (persistently mapped) write is a plain `memcpy` and is NOT counted; only the staging path
+	/// is, because only it waits for the device. This is the machine-checkable half of the GPU-driven
+	/// "steady state never synchronizes" gate — a regression asserts the counter does not move across a
+	/// frame window instead of trusting a profiler screenshot.
+	[[nodiscard]] std::uint64_t BlockingUploadCount() const noexcept
+	{
+		return BlockingUploadCounter.load(std::memory_order_relaxed);
+	}
+
+	/// @brief BLOCKING device readbacks performed so far (`ReadbackBuffer` / `ReadbackTexture`).
+	[[nodiscard]] std::uint64_t BlockingReadbackCount() const noexcept
+	{
+		return BlockingReadbackCounter.load(std::memory_order_relaxed);
+	}
+
 private:
 	enum class EDeferredType : std::uint8_t
 	{
@@ -404,11 +421,24 @@ private:
 	std::vector<std::uint32_t>  BindlessFreeList;
 	std::uint32_t               BindlessNextSlot      = 0;
 
+	/// @brief Slots released THIS frame, per ring slot, waiting out the two-cycle quarantine.
+	/// A released slot must NOT return to `BindlessFreeList` immediately: a frame still in flight may have a
+	/// descriptor bound that points at it, and re-writing that descriptor would make the in-flight draw
+	/// sample the NEW texture. These two vectors mirror `Pending` / `Quarantine` exactly, so a slot becomes
+	/// reusable only after every ring slot has been fenced at least once since the release — the same
+	/// guarantee every other GPU resource here gets.
+	std::vector<std::vector<std::uint32_t>> PendingBindless;
+	std::vector<std::vector<std::uint32_t>> QuarantineBindless;
+
 	// One-shot upload machinery (only used by GpuOnly `UploadBuffer` / `UploadTexture`, always on the
 	// RHI thread). The single fence serialises one-shot transfers against each other, never against a
 	// frame submit.
 	VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
 	VkFence       UploadFence       = VK_NULL_HANDLE;
+
+	/// @brief The two blocking-operation counters (see the accessors above).
+	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };
+	std::atomic<std::uint64_t> BlockingReadbackCounter{ 0 };
 
 	TVulkanHandlePool<FVulkanBuffer, FRHIBufferTag>     Buffers;
 	TVulkanHandlePool<FVulkanTexture, FRHITextureTag>   Textures;

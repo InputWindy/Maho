@@ -1011,6 +1011,23 @@ public:
 
 	/// @brief Count of validation-layer warnings (diagnostic companion of the error count).
 	[[nodiscard]] virtual std::uint64_t GetValidationWarningCount() const noexcept = 0;
+
+	/// @brief Count of BLOCKING one-shot uploads the RHI has performed (staging copy + fence wait).
+	///
+	/// This is the observable behind the GPU-driven "steady state never synchronizes" gate: an upload of a
+	/// `GpuOnly` buffer goes through a transient staging buffer and a fence, so every such call stalls the
+	/// caller for a full round trip. A `CpuToGpu` (persistently mapped) upload is a plain `memcpy` and is
+	/// therefore NOT counted — which is exactly why a per-frame writer should allocate mapped memory.
+	///
+	/// A renderer regression can assert `GetBlockingUploadCount()` does not move across a steady-state
+	/// frame window instead of eyeballing a profiler.
+	[[nodiscard]] virtual std::uint64_t GetBlockingUploadCount() const noexcept = 0;
+
+	/// @brief Count of BLOCKING device readbacks (`ReadbackBuffer` / `ReadbackTexture` through staging).
+	///
+	/// The companion counter to `GetBlockingUploadCount`: a readback waits for the device, so a steady-state
+	/// frame must not perform one (statistics belong on the delayed counter history, not on a stall).
+	[[nodiscard]] virtual std::uint64_t GetReadbackCount() const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the RHI service (`nullptr` when `RHI` is not installed).

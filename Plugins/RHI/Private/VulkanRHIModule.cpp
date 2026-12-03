@@ -181,6 +181,14 @@ public:
 	{
 		return Context.ValidationWarningCount();
 	}
+	[[nodiscard]] std::uint64_t GetBlockingUploadCount() const noexcept override
+	{
+		return Resources.BlockingUploadCount();
+	}
+	[[nodiscard]] std::uint64_t GetReadbackCount() const noexcept override
+	{
+		return Resources.BlockingReadbackCount();
+	}
 
 private:
 	[[nodiscard]] bool InitializeOnServer(std::size_t FramesInFlight,

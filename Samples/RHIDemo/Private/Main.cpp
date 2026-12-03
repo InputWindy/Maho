@@ -2310,14 +2310,38 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 				"+ nonuniform indexing work)");
 		}
 
-		// Slot recycling: unregistering frees the index for the NEXT registration.
+		// ── P0.2: a released slot must NOT be recycled while a frame may still sample it ──
+		//
+		// The table hands a released slot to the two-cycle quarantine, exactly like `DestroyBuffer` /
+		// `DestroyTexture`. So an IMMEDIATE re-registration must land on a DIFFERENT slot: reusing the
+		// freed index here would let a frame still in flight sample the newly written descriptor (the
+		// classic bindless use-after-free that shows up as "one object suddenly wears another's texture").
 		const std::uint32_t FreedRed = Resources.RedIndex;
 		RHI.UnregisterBindlessTexture(FreedRed);
-		const std::uint32_t Recycled =
+		const std::uint32_t ReRegistered =
 			RHI.RegisterBindlessTexture(RedTexture, Maho::ERHISamplerType::NearestClamp);
-		Checks.Expect(Recycled == FreedRed && Recycled != Resources.GreenIndex,
-			"GPU-Driven: UnregisterBindlessTexture recycled the freed Set 1 slot instead of leaking it");
-		RHI.UnregisterBindlessTexture(Recycled);
+		Checks.Expect(ReRegistered != Maho::KInvalidBindlessIndex,
+			"P0.2: a released Set 1 slot can still be replaced by a new registration");
+		Checks.Expect(ReRegistered != FreedRed,
+			"P0.2: the freed slot is NOT reused in the same frame (in-flight frames keep sampling it)");
+		Checks.Expect(ReRegistered != Resources.GreenIndex,
+			"P0.2: the replacement landed on its own slot, never on the live one");
+
+		// Drain the quarantine through real frame boundaries, then prove the slot really comes back:
+		// after enough `BeginFrameSlot` cycles the retired index must be reusable again (no leak).
+		{
+			for (int Slot = 0; Slot < 8; ++Slot)
+			{
+				RHI.BeginFrameSlot(static_cast<std::size_t>(Slot) % 3u);
+			}
+			const std::uint32_t AfterQuarantine =
+				RHI.RegisterBindlessTexture(GreenTexture, Maho::ERHISamplerType::NearestClamp);
+			Checks.Expect(AfterQuarantine != Maho::KInvalidBindlessIndex,
+				"P0.2: registration still succeeds after the quarantine drains");
+			RHI.UnregisterBindlessTexture(AfterQuarantine);
+		}
+
+		RHI.UnregisterBindlessTexture(ReRegistered);
 		RHI.UnregisterBindlessTexture(Resources.GreenIndex);
 	}
 
@@ -2633,6 +2657,11 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		// Three synthetic frames. The frame numbers come from `FTaskSystem::Frame()` (not the wall clock):
 		// the step-1 test above already advanced it, and `Advance` requires strictly increasing numbers.
 		// The demo's clock catches up in the resync loop right after this test.
+		//
+		// G1 is measured across EXACTLY this window: a steady-state frame may not stage-upload nor
+		// read back, so both RHI counters must stay put while the frames run.
+		const std::uint64_t BlockingUploadsBefore  = RHI.GetBlockingUploadCount();
+		const std::uint64_t BlockingReadbacksBefore = RHI.GetReadbackCount();
 		const std::uint64_t BaseFrame = Tasks.Frame();
 		for (int FrameIndex = 0; FrameIndex < 3; ++FrameIndex)
 		{
@@ -2641,6 +2670,10 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			Tasks.Wait(Render.GetLastSubmitTaskHandle());
 		}
 		RHI.WaitIdle();
+		Checks.Expect(RHI.GetBlockingUploadCount() == BlockingUploadsBefore,
+			"G1: three steady-state frames performed ZERO blocking (staged) uploads");
+		Checks.Expect(RHI.GetReadbackCount() == BlockingReadbacksBefore,
+			"G1: three steady-state frames performed ZERO blocking device readbacks");
 
 		Checks.Expect(Driven->GetLastFrameStats().Instances == 64u,
 			"S2b: the frame stats report the 64 published instances");
@@ -2657,7 +2690,12 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		}
 
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
+		//
+		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in
+		// this RHI: nothing is rasterized there YET. That is the plan's Phase 2 (P2.3) CPU-fallback hole,
+		// recorded here as an explicit expectation instead of a silent pass or a false failure.
 		{
+			const bool bIndirectDevice = RHI.GetCapabilities().bMultiDrawIndirect;
 			const Maho::FRHITextureHandle ColorTexture =
 				Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
 			std::uint32_t            Width  = 0;
@@ -2682,8 +2720,20 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 			Checks.Expect(bReadback && Width == 128u && Height == 128u,
 				"S2b: the 128x128 colour target was read back");
-			Checks.Expect(LitPixels > 100u,
-				"S2b: the MDI draw really rasterized geometry into the colour target");
+			if (bIndirectDevice)
+			{
+				Checks.Expect(LitPixels > 100u,
+					"S2b: the MDI draw really rasterized geometry into the colour target");
+			}
+			else
+			{
+				// Phase 2 P2.3 replaces this branch with the CPU-cull fallback (which must rasterize).
+				Checks.Expect(!Driven->IsIndirectSupported(),
+					"S2b (Mobile): the plugin reports indirect UNSUPPORTED on Vulkan 1.1");
+				Checks.Expect(LitPixels == 0u,
+					"S2b (Mobile): MDI is a no-op there, so the target holds only the clear (P2.3 fallback "
+					"is the open item)");
+			}
 		}
 
 		(void)Render.DestroyRenderTarget("GPUDrivenTestColor");

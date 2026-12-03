@@ -483,17 +483,25 @@ void FVulkanResourceManager::UnregisterBindlessTexture(std::uint32_t BindlessInd
 	{
 		return;
 	}
-	// Contract: the slot is RECYCLED immediately, so a later `RegisterBindlessTexture` may write a new
-	// view into it. That is the same "frame-boundary" rule every other GPU mutation follows — release a
-	// slot once the work that sampled it has completed (the RHI's submit thread is synchronous, so a
-	// `WaitIdle` or the next slot fence is enough). Nothing is written here: an untouched slot keeps its
-	// last descriptor, which is why the table is created with `PARTIALLY_BOUND` in the first place.
+	// The slot is marked free IMMEDIATELY (a second `Unregister` of the same index is a no-op), but it goes
+	// onto this frame's RETIRE list rather than straight onto the reusable free list: a frame still in
+	// flight may be sampling through that descriptor, and writing a new view into it would make that draw
+	// sample the wrong texture. `FlushDeferredDeletes` hands it back to `BindlessFreeList` only after the
+	// two-cycle quarantine, i.e. once every ring slot has been fenced since the release.
 	const std::lock_guard Lock(BindlessMutex);
-	if (BindlessIndex < BindlessOccupied.size() && BindlessOccupied[BindlessIndex])
+	if (BindlessIndex >= BindlessOccupied.size() || !BindlessOccupied[BindlessIndex])
 	{
-		BindlessOccupied[BindlessIndex] = false;
-		BindlessFreeList.push_back(BindlessIndex);
+		return;
 	}
+	BindlessOccupied[BindlessIndex] = false;
+
+	const std::size_t SlotCount = (std::max)(std::size_t{ 1 }, Pending.size());
+	if (PendingBindless.size() < SlotCount)
+	{
+		PendingBindless.resize(SlotCount);
+	}
+	const std::size_t Slot = (std::min)(ActiveSlot, SlotCount - 1u);
+	PendingBindless[Slot].push_back(BindlessIndex);
 }
 
 void FVulkanResourceManager::Shutdown()
@@ -717,6 +725,10 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 	{
 		return false;
 	}
+	// G1 ("steady state never synchronizes"): this path stages through host-visible memory, submits and
+	// WAITS a fence, so it is exactly the stall a per-frame writer must avoid. Counted here so a
+	// regression can prove the counter does not move across a steady-state frame window.
+	BlockingUploadCounter.fetch_add(1, std::memory_order_relaxed);
 	if (DestinationOffset + Data.size() > Destination.Size)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
@@ -842,6 +854,9 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 	{
 		return false;
 	}
+	// G1 companion: a staging readback waits for the device, so it must never happen in a steady-state
+	// frame (statistics belong on a delayed counter history, not on a stall).
+	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
 
 	VkBufferCreateInfo StagingInfo{};
 	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -2140,6 +2155,7 @@ void FVulkanResourceManager::FlushDeferredDeletes(std::size_t Slot)
 	}
 
 	std::vector<FDeferredDelete> ToRelease;
+	std::vector<std::uint32_t>   BindlessToFree;
 	{
 		std::lock_guard Lock(DeferredMutex);
 		// Two-cycle ring: what was pushed two BeginFrameSlot calls ago is released now, because by then
@@ -2147,6 +2163,21 @@ void FVulkanResourceManager::FlushDeferredDeletes(std::size_t Slot)
 		ToRelease.swap(Quarantine[Slot]);
 		Quarantine[Slot] = std::move(Pending[Slot]);
 		Pending[Slot].clear();
+	}
+
+	// The bindless table uses the same two-cycle quarantine: a slot released K frames ago only becomes
+	// reusable now, so no in-flight descriptor can still be pointing at it.
+	{
+		std::lock_guard Lock(BindlessMutex);
+		if (QuarantineBindless.size() > Slot)
+		{
+			BindlessToFree.swap(QuarantineBindless[Slot]);
+			if (PendingBindless.size() > Slot)
+			{
+				QuarantineBindless[Slot] = std::move(PendingBindless[Slot]);
+			}
+			BindlessFreeList.insert(BindlessFreeList.end(), BindlessToFree.begin(), BindlessToFree.end());
+		}
 	}
 
 	for (FDeferredDelete& Entry : ToRelease)
@@ -2178,6 +2209,22 @@ void FVulkanResourceManager::FlushAllDeferredDeletes()
 	for (FDeferredDelete& Entry : ToRelease)
 	{
 		ReleaseDeferred(Entry);
+	}
+
+	// The table is being torn down with the device, so every retired slot is simply returned: there is no
+	// in-flight frame left to alias it.
+	{
+		std::lock_guard Lock(BindlessMutex);
+		for (std::vector<std::uint32_t>& Retired : PendingBindless)
+		{
+			BindlessFreeList.insert(BindlessFreeList.end(), Retired.begin(), Retired.end());
+			Retired.clear();
+		}
+		for (std::vector<std::uint32_t>& Retired : QuarantineBindless)
+		{
+			BindlessFreeList.insert(BindlessFreeList.end(), Retired.begin(), Retired.end());
+			Retired.clear();
+		}
 	}
 }
 

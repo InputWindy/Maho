@@ -291,7 +291,11 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			FRHIBufferDesc Desc{};
 			Desc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
-			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+			// PERSISTENTLY MAPPED, not `GpuOnly`: the instance table is rewritten every frame, and a
+			// `GpuOnly` write goes through staging + a fence wait (a full device round trip per frame).
+			// The ring-slot model already guarantees this slot's previous frame is fenced, so a mapped
+			// `memcpy` here is both safe and stall-free — the G1 ("steady state never synchronizes") gate.
+			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
 			Desc.DebugName = "GPUDriven.Instances";
 			InstanceBuffers[Slot] = RHI->CreateBuffer(Desc);
 			if (!InstanceBuffers[Slot].IsValid())
@@ -784,23 +788,21 @@ bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat Dep
 
 void FGPUDrivenModule::ReleasePipelineResources()
 {
-	if (RHI != nullptr)
+	// OWNERSHIP: both pipelines came out of `IRenderService::GetOrCreate*Pipeline`, so they belong to the
+	// RENDERER's PSO cache and are released by `IRenderService::Shutdown`. Destroying them here would free a
+	// `VkPipeline` the renderer still tracks — the next frame (or a hot reload) would then bind a stale
+	// handle, and the crash would surface far away from this function. Only the plugin-owned buffers below
+	// are actually destroyed.
+	if (RHI != nullptr && MeshRangeBuffer.IsValid())
 	{
-		// The DRAW pipeline is renderer-cached (`GetOrCreateGraphicsPipeline`), so it is released by the
-		// renderer's PSO cache; only the compute pipeline is plugin-owned.
-		if (CullPipeline.IsValid())
-		{
-			RHI->DestroyComputePipeline(CullPipeline);
-		}
-		if (MeshRangeBuffer.IsValid())
-		{
-			RHI->DestroyBuffer(MeshRangeBuffer);
-		}
+		RHI->DestroyBuffer(MeshRangeBuffer);
 	}
 	CullPipeline    = {};
 	DrawPipeline    = {};
 	MeshRangeBuffer = {};
 	bPipelinesReady = false;
+	DrawColorFormat = ERHIFormat::Unknown;
+	DrawDepthFormat = ERHIFormat::Unknown;
 	CullSpirv.clear();
 	VertexSpirv.clear();
 	FragmentSpirv.clear();

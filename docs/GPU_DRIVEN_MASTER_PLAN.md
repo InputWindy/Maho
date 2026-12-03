@@ -1,176 +1,166 @@
-# Maho — GPU-Driven 管线总纲（工业级路线，S0–S6）
+# Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
-> **定位**：Maho 是工业级引擎，不是 demo。GPU-Driven 不是"能画出来"，而是**稳态帧里 CPU 不做逐物体工作、
-> 不做同步、不重传数据**，并且**可测量、可回放、可回滚**。
-> **前置已完成**：Step 1（`84ef075` RHI indirect/bindless/RDG buffer 跟踪）、
-> Step 2a/2b（`5416975` / `87c9d19` 池 + 实例剔除 + 一次 MDI）。
-> **本文档取代** `GPU_DRIVEN_STEP2_PLAN.md` 的路线部分（那份保留为实现细节记录）。
->
-> ⚠️ **架构已升级**：GPU-Driven 不再按"一组 Pass"组织，而是**一条内置管线**（固定执行阶段 + 每阶段
-> 可编程 hook），形态对标硬件光追管线。详见 **[`GPU_DRIVEN_PIPELINE_STAGES.md`](GPU_DRIVEN_PIPELINE_STAGES.md)**。
-> 因此第四节的 S0 拆成 **S0′（抽出阶段机）+ S1′（默认 hook 落地 + Mobile CPU 回退）**，两者都前置于
-> 原来的 S1–S6；S1–S6 的内容与顺序不变，只是每项都挂在某个阶段的 hook 上。
+> **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
+> **前置已提交基线**：
+> - `84ef075`：Step 1 — RHI Indirect / FillBuffer / Set 1 Bindless + Render RDG Buffer 跟踪；
+> - `5416975` / `87c9d19`：Step 2a/2b — `Plugins/GPUDriven` 骨架、SoA MegaGeometryPool、per-instance 视锥剔除 + 一次 `DrawIndexedIndirectCount`（实测 64 实例 → 32 可见，RTX 5070 HighEnd `validation 0/0`）；
+> - `753b379`：`IGPUDrivenStage.h` 阶段注册表初版（需在本蓝图 Phase 1 中按 Two-Phase + Multi-View 拓扑重构）。
 
 ---
 
-## 一、现状盘点：哪些是工业级，哪些是 demo 捷径
+## 一、架构总纲与核心原则
 
-| 维度 | 现状 | 判定 |
+### 1.1 目标定位：内置管线（Builtin Pipeline）+ 分层 Hook
+Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipeline`）**：
+- **核心骨架由引擎内置且固定**：全局常驻的 **GPUScene**、**Two-Phase HZB Occlusion Culling 状态机**、间接参数生成与 RDG 自动屏障全部由 `Plugins/GPUDriven` 内置拥有，消费方不得破坏同步与剔除不变量。
+- **扩展能力通过受控 Hook 开放**，且严格区分**两种不同性质的 Hook**：
+  1. **GPU Shader 级 Hook**（如 `Cull` 额外谓词 / AnyHit 拒绝、`Draw` 材质着色）：通过 **GLSL 模板拼装**（沿用 `PCGMaterialShaders.h` 已验证的模式）或 **Bindless / Visibility Buffer 材质分派**编译进管线，零额外 Pass 与内存往返。
+  2. **CPU 录制级 Hook**（如 `InstanceSource` 数据源、`ShadingPass` PSO/状态配置）：只暴露受限的 `FGPUDrivenStageContext`（当前 Pass 的只读 Handle / `IRHICommandList&`），**绝不暴露裸 `IRDGBuilder&`**，防止消费方绕开阶段机声明非法读写。
+- **作为单个 `IRenderFeature` 挂入 RDG，但原生支持 Multi-View**：
+  - `Plugins/GPUDriven` 全局只维护**一份共享 GPUScene**（MegaPool + InstanceTable + BVH）；
+  - 帧内按注册的 **View 列表**（Main Opaque、CSM/VSM Shadow Cascades、Reflection 等）驱动内置管线执行，每个 View 独立拥有自己的可见列表、间接命令缓冲与 HZB 历史，互不干扰。
+
+### 1.2 为什么必须采用 Two-Phase HZB 拓扑（而非线性 7 阶段）
+1-Pass 上一帧 HZB 在相机快转或物体新露头时**数学上必然产生 1 帧假阴性（popping）**，与「假阴性 = 0」的工业级 Gate 互斥。因此内置管线的真实执行拓扑必须是 **Two-Phase Occlusion Culling 循环**：
+
+```text
+[Global / Per-Frame]
+  Prepare (GpuScene Delta Scatter: CpuToGpu Delta ──► GpuOnly Persistent InstanceTable)
+
+[Per-View Builtin Pipeline]
+  Phase 1 Cull  (视锥 + 额外谓词 + 上一帧 HZB)
+     ├──► VisibleList_1      (大概率可见) ──► Classify/Bucket ──► Phase 1 Draw (写入本帧深度)
+     └──► DisoccludedList    (被上一帧 HZB 拒掉的候选)
+                                                                       │
+                                                                       ▼
+                                                              Build HZB (用本帧刚画的深度建精确金字塔)
+                                                                       │
+                                                                       ▼
+  Phase 2 Cull  (仅对 DisoccludedList 用本帧精确 HZB 重测) ──► VisibleList_2
+     └──► Classify/Bucket ──► Phase 2 Draw (补画本帧新露头物体 ──► 严格 0 假阴性、0 帧延迟)
+
+[Per-Frame Post (Editor/Debug Only)]
+  Post (读取 N 帧前延迟计数器 + Per-Pass GPU Timestamp，稳态 0 阻塞)
+```
+
+> 注：对于 **Shadow View**（只需 1-Pass 视锥 + 尺寸剔除，无需 Two-Phase HZB），内置管线按 `View.Flags` 自动跳过 Phase 2 与 HZB，共享同一份 GPUScene 与 Classify/Draw 路径。
+
+### 1.3 工程红线（不可违背）
+1. **五层单向物理隔离**：`Engine/Core/` 与 `Engine/Runtime/` **0 行改动**；`Plugins/GPUDriven` 不得出现任何业务/项目概念。
+2. **零跨插件 `.lib`**：消费方仅链接纯头文件 `GPUDriven.Interfaces`，通过 `Maho::GetService<T>()` 匿名解析；`dumpbin /DEPENDENTS GPUDriven.dll` 仅含 `MahoCore.dll + CRT + KERNEL32.dll`。
+3. **三方库隔离**：允许破例引入 **`meshoptimizer`（MIT）** 用于顶点缓存/量化/Meshlet 切分，但必须**纯静态编译进 `GPUDriven.dll` 私有库**（与 `LuaScript.dll` 静态编译 Lua 5.4.7 的策略完全一致），对外零头文件、零 DLL 导入表污染。
+4. **命名规范**：所有分类枚举/字段统一使用 `Type`，禁止 `Kind`；跨 DLL 句柄统一 8 字节 `{Index, Generation}` 值语义。
+5. **编译质量**：MSVC `/W4 /permissive-` 下 0 Error / 0 Warning，所有源文件严格合法 UTF-8（杜绝 `C4828`）。
+
+---
+
+## 二、工业级验收 Gate（全部机器可验证）
+
+| Gate | 指标定义 | 验证方式 |
 |---|---|---|
-| 一次 MDI、GPU 侧计数 | 64 实例 → 回读恰好 32 可见 | ✅ 方向正确 |
-| RDG 自动屏障 / 瞬时缓冲跨帧复用 | Step 1 已验证 | ✅ 可留 |
-| **实例上传** | `GpuOnly` + `UploadBuffer`（staging + fence wait），每帧一次阻塞提交 | ❌ demo 级，必须换持久映射环 |
-| **池增长** | 追加一个网格 = 整个池重传 | ❌ demo 级，必须换子分配 + 增量上传 |
-| **实例表** | 每帧全量重传 | ⚠️ 1 万实例可忍，10 万不可忍；需脏区间 |
-| **剔除** | 扁平 per-instance，无视锥层次、无遮挡 | ⚠️ 到 10^5 为止可用，不是终态 |
-| **着色** | 插件自带一个 Lambert shader | ❌ **架构错误**：机制插件不该拥有着色 |
-| **Mobile 1.1** | indirect 是 no-op → **什么都不画** | ❌ 出货级缺陷：必须有一条 CPU 驱动的回退路径 |
-| **LOD** | 无 | ❌ 缺失（工业引擎的核心考点） |
-| **材质 / bindless** | 未接入 | ❌ 缺失（Step 1 只把 bindless 原语做出来了） |
-| **GPU skinning / morph** | 无 | ❌ 缺失 |
-| **排序（透明 / PSO）** | 无 | ❌ 缺失 |
-| **计时与预算守卫** | 只有 `computeGpuMs` 一个全局数 | ❌ 需要 per-pass timestamp + 预算断言 |
-| **回退与降级** | `GetGpuVisibleCount` 阻塞回读，仅测试用 | ⚠️ 必须编译进 Shipping 就剔除 |
+| **G1 稳态零同步** | 连续 300 帧内，CPU 侧非帧边界 `vkWaitForFences`、阻塞 `CopyThroughStaging`、阻塞 `ReadbackBuffer` 次数 **严格 = 0** | RHI 统计计数器 + 自动化断言 |
+| **G2 提交复杂度 O(1)** | 实例数从 `1e4` 增至 `1e5`，每 View 的 Draw/Dispatch 次数固定且与实例数无关（每桶 1 次 MDI），CPU 录制耗时波动 **< 10%** | RHIDemo 规模基准断言 |
+| **G3 性能预算（参考基准）** | RTX 5070 / 1080p，10^5 实例 + 10^7 三角形：GPU Two-Phase 剔除 ≤ 0.5 ms，CPU 录制 ≤ 0.6 ms，总帧 ≤ 8 ms | 独立 Benchmark 脚本 + 趋势报告（**不作为单元测试硬断言，防 flaky**） |
+| **G4 遮挡零假阴性** | 任意测试机位（含快转 / 新露头），开/关 Two-Phase HZB 遮挡剔除的最终颜色回读 **逐像素 100% 一致**，且被遮挡物体真实从 `VisibleCount` 中剔除 | 像素 diff == 0 + 计数断言 |
+| **G5 双档 Vulkan 可用** | Desktop/HighEnd (1.3) 走 GPU-Driven；Mobile (1.1) 走 CPU 剔除 + `DrawIndexedIndirect`（或按桶 `DrawIndexed`）回退。两档均 `validation 0 error / 0 warning`，同视锥公式下可见集合一致且画面 PSNR/SSIM 达标 | `--feature-level=highend` 与 `mobile` 双跑 |
+| **G6 可观测与发布剥离** | Per-Pass GPU 耗时、Phase1/Phase2 可见数、显存占用在 `Editor` 下可经 MCP/日志读取；`Shipping` 预设全部编译剔除 | Editor MCP 冒烟 + Shipping 构建检查 |
+| **G7 确定性可回放** | 同一场景 + 同一相机轨迹，两次运行**排序后的可见 `InstanceId` 集合逐元素一致**（不透明受深度保护无需强加 Prefix Sum；半透明排序用 `InstanceId` 做低位 tie-breaker） | CI 回放比对 |
+| **G8 架构边界守卫** | `git diff --stat Engine/` 为空；`dumpbin /DEPENDENTS` 零跨插件 `.lib`；5 矩阵构建 0 Error / 0 Warning | 回归脚本自动审计 |
 
 ---
 
-## 二、工业级判据（Gate，每条都要能验证）
+## 三、分阶段任务蓝图（6 周核心闭环 + 后续演进）
 
-**G1 稳态无同步**：连续 300 帧内，CPU 侧 `vkWaitForFences`（非帧边界）与阻塞 `UploadBuffer` 次数 **= 0**。
-**G2 CPU 提交与实例数无关**：每帧 draw/dispatch 调用数 ≤ 3（cull + draw + present），实例从 1e4 涨到 1e6 时 CPU 侧耗时变化 < 10%。
-**G3 预算**：RTX 5070 / 1080p，10^5 实例 + 10^7 三角形：GPU 剔除 ≤ 0.4 ms，总帧 ≤ 8 ms；CPU 提交 ≤ 0.6 ms。
-**G4 正确性**：遮挡剔除**假阴性 = 0**（有逐像素一致性断言：开/关遮挡剔除，回读图像逐像素相同）。
-**G5 两档 Vulkan**：Desktop(1.3) 走 GPU-driven；Mobile(1.1) 走 CPU 回退，两条路径都 `validation 0/0`，且**画面一致**（允许剔除粒度差异，不允许几何缺失）。
-**G6 可观测**：per-pass GPU 毫秒、可见/剔除计数、显存占用，全部可在 Editor 预设经 MCP 读到；Shipping 预设编译剔除。
-**G7 可回放**：同一 `.mscene` + 同一相机轨迹，两次运行的可见实例集合**逐字节一致**（确定性），用于 CI 黄金图。
-**G8 零越界**：`Engine/Core`、`Engine/Runtime` 0 行改动；跨插件零 `.lib`；`GPUDriven.dll` 导入表只有 `MahoCore + CRT + KERNEL32`。
+> 估算假设：1 名资深图形工程师；按严格依赖顺序执行，每个 Phase 结束均可独立编译与真机验收。
 
----
+### Phase 0 · 现存 Bug 修复与底层瓶颈解除（P0，3–4 人日，最高优先级）
 
-## 三、架构修正（先做，否则后面全是返工）
+> 必须在任何新功能之前修完以下已发现的代码缺陷与 RHI 瓶颈。
 
-**A1. 剔除与着色解耦。** `GPUDriven` 只负责：池、GPU Scene、剔除、间接参数、可见列表、统计。
-它 **不拥有任何 shader**。消费方（`Projects/DefaultGame/Plugins/RenderKit`、`JimaoRender`）订阅可见列表并自己着色。
-这是引擎既有的"机制 vs 项目"分工，2b 里那个 Lambert shader 必须搬走。
-
-**A2. 可见列表是 ABI 的一部分。** 新增
-`IGPUDrivenService::ReadVisibleInstances(std::span<FGPUDrivenVisibleItem>)`（GPU→CPU，仅 debug/CI）
-或纯 GPU 消费（`GetVisibleBuffer()` 交出 `FRHIBufferHandle` + 计数），让着色方自己 bind。工业做法是后者：
-**稳态永不回读**。
-
-**A3. Mobile 回退路径。** `IGPUDrivenService` 在 Mobile 上走 CPU 剔除（同一套 range/instance 数据），
-产出 `DrawIndexed` 列表由消费方画。**同一份 ABI，两条实现**，用能力位切换，不是两套代码。
-
----
-
-## 四、任务分解
-
-### S0 · 技术债清理（P0，5–7 人日，其它一切的前置）
-
-| # | 任务 | 交付 | 验收 |
+| 任务 ID | 任务描述 | 涉及文件 | 验收标准 |
 |---|---|---|---|
-| T0.1 | 持久映射上传环：每 ring slot 一段 `CpuToGpu` staging 环（容量 4 MB），实例/矩阵写入不再 `UploadBuffer` | `FGPUDrivenUploadRing` | G1：300 帧内阻塞上传 = 0 |
-| T0.2 | 池子分配器：slab/buddy 子分配 + 增量上传（只传新增段）+ 释放回收 | `FMegaPoolAllocator` | 追加 1000 个网格后**总上传字节 ≤ 池大小的 1.2 倍**（不是 1000 倍） |
-| T0.3 | 实例表脏区间：CPU 侧记录 `[FirstDirty, Count)`，只上传该段；每 slot 双缓冲 + 版本号 | 脏区间结构 | 只动 10 个实例时上传 ≤ 10×112 B |
-| T0.4 | 计数器异步回读：读 N 帧前的值，环形历史，Shipping 编译剔除 | `FGPUDrivenCounterHistory` | 稳态帧阻塞回读 = 0 |
-| T0.5 | PSO 预创建 + 能力位降级表：Desktop/HighEnd 走 indirect，Mobile 走 CPU 列表 | `FGPUDrivenCapabilityTable` | 两档 0/0，Mobile 画面非空 |
-| T0.6 | 把 2b 的 Lambert shader 迁到 `RenderKit`，`GPUDriven` 只交可见缓冲 | 迁移 PR | G8 + 两档画面一致 |
-
-### S1 · 几何与材质工业级化（P0，8–12 人日）
-
-| # | 任务 | 说明 |
-|---|---|---|
-| T1.1 | 顶点压缩：位置 `half×4`、法线 `10_10_10_2`、UV `half×2`、切线推导 | 目标 **≤ 20 B/顶点**（当前 32 B） |
-| T1.2 | 索引压缩：≤65535 顶点的网格用 16 bit 局部索引 + `VertexOffset`；大网格独立 32 bit 段 | 池内 90% 网格应命中 16 bit |
-| T1.3 | 材质表 + bindless：`MaterialId → Set 1 slot`，纹理/采样器注册进 4096 表；材质参数走 SSBO | Step 1 的原语在这里兑现 |
-| T1.4 | 池分段：单 `VkBuffer` 上限 256 MB，超出分段；大网格独占段 | 支持 10^8 三角形不 OOM |
-| T1.5 | 网格质量工具：加载期做顶点合并/去重、meshopt 风格压缩（**自研或引入三方 = 待决策 D3**） | |
-
-### S2 · 层次化剔除与 LOD（P0，10–15 人日）
-
-| # | 任务 | 说明 |
-|---|---|---|
-| T2.1 | 实例聚簇：加载期构建实例 BVH（中位数/SAH 切分，叶子 ≤32），节点 SSBO 48 B | 这是"树"，此时才需要 |
-| T2.2 | 工作队列式 DFS 剔除：SSBO 栈 + `atomicAdd`，三态（全内/全外/部分），节点带 mip 提示 | 替代扁平剔除，保留扁平版做 debug oracle |
-| T2.3 | HZB 两趟遮挡：上一帧深度 → min/max 金字塔（compute 降采样）；保守放大避免漏检 | **G4：假阴性 = 0** |
-| T2.4 | 多视图批量：主视图 / 阴影 / 反射，一份 instance 表多套 planes，一次 cull 出多份 args | 阴影不再单独 CPU 提交 |
-| T2.5 | 间接 dispatch 链：cull 输出 → `DispatchIndirect` 决定 meshlet 剔除的 group 数 | "GPU 决定 GPU 的工作量" |
-| T2.6 | LOD 选择：**D1 决策**——(a) cluster LOD（4 级离散，1–2 周）或 (b) virtual geometry（meshlet DAG + 软件光栅，4–6 周） | |
-
-### S3 · 排序与状态批处理（P1，5–8 人日）
-
-| # | 任务 | 说明 |
-|---|---|---|
-| T3.1 | 不透明按管线/材质分桶（GPU 端 bitonic sort 或 CPU 端桶排） | 减少 PSO 切换 |
-| T3.2 | 半透明按深度排序（GPU 端 64-bit key sort） | 与 T2 的可见列表共用缓冲 |
-| T3.3 | early-Z / 深度预pass 的取舍实验（数据驱动，不拍脑袋） | 进 T5 的基准对比 |
-
-### S4 · 打通引擎（P1，10–15 人日）
-
-| # | 任务 | 说明 |
-|---|---|---|
-| T4.1 | `DefaultGame` 接入：`GameWorld` → GPUDriven（实例发布、脏更新） | 第一个真实消费方 |
-| T4.2 | `JimaoGame` 接入：70 个 PCG 网格走池 + 材质 bindless | 第二个消费方，证明 ABI 够用 |
-| T4.3 | PCG 直出：`PCGGeom` 产出 meshlet/cluster 而非只有 SoA 网格 | 程序化内容与 GPU-driven 的原生对接 |
-| T4.4 | GPU skinning：骨骼矩阵 SSBO + compute 蒙皮写回池 | 敌人/角色不再是 CPU 逐骨上传 |
-| T4.5 | 阴影：CSM/VSM 走同一套 cull（T2.4） | 阴影剔除不再是独立系统 |
-| T4.6 | Editor 观测面：MCP 资源 + 工具暴露 GPU 计数/per-pass 毫秒/线框可视化 | 兑现 G6，与引擎的 AI-Native 定位一致 |
-
-### S5 · 性能工程与预算守卫（P0，持续，5 人日打底）
-
-| # | 任务 | 说明 |
-|---|---|---|
-| T5.1 | 每趟 `VkQueryPool` timestamp + 环形历史（已有 RHI 原语） | `JimaoRender` 已有一半，抽成通用 |
-| T5.2 | Benchmark 场景：10k / 100k / 1M 实例，3 档分辨率，脚本化跑 | 数字进 CI |
-| T5.3 | 预算断言：`MAHO_DO_CHECK` 下超预算即失败（GPU 剔除 > 0.4 ms 直接红） | 防性能回退 |
-| T5.4 | 显存预算表：池 / 实例 / HZB / 参数 / 排序缓冲，各给上限并断言 | |
-
-### S6 · 收敛与交付（P0，3–5 人日）
-
-| # | 任务 |
-|---|---|
-| T6.1 | 5 矩阵全量回归（`runtime-{debug,release,shipping}` + `editor-{debug,release}`），0 error / 0 warning |
-| T6.2 | PE 审计（`dumpbin /DEPENDENTS`）+ `Engine/` 零改动 + 跨插件零 `.lib` |
-| T6.3 | 交付文档（对齐 `M5_FOUNDATION_HANDOFF.md` 风格）：ABI、Pass 拓扑、预算、已知取舍 |
-| T6.4 | 回滚预案：`r.GPUDriven.Enable 0` 一步退回 CPU 路径 |
+| **P0.1** | **【Bug 修复】消除 `CullPipeline` PSO Double-Free**：`GPUDrivenModule::CreatePipelines` 通过 `Render->GetOrCreateComputePipeline` 创建了缓存管线，但 `ReleasePipelineResources` 误调了 `RHI->DestroyComputePipeline(CullPipeline)`，导致 `Render` 缓存持悬垂句柄。移除该错误销毁调用（仅置空句柄），并补热重载 / 重复 `Initialize→Shutdown` 测试。 | `Plugins/GPUDriven/Private/GPUDrivenModule.cpp` | `GPUDriven` 模块热卸载/重装 + `Render->Shutdown()` 下 **0 stale handle warning、0 validation error** |
+| **P0.2** | **【Bug 修复】修复 `UnregisterBindlessTexture` 飞行中帧 UAF**：`FVulkanResourceManager::UnregisterBindlessTexture` 当前将槽位立刻推回 `BindlessFreeList`，下一次注册会直接覆写飞行中帧正在采样的 descriptor。改为 **K+1 帧延迟回收队列**（复用 RHI 现有 `DeferredDeletes` 帧号推进机制），在槽位彻底退出飞行后再归还 `BindlessFreeList`。 | `Plugins/RHI/Private/VulkanResources.h/.cpp`、`Plugins/RHI/Private/VulkanRHIModule.cpp` | RHIDemo 新增“每帧注销并立刻重新注册 Bindless 纹理”压力测试，连续跑 16 帧 **0 Validation Error、采样颜色无串槽** |
+| **P0.3** | **解除 Set 0 的 4 个 SSBO 槽位瓶颈**：当前 `KMaxStorageBufferBindings = 4`（binding `12..15`）已被 2b 占满。方案：将 `KMaxStorageBufferBindings` 扩至 **8**（保持 Vulkan 1.1 规范 `maxPerStageDescriptorStorageBuffers >= 4` 的 Mobile 下限兼容，Desktop/HighEnd 开放 8 槽），**或**为 HighEnd 暴露 `IRHI::GetBufferDeviceAddress`（BDA，底层已探测 `Caps.bBufferDeviceAddress`），避免后续 BVH/HZB/Bucket 爆槽。 | `Plugins/RHI/Public/RHI/IRHI.h`、`Plugins/RHI/Private/Vulkan*` | Desktop/HighEnd 管线可正常绑定 ≥ 6 个 SSBO（或通过 BDA 读写 6+ 缓冲），Mobile 1.1 仍 0 Warning |
+| **P0.4** | **RHI 稳态上传核实与 `CopyThroughStaging` 计数器**：RHI 已经支持 `ERHIMemoryUsage::CpuToGpu` 的 VMA 持久映射（`UploadBuffer` 直接 `memcpy + vmaFlushAllocation`，零 staging、零 fence wait）。在 RHI 侧暴露 Debug/Release 统计计数器 `GetBlockingUploadCount()` 与 `GetReadbackCount()`，为 **G1 稳态零同步**提供机器断言手段。 | `Plugins/RHI/Public/RHI/IRHI.h`、`Plugins/RHI/Private/VulkanResources.cpp` | 可在 RHIDemo 中精确断言稳态帧 `BlockingUploadCount` 增量 == 0 |
 
 ---
 
-## 五、需要你拍板的四个决策
+### Phase 1 · 工业级 GPUScene 地基与多视图管线 ABI（P0，5–7 人日）
 
-**D1（最大）· 几何路线**：cluster LOD（离散 4 级，~2 周）还是 virtual geometry（meshlet DAG + 软件光栅，~5 周，Nanite 级）？
-影响 S2 的 60% 与 S1 的顶点格式设计（meshlet 需要 64 B 对齐的 cluster 结构）。
+> 替换 2a/2b 的所有 demo 捷径，确立真正能承载 Two-Phase HZB 和 Multi-View 的数据结构。
 
-**D2 · 平台承诺**：Mobile 1.1 只需"能画、画面一致"（CPU 回退，~3 人日），还是也要 GPU-driven（不可能，Vulkan 1.1 无 indirect count）？
-
-**D3 · 三方库红线**：`meshoptimizer`（顶点/索引压缩事实标准）是否破例？
-自研一个简化版要约 6 人日且质量不如它；破例则 `GPUDriven.dll` 的导入表会多一个静态库（仍是零 DLL 依赖）。
-
-**D4 · GPU 动画**：是否要把蒙皮/morph 也搬到 GPU（T4.4 升 P0）？这决定实例表是否要带骨骼索引与双缓冲历史。
+| 任务 ID | 任务描述 | 验收标准 |
+|---|---|---|
+| **P1.1** | **Persistent GPUScene + Compute Delta Scatter**：废除每帧全量 `UploadBuffer` 到 `GpuOnly` 的做法。改为 **1 份常驻 `GpuOnly` `InstanceBuffer` + 每 Slot 1 个 `CpuToGpu` `DeltaBuffer` + 1 趟 `GPUDriven.Scatter` Compute Pass**；CPU 侧仅提交脏实例的 `(InstanceId, FGPUDrivenInstanceGpu)`，每帧上传量从 O(N) 降到 O(ΔN)。 | 10^4 实例仅更新 10 个时，每帧写入字节 ≤ 2 KB；**G1 达标**（300 帧 0 阻塞上传） |
+| **P1.2** | **MegaGeometryPool 子分配器 + 增量上传**：引入 OffsetAllocator / Slab 子分配器，支持 `RegisterMesh` / `UnregisterMesh` 内存回收与碎片合并；新网格通过 `CpuToGpu` staging 块做单次 GPU `CopyBuffer` 增量拷贝（不再整池重传）；单 `VkBuffer` 超 256 MB 自动分段或预留合理上限。 | 连续注册 1000 个网格，总上传字节 ≤ 池总大小 × 1.2；注销再注册内存不增长 |
+| **P1.3** | **顶点与索引工业级量化**：<br>• 位置放弃 FP16（避免大物体接缝精度崩坏），采用 **局部空间 `UNORM16×3` 量化** + Mesh AABB `Min/Extent` 在 VS 中反量化（6 B/顶点，亚毫米精度）；<br>• 法线/切线采用 **Octahedral 编码（`SNORM16×2` 或 `10_10_10_2`）**；<br>• UV 采用 `half×2`；单顶点总计 **≤ 16–20 B**。<br>• 索引策略：拆分为 **16-bit 局部索引池**（≤ 65535 顶点的网格，占 90%+）与 **32-bit 索引池**（大网格），或统一 32-bit + Vertex Pulling，**绝不在同一 `vkCmdBindIndexBuffer` 中混排**。 | 量化前后顶点位置误差 < 1mm（对 20m 网格）；显存占用下降 ≥ 40% |
+| **P1.4** | **多视图 ABI 与 Hook 契约重构**：<br>• 将单视图 `SetView` 升级为 `BeginFrameViews` / `AddView(FGPUDrivenViewDesc)`（支持 Main / Shadow / Reflection，携带 `ViewFlags` 控制是否启用 Two-Phase HZB）；<br>• 重构 `IGPUDrivenStage.h`：废除“线性 7 阶段 + 给 Hook 传裸 `IRDGBuilder&`”的自相矛盾设计；拆分为 **3 个正交清晰切点**：<br>&nbsp;&nbsp;1. `IGPUDrivenInstanceSource`（CPU 侧 Gather 数据源）；<br>&nbsp;&nbsp;2. `FGPUDrivenCullPredicateHook`（**GLSL 片段注入**，编译进内置 Cull Compute，实现方案 a 的“只加谓词/拒绝”）；<br>&nbsp;&nbsp;3. `IGPUDrivenDrawHook`（接收受限 `FGPUDrivenDrawContext`，只暴露只读 Payload Handle 与 `IRHICommandList&`，绑定材质/PSO 并执行 MDI）；<br>• Hook 注册时绑定 Owner Module 名，热重载卸载时自动校验残留；<br>• 将 2b 内置的 Lambert Shader 迁出到 `Projects/DefaultGame/Plugins/RenderKit` 作为默认 `DrawHook`。 | 多视图（Main + Shadow）同帧各产独立 Draw Args；`GPUDriven.dll` 内部零业务着色器；Hook 注册违规在启动期拦截 |
+| **P1.5** | **异步延迟计数器（N 帧环）**：用 per-slot `GpuToCpu` 持久映射缓冲承接 `CopyBuffer(Count → ReadbackSlot)`，读取 `Frame - K` 的计数，彻底消灭 `GetGpuVisibleCount` 的稳态 `WaitIdle`（阻塞版本仅保留在 `#if !MAHO_BUILD_SHIPPING` 测试接口中）。 | 稳态帧每帧读取统计，**0 次 `WaitIdle`、0 次阻塞回读** |
 
 ---
 
-## 六、建议的执行顺序与里程碑
+### Phase 2 · 材质 Bindless、按桶分类与 Mobile 1.1 回退（P0，5–7 人日）
 
+| 任务 ID | 任务描述 | 验收标准 |
+|---|---|---|
+| **P2.1** | **Bindless 材质表接入**：`MaterialId` 映射到 SSBO 中的 `FMaterialGpu`（含 Set 1 Bindless 纹理槽位索引），着色器启用 `bUseBindlessSet1 = true` + `nonuniformEXT` 采样，消除逐物体纹理重绑。 | 40+ 不同材质物体合并在同一次 MDI 中正确采样，**0 Descriptor 重绑** |
+| **P2.2** | **O(N) 按桶分类（Bucket Classify）**：放弃不透明物体 Bitonic Sort，改为按渲染状态分 **3~4 个固定桶**（`Opaque` / `AlphaTest` / `TwoSided` / `Custom`），Compute 用 Counting Sort / 桶内 Atomic Offset 输出各桶的 `[ArgOffset, MaxDrawCount]` 与独立 `CountBuffer`。 | 多状态混合场景仅需 ≤ 4 次 `DrawIndexedIndirectCount` 完成全部绘制 |
+| **P2.3** | **Mobile 1.1 回退路径**：利用 Vulkan 1.1 Core 原生支持的 `vkCmdDrawIndexedIndirect`（无需 `drawIndirectCount`）：Mobile 下由 CPU 执行同一套视锥剔除公式，写出紧凑 Indirect Args 并拿到精确 `VisibleCount`，再调 `DrawIndexedIndirect(..., VisibleCount)`（若硬件连 `multiDrawIndirect` 都不支持则退化为循环 `DrawIndexed`）。 | `--feature-level=mobile` 下正常渲染，0 Validation Error，可见集合与 Desktop 视锥剔除一致，画面 PSNR 达标（**G5**） |
+
+---
+
+### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
+
+| 任务 ID | 任务描述 | 验收标准 |
+|---|---|---|
+| **P3.1** | **HZB 深度金字塔构建（Compute）**：用 `R32_SFloat`（或 `R16_SFloat` 当 `bExtendedStorageImageFormats` 可用）建立 `floor(log2(max(W,H)))` 级 Mip 金字塔；通过 Compute Pass 对本帧深度做 2×2 **保守 Max（标准深度）或 Min（Reverse-Z）** 降采样，奇数尺寸正确处理 3×3 边界 texel，防止漏检。 | 独立单测验证任意非 2 次幂分辨率（如 `1280×720`）的每一级 HZB 严格保守（≥ 对应区域所有源深度） |
+| **P3.2** | **Two-Phase Occlusion Culling 闭环**：<br>• **Phase 1 Cull**：视锥 + 额外 GLSL 谓词 + 上一帧 HZB → 输出 `VisibleList_1` 与 `DisoccludedList`（被上一帧 HZB 拒掉的视锥内实例）；<br>• **Phase 1 Draw**：按桶 MDI 绘制 `VisibleList_1` 并写本帧深度；<br>• **Build HZB**：用本帧深度建精确 HZB；<br>• **Phase 2 Cull**：仅对 `DisoccludedList`（通过 `DispatchIndirect` 动态决定线程组数！）用本帧精确 HZB 重测 → 输出 `VisibleList_2`；<br>• **Phase 2 Draw**：补画 `VisibleList_2`。 | **G4 黄金断言**：测试场景放置大墙遮挡一半物体 + 模拟相机瞬间切机位/物体新露头，开/关 HZB 剔除的最终颜色图 **逐像素 diff == 0**，且稳定视角下被遮挡物 `Phase1+Phase2` 总绘制数显著下降 |
+| **P3.3** | **引入 `meshoptimizer`（私有静态库）与 4 级离散 Cluster LOD**：<br>• 将 `meshoptimizer` 收入 `ThirdParty/meshoptimizer` 并私有静态链接进 `GPUDriven.dll`；<br>• 加载期生成顶点缓存优化 + 4 级离散 LOD（LOD0–LOD3）与每级 Cluster 包围球；<br>• GPU Cull 根据投影屏幕尺寸自动选择 LOD 对应的 `MeshRange`。 | `dumpbin /DEPENDENTS GPUDriven.dll` 仍零新增 DLL；远距离物体自动切低模，面数下降 ≥ 50% |
+| **P3.4** | **Instance BVH / 2-Level 层次剔除（面向 10^5~10^6 规模）**：<br>• 静态/半静态实例构建 2-Level 聚簇（Cluster AABB 节点，每簇 ≤ 64 实例，48 B/节点），动态实例归入单独扁平簇；<br>• Compute 先剔除 Cluster 节点（整簇全在视锥外或被 HZB 粗级 Mip 遮挡直接剪枝），存活簇再展开实例剔除；<br>• 保留扁平剔除作为 Debug Oracle，支持双跑比对。 | 10^5 实例基准中，层次剔除可见集合与扁平 Oracle **100% 一致**，GPU 剔除耗时明显低于扁平基线 |
+
+---
+
+### Phase 4 · 双项目实战接入、观测面与全矩阵收敛（P0/P1，8–12 人日）
+
+| 任务 ID | 任务描述 | 验收标准 |
+|---|---|---|
+| **P4.1** | **`DefaultGame` 接入**：`GameWorld` / `SceneMirror` 改为单向向 `GPUDriven` 推送脏实例；`RenderKit` 注册 Opaque/Shadow `DrawHook`，用 Bindless 材质替代逐物体绑定。 | `MahoScene3DDemo` 与 `MahoAgentHost` 全部走 GPU-Driven 跑通，0 回归 |
+| **P4.2** | **`JimaoGame` 接入**：将 `JimaoRender` 的 247 个静态绘制（目前每帧 ~1235 次 Descriptor 写入）迁移到 `GPUDriven` + Bindless；Shadow View 复用同一套 Cull。 | `Jimao3A --headless --autoplay --frames=120` 完整通关，0 Validation Error，Opaque Pass 耗时显著下降 |
+| **P4.3** | **可观测与 MCP 暴露（Editor Only）**：通过 RDG `GetLastFrameGpuTimings` 汇总 `Scatter / Phase1Cull / Phase1Draw / BuildHZB / Phase2Cull / Phase2Draw` 每趟 GPU 毫秒耗时、各阶段可见/剔除计数与池显存占用，经 `MahoMCP` 暴露给 AI Agent 诊断。 | `McpClientSmokeTest` 可读到完整 GPU-Driven 指标；`Shipping` 零残留 |
+| **P4.4** | **10^5 实例 Benchmark 与 5 矩阵全量回归**：<br>• 编写脚本化 Benchmark（10k / 100k 实例，1080p，记录 CPU/GPU 耗时趋势，验证 **G2 / G3**）；<br>• 跑通全部 5 个构建单元（`runtime-{debug,release,shipping}` + `editor-{debug,release}`）；<br>• 跑通 PE 审计（**G8**）、CI 回放确定性比对（**G7**）、`r.GPUDriven.Enable 0` 回滚开关验证；<br>• 产出 `docs/GPU_DRIVEN_HANDOFF.md`。 | 5 矩阵 0 Error / 0 Warning；`MahoSandbox`、`MahoRHIDemo`、`MahoScene3DDemo`、`Jimao3A` 全绿 |
+
+---
+
+## 四、明确延后项（不纳入本 6 周闭环，留作后续大版本）
+
+以下内容已评审确认**不放入当前闭环**，防止范围失控：
+1. **Nanite 级 Virtual Geometry 与 Compute 软件光栅**：待离散 Cluster LOD 稳定后再评估作为 M4 独立里程碑。
+2. **GPU Prefix Sum 确定性流压缩**：不透明受深度测试保护，不需要在热路径支付多趟前缀和带宽；CI 确定性采用排序后集合比对（G7）。
+3. **GPU 端半透明 Radix/Bitonic 深度排序**：半透明对象数量远少于不透明，维持独立 Pass 或 CPU 侧排序，用 `InstanceId` 做低位 tie-breaker 保证确定性。
+4. **Compute 预蒙皮写回 MegaPool**：骨骼蒙皮继续沿用现有 SSBO 矩阵调色板，待角色数量成为瓶颈时再做 GPU 蒙皮写回。
+5. **PCG 直接产出 Meshlet**：待 Phase 3.3 `meshoptimizer` 管线稳定后，再在 `PCGGeom` 或资产导入阶段统一对接。
+
+---
+
+## 五、6 周推进节奏总览
+
+```text
+Week 1  Phase 0 (P0.1~P0.4) + P1.1
+        ── 修完 PSO double-free & Bindless 延迟释放，扩 SSBO/BDA，落地 Delta Scatter（G1 达标）
+
+Week 2  Phase 1 (P1.2~P1.5) + Phase 2 (P2.1~P2.2)
+        ── MegaPool 子分配、UNORM16 量化、多视图+三切点 Hook 重构、Bindless 材质与按桶分类
+
+Week 3  Phase 3 (P3.1~P3.2)
+        ── 保守 HZB 金字塔 + 真正的 Two-Phase Occlusion Culling 闭环（G4 零假阴性达标）
+
+Week 4  Phase 3 (P3.3~P3.4)
+        ── 静态接入 meshoptimizer 做 4 级 Cluster LOD + 2-Level Instance BVH（10^5 实例验证）
+
+Week 5  Phase 2 (P2.3) + Phase 4 (P4.1~P4.2)
+        ── Mobile 1.1 CPU 剔除回退（G5 达标）+ DefaultGame & JimaoGame 双项目实战接入
+
+Week 6  Phase 4 (P4.3~P4.4)
+        ── MCP 观测面、10^5 Benchmark、5 矩阵全量回归、PE 审计与 Handoff 交付（G6~G8 达标）
 ```
-M1（≈3 周）  S0′(阶段机) + S1′(默认 hook + Mobile 回退) + 原 S0 的 T0.1–T0.3 + T5.1
-             ── 稳态无同步、池增量、阶段机可测，G1/G2 达标
-M2（≈6 周）  S1(顶点压缩/bindless) + S2(层次剔除/HZB/LOD) + S3(排序)   ── G3/G4 达标
-M3（≈9 周）  S4(项目接入/GPU 蒙皮) + S5(预算守卫) + S6(全矩阵交付)     ── G5–G8 达标
-```
-
-**依赖红线**：S0 不做完，S1–S3 全部白做（上传与分配是地基）；
-S1 的顶点格式不做完，S2 的 meshlet 结构要返工（**D1 必须在 M1 结束前定**）；
-S3 的排序依赖 S2 的可见列表格式（先定 ABI，再实现）。
-
----
-
-## 七、风险登记
-
-| 风险 | 影响 | 缓解 |
-|---|---|---|
-| HZB 保守性做错 → 物体闪烁 | 直接不可出货 | G4 逐像素一致性断言 + 扁平版 oracle 双跑对比 |
-| Mobile 回退路径与 GPU 路径画面不一致 | 双平台验收失败 | 同一份 range/instance 数据源，两条实现只换"谁做剔除" |
-| 池子碎片化 | 长时间运行后无法追加 | T0.2 的回收 + 池分段（T1.4）+ 预算断言 |
-| Virtual geometry 工作量爆炸 | 里程碑失控 | D1 先选 cluster LOD，virtual geometry 作为 M4 可选 |
-| 引擎其它系统（ECS/Asset）与 GPU 场景双写 | 数据不一致 | T4.1 明确"GPU Scene 是渲染侧唯一真相，ECS 是逻辑侧真相，单向发布" |
