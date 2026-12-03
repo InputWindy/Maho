@@ -86,10 +86,10 @@ struct FGPUDrivenInstanceGpu
 	/// @brief `xyz` = world bound centre, `w` = world bound radius (`<= 0` disables culling).
 	FVec4 Bounds;
 
-	/// @brief `x` = mesh range index, `y` = the caller's `UserData`, `z` / `w` = reserved (padding).
+	/// @brief `x` = mesh range index, `y` = the caller's `UserData`, `z` = bucket, `w` = reserved.
 	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
 	std::uint32_t UserData  = 0;
-	std::uint32_t Reserved0 = 0;
+	std::uint32_t Bucket    = 0;
 	std::uint32_t Reserved1 = 0;
 };
 
@@ -232,7 +232,7 @@ struct FGPUDrivenScatterEntry
 	FVec4         Bounds;
 	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
 	std::uint32_t UserData  = 0;
-	std::uint32_t Reserved3 = 0;
+	std::uint32_t Bucket    = 0;
 	std::uint32_t Reserved4 = 0;
 };
 
@@ -454,6 +454,8 @@ public:
 
 	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
 	bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) override;
+	bool GetGpuBucketCounts(std::uint32_t ViewIndex,
+		std::uint32_t (&OutCounts)[KGPUDrivenBucketCount]) override;
 
 	// ── IGPUDrivenStageRegistry ───────────────────────────────────────────────────────────
 	[[nodiscard]] bool IsRegistryReady() const noexcept override;

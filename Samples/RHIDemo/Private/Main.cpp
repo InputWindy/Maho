@@ -2674,6 +2674,8 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			Culled[Index].Tint  = bInFront ? Maho::FVec4{ 0.9f, 0.5f, 0.2f, 1.0f }
 										   : Maho::FVec4{ 0.1f, 0.9f, 0.3f, 1.0f };
 			Culled[Index].UserData = static_cast<std::uint32_t>(Index);
+			// P2.2: spread the visible set over all four render-state buckets (8 each of the 32 in front).
+			Culled[Index].Bucket = static_cast<std::uint32_t>(Index % 4u);
 		}
 		Driven->SetInstances(Culled);
 		Checks.Expect(Driven->GetInstanceCount() == 64u, "S2b: 64 instances published");
@@ -2892,6 +2894,17 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			// that the two views disagree — each culled the same scene independently.
 			Checks.Expect(AwayVisible < MainVisible,
 				"P1.4: the away-facing view culled the vast majority (independent per-view culling)");
+
+			// P2.2: the cull pass compacted each render-state bucket entirely on the GPU.
+			std::uint32_t BucketCounts[Maho::KGPUDrivenBucketCount] = { 0, 0, 0, 0 };
+			const bool    bBucketRead = Driven->GetGpuBucketCounts(0u, BucketCounts);
+			Checks.Expect(bBucketRead, "P2.2: the per-bucket counters were read back");
+			Checks.Expect(BucketCounts[0] == 8u && BucketCounts[1] == 8u && BucketCounts[2] == 8u
+					&& BucketCounts[3] == 8u,
+				"P2.2: the 32 visible instances split 8/8/8/8 across the four buckets");
+			Checks.Expect(Driven->GetLastFrameStats().DrawCalls
+					== Maho::KGPUDrivenBucketCount * Driven->GetViewCount(),
+				"P2.2: the draw stage issued exactly ONE multi-draw per bucket per view");
 
 			(void)Render.DestroyRenderTarget("GPUDrivenTestColor2");
 			(void)Render.DestroyRenderTarget("GPUDrivenTestDepth2");

@@ -329,7 +329,7 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			// Per (view, slot) draw counter. View 0 is created here; `SetViews` creates the rest, because
 			// the view set is configured after `Initialize`.
 			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = sizeof(std::uint32_t);
+			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
@@ -795,6 +795,7 @@ FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
 		? Source.MeshId
 		: KGPUDrivenInvalidMeshId;
 	Target.UserData  = Source.UserData;
+	Target.Bucket    = (std::min)(Source.Bucket, static_cast<std::uint32_t>(KGPUDrivenBucketCount - 1));
 	return Target;
 }
 
@@ -861,6 +862,7 @@ void FGPUDrivenModule::BuildScatterBatch(bool bForceFull)
 		Entry.Bounds    = Source.Bounds;
 		Entry.MeshRange = Source.MeshRange;
 		Entry.UserData  = Source.UserData;
+		Entry.Bucket    = Source.Bucket;
 		DeltaScratch.push_back(Entry);
 	};
 
@@ -947,7 +949,7 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 				continue;
 			}
 			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = sizeof(std::uint32_t);
+			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
@@ -1014,14 +1016,48 @@ bool FGPUDrivenModule::GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t
 	// BLOCKING by contract (one device readback): the caller is a test / a stats overlay at a frame
 	// boundary, and that view's cull must have finished before the counter means anything.
 	RHI->WaitIdle();
-	std::byte Bytes[sizeof(std::uint32_t)] = {};
+	// The counters are PER BUCKET, so "visible" is their SUM: reading only the first word would report
+	// bucket 0's share and silently under-count every frame that uses more than one render state.
+	std::byte Bytes[sizeof(std::uint32_t) * KGPUDrivenBucketCount] = {};
 	if (!RHI->ReadbackBuffer(CountBuffers[ViewIndex][LastCullSlot], Bytes))
 	{
 		return false;
 	}
-	std::memcpy(&OutVisible, Bytes, sizeof(std::uint32_t));
-	LastStats.Visible   = OutVisible;
-	LastStats.DrawCalls = OutVisible;
+	std::uint32_t Buckets[KGPUDrivenBucketCount] = { 0, 0, 0, 0 };
+	std::memcpy(Buckets, Bytes, sizeof(Buckets));
+	for (const std::uint32_t Count : Buckets)
+	{
+		OutVisible += Count;
+	}
+	LastStats.Visible = OutVisible;
+	return true;
+}
+
+bool FGPUDrivenModule::GetGpuBucketCounts(std::uint32_t ViewIndex,
+	std::uint32_t (&OutCounts)[KGPUDrivenBucketCount])
+{
+	for (std::uint32_t& Count : OutCounts)
+	{
+		Count = 0;
+	}
+	if (!bResourcesReady || !bPassesRecorded || RHI == nullptr || LastCullSlot >= KMaxSlots
+		|| ViewIndex >= KGPUDrivenMaxViews)
+	{
+		return false;
+	}
+	if (!CountBuffers[ViewIndex][LastCullSlot].IsValid())
+	{
+		return false;
+	}
+
+	// Same blocking contract as `GetGpuVisibleCount`: a frame-boundary diagnostic, never a per-frame read.
+	RHI->WaitIdle();
+	std::byte Bytes[sizeof(std::uint32_t) * KGPUDrivenBucketCount] = {};
+	if (!RHI->ReadbackBuffer(CountBuffers[ViewIndex][LastCullSlot], Bytes))
+	{
+		return false;
+	}
+	std::memcpy(OutCounts, Bytes, sizeof(OutCounts));
 	return true;
 }
 
@@ -1472,7 +1508,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 
 		FRHIBufferDesc CountDesc{};
-		CountDesc.SizeBytes = sizeof(std::uint32_t);
+		CountDesc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
 		CountDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 			| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 		CountDesc.DebugName = "GPUDriven.DrawCount";
@@ -1480,7 +1516,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			CountBuffers[ViewIndex][Slot], CountDesc, ERHIBufferState::StorageReadWrite);
 
 		FRHIBufferDesc CommandDesc{};
-		CommandDesc.SizeBytes = static_cast<std::uint64_t>(MaxInstances) * 20u;
+		CommandDesc.SizeBytes = static_cast<std::uint64_t>(MaxInstances) * 20u * KGPUDrivenBucketCount;
 		CommandDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 			| ERHIBufferUsage::TransferDst;
 		CommandDesc.DebugName = "GPUDriven.Commands";
@@ -1524,7 +1560,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 					List.BufferBarrier(CountBuffer, ERHIBufferState::StorageReadWrite,
 						ERHIBufferState::TransferDst);
-					List.FillBuffer(CountBuffer, 0, sizeof(std::uint32_t), 0u);
+					List.FillBuffer(CountBuffer, 0, sizeof(std::uint32_t) * KGPUDrivenBucketCount, 0u);
 					List.BufferBarrier(CountBuffer, ERHIBufferState::TransferDst,
 						ERHIBufferState::StorageReadWrite);
 
@@ -1597,8 +1633,20 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.BindVertexBuffer(2, UVBuffer, 0);
 					List.BindIndexBuffer(IndexBuffer, 0, true);
 					List.PushConstants(DrawPipeline, 0, KDrawPushBytes, &DrawPush);
-					List.DrawIndexedIndirectCount(CommandBuffer, 0, CountBuffer, 0, MaxInstances,
-						sizeof(FRHIDrawIndexedIndirectCommand));
+					// ONE multi-draw per bucket (P2.2): the cull pass already compacted each render state
+					// into its own window of `CommandBuffer`, so the CPU issues a FIXED number of calls no
+					// matter how many instances or materials the frame holds.
+					constexpr std::uint32_t KBucketStride =
+						static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand));
+					const std::uint64_t BucketWindowBytes =
+						static_cast<std::uint64_t>(MaxInstances) * KBucketStride;
+					for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
+					{
+						List.DrawIndexedIndirectCount(CommandBuffer,
+							BucketWindowBytes * Bucket, CountBuffer,
+							static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket, MaxInstances,
+							KBucketStride);
+					}
 					List.EndRendering();
 				};
 			});
@@ -1606,6 +1654,9 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 	bPassesRecorded     = true;
 	LastStats.Scattered = static_cast<std::uint32_t>(ScatterCount);
+	// ONE multi-draw per bucket per view: the CPU submission count is a CONSTANT, never a function of the
+	// instance or material count (the G2 "submission is O(1)" gate).
+	LastStats.DrawCalls = static_cast<std::uint32_t>(ViewCount) * KGPUDrivenBucketCount;
 }
 
 } // namespace Maho::GPUDriven

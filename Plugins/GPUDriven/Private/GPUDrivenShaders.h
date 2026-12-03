@@ -105,7 +105,10 @@ layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; 
 // The command list is written as FIVE uints per entry, which is the exact 20 B stride of
 // `VkDrawIndexedIndirectCommand`; a `uvec4`-based struct could not express that stride.
 layout(set = 0, binding = 14) writeonly buffer DrawCommands { uint uWords[]; };
-layout(set = 0, binding = 15) buffer DrawCount { uint uCount; };
+// One counter PER BUCKET (P2.2): the cull pass compacts each render-state bucket independently, so the
+// draw stage can issue one multi-draw per bucket instead of sorting the whole visible list.
+#define K_BUCKETS 4
+layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS]; };
 
 layout(push_constant) uniform Push
 {
@@ -141,13 +144,16 @@ void main()
     }
   }
 
-  const uint Slot = atomicAdd(uCount, 1u);
+  // Bucket the instance into its render-state run. `uParams.y` is the PER-BUCKET capacity, so each bucket
+  // owns a fixed window of the command table and the draw stage knows the stride without any CPU bookkeeping.
+  const uint Bucket = min(Inst.Meta.z, uint(K_BUCKETS - 1));
+  const uint Slot = atomicAdd(uCounts[Bucket], 1u);
   if (Slot >= uint(pc.uParams.y))
   {
-    return; // the command table is full: drop instead of overrunning it
+    return; // that bucket's window is full: drop instead of overrunning it
   }
 
-  const uint Base = Slot * 5u;
+  const uint Base = (Bucket * uint(pc.uParams.y) + Slot) * 5u;
   uWords[Base + 0u] = Range.Range.y; // indexCount
   uWords[Base + 1u] = 1u;            // instanceCount
   uWords[Base + 2u] = Range.Range.x; // firstIndex

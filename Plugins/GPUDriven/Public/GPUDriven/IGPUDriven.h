@@ -176,6 +176,14 @@ struct FGPUDrivenMeshDesc
 	std::string_view DebugName;
 };
 
+/// @brief How many render-state buckets the visible set is partitioned into.
+///
+/// A bucket is a RENDER STATE, not a material: `Opaque`, `AlphaTest`, `TwoSided`, `Custom`. The cull pass
+/// compacts each one into its own run of draw commands and its own counter, so the draw stage issues ONE
+/// `DrawIndexedIndirectCount` per bucket instead of sorting the whole list on the GPU (an O(N log N) sort
+/// for something a 4-way bucket partition does in O(N)).
+inline constexpr std::uint32_t KGPUDrivenBucketCount = 4;
+
 /// @brief One instance the GPU scene renders this frame.
 ///
 /// `BoundsCenter` / `BoundsRadius` are in WORLD space and are what the cull pass tests, so a caller must
@@ -200,6 +208,12 @@ struct FGPUDrivenInstanceDesc
 
 	/// @brief Opaque per-instance payload the game may use to map a GPU draw back to its own object.
 	std::uint32_t UserData = 0;
+
+	/// @brief Which render-state bucket this instance belongs to (`0 .. KGPUDrivenBucketCount-1`).
+	///
+	/// Clamped by the plugin (an out-of-range value falls into the last bucket rather than being dropped),
+	/// so a caller that never sets it lands in bucket 0 — one bucket, one draw, exactly the old behaviour.
+	std::uint32_t Bucket = 0;
 };
 
 /// @brief How many views one frame may declare (main / shadow cascades / reflection probes).
@@ -397,6 +411,13 @@ public:
 	/// @param ViewIndex Which published view to read (`>= GetViewCount()` answers `false`).
 	/// @return `false` when the plugin is not initialized / indirect draws are unsupported.
 	virtual bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) = 0;
+
+	/// @brief Reads one view's PER-BUCKET counters back (the proof that bucketing really partitioned).
+	///
+	/// Same blocking contract as `GetGpuVisibleCount`. A caller that never sets `Bucket` sees every visible
+	/// instance in `OutCounts[0]` and zeros elsewhere, which is exactly the single-bucket behaviour.
+	virtual bool GetGpuBucketCounts(std::uint32_t ViewIndex,
+		std::uint32_t (&OutCounts)[KGPUDrivenBucketCount]) = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the GPU-driven service (`nullptr` when not installed).
