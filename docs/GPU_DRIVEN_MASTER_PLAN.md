@@ -1,7 +1,22 @@
 # Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
 > **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
-> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**P2.1b 根因假设（下一轮的第一个实验，只需一次构建）**：
+> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**已排除的假设（第 12 轮，读代码即可证伪，无需构建）**：
+「渲染器 PSO 缓存没把 `bUseBindlessSet1` 纳入 key」——**不成立**。
+- `Plugins/Render/Private/RenderModule.cpp:158 / 207`：hash 里 `Mix(Desc.bUseBindlessSet1 ? 1u : 0u)`；
+- `…:1148 / 1226`：相等比较里 `Entry.bUseBindlessSet1 == Desc.bUseBindlessSet1`；
+- `Plugins/RHI/Private/VulkanResources.cpp:1684 / 1999`：`setLayoutCount = bUseBindlessSet1 ? 2u : 1u`，Set 1 确实被追加。
+- 且 RHIDemo 中既有的 `GpuDriven.CacheProbe.Plain` / `.Bindless` 两条断言**一直是通过的**。
+
+**因此故障域进一步缩小到两处**：
+(a) GPUDriven 的 Draw 同时用了「3 个 Set 0 SSBO + Set 1」这一**组合**（Step 1 的测试只有 1 个 SSBO）；
+(b) `#define GD_BINDLESS_MATERIALS` 这条 **fragment 变体的编译路径**（`GL_EXT_nonuniform_qualifier` 触发的
+Vulkan 1.2 目标重试）产出的 SPIR-V 与 1.3 设备的实际布局不一致。
+
+**下一轮的判定方法（两条各一次构建，互斥）**：先在 bindless 变体里**只留 Set 1、把材质 SSBO 改成 push
+constant 传基色**（去掉第三个 SSBO）——若通过，则是 (a)；若仍失败，则是 (b)，届时检查
+`ShaderCompiler` 重试后的 SPIR-V 是否真的带 `RuntimeDescriptorArray`。
+**P2.1b 根因假设（下一轮的第一个实验，只需一次构建）**：
 两轮失败的校验报文都指向「**描述符里那张图属于别的资源**」——
 第 10 轮 `expects TRANSFER_SRC, current COLOR_ATTACHMENT`，本轮 `expects COLOR_ATTACHMENT, current UNDEFINED`。
 报文里 "expects" 的布局取自**描述符写入时**的图像状态，而它既不是 `SHADER_READ_ONLY` 也不是我传的那张 4×4 贴图 ——
