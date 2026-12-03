@@ -437,7 +437,6 @@ inline void GatherPayload(IGameWorld& World, FEntity Entity, FEntityPayload& Out
 	Result.Set("drawCalls", FJsonValue::Integer(static_cast<std::int64_t>(Stats.DrawCalls)));
 	Result.Set("meshRanges", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetMeshRangeCount())));
 	Result.Set("poolVertices", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetPoolVertexCount())));
-	Result.Set("poolVertices", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetPoolVertexCount())));
 	Result.Set("uploadedBytesTotal",
 		FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetUploadedBytesTotal())));
 	// The cull ratio is what makes the number actionable: 1.0 means nothing was culled.

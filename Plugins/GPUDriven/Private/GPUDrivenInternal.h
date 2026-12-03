@@ -509,7 +509,7 @@ public:
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
-	/// @brief Emits one `GPUDriven.Draw` pass. Both two-phase draws are the same call, Clear apart.
+	/// @brief Emits one `GPUDriven.Draw` pass. Both two-phase draws are the same call, `bClear` apart.
 	void AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Color, FRDGTextureHandle Depth,
 		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
 		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
@@ -530,7 +530,7 @@ public:
 	bool ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
 		std::uint32_t Height, std::vector<std::byte>& OutRgba8) override;
 	[[nodiscard]] bool GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& OutTexture,
-		std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept override;;
+		std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept override;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);

@@ -115,8 +115,22 @@ inline constexpr std::string_view KPhase2Shader = R"GLSL(#version 450
 
 layout(local_size_x = 64) in;
 
-struct Instance { vec4 Bounds; uvec4 Meta; };
-struct MeshRange { uint FirstIndex; uint IndexCount; uint VertexBase; uint Pad0; vec4 Min; vec4 Extent; uvec4 Pad1; };
+// Both structs mirror the C++ records byte for byte: `FGPUDrivenInstanceGpu` is 112 B and
+// `FGPUDrivenMeshRangeGpu` is 48 B. A short declaration here does not fail to compile -- it silently reads
+// the previous record's tail, which is exactly how a "closed" two-phase loop stays broken.
+struct Instance
+{
+  mat4  Model;
+  vec4  Tint;
+  vec4  Bounds;
+  uvec4 Meta;
+};
+struct MeshRange
+{
+  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
+  vec4  Min;     // xyz = object-space AABB minimum
+  vec4  Extent;  // xyz = object-space AABB extent
+};
 
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
 layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
@@ -192,11 +206,11 @@ void main()
   }
   const MeshRange RangeData = uRanges[Range];
   const uint Base = (Bucket * uint(pc.uParams.y) + Index) * 5u;
-  uWords[Base + 0u] = RangeData.IndexCount;
-  uWords[Base + 1u] = 1u;
-  uWords[Base + 2u] = RangeData.FirstIndex;
-  uWords[Base + 3u] = RangeData.VertexBase;
-  uWords[Base + 4u] = Id;
+  uWords[Base + 0u] = RangeData.Range.y; // indexCount
+  uWords[Base + 1u] = 1u;                // instanceCount
+  uWords[Base + 2u] = RangeData.Range.x; // firstIndex
+  uWords[Base + 3u] = RangeData.Range.z; // vertexOffset
+  uWords[Base + 4u] = Id;                // firstInstance
 }
 )GLSL";
 
@@ -264,10 +278,15 @@ struct Instance
   uvec4 Meta;    // x = mesh range index, y = UserData, zw = reserved
 };
 
+// 48 B, matching `FGPUDrivenMeshRangeGpu`: `uvec4 Range` (FirstIndex / IndexCount / VertexBase /
+// UserData), then the OBJECT-SPACE AABB the vertex stage decodes the quantized positions with. The stride
+// is the whole contract: a 32 B declaration here reads every range past index 0 at the wrong offset and
+// writes garbage into the indirect command, which is why the test publishes instances with MeshA AND MeshB.
 struct MeshRange
 {
   uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
-  vec4  Bounds;  // xyz = object centre, w = radius
+  vec4  Min;     // xyz = object-space AABB minimum
+  vec4  Extent;  // xyz = object-space AABB extent
 };
 
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
@@ -349,8 +368,10 @@ void main()
       {
         // Queue it instead of dropping it: Phase 2 re-tests this list against the pyramid built from
         // THIS frame, which is the only way a newly revealed instance survives.
+        // ONE shared queue, so ONE shared counter: the bucket travels inside the packed entry. Using the
+        // per-bucket counter here would let bucket 0 and bucket 1 both claim slot 0 of the same list.
         const uint Bucket     = min(Inst.Meta.z, uint(K_BUCKETS - 1));
-        const uint Slot       = atomicAdd(uCounts[K_BUCKETS + Bucket], 1u);
+        const uint Slot       = atomicAdd(uCounts[K_BUCKETS], 1u);
         const uint DeferredAt = 4u * uint(pc.uParams.y) * 5u; // the command windows, then this list
         if (Slot < uint(pc.uParams.y))
         {

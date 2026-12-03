@@ -2328,8 +2328,10 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 		Checks.Expect(ReRegistered != Resources.GreenIndex,
 			"P0.2: the replacement landed on its own slot, never on the live one");
 
-		// Drain the quarantine through real frame boundaries, then prove the slot really comes back:
-		// after enough `BeginFrameSlot` cycles the retired index must be reusable again (no leak).
+		// Drain the quarantine through real frame boundaries, then prove the slot really comes back.
+		// The assertion is STRICT (`== FreedRed`), not just "a registration succeeded": the old weak form
+		// passed even when the quarantine never drained at all, because the table simply handed out a
+		// brand-new slot and leaked the retired one forever.
 		{
 			for (int Slot = 0; Slot < 8; ++Slot)
 			{
@@ -2339,6 +2341,8 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 				RHI.RegisterBindlessTexture(GreenTexture, Maho::ERHISamplerType::NearestClamp);
 			Checks.Expect(AfterQuarantine != Maho::KInvalidBindlessIndex,
 				"P0.2: registration still succeeds after the quarantine drains");
+			Checks.Expect(AfterQuarantine == FreedRed,
+				"P0.2: the quarantined slot is REUSED after the drain (no permanent leak)");
 			RHI.UnregisterBindlessTexture(AfterQuarantine);
 		}
 
@@ -2836,7 +2840,10 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		for (std::size_t Index = 0; Index < Culled.size(); ++Index)
 		{
 			const bool bInFront = Index < 32u;
-			Culled[Index].MeshId = MeshA;
+			// MeshA AND MeshB on purpose: two mesh ranges exercise the 48 B stride of
+			// `FGPUDrivenMeshRangeGpu`. With every instance on range 0 the stride never matters and a
+			// 32 B declaration in the cull shader passes the whole suite (it did).
+			Culled[Index].MeshId = (Index % 2u == 0u) ? MeshA : MeshB;
 			Culled[Index].BoundsRadius = 0.5f;
 			Culled[Index].BoundsCenter = bInFront
 				? Maho::FVec3{ (static_cast<float>(Index % 8u) - 3.5f) * 0.4f,

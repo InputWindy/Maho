@@ -412,22 +412,7 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
 			Desc.DebugName = "GPUDriven.DrawCount";
 			CountBuffers[0][Slot] = RHI->CreateBuffer(Desc);
-			if (!CullViewBuffers[0][Slot].IsValid())
-		{
-			FRHIBufferDesc ViewBufferDesc{};
-			ViewBufferDesc.SizeBytes = KCullViewBytes;
-			ViewBufferDesc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
-			ViewBufferDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
-			ViewBufferDesc.DebugName = "GPUDriven.CullView";
-			CullViewBuffers[0][Slot] = RHI->CreateBuffer(ViewBufferDesc);
-			if (!CullViewBuffers[0][Slot].IsValid())
-			{
-				MAHO_LOG_ERROR("GPUDriven", "cull view buffer creation failed (slot={})", Slot);
-				ReleaseSlotBuffers();
-				return false;
-			}
-		}
-		if (!CountBuffers[0][Slot].IsValid())
+			if (!CountBuffers[0][Slot].IsValid())
 			{
 				MAHO_LOG_ERROR("GPUDriven", "draw counter creation failed (slot={})", Slot);
 				ReleaseSlotBuffers();
@@ -530,6 +515,51 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	}
 
 	ReleasePipelineResources();
+
+	// The HZB pair, the debug probe's level table and the occluder fallback are all plugin-owned textures.
+	// Leaving them out of this function is what made the RHI's leak reclaimer report 13/19 handles at
+	// shutdown: every one of these is a real `vkDestroyTexture` that nobody was calling.
+	for (FRHITextureHandle& Texture : HzbLevels)
+	{
+		if (Texture.IsValid())
+		{
+			InRHI.DestroyTexture(Texture);
+		}
+		Texture = {};
+	}
+	HzbLevelCount = 0;
+	HzbWidth      = 0;
+	HzbHeight     = 0;
+	for (auto& Parity : HzbChain)
+	{
+		for (FRHITextureHandle& Texture : Parity)
+		{
+			if (Texture.IsValid())
+			{
+				InRHI.DestroyTexture(Texture);
+			}
+			Texture = {};
+		}
+	}
+	HzbParityBuilt = { false, false };
+	HzbChainWidth  = 0;
+	HzbChainHeight = 0;
+	if (DepthColorTexture.IsValid())
+	{
+		InRHI.DestroyTexture(DepthColorTexture);
+	}
+	DepthColorTexture = {};
+	DepthColorWidth   = 0;
+	DepthColorHeight  = 0;
+	if (HzbFallback.IsValid())
+	{
+		InRHI.DestroyTexture(HzbFallback);
+	}
+	HzbFallback        = {};
+	HzbOccluder        = {};
+	bOcclusionEnabled  = false;
+	bOccluderExplicit  = false;
+
 	PoolPositions.clear();
 	PoolNormals.clear();
 	PoolUV0.clear();
@@ -1099,27 +1129,6 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 			return false;
 		}
 	}
-	if (!Phase2Pipeline.IsValid())
-	{
-		if (!Render->CompileGlslStageToSpirv(Detail::KPhase2Shader, EShaderStageType::Compute,
-				Phase2Spirv))
-		{
-			MAHO_LOG_ERROR("GPUDriven", "the Phase-2 cull kernel failed to compile");
-			return false;
-		}
-		FRHIComputePipelineDesc Desc{};
-		Desc.ComputeSpirv               = Phase2Spirv;
-		Desc.PushConstantBytes          = 16u;
-		Desc.UniformBindingCount        = 1;
-		Desc.SampledTextureBindingCount = 1;
-		Desc.StorageBufferBindingCount  = 4;
-		Desc.DebugName                  = "GPUDriven.Phase2Cull";
-		Phase2Pipeline = Render->GetOrCreateComputePipeline(Desc);
-		if (!Phase2Pipeline.IsValid())
-		{
-			return false;
-		}
-	}
 	return true;
 }
 
@@ -1244,6 +1253,30 @@ bool FGPUDrivenModule::EnsureHzbPipelines()
 		Desc.DebugName                = "GPUDriven.Hzb";
 		HzbPipeline = Render->GetOrCreateComputePipeline(Desc);
 		if (!HzbPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	// The Phase-2 re-test kernel. Its creation used to live inside the DEBUG PROBE (`BuildAndRead`) -- which
+	// was the tell that the pass itself had never been wired: a pipeline only a diagnostic creates is a
+	// pipeline the frame never uses. It belongs here, next to the other compute pipelines.
+	if (!Phase2Pipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KPhase2Shader, EShaderStageType::Compute,
+				Phase2Spirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the Phase-2 cull kernel failed to compile");
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv               = Phase2Spirv;
+		Desc.PushConstantBytes          = 16u;
+		Desc.UniformBindingCount        = 1;
+		Desc.SampledTextureBindingCount = 1;
+		Desc.StorageBufferBindingCount  = 4;
+		Desc.DebugName                  = "GPUDriven.Phase2Cull";
+		Phase2Pipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!Phase2Pipeline.IsValid())
 		{
 			return false;
 		}

@@ -500,6 +500,13 @@ void FVulkanResourceManager::UnregisterBindlessTexture(std::uint32_t BindlessInd
 	{
 		PendingBindless.resize(SlotCount);
 	}
+	// BOTH rings must exist before a retire is recorded: `FlushDeferredDeletes` only swaps a slot when
+	// `QuarantineBindless.size() > Slot`, so an un-sized quarantine silently turns the whole mechanism into
+	// a no-op and every released slot leaks for the lifetime of the process.
+	if (QuarantineBindless.size() < SlotCount)
+	{
+		QuarantineBindless.resize(SlotCount);
+	}
 	const std::size_t Slot = (std::min)(ActiveSlot, SlotCount - 1u);
 	PendingBindless[Slot].push_back(BindlessIndex);
 }
@@ -1031,6 +1038,10 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 
 	// The GPU may still be writing this image: an offscreen present target is read one or two frames
 	// after the submit that filled it, and a capture must never race that submit.
+	//
+	// G1: this IS a blocking readback (a full device idle), so it must be counted -- otherwise the "a
+	// steady-state frame performs no device readback" assertion is blind to every texture capture.
+	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
 	Context->WaitDeviceIdle();
 
 	const std::uint64_t ByteCount =
