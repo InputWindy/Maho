@@ -13,8 +13,10 @@ add_executable(MahoRHIDemo
 maho_attach_global_new(MahoRHIDemo)
 maho_group_sources(MahoRHIDemo)
 
-# Build-order only: guarantees the DLLs land next to the executable before it is run.
-add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven)
+# Build-order only: guarantees the DLLs land next to the executable before it is run. `NanoMesh` is a
+# START-ORDER / file-presence dependency only: the demo resolves `INanoMeshService` at run time through
+# `Maho::GetNanoMesh()`, so it names the header-only `NanoMesh.Interfaces` target and never `NanoMesh.lib`.
+add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -27,6 +29,7 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	Render.Interfaces
 	PCGMaterial.Interfaces
 	GPUDriven.Interfaces
+	NanoMesh.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

@@ -5,7 +5,7 @@
 /// Why a string literal instead of a `.glsl` asset: the shaders are compiled through
 /// `IRenderService::CompileGlslStageToSpirv` (the renderer's shaderc), so this DLL never links a shader
 /// compiler and its PE import table cannot gain one. The exact C++ mirrors of the two buffer structs live
-/// in `GPUDrivenInternal.h`, with `static_assert`ed byte sizes (112 B instance / 48 B range) — nothing in
+/// in `GPUDrivenInternal.h`, with `static_assert`ed byte sizes (112 B instance / 80 B range) — nothing in
 /// the compiler checks a GLSL layout, so those assertions are the only guard against a silent misalignment.
 #pragma once
 
@@ -124,7 +124,7 @@ inline constexpr std::string_view KPhase2Shader = R"GLSL(#version 450
 layout(local_size_x = 64) in;
 
 // Both structs mirror the C++ records byte for byte: `FGPUDrivenInstanceGpu` is 112 B and
-// `FGPUDrivenMeshRangeGpu` is 48 B. A short declaration here does not fail to compile -- it silently reads
+// `FGPUDrivenMeshRangeGpu` is 80 B. A short declaration here does not fail to compile -- it silently reads
 // the previous record's tail, which is exactly how a "closed" two-phase loop stays broken.
 struct Instance
 {
@@ -135,9 +135,11 @@ struct Instance
 };
 struct MeshRange
 {
-  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
-  vec4  Min;     // xyz = object-space AABB minimum
-  vec4  Extent;  // xyz = object-space AABB extent
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags (bit 0 = ClusterLOD)
+  vec4  Min;          // xyz = object-space AABB minimum, w = SelfError
+  vec4  Extent;       // xyz = object-space AABB extent, w = ParentError
+  vec4  LocalBounds;  // xyz = cluster local sphere centre, w = radius
+  vec4  ParentBounds; // xyz = parent group local sphere centre, w = radius
 };
 
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
@@ -154,9 +156,58 @@ layout(set = 0, binding = 0) uniform CullView
 {
   vec4 uPlanes[6];
   mat4 uViewProj;
-  vec4 uCameraPos;
-  vec4 uParams;   // x = instance count, y = per-bucket capacity, z = range count, w = occlusion armed
+  vec4 uCameraPos;  // xyz = eye, w = the Cluster-LOD normalized screen-space error threshold
+  vec4 uParams;     // x = instance count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
+
+// ── Cluster-LOD cut (NanoMesh cluster ranges only) ───────────────────────────────────────────
+//
+// `Flags` bit 0 marks a NanoMesh cluster; every other range short-circuits to `true`, so this cannot change
+// the behaviour of a traditional whole-mesh registration.
+//
+// Both errors are OBJECT-SPACE metres, projected into the SAME normalized screen-space metric the caller
+// publishes in `uCameraPos.w`:
+//   * `SelfProj`   -- how far THIS cluster's triangles are from the exact surface (small == faithful);
+//   * `ParentProj` -- how far its PARENT GROUP's representation is (the coarser alternative).
+// Keeping the cluster iff `SelfProj <= T && ParentProj > T` selects ONE cut of the DAG for budget T: the
+// finest representation the budget can still afford, never a cluster whose parent would be indistinguishable
+// from it (that parent is drawn instead). A cluster's `ParentError` IS its parent level's `SelfError`, so
+// adjacent levels test complementary halves of the same inequality -- at any distance the budget is crossed
+// at exactly ONE level -- and a root's `ParentError` of `1e30` (`ParentProj == 1e30`) closes the coarse end,
+// which is why the cut never collapses to nothing.
+//
+// `ProjScale = cot(fovY / 2)` is read back out of the view-projection (`abs(uViewProj[1][1])`, with a 0.1
+// floor for a degenerate matrix), and the distance is measured to the sphere's NEAR surface, clamped to 1 mm
+// so a camera INSIDE a cluster sphere cannot divide by zero. `MaxScale` is the largest basis-vector length of
+// the instance matrix, so a scaled object's error scales with its pixels.
+bool PassesClusterLodCut(Instance Inst, MeshRange Range)
+{
+  if ((Range.Range.w & 1u) == 0u)
+  {
+    return true; // a traditional whole-mesh range
+  }
+
+  const float Threshold = max(uView.uCameraPos.w, 1.0e-5);
+  const float MaxScale  = max(max(length(Inst.Model[0].xyz), length(Inst.Model[1].xyz)),
+                              length(Inst.Model[2].xyz));
+  const float ProjScale = max(abs(uView.uViewProj[1][1]), 0.1);
+
+  const vec3  SelfCenter = (Inst.Model * vec4(Range.LocalBounds.xyz, 1.0)).xyz;
+  const float SelfRadius = Range.LocalBounds.w * MaxScale;
+  const float SelfDist   = max(length(SelfCenter - uView.uCameraPos.xyz) - SelfRadius, 1.0e-3);
+  const float SelfProj   = (Range.Min.w <= 0.0)
+    ? 0.0
+    : (Range.Min.w * MaxScale * ProjScale) / SelfDist;
+
+  const vec3  ParentCenter = (Inst.Model * vec4(Range.ParentBounds.xyz, 1.0)).xyz;
+  const float ParentRadius = Range.ParentBounds.w * MaxScale;
+  const float ParentDist   = max(length(ParentCenter - uView.uCameraPos.xyz) - ParentRadius, 1.0e-3);
+  const float ParentProj   = (Range.Extent.w >= 1.0e29)
+    ? 1.0e30
+    : (Range.Extent.w * MaxScale * ProjScale) / ParentDist;
+
+  return (SelfProj <= Threshold) && (ParentProj > Threshold);
+}
 
 // CONSERVATIVE hierarchical-Z test (P3.2), on an ADAPTIVE pyramid level (P3.2g).
 //
@@ -247,8 +298,8 @@ void main()
 
   const Instance Inst = uInstances[Id];
   const float Radius  = Inst.Bounds.w;
-  const uint  Range   = Inst.Meta.x;
-  if (Range == 0xFFFFFFFFu || Range >= uint(uView.uParams.z) || Radius <= 0.0)
+  const uint  RangeIndex = Inst.Meta.x;
+  if (RangeIndex == 0xFFFFFFFFu || RangeIndex >= uint(uView.uParams.z) || Radius <= 0.0)
   {
     return;
   }
@@ -261,6 +312,17 @@ void main()
     {
       return;
     }
+  }
+
+  const MeshRange RangeData = uRanges[RangeIndex];
+
+  // The Cluster-LOD cut sits BETWEEN the frustum and the occlusion test, in the SAME order Phase 1
+  // evaluates it: a cluster outside the current LOD cut was never a Phase-1 candidate, so it can never be a
+  // Phase-2 recovery either (and recovering a coarse cluster while its children are on screen is exactly
+  // the double-draw the cut exists to prevent).
+  if (!PassesClusterLodCut(Inst, RangeData))
+  {
+    return;
   }
 
   // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the bound
@@ -293,7 +355,6 @@ void main()
   {
     return;
   }
-  const MeshRange RangeData = uRanges[Range];
   const uint Base = (Bucket * uint(uView.uParams.y) + Index) * 5u;
   uWords[Base + 0u] = RangeData.Range.y; // indexCount
   uWords[Base + 1u] = 1u;                // instanceCount
@@ -358,7 +419,7 @@ inline constexpr std::string_view KCullShader = R"GLSL(#version 450
 
 layout(local_size_x = 64) in;
 
-// Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenMeshRangeGpu` (48 B), byte for byte.
+// Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenMeshRangeGpu` (80 B), byte for byte.
 struct Instance
 {
   mat4 Model;
@@ -367,15 +428,19 @@ struct Instance
   uvec4 Meta;    // x = mesh range index, y = UserData, zw = reserved
 };
 
-// 48 B, matching `FGPUDrivenMeshRangeGpu`: `uvec4 Range` (FirstIndex / IndexCount / VertexBase /
-// UserData), then the OBJECT-SPACE AABB the vertex stage decodes the quantized positions with. The stride
-// is the whole contract: a 32 B declaration here reads every range past index 0 at the wrong offset and
-// writes garbage into the indirect command, which is why the test publishes instances with MeshA AND MeshB.
+// 80 B, matching `FGPUDrivenMeshRangeGpu`: `uvec4 Range` (FirstIndex / IndexCount / VertexBase / Flags),
+// the OBJECT-SPACE AABB the vertex stage decodes the quantized positions with (`Min.w` / `Extent.w` also
+// carry the cluster's SelfError / ParentError), and the two local bounding spheres of the Cluster-LOD cut.
+// The stride is the whole contract: a 48 B declaration here reads every range past index 0 at the wrong
+// offset and writes garbage into the indirect command, which is why the test publishes instances with
+// MeshA AND MeshB -- and now also a NanoMesh whose 80 B clusters sit AFTER those ranges.
 struct MeshRange
 {
-  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
-  vec4  Min;     // xyz = object-space AABB minimum
-  vec4  Extent;  // xyz = object-space AABB extent
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags (bit 0 = ClusterLOD)
+  vec4  Min;          // xyz = object-space AABB minimum, w = SelfError
+  vec4  Extent;       // xyz = object-space AABB extent, w = ParentError
+  vec4  LocalBounds;  // xyz = cluster local sphere centre, w = radius
+  vec4  ParentBounds; // xyz = parent group local sphere centre, w = radius
 };
 
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
@@ -397,9 +462,56 @@ layout(set = 0, binding = 0) uniform CullView
 {
   vec4 uPlanes[6]; // xyz = unit inward normal, w = d (inside when dot(n, p) + d >= 0)
   mat4 uViewProj;
-  vec4 uCameraPos;
+  vec4 uCameraPos; // xyz = eye, w = the Cluster-LOD normalized screen-space error threshold
   vec4 uParams;    // x = count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
+
+// ── Cluster-LOD cut (NanoMesh cluster ranges only) ───────────────────────────────────────────
+//
+// IDENTICAL arithmetic to `KPhase2Shader` (a Phase-2 recovery must agree with the Phase-1 rejection it
+// re-tests). `Flags` bit 0 marks a NanoMesh cluster; every other range short-circuits to `true`, so a
+// traditional whole-mesh registration keeps exactly its old behaviour.
+//
+// Both errors are OBJECT-SPACE metres projected into the normalized screen-space metric the caller
+// publishes in `uCameraPos.w`. Keeping a cluster iff `SelfProj <= T && ParentProj > T` selects ONE cut of
+// the DAG for budget T: the finest representation the budget can still afford, never a cluster whose parent
+// would be indistinguishable from it. A cluster's `ParentError` IS its parent level's `SelfError`, so
+// adjacent levels test complementary halves of the same inequality -- at any distance the budget is crossed
+// at exactly ONE level -- and a root's `ParentError` of `1e30` (`ParentProj == 1e30`) closes the coarse end,
+// which is why the cut never collapses to nothing.
+//
+// `ProjScale = cot(fovY / 2)` comes out of the view-projection (`abs(uViewProj[1][1])`, floored at 0.1 for a
+// degenerate matrix); the distance is measured to the sphere's NEAR surface, clamped to 1 mm so a camera
+// INSIDE a cluster sphere cannot divide by zero; `MaxScale` is the largest basis-vector length of the
+// instance matrix, so a scaled object's error scales with its pixels.
+bool PassesClusterLodCut(Instance Inst, MeshRange Range)
+{
+  if ((Range.Range.w & 1u) == 0u)
+  {
+    return true; // a traditional whole-mesh range
+  }
+
+  const float Threshold = max(uView.uCameraPos.w, 1.0e-5);
+  const float MaxScale  = max(max(length(Inst.Model[0].xyz), length(Inst.Model[1].xyz)),
+                              length(Inst.Model[2].xyz));
+  const float ProjScale = max(abs(uView.uViewProj[1][1]), 0.1);
+
+  const vec3  SelfCenter = (Inst.Model * vec4(Range.LocalBounds.xyz, 1.0)).xyz;
+  const float SelfRadius = Range.LocalBounds.w * MaxScale;
+  const float SelfDist   = max(length(SelfCenter - uView.uCameraPos.xyz) - SelfRadius, 1.0e-3);
+  const float SelfProj   = (Range.Min.w <= 0.0)
+    ? 0.0
+    : (Range.Min.w * MaxScale * ProjScale) / SelfDist;
+
+  const vec3  ParentCenter = (Inst.Model * vec4(Range.ParentBounds.xyz, 1.0)).xyz;
+  const float ParentRadius = Range.ParentBounds.w * MaxScale;
+  const float ParentDist   = max(length(ParentCenter - uView.uCameraPos.xyz) - ParentRadius, 1.0e-3);
+  const float ParentProj   = (Range.Extent.w >= 1.0e29)
+    ? 1.0e30
+    : (Range.Extent.w * MaxScale * ProjScale) / ParentDist;
+
+  return (SelfProj <= Threshold) && (ParentProj > Threshold);
+}
 
 // The WHOLE hierarchical-Z pyramid (P3.2 / P3.2g), as a sampled image: the cull only reads it, and it must
 // be the full-mip view -- `textureQueryLevels` reports ONE level for a single-level view, which would silently
@@ -507,6 +619,17 @@ void main()
     }
   }
 
+  // ── Cluster-LOD cut: AFTER the frustum, BEFORE the occlusion test ────────────────────────────
+  //
+  // Order matters twice over: a cluster outside the current cut is not drawn AND is not queued for Phase 2
+  // (the queue is "occluded, re-test me", never "not in this LOD"), and the cut is cheaper than the five
+  // HZB fetches it saves. One object therefore costs one resident GPU scene whose visible cluster count
+  // follows the camera instead of its triangle count.
+  if (!PassesClusterLodCut(Inst, Range))
+  {
+    return;
+  }
+
   // Hierarchical-Z test (P3.2). Conservative by construction: the NEAR edge of the bound is compared
   // against the MAXIMUM occluder its whole screen rectangle covers, so a box that merely touches the
   // occluder stays visible.
@@ -579,9 +702,11 @@ layout(location = 2) in vec2 aUV;
 
 struct MeshRange
 {
-  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
-  vec4  Min;     // xyz = object-space AABB minimum
-  vec4  Extent;  // xyz = object-space AABB extent
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags (bit 0 = ClusterLOD)
+  vec4  Min;          // xyz = object-space AABB minimum, w = SelfError
+  vec4  Extent;       // xyz = object-space AABB extent, w = ParentError
+  vec4  LocalBounds;  // xyz = cluster local sphere centre, w = radius
+  vec4  ParentBounds; // xyz = parent group local sphere centre, w = radius
 };
 
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };

@@ -19,6 +19,7 @@
 #include <GPUDriven/Hzb.h>
 #include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
+#include <NanoMesh/INanoMesh.h>
 #include <Platform/IPlatform.h>
 #include <PCGMaterial/IPCGMaterial.h>
 #include <RHI/IRHI.h>
@@ -3914,6 +3915,312 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			RHI.WaitIdle();
 		}
 
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		// P3.3: NanoMesh Cluster-LOD on the GPU (one resident scene, the CAMERA picks the cut)
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		//
+		// The end-to-end claim of task ④, asserted on one GPU scene that is uploaded ONCE:
+		//   * a 16x16 wavy surface (512 triangles) becomes a multi-level DAG through the real
+		//     `INanoMeshService::BuildClusterHierarchy`;
+		//   * `RegisterNanoMesh` turns it into ONE shared pool window plus one 80 B range per cluster;
+		//   * `AppendNanoMeshInstances` expands one object into one instance per cluster;
+		//   * from up close the GPU keeps the DENSE cut (many clusters, and the surface really rasterizes);
+		//   * pulling the camera back -- with NO `SetInstances`, i.e. the same resident scene -- makes the
+		//     GPU keep a STRICTLY SMALLER set, because `PassesClusterLodCut` now selects coarser clusters;
+		//   * steady state uploads and reads nothing (G1), and `UnregisterNanoMesh` returns the window so
+		//     `GetPoolVertexCount()` is exactly where it started (zero leak).
+		{
+			Maho::INanoMeshService* NanoMesh = Maho::GetNanoMesh();
+			Checks.Expect(NanoMesh != nullptr, "P3.3: INanoMeshService resolved anonymously (NanoMesh.dll)");
+
+			// ── A 16x16 wavy surface: 17x17 vertices, 512 triangles, radius ~2 m, z = 0.35*sin*cos ──
+			constexpr std::uint32_t KGridSide = 16u;
+			constexpr float         KHalfSize = 2.0f;
+			constexpr float         KAmplitude = 0.35f;
+			std::vector<Maho::FVec3>   NanoPositions;
+			std::vector<Maho::FVec3>   NanoNormals;
+			std::vector<Maho::FVec2>   NanoUV0;
+			std::vector<std::uint32_t> NanoIndices;
+			const std::uint32_t        KVertexSide = KGridSide + 1u;
+			NanoPositions.reserve(static_cast<std::size_t>(KVertexSide) * KVertexSide);
+			for (std::uint32_t Row = 0; Row < KVertexSide; ++Row)
+			{
+				for (std::uint32_t Column = 0; Column < KVertexSide; ++Column)
+				{
+					const float U = static_cast<float>(Column) / static_cast<float>(KGridSide);
+					const float V = static_cast<float>(Row) / static_cast<float>(KGridSide);
+					NanoPositions.push_back(Maho::FVec3{ (U * 2.0f - 1.0f) * KHalfSize,
+						(V * 2.0f - 1.0f) * KHalfSize,
+						KAmplitude * std::sin(3.14159265f * U) * std::cos(3.14159265f * V) });
+					NanoUV0.push_back(Maho::FVec2{ U, V });
+				}
+			}
+			for (std::uint32_t Row = 0; Row < KGridSide; ++Row)
+			{
+				for (std::uint32_t Column = 0; Column < KGridSide; ++Column)
+				{
+					const std::uint32_t TopLeft = Row * KVertexSide + Column;
+					const std::uint32_t TopRight = TopLeft + 1u;
+					const std::uint32_t BottomLeft = TopLeft + KVertexSide;
+					const std::uint32_t BottomRight = BottomLeft + 1u;
+					NanoIndices.insert(NanoIndices.end(), { TopLeft, BottomLeft, TopRight, TopRight,
+						BottomLeft, BottomRight });
+				}
+			}
+			// Smooth normals from the triangle normals: the fragment stage lights `normalize(vNormal)` from
+			// the octahedral stream, so a flat (0,0,1) stream would shade a curved surface as a plane.
+			NanoNormals.assign(NanoPositions.size(), Maho::FVec3{ 0.0f, 0.0f, 0.0f });
+			for (std::size_t Triangle = 0; Triangle + 2u < NanoIndices.size(); Triangle += 3u)
+			{
+				const Maho::FVec3& A = NanoPositions[NanoIndices[Triangle + 0u]];
+				const Maho::FVec3& B = NanoPositions[NanoIndices[Triangle + 1u]];
+				const Maho::FVec3& C = NanoPositions[NanoIndices[Triangle + 2u]];
+				const Maho::FVec3 Face = (B - A).Cross(C - A);
+				for (std::uint32_t Corner = 0; Corner < 3u; ++Corner)
+				{
+					NanoNormals[NanoIndices[Triangle + Corner]] =
+						NanoNormals[NanoIndices[Triangle + Corner]] + Face;
+				}
+			}
+			for (Maho::FVec3& Normal : NanoNormals)
+			{
+				const Maho::FVec3 Unit = Normal.Normalized();
+				Normal = (Unit.LengthSq() > 0.0f) ? Unit : Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+			}
+
+			Maho::FNanoMeshAsset NanoAsset;
+			bool                bBuilt = false;
+			if (NanoMesh != nullptr)
+			{
+				Maho::FNanoMeshBuildInput NanoInput{};
+				NanoInput.Positions = NanoPositions;
+				NanoInput.Normals   = NanoNormals;
+				NanoInput.UV0       = NanoUV0;
+				NanoInput.Indices   = NanoIndices;
+				NanoInput.DebugName = "P3.3.Surface";
+
+				Maho::FNanoMeshBuildOptions NanoOptions{};
+				NanoOptions.MaxClusterTriangles = 64;
+				NanoOptions.MaxClusterVertices  = 128;
+				NanoOptions.MaxLodLevels        = 8;
+				NanoOptions.TargetReduction     = 0.5f;
+
+				bBuilt = NanoMesh->BuildClusterHierarchy(NanoInput, NanoOptions, NanoAsset);
+			}
+			Checks.Expect(bBuilt && NanoAsset.IsValid(),
+				"P3.3: BuildClusterHierarchy cooked the 16x16 surface into a valid asset");
+			Checks.Expect(NanoAsset.LodCount >= 2u,
+				"P3.3: the asset really is a MULTI-LEVEL DAG (LodCount >= 2), not one flat cluster set");
+
+			// The DAG's error ladder, printed because it is the ONE thing the threshold has to be chosen
+			// against: `PassesClusterLodCut` keeps a cluster while `ParentError * ProjScale / dist` is above
+			// the budget, so these numbers ARE the distance at which the cut coarsens.
+			for (std::uint32_t Level = 0; Level < NanoAsset.LodCount; ++Level)
+			{
+				float         MinSelf = 1.0e30f;
+				float         MaxSelf = 0.0f;
+				float         MaxParent = 0.0f;
+				std::uint32_t Count = 0;
+				for (const Maho::FNanoCluster& Cluster : NanoAsset.Clusters)
+				{
+					if (Cluster.LodLevel != Level)
+					{
+						continue;
+					}
+					++Count;
+					MinSelf = (std::min)(MinSelf, Cluster.SelfError);
+					MaxSelf = (std::max)(MaxSelf, Cluster.SelfError);
+					MaxParent = (std::max)(MaxParent, Cluster.ParentError);
+				}
+				std::printf("[P3.3] lod %u: clusters=%u self=[%g, %g] parentMax=%g\n", Level, Count,
+					MinSelf, MaxSelf, MaxParent);
+			}
+
+			if (bBuilt && NanoAsset.IsValid())
+			{
+				const std::size_t PoolVerticesBefore = Driven->GetPoolVertexCount();
+				const Maho::FGPUDrivenNanoMeshHandle NanoHandle = Driven->RegisterNanoMesh(NanoAsset);
+				Checks.Expect(NanoHandle.IsValid(),
+					"P3.3: RegisterNanoMesh returned a valid handle for the asset");
+				Checks.Expect(NanoHandle.ClusterCount == NanoAsset.Clusters.size(),
+					"P3.3: the handle owns exactly ONE mesh range per cluster");
+				Checks.Expect(Driven->GetPoolVertexCount()
+						== PoolVerticesBefore + NanoAsset.Positions.size(),
+					"P3.3: the whole asset is ONE shared pool window (never one copy per cluster)");
+
+				// One object -> one instance per cluster. The template transform is inherited by every
+				// cluster; only the cull bound is derived from the cluster's own local sphere.
+				Maho::FGPUDrivenInstanceDesc NanoTemplate{};
+				NanoTemplate.Model      = Maho::FMat4::Identity();
+				NanoTemplate.Tint       = Maho::FVec4{ 0.25f, 0.85f, 0.45f, 1.0f };
+				NanoTemplate.Bucket     = 0;
+				NanoTemplate.MaterialId = GreenMaterial;
+				NanoTemplate.UserData   = 7777u;
+
+				std::vector<Maho::FGPUDrivenInstanceDesc> NanoInstances;
+				Driven->AppendNanoMeshInstances(NanoHandle, NanoTemplate, NanoInstances);
+				Checks.Expect(NanoInstances.size() == NanoAsset.Clusters.size(),
+					"P3.3: AppendNanoMeshInstances expanded ONE instance per cluster");
+				Driven->SetInstances(NanoInstances);
+				Checks.Expect(Driven->GetInstanceCount() == NanoInstances.size(),
+					"P3.3: the expanded cluster instances were published");
+
+				// The budget is 5% of screen error, chosen from the DAG ladder printed above: this asset's LOD-0
+				// `ParentError` is ~0.60 object-space metres, so with `ProjScale = cot(fovY/2) = 1.73` the
+				// dense cut is abandoned past `0.60 * 1.73 / 0.05 ~= 21 m` and the 45 m camera is firmly in
+				// the COARSE regime. At the plan's illustrative 0.01 that boundary would sit at ~105 m, so the
+				// two poses would both be dense -- the threshold has to be chosen against the asset, not copied.
+				Driven->SetLodErrorThreshold(0.05f);
+				Checks.Expect(Driven->GetLodErrorThreshold() == 0.05f,
+					"P3.3: SetLodErrorThreshold / GetLodErrorThreshold round-trip");
+				// The ABI clamps into [1e-5, 1]: a zero budget would divide the projection by zero and a
+				// budget above 1 would silently draw every root-level cluster of every asset.
+				Driven->SetLodErrorThreshold(0.0f);
+				Checks.Expect(Driven->GetLodErrorThreshold() == 1.0e-5f,
+					"P3.3: a zero threshold is clamped up to the documented floor (1e-5)");
+				Driven->SetLodErrorThreshold(100.0f);
+				Checks.Expect(Driven->GetLodErrorThreshold() == 1.0f,
+					"P3.3: an oversized threshold is clamped down to the documented ceiling (1.0)");
+				Driven->SetLodErrorThreshold(0.05f);
+
+				const bool bIndirectDevice = RHI.GetCapabilities().bMultiDrawIndirect;
+
+				// The view helper: the SAME projection for both camera poses, so only the distance changes.
+				const auto MakeNanoView = [](Maho::FVec3 Eye)
+				{
+					Maho::FGPUDrivenViewDesc NanoView{};
+					const Maho::FMat4 Projection =
+						Maho::FMat4::Perspective(1.0471976f, 1.0f, 0.1f, 200.0f);
+					const Maho::FMat4 ViewMatrix = Maho::FMat4::LookAt(Eye,
+						Maho::FVec3{ 0.0f, 0.0f, 0.0f }, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+					NanoView.ViewProj  = Projection * ViewMatrix;
+					NanoView.CameraPos = Eye;
+					ExtractFrustumPlanes(NanoView.ViewProj, NanoView.FrustumPlanes);
+					return NanoView;
+				};
+
+				std::uint64_t NanoFrame = 200u;
+				const auto    RunNanoFrame = [&]()
+				{
+					const Maho::FFrameAdvance NanoAdv = Tasks.Advance(BaseFrame + NanoFrame);
+					++NanoFrame;
+					Render.BuildFrame(Tasks, NanoAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+					RHI.WaitIdle();
+				};
+
+				// ── NEAR: the dense end of the DAG ────────────────────────────────────────────────
+				Driven->SetView(MakeNanoView(Maho::FVec3{ 0.0f, 0.0f, 3.0f }));
+				for (int NearFrame = 0; NearFrame < 3; ++NearFrame)
+				{
+					RunNanoFrame();
+				}
+
+				std::uint32_t NearVisible = 0;
+				if (bIndirectDevice)
+				{
+					(void)Driven->GetGpuVisibleCount(0u, NearVisible);
+				}
+				else
+				{
+					// Mobile 1.1: the indirect path is a no-op, so the CPU fallback's own count is the
+					// observable -- and it is also the only place the CPU cluster-LOD cut is provable.
+					NearVisible = Driven->GetLastFrameStats().Visible;
+				}
+				Checks.Expect(NearVisible > 0u,
+					"P3.3: the near camera keeps a NON-EMPTY LOD cut (something is drawn up close)");
+
+				// The colour target must contain the surface: an empty cut, a wrong 80 B stride or a broken
+				// dequantization all show up here as a background-only frame.
+				std::size_t            NearLit = 0;
+				const Maho::FRHITextureHandle NanoTarget =
+					Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+				{
+					std::uint32_t          NanoWidth  = 0;
+					std::uint32_t          NanoHeight = 0;
+					std::vector<std::byte> NanoPixels;
+					if (NanoTarget.IsValid()
+						&& RHI.ReadbackTexture(NanoTarget, NanoWidth, NanoHeight, NanoPixels,
+							Maho::ERHITextureState::ColorAttachment))
+					{
+						for (std::size_t Index = 0; Index + 3u < NanoPixels.size(); Index += 4u)
+						{
+							if (std::to_integer<int>(NanoPixels[Index + 0u]) > 10
+								|| std::to_integer<int>(NanoPixels[Index + 1u]) > 10
+								|| std::to_integer<int>(NanoPixels[Index + 2u]) > 10)
+							{
+								++NearLit;
+							}
+						}
+					}
+				}
+				if (bIndirectDevice)
+				{
+					Checks.Expect(NearLit > 100u,
+						"P3.3: the near cut really RASTERIZED the surface into the colour target");
+				}
+
+				// ── FAR: the SAME resident scene, only the camera moved ──────────────────────────
+				//
+				// `SetInstances` is deliberately NOT called: the instance table, the ranges and the pool
+				// window are untouched, so any change in the visible count can only come from the GPU
+				// evaluating the cluster cut against the new view.
+				Driven->SetView(MakeNanoView(Maho::FVec3{ 0.0f, 0.0f, 45.0f }));
+				const std::uint64_t BlockingBefore  = RHI.GetBlockingUploadCount();
+				const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+				for (int FarFrame = 0; FarFrame < 3; ++FarFrame)
+				{
+					RunNanoFrame();
+				}
+				const std::uint64_t BlockingAfter  = RHI.GetBlockingUploadCount();
+				const std::uint64_t ReadbacksAfter = RHI.GetReadbackCount();
+
+				std::uint32_t FarVisible = 0;
+				if (bIndirectDevice)
+				{
+					(void)Driven->GetGpuVisibleCount(0u, FarVisible);
+				}
+				else
+				{
+					FarVisible = Driven->GetLastFrameStats().Visible;
+				}
+				std::printf("[P3.3] clusters=%zu lods=%u nearVisible=%u farVisible=%u nearLit=%zu\n",
+					NanoAsset.Clusters.size(), NanoAsset.LodCount, NearVisible, FarVisible, NearLit);
+
+				Checks.Expect(FarVisible > 0u,
+					"P3.3: pulling the camera back never empties the cut (the DAG's coarse end is always a "
+					"legal cut for some budget)");
+				Checks.Expect(FarVisible < NearVisible,
+					"P3.3: the far camera keeps STRICTLY FEWER clusters -- the GPU switched to a coarser "
+					"cut of the same resident scene");
+				Checks.Expect(BlockingAfter == BlockingBefore,
+					"P3.3 (G1): the far frames performed ZERO blocking (staged) uploads");
+				Checks.Expect(ReadbacksAfter == ReadbacksBefore,
+					"P3.3 (G1): the far frames performed ZERO blocking device readbacks");
+
+				// ── Zero leak: the whole window goes back with the handle ─────────────────────────
+				Checks.Expect(Driven->UnregisterNanoMesh(NanoHandle),
+					"P3.3: UnregisterNanoMesh returned the shared window and every cluster range");
+				Checks.Expect(Driven->GetPoolVertexCount() == PoolVerticesBefore,
+					"P3.3: the pool footprint is EXACTLY where it was before the registration (zero leak)");
+				Checks.Expect(!Driven->UnregisterNanoMesh(NanoHandle),
+					"P3.3: a second UnregisterNanoMesh is a safe no-op, never a double free");
+				Checks.Expect(Driven->GetPoolVertexCount() == PoolVerticesBefore,
+					"P3.3: the repeated release left the pool untouched");
+
+				// ── Restore the default budget AND the shared scene cluster ───────────────────────
+				Driven->SetLodErrorThreshold(0.005f);
+				Checks.Expect(Driven->GetLodErrorThreshold() == 0.005f,
+					"P3.3: the default LOD error threshold was restored");
+				Driven->SetView(View);
+				Driven->SetInstances(Culled);
+				for (int RestoreFrame = 0; RestoreFrame < 3; ++RestoreFrame)
+				{
+					RunNanoFrame();
+				}
+			}
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// Both device classes must RASTERIZE here. On Vulkan 1.1 the RHI's indirect entry points are
@@ -4001,7 +4308,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				FRHIDemoStageHook PostHook(Maho::EGPUDrivenStageType::Post, "Demo.Post.Counted");
 				Checks.Expect(Stages->RegisterHook(PostHook) == Maho::EGPUDrivenHookResult::Accepted,
 					"S0'': a Post hook is accepted by the registry");
-				for (std::uint64_t Offset = 170u; Offset < 173u; ++Offset)
+				// P3.3 consumed the frames from 200, so this block starts above it: `Advance` requires strictly
+				// increasing numbers and the offsets below are absolute w.r.t. `BaseFrame`.
+				for (std::uint64_t Offset = 220u; Offset < 223u; ++Offset)
 				{
 					const Maho::FFrameAdvance HookAdv = Tasks.Advance(BaseFrame + Offset);
 					Render.BuildFrame(Tasks, HookAdv);
@@ -4024,7 +4333,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				Checks.Expect(Stages->RegisterHook(CullHook) == Maho::EGPUDrivenHookResult::Accepted,
 					"S0'': a Cull hook is accepted by the registry");
 				{
-					const Maho::FFrameAdvance CullAdv = Tasks.Advance(BaseFrame + 173u);
+					const Maho::FFrameAdvance CullAdv = Tasks.Advance(BaseFrame + 223u);
 					Render.BuildFrame(Tasks, CullAdv);
 					Tasks.Wait(Render.GetLastSubmitTaskHandle());
 				}
@@ -4075,7 +4384,7 @@ int main(int Argc, char** Argv)
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
-		"Render", "GPUDriven" };
+		"Render", "GPUDriven", "NanoMesh" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 

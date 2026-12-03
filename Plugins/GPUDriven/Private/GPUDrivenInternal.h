@@ -39,14 +39,20 @@ inline constexpr std::uint32_t KCountBinding     = KStorageBufferBindingBase + 3
 /// @brief How many Set 0 storage buffers every pipeline here declares (so one layout serves all).
 inline constexpr std::uint32_t KGPUDrivenStorageBufferCount = 4;
 
-// ── `binding = 13`: one mesh range (std430, 32 B stride) ────────────────────────────────────
+// ── `binding = 13`: one mesh range (std430, 80 B stride) ────────────────────────────────────
 
 /// @brief One window of the mega pool: the exact fields a `VkDrawIndexedIndirectCommand` addresses.
 ///
 /// `Min` / `Extent` are the mesh's OBJECT-SPACE AABB, and they are what makes the quantized position stream
-/// possible: the vertex stage decodes `pos = Min + unorm16 * Extent` before applying the instance matrix. The
-/// record grew from 32 B to 48 B for them; the old world-space bound it replaced was never read by any shader
-/// (culling uses the INSTANCE's world bound), so nothing was lost.
+/// possible: the vertex stage decodes `pos = Min + unorm16 * Extent` before applying the instance matrix.
+///
+/// The record is 80 B because the last two `vec4`s are what turns a mesh range into a NanoMesh CLUSTER:
+///   - `Flags` bit 0 == 1 marks a cluster, which is the ONLY thing that arms `PassesClusterLodCut`;
+///   - `Min.w` / `Extent.w` carry the cluster's `SelfError` / `ParentError` (object space);
+///   - `LocalBounds` / `ParentBounds` carry the cluster's own sphere and its parent GROUP's joint sphere,
+///     which is what the kernel projects to decide "is this cluster in the current LOD cut?".
+/// A traditional whole-mesh registration leaves `Flags == 0` and the two spheres zeroed, so it evaluates
+/// exactly the old behaviour (there is no arithmetic for the shader to get wrong).
 struct FGPUDrivenMeshRangeGpu
 {
 	/// @brief First index of this mesh inside the SHARED index buffer.
@@ -58,19 +64,29 @@ struct FGPUDrivenMeshRangeGpu
 	/// @brief Base vertex of this mesh inside the SHARED vertex streams.
 	std::uint32_t VertexBase = 0;
 
-	/// @brief Opaque per-range payload (`DebugName` hash, a material id, ...); unused by the shaders.
-	std::uint32_t UserData = 0;
+	/// @brief bit 0 == 1: a NanoMesh cluster (the cull evaluates the Cluster-LOD cut); bit 0 == 0: a whole
+	///        mesh (always drawn, the pre-Cluster-LOD behaviour).
+	std::uint32_t Flags = 0;
 
-	/// @brief `xyz` = AABB minimum, `w` = reserved.
+	/// @brief `xyz` = object-space AABB minimum, `w` = the cluster's `SelfError` (`0` for a whole mesh).
 	FVec4 Min{};
 
-	/// @brief `xyz` = AABB extent (`max - min`), `w` = reserved.
+	/// @brief `xyz` = object-space AABB extent, `w` = the cluster's `ParentError` (`1e30` for a whole mesh).
 	FVec4 Extent{};
+
+	/// @brief `xyz` = the cluster's own local sphere centre, `w` = its radius.
+	FVec4 LocalBounds{};
+
+	/// @brief `xyz` = the parent GROUP's joint local sphere centre, `w` = its radius.
+	FVec4 ParentBounds{};
 };
 
-inline constexpr std::uint32_t KMeshRangeBytes = 48;
+inline constexpr std::uint32_t KMeshRangeBytes = 80;
+inline constexpr std::uint32_t KMeshRangeFlagCluster = 1u;
 static_assert(sizeof(FGPUDrivenMeshRangeGpu) == KMeshRangeBytes,
-	"FGPUDrivenMeshRangeGpu must stay exactly 48 B (uvec4 + vec4 x2)");
+	"FGPUDrivenMeshRangeGpu must stay exactly 80 B (uvec4 + vec4 x4)");
+static_assert(offsetof(FGPUDrivenMeshRangeGpu, LocalBounds) == 48,
+	"the LOD spheres must sit at byte 48: a shifted offset makes every cluster project the wrong sphere");
 
 // ── `binding = 12`: one instance (std430, 112 B stride) ─────────────────────────────────────
 
@@ -118,9 +134,13 @@ struct FGPUDrivenCullView
 	/// @brief The view-projection the cull pass uses to derive each instance's screen rectangle.
 	FMat4 ViewProj;
 
-	/// @brief `xyz` = eye position. The occlusion test needs it to walk the bound TOWARD the camera by its
-	///        radius; deriving the near depth from `radius / w` instead over-estimates it by an order of
-	///        magnitude and silently disables the test.
+	/// @brief `xyz` = eye position, `w` = the Cluster-LOD normalized screen-space error budget.
+	///
+	/// The occlusion test needs the eye to walk the bound TOWARD the camera by its radius; deriving the near
+	/// depth from `radius / w` instead over-estimates it by an order of magnitude and silently disables the
+	/// test. `w` used to be a constant `1.0f` nobody read, so the Cluster-LOD threshold rides there instead
+	/// of growing this block: `FGPUDrivenCullView` stays EXACTLY 192 B (the cull and the Phase-2 re-test both
+	/// read it, and a grown block would have to be re-validated against both kernels' offsets).
 	FVec4 CameraPos{};
 
 	/// @brief `x` = instance count, `y` = per-bucket capacity, `z` = range count, `w` = occlusion armed.
@@ -508,6 +528,15 @@ public:
 	[[nodiscard]] std::size_t GetPoolVertexCount() const noexcept override;
 	[[nodiscard]] std::uint64_t GetUploadedBytesTotal() const noexcept override;
 
+	// ---- Cluster-LOD (`INanoMeshService` assets) -----------------------------------------
+	FGPUDrivenNanoMeshHandle RegisterNanoMesh(const FNanoMeshAsset& Asset) override;
+	bool UnregisterNanoMesh(FGPUDrivenNanoMeshHandle Handle) override;
+	void AppendNanoMeshInstances(FGPUDrivenNanoMeshHandle Handle,
+		const FGPUDrivenInstanceDesc& Template,
+		std::vector<FGPUDrivenInstanceDesc>& OutInstances) const override;
+	void  SetLodErrorThreshold(float NormalizedScreenError) override;
+	[[nodiscard]] float GetLodErrorThreshold() const noexcept override;
+
 	void SetInstances(std::span<const FGPUDrivenInstanceDesc> Instances) override;
 	void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) override;
 	[[nodiscard]] std::size_t GetInstanceCount() const noexcept override;
@@ -612,6 +641,26 @@ private:
 	bool UploadPoolWindow(std::size_t VertexOffset, std::size_t VertexCount, std::size_t IndexOffset,
 		std::size_t IndexCount);
 
+	/// @brief Sub-allocates one vertex + one index window, growing (and re-uploading) the pool once on a miss.
+	///
+	/// Shared by `RegisterMesh` and `RegisterNanoMesh` so a NanoMesh's whole vertex / index stream really is
+	/// ONE window with the same growth / retry rule a traditional mesh uses. On success the caller OWNS both
+	/// windows and must hand them back to the allocators.
+	[[nodiscard]] bool AcquirePoolWindow(std::size_t VertexCount, std::size_t IndexCount,
+		std::size_t& OutVertexBase, std::size_t& OutIndexBase);
+
+	/// @brief Finds a CONTIGUOUS run of `Count` dead range slots (or the append point when none is free).
+	///
+	/// A NanoMesh owns `ClusterCount` adjacent range slots, so `MeshId == FirstRangeId + ClusterIndex` is the
+	/// cluster's range. The scan returns the first hole run that fits (so a register / unregister cycle
+	/// reuses its OWN slots instead of growing the table forever), and otherwise the current end -- which is
+	/// contiguous by definition. `false` when neither fits inside `MaxMeshRanges`.
+	[[nodiscard]] bool FindRangeRun(std::uint32_t Count, std::uint32_t& OutFirstRangeId) const noexcept;
+
+	/// @brief The CPU twin of the shaders' `PassesClusterLodCut` (Mobile 1.1 has no indirect path).
+	[[nodiscard]] static bool PassesClusterLodCutCpu(const FGPUDrivenInstanceGpu& Instance,
+		const FGPUDrivenMeshRangeGpu& Range, const FGPUDrivenCullView& View) noexcept;
+
 	/// @brief Creates one instance buffer per ring slot (`Storage | TransferDst`).
 	bool CreateSlotBuffers(std::size_t SlotCount);
 
@@ -663,7 +712,39 @@ private:
 	std::vector<bool> RangeLive;
 
 	/// @brief Vertex / index element counts per range, so `UnregisterMesh` can return the exact windows.
+	///
+	/// A NanoMesh CLUSTER range carries `0` here: its vertices belong to the asset's ONE shared window, which
+	/// only `UnregisterNanoMesh` hands back. `UnregisterMesh` reads that `0` as "nothing of my own to free"
+	/// instead of returning a slice of a window another range still points into.
 	std::vector<std::uint32_t> RangeVertexCount;
+
+	/// @brief One `RegisterNanoMesh` allocation: the shared window plus the contiguous range run it owns.
+	struct FNanoMeshAllocation
+	{
+		std::uint32_t FirstRangeId = KGPUDrivenInvalidMeshId;
+		std::uint32_t ClusterCount = 0;
+
+		/// @brief The ONE vertex window every cluster of this asset indexes into.
+		std::uint32_t VertexBase  = 0;
+		std::uint32_t VertexCount = 0;
+
+		/// @brief The ONE index window; `Cluster.FirstIndex` is relative to `IndexBase`.
+		std::uint32_t IndexBase  = 0;
+		std::uint32_t IndexCount = 0;
+
+		/// @brief `false` once `UnregisterNanoMesh` returned the window (the slot is recyclable).
+		bool bLive = false;
+	};
+
+	/// @brief Live NanoMesh allocations (scanned by `UnregisterNanoMesh`, which makes it idempotent).
+	std::vector<FNanoMeshAllocation> NanoMeshAllocations;
+
+	/// @brief The Cluster-LOD normalized screen-space error budget (`FGPUDrivenCullView::CameraPos.w`).
+	///
+	/// `0.005` (half a percent of the screen) is the documented default of the ABI: dense enough that a
+	/// cluster swap is invisible at 1080p, and it is the value `RHIDemo` restores before its remaining
+	/// assertions run. `SetLodErrorThreshold` clamps every published value into `[1e-5, 1]`.
+	float LodErrorThreshold = 0.005f;
 
 	/// @brief Sub-allocators over the two flat streams (see `FMegaPoolAllocator`).
 	FMegaPoolAllocator VertexAllocator;
@@ -729,7 +810,7 @@ private:
 	/// @brief Per-slot, per-view `uint32` draw counter the cull pass `atomicAdd`s and the draw reads.
 	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> CountBuffers{};
 
-	/// @brief The mesh range table (32 B per entry), uploaded once per `RegisterMesh` batch.
+	/// @brief The mesh range table (80 B per entry), uploaded once per `RegisterMesh` batch.
 	FRHIBufferHandle MeshRangeBuffer{};
 
 	/// @brief Bytes actually allocated for `MeshRangeBuffer` (the growth check uses it).

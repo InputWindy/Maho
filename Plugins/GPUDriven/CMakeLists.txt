@@ -5,8 +5,15 @@
 #
 # Zero cross-plugin `.lib`:
 #   INTERFACE_DEPS  Math                                     (the public header names FMat4/FVec4/FVec3)
+#                   NanoMesh.Interfaces                     (ONLY the header-only `INanoMesh.h` value ABI:
+#                                                           `RegisterNanoMesh` takes an `FNanoMeshAsset` by
+#                                                            const&, so `NanoMesh.dll` is resolved at RUN time
+#                                                            through `Maho::GetNanoMesh()`, never at link time)
 #   PRIVATE_DEPS    RHI.Interfaces Render.Interfaces Log.Interfaces   (header-only)
 #   => `dumpbin /DEPENDENTS GPUDriven.dll` == MahoCore.dll + CRT + KERNEL32.dll
+#
+# `NanoMesh` is configured BEFORE `GPUDriven` in `Plugins/CMakeLists.txt`, so naming its `.Interfaces` target
+# here is a forward reference the configure order already satisfies.
 #
 # Zero business leakage: nothing here knows what an entity, a level, a material or a camera IS -- it
 # speaks about mesh ranges, instances, a view and a draw count, which is exactly what the plan
@@ -24,6 +31,7 @@ maho_add_plugin(
 		Private/GPUDrivenModule.cpp
 	INTERFACE_DEPS
 		Math
+		NanoMesh.Interfaces
 		RHI.Interfaces
 	PRIVATE_DEPS
 		RHI.Interfaces

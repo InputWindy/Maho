@@ -594,6 +594,8 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	bFullRebuildPending = false;
 	RangeLive.clear();
 	RangeVertexCount.clear();
+	NanoMeshAllocations.clear();
+	LodErrorThreshold = 0.005f;
 	VertexAllocator.Reset();
 	IndexAllocator.Reset();
 	LastStats        = FGPUDrivenFrameStats{};
@@ -783,6 +785,140 @@ bool FGPUDrivenModule::UploadPoolWindow(std::size_t VertexOffset, std::size_t Ve
 		&& UploadWindow(IndexBuffer, PoolIndices, IndexOffset, IndexCount);
 }
 
+bool FGPUDrivenModule::AcquirePoolWindow(std::size_t VertexCount, std::size_t IndexCount,
+	std::size_t& OutVertexBase, std::size_t& OutIndexBase)
+{
+	OutVertexBase = 0;
+	OutIndexBase  = 0;
+	if (VertexCount == 0 || IndexCount == 0)
+	{
+		return false;
+	}
+
+	bool bAcquiredVertex = VertexAllocator.Allocate(VertexCount, 1, OutVertexBase);
+	// The index window is only attempted once the vertex window landed (the pre-helper short-circuit), so
+	// a failed allocation can never reserve index space for a mesh that owns no vertices.
+	bool bAcquiredIndex = bAcquiredVertex && IndexAllocator.Allocate(IndexCount, 1, OutIndexBase);
+	if (bAcquiredVertex && bAcquiredIndex)
+	{
+		return true;
+	}
+
+	// A pool that cannot fit the request grows ONCE (doubling) and re-uploads the whole stream: the
+	// amortized path a level load takes, never the per-mesh one.
+	if (bAcquiredVertex)
+	{
+		VertexAllocator.Free(OutVertexBase, VertexCount);
+		OutVertexBase = 0;
+	}
+	if (bAcquiredIndex)
+	{
+		IndexAllocator.Free(OutIndexBase, IndexCount);
+		OutIndexBase = 0;
+	}
+
+	const std::size_t NeededVertices = VertexAllocator.GetCapacity() + VertexCount;
+	const std::size_t NeededIndices  = IndexAllocator.GetCapacity() + IndexCount;
+	if (!EnsurePoolCapacity(NeededVertices, NeededIndices) || !UploadPool())
+	{
+		return false;
+	}
+
+	bAcquiredVertex = VertexAllocator.Allocate(VertexCount, 1, OutVertexBase);
+	bAcquiredIndex  = bAcquiredVertex && IndexAllocator.Allocate(IndexCount, 1, OutIndexBase);
+	if (!bAcquiredVertex || !bAcquiredIndex)
+	{
+		if (bAcquiredVertex)
+		{
+			VertexAllocator.Free(OutVertexBase, VertexCount);
+		}
+		OutVertexBase = 0;
+		OutIndexBase  = 0;
+		return false;
+	}
+	return true;
+}
+
+bool FGPUDrivenModule::FindRangeRun(std::uint32_t Count, std::uint32_t& OutFirstRangeId) const noexcept
+{
+	OutFirstRangeId = KGPUDrivenInvalidMeshId;
+	if (Count == 0u || MaxMeshRanges == 0u || Count > MaxMeshRanges)
+	{
+		return false;
+	}
+
+	// 1) The first run of DEAD slots long enough for the request: a released NanoMesh hands its own run
+	//    back, so a register/unregister cycle cannot grow the table forever.
+	std::uint32_t RunStart  = 0;
+	std::uint32_t RunLength = 0;
+	for (std::uint32_t Slot = 0; Slot < static_cast<std::uint32_t>(RangeLive.size()); ++Slot)
+	{
+		if (!RangeLive[Slot])
+		{
+			if (RunLength == 0u)
+			{
+				RunStart = Slot;
+			}
+			++RunLength;
+			if (RunLength == Count)
+			{
+				OutFirstRangeId = RunStart;
+				return true;
+			}
+		}
+		else
+		{
+			RunLength = 0;
+		}
+	}
+
+	// 2) Otherwise APPEND: the end of the table is contiguous by definition.
+	const std::uint32_t Appended = static_cast<std::uint32_t>(RangeLive.size());
+	if (static_cast<std::size_t>(Appended) + Count > MaxMeshRanges)
+	{
+		return false;
+	}
+	OutFirstRangeId = Appended;
+	return true;
+}
+
+bool FGPUDrivenModule::PassesClusterLodCutCpu(const FGPUDrivenInstanceGpu& Instance,
+	const FGPUDrivenMeshRangeGpu& Range, const FGPUDrivenCullView& View) noexcept
+{
+	// The CPU twin of `PassesClusterLodCut` in `GPUDrivenShaders.h`. It MUST stay the twin: on Mobile 1.1
+	// the indirect entry points are no-ops, so this branch is the only thing that decides what the CPU
+	// submits -- and a divergence between the two would show up as a tier-specific visible set.
+	if ((Range.Flags & KMeshRangeFlagCluster) == 0u)
+	{
+		return true;
+	}
+
+	const float Threshold = (std::max)(View.CameraPos.W, 1.0e-5f);
+	const float MaxScale  = ComputeMaxBasisLength(Instance.Model);
+	const float ProjScale = (std::max)(std::fabs(View.ViewProj.At(1, 1)), 0.1f);
+	const FVec3 Eye{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z };
+
+	const FVec4 SelfWorld  = Instance.Model
+		* FVec4{ Range.LocalBounds.X, Range.LocalBounds.Y, Range.LocalBounds.Z, 1.0f };
+	const FVec3 SelfCenter{ SelfWorld.X, SelfWorld.Y, SelfWorld.Z };
+	const float SelfRadius = Range.LocalBounds.W * MaxScale;
+	const float SelfDist   = (std::max)((SelfCenter - Eye).Length() - SelfRadius, 1.0e-3f);
+	const float SelfProj   = (Range.Min.W <= 0.0f)
+		? 0.0f
+		: (Range.Min.W * MaxScale * ProjScale) / SelfDist;
+
+	const FVec4 ParentWorld = Instance.Model
+		* FVec4{ Range.ParentBounds.X, Range.ParentBounds.Y, Range.ParentBounds.Z, 1.0f };
+	const FVec3 ParentCenter{ ParentWorld.X, ParentWorld.Y, ParentWorld.Z };
+	const float ParentRadius = Range.ParentBounds.W * MaxScale;
+	const float ParentDist   = (std::max)((ParentCenter - Eye).Length() - ParentRadius, 1.0e-3f);
+	const float ParentProj   = (Range.Extent.W >= 1.0e29f)
+		? 1.0e30f
+		: (Range.Extent.W * MaxScale * ProjScale) / ParentDist;
+
+	return (SelfProj <= Threshold) && (ParentProj > Threshold);
+}
+
 std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 {
 	if (!bResourcesReady)
@@ -819,32 +955,14 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	const std::size_t VertexCount = Desc.Positions.size();
 	const std::size_t IndexCount  = Desc.Indices.size();
 
-	// Sub-allocate a window. A pool that cannot fit the request grows ONCE (doubling) and re-uploads the
- // ----------------------------------------------------------------------------------------------
+	// Sub-allocate the window: ONE helper owns the growth, the retry and the give-back of a half window,
+	// so a failed grow can never leave a registered mesh pointing at a window nobody owns.
 	std::size_t VertexBase = 0;
 	std::size_t FirstIndex = 0;
-	if (!VertexAllocator.Allocate(VertexCount, 1, VertexBase)
-		|| !IndexAllocator.Allocate(IndexCount, 1, FirstIndex))
+	if (!AcquirePoolWindow(VertexCount, IndexCount, VertexBase, FirstIndex))
 	{
-		if (VertexBase != 0 || FirstIndex != 0)
-		{
-			// One of the two succeeded: give it back before retrying on the grown pool.
-			VertexAllocator.Free(VertexBase, VertexCount);
-			IndexAllocator.Free(FirstIndex, IndexCount);
-		}
-		const std::size_t NeededVertices = VertexAllocator.GetCapacity() + VertexCount;
-		const std::size_t NeededIndices  = IndexAllocator.GetCapacity() + IndexCount;
-		if (!EnsurePoolCapacity(NeededVertices, NeededIndices) || !UploadPool())
-		{
-			MAHO_LOG_ERROR("GPUDriven", "pool growth failed for '{}'", Desc.DebugName);
-			return KGPUDrivenInvalidMeshId;
-		}
-		if (!VertexAllocator.Allocate(VertexCount, 1, VertexBase)
-			|| !IndexAllocator.Allocate(IndexCount, 1, FirstIndex))
-		{
-			MAHO_LOG_ERROR("GPUDriven", "sub-allocation failed after growth for '{}'", Desc.DebugName);
-			return KGPUDrivenInvalidMeshId;
-		}
+		MAHO_LOG_ERROR("GPUDriven", "pool allocation failed for '{}'", Desc.DebugName);
+		return KGPUDrivenInvalidMeshId;
 	}
 
 	// The CPU mirror is the pool's capacity, so a window can be written in place.
@@ -869,9 +987,12 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	Range.FirstIndex = static_cast<std::uint32_t>(FirstIndex);
 	Range.IndexCount = static_cast<std::uint32_t>(IndexCount);
 	Range.VertexBase = static_cast<std::uint32_t>(VertexBase);
-	Range.UserData   = static_cast<std::uint32_t>(Ranges.size());
-	Range.Min        = FVec4{ MeshMin.X, MeshMin.Y, MeshMin.Z, 0.0f };
-	Range.Extent     = FVec4{ MeshExtent.X, MeshExtent.Y, MeshExtent.Z, 0.0f };
+	// `Flags == 0` is "a traditional whole mesh": the cull draws it unconditionally, and the two spheres stay
+	// zeroed. `Extent.w = 1e30` is the `ParentError` of a range that is never replaced, so the LOD arithmetic
+	// would keep it even if it were ever evaluated -- both halves of 100% backward compatibility.
+	Range.Flags  = 0u;
+	Range.Min    = FVec4{ MeshMin.X, MeshMin.Y, MeshMin.Z, 0.0f };
+	Range.Extent = FVec4{ MeshExtent.X, MeshExtent.Y, MeshExtent.Z, 1.0e30f };
 
 	// ONLY this window goes to the GPU: appending is a delta, never a whole-pool re-upload.
 	if (!UploadPoolWindow(VertexBase, VertexCount, FirstIndex, IndexCount))
@@ -883,6 +1004,8 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 
 	// Recycle the lowest dead range slot (so a released id is handed back), else append a new one. The id a
 	// caller holds therefore stays meaningful: it keeps pointing at ITS range until that range is released.
+	// The slot travels in a LOCAL from here on: it used to ride in `Range.UserData`, which meant returning a
+	// field where the shader now reads `Flags` -- the cluster bit would have been clobbered by a slot index.
 	std::size_t RangeSlot = Ranges.size();
 	for (std::size_t Candidate = 0; Candidate < RangeLive.size(); ++Candidate)
 	{
@@ -892,7 +1015,7 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 			break;
 		}
 	}
-	Range.UserData = static_cast<std::uint32_t>(RangeSlot);
+	const std::uint32_t RangeSlotId = static_cast<std::uint32_t>(RangeSlot);
 	if (RangeSlot < Ranges.size())
 	{
 		Ranges[RangeSlot]            = Range;
@@ -908,11 +1031,11 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 
 	if (!UploadMeshRanges())
 	{
-		(void)UnregisterMesh(Range.UserData);
+		(void)UnregisterMesh(RangeSlotId);
 		return KGPUDrivenInvalidMeshId;
 	}
 	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
-	return Range.UserData;
+	return RangeSlotId;
 }
 
 bool FGPUDrivenModule::UnregisterMesh(std::uint32_t MeshId)
@@ -921,9 +1044,15 @@ bool FGPUDrivenModule::UnregisterMesh(std::uint32_t MeshId)
 	{
 		return false;
 	}
-	const FGPUDrivenMeshRangeGpu& Range = Ranges[MeshId];
-	VertexAllocator.Free(Range.VertexBase, RangeVertexCount[MeshId]);
-	IndexAllocator.Free(Range.FirstIndex, Range.IndexCount);
+	// A NanoMesh CLUSTER range owns no window of its own (`RangeVertexCount == 0`): every cluster of one
+	// asset indexes into the asset's ONE shared vertex / index window, so returning the slice here would
+	// hand the allocator memory that a sibling range still points into. `UnregisterNanoMesh` returns the
+	// whole window in one piece; releasing a single cluster only kills that cluster's range.
+	if (RangeVertexCount[MeshId] > 0u)
+	{
+		VertexAllocator.Free(Ranges[MeshId].VertexBase, RangeVertexCount[MeshId]);
+		IndexAllocator.Free(Ranges[MeshId].FirstIndex, Ranges[MeshId].IndexCount);
+	}
 	RangeLive[MeshId] = false;
 	Ranges[MeshId].IndexCount = 0; // the GPU skips a zero-length range
 	RangeVertexCount[MeshId] = 0;
@@ -935,6 +1064,7 @@ void FGPUDrivenModule::ClearMeshes()
 	Ranges.clear();
 	RangeLive.clear();
 	RangeVertexCount.clear();
+	NanoMeshAllocations.clear();
 	VertexAllocator.Reset();
 	IndexAllocator.Reset();
 	// The CPU mirror must match the (now empty) allocator space; the GPU buffers keep their capacity.
@@ -946,6 +1076,300 @@ void FGPUDrivenModule::ClearMeshes()
 	VertexAllocator.GrowTo(VertexCapacity);
 	IndexAllocator.GrowTo(IndexCapacity);
 	LastStats.MeshRanges = 0;
+}
+
+// ---- Cluster-LOD (`INanoMeshService` assets) -----------------------------------------------
+
+FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterNanoMesh(const FNanoMeshAsset& Asset)
+{
+	FGPUDrivenNanoMeshHandle Handle{};
+	if (!bResourcesReady)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "RegisterNanoMesh before Initialize");
+		return Handle;
+	}
+	if (!Asset.IsValid())
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterNanoMesh rejected an asset with no clusters or no indices");
+		return Handle;
+	}
+	// A NanoMesh asset is ONE shared vertex stream (every cluster indexes it globally) plus one contiguous
+	// index run per cluster, so the streams must agree before a single byte reaches the pool. A mismatched
+	// normal stream would quantize garbage into a shared window -- the one failure mode that is invisible
+	// until the frame is on screen.
+	const bool bStreamsAgree = (Asset.Indices.size() % 3u) == 0u
+		&& (Asset.Normals.empty() || Asset.Normals.size() == Asset.Positions.size())
+		&& (Asset.UV0.empty() || Asset.UV0.size() == Asset.Positions.size());
+	if (!bStreamsAgree)
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterNanoMesh rejected an asset whose streams disagree");
+		return Handle;
+	}
+	for (const std::uint32_t Index : Asset.Indices)
+	{
+		if (static_cast<std::size_t>(Index) >= Asset.Positions.size())
+		{
+			MAHO_LOG_WARN("GPUDriven", "RegisterNanoMesh rejected an asset with index {} out of range",
+				Index);
+			return Handle;
+		}
+	}
+	for (const FNanoCluster& Cluster : Asset.Clusters)
+	{
+		if (Cluster.IndexCount == 0u || (Cluster.IndexCount % 3u) != 0u
+			|| static_cast<std::size_t>(Cluster.FirstIndex) + Cluster.IndexCount > Asset.Indices.size())
+		{
+			MAHO_LOG_WARN("GPUDriven", "RegisterNanoMesh rejected a cluster whose index range is invalid");
+			return Handle;
+		}
+	}
+
+	const std::uint32_t ClusterCount = static_cast<std::uint32_t>(Asset.Clusters.size());
+	std::uint32_t       FirstRangeId = KGPUDrivenInvalidMeshId;
+	if (!FindRangeRun(ClusterCount, FirstRangeId))
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterNanoMesh rejected {} clusters: the range table has no run",
+			ClusterCount);
+		return Handle;
+	}
+
+	// ONE window for the whole asset: one vertex base + one index base shared by every cluster, which is
+	// what makes an 8-level DAG cost one copy of the geometry instead of one per LOD.
+	const std::size_t VertexCount = Asset.Positions.size();
+	const std::size_t IndexCount  = Asset.Indices.size();
+	std::size_t       VertexBase  = 0;
+	std::size_t       IndexBase   = 0;
+	if (!AcquirePoolWindow(VertexCount, IndexCount, VertexBase, IndexBase))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "RegisterNanoMesh: no pool window for {} vertices / {} indices",
+			VertexCount, IndexCount);
+		return Handle;
+	}
+
+	// The CPU mirror is the pool's capacity, so the window can be written in place.
+	PoolPositions.resize(VertexCapacity);
+	PoolNormals.resize(VertexCapacity);
+	PoolUV0.resize(VertexCapacity);
+	PoolIndices.resize(IndexCapacity);
+
+	// The WHOLE asset shares ONE object-space AABB, which is the same `(Min, Extent)` every cluster's range
+	// carries: the vertex stage decodes `Min + unorm16 * Extent` for any triangle of any LOD.
+	FVec3 MeshMin{};
+	FVec3 MeshExtent{};
+	ComputeExtent(Asset.Positions, MeshMin, MeshExtent);
+	const bool  bHasNormals = Asset.Normals.size() == Asset.Positions.size();
+	const bool  bHasUV0     = Asset.UV0.size() == Asset.Positions.size();
+	const FVec3 FallbackNormal{ 0.0f, 0.0f, 1.0f };
+	for (std::size_t Index = 0; Index < VertexCount; ++Index)
+	{
+		PoolPositions[VertexBase + Index] = QuantizePosition(Asset.Positions[Index], MeshMin, MeshExtent);
+		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(
+			bHasNormals ? Asset.Normals[Index] : FallbackNormal);
+		PoolUV0[VertexBase + Index]       = PackUV(bHasUV0 ? Asset.UV0[Index] : FVec2{});
+	}
+	std::copy(Asset.Indices.begin(), Asset.Indices.end(),
+		PoolIndices.begin() + static_cast<std::ptrdiff_t>(IndexBase));
+
+	if (!UploadPoolWindow(VertexBase, VertexCount, IndexBase, IndexCount))
+	{
+		VertexAllocator.Free(VertexBase, VertexCount);
+		IndexAllocator.Free(IndexBase, IndexCount);
+		return Handle;
+	}
+
+	// One 80 B range per cluster. `Cluster.FirstIndex` is relative to the asset's index stream, so the
+	// range carries `IndexBase + FirstIndex` and every cluster can share the single `VertexBase`.
+	const std::uint32_t VertexBaseU32 = static_cast<std::uint32_t>(VertexBase);
+	const std::uint32_t IndexBaseU32  = static_cast<std::uint32_t>(IndexBase);
+	for (std::uint32_t ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
+	{
+		const FNanoCluster& Cluster = Asset.Clusters[ClusterIndex];
+		FGPUDrivenMeshRangeGpu Range{};
+		Range.FirstIndex = IndexBaseU32 + Cluster.FirstIndex;
+		Range.IndexCount = Cluster.IndexCount;
+		Range.VertexBase = VertexBaseU32;
+		Range.Flags      = KMeshRangeFlagCluster;
+		Range.Min        = FVec4{ MeshMin.X, MeshMin.Y, MeshMin.Z, Cluster.SelfError };
+		Range.Extent     = FVec4{ MeshExtent.X, MeshExtent.Y, MeshExtent.Z, Cluster.ParentError };
+		Range.LocalBounds = FVec4{ Cluster.Bounds.Center.X, Cluster.Bounds.Center.Y,
+			Cluster.Bounds.Center.Z, Cluster.Bounds.Radius };
+		Range.ParentBounds = FVec4{ Cluster.ParentBounds.Center.X, Cluster.ParentBounds.Center.Y,
+			Cluster.ParentBounds.Center.Z, Cluster.ParentBounds.Radius };
+
+		const std::size_t Slot = static_cast<std::size_t>(FirstRangeId) + ClusterIndex;
+		if (Slot < Ranges.size())
+		{
+			Ranges[Slot]            = Range;
+			RangeLive[Slot]         = true;
+			RangeVertexCount[Slot]  = 0; // the window belongs to the ASSET, not to this cluster
+		}
+		else
+		{
+			Ranges.push_back(Range);
+			RangeLive.push_back(true);
+			RangeVertexCount.push_back(0);
+		}
+	}
+
+	if (!UploadMeshRanges())
+	{
+		// Roll back: the window is nobody's and every range must go back to dead, or a later registration
+		// would inherit a range claiming a window this call just returned.
+		VertexAllocator.Free(VertexBase, VertexCount);
+		IndexAllocator.Free(IndexBase, IndexCount);
+		for (std::uint32_t ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
+		{
+			const std::size_t Slot = static_cast<std::size_t>(FirstRangeId) + ClusterIndex;
+			if (Slot < Ranges.size())
+			{
+				Ranges[Slot].IndexCount = 0;
+				Ranges[Slot].Flags      = 0u;
+				RangeLive[Slot]         = false;
+				RangeVertexCount[Slot]  = 0;
+			}
+		}
+		return Handle;
+	}
+
+	FNanoMeshAllocation Allocation;
+	Allocation.FirstRangeId = FirstRangeId;
+	Allocation.ClusterCount = ClusterCount;
+	Allocation.VertexBase   = VertexBaseU32;
+	Allocation.VertexCount  = static_cast<std::uint32_t>(VertexCount);
+	Allocation.IndexBase    = IndexBaseU32;
+	Allocation.IndexCount   = static_cast<std::uint32_t>(IndexCount);
+	Allocation.bLive        = true;
+
+	bool bStored = false;
+	for (FNanoMeshAllocation& Existing : NanoMeshAllocations)
+	{
+		if (!Existing.bLive)
+		{
+			Existing = Allocation;
+			bStored  = true;
+			break;
+		}
+	}
+	if (!bStored)
+	{
+		NanoMeshAllocations.push_back(Allocation);
+	}
+
+	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
+	Handle.FirstRangeId  = FirstRangeId;
+	Handle.ClusterCount  = ClusterCount;
+	MAHO_LOG_INFO("GPUDriven",
+		"registered a NanoMesh: {} clusters at ranges [{}, {}) on ONE window ({} vertices / {} indices @ {} / "
+		"{})",
+		ClusterCount, FirstRangeId, FirstRangeId + ClusterCount, VertexCount, IndexCount, VertexBase,
+		IndexBase);
+	return Handle;
+}
+
+bool FGPUDrivenModule::UnregisterNanoMesh(FGPUDrivenNanoMeshHandle Handle)
+{
+	if (!Handle.IsValid())
+	{
+		return false;
+	}
+	for (FNanoMeshAllocation& Allocation : NanoMeshAllocations)
+	{
+		if (!Allocation.bLive || Allocation.FirstRangeId != Handle.FirstRangeId
+			|| Allocation.ClusterCount != Handle.ClusterCount)
+		{
+			continue;
+		}
+
+		// Every cluster range dies (the GPU skips a zero-length range) and the LOD payload is cleared, so a
+		// stale instance can never project a sphere of a window that just went back to the allocator.
+		for (std::uint32_t ClusterIndex = 0; ClusterIndex < Allocation.ClusterCount; ++ClusterIndex)
+		{
+			const std::size_t Slot = static_cast<std::size_t>(Allocation.FirstRangeId) + ClusterIndex;
+			if (Slot < Ranges.size())
+			{
+				Ranges[Slot].IndexCount   = 0;
+				Ranges[Slot].Flags        = 0u;
+				Ranges[Slot].LocalBounds  = FVec4{};
+				Ranges[Slot].ParentBounds = FVec4{};
+			}
+			if (Slot < RangeLive.size())
+			{
+				RangeLive[Slot] = false;
+			}
+			if (Slot < RangeVertexCount.size())
+			{
+				RangeVertexCount[Slot] = 0;
+			}
+		}
+
+		// ONE return of ONE shared window: the vertex and index allocators merge it with their neighbours,
+		// so a register / unregister cycle leaves the pool footprint exactly where it started.
+		VertexAllocator.Free(Allocation.VertexBase, Allocation.VertexCount);
+		IndexAllocator.Free(Allocation.IndexBase, Allocation.IndexCount);
+		Allocation.bLive = false;
+		LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
+		MAHO_LOG_INFO("GPUDriven",
+			"unregistered a NanoMesh: {} cluster ranges from {} returned ({} vertices @ {} / {} indices @ {})",
+			Allocation.ClusterCount, Allocation.FirstRangeId, Allocation.VertexCount,
+			Allocation.VertexBase, Allocation.IndexCount, Allocation.IndexBase);
+		return UploadMeshRanges();
+	}
+	return false;
+}
+
+void FGPUDrivenModule::AppendNanoMeshInstances(FGPUDrivenNanoMeshHandle Handle,
+	const FGPUDrivenInstanceDesc& Template,
+	std::vector<FGPUDrivenInstanceDesc>& OutInstances) const
+{
+	if (!Handle.IsValid())
+	{
+		return;
+	}
+	const float MaxScale = ComputeMaxBasisLength(Template.Model);
+	for (std::uint32_t ClusterIndex = 0; ClusterIndex < Handle.ClusterCount; ++ClusterIndex)
+	{
+		const std::size_t Slot = static_cast<std::size_t>(Handle.FirstRangeId) + ClusterIndex;
+		if (Slot >= Ranges.size())
+		{
+			break;
+		}
+		const FGPUDrivenMeshRangeGpu& Range = Ranges[Slot];
+		if (Range.IndexCount == 0u || (Range.Flags & KMeshRangeFlagCluster) == 0u)
+		{
+			continue; // a range that was released (or never a cluster) contributes no instance
+		}
+
+		FGPUDrivenInstanceDesc Instance = Template;
+		Instance.MeshId = static_cast<std::uint32_t>(Slot);
+		const FVec4 WorldCenter = Template.Model * FVec4{ Range.LocalBounds.X, Range.LocalBounds.Y,
+			Range.LocalBounds.Z, 1.0f };
+		Instance.BoundsCenter  = FVec3{ WorldCenter.X, WorldCenter.Y, WorldCenter.Z };
+		// The cull bound must ENCLOSE the transformed cluster: a unit local sphere becomes at most
+		// `ComputeMaxBasisLength` larger under the instance matrix, whatever its rotation and axis scales.
+		Instance.BoundsRadius  = Range.LocalBounds.W * MaxScale;
+		OutInstances.push_back(Instance);
+	}
+}
+
+void FGPUDrivenModule::SetLodErrorThreshold(float NormalizedScreenError)
+{
+	// A NaN must not survive: `!(Value >= Floor)` catches it, so the budget can only ever be a real number
+	// the shaders can compare against.
+	float Clamped = NormalizedScreenError;
+	if (!(Clamped >= 1.0e-5f))
+	{
+		Clamped = 1.0e-5f;
+	}
+	else if (Clamped > 1.0f)
+	{
+		Clamped = 1.0f;
+	}
+	LodErrorThreshold = Clamped;
+}
+
+float FGPUDrivenModule::GetLodErrorThreshold() const noexcept
+{
+	return LodErrorThreshold;
 }
 
 std::size_t FGPUDrivenModule::GetMeshRangeCount() const noexcept
@@ -1355,6 +1779,13 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 							{
 								continue;
 							}
+						}
+						// The SAME Cluster-LOD cut the cull kernel evaluates, applied on the CPU because this
+						// tier never executes what the kernel wrote. Without it the Mobile fallback would draw
+						// every LOD of every asset at once -- the exact double-draw the cut exists to prevent.
+						if (!PassesClusterLodCutCpu(Instance, Range, ViewBlock))
+						{
+							continue;
 						}
 						List.DrawIndexed(Range.IndexCount, 1u, Range.FirstIndex,
 							static_cast<std::int32_t>(Range.VertexBase),
@@ -2548,7 +2979,11 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			ViewBlock.Planes[Plane] = View.Planes[Plane];
 		}
 		ViewBlock.ViewProj   = View.ViewProj;
-		ViewBlock.CameraPos  = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
+		// `w` carries the Cluster-LOD screen-space error budget instead of the constant 1.0f nobody read:
+		// `FGPUDrivenCullView` stays 192 B (the cull and the Phase-2 re-test both index this block), and the
+		// two kernels read the threshold out of the ONE place the CPU already uploads once per view.
+		ViewBlock.CameraPos  = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z,
+			LodErrorThreshold };
 
 		FGPUDrivenCullPush CullPush{};
 		CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),

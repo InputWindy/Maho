@@ -27,12 +27,18 @@
 
 #include <Core/Module/ServiceRegistry.h>
 #include <Math/IMath.h>
+// The Cluster-LOD DAG a caller hands `RegisterNanoMesh`. Pure values only (`FNanoMeshAsset` is a POD
+// container of `FVec3` / `FNanoCluster`), so this stays a ZERO-GPU, ZERO-RHI include: it is exactly the
+// header-only `NanoMesh.Interfaces` target, never `NanoMesh.lib` (see `Plugins/GPUDriven/CMakeLists.txt`).
+#include <NanoMesh/INanoMesh.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include <cmath>
 
@@ -154,6 +160,51 @@ struct FGPUDrivenQuantizedNormal
 	};
 	return (static_cast<std::uint32_t>(Unit(UV.X)) | (static_cast<std::uint32_t>(Unit(UV.Y)) << 16u));
 }
+
+/// @brief The largest of the three basis-vector lengths of `Matrix` (its maximum scale).
+///
+/// This is the conservative world-space radius factor: a unit local sphere becomes a sphere of at most
+/// `ComputeMaxBasisLength * Radius`, whatever the rotation or the relative scale of the axes.
+/// `AppendNanoMeshInstances` uses it for the cull bound, and the LOD kernels use the equivalent expression
+/// (`max(length(M[0].xyz), length(M[1].xyz), length(M[2].xyz))`) so the CPU cut and the GPU cut agree.
+///
+/// The name is deliberately explicit: `MaxBasisLength` already exists as a file-local helper in
+/// `MeshFeatureModule.cpp`, and an unqualified call there would become ambiguous through ADL on `FMat4`.
+[[nodiscard]] inline float ComputeMaxBasisLength(const FMat4& Matrix) noexcept
+{
+	const FVec3 BasisX{ Matrix.At(0, 0), Matrix.At(0, 1), Matrix.At(0, 2) };
+	const FVec3 BasisY{ Matrix.At(1, 0), Matrix.At(1, 1), Matrix.At(1, 2) };
+	const FVec3 BasisZ{ Matrix.At(2, 0), Matrix.At(2, 1), Matrix.At(2, 2) };
+	return (std::max)(BasisX.Length(), (std::max)(BasisY.Length(), BasisZ.Length()));
+}
+
+/// @brief The handle `RegisterNanoMesh` answers: a CONTIGUOUS run of mesh ranges, one per cluster.
+///
+/// A NanoMesh asset is not one mesh range but `ClusterCount` of them (`Flags` bit 0 == 1), all sharing ONE
+/// pool window for the vertex / index streams. The run is contiguous by construction (a released run is
+/// reused, otherwise the table's end is appended to) so `MeshId == FirstRangeId + ClusterIndex` is the
+/// cluster's range, which is what `AppendNanoMeshInstances` expands into one instance per cluster.
+struct FGPUDrivenNanoMeshHandle
+{
+	/// @brief The range id of cluster 0 (`KGPUDrivenInvalidMeshId` when invalid).
+	std::uint32_t FirstRangeId = KGPUDrivenInvalidMeshId;
+
+	/// @brief How many clusters (== how many contiguous mesh ranges) this asset owns.
+	std::uint32_t ClusterCount = 0;
+
+	[[nodiscard]] constexpr bool IsValid() const noexcept
+	{
+		return FirstRangeId != KGPUDrivenInvalidMeshId && ClusterCount > 0u;
+	}
+
+	[[nodiscard]] constexpr std::uint32_t GetLastRangeId() const noexcept
+	{
+		return FirstRangeId + ((ClusterCount > 0u) ? (ClusterCount - 1u) : 0u);
+	}
+};
+
+static_assert(std::is_trivially_copyable_v<FGPUDrivenNanoMeshHandle>,
+	"The NanoMesh handle crosses the DLL boundary by value: it must stay a POD");
 
 /// @brief One mesh to append to the shared pool: SoA vertex streams plus 32-bit indices.
 ///
@@ -359,6 +410,55 @@ public:
 	/// Appending N meshes must add only their own bytes: a whole-pool re-upload would make this counter jump
 	/// by hundreds of times that. It is the machine-checkable form of "the pool never re-uploads itself".
 	[[nodiscard]] virtual std::uint64_t GetUploadedBytesTotal() const noexcept = 0;
+
+	// ── Cluster-LOD geometry (`INanoMeshService` assets) ──────────────────────────────────
+
+	/// @brief Registers a whole Cluster-LOD DAG: ONE shared pool window + one range PER cluster.
+	///
+	/// The vertex / index streams are quantized into a single contiguous pool window (one vertex buffer
+	/// region + one index buffer region, never one per cluster), and every cluster becomes one
+	/// `80 B FGPUDrivenMeshRangeGpu` with `Flags` bit 0 set, `Min.w = SelfError`,
+	/// `Extent.w = ParentError` and the two local bounding spheres the LOD cut projects.
+	///
+	/// The returned ranges are CONTIGUOUS (`MeshId == FirstRangeId + ClusterIndex`), which is what lets
+	/// `AppendNanoMeshInstances` expand the asset and a later `UnregisterNanoMesh` return the whole run.
+	///
+	/// @return A handle, or an invalid one (with the pool untouched) for an invalid asset, an out-of-range
+	///         index or a range table that cannot hold `Clusters.size()` more entries.
+	virtual FGPUDrivenNanoMeshHandle RegisterNanoMesh(const FNanoMeshAsset& Asset) = 0;
+
+	/// @brief Returns the whole shared window and every cluster range of a `RegisterNanoMesh` handle.
+	///
+	/// The vertex / index windows go back to the sub-allocators (so a register/unregister cycle leaves the
+	/// pool footprint flat) and every cluster range is marked dead, so an instance that still names one is
+	/// skipped by the cull instead of being drawn against a recycled window. Idempotent: a stale handle
+	/// answers `false` and changes nothing.
+	virtual bool UnregisterNanoMesh(FGPUDrivenNanoMeshHandle Handle) = 0;
+
+	/// @brief Expands one object's transform into ONE instance per cluster of `Handle`.
+	///
+	/// This is the convenience the Cluster-LOD path exists for: the caller publishes an object (a model
+	/// matrix, a material, a bucket) and gets `ClusterCount` instance descriptors, each naming its own
+	/// cluster range and carrying a WORLD-space cull bound derived from the cluster's local sphere
+	/// (`center = Model * LocalBounds.xyz`, `radius = LocalBounds.w * ComputeMaxBasisLength(Model)`). The GPU
+	/// then keeps only the clusters that form the current LOD cut, so one object costs one resident GPU scene
+	/// and the visible triangle count follows the camera instead of the asset.
+	///
+	/// @param Template         The object: `Model` / `Tint` / `Bucket` / `MaterialId` / `UserData` are inherited.
+	/// @param OutInstances     Appended to (never cleared), so several objects batch into one `SetInstances`.
+	virtual void AppendNanoMeshInstances(FGPUDrivenNanoMeshHandle Handle,
+		const FGPUDrivenInstanceDesc& Template,
+		std::vector<FGPUDrivenInstanceDesc>& OutInstances) const = 0;
+
+	/// @brief Publishes the normalized screen-space error budget of the Cluster-LOD cut.
+	///
+	/// A cluster is drawn when its OWN error projects at or below this value AND its PARENT's error projects
+	/// above it, i.e. this is the screen-space error the coarser representation would introduce. Lower is
+	/// denser geometry. Clamped into `[1e-5, 1.0]`; the default is `0.005`.
+	virtual void SetLodErrorThreshold(float NormalizedScreenError) = 0;
+
+	/// @brief The current Cluster-LOD screen-space error budget (see `SetLodErrorThreshold`).
+	[[nodiscard]] virtual float GetLodErrorThreshold() const noexcept = 0;
 
 	// ── The GPU scene ──────────────────────────────────────────────────────────────────────
 

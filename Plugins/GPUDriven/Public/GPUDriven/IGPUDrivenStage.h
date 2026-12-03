@@ -105,7 +105,7 @@ struct FGPUDrivenFramePayload
 	/// @brief Instance table written by `Gather` / `Prepare` (112 B per instance).
 	FRHIBufferHandle Instances{};
 
-	/// @brief Mesh range table (32 B per range), owned by the pool.
+	/// @brief Mesh range table (80 B per range: the pool window + the Cluster-LOD payload), owned by the pool.
 	FRHIBufferHandle MeshRanges{};
 
 	/// @brief Dense list of VISIBLE instance indices, written by `Cull`.
