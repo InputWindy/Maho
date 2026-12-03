@@ -244,6 +244,27 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ---
 
+## 三·补三、P4.1 10⁵ 实例基准结果（第 29 轮）
+
+`RHIDemo --headless --feature-level=highend` 实测（316×316 网格，全部在相机前方）：
+
+```
+[P4.1] instances=100000 visible=3139 draws=4 4.2 ms/frame
+```
+
+| 断言 | 结果 |
+|---|---|
+| 服务持有全部 100k 实例 | ✅ |
+| 剔除产出合理可见数（3139） | ✅ |
+| **提交保持 O(1)：100k 实例仍是 4 次绘制** | ✅ |
+| 稳态帧 scatter = 0 | ✅ |
+| 稳态帧上传 0 字节 | ✅ |
+| G1：无阻塞上传 | ✅ |
+| G1：无回读 | ✅ |
+| 稳态帧 CPU 时间 < 50 ms | ✅（实测 ~4 ms） |
+
+配套改动：`KGPUDrivenMaxInstances` 从 `2^16` 提到 `2^18`（100k 必须先能被表示，"O(1) 提交"才有意义）。
+注意：G1 计数器的快照必须取在**测试自身那次诊断回读之后**，否则会把测试的开销算到帧上（本轮踩到并修正）。
 ## 三·补二、Phase 2 后半段（重测 + 补画）的工具性教训（第 27 轮）
 
 第 27 轮尝试在 `SetupPassesForFrame` 的 **per-view 循环尾部**插入 `GPUDriven.Phase2Cull` + 第二次 Draw，

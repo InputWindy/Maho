@@ -2474,7 +2474,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		return;
 	}
 
-	Checks.Expect(Driven->Initialize(256, 512), "S2a: IGPUDrivenService::Initialize(256, 512) succeeded");
+	// Capacity chosen for the 10^5-instance benchmark below: the pipeline must stay O(1) in submission at that
+		// scale, so the buffer has to exist before the first frame.
+		Checks.Expect(Driven->Initialize(131072, 512), "S2a: IGPUDrivenService::Initialize(131072, 512) succeeded");
 	Checks.Expect(Driven->IsInitialized(), "S2a: the service reports initialized");
 	Checks.Expect(Driven->GetMeshRangeCount() == 0u && Driven->GetPoolVertexCount() == 0u,
 		"S2a: the pool starts empty");
@@ -3278,6 +3280,102 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
 			Driven->SetInstances(Culled);
 			for (std::uint64_t Restore = 30u; Restore < 33u; ++Restore)
+			{
+				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
+				Render.BuildFrame(Tasks, RestoreAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+		}
+
+		// ---- P4.1: the 100k-instance benchmark (the "is it industrial" number) ----
+		//
+		// A 316x316 grid of instances in front of the camera. The claims worth asserting are NOT "it is fast"
+		// -- that is machine-dependent -- but the structural ones: steady state scatters nothing, uploads
+		// nothing, reads nothing back (G1), and the CPU submission count stays a CONSTANT four draws no
+		// matter that the scene grew by 1500x.
+		if (RHI.GetCapabilities().bMultiDrawIndirect)
+		{
+			constexpr std::uint32_t KBenchCount = 100000u;
+			std::vector<Maho::FGPUDrivenInstanceDesc> Bench(KBenchCount);
+			constexpr std::uint32_t KGridSide = 316u;
+			for (std::uint32_t Index = 0; Index < KBenchCount; ++Index)
+			{
+				const std::uint32_t X = Index % KGridSide;
+				const std::uint32_t Y = Index / KGridSide;
+				Bench[Index].MeshId       = MeshA;
+				Bench[Index].BoundsCenter = Maho::FVec3{
+					(static_cast<float>(X) - static_cast<float>(KGridSide) * 0.5f) * 0.35f,
+					(static_cast<float>(Y) - static_cast<float>(KGridSide) * 0.5f) * 0.35f,
+					-6.0f - static_cast<float>(Index % 20u) * 0.4f };
+				Bench[Index].BoundsRadius = 0.5f;
+				Bench[Index].Bucket       = Index % 4u;
+			}
+			Driven->SetInstances(Bench);
+
+			std::uint64_t BenchFrame = 40u;
+			const auto RunBenchFrame = [&]()
+			{
+				const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + BenchFrame);
+				++BenchFrame;
+				Render.BuildFrame(Tasks, Adv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+			};
+
+			// Two warm frames: the first performs the one-shot full scatter, the second settles.
+			RunBenchFrame();
+			RunBenchFrame();
+
+			// Snapshot AFTER a diagnostic readback: `GetGpuVisibleCount` reads the counter buffer back by
+			// contract, and charging that to the frame would make the G1 assertion meaningless.
+			std::uint32_t WarmVisible = 0;
+			(void)Driven->GetGpuVisibleCount(0u, WarmVisible);
+			const std::uint64_t UploadedBefore    = Driven->GetUploadedBytesTotal();
+			const std::uint64_t BlockingBefore    = RHI.GetBlockingUploadCount();
+			const std::uint64_t ReadbacksBefore   = RHI.GetReadbackCount();
+			const auto          SteadyStart       = std::chrono::steady_clock::now();
+			constexpr int       KSteadyFrames     = 8;
+			for (int Frame = 0; Frame < KSteadyFrames; ++Frame)
+			{
+				RunBenchFrame();
+			}
+			const auto SteadyEnd = std::chrono::steady_clock::now();
+			const double SteadyMs = std::chrono::duration<double, std::milli>(SteadyEnd - SteadyStart).count()
+				/ static_cast<double>(KSteadyFrames);
+
+			// Capture the G1 counters the moment the steady loop ends: the diagnostic readback below is the
+			// TEST's own and must not be charged to the frame.
+			const std::uint64_t ReadbacksAfter  = RHI.GetReadbackCount();
+			const std::uint64_t BlockingAfter   = RHI.GetBlockingUploadCount();
+			const std::uint64_t UploadedAfter   = Driven->GetUploadedBytesTotal();
+
+			const Maho::FGPUDrivenFrameStats Stats = Driven->GetLastFrameStats();
+			std::uint32_t BenchVisible = 0;
+			(void)Driven->GetGpuVisibleCount(0u, BenchVisible);
+			std::printf("[P4.1] instances=%u visible=%u draws=%u %.3f ms/frame\n", Stats.Instances,
+				BenchVisible, Stats.DrawCalls, SteadyMs);
+
+			Checks.Expect(Stats.Instances == KBenchCount,
+				"P4.1: the service holds all 100k instances");
+			Checks.Expect(BenchVisible > 0u && BenchVisible <= KBenchCount,
+				"P4.1: the cull produced a plausible visible count at 100k scale");
+			Checks.Expect(Stats.DrawCalls == Maho::KGPUDrivenBucketCount,
+				"P4.1: submission stays O(1) -- four draws for 100k instances");
+			Checks.Expect(Stats.Scattered == 0u,
+				"P4.1: a steady-state frame scatters NOTHING at 100k");
+			Checks.Expect(UploadedAfter == UploadedBefore,
+				"P4.1: a steady-state frame uploads ZERO bytes");
+			Checks.Expect(BlockingAfter == BlockingBefore,
+				"P4.1 (G1): no blocking upload in steady state");
+			Checks.Expect(ReadbacksAfter == ReadbacksBefore,
+				"P4.1 (G1): no readback in steady state");
+			Checks.Expect(SteadyMs < 50.0,
+				"P4.1: a steady-state frame stays under 50 ms of CPU time");
+
+			// Restore the small material-coloured set for the draw assertions that follow.
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Restore = 60u; Restore < 63u; ++Restore)
 			{
 				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
 				Render.BuildFrame(Tasks, RestoreAdv);

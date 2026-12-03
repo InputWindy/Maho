@@ -46,7 +46,9 @@ inline constexpr std::uint32_t KGPUDrivenInvalidMeshId = 0xFFFFFFFFu;
 inline constexpr std::size_t KGPUDrivenMaxMeshRanges = 4096;
 
 /// @brief A cap on instances per frame (the cull pass dispatches one thread per instance).
-inline constexpr std::size_t KGPUDrivenMaxInstances = 1u << 16;
+/// @brief Hard ceiling on instances (262144). The 10^5 benchmark in `RHIDemo` is what sets this: the pipeline
+///        has to be representable at that scale before "O(1) submission" means anything.
+inline constexpr std::size_t KGPUDrivenMaxInstances = 1u << 18;
 
 /// @brief How many frustum planes a view declares (left / right / bottom / top / near / far).
 inline constexpr std::uint32_t KGPUDrivenFrustumPlaneCount = 6;
