@@ -41,6 +41,11 @@ inline constexpr std::uint32_t KGPUDrivenStorageBufferCount = 4;
 // ── `binding = 13`: one mesh range (std430, 32 B stride) ────────────────────────────────────
 
 /// @brief One window of the mega pool: the exact fields a `VkDrawIndexedIndirectCommand` addresses.
+///
+/// `Min` / `Extent` are the mesh's OBJECT-SPACE AABB, and they are what makes the quantized position stream
+/// possible: the vertex stage decodes `pos = Min + unorm16 * Extent` before applying the instance matrix. The
+/// record grew from 32 B to 48 B for them; the old world-space bound it replaced was never read by any shader
+/// (culling uses the INSTANCE's world bound), so nothing was lost.
 struct FGPUDrivenMeshRangeGpu
 {
 	/// @brief First index of this mesh inside the SHARED index buffer.
@@ -55,16 +60,16 @@ struct FGPUDrivenMeshRangeGpu
 	/// @brief Opaque per-range payload (`DebugName` hash, a material id, ...); unused by the shaders.
 	std::uint32_t UserData = 0;
 
-	/// @brief Object-space bound centre (world space is derived by the instance transform).
-	FVec3 BoundsCenter{};
+	/// @brief `xyz` = AABB minimum, `w` = reserved.
+	FVec4 Min{};
 
-	/// @brief Object-space bound radius.
-	float BoundsRadius = 0.0f;
+	/// @brief `xyz` = AABB extent (`max - min`), `w` = reserved.
+	FVec4 Extent{};
 };
 
-inline constexpr std::uint32_t KMeshRangeBytes = 32;
+inline constexpr std::uint32_t KMeshRangeBytes = 48;
 static_assert(sizeof(FGPUDrivenMeshRangeGpu) == KMeshRangeBytes,
-	"FGPUDrivenMeshRangeGpu must stay exactly 32 B (std430: uvec4 + vec4)");
+	"FGPUDrivenMeshRangeGpu must stay exactly 48 B (uvec4 + vec4 x2)");
 
 // ── `binding = 12`: one instance (std430, 112 B stride) ─────────────────────────────────────
 
@@ -503,10 +508,10 @@ private:
 	bool          bIndirectSupported = false;
 
 	// ── The mega pool (CPU mirror + the four shared GPU buffers) ─────────────────────────
-	std::vector<FVec3>                  PoolPositions;
-	std::vector<FVec3>                  PoolNormals;
-	std::vector<FVec2>                  PoolUV0;
-	std::vector<std::uint32_t>          PoolIndices;
+	std::vector<FGPUDrivenQuantizedPosition> PoolPositions;
+	std::vector<FGPUDrivenQuantizedNormal>   PoolNormals;
+	std::vector<std::uint32_t>               PoolUV0;   ///< packed UNORM16 x2
+	std::vector<std::uint32_t>               PoolIndices;
 	std::vector<FGPUDrivenMeshRangeGpu> Ranges;
 
 	/// @brief `true` for a range that still owns its pool window (`UnregisterMesh` clears it).

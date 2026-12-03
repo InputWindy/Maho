@@ -170,11 +170,32 @@ struct Instance
   uvec4 Meta;
 };
 
+// QUANTIZED inputs (P1.3): UNORM16 xyz inside the mesh AABB, octahedral SNORM16 normal, UNORM16 UVs.
 layout(location = 0) in vec3 aPosition;
-layout(location = 1) in vec3 aNormal;
+layout(location = 1) in vec2 aNormal;
 layout(location = 2) in vec2 aUV;
 
+struct MeshRange
+{
+  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
+  vec4  Min;     // xyz = object-space AABB minimum
+  vec4  Extent;  // xyz = object-space AABB extent
+};
+
 layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+
+// The inverse of `EncodeOctahedralNormal` in `IGPUDriven.h` (same fold, same normalize).
+vec3 DecodeOctahedral(vec2 Encoded)
+{
+  vec3 N = vec3(Encoded, 1.0 - abs(Encoded.x) - abs(Encoded.y));
+  if (N.z < 0.0)
+  {
+    N.x = (1.0 - abs(Encoded.y)) * (Encoded.x >= 0.0 ? 1.0 : -1.0);
+    N.y = (1.0 - abs(Encoded.x)) * (Encoded.y >= 0.0 ? 1.0 : -1.0);
+  }
+  return normalize(N);
+}
 
 layout(push_constant) uniform Push
 {
@@ -191,8 +212,12 @@ layout(location = 3) out vec2 vUV;
 void main()
 {
   const Instance Inst = uInstances[gl_InstanceIndex];
-  const vec4 World = Inst.Model * vec4(aPosition, 1.0);
-  vNormal = mat3(Inst.Model) * aNormal;
+  const MeshRange Range = uRanges[Inst.Meta.x];
+  // Dequantize: the UNORM16 attribute arrives normalized in [0, 1], so `Min + t * Extent` reconstructs the
+  // object-space position at sub-millimetre precision.
+  const vec3 Local = Range.Min.xyz + aPosition * Range.Extent.xyz;
+  const vec4 World = Inst.Model * vec4(Local, 1.0);
+  vNormal = mat3(Inst.Model) * DecodeOctahedral(aNormal);
   vWorld  = World.xyz;
   vTint   = Inst.Tint;
   vUV     = aUV;

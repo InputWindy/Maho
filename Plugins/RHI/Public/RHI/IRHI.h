@@ -332,6 +332,14 @@ enum class ERHIVertexFormat : std::uint8_t
 	Float3,
 	Float4,
 	UInt32,
+	/// @brief Four `UNORM16` channels (8 B). A GPU-driven pool stores object-space positions as
+	///        `(x, y, z, pad)` normalized into the mesh's own AABB, which keeps a 20 m mesh at sub-millimetre
+	///        precision for a quarter of a `Float3` stream's bandwidth.
+	UNorm16x4,
+	/// @brief Two `SNORM16` channels (4 B) -- the canonical octahedral unit-normal encoding.
+	SNorm16x2,
+	/// @brief Two `UNORM16` channels (4 B) -- half-precision-equivalent UVs at full 16-bit uniformity.
+	UNorm16x2,
 };
 
 /// @brief The color-blending recipe a graphics pipeline's single color attachment uses.

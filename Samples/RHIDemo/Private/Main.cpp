@@ -2757,7 +2757,8 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		// a handful of props). The counter is exact: 8 positions (12 B) + 8 normals (12 B) + 8 UVs (8 B) +
 		// 36 indices (4 B) per cube = 400 B, so 200 appends must add EXACTLY 80,000 B.
 		{
-			constexpr std::uint64_t KPerMeshBytes = 8u * 12u + 8u * 12u + 8u * 8u + 36u * 4u;
+			// QUANTIZED layout (P1.3): 8 B position + 4 B octahedral normal + 4 B UV + 4 B per index.
+			constexpr std::uint64_t KPerMeshBytes = 8u * (8u + 4u + 4u) + 36u * 4u;
 			constexpr int           KAppends      = 200;
 
 			const std::uint64_t BytesBefore    = Driven->GetUploadedBytesTotal();
@@ -2788,6 +2789,47 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				"P1.2: the released range id is handed back to the next registration");
 			Checks.Expect(Driven->GetPoolVertexCount() == VertexCountBeforeFree,
 				"P1.2: the pool footprint is flat across a release/re-register cycle");
+		}
+
+		// ── P1.3: the quantized streams must stay precise ────────────────────────────────
+		//
+		// The codec in `IGPUDriven.h` is the SAME arithmetic the vertex stage evaluates, so a round-trip
+		// assertion here really constrains what the GPU will decode (no "trust the shader" gap).
+		{
+			const Maho::FVec3 Min{ -10.0f, 0.0f, -10.0f };
+			const Maho::FVec3 Extent{ 20.0f, 8.0f, 20.0f };
+			float             WorstError = 0.0f;
+			for (int Index = 0; Index < 32; ++Index)
+			{
+				const float T = static_cast<float>(Index) / 31.0f;
+				const Maho::FVec3 Local{ Min.X + Extent.X * T, Min.Y + Extent.Y * (1.0f - T),
+					Min.Z + Extent.Z * T };
+				const Maho::FGPUDrivenQuantizedPosition Packed =
+					Maho::QuantizePosition(Local, Min, Extent);
+				const Maho::FVec3 Back = Maho::DequantizePosition(Packed, Min, Extent);
+				WorstError = (std::max)(WorstError, (Back - Local).Length());
+			}
+			Checks.Expect(WorstError < 0.001f,
+				"P1.3: a 20 m mesh quantizes to sub-millimetre precision (UNORM16, not FP16)");
+
+			const Maho::FVec3 ProbeNormals[5] = { { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+				{ 0.0f, 0.0f, -1.0f }, { 0.577f, 0.577f, 0.577f }, { -0.4f, 0.8f, -0.4f } };
+			float WorstNormal = 0.0f;
+			for (const Maho::FVec3& Normal : ProbeNormals)
+			{
+				const Maho::FGPUDrivenQuantizedNormal Packed = Maho::EncodeOctahedralNormal(Normal);
+				const Maho::FVec3 Decoded = Maho::DecodeOctahedralNormal(Packed);
+				WorstNormal = (std::max)(WorstNormal, (Decoded - Normal.Normalized()).Length());
+			}
+			Checks.Expect(WorstNormal < 0.01f,
+				"P1.3: octahedral normals round-trip within 1% (both hemispheres included)");
+
+			const Maho::FVec2 UV{ 0.25f, 0.75f };
+			const std::uint32_t Packed = Maho::PackUV(UV);
+			const float U = static_cast<float>(Packed & 0xFFFFu) / 65535.0f;
+			const float V = static_cast<float>(Packed >> 16u) / 65535.0f;
+			Checks.Expect(std::fabs(U - UV.X) < 0.001f && std::fabs(V - UV.Y) < 0.001f,
+				"P1.3: packed UNORM16 UVs round-trip within 0.1%");
 		}
 
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.

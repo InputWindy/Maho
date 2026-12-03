@@ -40,7 +40,7 @@ inline constexpr std::size_t KMaxFramesInFlight = 16;
 /// pass, so the profiler never silently stops timing the tail of a heavy frame.
 inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 
-// ── Format / usage translation ──────────────────────────────────────────────────────────────
+// 鈹€鈹€ Format / usage translation 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief `ERHIFormat` -> `VkFormat` (unknown maps to `VK_FORMAT_UNDEFINED`).
 [[nodiscard]] inline VkFormat ToVkFormat(ERHIFormat Format) noexcept
@@ -63,7 +63,7 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	return VK_FORMAT_UNDEFINED;
 }
 
-/// @brief `VkFormat` -> `ERHIFormat`. An unmapped format is reported as `Unknown` — never guessed
+/// @brief `VkFormat` -> `ERHIFormat`. An unmapped format is reported as `Unknown` 鈥?never guessed
 ///        (in particular, sRGB-ness is never inferred from an `_UNORM` sibling).
 [[nodiscard]] inline ERHIFormat FromVkFormat(VkFormat Format) noexcept
 {
@@ -222,6 +222,9 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case ERHIVertexFormat::Float3: return VK_FORMAT_R32G32B32_SFLOAT;
 	case ERHIVertexFormat::Float4: return VK_FORMAT_R32G32B32A32_SFLOAT;
 	case ERHIVertexFormat::UInt32: return VK_FORMAT_R32_UINT;
+	case ERHIVertexFormat::UNorm16x4: return VK_FORMAT_R16G16B16A16_UNORM;
+	case ERHIVertexFormat::SNorm16x2: return VK_FORMAT_R16G16_SNORM;
+	case ERHIVertexFormat::UNorm16x2: return VK_FORMAT_R16G16_UNORM;
 	}
 	return VK_FORMAT_UNDEFINED;
 }
@@ -234,11 +237,14 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case ERHIVertexFormat::Float3: return 12;
 	case ERHIVertexFormat::Float4: return 16;
 	case ERHIVertexFormat::UInt32: return 4;
+	case ERHIVertexFormat::UNorm16x4: return 8;
+	case ERHIVertexFormat::SNorm16x2: return 4;
+	case ERHIVertexFormat::UNorm16x2: return 4;
 	}
 	return 0;
 }
 
-// ── The one state table both tiers share ───────────────────────────────────────────────────
+// 鈹€鈹€ The one state table both tiers share 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief One `ERHITextureState` expressed in BOTH synchronization dialects plus its image layout.
 struct FVulkanStateMapping
@@ -282,7 +288,7 @@ struct FVulkanStateMapping
 		// COMPUTE is part of the read stage on purpose: SSAO, volumetrics, bloom and the half-resolution
 		// linear-depth pass all SAMPLE `Scene3DDepth` / `ShadowMap` from a dispatch. A mapping that only
 		// named the vertex + fragment stages leaves the compute read unordered against the pass that
-		// wrote the depth image — the Validation Layer reports it as a missing dependency, and on a
+		// wrote the depth image 鈥?the Validation Layer reports it as a missing dependency, and on a
 		// tile-based GPU it is a real read of stale contents.
 		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
 			| VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -413,7 +419,7 @@ struct FVulkanBufferStateMapping
 /// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
 ///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
 ///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
-///        same step — a `VK_REMAINING_MIP_LEVELS` barrier there is a validation error, not a shortcut.
+///        same step 鈥?a `VK_REMAINING_MIP_LEVELS` barrier there is a validation error, not a shortcut.
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState, bool bUseSync2,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS)

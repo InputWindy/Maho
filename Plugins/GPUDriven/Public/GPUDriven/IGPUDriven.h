@@ -34,6 +34,8 @@
 #include <string_view>
 #include <type_traits>
 
+#include <cmath>
+
 namespace Maho
 {
 
@@ -48,6 +50,108 @@ inline constexpr std::size_t KGPUDrivenMaxInstances = 1u << 16;
 
 /// @brief How many frustum planes a view declares (left / right / bottom / top / near / far).
 inline constexpr std::uint32_t KGPUDrivenFrustumPlaneCount = 6;
+
+/// @brief One quantized object-space position: `UNORM16` xyz inside the mesh's own AABB (+ pad).
+///
+/// 8 bytes instead of a `Float3`'s 12, at SUB-MILLIMETRE precision for a 20 m mesh: 65535 steps over 20 m is
+/// 0.3 mm, so the worst-case error is ~0.15 mm. FP16 was rejected on purpose — its 10-bit mantissa loses
+/// centimetres at that scale, which opens visible seams on large geometry.
+struct FGPUDrivenQuantizedPosition
+{
+	std::uint16_t X = 0;
+	std::uint16_t Y = 0;
+	std::uint16_t Z = 0;
+	std::uint16_t Pad = 0;
+};
+
+/// @brief Octahedral unit-normal encoding (`SNORM16` x2, 4 bytes).
+struct FGPUDrivenQuantizedNormal
+{
+	std::int16_t X = 0;
+	std::int16_t Y = 0;
+};
+
+/// @brief The CANONICAL position codec — the vertex stage mirrors this arithmetic exactly.
+[[nodiscard]] inline FGPUDrivenQuantizedPosition QuantizePosition(const FVec3& Local, const FVec3& Min,
+	const FVec3& Extent) noexcept
+{
+	const auto Unit = [](float Value)
+	{
+		const float Clamped = (Value < 0.0f) ? 0.0f : ((Value > 1.0f) ? 1.0f : Value);
+		return static_cast<std::uint16_t>(Clamped * 65535.0f + 0.5f);
+	};
+	FGPUDrivenQuantizedPosition Result;
+	Result.X = Unit(Extent.X > 0.0f ? (Local.X - Min.X) / Extent.X : 0.0f);
+	Result.Y = Unit(Extent.Y > 0.0f ? (Local.Y - Min.Y) / Extent.Y : 0.0f);
+	Result.Z = Unit(Extent.Z > 0.0f ? (Local.Z - Min.Z) / Extent.Z : 0.0f);
+	return Result;
+}
+
+/// @brief Inverse of `QuantizePosition` (the exact expression the vertex stage evaluates).
+[[nodiscard]] inline FVec3 DequantizePosition(const FGPUDrivenQuantizedPosition& Quantized,
+	const FVec3& Min, const FVec3& Extent) noexcept
+{
+	constexpr float KInv = 1.0f / 65535.0f;
+	return FVec3{ Min.X + static_cast<float>(Quantized.X) * KInv * Extent.X,
+		Min.Y + static_cast<float>(Quantized.Y) * KInv * Extent.Y,
+		Min.Z + static_cast<float>(Quantized.Z) * KInv * Extent.Z };
+}
+
+/// @brief Octahedral encode of a unit normal (the canonical form both sides share).
+[[nodiscard]] inline FGPUDrivenQuantizedNormal EncodeOctahedralNormal(const FVec3& Normal) noexcept
+{
+	FVec3 Unit = Normal.Normalized();
+	float Length = std::fabs(Unit.X) + std::fabs(Unit.Y) + std::fabs(Unit.Z);
+	if (!(Length > 1.0e-8f))
+	{
+		return FGPUDrivenQuantizedNormal{};
+	}
+	Unit = Unit / Length;
+	if (Unit.Z < 0.0f)
+	{
+		const float SignX = (Unit.X >= 0.0f) ? 1.0f : -1.0f;
+		const float SignY = (Unit.Y >= 0.0f) ? 1.0f : -1.0f;
+		const float FoldX = (1.0f - std::fabs(Unit.Y)) * SignX;
+		const float FoldY = (1.0f - std::fabs(Unit.X)) * SignY;
+		Unit = FVec3{ FoldX, FoldY, Unit.Z };
+	}
+	const auto Snap = [](float Value)
+	{
+		const float Clamped = (Value < -1.0f) ? -1.0f : ((Value > 1.0f) ? 1.0f : Value);
+		return static_cast<std::int16_t>(Clamped * 32767.0f + (Clamped >= 0.0f ? 0.5f : -0.5f));
+	};
+	return FGPUDrivenQuantizedNormal{ Snap(Unit.X), Snap(Unit.Y) };
+}
+
+/// @brief Inverse of `EncodeOctahedralNormal` (the vertex stage's exact expression).
+[[nodiscard]] inline FVec3 DecodeOctahedralNormal(const FGPUDrivenQuantizedNormal& Quantized) noexcept
+{
+	constexpr float KInv = 1.0f / 32767.0f;
+	float X = static_cast<float>(Quantized.X) * KInv;
+	float Y = static_cast<float>(Quantized.Y) * KInv;
+	const float Z = 1.0f - std::fabs(X) - std::fabs(Y);
+	if (Z < 0.0f)
+	{
+		const float SignX = (X >= 0.0f) ? 1.0f : -1.0f;
+		const float SignY = (Y >= 0.0f) ? 1.0f : -1.0f;
+		const float FoldX = (1.0f - std::fabs(Y)) * SignX;
+		const float FoldY = (1.0f - std::fabs(X)) * SignY;
+		X = FoldX;
+		Y = FoldY;
+	}
+	return FVec3{ X, Y, Z }.Normalized();
+}
+
+/// @brief Packs a UV pair into two `UNORM16` channels (4 bytes instead of a `Float2`'s 8).
+[[nodiscard]] inline std::uint32_t PackUV(const FVec2& UV) noexcept
+{
+	const auto Unit = [](float Value)
+	{
+		const float Clamped = (Value < 0.0f) ? 0.0f : ((Value > 1.0f) ? 1.0f : Value);
+		return static_cast<std::uint16_t>(Clamped * 65535.0f + 0.5f);
+	};
+	return (static_cast<std::uint32_t>(Unit(UV.X)) | (static_cast<std::uint32_t>(Unit(UV.Y)) << 16u));
+}
 
 /// @brief One mesh to append to the shared pool: SoA vertex streams plus 32-bit indices.
 ///

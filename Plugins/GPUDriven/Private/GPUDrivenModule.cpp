@@ -43,11 +43,11 @@ constexpr std::size_t KInitialIndexCapacity  = 24576;
 	return Capacity;
 }
 
-/// @brief Object-space bound of a position stream (centre + enclosing sphere radius).
-void ComputeBounds(std::span<const FVec3> Positions, FVec3& OutCenter, float& OutRadius) noexcept
+/// @brief Object-space AABB of a position stream, as the `(min, extent)` pair the quantizer needs.
+void ComputeExtent(std::span<const FVec3> Positions, FVec3& OutMin, FVec3& OutExtent) noexcept
 {
-	OutCenter = FVec3{};
-	OutRadius = 0.0f;
+	OutMin    = FVec3{};
+	OutExtent = FVec3{ 1.0f, 1.0f, 1.0f };
 	if (Positions.empty())
 	{
 		return;
@@ -61,8 +61,11 @@ void ComputeBounds(std::span<const FVec3> Positions, FVec3& OutCenter, float& Ou
 		Maximum = FVec3{ (std::max)(Maximum.X, Position.X), (std::max)(Maximum.Y, Position.Y),
 			(std::max)(Maximum.Z, Position.Z) };
 	}
-	OutCenter = (Minimum + Maximum) * 0.5f;
-	OutRadius = (Maximum - OutCenter).Length();
+	OutMin = Minimum;
+	// A flat/degenerate axis must never divide by zero: an extent of 0 collapses to 1 m of range, which the
+	// quantizer then maps to 0 (a constant), so the decode is still exact for a planar mesh.
+	OutExtent = FVec3{ (std::max)(Maximum.X - Minimum.X, 0.0f),
+		(std::max)(Maximum.Y - Minimum.Y, 0.0f), (std::max)(Maximum.Z - Minimum.Z, 0.0f) };
 }
 
 } // namespace
@@ -450,7 +453,7 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 
 	{
 		FRHIBufferDesc Desc{};
-		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec3);
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FGPUDrivenQuantizedPosition);
 		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
 			| ERHIBufferUsage::Storage;
 		Desc.DebugName = "GPUDriven.PoolPosition";
@@ -460,7 +463,7 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	}
 	{
 		FRHIBufferDesc Desc{};
-		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec2);
+		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FGPUDrivenQuantizedNormal);
 		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
 			| ERHIBufferUsage::Storage;
 		Desc.DebugName = "GPUDriven.PoolUV0";
@@ -654,9 +657,17 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	PoolNormals.resize(VertexCapacity);
 	PoolUV0.resize(VertexCapacity);
 	PoolIndices.resize(IndexCapacity);
-	std::copy(Desc.Positions.begin(), Desc.Positions.end(), PoolPositions.begin() + static_cast<std::ptrdiff_t>(VertexBase));
-	std::copy(Desc.Normals.begin(), Desc.Normals.end(), PoolNormals.begin() + static_cast<std::ptrdiff_t>(VertexBase));
-	std::copy(Desc.UV0.begin(), Desc.UV0.end(), PoolUV0.begin() + static_cast<std::ptrdiff_t>(VertexBase));
+	// Quantize into the pool: positions into the mesh's own AABB (UNORM16), normals into octahedral
+	// (SNORM16), UVs into UNORM16 pairs. The range carries `(Min, Extent)` so the vertex stage can decode.
+	FVec3 MeshMin{};
+	FVec3 MeshExtent{};
+	ComputeExtent(Desc.Positions, MeshMin, MeshExtent);
+	for (std::size_t Index = 0; Index < VertexCount; ++Index)
+	{
+		PoolPositions[VertexBase + Index] = QuantizePosition(Desc.Positions[Index], MeshMin, MeshExtent);
+		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(Desc.Normals[Index]);
+		PoolUV0[VertexBase + Index]       = PackUV(Desc.UV0[Index]);
+	}
 	std::copy(Desc.Indices.begin(), Desc.Indices.end(), PoolIndices.begin() + static_cast<std::ptrdiff_t>(FirstIndex));
 
 	FGPUDrivenMeshRangeGpu Range{};
@@ -664,7 +675,8 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	Range.IndexCount = static_cast<std::uint32_t>(IndexCount);
 	Range.VertexBase = static_cast<std::uint32_t>(VertexBase);
 	Range.UserData   = static_cast<std::uint32_t>(Ranges.size());
-	ComputeBounds(Desc.Positions, Range.BoundsCenter, Range.BoundsRadius);
+	Range.Min        = FVec4{ MeshMin.X, MeshMin.Y, MeshMin.Z, 0.0f };
+	Range.Extent     = FVec4{ MeshExtent.X, MeshExtent.Y, MeshExtent.Z, 0.0f };
 
 	// ONLY this window goes to the GPU: appending is a delta, never a whole-pool re-upload.
 	if (!UploadPoolWindow(VertexBase, VertexCount, FirstIndex, IndexCount))
@@ -731,9 +743,9 @@ void FGPUDrivenModule::ClearMeshes()
 	VertexAllocator.Reset();
 	IndexAllocator.Reset();
 	// The CPU mirror must match the (now empty) allocator space; the GPU buffers keep their capacity.
-	PoolPositions.assign(VertexCapacity, FVec3{});
-	PoolNormals.assign(VertexCapacity, FVec3{});
-	PoolUV0.assign(VertexCapacity, FVec2{});
+	PoolPositions.assign(VertexCapacity, FGPUDrivenQuantizedPosition{});
+	PoolNormals.assign(VertexCapacity, FGPUDrivenQuantizedNormal{});
+	PoolUV0.assign(VertexCapacity, 0u);
 	PoolIndices.assign(IndexCapacity, 0u);
 	// Re-seed the allocators with the capacity they already own, so the retained buffers stay usable.
 	VertexAllocator.GrowTo(VertexCapacity);
@@ -1005,15 +1017,17 @@ bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat Dep
 		return false;
 	}
 
+	// QUANTIZED streams (P1.3): 8 B positions + 4 B octahedral normals + 4 B UVs = 16 B per vertex, down from
+	// 32 B. The vertex stage decodes all three (see `IGPUDriven.h` for the canonical codec).
 	const FRHIVertexBinding Bindings[3] = {
-		{ 0u, static_cast<std::uint32_t>(sizeof(FVec3)), false },
-		{ 1u, static_cast<std::uint32_t>(sizeof(FVec3)), false },
-		{ 2u, static_cast<std::uint32_t>(sizeof(FVec2)), false },
+		{ 0u, static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedPosition)), false },
+		{ 1u, static_cast<std::uint32_t>(sizeof(FGPUDrivenQuantizedNormal)), false },
+		{ 2u, 4u, false },
 	};
 	const FRHIVertexAttribute Attributes[3] = {
-		{ 0u, 0u, ERHIVertexFormat::Float3, 0u },
-		{ 1u, 1u, ERHIVertexFormat::Float3, 0u },
-		{ 2u, 2u, ERHIVertexFormat::Float2, 0u },
+		{ 0u, 0u, ERHIVertexFormat::UNorm16x4, 0u },
+		{ 1u, 1u, ERHIVertexFormat::SNorm16x2, 0u },
+		{ 2u, 2u, ERHIVertexFormat::UNorm16x2, 0u },
 	};
 
 	FRHIGraphicsPipelineDesc Desc{};
@@ -1024,7 +1038,9 @@ bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat Dep
 	Desc.ColorFormat             = ColorFormat;
 	Desc.DepthFormat             = DepthFormat;
 	Desc.PushConstantBytes       = KDrawPushBytes;
-	Desc.StorageBufferBindingCount = 1; // binding 12 = the instance table
+	// binding 12 = instance table, binding 13 = mesh ranges (the quantized position decode needs `Min` /
+	// `Extent` per range, which only the range table carries).
+	Desc.StorageBufferBindingCount = 2;
 	Desc.bDepthTest              = (DepthFormat != ERHIFormat::Unknown);
 	Desc.bDepthWrite             = (DepthFormat != ERHIFormat::Unknown);
 	Desc.DepthCompareOp          = ERHICompareOp::Less;
@@ -1414,7 +1430,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 	const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
 	(void)RDG.AddPass("GPUDriven.Draw",
-		[this, Color, Depth, Scene, Commands, Count, CullTask, DrawPush, Extent](
+		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask, DrawPush, Extent](
 			IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
 			Pass.GetTaskBuilder().DependsOn(CullTask);
@@ -1424,7 +1440,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
-			return [this, Color, Depth, Scene, Commands, Count, DrawPush,
+			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush,
 					   Extent](const FRDGPassContext& Context)
 			{
 				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
@@ -1460,6 +1476,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 				List.BindPipeline(DrawPipeline);
 				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
 				List.BindVertexBuffer(0, PositionBuffer, 0);
 				List.BindVertexBuffer(1, NormalBuffer, 0);
 				List.BindVertexBuffer(2, UVBuffer, 0);

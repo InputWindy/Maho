@@ -1,7 +1,7 @@
 # Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
 > **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
-> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。验收：HighEnd `checks=256` / Mobile `checks=223` / `MahoSandbox checks=1954`，全部 `failures=0`、`validation 0/0`、`Engine/` 零改动。
+> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。验收：HighEnd `checks=259` / Mobile `checks=226` / `MahoSandbox checks=1954`，全部 `failures=0`、`validation 0/0`、`Engine/` 零改动。
 > **前置已提交基线**：
 > - `84ef075`：Step 1 — RHI Indirect / FillBuffer / Set 1 Bindless + Render RDG Buffer 跟踪；
 > - `5416975` / `87c9d19`：Step 2a/2b — `Plugins/GPUDriven` 骨架、SoA MegaGeometryPool、per-instance 视锥剔除 + 一次 `DrawIndexedIndirectCount`（实测 64 实例 → 32 可见，RTX 5070 HighEnd `validation 0/0`）；
