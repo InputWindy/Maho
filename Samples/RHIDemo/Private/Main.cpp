@@ -3162,6 +3162,49 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			RHI.WaitIdle();
 		}
 
+		// ---- P3.2b: the frame DEPTH converts into the HZB encoding the cull consumes ----
+		//
+		// The pyramid test above used a synthetic 1x1 occluder. The production path is: depth attachment ->
+		// RGBA8 (R = standard depth) -> HZB chain -> cull. This assertion pins the first hop: the converted
+		// image must be a real depth buffer, i.e. NOT uniform, background at 1.0 and geometry in front.
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			const Maho::FRHITextureHandle DepthTexture =
+				Render.GetRenderTargetTexture("GPUDrivenTestDepth", 0);
+			std::vector<std::byte> DepthRgba8;
+			const bool bConverted = DepthTexture.IsValid()
+				&& HzbProbe->ConvertDepthAndRead(DepthTexture, 128u, 128u, DepthRgba8);
+			Checks.Expect(bConverted && DepthRgba8.size() == 128u * 128u * 4u,
+				"P3.2b: the depth attachment converted into a 128x128 RGBA8 image");
+
+			if (bConverted && DepthRgba8.size() == 128u * 128u * 4u)
+			{
+				std::size_t BackgroundPixels = 0;
+				std::size_t GeometryPixels   = 0;
+				std::uint8_t MinimumDepth    = 255u;
+				for (std::size_t Index = 0; Index + 3u < DepthRgba8.size(); Index += 4u)
+				{
+					const auto DepthByte = static_cast<std::uint8_t>(
+						std::to_integer<int>(DepthRgba8[Index]));
+					MinimumDepth = (std::min)(MinimumDepth, DepthByte);
+					if (DepthByte == 255u)
+					{
+						++BackgroundPixels; // the cleared far plane (exactly 1.0)
+					}
+					else
+					{
+						++GeometryPixels;
+					}
+				}
+				Checks.Expect(BackgroundPixels > 0u && GeometryPixels > 0u,
+					"P3.2b: the converted depth has BOTH a far background and drawn geometry");
+				// The 0.1..100 projection compresses a 6 m cube to ~0.98 (250/255), so the discriminator is
+				// "strictly less than the cleared far plane", not an absolute depth.
+				Checks.Expect(MinimumDepth < 255u,
+					"P3.2b: the nearest geometry sits strictly in front of the cleared far plane");
+			}
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in

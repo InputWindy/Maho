@@ -74,6 +74,35 @@ void main()
 }
 )GLSL";
 
+/// @brief Depth -> RGBA8 conversion (the bridge from a depth attachment to the HZB input).
+///
+/// The HZB chain and its readback both work on RGBA8 (`ReadbackTexture` accepts nothing else), while the
+/// depth attachment is `D32_SFloat`. This pass samples the depth buffer and writes the standard-depth value
+/// into R, so the pyramid built from it is byte-comparable and the occlusion test reads the SAME encoding.
+inline constexpr std::string_view KDepthToColorShader = R"GLSL(#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2D uDepth;
+layout(set = 0, binding = 16, rgba8) uniform writeonly image2D uOut;
+
+layout(push_constant) uniform Push
+{
+  uvec4 uParams; // x = width, y = height
+} pc;
+
+void main()
+{
+  const ivec2 Pix = ivec2(gl_GlobalInvocationID.xy);
+  if (Pix.x >= int(pc.uParams.x) || Pix.y >= int(pc.uParams.y))
+  {
+    return;
+  }
+  const vec2 Uv = (vec2(Pix) + 0.5) / vec2(float(pc.uParams.x), float(pc.uParams.y));
+  imageStore(uOut, Pix, vec4(textureLod(uDepth, Uv, 0.0).r, 0.0, 0.0, 1.0));
+}
+)GLSL";
+
 /// @brief The HZB downsample kernel: one level per dispatch, 2x2 MAX, clamp-to-edge on odd extents.
 ///
 /// Mirrors `Hzb::BuildPyramid` exactly -- including the rule that a partially covered block IGNORES its

@@ -508,7 +508,9 @@ public:
 	bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
 		std::uint32_t SourceHeight, std::uint32_t LevelCount,
 		std::vector<std::vector<std::byte>>& OutLevels) override;
-	void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) override;;
+	void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) override;
+	bool ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
+		std::uint32_t Height, std::vector<std::byte>& OutRgba8) override;;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
@@ -709,6 +711,13 @@ private:
 	/// @brief A 1x1 all-far pyramid bound when the test is disarmed (the layout always declares the slot).
 	FRHITextureHandle HzbFallback{};
 	bool              bOcclusionEnabled = false;
+
+	FRHIComputePipelineHandle         DepthToColorPipeline{};
+	std::vector<std::uint32_t>        DepthToColorSpirv;
+	/// @brief The RGBA8 mirror of the frame depth (recreated when the extent changes).
+	FRHITextureHandle                 DepthColorTexture{};
+	std::uint32_t                     DepthColorWidth  = 0;
+	std::uint32_t                     DepthColorHeight = 0;
 
 	FRHIComputePipelineHandle         HzbPipeline{};
 	std::vector<std::uint32_t>        HzbSpirv;

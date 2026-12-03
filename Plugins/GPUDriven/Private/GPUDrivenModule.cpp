@@ -1100,6 +1100,96 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 	return true;
 }
 
+bool FGPUDrivenModule::ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
+	std::uint32_t Height, std::vector<std::byte>& OutRgba8)
+{
+	OutRgba8.clear();
+	if (RHI == nullptr || Render == nullptr || !Depth.IsValid() || Width == 0u || Height == 0u)
+	{
+		return false;
+	}
+
+	if (!DepthToColorPipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KDepthToColorShader, EShaderStageType::Compute,
+				DepthToColorSpirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the depth->RGBA8 kernel failed to compile");
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv             = DepthToColorSpirv;
+		Desc.PushConstantBytes        = 16u;
+		Desc.SampledTextureBindingCount = 1; // binding 4 = the depth attachment
+		Desc.StorageImageBindingCount = 1;   // binding 16 = the RGBA8 mirror
+		Desc.DebugName                = "GPUDriven.DepthToColor";
+		DepthToColorPipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!DepthToColorPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+
+	if (!DepthColorTexture.IsValid() || DepthColorWidth != Width || DepthColorHeight != Height)
+	{
+		if (DepthColorTexture.IsValid())
+		{
+			RHI->DestroyTexture(DepthColorTexture);
+			DepthColorTexture = {};
+		}
+		FRHITextureDesc Desc{};
+		Desc.Width     = Width;
+		Desc.Height    = Height;
+		Desc.MipLevels = 1;
+		Desc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+		Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+			| ERHITextureUsage::TransferSrc;
+		Desc.DebugName = "GPUDriven.DepthColor";
+		DepthColorTexture = RHI->CreateTexture(Desc);
+		if (!DepthColorTexture.IsValid())
+		{
+			return false;
+		}
+		DepthColorWidth  = Width;
+		DepthColorHeight = Height;
+	}
+
+	{
+		RHI->BeginFrameSlot(0);
+		IRHICommandList* List = RHI->AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		List->TransitionTexture(Depth, ERHITextureState::DepthStencilAttachment,
+			ERHITextureState::ShaderRead);
+		List->TransitionTexture(DepthColorTexture, ERHITextureState::Undefined,
+			ERHITextureState::StorageWrite);
+
+		const std::uint32_t Params[4] = { Width, Height, 0u, 0u };
+		List->BindComputePipeline(DepthToColorPipeline);
+		List->BindSampledTexture(0, Depth, ERHISamplerType::NearestClamp);
+		List->BindStorageTexture(0, DepthColorTexture);
+		List->PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
+		List->Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1u);
+		List->End();
+
+		const FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		if (!RHI->SubmitFrameAndPresent(0,
+				std::span<const FRHICommandListHandle>(Handles, 1), FRHITextureHandle{}))
+		{
+			return false;
+		}
+		RHI->WaitIdle();
+	}
+
+	std::uint32_t ReadWidth  = 0;
+	std::uint32_t ReadHeight = 0;
+	return RHI->ReadbackTexture(DepthColorTexture, ReadWidth, ReadHeight, OutRgba8,
+		ERHITextureState::StorageWrite);
+}
+
 void FGPUDrivenModule::SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled)
 {
 	HzbOccluder        = HzbTexture;

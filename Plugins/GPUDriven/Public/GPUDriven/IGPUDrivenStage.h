@@ -286,6 +286,14 @@ public:
 	/// @param bEnabled   `false` disables the test entirely -- the regression uses this as the A/B switch
 	///                   that must leave the visible set untouched.
 	virtual void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) = 0;
+
+	/// @brief Converts a depth attachment into the RGBA8 encoding the pyramid + cull consume, and reads it back.
+	///
+	/// This is the bridge that lets the cull use the REAL frame depth instead of a synthetic pyramid. It
+	/// leaves the sampled depth in `ShaderRead` on return.
+	/// @return `false` when the device cannot record the conversion or the readback fails.
+	virtual bool ConvertDepthAndRead(FRHITextureHandle Depth, std::uint32_t Width,
+		std::uint32_t Height, std::vector<std::byte>& OutRgba8) = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the HZB debug probe (`nullptr` when not installed).
