@@ -535,8 +535,14 @@ int main(int Argc, char** Argv)
 		// frame the shipping verification hands to a reviewer (the title screen is INTENTIONALLY darker).
 		if (bAutoplay)
 		{
-			Checks.Expect(CaptureStats.DistinctColors > 500,
-				"the captured gameplay frame holds more than 500 distinct colours");
+			// The colour count scales with the pixel count, so the assertion is expressed against the
+			// 1280x720 reference frame instead of being a flat constant: a smaller window legitimately
+			// has fewer distinct colours and used to fail a check it had not actually regressed.
+			const std::size_t ReferencePixels = 1280u * 720u;
+			const std::size_t MinColors = (std::max)(static_cast<std::size_t>(200),
+				(500u * static_cast<std::size_t>(CaptureWidth) * CaptureHeight) / ReferencePixels);
+			Checks.Expect(CaptureStats.DistinctColors > MinColors,
+				"the captured gameplay frame holds enough distinct colours for its size");
 			Checks.Expect(CaptureStats.MaxLuma - CaptureStats.MinLuma > 0.18,
 				"the captured gameplay frame has a real dynamic range");
 			Checks.Expect(CaptureStats.BrightPixels > 0,

@@ -2086,13 +2086,18 @@ void FJimaoRenderModule::BuildHudInstances()
 			// same letter shape. There is no atlas, no texel grid and therefore no way for a glyph to
 			// lose a stroke, which is what the old 5x7 raster kept doing.
 			const float Unit    = KHudFontUnitPerScale * Scale * Tracking; // pixels per em unit
-			const float Stroke  = KHudFontStrokeEm * Unit;                 // stroke width in pixels
+			// MINIMUM STROKE WIDTH. The glyph weight scales with the text, but a small window shrinks a
+			// stroke to ~1 px, and a 1 px ribbon blurred by the anti-aliasing ramp reads as broken
+			// letters -- the panel looked "torn" at 587x386 while being fine at 1280x720. Clamping to
+			// 2 px keeps the shapes legible at every window size.
+			const float Stroke  = (std::max)(2.0f, KHudFontStrokeEm * Unit);
 			const float Advance = 6.6f * Unit;                             // == 12 * Scale * Tracking
 			const float Half    = Stroke * 0.5f;
 
-			float PenX = Origin.X;
-			// The em box is 7 units tall with the baseline at 0, so the top of the text is 7 units up.
-			const float BaselineY = Origin.Y + 7.0f * Unit;
+			// Whole-pixel pen and baseline: half a pixel of subpixel offset is the difference between a
+			// clean stem and a grey smear at these sizes.
+			float       PenX      = std::round(Origin.X);
+			const float BaselineY = std::round(Origin.Y + 7.0f * Unit);
 
 			int Emitted = 0;
 			for (const char Code : Primitive.Text)

@@ -1656,8 +1656,17 @@ void main()
 {
     uint index = uint(gl_InstanceIndex);
     JimaoHud h = uHudBlock.Huds[index];
-    vec2 uv01 = vec2(((gl_VertexIndex & 1) != 0) ? 1.0 : 0.0,
-        ((gl_VertexIndex & 2) != 0) ? 1.0 : 0.0);
+    // SIX VERTICES, TWO REAL TRIANGLES.
+    //
+    // The draw is `Draw(6, instances)` -- a triangle LIST -- but the corner used to come from
+    // `gl_VertexIndex & 1 / & 2`, which only describes four corners: vertices 4 and 5 wrapped back
+    // to (0,0) and (1,0), so the second triangle did not tile the rectangle. Every HUD quad
+    // (panels, bars, glyphs) was drawn as two overlapping halves with corners missing, which is what
+    // sliced the results panel along its diagonals. A triangle list needs an explicit table.
+    const vec2 kQuadCorners[6] = vec2[6](
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
+    vec2 uv01 = kQuadCorners[gl_VertexIndex % 6];
     float type = h.Params1.x;
     vec2 pixel;
     if (type > 0.5 && type < 1.5)

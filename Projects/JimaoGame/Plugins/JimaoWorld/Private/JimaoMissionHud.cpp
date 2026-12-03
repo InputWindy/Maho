@@ -37,7 +37,10 @@ constexpr FVec4 KAmber{ 0.98f, 0.72f, 0.22f, 0.96f };
 constexpr FVec4 KBlood{ 0.96f, 0.20f, 0.16f, 0.90f };
 constexpr FVec4 KTeal{ 0.22f, 0.95f, 0.80f, 0.95f };
 constexpr FVec4 KPanel{ 0.030f, 0.038f, 0.042f, 0.62f };
-constexpr FVec4 KPanelSolid{ 0.020f, 0.026f, 0.030f, 0.88f };
+// The card fill. It used to look darker because every HUD quad was drawn as two OVERLAPPING
+// triangles, so the alpha was applied twice; with the quad geometry fixed it needs to be genuinely
+// opaque to still read as a panel.
+constexpr FVec4 KPanelSolid{ 0.020f, 0.026f, 0.030f, 0.97f };
 
 /// @brief A tiny immediate-mode canvas over the frame's HUD primitive array.
 ///
