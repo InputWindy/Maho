@@ -1,7 +1,15 @@
 # Maho — GPU-Driven 工业级渲染管线执行蓝图（权威单一真相）
 
 > **文档状态**：已合并并取代原 `GPU_DRIVEN_MASTER_PLAN.md`、`GPU_DRIVEN_PIPELINE_STAGES.md` 与 `GPU_DRIVEN_REVIEW_BRIEF.md` 中冲突的设计；经架构评审纠偏，作为后续所有实现的**唯一权威蓝图**。  
-> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**P2.1b 待做**（bindless Set 1 采样）：：需要按两小步推进，而不是一次成型 ——
+> **执行进度**：**Phase 0 已完成**（`08fce79` + `2a9235f`）：P0.1 缓存 PSO 双释放、P0.2 Bindless 两轮隔离回收、P0.3 BDA 暴露、P0.4 G1 阻塞计数器 + 实例表改持久映射。**P1.1 已完成**（`761f9e9`）：常驻 GPU scene + `GPUDriven.Scatter` compute + `UpdateInstances` 脏行增量。**P1.2 已完成**：MegaPool 一等公民子分配器（first-fit + 邻居合并）+ `UnregisterMesh` + 窗口级增量上传（实测 200 次追加恰好上传 80,000 B = 200×400 B，无整池重传；释放后 id 与窗口复用、足迹不增长）。**P1.3 已完成**：顶点流 `32 B → 16 B`（`UNORM16×4` 局部 AABB 位置 + Octahedral `SNORM16×2` 法线 + `UNORM16×2` UV），RHI 新增三种量化顶点格式；量化编解码与 VS 共用同一套算术，实测 20 m 网格往返误差 < 1 mm、法线 < 1%、UV < 0.1%，且 MDI 仍正常光栅化。**P2.1a 已完成**（材质 SSBO，无 bindless）：`FGPUDrivenMaterialRegistry` + 64 B 材质记录（binding 14）+ 每实例 `MaterialId`（`flat` varying）+ `StorageBufferBindingCount = 3`。实测：红/绿两材质交替分配给 32 个可见实例，回读中**两种颜色同时出现**（各 >20 像素），`validation 0/0`。**P2.1b 仍阻塞（第二次尝试已回滚，仓库停在 P2.1a 全绿状态 `f3a28a5`）**：
+启用 bindless 变体后拿到确切的校验报文 ——
+`VUID-vkCmdDraw-None-09600: expects VkImage … to be in layout COLOR_ATTACHMENT_OPTIMAL, current layout is UNDEFINED`。
+即 **Set 1 采样图在 draw 时的实际布局是 UNDEFINED**，与描述符写入时的记录不一致。
+判定：这是 **Step 1 bindless 路径的缺陷**（描述符写入与图像布局状态没有对齐），不是 P2.1 的材质逻辑问题 ——
+P2.1a 已证明材质表、`MaterialId`、flat varying 全部正确。
+下一步必须先修 `FVulkanResourceManager::RegisterBindlessTexture`（写入前确保图像已进入 `ShaderRead`，或让描述符不绑定布局），
+再重开 P2.1b。原计划：
+**P2.1b 待做**（bindless Set 1 采样）：：需要按两小步推进，而不是一次成型 ——
 (a) 先只加**材质 SSBO**（binding 14，Draw 管线 `StorageBufferBindingCount = 3`，无 bindless），验收「两材质不同底色在回读中同时出现」；
 (b) 再打开 `#define GD_BINDLESS_MATERIALS` 的 fragment 变体（Set 1 采样），验收同一条断言仍过且 `validation 0/0`。
 已知线索：把 `bBindlessMaterials` 改为在**设备创建后**读取（`EnsureGpuResources`）后，bindless 变体生效，随即出现 1 条 validation error + 27 条断言失败 —— 故障点落在 Set 1 绑定或第三个 SSBO 槽位，需单独隔离。
