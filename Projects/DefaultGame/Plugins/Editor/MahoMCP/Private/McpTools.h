@@ -27,6 +27,7 @@
 #include <Archive/IArchive.h>
 #include <Asset/IAsset.h>
 #include <AssimpImporter/IAssimpImporter.h>
+#include <GPUDriven/IGPUDriven.h>
 #include <Components/StandardComponents.h>
 #include <Core/Base/TypeToken.h>
 #include <Core/Memory/Memory.h>
@@ -409,6 +410,42 @@ inline void GatherPayload(IGameWorld& World, FEntity Entity, FEntityPayload& Out
 }
 
 /// @brief One gathered render/timing/memory/log snapshot, shared by `inspect.*` and the resources.
+/// @brief The GPU-Driven pipeline's per-frame counters, as one JSON object.
+///
+/// This is the observability half of the GPU-Driven plan: an agent driving the editor can ask "how many
+/// instances are resident, how many survived the cull, how many draws did the CPU issue, and is the upload
+/// path silent" WITHOUT the frame loop having to publish anything -- `FGPUDrivenFrameStats` is already the
+/// authoritative snapshot of the last recorded frame, and `GetUploadedBytesTotal` is monotonic.
+[[nodiscard]] inline FJsonValue BuildGpuDrivenJson()
+{
+	FJsonValue Result = FJsonValue::Object();
+	IGPUDrivenService* Driven = GetGPUDriven();
+	if (Driven == nullptr)
+	{
+		Result.Set("available", FJsonValue::Bool(false));
+		Result.Set("reason", FJsonValue::String("GPUDriven.dll is not installed"));
+		return Result;
+	}
+
+	const FGPUDrivenFrameStats Stats = Driven->GetLastFrameStats();
+	Result.Set("available", FJsonValue::Bool(Driven->IsInitialized()));
+	Result.Set("initialized", FJsonValue::Bool(Driven->IsInitialized()));
+	Result.Set("views", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetViewCount())));
+	Result.Set("instances", FJsonValue::Integer(static_cast<std::int64_t>(Stats.Instances)));
+	Result.Set("visible", FJsonValue::Integer(static_cast<std::int64_t>(Stats.Visible)));
+	Result.Set("scattered", FJsonValue::Integer(static_cast<std::int64_t>(Stats.Scattered)));
+	Result.Set("drawCalls", FJsonValue::Integer(static_cast<std::int64_t>(Stats.DrawCalls)));
+	Result.Set("meshRanges", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetMeshRangeCount())));
+	Result.Set("poolVertices", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetPoolVertexCount())));
+	Result.Set("poolVertices", FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetPoolVertexCount())));
+	Result.Set("uploadedBytesTotal",
+		FJsonValue::Integer(static_cast<std::int64_t>(Driven->GetUploadedBytesTotal())));
+	// The cull ratio is what makes the number actionable: 1.0 means nothing was culled.
+	Result.Set("culledRatio", FJsonValue::Number(Stats.Instances == 0u ? 0.0
+		: 1.0 - static_cast<double>(Stats.Visible) / static_cast<double>(Stats.Instances)));
+	return Result;
+}
+
 [[nodiscard]] inline FJsonValue BuildGpuTimingsJson(IRenderService* Render)
 {
 	FJsonValue Result = FJsonValue::Object();
@@ -578,6 +615,7 @@ public:
 
 		if (Name == "inspect.capture_frame") { return Guard([&] { return ToolInspectCaptureFrame(Arguments, OutResult, bOutIsError); }, OutError); }
 		if (Name == "inspect.gpu_timings")   { return Guard([&] { return ToolInspectGpuTimings(Arguments, OutResult, bOutIsError); }, OutError); }
+		if (Name == "inspect.gpu_driven")    { return Guard([&] { return ToolInspectGpuDriven(Arguments, OutResult, bOutIsError); }, OutError); }
 		if (Name == "inspect.memory_snapshot") { return Guard([&] { return ToolInspectMemorySnapshot(Arguments, OutResult, bOutIsError); }, OutError); }
 		if (Name == "inspect.recent_logs")   { return Guard([&] { return ToolInspectRecentLogs(Arguments, OutResult, bOutIsError); }, OutError); }
 
@@ -1869,6 +1907,15 @@ private:
 		return true;
 	}
 
+	[[nodiscard]] bool ToolInspectGpuDriven(const FJsonValue& Arguments, FJsonValue& OutResult,
+		bool& bOutIsError)
+	{
+		(void)Arguments;
+		OutResult   = BuildGpuDrivenJson();
+		bOutIsError = false;
+		return true;
+	}
+
 	[[nodiscard]] bool ToolInspectMemorySnapshot(const FJsonValue& Arguments, FJsonValue& OutResult,
 		bool& bOutIsError)
 	{
@@ -2077,6 +2124,9 @@ private:
 				R"({"type":"object","properties":{"outputPath":{"type":"string"},"cameraPosition":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"cameraTarget":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["outputPath"],"additionalProperties":false})" },
 			{ "inspect.gpu_timings",
 				"Returns the per-RDG-pass GPU milliseconds of the last completed profiled frame.",
+				R"({"type":"object","properties":{},"additionalProperties":false})" },
+			{ "inspect.gpu_driven",
+				"Returns the GPU-Driven pipeline state of the last recorded frame: resident/visible instance counts, scatter count, CPU draw calls, pool sizes and the total uploaded bytes.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "inspect.memory_snapshot",
 				"Returns FMemory::CaptureSnapshot(): current/peak bytes and allocation counts per tag.",

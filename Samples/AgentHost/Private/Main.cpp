@@ -1449,7 +1449,7 @@ void RunMcpTcpMatrix(std::uint16_t Port, const FMcpTestPaths& Paths, FCheckTrack
 				 "scene.load", "asset.import_dcc", "asset.import_image", "asset.scan_content",
 				 "asset.list_registry", "asset.reload", "script.exec_lua", "script.reload_file",
 				 "sim.enter_play", "sim.exit_play", "sim.step_frames", "inspect.capture_frame",
-				 "inspect.gpu_timings", "inspect.memory_snapshot", "inspect.recent_logs",
+				 "inspect.gpu_timings", "inspect.memory_snapshot", "inspect.recent_logs", "inspect.gpu_driven",
 				 "history.undo", "history.redo", "history.list", "engine.shutdown" })
 		{
 			const std::string Needle = std::string("\"name\":\"") + Name + "\"";
@@ -1690,6 +1690,16 @@ void RunMcpTcpMatrix(std::uint16_t Port, const FMcpTestPaths& Paths, FCheckTrack
 	Checks.Expect(CallTool("sim.exit_play", "{}", Payload) && !JsonBoolField(Payload, "playMode", true)
 			&& JsonIntField(Payload, "entityCount") == PlayEntityCount,
 		"MCP: HARD: sim.exit_play restored the edit state untouched");
+
+	// GPU-Driven observability: the tool must answer with the counters the pipeline publishes, and with the
+	// service absent it must say so instead of failing (that is the contract every `inspect.*` tool keeps).
+	Checks.Expect(CallTool("inspect.gpu_driven", "{}", Payload),
+		"MCP: inspect.gpu_driven answered");
+	Checks.Expect(JsonBoolField(Payload, "available") || Payload.find("\"reason\"") != std::string::npos,
+		"MCP: inspect.gpu_driven reports either live counters or a clean reason");
+	Checks.Expect(Payload.find("\"drawCalls\"") != std::string::npos
+			|| Payload.find("\"reason\"") != std::string::npos,
+		"MCP: inspect.gpu_driven carries the draw-call count (or the reason it cannot)");
 
 	Checks.Expect(CallTool("sim.step_frames", "{\"frames\":3,\"dt\":0.016}", Payload)
 			&& JsonBoolField(Payload, "accepted") && JsonIntField(Payload, "pendingStepFrames") == 3,

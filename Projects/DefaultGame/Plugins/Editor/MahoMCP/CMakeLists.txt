@@ -31,6 +31,7 @@ maho_add_plugin(
 	PRIVATE_DEPS
 		Asset.Interfaces
 		AssimpImporter.Interfaces
+		GPUDriven.Interfaces
 		Archive.Interfaces
 		Components
 		ECS.Interfaces
