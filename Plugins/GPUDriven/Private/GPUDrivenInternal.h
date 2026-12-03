@@ -243,6 +243,130 @@ struct FGPUDrivenScatterPush
 };
 static_assert(sizeof(FGPUDrivenScatterPush) == 16, "the scatter push block is one vec4");
 
+// ── The mega-pool sub-allocator ─────────────────────────────────────────────────────────────
+
+/// @brief A first-fit free-list allocator over one flat element space (the vertex or the index stream).
+///
+/// Why not an arena: an arena can only grow, so a level unload/reload cycle (which the engine's hot-reload
+/// and PIE paths do constantly) would grow the pool forever. A free list with neighbour coalescing returns
+/// the pool to its initial fragmentation instead, which is what makes "register, unregister, register"
+/// leave the memory footprint flat.
+///
+/// The list is kept SORTED by offset and never holds two adjacent blocks, so `Allocate` is a linear scan
+/// over live holes (a handful in practice: meshes are registered at load, not per frame) and `Free` merges
+/// with both neighbours in O(n).
+class FMegaPoolAllocator
+{
+public:
+	/// @brief Reserves `Size` elements, honouring `Alignment` (elements, a power of two).
+	/// @return `false` when no hole fits (the caller grows the pool and retries).
+	[[nodiscard]] bool Allocate(std::size_t Size, std::size_t Alignment, std::size_t& OutOffset) noexcept
+	{
+		const std::size_t Align = (Alignment == 0) ? 1 : Alignment;
+		for (std::size_t Index = 0; Index < FreeBlocks.size(); ++Index)
+		{
+			const FFreeBlock& Block = FreeBlocks[Index];
+			const std::size_t Aligned = ((Block.Offset + Align - 1u) / Align) * Align;
+			const std::size_t Padding = Aligned - Block.Offset;
+			if (Block.Size < Padding || Block.Size - Padding < Size)
+			{
+				continue;
+			}
+
+			OutOffset = Aligned;
+			if (Padding > 0)
+			{
+				FreeBlocks[Index].Size = Padding; // the alignment sliver stays free ahead of the block
+				if (Block.Size - Padding > Size)
+				{
+					FreeBlocks.insert(FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Index) + 1,
+						FFreeBlock{ Aligned + Size, Block.Size - Padding - Size });
+				}
+			}
+			else if (Block.Size > Size)
+			{
+				FreeBlocks[Index].Offset = Block.Offset + Size;
+				FreeBlocks[Index].Size   = Block.Size - Size;
+			}
+			else
+			{
+				FreeBlocks.erase(FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Index));
+			}
+			AllocatedElements += Size;
+			return true;
+		}
+		return false;
+	}
+
+	/// @brief Returns a block and merges it with its neighbours (so the pool never fragments permanently).
+	void Free(std::size_t Offset, std::size_t Size) noexcept
+	{
+		if (Size == 0)
+		{
+			return;
+		}
+		AllocatedElements = (AllocatedElements > Size) ? (AllocatedElements - Size) : 0;
+
+		std::size_t Index = 0;
+		while (Index < FreeBlocks.size() && FreeBlocks[Index].Offset < Offset)
+		{
+			++Index;
+		}
+		FreeBlocks.insert(FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Index),
+			FFreeBlock{ Offset, Size });
+
+		// Merge forward, then backward: each pass at most once, so the invariant "no two adjacent free
+		// blocks" holds after any sequence of Free calls.
+		if (Index + 1u < FreeBlocks.size()
+			&& FreeBlocks[Index].Offset + FreeBlocks[Index].Size == FreeBlocks[Index + 1u].Offset)
+		{
+			FreeBlocks[Index].Size += FreeBlocks[Index + 1u].Size;
+			FreeBlocks.erase(FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Index) + 1);
+		}
+		if (Index > 0
+			&& FreeBlocks[Index - 1u].Offset + FreeBlocks[Index - 1u].Size == FreeBlocks[Index].Offset)
+		{
+			FreeBlocks[Index - 1u].Size += FreeBlocks[Index].Size;
+			FreeBlocks.erase(FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Index));
+		}
+	}
+
+	/// @brief Extends the space by `NewCapacity - Capacity` elements, appended as one free tail block.
+	void GrowTo(std::size_t NewCapacity) noexcept
+	{
+		if (NewCapacity <= Capacity)
+		{
+			return;
+		}
+		const std::size_t OldCapacity = Capacity;
+		Capacity = NewCapacity;
+		FreeBlocks.push_back(FFreeBlock{ OldCapacity, NewCapacity - OldCapacity });
+	}
+
+	[[nodiscard]] std::size_t GetCapacity() const noexcept { return Capacity; }
+	[[nodiscard]] std::size_t GetAllocatedElements() const noexcept { return AllocatedElements; }
+
+	/// @brief Drops every hole and rewinds (a full pool rebuild starts from an empty space).
+	void Reset() noexcept
+	{
+		FreeBlocks.clear();
+		Capacity = 0;
+		AllocatedElements = 0;
+	}
+
+private:
+	struct FFreeBlock
+	{
+		std::size_t Offset = 0;
+		std::size_t Size   = 0;
+	};
+
+	/// @brief Free holes, sorted by offset, never adjacent.
+	std::vector<FFreeBlock> FreeBlocks;
+	std::size_t             Capacity          = 0;
+	std::size_t             AllocatedElements = 0;
+};
+
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 class FGPUDrivenModule;
@@ -295,9 +419,11 @@ public:
 	[[nodiscard]] bool IsIndirectSupported() const noexcept override;
 
 	std::uint32_t RegisterMesh(const FGPUDrivenMeshDesc& Desc) override;
+	bool          UnregisterMesh(std::uint32_t MeshId) override;
 	void          ClearMeshes() override;
 	[[nodiscard]] std::size_t GetMeshRangeCount() const noexcept override;
 	[[nodiscard]] std::size_t GetPoolVertexCount() const noexcept override;
+	[[nodiscard]] std::uint64_t GetUploadedBytesTotal() const noexcept override;
 
 	void SetInstances(std::span<const FGPUDrivenInstanceDesc> Instances) override;
 	void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) override;
@@ -331,6 +457,10 @@ private:
 
 	/// @brief Pushes the whole CPU pool to the GPU (`UploadBuffer`, frame boundary only).
 	bool UploadPool();
+
+	/// @brief Pushes ONE window of the pool (the append path: bytes proportional to the new mesh only).
+	bool UploadPoolWindow(std::size_t VertexOffset, std::size_t VertexCount, std::size_t IndexOffset,
+		std::size_t IndexCount);
 
 	/// @brief Creates one instance buffer per ring slot (`Storage | TransferDst`).
 	bool CreateSlotBuffers(std::size_t SlotCount);
@@ -378,6 +508,19 @@ private:
 	std::vector<FVec2>                  PoolUV0;
 	std::vector<std::uint32_t>          PoolIndices;
 	std::vector<FGPUDrivenMeshRangeGpu> Ranges;
+
+	/// @brief `true` for a range that still owns its pool window (`UnregisterMesh` clears it).
+	std::vector<bool> RangeLive;
+
+	/// @brief Vertex / index element counts per range, so `UnregisterMesh` can return the exact windows.
+	std::vector<std::uint32_t> RangeVertexCount;
+
+	/// @brief Sub-allocators over the two flat streams (see `FMegaPoolAllocator`).
+	FMegaPoolAllocator VertexAllocator;
+	FMegaPoolAllocator IndexAllocator;
+
+	/// @brief Total bytes this pool has ever pushed to the GPU (the P1.2 "delta, not whole pool" probe).
+	std::uint64_t UploadedBytesTotal = 0;
 
 	FRHIBufferHandle PositionBuffer{};
 	FRHIBufferHandle NormalBuffer{};

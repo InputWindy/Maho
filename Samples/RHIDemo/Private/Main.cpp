@@ -2473,7 +2473,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		return;
 	}
 
-	Checks.Expect(Driven->Initialize(256, 32), "S2a: IGPUDrivenService::Initialize(256, 32) succeeded");
+	Checks.Expect(Driven->Initialize(256, 512), "S2a: IGPUDrivenService::Initialize(256, 512) succeeded");
 	Checks.Expect(Driven->IsInitialized(), "S2a: the service reports initialized");
 	Checks.Expect(Driven->GetMeshRangeCount() == 0u && Driven->GetPoolVertexCount() == 0u,
 		"S2a: the pool starts empty");
@@ -2749,6 +2749,45 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			const bool     bReadAfterMove  = Driven->GetGpuVisibleCount(VisibleAfterMove);
 			Checks.Expect(bReadAfterMove && VisibleAfterMove == 33u,
 				"P1.1: the moved instance really entered the scene (32 -> 33 visible)");
+		}
+
+		// ── P1.2: appending a mesh uploads ONLY its bytes; releasing reuses the window ─────
+		//
+		// A whole-pool re-upload on every append would push the pool's full size each time (megabytes for
+		// a handful of props). The counter is exact: 8 positions (12 B) + 8 normals (12 B) + 8 UVs (8 B) +
+		// 36 indices (4 B) per cube = 400 B, so 200 appends must add EXACTLY 80,000 B.
+		{
+			constexpr std::uint64_t KPerMeshBytes = 8u * 12u + 8u * 12u + 8u * 8u + 36u * 4u;
+			constexpr int           KAppends      = 200;
+
+			const std::uint64_t BytesBefore    = Driven->GetUploadedBytesTotal();
+			const std::size_t   VerticesBefore = Driven->GetPoolVertexCount();
+			int                 Rejected       = 0;
+			for (int Index = 0; Index < KAppends; ++Index)
+			{
+				if (Driven->RegisterMesh(Cube) == Maho::KGPUDrivenInvalidMeshId)
+				{
+					++Rejected;
+				}
+			}
+			const std::uint64_t UploadedDelta = Driven->GetUploadedBytesTotal() - BytesBefore;
+
+			Checks.Expect(Rejected == 0, "P1.2: 200 appends all landed in the pool");
+			Checks.Expect(UploadedDelta == static_cast<std::uint64_t>(KAppends) * KPerMeshBytes,
+				"P1.2: 200 appends uploaded EXACTLY their own bytes (never a whole-pool re-upload)");
+			Checks.Expect(Driven->GetPoolVertexCount() == VerticesBefore + static_cast<std::size_t>(KAppends) * 8u,
+				"P1.2: the pool reports exactly the appended vertices");
+
+			// Release one and register again: the freed window is reused, so the footprint stays flat.
+			const std::size_t VertexCountBeforeFree = Driven->GetPoolVertexCount();
+			Checks.Expect(Driven->UnregisterMesh(3u), "P1.2: a registered mesh can be released");
+			Checks.Expect(Driven->GetPoolVertexCount() == VertexCountBeforeFree - 8u,
+				"P1.2: releasing returns the window to the allocator");
+			const std::uint32_t Reused = Driven->RegisterMesh(Cube);
+			Checks.Expect(Reused == 3u,
+				"P1.2: the released range id is handed back to the next registration");
+			Checks.Expect(Driven->GetPoolVertexCount() == VertexCountBeforeFree,
+				"P1.2: the pool footprint is flat across a release/re-register cycle");
 		}
 
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.

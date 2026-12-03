@@ -201,11 +201,25 @@ public:
 	/// @brief Drops every registered range and rewinds the pool (the GPU buffers are kept for reuse).
 	virtual void ClearMeshes() = 0;
 
+	/// @brief Releases one mesh's pool window so a later `RegisterMesh` can reuse it.
+	///
+	/// The window goes back to the sub-allocator and is MERGED with its neighbours, so a load/unload cycle
+	/// returns the pool to its initial fragmentation instead of growing. Instances still naming this
+	/// `MeshId` become invisible (the range is dead), never drawn against a recycled window.
+	/// @return `false` when `MeshId` is not a live range.
+	virtual bool UnregisterMesh(std::uint32_t MeshId) = 0;
+
 	/// @brief How many mesh ranges are registered right now.
 	[[nodiscard]] virtual std::size_t GetMeshRangeCount() const noexcept = 0;
 
 	/// @brief Total vertices currently resident in the pool (diagnostics / capacity assertions).
 	[[nodiscard]] virtual std::size_t GetPoolVertexCount() const noexcept = 0;
+
+	/// @brief Total bytes this pool has ever pushed to the GPU (the "append is a delta" observable).
+	///
+	/// Appending N meshes must add only their own bytes: a whole-pool re-upload would make this counter jump
+	/// by hundreds of times that. It is the machine-checkable form of "the pool never re-uploads itself".
+	[[nodiscard]] virtual std::uint64_t GetUploadedBytesTotal() const noexcept = 0;
 
 	// ── The GPU scene ──────────────────────────────────────────────────────────────────────
 

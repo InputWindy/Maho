@@ -1,5 +1,5 @@
 /// @file
-/// @brief `GPUDriven.dll` — module lifecycle, the SoA mega geometry pool, the GPU scene and the
+/// @brief `GPUDriven.dll` 鈥?module lifecycle, the SoA mega geometry pool, the GPU scene and the
 ///        `Scene3D` draw feature.
 ///
 /// This file is **stage 2a** of the Step 2 plan (`docs/GPU_DRIVEN_STEP2_PLAN.md`): the plugin, the public
@@ -67,9 +67,9 @@ void ComputeBounds(std::span<const FVec3> Positions, FVec3& OutCenter, float& Ou
 
 } // namespace
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // The Scene3D feature adapter
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 FGPUDrivenDrawFeature::FGPUDrivenDrawFeature(FGPUDrivenModule& InOwner)
 	: Owner(InOwner)
@@ -94,9 +94,9 @@ void FGPUDrivenDrawFeature::SetupPasses(IRDGBuilder& RDG, const FFrameAdvance& A
 	Owner.SetupPassesForFrame(RDG, Adv);
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // Lifetime
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 FGPUDrivenModule::FGPUDrivenModule()
 	: Feature(*this)
@@ -249,9 +249,9 @@ bool FGPUDrivenModule::IsIndirectSupported() const noexcept
 	return bIndirectSupported;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // GPU resources
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 {
@@ -306,7 +306,7 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 		if (!DeltaBuffers[Slot].IsValid())
 		{
 			// The scatter input, PERSISTENTLY MAPPED: writing this frame's changed rows is a plain memcpy,
-			// so a steady-state frame performs no blocking (staged) upload at all — the G1 gate.
+			// so a steady-state frame performs no blocking (staged) upload at all 鈥?the G1 gate.
 			FRHIBufferDesc Desc{};
 			Desc.SizeBytes = static_cast<std::uint64_t>(KScatterEntryBytes) * MaxInstances;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
@@ -420,9 +420,9 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	bResourcesReady = false;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // The mega geometry pool
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::size_t RequiredIndices)
 {
@@ -502,6 +502,16 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	IndexBuffer    = NewIndex;
 	VertexCapacity = NewVertexCapacity;
 	IndexCapacity  = NewIndexCapacity;
+
+	// The sub-allocators must learn about the new tail, and the CPU mirror must match the new capacity so a
+	// window can be written in place. Existing blocks keep their offsets, which is why a grow does not
+	// invalidate a single registered mesh.
+	VertexAllocator.GrowTo(VertexCapacity);
+	IndexAllocator.GrowTo(IndexCapacity);
+	PoolPositions.resize(VertexCapacity);
+	PoolNormals.resize(VertexCapacity);
+	PoolUV0.resize(VertexCapacity);
+	PoolIndices.resize(IndexCapacity);
 	return true;
 }
 
@@ -511,21 +521,27 @@ bool FGPUDrivenModule::UploadPool()
 	{
 		return false;
 	}
-	if (PoolPositions.empty() || PoolIndices.empty())
+	if (VertexCapacity == 0 || IndexCapacity == 0)
 	{
 		return true;
 	}
 
-	// A BLOCKING one-shot upload (staging + fence), which is why `RegisterMesh` documents "call at a frame
-	// boundary": this path runs at level load, never per frame.
+	// A BLOCKING one-shot upload of the WHOLE pool. Only the amortized growth path uses it: an append
+	// uploads just its own window (`UploadPoolWindow`), which is what keeps a level load from re-pushing
+	// megabytes per mesh.
 	const auto Upload = [this](FRHIBufferHandle Buffer, const auto& Array) -> bool
 	{
 		if (!Buffer.IsValid() || Array.empty())
 		{
 			return true;
 		}
-		return RHI->UploadBuffer(Buffer, std::as_bytes(std::span<const std::decay_t<decltype(Array[0])>>(
-									 Array.data(), Array.size())));
+		const bool bOk = RHI->UploadBuffer(Buffer, std::as_bytes(std::span<const std::decay_t<decltype(Array[0])>>(
+										  Array.data(), Array.size())));
+		if (bOk)
+		{
+			UploadedBytesTotal += static_cast<std::uint64_t>(Array.size()) * sizeof(Array[0]);
+		}
+		return bOk;
 	};
 
 	if (!Upload(PositionBuffer, PoolPositions) || !Upload(NormalBuffer, PoolNormals)
@@ -536,6 +552,37 @@ bool FGPUDrivenModule::UploadPool()
 		return false;
 	}
 	return true;
+}
+
+bool FGPUDrivenModule::UploadPoolWindow(std::size_t VertexOffset, std::size_t VertexCount,
+	std::size_t IndexOffset, std::size_t IndexCount)
+{
+	if (RHI == nullptr || VertexCount == 0 || IndexCount == 0)
+	{
+		return true;
+	}
+
+	const auto UploadWindow = [this](FRHIBufferHandle Buffer, const auto& Array, std::size_t Offset,
+								  std::size_t Count) -> bool
+	{
+		if (!Buffer.IsValid() || Count == 0)
+		{
+			return true;
+		}
+		const bool bOk = RHI->UploadBuffer(Buffer,
+			std::as_bytes(std::span<const std::decay_t<decltype(Array[0])>>(Array.data() + Offset, Count)),
+			static_cast<std::uint64_t>(Offset) * sizeof(Array[0]));
+		if (bOk)
+		{
+			UploadedBytesTotal += static_cast<std::uint64_t>(Count) * sizeof(Array[0]);
+		}
+		return bOk;
+	};
+
+	return UploadWindow(PositionBuffer, PoolPositions, VertexOffset, VertexCount)
+		&& UploadWindow(NormalBuffer, PoolNormals, VertexOffset, VertexCount)
+		&& UploadWindow(UVBuffer, PoolUV0, VertexOffset, VertexCount)
+		&& UploadWindow(IndexBuffer, PoolIndices, IndexOffset, IndexCount);
 }
 
 std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
@@ -571,70 +618,152 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 		}
 	}
 
-	const std::size_t VertexBase = PoolPositions.size();
-	const std::size_t FirstIndex = PoolIndices.size();
-	if (!EnsurePoolCapacity(VertexBase + Desc.Positions.size(), FirstIndex + Desc.Indices.size()))
+	const std::size_t VertexCount = Desc.Positions.size();
+	const std::size_t IndexCount  = Desc.Indices.size();
+
+	// Sub-allocate a window. A pool that cannot fit the request grows ONCE (doubling) and re-uploads the
+	// whole pool at that point only — the amortized cost of growth, not the cost of every append.
+	std::size_t VertexBase = 0;
+	std::size_t FirstIndex = 0;
+	if (!VertexAllocator.Allocate(VertexCount, 1, VertexBase)
+		|| !IndexAllocator.Allocate(IndexCount, 1, FirstIndex))
 	{
-		return KGPUDrivenInvalidMeshId;
+		if (VertexBase != 0 || FirstIndex != 0)
+		{
+			// One of the two succeeded: give it back before retrying on the grown pool.
+			VertexAllocator.Free(VertexBase, VertexCount);
+			IndexAllocator.Free(FirstIndex, IndexCount);
+		}
+		const std::size_t NeededVertices = VertexAllocator.GetCapacity() + VertexCount;
+		const std::size_t NeededIndices  = IndexAllocator.GetCapacity() + IndexCount;
+		if (!EnsurePoolCapacity(NeededVertices, NeededIndices) || !UploadPool())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "pool growth failed for '{}'", Desc.DebugName);
+			return KGPUDrivenInvalidMeshId;
+		}
+		if (!VertexAllocator.Allocate(VertexCount, 1, VertexBase)
+			|| !IndexAllocator.Allocate(IndexCount, 1, FirstIndex))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "sub-allocation failed after growth for '{}'", Desc.DebugName);
+			return KGPUDrivenInvalidMeshId;
+		}
 	}
 
-	PoolPositions.insert(PoolPositions.end(), Desc.Positions.begin(), Desc.Positions.end());
-	PoolNormals.insert(PoolNormals.end(), Desc.Normals.begin(), Desc.Normals.end());
-	PoolUV0.insert(PoolUV0.end(), Desc.UV0.begin(), Desc.UV0.end());
-	PoolIndices.insert(PoolIndices.end(), Desc.Indices.begin(), Desc.Indices.end());
+	// The CPU mirror is the pool's capacity, so a window can be written in place.
+	PoolPositions.resize(VertexCapacity);
+	PoolNormals.resize(VertexCapacity);
+	PoolUV0.resize(VertexCapacity);
+	PoolIndices.resize(IndexCapacity);
+	std::copy(Desc.Positions.begin(), Desc.Positions.end(), PoolPositions.begin() + static_cast<std::ptrdiff_t>(VertexBase));
+	std::copy(Desc.Normals.begin(), Desc.Normals.end(), PoolNormals.begin() + static_cast<std::ptrdiff_t>(VertexBase));
+	std::copy(Desc.UV0.begin(), Desc.UV0.end(), PoolUV0.begin() + static_cast<std::ptrdiff_t>(VertexBase));
+	std::copy(Desc.Indices.begin(), Desc.Indices.end(), PoolIndices.begin() + static_cast<std::ptrdiff_t>(FirstIndex));
 
 	FGPUDrivenMeshRangeGpu Range{};
 	Range.FirstIndex = static_cast<std::uint32_t>(FirstIndex);
-	Range.IndexCount = static_cast<std::uint32_t>(Desc.Indices.size());
+	Range.IndexCount = static_cast<std::uint32_t>(IndexCount);
 	Range.VertexBase = static_cast<std::uint32_t>(VertexBase);
 	Range.UserData   = static_cast<std::uint32_t>(Ranges.size());
 	ComputeBounds(Desc.Positions, Range.BoundsCenter, Range.BoundsRadius);
 
-	if (!UploadPool())
+	// ONLY this window goes to the GPU: appending is a delta, never a whole-pool re-upload.
+	if (!UploadPoolWindow(VertexBase, VertexCount, FirstIndex, IndexCount))
 	{
-		// Roll the append back so a caller never sees a range whose bytes never reached the GPU.
-		PoolPositions.resize(VertexBase);
-		PoolNormals.resize(VertexBase);
-		PoolUV0.resize(VertexBase);
-		PoolIndices.resize(FirstIndex);
+		VertexAllocator.Free(VertexBase, VertexCount);
+		IndexAllocator.Free(FirstIndex, IndexCount);
 		return KGPUDrivenInvalidMeshId;
 	}
 
-	Ranges.push_back(Range);
+	// Recycle the lowest dead range slot (so a released id is handed back), else append a new one. The id a
+	// caller holds therefore stays meaningful: it keeps pointing at ITS range until that range is released.
+	std::size_t RangeSlot = Ranges.size();
+	for (std::size_t Candidate = 0; Candidate < RangeLive.size(); ++Candidate)
+	{
+		if (!RangeLive[Candidate])
+		{
+			RangeSlot = Candidate;
+			break;
+		}
+	}
+	Range.UserData = static_cast<std::uint32_t>(RangeSlot);
+	if (RangeSlot < Ranges.size())
+	{
+		Ranges[RangeSlot]            = Range;
+		RangeLive[RangeSlot]         = true;
+		RangeVertexCount[RangeSlot]  = static_cast<std::uint32_t>(VertexCount);
+	}
+	else
+	{
+		Ranges.push_back(Range);
+		RangeLive.push_back(true);
+		RangeVertexCount.push_back(static_cast<std::uint32_t>(VertexCount));
+	}
+
 	if (!UploadMeshRanges())
 	{
-		Ranges.pop_back();
+		(void)UnregisterMesh(Range.UserData);
 		return KGPUDrivenInvalidMeshId;
 	}
 	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
 	return Range.UserData;
 }
 
+bool FGPUDrivenModule::UnregisterMesh(std::uint32_t MeshId)
+{
+	if (MeshId >= Ranges.size() || MeshId >= RangeLive.size() || !RangeLive[MeshId])
+	{
+		return false;
+	}
+	const FGPUDrivenMeshRangeGpu& Range = Ranges[MeshId];
+	VertexAllocator.Free(Range.VertexBase, RangeVertexCount[MeshId]);
+	IndexAllocator.Free(Range.FirstIndex, Range.IndexCount);
+	RangeLive[MeshId] = false;
+	Ranges[MeshId].IndexCount = 0; // the GPU skips a zero-length range
+	RangeVertexCount[MeshId] = 0;
+	return UploadMeshRanges();
+}
+
 void FGPUDrivenModule::ClearMeshes()
 {
 	Ranges.clear();
-	PoolPositions.clear();
-	PoolNormals.clear();
-	PoolUV0.clear();
-	PoolIndices.clear();
+	RangeLive.clear();
+	RangeVertexCount.clear();
+	VertexAllocator.Reset();
+	IndexAllocator.Reset();
+	// The CPU mirror must match the (now empty) allocator space; the GPU buffers keep their capacity.
+	PoolPositions.assign(VertexCapacity, FVec3{});
+	PoolNormals.assign(VertexCapacity, FVec3{});
+	PoolUV0.assign(VertexCapacity, FVec2{});
+	PoolIndices.assign(IndexCapacity, 0u);
+	// Re-seed the allocators with the capacity they already own, so the retained buffers stay usable.
+	VertexAllocator.GrowTo(VertexCapacity);
+	IndexAllocator.GrowTo(IndexCapacity);
 	LastStats.MeshRanges = 0;
-	// The GPU buffers are intentionally KEPT: a level reload re-fills the same capacity with no
-	// allocation, and the stale bytes are unreachable because no range addresses them anymore.
 }
 
 std::size_t FGPUDrivenModule::GetMeshRangeCount() const noexcept
 {
-	return Ranges.size();
+	std::size_t Live = 0;
+	for (const bool bLive : RangeLive)
+	{
+		Live += bLive ? 1u : 0u;
+	}
+	return Live;
 }
 
 std::size_t FGPUDrivenModule::GetPoolVertexCount() const noexcept
 {
-	return PoolPositions.size();
+	return VertexAllocator.GetAllocatedElements();
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+std::uint64_t FGPUDrivenModule::GetUploadedBytesTotal() const noexcept
+{
+	return UploadedBytesTotal;
+}
+
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // The GPU scene
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
 	const FGPUDrivenInstanceDesc& Source) const noexcept
@@ -644,7 +773,10 @@ FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
 	Target.Tint   = Source.Tint;
 	Target.Bounds = FVec4{ Source.BoundsCenter.X, Source.BoundsCenter.Y, Source.BoundsCenter.Z,
 		Source.BoundsRadius };
-	Target.MeshRange = (Source.MeshId < Ranges.size()) ? Source.MeshId : KGPUDrivenInvalidMeshId;
+	Target.MeshRange = (Source.MeshId < Ranges.size() && Source.MeshId < RangeLive.size()
+						   && RangeLive[Source.MeshId] && Ranges[Source.MeshId].IndexCount > 0)
+		? Source.MeshId
+		: KGPUDrivenInvalidMeshId;
 	Target.UserData  = Source.UserData;
 	return Target;
 }
@@ -667,7 +799,7 @@ void FGPUDrivenModule::SetInstances(std::span<const FGPUDrivenInstanceDesc> InIn
 		InstanceTable.push_back(MakeInstanceGpu(InInstances[Index]));
 	}
 	// A wholesale replacement invalidates every row, so the next frame scatters the whole table ONCE. This
-	// is the level-load / scene-switch path, not the steady-state one — that is `UpdateInstances`.
+	// is the level-load / scene-switch path, not the steady-state one 鈥?that is `UpdateInstances`.
 	bFullRebuildPending = true;
 	// The scene lives per ring slot: every slot must be re-filled before its cull result is trustworthy.
 	bSceneSlotValid.fill(false);
@@ -793,9 +925,9 @@ bool FGPUDrivenModule::GetGpuVisibleCount(std::uint32_t& OutVisible)
 	return true;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // Pipelines / shader blobs
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 bool FGPUDrivenModule::CreatePipelines()
 {
@@ -918,7 +1050,7 @@ void FGPUDrivenModule::ReleasePipelineResources()
 {
 	// OWNERSHIP: both pipelines came out of `IRenderService::GetOrCreate*Pipeline`, so they belong to the
 	// RENDERER's PSO cache and are released by `IRenderService::Shutdown`. Destroying them here would free a
-	// `VkPipeline` the renderer still tracks — the next frame (or a hot reload) would then bind a stale
+	// `VkPipeline` the renderer still tracks 鈥?the next frame (or a hot reload) would then bind a stale
 	// handle, and the crash would surface far away from this function. Only the plugin-owned buffers below
 	// are actually destroyed.
 	if (RHI != nullptr && MeshRangeBuffer.IsValid())
@@ -978,9 +1110,9 @@ bool FGPUDrivenModule::UploadMeshRanges()
 		std::as_bytes(std::span<const FGPUDrivenMeshRangeGpu>(Ranges.data(), Ranges.size())));
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // The stage-hook registry
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 bool FGPUDrivenModule::IsRegistryReady() const noexcept
 {
@@ -1078,9 +1210,9 @@ bool FGPUDrivenModule::HasHook(EGPUDrivenStageType Stage) const noexcept
 	return Hooks.HasAny(Stage);
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // Frame hook: upload -> cull -> one MDI draw
-// ══════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv)
 {
@@ -1109,7 +1241,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	}
 
 	// This frame's batch: changed rows only (empty on a frame where nothing moved). A wholesale
-	// `SetInstances` sets the rebuild flag, so the batch is the whole table exactly once — and a slot whose
+	// `SetInstances` sets the rebuild flag, so the batch is the whole table exactly once 鈥?and a slot whose
 	// scene was never filled forces it too, because the scene is PER RING SLOT.
 	const bool bForceFull = !bSceneSlotValid[Slot];
 	BuildScatterBatch(bForceFull);
@@ -1119,7 +1251,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		bSceneSlotValid[Slot] = true;
 	}
 
-	// ── The resources this frame touches ──────────────────────────────────────────────────
+	// 鈹€鈹€ The resources this frame touches 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	FRHIBufferDesc SceneDesc{};
 	SceneDesc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
 	SceneDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
@@ -1162,10 +1294,10 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		return;
 	}
 
-	// ── Pass 1: push this frame's scatter batch into the mapped delta buffer ──────────────
+	// 鈹€鈹€ Pass 1: push this frame's scatter batch into the mapped delta buffer 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	//
 	// A `CpuToGpu` write is a memcpy, so this pass performs NO device round trip even on a frame that moved
-	// 100k rows — the G1 gate. A frame with an empty batch records no pass at all.
+	// 100k rows 鈥?the G1 gate. A frame with an empty batch records no pass at all.
 	FTaskHandle ScatterInputTask{};
 	if (ScatterCount > 0)
 	{
@@ -1187,7 +1319,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			});
 	}
 
-	// ── Pass 2: fold the batch into the RESIDENT scene (compute) ──────────────────────────
+	// 鈹€鈹€ Pass 2: fold the batch into the RESIDENT scene (compute) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	const FGPUDrivenScatterPush ScatterPush{ FVec4{ static_cast<float>(ScatterCount),
 		static_cast<float>(MaxInstances), 0.0f, 0.0f } };
 	const std::uint32_t ScatterGroups = static_cast<std::uint32_t>((ScatterCount + 63u) / 64u);
@@ -1220,7 +1352,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			});
 	}
 
-	// ── Pass 2: the cull kernel (one lane per instance) ───────────────────────────────────
+	// 鈹€鈹€ Pass 2: the cull kernel (one lane per instance) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	FGPUDrivenCullPush CullPush{};
 	for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
 	{
@@ -1274,7 +1406,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			};
 		});
 
-	// ── Pass 3: ONE multi-draw-indirect call for every visible instance ──────────────────
+	// 鈹€鈹€ Pass 3: ONE multi-draw-indirect call for every visible instance 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	FGPUDrivenDrawPush DrawPush{};
 	DrawPush.ViewProj  = View.ViewProj;
 	DrawPush.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
