@@ -7,6 +7,7 @@ add_executable(MahoSandbox
 # MahoCore's `FMemory`, exactly like every plugin DLL it loads. This is what makes the cross-DLL heap
 # test in `TestMemoryFoundation()` a real proof instead of a formality.
 maho_attach_global_new(MahoSandbox)
+maho_group_sources(MahoSandbox)
 
 # Notice: MahoSandbox does NOT link SandboxPlugin / Log / Config / Paths / ECS / GameWorld / SceneMirror /
 # Asset / Reflect / Archive! It only depends on build order so those DLLs are present next to

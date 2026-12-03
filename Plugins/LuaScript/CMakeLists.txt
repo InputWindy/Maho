@@ -16,6 +16,7 @@ file(GLOB MAHO_LUA_SOURCES CONFIGURE_DEPENDS "${MAHO_LUA_ROOT}/*.c")
 
 add_library(MahoLua STATIC ${MAHO_LUA_SOURCES})
 target_include_directories(MahoLua PUBLIC "${MAHO_LUA_ROOT}")
+maho_group_sources(MahoLua)
 
 # Lua 5.4 is C99; the project's C++ standard (C++20) does not apply to these sources.
 set_target_properties(MahoLua PROPERTIES

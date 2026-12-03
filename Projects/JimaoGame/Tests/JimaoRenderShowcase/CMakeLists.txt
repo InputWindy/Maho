@@ -10,6 +10,7 @@ add_executable(JimaoRenderTest
 
 # Every module of this process allocates through MahoCore's `FMemory` (Windows multi-DLL heap safety).
 maho_attach_global_new(JimaoRenderTest)
+maho_group_sources(JimaoRenderTest)
 
 # Build-order only: every plugin DLL must exist next to the executable before it runs.
 add_dependencies(JimaoRenderTest Paths Name Config Log Platform RHI Render

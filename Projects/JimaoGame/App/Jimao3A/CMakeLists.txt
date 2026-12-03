@@ -13,6 +13,7 @@ add_executable(Jimao3A
 )
 
 maho_attach_global_new(Jimao3A)
+maho_group_sources(Jimao3A)
 
 # Build-order only: every plugin DLL (and the two content files it reads) must exist next to the
 # executable before it runs. No target here is LINKED -- the dependency is purely "build first".

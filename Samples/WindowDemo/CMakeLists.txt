@@ -4,6 +4,7 @@ add_executable(MahoWindowDemo
 
 # B3: this EXE allocates through MahoCore's `FMemory` like every DLL in the process.
 maho_attach_global_new(MahoWindowDemo)
+maho_group_sources(MahoWindowDemo)
 
 # Build-order only: MahoWindowDemo NEVER links plugin DLLs; they are installed anonymously at runtime.
 add_dependencies(MahoWindowDemo Paths Name Config Log Platform)

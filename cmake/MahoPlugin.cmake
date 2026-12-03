@@ -116,6 +116,10 @@ function(maho_add_interface_plugin)
 	if(ARG_DEPS)
 		target_link_libraries(${ARG_NAME} INTERFACE ${ARG_DEPS})
 	endif()
+
+	# IDE organization: interface libraries also produce a .vcxproj (their headers are listed as
+	# `None` items), so mirror `Public/` there too instead of leaving every header in `Header Files`.
+	maho_group_sources(${ARG_NAME})
 endfunction()
 
 function(maho_add_plugin)
@@ -221,4 +225,9 @@ function(maho_add_plugin)
 			target_link_libraries(${ARG_NAME}.Interfaces INTERFACE ${ARG_INTERFACE_DEPS})
 		endif()
 	endif()
+
+	# IDE organization only: the .vcxproj filters mirror `Public/` and `Private/` (see
+	# cmake/MahoSolutionTree.cmake). Called after every source -- including the generated API header
+	# and the global-new override -- has been attached to the target.
+	maho_group_sources(${ARG_NAME})
 endfunction()

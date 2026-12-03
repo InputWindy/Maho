@@ -19,6 +19,7 @@ add_executable(MahoAgentHost
 # B3: this EXE allocates through MahoCore's `FMemory` like every DLL in the process. It matters most
 # here: `AssimpImporter.dll` (static assimp) and `Render.dll` (static shaderc) are loaded next to it.
 maho_attach_global_new(MahoAgentHost)
+maho_group_sources(MahoAgentHost)
 
 # Build-order only: guarantees every plugin DLL lands next to the executable before it is run. Every
 # service -- `IRenderKitService`, `IGameWorld`, `IAssimpImporterService`, `IScriptService`, ... -- is

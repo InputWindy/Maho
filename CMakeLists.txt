@@ -30,6 +30,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(MahoBuildConfig)
 include(MahoPlugin)
+include(MahoSolutionTree)
 
 option(MAHO_BUILD_SAMPLES "Build sample and verification targets under Samples/" ON)
 
@@ -64,3 +65,7 @@ if(MAHO_BUILD_SAMPLES)
 	# never produces a `*AgentHost*` artefact in build/runtime/bin).
 	add_subdirectory(Samples/AgentHost)
 endif()
+
+# Generates the Visual Studio solution folders from the real directory tree (must run after the
+# last add_subdirectory, so every target -- including ThirdParty/assimp and the samples -- exists).
+maho_apply_solution_tree()

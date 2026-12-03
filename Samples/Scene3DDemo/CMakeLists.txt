@@ -11,6 +11,7 @@ add_executable(MahoScene3DDemo
 
 # B3: this EXE allocates through MahoCore's `FMemory` like every DLL in the process.
 maho_attach_global_new(MahoScene3DDemo)
+maho_group_sources(MahoScene3DDemo)
 
 # Build-order only: guarantees every plugin DLL lands next to the executable before it is run.
 # `Reflect` / `Archive` (B2) are build-order entries exactly like `VFS` (B1): this demo resolves them

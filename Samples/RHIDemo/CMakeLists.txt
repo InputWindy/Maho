@@ -11,6 +11,7 @@ add_executable(MahoRHIDemo
 
 # B3: this EXE allocates through MahoCore's `FMemory` like every DLL in the process.
 maho_attach_global_new(MahoRHIDemo)
+maho_group_sources(MahoRHIDemo)
 
 # Build-order only: guarantees the DLLs land next to the executable before it is run.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven)
