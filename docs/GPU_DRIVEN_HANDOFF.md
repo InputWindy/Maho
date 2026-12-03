@@ -107,9 +107,14 @@ FGPUDrivenCullView      176 B   Planes[6] + ViewProj + CameraPos      （UBO，�
 ### 5.2 Mobile（Vulkan 1.1）CPU 回退（P2.3）
 
 **现状**：Mobile 档 `DrawIndexedIndirectCount` 是 no-op，测试显式断言"什么都不画"。
-**起点**：`GPUDrivenModule.cpp` 的 `AddDrawPass()` —— 里面已经有 `if (bIndirectSupported)` 分支，
-else 分支留了空位。需要：CPU 侧对每个实例做视锥测试 → 写进映射命令缓冲 → `DrawIndexedIndirect(…, Count)`。
-**注意**：CPU 剔除应复用 `FGPUDrivenCullView` 的同一份平面，避免两套数学。
+**第 35 轮已尝试并回滚**（记录实测结果，避免下一个人重跑）：
+- CPU 剔除实现写完了（`AddDrawPass` 的 `else` 分支：复用 `FGPUDrivenCullView` 平面 → 写 `CpuCommandScratch`
+  → `UploadBuffer` → `DrawIndexedIndirect`），编译通过、0 warning；
+- 加了测试（建 128×128 目标 + 完整 view + 1 个实例 → 回读断言 `Lit > 50`），结果 **`read=1 lit=0`**；
+- 补齐 view（第一次用的是未配置的 `View`，`ViewCount == 0` 导致插件一条 pass 都不录）之后**仍然 `lit=0`**。
+- **未定位的下一步**：在 `SetupPassesForFrame` 里打印 `bResourcesReady / bPipelinesReady / HasWork() / ViewCount`
+  四个门禁的实际值；最可疑的是 `bPipelinesReady`（`CreatePipelines` 在 1.1 上是否提前返回）。
+**注意**：CPU 剔除**必须**复用 `FGPUDrivenCullView` 的同一份平面，避免两套数学。
 
 ### 5.3 Cluster LOD（P3.3）
 

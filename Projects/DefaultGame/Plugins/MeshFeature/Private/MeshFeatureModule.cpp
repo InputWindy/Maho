@@ -204,6 +204,21 @@ public:
 	/// The plugin owns the resident scene, the cull and the multi-draw; this project only supplies the
 	/// per-frame instance list and the render targets. Returns `true` when the plugin handled the frame,
 	/// in which case the feature's own draw is skipped (one renderer, not two).
+	/// @brief `MAHO_GPU_DRIVEN` set (any value) asks for the plugin renderer: a CI hook, not a shipping path.
+	///
+	/// `_dupenv_s` instead of `getenv`: MSVC deprecates the latter, and this project builds warning-free.
+	static bool IsGPUDrivenRequestedByEnvironment()
+	{
+		char*  Value = nullptr;
+		size_t Length = 0;
+		if (_dupenv_s(&Value, &Length, "MAHO_GPU_DRIVEN") != 0 || Value == nullptr)
+		{
+			return false;
+		}
+		free(Value);
+		return true;
+	}
+
 	bool PublishToGPUDriven(const Maho::FRenderSceneSnapshot& Snapshot, Maho::IRenderService& RenderService,
 		const Maho::FRHIExtent2D& TargetExtent)
 	{
@@ -593,7 +608,7 @@ void FMeshFeatureModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 		{
 			// `MAHO_GPU_DRIVEN=1` is the headless test hook: a CI run can switch renderers without editing
 			// the project ini, and the CVar stays the shipping switch.
-			const bool bRequested = Var->GetBool() || (std::getenv("MAHO_GPU_DRIVEN") != nullptr);
+			const bool bRequested = Var->GetBool() || IsGPUDrivenRequestedByEnvironment();
 			if (bRequested)
 			{
 				bool bHandedOff = false;
