@@ -106,6 +106,100 @@ void main()
 }
 )GLSL";
 
+/// @brief Phase 2 of the two-phase cull: re-test the DEFERRED queue against THIS frame's pyramid.
+///
+/// Phase 1 tests against the PREVIOUS frame's depth, which is wrong for anything a camera that moved just
+/// revealed. Every rejected instance was queued; this kernel walks that queue with the pyramid built from
+/// the current frame and appends whatever is now provably visible back into its bucket's command window.
+inline constexpr std::string_view KPhase2Shader = R"GLSL(#version 450
+
+layout(local_size_x = 64) in;
+
+struct Instance { vec4 Bounds; uvec4 Meta; };
+struct MeshRange { uint FirstIndex; uint IndexCount; uint VertexBase; uint Pad0; vec4 Min; vec4 Extent; uvec4 Pad1; };
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+layout(set = 0, binding = 14) buffer DrawCommands { uint uWords[]; };
+#define K_BUCKETS 4
+layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS * 2u]; };
+layout(set = 0, binding = 4) uniform sampler2D uHzb;
+
+layout(set = 0, binding = 0) uniform CullView
+{
+  vec4 uPlanes[6];
+  mat4 uViewProj;
+  vec4 uCameraPos;
+} uView;
+
+layout(push_constant) uniform Push
+{
+  vec4 uParams; // x = instance count, y = per-bucket capacity, z = range count, w = unused
+} pc;
+
+void main()
+{
+  const uint Slot = gl_GlobalInvocationID.x;
+  if (Slot >= uCounts[K_BUCKETS])
+  {
+    return;
+  }
+
+  const uint DeferredAt = 4u * uint(pc.uParams.y) * 5u;
+  const uint Packed     = uWords[DeferredAt + Slot];
+  const uint Id         = Packed >> 2u;
+  if (Id >= uint(pc.uParams.x))
+  {
+    return;
+  }
+
+  const Instance Inst = uInstances[Id];
+  const float Radius  = Inst.Bounds.w;
+  const uint  Range   = Inst.Meta.x;
+  if (Range >= uint(pc.uParams.z))
+  {
+    return;
+  }
+
+  for (uint Plane = 0; Plane < 6u; ++Plane)
+  {
+    if (dot(uView.uPlanes[Plane].xyz, Inst.Bounds.xyz) + uView.uPlanes[Plane].w < -Radius)
+    {
+      return;
+    }
+  }
+
+  const vec4 Clip = uView.uViewProj * vec4(Inst.Bounds.xyz, 1.0);
+  if (Clip.w > 0.0)
+  {
+    const vec2  Uv       = clamp(Clip.xy / Clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    const vec4  OccTexel = textureLod(uHzb, Uv, 0.0);
+    const uint  Occluder = uint(round(OccTexel.r * 255.0)) * 256u + uint(round(OccTexel.g * 255.0));
+    const vec3  ToEye    = normalize(uView.uCameraPos.xyz - Inst.Bounds.xyz);
+    const vec4  NearClip = uView.uViewProj * vec4(Inst.Bounds.xyz + ToEye * Radius, 1.0);
+    const float NearZ    = clamp(NearClip.z / max(NearClip.w, 1.0e-4), 0.0, 1.0);
+    if (uint(NearZ * 65535.0) > Occluder)
+    {
+      return; // still occluded by the CURRENT frame: drop it for good
+    }
+  }
+
+  const uint Bucket = min(Inst.Meta.z, uint(K_BUCKETS - 1));
+  const uint Index  = atomicAdd(uCounts[Bucket], 1u);
+  if (Index >= uint(pc.uParams.y))
+  {
+    return;
+  }
+  const MeshRange RangeData = uRanges[Range];
+  const uint Base = (Bucket * uint(pc.uParams.y) + Index) * 5u;
+  uWords[Base + 0u] = RangeData.IndexCount;
+  uWords[Base + 1u] = 1u;
+  uWords[Base + 2u] = RangeData.FirstIndex;
+  uWords[Base + 3u] = RangeData.VertexBase;
+  uWords[Base + 4u] = Id;
+}
+)GLSL";
+
 /// @brief The HZB downsample kernel: one level per dispatch, 2x2 MAX, clamp-to-edge on odd extents.
 ///
 /// Mirrors `Hzb::BuildPyramid` exactly -- including the rule that a partially covered block IGNORES its

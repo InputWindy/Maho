@@ -755,6 +755,9 @@ private:
 	std::uint32_t                     DepthColorWidth  = 0;
 	std::uint32_t                     DepthColorHeight = 0;
 
+	FRHIComputePipelineHandle         Phase2Pipeline{};
+	std::vector<std::uint32_t>        Phase2Spirv;
+
 	FRHIComputePipelineHandle         HzbPipeline{};
 	std::vector<std::uint32_t>        HzbSpirv;
 

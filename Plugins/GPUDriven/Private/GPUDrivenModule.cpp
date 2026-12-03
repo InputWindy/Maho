@@ -1099,6 +1099,27 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 			return false;
 		}
 	}
+	if (!Phase2Pipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KPhase2Shader, EShaderStageType::Compute,
+				Phase2Spirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the Phase-2 cull kernel failed to compile");
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv               = Phase2Spirv;
+		Desc.PushConstantBytes          = 16u;
+		Desc.UniformBindingCount        = 1;
+		Desc.SampledTextureBindingCount = 1;
+		Desc.StorageBufferBindingCount  = 4;
+		Desc.DebugName                  = "GPUDriven.Phase2Cull";
+		Phase2Pipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!Phase2Pipeline.IsValid())
+		{
+			return false;
+		}
+	}
 	return true;
 }
 
