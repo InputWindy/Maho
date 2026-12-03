@@ -488,6 +488,7 @@ public:
 
 	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
 	bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) override;
+	bool GetGpuDeferredCount(std::uint32_t ViewIndex, std::uint32_t& OutDeferred) override;
 	bool GetGpuBucketCounts(std::uint32_t ViewIndex,
 		std::uint32_t (&OutCounts)[KGPUDrivenBucketCount]) override;
 

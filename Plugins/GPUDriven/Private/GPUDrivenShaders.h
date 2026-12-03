@@ -184,7 +184,10 @@ layout(set = 0, binding = 14) writeonly buffer DrawCommands { uint uWords[]; };
 // One counter PER BUCKET (P2.2): the cull pass compacts each render-state bucket independently, so the
 // draw stage can issue one multi-draw per bucket instead of sorting the whole visible list.
 #define K_BUCKETS 4
-layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS]; };
+// Counters 0..3 = accepted per bucket, 4..7 = DEFERRED per bucket. A deferred instance is one the
+// previous-frame pyramid rejected: it must be re-tested against THIS frame's pyramid before being
+// dropped, because a camera that turned may have revealed it (the Phase-2 half of "two-phase").
+layout(set = 0, binding = 15) buffer DrawCount { uint uCounts[K_BUCKETS * 2u]; };
 
 // The VIEW block lives in a uniform buffer: planes + ViewProj is 160 B, past the 128 B push floor, and
 // the occlusion test needs the projection to derive each instance s screen rectangle.
@@ -250,7 +253,16 @@ void main()
       const uint  Near16   = uint(NearZ * 65535.0);
       if (Near16 > Occluder)
       {
-        return; // the whole bound is behind what the depth buffer already covers here
+        // Queue it instead of dropping it: Phase 2 re-tests this list against the pyramid built from
+        // THIS frame, which is the only way a newly revealed instance survives.
+        const uint Bucket     = min(Inst.Meta.z, uint(K_BUCKETS - 1));
+        const uint Slot       = atomicAdd(uCounts[K_BUCKETS + Bucket], 1u);
+        const uint DeferredAt = 4u * uint(pc.uParams.y) * 5u; // the command windows, then this list
+        if (Slot < uint(pc.uParams.y))
+        {
+          uWords[DeferredAt + Slot] = (gl_GlobalInvocationID.x << 2u) | Bucket;
+        }
+        return;
       }
     }
   }

@@ -3136,9 +3136,14 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 
 			RunOcclusionFrame(9u, NearHzb, true);
 			Checks.Expect(Seen == 0u, "P3.2: an all-near pyramid culls the instance behind it");
+			std::uint32_t DeferredOut = 0xFFFFFFFFu;
+			Checks.Expect(Driven->GetGpuDeferredCount(0u, DeferredOut) && DeferredOut == 1u,
+				"P3.2: the occluded instance was QUEUED for the Phase-2 re-test, not dropped");
 
 			RunOcclusionFrame(10u, FarHzb, true);
 			Checks.Expect(Seen == 1u, "P3.2: an all-far pyramid keeps it (no false positive)");
+			Checks.Expect(Driven->GetGpuDeferredCount(0u, DeferredOut) && DeferredOut == 0u,
+				"P3.2: nothing is deferred when nothing is occluded");
 
 			RunOcclusionFrame(11u, NearHzb, false);
 			Checks.Expect(Seen == 1u, "P3.2: disarming the test restores the instance");

@@ -406,7 +406,7 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 			// Per (view, slot) draw counter. View 0 is created here; `SetViews` creates the rest, because
 			// the view set is configured after `Initialize`.
 			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
+			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
@@ -1488,7 +1488,7 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 				continue;
 			}
 			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
+			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
@@ -1578,6 +1578,33 @@ bool FGPUDrivenModule::GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t
 		OutVisible += Count;
 	}
 	LastStats.Visible = OutVisible;
+	return true;
+}
+
+bool FGPUDrivenModule::GetGpuDeferredCount(std::uint32_t ViewIndex, std::uint32_t& OutDeferred)
+{
+	OutDeferred = 0;
+	if (!bResourcesReady || !bPassesRecorded || RHI == nullptr || LastCullSlot >= KMaxSlots
+		|| ViewIndex >= KGPUDrivenMaxViews)
+	{
+		return false;
+	}
+	if (!CountBuffers[ViewIndex][LastCullSlot].IsValid())
+	{
+		return false;
+	}
+	RHI->WaitIdle();
+	std::byte Bytes[sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u] = {};
+	if (!RHI->ReadbackBuffer(CountBuffers[ViewIndex][LastCullSlot], Bytes))
+	{
+		return false;
+	}
+	std::uint32_t Counts[KGPUDrivenBucketCount * 2u] = {};
+	std::memcpy(Counts, Bytes, sizeof(Counts));
+	for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
+	{
+		OutDeferred += Counts[KGPUDrivenBucketCount + Bucket];
+	}
 	return true;
 }
 
@@ -2085,7 +2112,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 
 		FRHIBufferDesc CountDesc{};
-		CountDesc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount;
+		CountDesc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u;
 		CountDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 			| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 		CountDesc.DebugName = "GPUDriven.DrawCount";
@@ -2093,7 +2120,9 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			CountBuffers[ViewIndex][Slot], CountDesc, ERHIBufferState::StorageReadWrite);
 
 		FRHIBufferDesc CommandDesc{};
-		CommandDesc.SizeBytes = static_cast<std::uint64_t>(MaxInstances) * 20u * KGPUDrivenBucketCount;
+		// Four command windows, then the deferred list (4 B per entry).
+		CommandDesc.SizeBytes = static_cast<std::uint64_t>(MaxInstances) * 20u * KGPUDrivenBucketCount
+			+ static_cast<std::uint64_t>(MaxInstances) * 4u;
 		CommandDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
 			| ERHIBufferUsage::TransferDst;
 		CommandDesc.DebugName = "GPUDriven.Commands";
@@ -2161,7 +2190,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 					List.BufferBarrier(CountBuffer, ERHIBufferState::StorageReadWrite,
 						ERHIBufferState::TransferDst);
-					List.FillBuffer(CountBuffer, 0, sizeof(std::uint32_t) * KGPUDrivenBucketCount, 0u);
+					List.FillBuffer(CountBuffer, 0, sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u, 0u);
 					List.BufferBarrier(CountBuffer, ERHIBufferState::TransferDst,
 						ERHIBufferState::StorageReadWrite);
 

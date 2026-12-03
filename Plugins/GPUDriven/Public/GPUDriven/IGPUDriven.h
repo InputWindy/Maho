@@ -418,6 +418,13 @@ public:
 	/// @return `false` when the plugin is not initialized / indirect draws are unsupported.
 	virtual bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) = 0;
 
+	/// @brief How many instances the previous-frame pyramid DEFERRED for this view (Phase-2 candidates).
+	///
+	/// A deferred instance is not culled yet: it is queued for a re-test against the pyramid built from the
+	/// CURRENT frame. This accessor exists so a regression can prove the queue is populated -- without a
+	/// populated queue the two-phase loop is untested.
+	virtual bool GetGpuDeferredCount(std::uint32_t ViewIndex, std::uint32_t& OutDeferred) = 0;
+
 	/// @brief Reads one view's PER-BUCKET counters back (the proof that bucketing really partitioned).
 	///
 	/// Same blocking contract as `GetGpuVisibleCount`. A caller that never sets `Bucket` sees every visible
