@@ -154,6 +154,22 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.1-GPU 实现配方（下一轮按此机械执行，第 15 轮已把脚手架搭到一半后回滚）**：
+> 1. **格式**：HZB 各级用 `R8G8B8A8_UNorm`（R 通道存深度）。原因：`ReadbackTexture` 的
+>    `IsCapturableRgba8Format` **只接受 4 个 RGBA8 格式**（`VulkanResources.cpp:75`），
+>    `R32_SFloat` 会被显式拒绝 —— 用 RGBA8 才能与 CPU 参考逐字节比对。生产版再换 R16/R32。
+> 2. **每级一张单 mip 纹理**（不用 mip 链）：`Storage | Sampled | TransferSrc`，
+>    尺寸 `max(1, W>>L)` / `max(1, H>>L)`。省掉 `BindStorageTextureMip` 的分层视图问题。
+> 3. **kernel**：`local_size 8x8`，绑定 `binding=16` 读源、`17` 写目标（`rgba8` storage image），
+>    push constant `uvec4{ dstW, dstH, srcW, srcH }`；2×2 MAX，越界子项 **continue**（clamp-to-edge）。
+> 4. **录制顺序**（手工命令列表，帧外）：
+>    `AcquireCommandList` → 每级：`TransitionTexture(dst, Undefined, StorageWrite)`、
+>    若源是上一级则 `TransitionTexture(src, StorageWrite, StorageRead)`、
+>    `BindComputePipeline` + `BindStorageTexture(0/1)` + `PushComputeConstants` + `Dispatch(ceil/8)`；
+>    级间用 `List->BufferBarrier`?? —— 不，纹理用 `TransitionTexture` 显式插入 `StorageWrite→StorageRead`。
+> 5. **回读**：`RHI->ReadbackTexture(level, w, h, bytes, ERHITextureState::StorageWrite)`，
+>    与 `Hzb::BuildPyramid` 的每级逐字节比较（差值容忍 0，因为输入是 8-bit 精确值）。
+> 6. **探针 ABI**：`IGPUDrivenHzbProbe`（独立服务，`IGPUDrivenStage.h`），只在回归里调用，不进帧路径。
 > **P3.1 已落地（保守性契约）**：`Public/GPUDriven/Hzb.h` 提供 HZB 参考实现 —— level 计数 `floor(log2(max(W,H)))+1`、父级取 MAX、奇数尺寸按 clamp-to-edge **忽略**越界子项（若填 1.0 会让每个奇数级饱和成 1.0 从而失效）、以及「歧义即保留」的遮挡判定（`MinZ > occluder` 严格大于）。实测 8 条断言全绿：4×2 → 2×1 → 1×1 的三级结构、MAX 归约、越界规则、边界接触不剔除、跨区域不剔除、层级选择不越界。
 
 | 任务 ID | 任务描述 | 验收标准 |
