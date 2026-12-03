@@ -299,7 +299,10 @@ int main(int Argc, char** Argv)
 
 	// ── window ────────────────────────────────────────────────────────────────────────────
 	Maho::FWindowDesc WindowDesc{};
-	WindowDesc.Title  = "JIMAO 3A // BERTH 04";
+	// The title carries a BUILD STAMP (`__DATE__ __TIME__`): there are several engine trees on this
+	// machine with identically named executables, and a stale one silently renders an older look.
+	// Reading the stamp off the title bar is the fastest way to tell which binary is actually running.
+	WindowDesc.Title = std::string("JIMAO 3A // BERTH 04  [") + __DATE__ + " " __TIME__ + "]";
 	WindowDesc.Width  = 1280;
 	WindowDesc.Height = 720;
 	if (Maho::IPaths* Paths = Maho::GetPaths())
