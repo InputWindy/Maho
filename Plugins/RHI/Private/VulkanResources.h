@@ -113,6 +113,8 @@ struct FVulkanPipeline
 	std::uint32_t    StorageBufferBindingCount  = 0;
 	std::uint32_t    StorageImageBindingCount   = 0;
 	std::uint32_t    PushConstantBytes   = 0;
+	/// @brief `true` when the pipeline layout includes Set 1 (the global Bindless texture table).
+	bool             bUseBindlessSet1    = false;
 	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
 	bool             bCompute            = false;
 };
@@ -324,8 +326,15 @@ public:
 		std::uint32_t SampledTextureBindingCount, std::uint32_t StorageBufferBindingCount,
 		std::uint32_t StorageImageBindingCount) const;
 
-	/// @brief One of the four built-in shared samplers (`VK_NULL_HANDLE` before `Initialize`).
+	/// @brief One of the six built-in shared samplers (`VK_NULL_HANDLE` before `Initialize`).
 	[[nodiscard]] VkSampler GetSampler(ERHISamplerType Type) const;
+
+	// ── Global Bindless texture table (Set 1, HighEnd only) ───────────────────────────────
+
+	[[nodiscard]] std::uint32_t         RegisterBindlessTexture(FRHITextureHandle Handle, ERHISamplerType Sampler);
+	void                                UnregisterBindlessTexture(std::uint32_t BindlessIndex);
+	[[nodiscard]] VkDescriptorSetLayout GetBindlessSetLayout() const noexcept { return BindlessSetLayout; }
+	[[nodiscard]] VkDescriptorSet       GetBindlessDescriptorSet() const noexcept { return BindlessDescriptorSet; }
 
 	// ── Deferred destruction ─────────────────────────────────────────────────────────────
 
@@ -356,6 +365,8 @@ private:
 	void ReleaseDeferred(FDeferredDelete& Entry);
 	[[nodiscard]] bool CreateSamplers();
 	[[nodiscard]] bool CreateUploadPool();
+	[[nodiscard]] bool CreateBindlessTable();
+	void               DestroyBindlessTable();
 	[[nodiscard]] bool CopyThroughStaging(FVulkanBuffer& Destination, std::span<const std::byte> Data,
 		std::uint64_t DestinationOffset);
 	/// @brief Reads `OutData.size()` bytes out of a `GpuOnly` buffer through a staging copy + fence wait.
@@ -383,6 +394,15 @@ private:
 
 	/// @brief The built-in samplers, in `ERHISamplerType` order (the two anisotropic states included).
 	std::array<VkSampler, 6> Samplers{};
+
+	// Global Set 1 Bindless sampled-texture table (created only when `Caps.bBindless` is true).
+	VkDescriptorSetLayout       BindlessSetLayout     = VK_NULL_HANDLE;
+	VkDescriptorPool            BindlessDescriptorPool = VK_NULL_HANDLE;
+	VkDescriptorSet             BindlessDescriptorSet = VK_NULL_HANDLE;
+	mutable std::mutex          BindlessMutex;
+	std::vector<bool>           BindlessOccupied;
+	std::vector<std::uint32_t>  BindlessFreeList;
+	std::uint32_t               BindlessNextSlot      = 0;
 
 	// One-shot upload machinery (only used by GpuOnly `UploadBuffer` / `UploadTexture`, always on the
 	// RHI thread). The single fence serialises one-shot transfers against each other, never against a

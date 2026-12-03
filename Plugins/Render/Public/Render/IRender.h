@@ -99,6 +99,21 @@ struct FRDGTextureHandle
 	[[nodiscard]] constexpr bool operator!=(const FRDGTextureHandle&) const noexcept = default;
 };
 
+/// @brief Generation-checked RDG buffer handle owned/tracked by the renderer's frame graph.
+struct FRDGBufferHandle
+{
+	std::uint32_t Index      = 0;
+	std::uint32_t Generation = 0;
+
+	[[nodiscard]] constexpr bool IsValid() const noexcept
+	{
+		return Generation != 0;
+	}
+
+	[[nodiscard]] constexpr bool operator==(const FRDGBufferHandle&) const noexcept = default;
+	[[nodiscard]] constexpr bool operator!=(const FRDGBufferHandle&) const noexcept = default;
+};
+
 /// @brief Everything a pass needs at execution time.
 struct FRDGPassContext
 {
@@ -110,10 +125,17 @@ struct FRDGPassContext
 	/// @brief Resolves an RDG texture handle to its underlying RHI texture handle.
 	FRHITextureHandle (*ResolveTexture)(const void* UserData, FRDGTextureHandle Handle) = nullptr;
 	const void* ResolveUserData = nullptr;
+	/// @brief Resolves an RDG buffer handle to its underlying RHI buffer handle.
+	FRHIBufferHandle (*ResolveBuffer)(const void* UserData, FRDGBufferHandle Handle) = nullptr;
 
 	[[nodiscard]] FRHITextureHandle GetRHITexture(FRDGTextureHandle Handle) const noexcept
 	{
 		return (ResolveTexture != nullptr) ? ResolveTexture(ResolveUserData, Handle) : FRHITextureHandle{};
+	}
+
+	[[nodiscard]] FRHIBufferHandle GetRHIBuffer(FRDGBufferHandle Handle) const noexcept
+	{
+		return (ResolveBuffer != nullptr) ? ResolveBuffer(ResolveUserData, Handle) : FRHIBufferHandle{};
 	}
 };
 
@@ -142,6 +164,14 @@ public:
 	/// @param DesiredState The image layout this pass needs on entry (default: derived from the format).
 	virtual void WriteTexture(FRDGTextureHandle Handle,
 		ERHITextureState DesiredState = ERHITextureState::Undefined) = 0;
+
+	/// @brief Declares that this pass READS the RDG buffer in `DesiredState` (`TRead` + derived barrier).
+	virtual void ReadBuffer(FRDGBufferHandle Handle,
+		ERHIBufferState DesiredState = ERHIBufferState::ShaderRead) = 0;
+
+	/// @brief Declares that this pass WRITES the RDG buffer in `DesiredState` (`TWrite` + derived barrier).
+	virtual void WriteBuffer(FRDGBufferHandle Handle,
+		ERHIBufferState DesiredState = ERHIBufferState::StorageReadWrite) = 0;
 
 	/// @brief Exposes the underlying `FTaskBuilder` so a feature can also declare CPU data dependencies.
 	///
@@ -207,6 +237,19 @@ public:
 
 	/// @brief The format of an imported / transient texture this frame (`Unknown` for a stale handle).
 	[[nodiscard]] virtual ERHIFormat GetTextureFormat(FRDGTextureHandle Handle) const noexcept = 0;
+
+	/// @brief Declares a frame-local buffer in the RDG transient pool (reused across frames by descriptor).
+	virtual FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc) = 0;
+
+	/// @brief Imports an externally owned RHI buffer (a persistent GPU buffer an upper layer owns, an
+	///        indirect argument list, a readback target, ...) into this frame's graph so its barriers
+	///        and ledger dependencies are derived automatically.
+	[[nodiscard]] virtual FRDGBufferHandle ImportExternalBuffer(std::string_view Name,
+		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
+		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) = 0;
+
+	/// @brief Byte size of an imported / transient RDG buffer (`0` for a stale handle).
+	[[nodiscard]] virtual std::uint64_t GetBufferSize(FRDGBufferHandle Handle) const noexcept = 0;
 
 	/// @brief Names the RDG texture THIS frame's present pass has to blit to the swapchain.
 	///

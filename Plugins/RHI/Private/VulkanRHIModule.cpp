@@ -127,6 +127,10 @@ public:
 	bool               GenerateTextureMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState, ERHITextureState FinalState) override;
 
+	std::uint32_t      RegisterBindlessTexture(FRHITextureHandle Texture,
+		ERHISamplerType Sampler) override;
+	void               UnregisterBindlessTexture(std::uint32_t BindlessIndex) override;
+
 	FRHIComputePipelineHandle CreateComputePipeline(const FRHIComputePipelineDesc& Desc) override;
 	void                      DestroyComputePipeline(FRHIComputePipelineHandle Pipeline) override;
 	bool                      ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::byte> OutData,
@@ -945,6 +949,35 @@ bool FVulkanRHIModule::GenerateTextureMipmaps(FRHITextureHandle Texture,
 	return Server.Invoke([this, Texture, CurrentState, FinalState]()
 	{
 		return Resources.GenerateTextureMipmaps(Texture, CurrentState, FinalState);
+	});
+}
+
+std::uint32_t FVulkanRHIModule::RegisterBindlessTexture(FRHITextureHandle Texture,
+	ERHISamplerType Sampler)
+{
+	if (!bInitialized.load(std::memory_order_acquire)
+		|| Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile
+		|| !Context.Capabilities().bBindless)
+	{
+		return KInvalidBindlessIndex;
+	}
+	return Server.Invoke([this, Texture, Sampler]()
+	{
+		return Resources.RegisterBindlessTexture(Texture, Sampler);
+	});
+}
+
+void FVulkanRHIModule::UnregisterBindlessTexture(std::uint32_t BindlessIndex)
+{
+	if (!bInitialized.load(std::memory_order_acquire)
+		|| Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile
+		|| !Context.Capabilities().bBindless)
+	{
+		return;
+	}
+	Server.Invoke([this, BindlessIndex]()
+	{
+		Resources.UnregisterBindlessTexture(BindlessIndex);
 	});
 }
 

@@ -116,9 +116,21 @@ struct FRHICapabilities
 	/// `STORAGE_IMAGE` with this feature. A compute pass that wants to WRITE one of those must check it;
 	/// creating the texture as a sampled / attachment target stays legal either way.
 	bool             bExtendedStorageImageFormats = false;
-	std::uint32_t    MaxPushConstantBytes  = 128;
-	std::uint32_t    MaxTextureDimension2D = 4096;
+	/// @brief `multiDrawIndirect` + `drawIndirectFirstInstance` core features are enabled on the device.
+	bool             bMultiDrawIndirect           = false;
+	/// @brief `drawIndirectCount` (Vulkan 1.2 core) is enabled on the device (`DrawIndexedIndirectCount`).
+	bool             bDrawIndirectCount           = false;
+	/// @brief Maximum entries in the Set 1 global Bindless sampled-texture table (`0` when Bindless is off).
+	std::uint32_t    MaxBindlessTextures          = 0;
+	std::uint32_t    MaxPushConstantBytes         = 128;
+	std::uint32_t    MaxTextureDimension2D        = 4096;
 };
+
+/// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
+inline constexpr std::uint32_t KInvalidBindlessIndex = 0xFFFFFFFFu;
+
+/// @brief Size of the global Set 1 Bindless sampled-texture table on HighEnd devices.
+inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
 
 /// @brief Opaque native handles for out-of-tree interop plugins (future DLSS / FSR / ImGui backend).
 ///        `void*` keeps `vulkan.h` out of every public header.
@@ -193,6 +205,8 @@ enum class ERHIBufferUsage : std::uint32_t
 	Storage     = 1u << 3,
 	TransferSrc = 1u << 4,
 	TransferDst = 1u << 5,
+	/// @brief Indirect draw / dispatch argument buffer (`VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`).
+	Indirect    = 1u << 6,
 };
 
 [[nodiscard]] constexpr ERHIBufferUsage operator|(ERHIBufferUsage Lhs, ERHIBufferUsage Rhs) noexcept
@@ -273,6 +287,8 @@ enum class ERHIBufferState : std::uint8_t
 	VertexInput      = 5,
 	IndexInput       = 6,
 	UniformRead      = 7,
+	/// @brief Read by the indirect command processor (`VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT` / `INDIRECT_COMMAND_READ`).
+	IndirectRead     = 8,
 };
 
 enum class ERHILoadOp : std::uint8_t
@@ -520,6 +536,10 @@ struct FRHIGraphicsPipelineDesc
 	float                                   DepthBiasConstant = 0.0f;
 	float                                   DepthBiasSlope    = 0.0f;
 
+	/// @brief Includes the global Set 1 Bindless sampled-texture table (`layout(set = 1, binding = 0)`).
+	/// @note Only legal when `IRHI::GetCapabilities().bBindless` is true; rejected cleanly otherwise.
+	bool                                    bUseBindlessSet1  = false;
+
 	std::string_view                        DebugName;
 };
 
@@ -543,8 +563,32 @@ struct FRHIComputePipelineDesc
 	std::uint32_t                  StorageBufferBindingCount  = 0; // binding 12 .. 15
 	std::uint32_t                  StorageImageBindingCount   = 0; // binding 16 .. 19
 
+	/// @brief Includes the global Set 1 Bindless sampled-texture table (`layout(set = 1, binding = 0)`).
+	bool                           bUseBindlessSet1           = false;
+
 	std::string_view               DebugName;
 };
+
+/// @brief Layout-compatible with `VkDrawIndexedIndirectCommand` (20 bytes) for GPU-driven draw lists.
+struct FRHIDrawIndexedIndirectCommand
+{
+	std::uint32_t IndexCount    = 0;
+	std::uint32_t InstanceCount = 0;
+	std::uint32_t FirstIndex    = 0;
+	std::int32_t  VertexOffset  = 0;
+	std::uint32_t FirstInstance = 0;
+};
+
+/// @brief Layout-compatible with `VkDispatchIndirectCommand` (12 bytes) for GPU-driven compute dispatches.
+struct FRHIDispatchIndirectCommand
+{
+	std::uint32_t GroupCountX = 0;
+	std::uint32_t GroupCountY = 0;
+	std::uint32_t GroupCountZ = 0;
+};
+
+static_assert(sizeof(FRHIDrawIndexedIndirectCommand) == 20 && sizeof(FRHIDispatchIndirectCommand) == 12,
+	"Indirect command structs must match Vulkan ABI verbatim");
 
 // ── Dynamic rendering attachments ───────────────────────────────────────────────────────────
 
@@ -631,6 +675,17 @@ public:
 	virtual void DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstIndex = 0, std::int32_t VertexOffset = 0, std::uint32_t FirstInstance = 0) = 0;
 
+	/// @brief GPU-driven indexed draw (`vkCmdDrawIndexedIndirect`). No-op stub on Mobile 1.1.
+	/// @param Stride Byte stride between consecutive `FRHIDrawIndexedIndirectCommand` entries (default 20).
+	virtual void DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		std::uint32_t DrawCount, std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
+
+	/// @brief GPU-driven variable-count indexed draw (`vkCmdDrawIndexedIndirectCount`). No-op stub on Mobile 1.1.
+	/// @param CountBuffer Buffer holding one `uint32_t` draw count at `CountOffset` (must have `Indirect` usage).
+	virtual void DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
+		std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
+
 	// ── Compute ────────────────────────────────────────────────────────────────────────────
 
 	/// @brief Binds a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`) and resets the deferred Set 0
@@ -676,6 +731,9 @@ public:
 	virtual void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) = 0;
 
+	/// @brief GPU-driven indirect compute dispatch (`vkCmdDispatchIndirect`). No-op stub on Mobile 1.1.
+	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
+
 	// ── Explicit buffer synchronization / copies ───────────────────────────────────────────
 
 	/// @brief Records one buffer stage/access dependency (`OldState -> NewState`).
@@ -692,6 +750,13 @@ public:
 	///       written by a dispatch needs `StorageReadWrite -> TransferSrc` first.
 	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
 		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) = 0;
+
+	/// @brief `vkCmdFillBuffer(Dst, Offset, SizeBytes, Data)` — fills a 4-byte-aligned range with `Data`.
+	/// @param SizeBytes `0` means `VK_WHOLE_SIZE` (from `Offset` to the end of `Dst`).
+	/// @note Must be recorded OUTSIDE a render pass; `Dst` needs `TransferDst` usage and barrier.
+	///       No-op stub on Mobile 1.1.
+	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
+		std::uint32_t Data) = 0;
 
 	// ── Texture mip chain / blit ───────────────────────────────────────────────────────────
 
@@ -810,6 +875,17 @@ public:
 	virtual bool               GenerateTextureMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState = ERHITextureState::ShaderRead,
 		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
+
+	// ── Global Bindless texture table (Set 1, HighEnd) ────────────────────────────────────
+
+	/// @brief Registers `Texture` + `Sampler` into the global Set 1 Bindless sampled-texture table.
+	/// @return Dense slot index (`0 .. MaxBindlessTextures - 1`), or `KInvalidBindlessIndex` when
+	///         Bindless is unavailable (Mobile / Desktop), the table is full, or the handle is invalid.
+	[[nodiscard]] virtual std::uint32_t RegisterBindlessTexture(FRHITextureHandle Texture,
+		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
+
+	/// @brief Releases a slot previously returned by `RegisterBindlessTexture` (safe no-op on Mobile).
+	virtual void UnregisterBindlessTexture(std::uint32_t BindlessIndex) = 0;
 
 	// ── Compute pipelines / GPU readback ───────────────────────────────────────────────────
 

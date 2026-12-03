@@ -100,6 +100,11 @@ public:
 	void DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstIndex = 0, std::int32_t VertexOffset = 0,
 		std::uint32_t FirstInstance = 0) override;
+	void DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		std::uint32_t DrawCount, std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) override;
+	void DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
+		std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) override;
 
 	// ── Compute / explicit barriers / timestamps (B4) ──────────────────────────────────────
 
@@ -113,11 +118,14 @@ public:
 		std::uint32_t SizeBytes, const void* Data) override;
 	void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) override;
+	void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) override;
 
 	void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 		ERHIBufferState NewState) override;
 	void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
 		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) override;
+	void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
+		std::uint32_t Data) override;
 
 	void GenerateMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState = ERHITextureState::TransferDst,

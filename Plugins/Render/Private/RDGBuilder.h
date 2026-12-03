@@ -72,6 +72,32 @@ inline constexpr std::size_t KMaxRDGPassesPerFrame = 64;
 /// writing LDR — and a silent overflow there is a MISSING barrier (a race), not a cosmetic truncation.
 inline constexpr std::size_t KMaxRDGBarriersPerPass = 24;
 
+/// @brief How many TRANSIENT buffers one frame may declare (`CreateTransientBuffer`).
+///
+/// Like the transient TEXTURE pool these slots own their `FRHIBuffer` and are reused ACROSS frames by
+/// descriptor, so a steady-state frame issues zero `vkCreateBuffer`.
+inline constexpr std::size_t KMaxRDGTransientBuffersPerSlot = 32;
+
+/// @brief How many EXTERNAL buffers one frame may import (`ImportExternalBuffer`).
+///
+/// An imported buffer belongs to its caller (a persistent GPU buffer an upper layer owns, an indirect
+/// argument list, a readback target, ...): the graph only tracks and barriers it and NEVER destroys it.
+inline constexpr std::size_t KMaxRDGExternalBuffersPerSlot = 32;
+
+/// @brief First index of the EXTERNAL buffer region (transient buffers precede it).
+inline constexpr std::size_t KMaxRDGExternalBufferBase = KMaxRDGTransientBuffersPerSlot;
+
+/// @brief Per-slot buffer budget (transient + externally owned).
+inline constexpr std::size_t KMaxRDGBuffersPerSlot =
+	KMaxRDGExternalBufferBase + KMaxRDGExternalBuffersPerSlot;
+
+/// @brief Per-pass BUFFER-barrier budget.
+///
+/// The buffer analogue of `KMaxRDGBarriersPerPass`: a GPU-driven pass legitimately declares an indirect
+/// argument read, a count read and several SSBO reads/writes, and dropping one of those is a missing
+/// UAV / indirect dependency — a data race on the GPU, not a cosmetic truncation.
+inline constexpr std::size_t KMaxRDGBufferBarriersPerPass = 24;
+
 /// @brief One named persistent target handed to `BeginFrame` for THIS ring slot.
 ///
 /// The RDG copies the name + descriptor and binds the texture at the name's INDEX (the order the owner
@@ -130,10 +156,42 @@ struct FRDGPassBarrierList
 	std::uint32_t                                        Count = 0;
 };
 
+/// @brief One RDG buffer tracked by one ring slot (transient OR externally owned).
+struct FRDGSlotBuffer
+{
+	/// @brief The ledger anchor: a STABLE 1-byte object whose address `FTaskBuilder::Read/Write` claims.
+	std::uint8_t      LedgerToken  = 0;
+	FRHIBufferHandle  RHIHandle{};
+	FRHIBufferDesc    Desc{};
+	std::uint32_t     Generation   = 1;
+	ERHIBufferState   TrackedState = ERHIBufferState::Undefined;
+	/// @brief `true` for an imported buffer: never destroyed by the pool, never recycled as a transient.
+	bool              bExternal    = false;
+	bool              bActive      = false;
+};
+
+/// @brief One exact `OldState -> NewState` buffer dependency recorded at the head of a pass.
+struct FRDGBufferBarrier
+{
+	FRHIBufferHandle Buffer{};
+	ERHIBufferState  OldState = ERHIBufferState::Undefined;
+	ERHIBufferState  NewState = ERHIBufferState::Undefined;
+};
+
+/// @brief Copyable buffer-barrier list handed from the setup phase to the pass's execute body.
+struct FRDGPassBufferBarrierList
+{
+	std::array<FRDGBufferBarrier, KMaxRDGBufferBarriersPerPass> Items{};
+	std::uint32_t                                               Count = 0;
+};
+
 /// @brief Per-ring-slot frame graph state (allocated once, never resized).
 struct FRDGSlotState
 {
 	std::array<FRDGSlotResource, KMaxRDGTexturesPerSlot>  Resources{};
+	/// @brief The buffer ledger. Fixed-size and address-stable for exactly the same reason as `Resources`:
+	///        a claim records the ADDRESS of `LedgerToken`.
+	std::array<FRDGSlotBuffer, KMaxRDGBuffersPerSlot>     Buffers{};
 	std::array<FRDGNamedTarget, KMaxRDGNamedTexturesPerSlot> NamedTargets{};
 	std::array<FRHICommandListHandle, KMaxRDGPassesPerFrame> PassCommandHandles{};
 	std::array<FTaskHandle, KMaxRDGPassesPerFrame>           PassTaskHandles{};
@@ -156,6 +214,10 @@ struct FRDGSlotState
 	std::uint32_t                                  NamedTargetCount = 0;
 	/// @brief How many `ImportExternalTexture` slots are live this frame (they are never destroyed here).
 	std::uint32_t                                  ExternalCount    = 0;
+	/// @brief How many TRANSIENT buffer slots are live this frame (reused by descriptor next frame).
+	std::uint32_t                                  TransientBufferCount = 0;
+	/// @brief How many `ImportExternalBuffer` slots are live this frame (never destroyed here).
+	std::uint32_t                                  ExternalBufferCount  = 0;
 	std::uint32_t                                  ResourceCount    = 0;
 	std::uint32_t                                  PassCount        = 0;
 	FRHIExtent2D                                   Extent{};
@@ -182,6 +244,27 @@ struct FRDGSlotState
 
 	/// @brief Read-only overload.
 	[[nodiscard]] const FRDGSlotResource* Resolve(FRDGTextureHandle Handle) const noexcept
+	{
+		return const_cast<FRDGSlotState*>(this)->Resolve(Handle);
+	}
+
+	/// @brief Resolves a BUFFER handle to its live ledger entry (`nullptr` for a stale generation).
+	[[nodiscard]] FRDGSlotBuffer* Resolve(FRDGBufferHandle Handle) noexcept
+	{
+		if (Handle.Index >= KMaxRDGBuffersPerSlot)
+		{
+			return nullptr;
+		}
+		FRDGSlotBuffer& Buffer = Buffers[Handle.Index];
+		if (Buffer.Generation != Handle.Generation || !Buffer.RHIHandle.IsValid())
+		{
+			return nullptr;
+		}
+		return &Buffer;
+	}
+
+	/// @brief Read-only overload.
+	[[nodiscard]] const FRDGSlotBuffer* Resolve(FRDGBufferHandle Handle) const noexcept
 	{
 		return const_cast<FRDGSlotState*>(this)->Resolve(Handle);
 	}
@@ -227,6 +310,12 @@ public:
 	[[nodiscard]] FRHIExtent2D      GetTextureExtent(FRDGTextureHandle Handle) const noexcept override;
 	[[nodiscard]] ERHIFormat        GetTextureFormat(FRDGTextureHandle Handle) const noexcept override;
 
+	FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc) override;
+	[[nodiscard]] FRDGBufferHandle ImportExternalBuffer(std::string_view Name,
+		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
+		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) override;
+	[[nodiscard]] std::uint64_t    GetBufferSize(FRDGBufferHandle Handle) const noexcept override;
+
 	void SetPresentSource(FRDGTextureHandle Handle) noexcept override;
 	[[nodiscard]] FRDGTextureHandle GetPresentSource() const noexcept override;
 
@@ -249,9 +338,27 @@ public:
 	/// @brief `FRDGPassContext::ResolveTexture` for one slot state (never touches shared graph state).
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
 
+	/// @brief `FRDGPassContext::ResolveBuffer` for one slot state (never touches shared graph state).
+	static FRHIBufferHandle ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
+
 	/// @brief Resolves a handle against the OPEN frame's slot (setup-thread accessor for built-in
 	///        passes, which need the RHI handle outside an execute body).
 	[[nodiscard]] FRHITextureHandle ResolveActiveTexture(FRDGTextureHandle Handle) const noexcept;
+
+	/// @brief The BUFFER counterpart of `ResolveActiveTexture`.
+	[[nodiscard]] FRHIBufferHandle ResolveActiveBuffer(FRDGBufferHandle Handle) const noexcept;
+
+	/// @brief How many `vkCreateBuffer` the transient buffer pool had to issue.
+	[[nodiscard]] std::size_t GetTransientBufferCreateCount() const noexcept
+	{
+		return TransientBufferCreates;
+	}
+
+	/// @brief How many `CreateTransientBuffer` calls were served by an EXISTING allocation.
+	[[nodiscard]] std::size_t GetTransientBufferReuseCount() const noexcept
+	{
+		return TransientBufferReuses;
+	}
 
 	// ── GPU timestamps (per-pass profiling) ────────────────────────────────────────────────
 
@@ -289,23 +396,35 @@ private:
 												  ERHITextureState DesiredState) override;
 		void                                   WriteTexture(FRDGTextureHandle Handle,
 												  ERHITextureState DesiredState) override;
+		void                                   ReadBuffer(FRDGBufferHandle Handle,
+												  ERHIBufferState DesiredState) override;
+		void                                   WriteBuffer(FRDGBufferHandle Handle,
+												  ERHIBufferState DesiredState) override;
 		[[nodiscard]] FTaskBuilder&            GetTaskBuilder() noexcept override
 		{
 			return TaskBuilderRef;
 		}
 
 		[[nodiscard]] const FRDGPassBarrierList& GetBarriers() const noexcept { return Barriers; }
+		[[nodiscard]] const FRDGPassBufferBarrierList& GetBufferBarriers() const noexcept
+		{
+			return BufferBarriers;
+		}
 
 	private:
 		void AddBarrier(FRDGSlotResource& Resource, ERHITextureState DesiredState);
+		void AddBufferBarrier(FRDGSlotBuffer& Resource, ERHIBufferState DesiredState);
 
 		FRDGSlotState&    State;
 		FTaskBuilder&     TaskBuilderRef;
 		FRDGPassBarrierList Barriers{};
+		FRDGPassBufferBarrierList BufferBarriers{};
 	};
 
 	[[nodiscard]] static bool SameTextureDesc(const FRHITextureDesc& Lhs,
 		const FRHITextureDesc& Rhs) noexcept;
+	[[nodiscard]] static bool SameBufferDesc(const FRHIBufferDesc& Lhs,
+		const FRHIBufferDesc& Rhs) noexcept;
 
 	[[nodiscard]] FRDGSlotState&       Active();
 	[[nodiscard]] const FRDGSlotState& Active() const;
@@ -320,6 +439,8 @@ private:
 	std::size_t                 ActiveSlot     = 0;
 	std::size_t                 TransientCreates = 0;
 	std::size_t                 TransientReuses  = 0;
+	std::size_t                 TransientBufferCreates = 0;
+	std::size_t                 TransientBufferReuses  = 0;
 
 	/// @brief Timestamp queries per ring slot (`IRHI::GetMaxTimestampQueriesPerSlot()`), `0` = off.
 	std::uint32_t               TimestampQueryCapacity = 0;

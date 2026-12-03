@@ -124,6 +124,10 @@ void FVulkanResourceManager::Initialize(FVulkanContext& InContext,
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "upload command pool creation failed");
 	}
+	if (Context->Capabilities().bBindless && !CreateBindlessTable())
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "global Set 1 bindless table creation failed");
+	}
 }
 
 VkDescriptorSetLayout FVulkanResourceManager::GetSetLayout(std::uint32_t UniformBindingCount,
@@ -309,6 +313,189 @@ bool FVulkanResourceManager::CreateUploadPool()
 	return true;
 }
 
+bool FVulkanResourceManager::CreateBindlessTable()
+{
+	if (Device == VK_NULL_HANDLE || Context == nullptr || !Context->Capabilities().bBindless)
+	{
+		return false;
+	}
+
+	VkDescriptorSetLayoutBinding Binding{};
+	Binding.binding         = 0;
+	Binding.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	Binding.descriptorCount = KMaxBindlessTextures;
+	Binding.stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
+		| VK_SHADER_STAGE_COMPUTE_BIT;
+
+	const VkDescriptorBindingFlags BindingFlags =
+		VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+
+	VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsInfo{};
+	FlagsInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+	FlagsInfo.bindingCount  = 1;
+	FlagsInfo.pBindingFlags = &BindingFlags;
+
+	VkDescriptorSetLayoutCreateInfo LayoutInfo{};
+	LayoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	LayoutInfo.pNext        = &FlagsInfo;
+	LayoutInfo.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+	LayoutInfo.bindingCount = 1;
+	LayoutInfo.pBindings    = &Binding;
+
+	if (vkCreateDescriptorSetLayout(Device, &LayoutInfo, nullptr, &BindlessSetLayout) != VK_SUCCESS)
+	{
+		BindlessSetLayout = VK_NULL_HANDLE;
+		return false;
+	}
+
+	VkDescriptorPoolSize PoolSize{};
+	PoolSize.type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	PoolSize.descriptorCount = KMaxBindlessTextures;
+
+	VkDescriptorPoolCreateInfo PoolInfo{};
+	PoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	PoolInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+	PoolInfo.maxSets       = 1;
+	PoolInfo.poolSizeCount = 1;
+	PoolInfo.pPoolSizes    = &PoolSize;
+
+	if (vkCreateDescriptorPool(Device, &PoolInfo, nullptr, &BindlessDescriptorPool) != VK_SUCCESS)
+	{
+		DestroyBindlessTable();
+		return false;
+	}
+
+	VkDescriptorSetAllocateInfo AllocInfo{};
+	AllocInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	AllocInfo.descriptorPool     = BindlessDescriptorPool;
+	AllocInfo.descriptorSetCount = 1;
+	AllocInfo.pSetLayouts        = &BindlessSetLayout;
+
+	if (vkAllocateDescriptorSets(Device, &AllocInfo, &BindlessDescriptorSet) != VK_SUCCESS)
+	{
+		DestroyBindlessTable();
+		return false;
+	}
+
+	{
+		const std::lock_guard Lock(BindlessMutex);
+		BindlessOccupied.assign(KMaxBindlessTextures, false);
+		BindlessFreeList.clear();
+		BindlessNextSlot = 0;
+	}
+	MAHO_LOG_INFO("RHI.Resources", "Set 1 global bindless texture table ready ({} slots)",
+		KMaxBindlessTextures);
+	return true;
+}
+
+void FVulkanResourceManager::DestroyBindlessTable()
+{
+	if (Device != VK_NULL_HANDLE)
+	{
+		if (BindlessDescriptorPool != VK_NULL_HANDLE)
+		{
+			vkDestroyDescriptorPool(Device, BindlessDescriptorPool, nullptr);
+		}
+		if (BindlessSetLayout != VK_NULL_HANDLE)
+		{
+			vkDestroyDescriptorSetLayout(Device, BindlessSetLayout, nullptr);
+		}
+	}
+	BindlessDescriptorSet  = VK_NULL_HANDLE;
+	BindlessDescriptorPool = VK_NULL_HANDLE;
+	BindlessSetLayout      = VK_NULL_HANDLE;
+	{
+		const std::lock_guard Lock(BindlessMutex);
+		BindlessOccupied.clear();
+		BindlessFreeList.clear();
+		BindlessNextSlot = 0;
+	}
+}
+
+std::uint32_t FVulkanResourceManager::RegisterBindlessTexture(FRHITextureHandle Handle,
+	ERHISamplerType Sampler)
+{
+	if (Device == VK_NULL_HANDLE || BindlessDescriptorSet == VK_NULL_HANDLE)
+	{
+		return KInvalidBindlessIndex;
+	}
+
+	FVulkanTexture Texture;
+	if (!Textures.Get(Handle, Texture) || Texture.View == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"RegisterBindlessTexture rejected stale or unsampleable handle ({}/{})", Handle.Index,
+			Handle.Generation);
+		return KInvalidBindlessIndex;
+	}
+
+	const VkSampler VkSamplerHandle = GetSampler(Sampler);
+	if (VkSamplerHandle == VK_NULL_HANDLE)
+	{
+		return KInvalidBindlessIndex;
+	}
+
+	std::uint32_t SlotIndex = KInvalidBindlessIndex;
+	{
+		const std::lock_guard Lock(BindlessMutex);
+		if (!BindlessFreeList.empty())
+		{
+			SlotIndex = BindlessFreeList.back();
+			BindlessFreeList.pop_back();
+		}
+		else if (BindlessNextSlot < KMaxBindlessTextures)
+		{
+			SlotIndex = BindlessNextSlot++;
+		}
+		if (SlotIndex < BindlessOccupied.size())
+		{
+			BindlessOccupied[SlotIndex] = true;
+		}
+	}
+
+	if (SlotIndex == KInvalidBindlessIndex)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "Set 1 bindless texture table exhausted ({} slots)",
+			KMaxBindlessTextures);
+		return KInvalidBindlessIndex;
+	}
+
+	VkDescriptorImageInfo ImageInfo{};
+	ImageInfo.sampler     = VkSamplerHandle;
+	ImageInfo.imageView   = Texture.View;
+	ImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkWriteDescriptorSet Write{};
+	Write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	Write.dstSet          = BindlessDescriptorSet;
+	Write.dstBinding      = 0;
+	Write.dstArrayElement = SlotIndex;
+	Write.descriptorCount = 1;
+	Write.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	Write.pImageInfo      = &ImageInfo;
+	vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);
+	return SlotIndex;
+}
+
+void FVulkanResourceManager::UnregisterBindlessTexture(std::uint32_t BindlessIndex)
+{
+	if (BindlessDescriptorSet == VK_NULL_HANDLE || BindlessIndex >= KMaxBindlessTextures)
+	{
+		return;
+	}
+	// Contract: the slot is RECYCLED immediately, so a later `RegisterBindlessTexture` may write a new
+	// view into it. That is the same "frame-boundary" rule every other GPU mutation follows — release a
+	// slot once the work that sampled it has completed (the RHI's submit thread is synchronous, so a
+	// `WaitIdle` or the next slot fence is enough). Nothing is written here: an untouched slot keeps its
+	// last descriptor, which is why the table is created with `PARTIALLY_BOUND` in the first place.
+	const std::lock_guard Lock(BindlessMutex);
+	if (BindlessIndex < BindlessOccupied.size() && BindlessOccupied[BindlessIndex])
+	{
+		BindlessOccupied[BindlessIndex] = false;
+		BindlessFreeList.push_back(BindlessIndex);
+	}
+}
+
 void FVulkanResourceManager::Shutdown()
 {
 	FlushAllDeferredDeletes();
@@ -386,6 +573,7 @@ void FVulkanResourceManager::Shutdown()
 
 	if (Device != VK_NULL_HANDLE)
 	{
+		DestroyBindlessTable();
 		{
 			const std::lock_guard Lock(SetLayoutMutex);
 			for (const auto& [Key, Layout] : SetLayouts)
@@ -1436,15 +1624,25 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		return {};
 	}
 
+	if (Desc.bUseBindlessSet1 && BindlessSetLayout == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"CreateGraphicsPipeline('{}') requested Set 1 Bindless, but Bindless is unavailable on this tier",
+			Desc.DebugName);
+		ReleaseModules();
+		return {};
+	}
+
 	VkPushConstantRange PushRange{};
 	PushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	PushRange.offset     = 0;
 	PushRange.size       = Desc.PushConstantBytes;
 
+	const std::array<VkDescriptorSetLayout, 2> PipelineSetLayouts = { SetLayout, BindlessSetLayout };
 	VkPipelineLayoutCreateInfo LayoutInfo{};
 	LayoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	LayoutInfo.setLayoutCount         = 1;
-	LayoutInfo.pSetLayouts            = &SetLayout;
+	LayoutInfo.setLayoutCount         = Desc.bUseBindlessSet1 ? 2u : 1u;
+	LayoutInfo.pSetLayouts            = PipelineSetLayouts.data();
 	LayoutInfo.pushConstantRangeCount = Desc.PushConstantBytes > 0 ? 1u : 0u;
 	LayoutInfo.pPushConstantRanges    = Desc.PushConstantBytes > 0 ? &PushRange : nullptr;
 
@@ -1693,6 +1891,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	Entry.StorageBufferBindingCount  = StorageBufferCount;
 	Entry.StorageImageBindingCount   = StorageImageCount;
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
+	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.bCompute                   = false;
 	return Pipelines.Add(Entry);
 }
@@ -1740,15 +1939,25 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 		return {};
 	}
 
+	if (Desc.bUseBindlessSet1 && BindlessSetLayout == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"CreateComputePipeline('{}') requested Set 1 Bindless, but Bindless is unavailable on this tier",
+			Desc.DebugName);
+		vkDestroyShaderModule(Device, Module, nullptr);
+		return {};
+	}
+
 	VkPushConstantRange PushRange{};
 	PushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	PushRange.offset     = 0;
 	PushRange.size       = Desc.PushConstantBytes;
 
+	const std::array<VkDescriptorSetLayout, 2> PipelineSetLayouts = { SetLayout, BindlessSetLayout };
 	VkPipelineLayoutCreateInfo LayoutInfo{};
 	LayoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	LayoutInfo.setLayoutCount         = 1;
-	LayoutInfo.pSetLayouts            = &SetLayout;
+	LayoutInfo.setLayoutCount         = Desc.bUseBindlessSet1 ? 2u : 1u;
+	LayoutInfo.pSetLayouts            = PipelineSetLayouts.data();
 	LayoutInfo.pushConstantRangeCount = Desc.PushConstantBytes > 0 ? 1u : 0u;
 	LayoutInfo.pPushConstantRanges    = Desc.PushConstantBytes > 0 ? &PushRange : nullptr;
 
@@ -1791,6 +2000,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	Entry.StorageBufferBindingCount  = StorageCount;
 	Entry.StorageImageBindingCount   = ImageCount;
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
+	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.bCompute                   = true;
 	return ComputePipelines.Add(Entry);
 }

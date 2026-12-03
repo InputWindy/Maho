@@ -9,6 +9,10 @@
 ///       emits SPIR-V 1.3. SPIR-V 1.3 is accepted by BOTH the Mobile (Vulkan 1.1) and Desktop/HighEnd
 ///       (Vulkan 1.3) device tracks; targeting 1.3 would emit SPIR-V 1.6 and the Mobile instance would
 ///       reject every shader module it is handed.
+/// @note The ONE exception is a shader that uses the descriptor-indexing extensions
+///       (`GL_EXT_nonuniform_qualifier`, a runtime `sampler2D[]` array): only that source is retried at
+///       the Vulkan 1.2 target, because those capabilities live in SPIR-V 1.5. Such a shader is only
+///       ever used on a HighEnd (Vulkan 1.3) device, so the Mobile bytecode path is untouched.
 /// @note The STAGE is a parameter, not a bool: `EShaderStageType` (declared in the public
 ///       `Render/IRender.h`, because a consumer has to name it) covers `Vertex` / `Fragment` /
 ///       `Compute`. The legacy `bool bIsFragment` signature is kept and forwards to it, so no existing

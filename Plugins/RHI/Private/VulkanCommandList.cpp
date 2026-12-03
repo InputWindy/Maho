@@ -350,6 +350,15 @@ void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 	BoundBindPoint    = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	ResetPendingBindings();
 	vkCmdBindPipeline(CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, BoundPipeline.Pipeline);
+	if (BoundPipeline.bUseBindlessSet1)
+	{
+		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
+		if (BindlessSet != VK_NULL_HANDLE)
+		{
+			vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+				BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
+		}
+	}
 }
 
 void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
@@ -373,6 +382,15 @@ void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 	BoundBindPoint    = VK_PIPELINE_BIND_POINT_COMPUTE;
 	ResetPendingBindings();
 	vkCmdBindPipeline(CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, BoundPipeline.Pipeline);
+	if (BoundPipeline.bUseBindlessSet1)
+	{
+		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
+		if (BindlessSet != VK_NULL_HANDLE)
+		{
+			vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+				BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
+		}
+	}
 }
 
 void FVulkanCommandList::BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
@@ -821,6 +839,36 @@ void FVulkanCommandList::Dispatch(std::uint32_t GroupCountX, std::uint32_t Group
 	vkCmdDispatch(CommandBuffer, GroupCountX, GroupCountY, GroupCountZ);
 }
 
+void FVulkanCommandList::DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset)
+{
+	if (!bRecording)
+	{
+		return;
+	}
+	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
+	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
+	{
+		return;
+	}
+
+	FVulkanBuffer Resolved;
+	if (!Resources.GetBuffer(ArgBuffer, Resolved))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "DispatchIndirect referenced a stale buffer handle");
+		return;
+	}
+	// Vulkan requires the indirect offset to be 4-byte aligned AND the whole command struct to be in
+	// range: both are checked here, so a bad caller is a logged rejection instead of a device fault.
+	if ((Offset % 4u) != 0u || Offset + sizeof(FRHIDispatchIndirectCommand) > Resolved.Size)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DispatchIndirect offset {} is misaligned or exceeds buffer size {}", Offset, Resolved.Size);
+		return;
+	}
+	FlushPendingDescriptors();
+	vkCmdDispatchIndirect(CommandBuffer, Resolved.Buffer, Offset);
+}
+
 void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 	ERHIBufferState NewState)
 {
@@ -867,6 +915,48 @@ void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
 	Region.dstOffset = DstOffset;
 	Region.size      = SizeBytes;
 	vkCmdCopyBuffer(CommandBuffer, Source.Buffer, Destination.Buffer, 1, &Region);
+}
+
+void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
+	std::uint64_t SizeBytes, std::uint32_t Data)
+{
+	if (!bRecording)
+	{
+		return;
+	}
+	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
+	{
+		return;
+	}
+	if (bRendering)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer must be called outside a render pass");
+		return;
+	}
+
+	FVulkanBuffer Destination;
+	if (!Resources.GetBuffer(Dst, Destination))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer referenced a stale buffer handle");
+		return;
+	}
+	// `vkCmdFillBuffer` requires BOTH the offset and a non-`VK_WHOLE_SIZE` size to be 4-byte aligned;
+	// a misaligned fill is a validation error at record time and undefined behaviour on the device, so
+	// the contract is enforced here instead of being left to the caller.
+	if ((Offset % 4u) != 0u || (SizeBytes != 0 && (SizeBytes % 4u) != 0u))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"FillBuffer range ({} bytes at {}) must be 4-byte aligned", SizeBytes, Offset);
+		return;
+	}
+	const VkDeviceSize VkSize = (SizeBytes == 0) ? VK_WHOLE_SIZE : SizeBytes;
+	if (SizeBytes > 0 && Offset + SizeBytes > Destination.Size)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer range overflow ({} bytes at {})", SizeBytes,
+			Offset);
+		return;
+	}
+	vkCmdFillBuffer(CommandBuffer, Destination.Buffer, Offset, VkSize, Data);
 }
 
 void FVulkanCommandList::GenerateMipmaps(FRHITextureHandle Texture, ERHITextureState CurrentState,
@@ -999,6 +1089,106 @@ void FVulkanCommandList::DrawIndexed(std::uint32_t IndexCount, std::uint32_t Ins
 	FlushPendingDescriptors();
 	vkCmdDrawIndexed(CommandBuffer, IndexCount, InstanceCount, FirstIndex, VertexOffset,
 		FirstInstance);
+}
+
+void FVulkanCommandList::DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+	std::uint32_t DrawCount, std::uint32_t Stride)
+{
+	if (!bRecording || DrawCount == 0)
+	{
+		return;
+	}
+	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
+	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
+	{
+		return;
+	}
+	if (DrawCount > 1 && !Context.Capabilities().bMultiDrawIndirect)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DrawIndexedIndirect(DrawCount={}) requires multiDrawIndirect", DrawCount);
+		return;
+	}
+
+	FVulkanBuffer Resolved;
+	if (!Resources.GetBuffer(ArgBuffer, Resolved))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "DrawIndexedIndirect referenced a stale buffer handle");
+		return;
+	}
+	const std::uint32_t EffectiveStride = (Stride == 0)
+		? static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand))
+		: Stride;
+	// Vulkan: the stride must be a multiple of 4 and at least the command size, and EVERY entry the
+	// draw may read has to be inside the buffer. A truncated argument list is a device fault, so both
+	// are enforced here (`Offset % 4` too: the indirect offset is a 4-byte-aligned address).
+	const std::uint64_t LastCommandEnd =
+		Offset + static_cast<std::uint64_t>(DrawCount - 1u) * EffectiveStride
+		+ sizeof(FRHIDrawIndexedIndirectCommand);
+	if ((EffectiveStride % 4u) != 0u || EffectiveStride < sizeof(FRHIDrawIndexedIndirectCommand)
+		|| (Offset % 4u) != 0u || LastCommandEnd > Resolved.Size)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DrawIndexedIndirect(Offset={}, DrawCount={}, Stride={}) does not fit the {} byte buffer",
+			Offset, DrawCount, EffectiveStride, Resolved.Size);
+		return;
+	}
+	FlushPendingDescriptors();
+	vkCmdDrawIndexedIndirect(CommandBuffer, Resolved.Buffer, Offset, DrawCount, EffectiveStride);
+}
+
+void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+	FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
+	std::uint32_t Stride)
+{
+	if (!bRecording || MaxDrawCount == 0)
+	{
+		return;
+	}
+	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
+	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
+	{
+		return;
+	}
+	if (!Context.Capabilities().bDrawIndirectCount)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DrawIndexedIndirectCount requires Vulkan 1.2 drawIndirectCount");
+		return;
+	}
+
+	FVulkanBuffer ArgResolved;
+	FVulkanBuffer CountResolved;
+	if (!Resources.GetBuffer(ArgBuffer, ArgResolved)
+		|| !Resources.GetBuffer(CountBuffer, CountResolved))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DrawIndexedIndirectCount referenced a stale buffer handle");
+		return;
+	}
+	const std::uint32_t EffectiveStride = (Stride == 0)
+		? static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand))
+		: Stride;
+	// `MaxDrawCount` is the CEILING the device may read: the whole `MaxDrawCount * Stride` span has to
+	// be in the argument buffer, the count itself is one 4-byte word in the count buffer, and the
+	// stride must be a multiple of 4. The GPU's own count is clamped by the hardware, never by us.
+	const std::uint64_t LastCommandEnd =
+		Offset + static_cast<std::uint64_t>(MaxDrawCount - 1u) * EffectiveStride
+		+ sizeof(FRHIDrawIndexedIndirectCommand);
+	if ((EffectiveStride % 4u) != 0u || EffectiveStride < sizeof(FRHIDrawIndexedIndirectCommand)
+		|| (Offset % 4u) != 0u || (CountOffset % 4u) != 0u
+		|| LastCommandEnd > ArgResolved.Size
+		|| CountOffset + sizeof(std::uint32_t) > CountResolved.Size)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"DrawIndexedIndirectCount(Offset={}, MaxDrawCount={}, Stride={}, CountOffset={}) does not "
+			"fit the {}/{} byte buffers",
+			Offset, MaxDrawCount, EffectiveStride, CountOffset, ArgResolved.Size, CountResolved.Size);
+		return;
+	}
+	FlushPendingDescriptors();
+	vkCmdDrawIndexedIndirectCount(CommandBuffer, ArgResolved.Buffer, Offset, CountResolved.Buffer,
+		CountOffset, MaxDrawCount, EffectiveStride);
 }
 
 // ── Pool manager ───────────────────────────────────────────────────────────────────────────

@@ -46,7 +46,11 @@ struct FVulkanDeviceSupport
 	/// @brief `VkPhysicalDeviceFeatures::shaderStorageImageExtendedFormats` (needed for R16_SFloat /
 	///        R16G16_SFloat / R8_UNorm as `STORAGE_IMAGE`).
 	bool             bExtendedStorageImageFormats = false;
-	std::uint32_t    MaxPushConstantBytes = 128;
+	/// @brief `VkPhysicalDeviceFeatures::multiDrawIndirect` && `drawIndirectFirstInstance`.
+	bool             bMultiDrawIndirect           = false;
+	/// @brief `VkPhysicalDeviceVulkan12Features::drawIndirectCount` (Vulkan 1.2 core).
+	bool             bDrawIndirectCount           = false;
+	std::uint32_t    MaxPushConstantBytes         = 128;
 	std::uint32_t    MaxTextureDimension2D = 4096;
 	std::uint32_t    ApiVersion           = VK_API_VERSION_1_1;
 };

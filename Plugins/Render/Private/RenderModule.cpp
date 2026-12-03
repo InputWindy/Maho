@@ -92,6 +92,8 @@ struct FPipelineCacheEntry
 	std::uint32_t      StorageImageBindingCount  = 0;
 	bool               bAlphaBlend               = false;
 	ERHIBlendModeType  BlendMode                 = ERHIBlendModeType::Opaque;
+	/// @brief Set 1 Bindless participation: it changes the pipeline LAYOUT, so it is part of the identity.
+	bool               bUseBindlessSet1          = false;
 	bool               bDepthBias                = false;
 	float              DepthBiasConstant         = 0.0f;
 	float              DepthBiasSlope            = 0.0f;
@@ -150,6 +152,10 @@ struct FPipelineCacheEntry
 	Mix(Desc.StorageImageBindingCount);
 	Mix(Desc.bAlphaBlend ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Desc.BlendMode));
+	// `bUseBindlessSet1` adds the Set 1 layout to the pipeline layout, so two otherwise identical
+	// descriptors are NOT the same `VkPipeline`: omitting it would hand a plain draw a pipeline whose
+	// layout declares a bindless set it never bound (and vice versa).
+	Mix(Desc.bUseBindlessSet1 ? 1u : 0u);
 	Mix(Desc.bDepthTest ? 1u : 0u);
 	Mix(Desc.bDepthWrite ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Desc.DepthCompareOp));
@@ -170,6 +176,8 @@ struct FComputePipelineCacheEntry
 	std::uint32_t               SampledTextureBindingCount = 0;
 	std::uint32_t               StorageBufferBindingCount  = 0;
 	std::uint32_t               StorageImageBindingCount  = 0;
+	/// @brief Set 1 Bindless participation: it changes the pipeline LAYOUT, so it is part of the identity.
+	bool                        bUseBindlessSet1     = false;
 	FRHIComputePipelineHandle   Handle{};
 };
 
@@ -195,6 +203,8 @@ struct FComputePipelineCacheEntry
 	Mix(Desc.SampledTextureBindingCount);
 	Mix(Desc.StorageBufferBindingCount);
 	Mix(Desc.StorageImageBindingCount);
+	// The Set 1 Bindless table is a pipeline-LAYOUT change, exactly like the four Set 0 counts above.
+	Mix(Desc.bUseBindlessSet1 ? 1u : 0u);
 	return Hash;
 }
 
@@ -1135,6 +1145,7 @@ FRHIPipelineHandle FRenderModule::GetOrCreateGraphicsPipeline(const FRHIGraphics
 			&& Entry.StorageBufferBindingCount == Desc.StorageBufferBindingCount
 			&& Entry.StorageImageBindingCount == Desc.StorageImageBindingCount
 			&& Entry.bAlphaBlend == Desc.bAlphaBlend && Entry.BlendMode == Desc.BlendMode
+			&& Entry.bUseBindlessSet1 == Desc.bUseBindlessSet1
 			&& Entry.bDepthBias == Desc.bDepthBias
 			&& Entry.DepthBiasConstant == Desc.DepthBiasConstant
 			&& Entry.DepthBiasSlope == Desc.DepthBiasSlope && Entry.Handle.IsValid())
@@ -1161,6 +1172,7 @@ FRHIPipelineHandle FRenderModule::GetOrCreateGraphicsPipeline(const FRHIGraphics
 	Entry.StorageImageBindingCount  = Desc.StorageImageBindingCount;
 	Entry.bAlphaBlend               = Desc.bAlphaBlend;
 	Entry.BlendMode                 = Desc.BlendMode;
+	Entry.bUseBindlessSet1          = Desc.bUseBindlessSet1;
 	Entry.bDepthBias                = Desc.bDepthBias;
 	Entry.DepthBiasConstant         = Desc.DepthBiasConstant;
 	Entry.DepthBiasSlope            = Desc.DepthBiasSlope;
@@ -1211,6 +1223,7 @@ FRHIComputePipelineHandle FRenderModule::GetOrCreateComputePipeline(
 			&& Entry.SampledTextureBindingCount == Desc.SampledTextureBindingCount
 			&& Entry.StorageBufferBindingCount == Desc.StorageBufferBindingCount
 			&& Entry.StorageImageBindingCount == Desc.StorageImageBindingCount
+			&& Entry.bUseBindlessSet1 == Desc.bUseBindlessSet1
 			&& Entry.Handle.IsValid())
 		{
 			return Entry.Handle;
@@ -1231,6 +1244,7 @@ FRHIComputePipelineHandle FRenderModule::GetOrCreateComputePipeline(
 	Entry.SampledTextureBindingCount = Desc.SampledTextureBindingCount;
 	Entry.StorageBufferBindingCount  = Desc.StorageBufferBindingCount;
 	Entry.StorageImageBindingCount   = Desc.StorageImageBindingCount;
+	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.Handle                    = Created;
 	ComputePipelineCache.push_back(Entry);
 
@@ -1491,9 +1505,11 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	if (Adv.Frame == 2 || Adv.Frame == 20)
 	{
 		MAHO_LOG_INFO("Render",
-			"flat RDG frame: passes={} transientTextures={} transientCreated={} transientReused={}",
+			"flat RDG frame: passes={} transientTextures={} transientCreated={} transientReused={} "
+			"bufferCreated={} bufferReused={}",
 			Builder.GetPassCount(), Builder.GetTransientTextureCount(),
-			Builder.GetTransientCreateCount(), Builder.GetTransientReuseCount());
+			Builder.GetTransientCreateCount(), Builder.GetTransientReuseCount(),
+			Builder.GetTransientBufferCreateCount(), Builder.GetTransientBufferReuseCount());
 	}
 }
 

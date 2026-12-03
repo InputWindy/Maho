@@ -162,6 +162,10 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	{
 		Flags |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	}
+	if ((Bits & static_cast<std::uint32_t>(ERHIBufferUsage::Indirect)) != 0)
+	{
+		Flags |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	}
 	return Flags;
 }
 
@@ -390,6 +394,12 @@ struct FVulkanBufferStateMapping
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_UNIFORM_READ_BIT;
+		break;
+	case ERHIBufferState::IndirectRead:
+		Mapping.LegacyStage  = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+		Mapping.LegacyAccess = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		Mapping.Stage2       = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+		Mapping.Access2      = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
 		break;
 	}
 	return Mapping;

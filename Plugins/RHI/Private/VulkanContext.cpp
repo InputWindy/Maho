@@ -240,6 +240,8 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	// (R16_SFloat, R16G16_SFloat, R8_UNorm) need this core 1.0 feature, so it is probed here and
 	// requested at `vkCreateDevice` below.
 	Support.bExtendedStorageImageFormats = CoreFeatures.shaderStorageImageExtendedFormats == VK_TRUE;
+	Support.bMultiDrawIndirect = CoreFeatures.multiDrawIndirect == VK_TRUE
+		&& CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
 
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
@@ -260,8 +262,10 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		Support.bBindless = Features12.descriptorIndexing == VK_TRUE
 			&& Features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE
 			&& Features12.runtimeDescriptorArray == VK_TRUE
-			&& Features12.descriptorBindingPartiallyBound == VK_TRUE;
+			&& Features12.descriptorBindingPartiallyBound == VK_TRUE
+			&& Features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
 		Support.bBufferDeviceAddress = Features12.bufferDeviceAddress == VK_TRUE;
+		Support.bDrawIndirectCount   = Features12.drawIndirectCount == VK_TRUE;
 
 		if (bCanQuery13)
 		{
@@ -556,21 +560,32 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	void* FeatureChain = nullptr;
 	if (EffectiveLevel >= ERHIFeatureLevel::Desktop)
 	{
-		// Desktop / HighEnd: the ONLY branch that ever enables 1.3 mechanisms.
+		// Desktop / HighEnd: the ONLY branch that ever enables 1.2/1.3 mechanisms.
 		Features13.dynamicRendering = VK_TRUE;
 		Features13.synchronization2 = VK_TRUE;
 		FeatureChain                = &Features13;
 
+		bool bNeedFeatures12 = false;
+		if (HardwareSupport.bDrawIndirectCount)
+		{
+			Features12.drawIndirectCount = VK_TRUE;
+			bNeedFeatures12              = true;
+		}
 		if (EffectiveLevel == ERHIFeatureLevel::HighEnd
 			&& HardwareSupport.bBindless && HardwareSupport.bBufferDeviceAddress)
 		{
-			Features12.descriptorIndexing                            = VK_TRUE;
-			Features12.shaderSampledImageArrayNonUniformIndexing     = VK_TRUE;
-			Features12.runtimeDescriptorArray                        = VK_TRUE;
-			Features12.descriptorBindingPartiallyBound               = VK_TRUE;
-			Features12.bufferDeviceAddress                           = VK_TRUE;
-			Features12.pNext                                         = &Features13;
-			FeatureChain                                             = &Features12;
+			Features12.descriptorIndexing                                = VK_TRUE;
+			Features12.shaderSampledImageArrayNonUniformIndexing         = VK_TRUE;
+			Features12.runtimeDescriptorArray                            = VK_TRUE;
+			Features12.descriptorBindingPartiallyBound                   = VK_TRUE;
+			Features12.descriptorBindingSampledImageUpdateAfterBind      = VK_TRUE;
+			Features12.bufferDeviceAddress                               = VK_TRUE;
+			bNeedFeatures12                                              = true;
+		}
+		if (bNeedFeatures12)
+		{
+			Features12.pNext = &Features13;
+			FeatureChain     = &Features12;
 		}
 	}
 
@@ -582,14 +597,17 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	CreateInfo.enabledExtensionCount   = static_cast<std::uint32_t>(DeviceExtensions.size());
 	CreateInfo.ppEnabledExtensionNames = DeviceExtensions.empty() ? nullptr : DeviceExtensions.data();
 
-	// Core 1.0 features stay disabled EXCEPT `samplerAnisotropy`: it is not a 1.2/1.3 chained feature, so
-	// the only way to make an anisotropic sampler legal is this list. It is requested only when the probe
-	// proved both the feature and a usable `maxSamplerAnisotropy`, otherwise `vkCreateDevice` would fail
-	// with `VK_ERROR_FEATURE_NOT_PRESENT` on hardware that cannot do it.
+	// Core 1.0 features stay disabled EXCEPT `samplerAnisotropy` / `shaderStorageImageExtendedFormats`
+	// and (on Desktop/HighEnd) `multiDrawIndirect` + `drawIndirectFirstInstance`.
 	VkPhysicalDeviceFeatures CoreFeatures{};
 	CoreFeatures.samplerAnisotropy = HardwareSupport.bSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 	CoreFeatures.shaderStorageImageExtendedFormats =
 		HardwareSupport.bExtendedStorageImageFormats ? VK_TRUE : VK_FALSE;
+	if (EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bMultiDrawIndirect)
+	{
+		CoreFeatures.multiDrawIndirect         = VK_TRUE;
+		CoreFeatures.drawIndirectFirstInstance = VK_TRUE;
+	}
 	CreateInfo.pEnabledFeatures    = &CoreFeatures;
 
 	const VkResult Result = vkCreateDevice(PhysicalDevice, &CreateInfo, nullptr, &Device);
@@ -638,6 +656,9 @@ void FVulkanContext::FillCapabilities(ERHIFeatureLevel EffectiveLevel)
 	Caps.bRayTracing           = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bRayTracing;
 	Caps.bMeshShaders          = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bMeshShaders;
 	Caps.bExtendedStorageImageFormats = HardwareSupport.bExtendedStorageImageFormats;
+	Caps.bMultiDrawIndirect    = EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bMultiDrawIndirect;
+	Caps.bDrawIndirectCount    = EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bDrawIndirectCount;
+	Caps.MaxBindlessTextures   = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes  = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D = HardwareSupport.MaxTextureDimension2D;
 }

@@ -82,6 +82,77 @@ void FRDGBuilder::FPassSetup::WriteTexture(FRDGTextureHandle Handle, ERHITexture
 	AddBarrier(*Resource, Resolved);
 }
 
+// ── Buffer declarations ────────────────────────────────────────────────────────────────────
+
+void FRDGBuilder::FPassSetup::AddBufferBarrier(FRDGSlotBuffer& Resource, ERHIBufferState DesiredState)
+{
+	// A buffer has no layout, so an IDENTICAL read-only state needs no dependency (`ShaderRead ->
+	// ShaderRead`, `IndirectRead -> IndirectRead`). `StorageReadWrite` is the exception: two compute
+	// passes reading/writing the same SSBO (or a `FillBuffer` followed by a storage pass) MUST get an
+	// explicit UAV barrier even when the tracked state does not change, otherwise the second pass can
+	// observe the first one's writes out of order.
+	const bool bSameState = Resource.TrackedState == DesiredState;
+	if (bSameState && DesiredState != ERHIBufferState::StorageReadWrite)
+	{
+		return;
+	}
+
+	if (BufferBarriers.Count >= KMaxRDGBufferBarriersPerPass)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "pass declared more than {} buffer barriers",
+			KMaxRDGBufferBarriersPerPass);
+		return;
+	}
+
+	FRDGBufferBarrier& Barrier = BufferBarriers.Items[BufferBarriers.Count++];
+	Barrier.Buffer   = Resource.RHIHandle;
+	Barrier.OldState = Resource.TrackedState;
+	Barrier.NewState = DesiredState;
+
+	// The state machine advances on the SERIAL setup thread only: execute bodies replay the list.
+	Resource.TrackedState = DesiredState;
+}
+
+void FRDGBuilder::FPassSetup::ReadBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
+{
+	FRDGSlotBuffer* Resource = State.Resolve(Handle);
+	if (Resource == nullptr)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "ReadBuffer got a stale RDG buffer handle ({}/{})", Handle.Index,
+			Handle.Generation);
+		return;
+	}
+
+	// The claim is what makes the host ledger order this pass against every other pass touching the
+	// SAME buffer (the indirect-argument producer/consumer pair in particular).
+	(void)TaskBuilderRef.Read(Resource->LedgerToken);
+
+	if (DesiredState == ERHIBufferState::Undefined)
+	{
+		return; // "I do not care" reads add no dependency
+	}
+	AddBufferBarrier(*Resource, DesiredState);
+}
+
+void FRDGBuilder::FPassSetup::WriteBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
+{
+	FRDGSlotBuffer* Resource = State.Resolve(Handle);
+	if (Resource == nullptr)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "WriteBuffer got a stale RDG buffer handle ({}/{})", Handle.Index,
+			Handle.Generation);
+		return;
+	}
+
+	(void)TaskBuilderRef.Write(Resource->LedgerToken);
+
+	// `Undefined` means "derive it": a written buffer is a UAV unless the caller says otherwise.
+	const ERHIBufferState Resolved = (DesiredState == ERHIBufferState::Undefined)
+		? ERHIBufferState::StorageReadWrite
+		: DesiredState;
+	AddBufferBarrier(*Resource, Resolved);
+}
+
 // ── Lifetime ───────────────────────────────────────────────────────────────────────────────
 
 bool FRDGBuilder::Initialize(IRHI& InRHI, FWorkerPool& InPool, std::size_t FramesInFlight)
@@ -130,6 +201,20 @@ void FRDGBuilder::Shutdown()
 					RHI->DestroyTexture(Resource.RHIHandle);
 				}
 				Resource = FRDGSlotResource{};
+			}
+			// The transient BUFFER pool is the buffer analogue: an imported buffer is only ever a
+			// binding, so it must never be destroyed here. Use the index range (`0 .. KMaxRDGExternalBufferBase-1`)
+			// rather than `bExternal`, because `BeginFrame` clears `bExternal` on every slot while an external
+			// slot's `RHIHandle` may still be populated from an earlier frame.
+			for (std::size_t Index = 0; Index < KMaxRDGBuffersPerSlot; ++Index)
+			{
+				FRDGSlotBuffer& Buffer = State.Buffers[Index];
+				const bool bIsTransient = Index < KMaxRDGExternalBufferBase;
+				if (bIsTransient && Buffer.RHIHandle.IsValid())
+				{
+					RHI->DestroyBuffer(Buffer.RHIHandle);
+				}
+				Buffer = FRDGSlotBuffer{};
 			}
 			State = FRDGSlotState{};
 		}
@@ -202,6 +287,28 @@ void FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 		Resource.bActive      = false;
 		Resource.bPersistent  = false;
 	}
+
+	// Same for the buffer ledger. A transient slot KEEPS its `RHIHandle` (that is what makes the
+	// descriptor match in `CreateTransientBuffer` a zero-allocation reuse); an imported slot keeps only
+	// its descriptor and is re-bound by the next `ImportExternalBuffer`.
+	for (std::size_t Index = 0; Index < KMaxRDGBuffersPerSlot; ++Index)
+	{
+		FRDGSlotBuffer& Buffer = State.Buffers[Index];
+		++Buffer.Generation;
+		if (Buffer.Generation == 0)
+		{
+			Buffer.Generation = 1;
+		}
+		Buffer.TrackedState = ERHIBufferState::Undefined;
+		Buffer.bActive      = false;
+		Buffer.bExternal    = (Index >= KMaxRDGExternalBufferBase);
+		if (Buffer.bExternal)
+		{
+			Buffer.RHIHandle = {};
+		}
+	}
+	State.TransientBufferCount = 0;
+	State.ExternalBufferCount  = 0;
 
 	// Named persistent targets: the descriptor arrives from the owner (a project-side feature). They are
 	// bound LAZILY by `ImportRenderTarget`, so a target nobody imports costs zero bookkeeping this frame.
@@ -390,12 +497,89 @@ ERHIFormat FRDGBuilder::GetTextureFormat(FRDGTextureHandle Handle) const noexcep
 	return (Resource != nullptr) ? Resource->Desc.Format : ERHIFormat::Unknown;
 }
 
+// ── Externally owned buffers ──────────────────────────────────────────────────────────────
+
+FRDGBufferHandle FRDGBuilder::ImportExternalBuffer(std::string_view Name,
+	FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc, ERHIBufferState InitialState)
+{
+	// `Name` only ever feeds the diagnostic lines below, and those compile out in a `Shipping` build
+	// (`MAHO_WITH_LOGGING == 0`), so it is explicitly marked used to stay warning-free in all 5 cells.
+	(void)Name;
+
+	FRDGSlotState& State = Slots[ActiveSlot];
+	if (RHI == nullptr || !State.bActive)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "ImportExternalBuffer('{}') outside an open frame", Name);
+		return {};
+	}
+	if (!Buffer.IsValid())
+	{
+		MAHO_LOG_ERROR("Render.RDG", "ImportExternalBuffer('{}') got an invalid buffer handle", Name);
+		return {};
+	}
+
+	// 1) The SAME buffer imported twice in one frame is the same graph resource: two handles would give
+	//    the ledger two tokens for one buffer and the tracked state would fork.
+	for (std::size_t Index = KMaxRDGExternalBufferBase; Index < KMaxRDGBuffersPerSlot; ++Index)
+	{
+		FRDGSlotBuffer& Entry = State.Buffers[Index];
+		if (Entry.bActive && Entry.RHIHandle == Buffer)
+		{
+			return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Entry.Generation };
+		}
+	}
+
+	// 2) One unused slot of the external region. Nothing is ever destroyed here: the buffer's lifetime
+	//    belongs to the caller, so a slot only holds a binding for the duration of this frame.
+	for (std::size_t Index = KMaxRDGExternalBufferBase; Index < KMaxRDGBuffersPerSlot; ++Index)
+	{
+		FRDGSlotBuffer& Entry = State.Buffers[Index];
+		if (Entry.bActive)
+		{
+			continue;
+		}
+
+		Entry.RHIHandle       = Buffer;
+		Entry.Desc            = Desc;
+		Entry.Desc.DebugName  = {};
+		// Unlike a transient (which the pool re-derives from `Undefined`), an imported buffer arrives in
+		// the state the caller knows about — that is the whole point of asking for `InitialState`.
+		Entry.TrackedState    = InitialState;
+		Entry.bExternal       = true;
+		Entry.bActive         = true;
+		++Entry.Generation;
+		if (Entry.Generation == 0)
+		{
+			Entry.Generation = 1;
+		}
+		++State.ExternalBufferCount;
+		return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Entry.Generation };
+	}
+
+	MAHO_LOG_ERROR("Render.RDG", "external buffer budget exhausted ({} per slot) — '{}' dropped",
+		KMaxRDGExternalBuffersPerSlot, Name);
+	return {};
+}
+
+std::uint64_t FRDGBuilder::GetBufferSize(FRDGBufferHandle Handle) const noexcept
+{
+	const FRDGSlotBuffer* Buffer = Active().Resolve(Handle);
+	return (Buffer != nullptr) ? Buffer->Desc.SizeBytes : 0;
+}
+
 // ── Transient pool ────────────────────────────────────────────────────────────────────────
 
 bool FRDGBuilder::SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
 {
 	return Lhs.Width == Rhs.Width && Lhs.Height == Rhs.Height && Lhs.MipLevels == Rhs.MipLevels
 		&& Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage;
+}
+
+bool FRDGBuilder::SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept
+{
+	// `DebugName` is a caller-owned diagnostic string and never part of the identity, exactly like the
+	// texture descriptor above.
+	return Lhs.SizeBytes == Rhs.SizeBytes && Lhs.Usage == Rhs.Usage && Lhs.Memory == Rhs.Memory;
 }
 
 FRDGTextureHandle FRDGBuilder::CreateTransientTexture(const FRHITextureDesc& Desc)
@@ -465,6 +649,80 @@ FRDGTextureHandle FRDGBuilder::CreateTransientTexture(const FRHITextureDesc& Des
 	return {};
 }
 
+FRDGBufferHandle FRDGBuilder::CreateTransientBuffer(const FRHIBufferDesc& Desc)
+{
+	FRDGSlotState& State = Slots[ActiveSlot];
+	if (RHI == nullptr || !State.bActive)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "CreateTransientBuffer outside an open frame");
+		return {};
+	}
+	if (Desc.SizeBytes == 0)
+	{
+		MAHO_LOG_ERROR("Render.RDG", "CreateTransientBuffer rejected a zero-sized descriptor");
+		return {};
+	}
+
+	FRHIBufferDesc CleanDesc = Desc;
+	CleanDesc.DebugName      = {}; // never keep a caller-owned `string_view` alive past the call
+
+	// 1) Exact descriptor match on a slot already allocated but unused this frame: ZERO vkCreateBuffer.
+	for (std::size_t Index = 0; Index < KMaxRDGExternalBufferBase; ++Index)
+	{
+		FRDGSlotBuffer& Buffer = State.Buffers[Index];
+		if (Buffer.bActive || Buffer.bExternal || !Buffer.RHIHandle.IsValid())
+		{
+			continue;
+		}
+		if (!SameBufferDesc(Buffer.Desc, CleanDesc))
+		{
+			continue;
+		}
+		Buffer.bActive      = true;
+		Buffer.TrackedState = ERHIBufferState::Undefined;
+		++State.TransientBufferCount;
+		++TransientBufferReuses;
+		return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Buffer.Generation };
+	}
+
+	// 2) Free slot: create (an older buffer with a different descriptor goes through the RHI's
+	//    two-cycle deferred destroy, so releasing it here can never free memory a frame in flight uses).
+	for (std::size_t Index = 0; Index < KMaxRDGExternalBufferBase; ++Index)
+	{
+		FRDGSlotBuffer& Buffer = State.Buffers[Index];
+		if (Buffer.bActive || Buffer.bExternal)
+		{
+			continue;
+		}
+		if (Buffer.RHIHandle.IsValid())
+		{
+			RHI->DestroyBuffer(Buffer.RHIHandle);
+			Buffer.RHIHandle = {};
+		}
+
+		Buffer.RHIHandle    = RHI->CreateBuffer(CleanDesc);
+		Buffer.Desc         = CleanDesc;
+		Buffer.TrackedState = ERHIBufferState::Undefined;
+		Buffer.bActive      = Buffer.RHIHandle.IsValid();
+		++Buffer.Generation;
+		if (Buffer.Generation == 0)
+		{
+			Buffer.Generation = 1;
+		}
+		if (!Buffer.bActive)
+		{
+			return {};
+		}
+		++State.TransientBufferCount;
+		++TransientBufferCreates;
+		return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Buffer.Generation };
+	}
+
+	MAHO_LOG_ERROR("Render.RDG", "transient buffer budget exhausted ({} per slot)",
+		KMaxRDGTransientBuffersPerSlot);
+	return {};
+}
+
 // ── Pass submission ───────────────────────────────────────────────────────────────────────
 
 FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
@@ -531,8 +789,10 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 			auto PublishedHandle = TaskBuilder.Write(*OutSlot);
 
 			const FRDGPassBarrierList Barriers = PassSetup.GetBarriers();
+			const FRDGPassBufferBarrierList BufferBarriers = PassSetup.GetBufferBarriers();
 			return FTaskCallable{
 				[StatePtr, OutSlot, PublishedHandle, Slot, Frame, Extent, Rhi, WorkerPool, Barriers,
+					BufferBarriers,
 					bTimestamped, bResetQueries, StartQuery, EndQuery, QueryCapacity,
 					Execute = std::move(Execute)]() mutable
 				{
@@ -569,9 +829,17 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 						const FRDGImageBarrier& Barrier = Barriers.Items[Index];
 						CommandList->TransitionTexture(Barrier.Texture, Barrier.OldState, Barrier.NewState);
 					}
+					// The buffer half of the same contract: an indirect-argument / SSBO dependency is
+					// derived once during setup and replayed here, so a GPU-driven pass never records a
+					// barrier of its own.
+					for (std::uint32_t Index = 0; Index < BufferBarriers.Count; ++Index)
+					{
+						const FRDGBufferBarrier& Barrier = BufferBarriers.Items[Index];
+						CommandList->BufferBarrier(Barrier.Buffer, Barrier.OldState, Barrier.NewState);
+					}
 
 					FRDGPassContext Context{ *CommandList, Extent, Slot, Frame,
-						&FRDGBuilder::ResolveTexture, StatePtr };
+						&FRDGBuilder::ResolveTexture, StatePtr, &FRDGBuilder::ResolveBuffer };
 					Execute(Context);
 
 					// `bottomOfPipe`: the end timestamp is written once everything this pass recorded has
@@ -717,6 +985,12 @@ FRHITextureHandle FRDGBuilder::ResolveActiveTexture(FRDGTextureHandle Handle) co
 	return (Resource != nullptr) ? Resource->RHIHandle : FRHITextureHandle{};
 }
 
+FRHIBufferHandle FRDGBuilder::ResolveActiveBuffer(FRDGBufferHandle Handle) const noexcept
+{
+	const FRDGSlotBuffer* Buffer = Active().Resolve(Handle);
+	return (Buffer != nullptr) ? Buffer->RHIHandle : FRHIBufferHandle{};
+}
+
 FRHITextureHandle FRDGBuilder::ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept
 {
 	const auto* State = static_cast<const FRDGSlotState*>(UserData);
@@ -726,6 +1000,17 @@ FRHITextureHandle FRDGBuilder::ResolveTexture(const void* UserData, FRDGTextureH
 	}
 	const FRDGSlotResource* Resource = State->Resolve(Handle);
 	return (Resource != nullptr) ? Resource->RHIHandle : FRHITextureHandle{};
+}
+
+FRHIBufferHandle FRDGBuilder::ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept
+{
+	const auto* State = static_cast<const FRDGSlotState*>(UserData);
+	if (State == nullptr)
+	{
+		return {};
+	}
+	const FRDGSlotBuffer* Buffer = State->Resolve(Handle);
+	return (Buffer != nullptr) ? Buffer->RHIHandle : FRHIBufferHandle{};
 }
 
 FRDGSlotState& FRDGBuilder::Active()

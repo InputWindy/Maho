@@ -23,10 +23,12 @@
 #include <Runtime/EngineRuntime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <span>
@@ -1480,6 +1482,894 @@ void RunPCGMaterialBakeCheck(Maho::IRHI& RHI, Maho::IRenderService& Render,
 	Checks.Expect(!Bakery->IsInitialized(), "S2.2: PCGMaterial::Shutdown() released the bakery");
 }
 
+// ── GPU-Driven Step 1: RHI indirect / FillBuffer / Set 1 bindless + RDG buffer tracking ─────
+//
+// What this proves on REAL hardware, on the Desktop / HighEnd track:
+//   1. `FillBuffer` writes an indirect DISPATCH argument block three words at a time (so its OFFSET is
+//      honoured), the RDG derives `TransferDst -> IndirectRead` for that buffer on its own, and
+//      `DispatchIndirect` really launches the `{4,1,1}` groups the GPU was handed — 256 exact values;
+//   2. `DrawIndexedIndirect` and `DrawIndexedIndirectCount` draw a real triangle into an offscreen RGBA8
+//      target from a GPU-resident command list, with a `FillBuffer`-prepared `uint32_t == 2` count;
+//   3. the Set 1 Bindless table (`GL_EXT_nonuniform_qualifier` + a runtime `sampler2D[]`) resolves two
+//      PUSHED slot indices to two solid textures, so the readback is exactly red on one half and green
+//      on the other, and an unregistered slot is recycled instead of leaking;
+//   4. `IRDGBuilder::CreateTransientBuffer` hands back the SAME `FRHIBuffer` for the same descriptor on
+//      the next round of a ring slot (zero `vkCreateBuffer` in steady state, zero leak).
+//
+// On the Mobile (Vulkan 1.1) track the SAME calls must be safe no-ops: nothing is written, nothing
+// crashes, and the pipeline/bindless entry points answer `KInvalidBindlessIndex` instead of pretending.
+
+/// @brief The GLSL the GPU-driven check compiles AT RUNTIME through the renderer's shaderc bridge.
+struct FGpuDrivenGlsl
+{
+	/// @brief A fullscreen triangle generated from `gl_VertexIndex` (no vertex buffer is needed).
+	static constexpr std::string_view FullscreenVertex = R"glsl(
+#version 450
+void main()
+{
+	const vec2 Positions[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+	gl_Position = vec4(Positions[gl_VertexIndex], 0.0, 1.0);
+}
+)glsl";
+
+	/// @brief Solid green: the indirect-draw targets only have to prove "the draw landed".
+	static constexpr std::string_view SolidGreenFragment = R"glsl(
+#version 450
+layout(location = 0) out vec4 OutColor;
+void main()
+{
+	OutColor = vec4(0.0, 1.0, 0.0, 1.0);
+}
+)glsl";
+
+	/// @brief 256 invocations' worth of work, dispatched INDIRECTLY (local_size 64 x 4 groups).
+	static constexpr std::string_view IndirectDispatchCompute = R"glsl(
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 12) buffer OutputValues { uint Values[]; } OutputBuffer;
+void main()
+{
+	const uint Index = gl_GlobalInvocationID.x;
+	if (Index < 256u)
+	{
+		OutputBuffer.Values[Index] = Index * 3u + 7u;
+	}
+}
+)glsl";
+
+	/// @brief The Set 1 Bindless consumer: two pushed slot indices, two solid 4x4 textures.
+	static constexpr std::string_view BindlessFragment = R"glsl(
+#version 450
+#extension GL_EXT_nonuniform_qualifier : enable
+layout(set = 1, binding = 0) uniform sampler2D uBindlessTextures[];
+layout(push_constant) uniform BindlessPushConstants { uint RedIndex; uint GreenIndex; } BindlessPush;
+layout(location = 0) out vec4 OutColor;
+void main()
+{
+	const vec4 RedSample   = texture(uBindlessTextures[nonuniformEXT(BindlessPush.RedIndex)], vec2(0.5));
+	const vec4 GreenSample = texture(uBindlessTextures[nonuniformEXT(BindlessPush.GreenIndex)], vec2(0.5));
+	// The left half of the 64x64 target is the RED sample, the right half the GREEN one: an exact
+	// (255,0,0,255) / (0,255,0,255) readback can only happen if BOTH slot indices resolved correctly.
+	OutColor = (gl_FragCoord.x < 32.0) ? RedSample : GreenSample;
+}
+)glsl";
+};
+
+/// @brief Everything the GPU-driven feature touches (owned by the check, NEVER by the feature).
+struct FGpuDrivenResources
+{
+	/// @brief One entry per synthetic frame (the ring is at most `KMaxRDGFrameSlots == 16` deep).
+	static constexpr std::size_t KMaxHistory = 20;
+
+	Maho::FRHIComputePipelineHandle DispatchPipeline{};
+	Maho::FRHIPipelineHandle        DrawPipeline{};
+	Maho::FRHIPipelineHandle        BindlessPipeline{};
+
+	Maho::FRHIBufferHandle IndexBuffer{};
+	Maho::FRHIBufferHandle DrawArgs{};
+	Maho::FRHIBufferHandle DrawCount{};
+
+	Maho::FRHITextureHandle IndirectTarget{};
+	Maho::FRHITextureHandle IndirectCountTarget{};
+	Maho::FRHITextureHandle BindlessTarget{};
+
+	std::uint32_t RedIndex   = Maho::KInvalidBindlessIndex;
+	std::uint32_t GreenIndex = Maho::KInvalidBindlessIndex;
+
+	/// @brief `Caps.bDrawIndirectCount`: without it the count-driven draw is skipped instead of failing.
+	bool          bDrawIndirectCount = false;
+
+	std::uint32_t FramesRun     = 0;
+	std::uint32_t SetupFailures = 0;
+
+	/// @brief The transient buffer the RDG handed this frame, per frame (reuse observable).
+	std::array<Maho::FRHIBufferHandle, KMaxHistory> OutputHistory{};
+	std::array<std::size_t, KMaxHistory>            SlotHistory{};
+};
+
+/// @brief The `Setup`-stage RDG feature the GPU-driven check registers for the length of the test.
+class FGpuDrivenFeature final : public Maho::IRenderFeature
+{
+public:
+	explicit FGpuDrivenFeature(FGpuDrivenResources& InResources) noexcept
+		: Resources(InResources)
+	{
+	}
+
+	[[nodiscard]] std::string_view GetName() const noexcept override
+	{
+		return "GpuDrivenStep1";
+	}
+
+	[[nodiscard]] Maho::ERenderFeatureStage GetStage() const noexcept override
+	{
+		return Maho::ERenderFeatureStage::Setup;
+	}
+
+	bool InitializeResources(Maho::IRenderService&, Maho::IRHI&) override
+	{
+		return true;
+	}
+
+	void ReleaseResources(Maho::IRHI&) override
+	{
+		// The check owns every GPU object, so there is nothing to release here.
+	}
+
+	void SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv) override;
+
+private:
+	FGpuDrivenResources& Resources;
+};
+
+void FGpuDrivenFeature::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
+{
+	// ── Chain 1: FillBuffer -> DispatchIndirect -> SSBO write, every buffer RDG-tracked ───────
+	Maho::FRHIBufferDesc ArgsDesc{};
+	ArgsDesc.SizeBytes = sizeof(Maho::FRHIDispatchIndirectCommand);
+	ArgsDesc.Usage     = Maho::ERHIBufferUsage::Indirect | Maho::ERHIBufferUsage::Storage
+		| Maho::ERHIBufferUsage::TransferDst | Maho::ERHIBufferUsage::TransferSrc;
+	ArgsDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	ArgsDesc.DebugName = "GpuDriven.DispatchArgs";
+
+	Maho::FRHIBufferDesc OutputDesc{};
+	OutputDesc.SizeBytes = 256u * sizeof(std::uint32_t);
+	OutputDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	OutputDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	OutputDesc.DebugName = "GpuDriven.DispatchOutput";
+
+	// `CreateTransientBuffer` (not `ImportExternalBuffer`): these two are the CROSS-FRAME reuse probe,
+	// so the pool must hand the identical `VkBuffer` back on the next round of this ring slot.
+	const Maho::FRDGBufferHandle Args   = RDG.CreateTransientBuffer(ArgsDesc);
+	const Maho::FRDGBufferHandle Output = RDG.CreateTransientBuffer(OutputDesc);
+	if (!Args.IsValid() || !Output.IsValid())
+	{
+		++Resources.SetupFailures;
+		return;
+	}
+
+	(void)RDG.AddPass("GpuDriven.FillDispatchArgs",
+		[Args, Output](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		// The declarations ARE the synchronization: `TransferDst` on both, and the next pass derives
+		// `TransferDst -> IndirectRead` on the argument buffer without a single manual barrier.
+		Builder.WriteBuffer(Args, Maho::ERHIBufferState::TransferDst);
+		Builder.WriteBuffer(Output, Maho::ERHIBufferState::TransferDst);
+		return [Args, Output](const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList& List = Context.CommandList;
+			const Maho::FRHIBufferHandle ArgsHandle   = Context.GetRHIBuffer(Args);
+			const Maho::FRHIBufferHandle OutputHandle = Context.GetRHIBuffer(Output);
+			if (!ArgsHandle.IsValid() || !OutputHandle.IsValid())
+			{
+				return;
+			}
+
+			// `{GroupX, GroupY, GroupZ} = {4, 1, 1}` as THREE 4-byte fills: the distinct values are also
+			// the proof that `FillBuffer` honours its offset (one fill can only ever write one value).
+			List.FillBuffer(ArgsHandle, 0, sizeof(std::uint32_t), 4u);
+			List.FillBuffer(ArgsHandle, sizeof(std::uint32_t), sizeof(std::uint32_t), 1u);
+			List.FillBuffer(ArgsHandle, 2u * sizeof(std::uint32_t), sizeof(std::uint32_t), 1u);
+			// Clear the destination so a dispatch that wrote fewer than 256 values leaves a detectable 0.
+			List.FillBuffer(OutputHandle, 0, 0, 0u);
+		};
+	});
+
+	(void)RDG.AddPass("GpuDriven.DispatchIndirect",
+		[this, Adv, Args, Output](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadBuffer(Args, Maho::ERHIBufferState::IndirectRead);
+		Builder.WriteBuffer(Output, Maho::ERHIBufferState::StorageReadWrite);
+		const std::size_t Slot = Adv.Slot;
+		return [this, Slot, Args, Output](const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList& List = Context.CommandList;
+			const Maho::FRHIBufferHandle ArgsHandle   = Context.GetRHIBuffer(Args);
+			const Maho::FRHIBufferHandle OutputHandle = Context.GetRHIBuffer(Output);
+			if (!ArgsHandle.IsValid() || !OutputHandle.IsValid())
+			{
+				return;
+			}
+
+			List.BindComputePipeline(Resources.DispatchPipeline);
+			List.BindStorageBuffer(0, OutputHandle);
+			List.DispatchIndirect(ArgsHandle, 0);
+
+			// Published for the readback (and the cross-frame reuse assertion) AFTER this frame.
+			if (Resources.FramesRun < FGpuDrivenResources::KMaxHistory)
+			{
+				Resources.OutputHistory[Resources.FramesRun] = OutputHandle;
+				Resources.SlotHistory[Resources.FramesRun]   = Slot;
+			}
+			++Resources.FramesRun;
+		};
+	});
+
+	// ── Chain 2: DrawIndexedIndirect / DrawIndexedIndirectCount into two offscreen targets ────
+	Maho::FRHIBufferDesc DrawArgsDesc{};
+	DrawArgsDesc.SizeBytes = 2u * sizeof(Maho::FRHIDrawIndexedIndirectCommand);
+	DrawArgsDesc.Usage     = Maho::ERHIBufferUsage::Indirect | Maho::ERHIBufferUsage::Storage
+		| Maho::ERHIBufferUsage::TransferDst | Maho::ERHIBufferUsage::TransferSrc;
+	DrawArgsDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	DrawArgsDesc.DebugName = "GpuDriven.DrawArgs";
+
+	Maho::FRHIBufferDesc DrawCountDesc{};
+	DrawCountDesc.SizeBytes = sizeof(std::uint32_t);
+	DrawCountDesc.Usage     = Maho::ERHIBufferUsage::Indirect | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	DrawCountDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	DrawCountDesc.DebugName = "GpuDriven.DrawCount";
+
+	Maho::FRHITextureDesc TargetDesc{};
+	TargetDesc.Width     = 64;
+	TargetDesc.Height    = 64;
+	TargetDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	TargetDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc;
+	TargetDesc.DebugName = "GpuDriven.IndirectTarget";
+
+	const Maho::FRDGBufferHandle DrawArgs = RDG.ImportExternalBuffer("GpuDriven.DrawArgs",
+		Resources.DrawArgs, DrawArgsDesc, Maho::ERHIBufferState::Undefined);
+	const Maho::FRDGBufferHandle DrawCount = RDG.ImportExternalBuffer("GpuDriven.DrawCount",
+		Resources.DrawCount, DrawCountDesc, Maho::ERHIBufferState::Undefined);
+	const Maho::FRDGTextureHandle IndirectTarget = RDG.ImportExternalTexture("GpuDriven.IndirectTarget",
+		Resources.IndirectTarget, TargetDesc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle IndirectCountTarget =
+		RDG.ImportExternalTexture("GpuDriven.IndirectCountTarget", Resources.IndirectCountTarget,
+			TargetDesc, Maho::ERHITextureState::Undefined);
+
+	if (!DrawArgs.IsValid() || !DrawCount.IsValid() || !IndirectTarget.IsValid()
+		|| !IndirectCountTarget.IsValid())
+	{
+		++Resources.SetupFailures;
+		return;
+	}
+
+	(void)RDG.AddPass("GpuDriven.PrepareDrawCount",
+		[DrawCount](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.WriteBuffer(DrawCount, Maho::ERHIBufferState::TransferDst);
+		return [DrawCount](const Maho::FRDGPassContext& Context)
+		{
+			const Maho::FRHIBufferHandle CountHandle = Context.GetRHIBuffer(DrawCount);
+			if (CountHandle.IsValid())
+			{
+				// `uint32_t == 2`: the GPU decides how many of the two recorded commands it draws.
+				Context.CommandList.FillBuffer(CountHandle, 0, sizeof(std::uint32_t), 2u);
+			}
+		};
+	});
+
+	(void)RDG.AddPass("GpuDriven.IndirectDraws",
+		[this, DrawArgs, DrawCount, IndirectTarget,
+			IndirectCountTarget](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadBuffer(DrawArgs, Maho::ERHIBufferState::IndirectRead);
+		Builder.ReadBuffer(DrawCount, Maho::ERHIBufferState::IndirectRead);
+		Builder.WriteTexture(IndirectTarget, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(IndirectCountTarget, Maho::ERHITextureState::ColorAttachment);
+		return [this, DrawArgs, DrawCount, IndirectTarget,
+			IndirectCountTarget](const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList&        List      = Context.CommandList;
+			const Maho::FRHIBufferHandle  ArgsHandle = Context.GetRHIBuffer(DrawArgs);
+			const Maho::FRHIBufferHandle  CountHandle = Context.GetRHIBuffer(DrawCount);
+			const Maho::FRHITextureHandle TargetA    = Context.GetRHITexture(IndirectTarget);
+			const Maho::FRHITextureHandle TargetB    = Context.GetRHITexture(IndirectCountTarget);
+			if (!ArgsHandle.IsValid() || !CountHandle.IsValid() || !TargetA.IsValid()
+				|| !TargetB.IsValid())
+			{
+				return;
+			}
+
+			const Maho::FRHIExtent2D Area{ 64, 64 };
+			const Maho::FRHIClearColor Black{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+			Maho::FRHIRenderingColorAttachment Attachment{};
+			Attachment.LoadOp     = Maho::ERHILoadOp::Clear;
+			Attachment.StoreOp    = Maho::ERHIStoreOp::Store;
+			Attachment.ClearValue = Black;
+
+			Maho::FRHIRenderingInfo Info{};
+			Info.RenderArea = Area;
+			Info.ColorAttachments =
+				std::span<const Maho::FRHIRenderingColorAttachment>(&Attachment, 1);
+
+			// (a) ONE explicitly counted indirect draw (`vkCmdDrawIndexedIndirect`).
+			Attachment.Texture = TargetA;
+			List.BeginRendering(Info);
+			List.BindPipeline(Resources.DrawPipeline);
+			List.BindIndexBuffer(Resources.IndexBuffer, 0, true);
+			List.DrawIndexedIndirect(ArgsHandle, 0, 1);
+			List.EndRendering();
+
+			// (b) The GPU-driven variable count (`vkCmdDrawIndexedIndirectCount`): the count lives in a
+			//     4-byte buffer the PREVIOUS pass filled with `FillBuffer`, so `MaxDrawCount = 2` is the
+			//     ceiling and the buffer says "draw 2".
+			if (Resources.bDrawIndirectCount)
+			{
+				Attachment.Texture = TargetB;
+				List.BeginRendering(Info);
+				List.BindPipeline(Resources.DrawPipeline);
+				List.BindIndexBuffer(Resources.IndexBuffer, 0, true);
+				List.DrawIndexedIndirectCount(ArgsHandle, 0, CountHandle, 0, 2);
+				List.EndRendering();
+			}
+		};
+	});
+
+	// ── Chain 3: the Set 1 Bindless texture table (HighEnd only) ──────────────────────────────
+	if (!Resources.BindlessPipeline.IsValid())
+	{
+		return;
+	}
+
+	Maho::FRHITextureDesc BindlessDesc{};
+	BindlessDesc.Width     = 64;
+	BindlessDesc.Height    = 64;
+	BindlessDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	BindlessDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc;
+	BindlessDesc.DebugName = "GpuDriven.BindlessTarget";
+
+	const Maho::FRDGTextureHandle BindlessTarget = RDG.ImportExternalTexture("GpuDriven.BindlessTarget",
+		Resources.BindlessTarget, BindlessDesc, Maho::ERHITextureState::Undefined);
+	if (!BindlessTarget.IsValid())
+	{
+		++Resources.SetupFailures;
+		return;
+	}
+
+	(void)RDG.AddPass("GpuDriven.BindlessSample",
+		[this, BindlessTarget](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.WriteTexture(BindlessTarget, Maho::ERHITextureState::ColorAttachment);
+		// The two bindless slots and the pipeline are resolved ONCE at setup time, so the execute body
+		// is a pure record with no shared mutable state of its own.
+		const std::uint32_t             RedIndex   = Resources.RedIndex;
+		const std::uint32_t             GreenIndex = Resources.GreenIndex;
+		const Maho::FRHIPipelineHandle  Pipeline   = Resources.BindlessPipeline;
+		return [BindlessTarget, RedIndex, GreenIndex, Pipeline](
+				   const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList&        List   = Context.CommandList;
+			const Maho::FRHITextureHandle Target = Context.GetRHITexture(BindlessTarget);
+			if (!Target.IsValid())
+			{
+				return;
+			}
+
+			Maho::FRHIRenderingColorAttachment Attachment{};
+			Attachment.Texture    = Target;
+			Attachment.LoadOp     = Maho::ERHILoadOp::Clear;
+			Attachment.StoreOp    = Maho::ERHIStoreOp::Store;
+			Attachment.ClearValue = Maho::FRHIClearColor{ 1.0f, 0.0f, 1.0f, 1.0f };
+
+			Maho::FRHIRenderingInfo Info{};
+			Info.RenderArea = Maho::FRHIExtent2D{ 64, 64 };
+			Info.ColorAttachments =
+				std::span<const Maho::FRHIRenderingColorAttachment>(&Attachment, 1);
+
+			const std::uint32_t PushConstants[2] = { RedIndex, GreenIndex };
+
+			List.BeginRendering(Info);
+			List.BindPipeline(Pipeline);
+			List.PushConstants(Pipeline, 0, static_cast<std::uint32_t>(sizeof(PushConstants)),
+				PushConstants);
+			List.Draw(3);
+			List.EndRendering();
+		};
+	});
+}
+
+/// @brief Runs the GPU-Driven Step 1 end-to-end check (see the block comment above `FGpuDrivenGlsl`).
+void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
+	Maho::FTaskSystem& Tasks, FCheckTracker& Checks)
+{
+	const Maho::FRHICapabilities& Caps = RHI.GetCapabilities();
+
+	Maho::FRHIBufferDesc ProbeDesc{};
+	ProbeDesc.SizeBytes = 64;
+	ProbeDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc | Maho::ERHIBufferUsage::Indirect;
+	ProbeDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	ProbeDesc.DebugName = "GpuDriven.Probe";
+	const Maho::FRHIBufferHandle Probe = RHI.CreateBuffer(ProbeDesc);
+	Checks.Expect(Probe.IsValid(), "GPU-Driven: the indirect-capable probe buffer was created");
+
+	const std::vector<std::uint32_t> Sentinel(16, 0xA5A5A5A5u);
+	Checks.Expect(
+		RHI.UploadBuffer(Probe, std::as_bytes(std::span<const std::uint32_t>(Sentinel))),
+		"GPU-Driven: the probe buffer was uploaded");
+
+	// ── Mobile 1.1: every new entry point is a SAFE no-op ───────────────────────────────────
+	if (Caps.FeatureLevel < Maho::ERHIFeatureLevel::Desktop)
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		Checks.Expect(List != nullptr, "GPU-Driven (Mobile): a command list was acquired");
+		if (List != nullptr)
+		{
+			List->Begin();
+			List->BufferBarrier(Probe, Maho::ERHIBufferState::Undefined,
+				Maho::ERHIBufferState::TransferDst);
+			List->FillBuffer(Probe, 0, sizeof(std::uint32_t), 0xDEADBEEFu);
+			List->DispatchIndirect(Probe, 0);
+			List->DrawIndexedIndirect(Probe, 0, 1);
+			List->DrawIndexedIndirectCount(Probe, 0, Probe, 0, 1);
+			List->End();
+
+			const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+			Checks.Expect(RHI.SubmitFrameAndPresent(0,
+							 std::span<const Maho::FRHICommandListHandle>(Handles, 1),
+							 Maho::FRHITextureHandle{}),
+				"GPU-Driven (Mobile): the recording with the native no-op entry points was submitted");
+		}
+		RHI.WaitIdle();
+
+		std::vector<std::uint32_t> Probed(Sentinel.size(), 0u);
+		std::vector<std::byte>     ProbedBytes(Probed.size() * sizeof(std::uint32_t));
+		const bool bProbed = RHI.ReadbackBuffer(Probe, ProbedBytes);
+		if (bProbed)
+		{
+			std::memcpy(Probed.data(), ProbedBytes.data(), ProbedBytes.size());
+		}
+		Checks.Expect(bProbed && Probed == Sentinel,
+			"GPU-Driven (Mobile): FillBuffer / DispatchIndirect / DrawIndexedIndirect* wrote NOTHING "
+			"(safe no-ops)");
+		Checks.Expect(RHI.RegisterBindlessTexture(Maho::FRHITextureHandle{})
+				== Maho::KInvalidBindlessIndex,
+			"GPU-Driven (Mobile): RegisterBindlessTexture answers KInvalidBindlessIndex");
+		Checks.Expect(!RHI.GetCapabilities().bBindless,
+			"GPU-Driven (Mobile): the capability set reports Bindless OFF");
+
+		RHI.DestroyBuffer(Probe);
+		RHI.WaitIdle();
+		return;
+	}
+
+	// ── Desktop / HighEnd: compile the four stages through the renderer's shaderc bridge ────
+	std::vector<std::uint32_t> FullscreenVs;
+	std::vector<std::uint32_t> GreenFs;
+	std::vector<std::uint32_t> DispatchCs;
+	std::vector<std::uint32_t> BindlessFs;
+	Checks.Expect(Render.CompileGlslStageToSpirv(FGpuDrivenGlsl::FullscreenVertex,
+					 Maho::EShaderStageType::Vertex, FullscreenVs),
+		"GPU-Driven: the fullscreen vertex stage compiled to SPIR-V");
+	Checks.Expect(Render.CompileGlslStageToSpirv(FGpuDrivenGlsl::SolidGreenFragment,
+					 Maho::EShaderStageType::Fragment, GreenFs),
+		"GPU-Driven: the solid-green fragment stage compiled to SPIR-V");
+	Checks.Expect(Render.CompileGlslStageToSpirv(FGpuDrivenGlsl::IndirectDispatchCompute,
+					 Maho::EShaderStageType::Compute, DispatchCs),
+		"GPU-Driven: the indirect-dispatch compute stage compiled to SPIR-V");
+	if (FullscreenVs.empty() || GreenFs.empty() || DispatchCs.empty())
+	{
+		RHI.DestroyBuffer(Probe);
+		return;
+	}
+
+	FGpuDrivenResources Resources{};
+	Resources.bDrawIndirectCount = Caps.bDrawIndirectCount;
+
+	Maho::FRHIComputePipelineDesc DispatchDesc{};
+	DispatchDesc.ComputeSpirv             = DispatchCs;
+	DispatchDesc.StorageBufferBindingCount = 1; // Set 0 binding 12
+	DispatchDesc.DebugName                = "GpuDriven.DispatchIndirect";
+	Resources.DispatchPipeline            = RHI.CreateComputePipeline(DispatchDesc);
+	Checks.Expect(Resources.DispatchPipeline.IsValid(),
+		"GPU-Driven: the indirect-dispatch compute pipeline was created");
+
+	Maho::FRHIGraphicsPipelineDesc DrawDesc{};
+	DrawDesc.VertexSpirv                = FullscreenVs;
+	DrawDesc.FragmentSpirv              = GreenFs;
+	DrawDesc.ColorFormat                = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	DrawDesc.DepthFormat                = Maho::ERHIFormat::Unknown; // color-only target
+	DrawDesc.CullMode                   = Maho::ERHICullMode::None;
+	DrawDesc.DebugName                  = "GpuDriven.IndirectDraw";
+	Resources.DrawPipeline              = RHI.CreateGraphicsPipeline(DrawDesc);
+	Checks.Expect(Resources.DrawPipeline.IsValid(),
+		"GPU-Driven: the indirect-draw graphics pipeline was created (no vertex buffer needed)");
+
+	// ── The PSO caches must key `bUseBindlessSet1` (it changes the pipeline LAYOUT) ─────────
+	if (Caps.bBindless)
+	{
+		Checks.Expect(Render.CompileGlslStageToSpirv(FGpuDrivenGlsl::BindlessFragment,
+						 Maho::EShaderStageType::Fragment, BindlessFs),
+			"GPU-Driven: the bindless fragment stage (GL_EXT_nonuniform_qualifier) compiled to SPIR-V");
+
+		Maho::FRHIGraphicsPipelineDesc PlainProbe = DrawDesc;
+		PlainProbe.bUseBindlessSet1               = false;
+		PlainProbe.DebugName                      = "GpuDriven.CacheProbe.Plain";
+		Maho::FRHIGraphicsPipelineDesc BoundProbe = DrawDesc;
+		BoundProbe.bUseBindlessSet1               = true;
+		BoundProbe.DebugName                      = "GpuDriven.CacheProbe.Bindless";
+
+		const std::size_t             GraphicsBefore = Render.GetCachedPipelineCount();
+		const Maho::FRHIPipelineHandle Plain        = Render.GetOrCreateGraphicsPipeline(PlainProbe);
+		const Maho::FRHIPipelineHandle Bound        = Render.GetOrCreateGraphicsPipeline(BoundProbe);
+		Checks.Expect(Plain.IsValid() && Bound.IsValid() && Plain != Bound
+				&& Render.GetCachedPipelineCount() == GraphicsBefore + 2,
+			"GPU-Driven: the graphics PSO cache keys bUseBindlessSet1 (identical descs stay distinct)");
+
+		Maho::FRHIComputePipelineDesc PlainCompute = DispatchDesc;
+		PlainCompute.bUseBindlessSet1              = false;
+		PlainCompute.DebugName                     = "GpuDriven.CacheProbe.PlainCompute";
+		Maho::FRHIComputePipelineDesc BoundCompute = DispatchDesc;
+		BoundCompute.bUseBindlessSet1              = true;
+		BoundCompute.DebugName                     = "GpuDriven.CacheProbe.BoundCompute";
+
+		const std::size_t              ComputeBefore = Render.GetCachedComputePipelineCount();
+		const Maho::FRHIComputePipelineHandle PlainComputeHandle =
+			Render.GetOrCreateComputePipeline(PlainCompute);
+		const Maho::FRHIComputePipelineHandle BoundComputeHandle =
+			Render.GetOrCreateComputePipeline(BoundCompute);
+		Checks.Expect(PlainComputeHandle.IsValid() && BoundComputeHandle.IsValid()
+				&& PlainComputeHandle != BoundComputeHandle
+				&& Render.GetCachedComputePipelineCount() == ComputeBefore + 2,
+			"GPU-Driven: the compute PSO cache keys bUseBindlessSet1 (identical descs stay distinct)");
+	}
+
+	// ── Geometry / GPU-resident draw list / offscreen targets ──────────────────────────────
+	const std::uint32_t Indices[6] = { 0, 1, 2, 0, 1, 2 };
+
+	Maho::FRHIBufferDesc IndexDesc{};
+	IndexDesc.SizeBytes = sizeof(Indices);
+	IndexDesc.Usage     = Maho::ERHIBufferUsage::Index | Maho::ERHIBufferUsage::TransferDst;
+	IndexDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	IndexDesc.DebugName = "GpuDriven.Indices";
+	Resources.IndexBuffer = RHI.CreateBuffer(IndexDesc);
+	Checks.Expect(Resources.IndexBuffer.IsValid()
+			&& RHI.UploadBuffer(Resources.IndexBuffer,
+				std::as_bytes(std::span<const std::uint32_t>(Indices, 6))),
+		"GPU-Driven: the 6-index triangle-pair index buffer was created and uploaded");
+
+	Maho::FRHIDrawIndexedIndirectCommand Commands[2]{};
+	Commands[0].IndexCount    = 3;
+	Commands[0].InstanceCount = 1;
+	Commands[0].FirstIndex    = 0;
+	Commands[1].IndexCount    = 3;
+	Commands[1].InstanceCount = 1;
+	Commands[1].FirstIndex    = 3;
+
+	Maho::FRHIBufferDesc DrawArgsDesc{};
+	DrawArgsDesc.SizeBytes = sizeof(Commands);
+	DrawArgsDesc.Usage     = Maho::ERHIBufferUsage::Indirect | Maho::ERHIBufferUsage::Storage
+		| Maho::ERHIBufferUsage::TransferDst | Maho::ERHIBufferUsage::TransferSrc;
+	DrawArgsDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	DrawArgsDesc.DebugName = "GpuDriven.DrawArgs";
+	Resources.DrawArgs     = RHI.CreateBuffer(DrawArgsDesc);
+	Checks.Expect(Resources.DrawArgs.IsValid()
+			&& RHI.UploadBuffer(Resources.DrawArgs,
+				std::as_bytes(std::span<const Maho::FRHIDrawIndexedIndirectCommand>(Commands, 2))),
+		"GPU-Driven: the two-command indirect draw list was uploaded");
+
+	Maho::FRHIBufferDesc DrawCountDesc{};
+	DrawCountDesc.SizeBytes = sizeof(std::uint32_t);
+	DrawCountDesc.Usage     = Maho::ERHIBufferUsage::Indirect | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	DrawCountDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+	DrawCountDesc.DebugName = "GpuDriven.DrawCount";
+	Resources.DrawCount     = RHI.CreateBuffer(DrawCountDesc);
+	Checks.Expect(Resources.DrawCount.IsValid(),
+		"GPU-Driven: the 4-byte indirect draw-count buffer was created (filled by FillBuffer)");
+
+	Maho::FRHITextureDesc TargetDesc{};
+	TargetDesc.Width     = 64;
+	TargetDesc.Height    = 64;
+	TargetDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	TargetDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc;
+	TargetDesc.DebugName = "GpuDriven.IndirectTarget";
+	Resources.IndirectTarget      = RHI.CreateTexture(TargetDesc);
+	TargetDesc.DebugName          = "GpuDriven.IndirectCountTarget";
+	Resources.IndirectCountTarget = RHI.CreateTexture(TargetDesc);
+	Checks.Expect(Resources.IndirectTarget.IsValid() && Resources.IndirectCountTarget.IsValid(),
+		"GPU-Driven: the two 64x64 offscreen RGBA8 targets were created");
+
+	// ── Set 1 Bindless: two solid 4x4 textures + the `bUseBindlessSet1` pipeline ───────────
+	Maho::FRHITextureHandle RedTexture{};
+	Maho::FRHITextureHandle GreenTexture{};
+	if (Caps.bBindless && !BindlessFs.empty())
+	{
+		Maho::FRHITextureDesc SolidDesc{};
+		SolidDesc.Width     = 4;
+		SolidDesc.Height    = 4;
+		SolidDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		SolidDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+		SolidDesc.DebugName = "GpuDriven.SolidRed";
+		RedTexture          = RHI.CreateTexture(SolidDesc);
+		SolidDesc.DebugName = "GpuDriven.SolidGreen";
+		GreenTexture        = RHI.CreateTexture(SolidDesc);
+
+		std::vector<std::byte> RedPixels(4u * 4u * 4u, std::byte{ 0 });
+		std::vector<std::byte> GreenPixels(4u * 4u * 4u, std::byte{ 0 });
+		for (std::size_t Offset = 0; Offset + 4u <= RedPixels.size(); Offset += 4u)
+		{
+			RedPixels[Offset + 0]   = std::byte{ 0xFF };
+			RedPixels[Offset + 3]   = std::byte{ 0xFF };
+			GreenPixels[Offset + 1] = std::byte{ 0xFF };
+			GreenPixels[Offset + 3] = std::byte{ 0xFF };
+		}
+		Checks.Expect(RedTexture.IsValid() && GreenTexture.IsValid()
+				&& RHI.UploadTexture(RedTexture, RedPixels)
+				&& RHI.UploadTexture(GreenTexture, GreenPixels),
+			"GPU-Driven: the two solid 4x4 bindless source textures were created and uploaded");
+
+		Resources.RedIndex   = RHI.RegisterBindlessTexture(RedTexture, Maho::ERHISamplerType::NearestClamp);
+		Resources.GreenIndex = RHI.RegisterBindlessTexture(GreenTexture, Maho::ERHISamplerType::NearestClamp);
+		Checks.Expect(Resources.RedIndex != Maho::KInvalidBindlessIndex
+				&& Resources.GreenIndex != Maho::KInvalidBindlessIndex
+				&& Resources.RedIndex != Resources.GreenIndex,
+			"GPU-Driven: RegisterBindlessTexture handed out two distinct live Set 1 slots");
+
+		Maho::FRHIGraphicsPipelineDesc BindlessDesc = DrawDesc;
+		BindlessDesc.FragmentSpirv                  = BindlessFs;
+		BindlessDesc.PushConstantBytes              = 2u * sizeof(std::uint32_t);
+		BindlessDesc.bUseBindlessSet1               = true;
+		BindlessDesc.DebugName                      = "GpuDriven.Bindless";
+		Resources.BindlessPipeline = RHI.CreateGraphicsPipeline(BindlessDesc);
+		Checks.Expect(Resources.BindlessPipeline.IsValid(),
+			"GPU-Driven: the Set 1 Bindless graphics pipeline was created");
+
+		TargetDesc.DebugName         = "GpuDriven.BindlessTarget";
+		Resources.BindlessTarget     = RHI.CreateTexture(TargetDesc);
+		Checks.Expect(Resources.BindlessTarget.IsValid(),
+			"GPU-Driven: the 64x64 bindless result target was created");
+	}
+
+	// ── Drive the frames through the REAL RDG (the feature owns the pass chains) ───────────
+	FGpuDrivenFeature Feature(Resources);
+	Checks.Expect(Render.RegisterFeature(&Feature),
+		"GPU-Driven: the Setup-stage RDG feature was registered with the renderer");
+
+	const std::size_t   KFrames = (std::min)(std::size_t{ FGpuDrivenResources::KMaxHistory },
+		Tasks.FramesInFlight() + 1);
+	const std::uint64_t BaseFrame = Tasks.Frame();
+	for (std::size_t Index = 0; Index < KFrames; ++Index)
+	{
+		const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + Index + 1);
+		Render.BuildFrame(Tasks, Adv);
+		Tasks.Wait(Render.GetLastSubmitTaskHandle());
+	}
+	RHI.WaitIdle();
+
+	Checks.Expect(Resources.FramesRun == static_cast<std::uint32_t>(KFrames),
+		"GPU-Driven: every synthetic frame recorded its RDG pass chain");
+	Checks.Expect(Resources.SetupFailures == 0,
+		"GPU-Driven: every RDG buffer / texture declaration succeeded");
+
+	// ── DoD 1: FillBuffer wrote {4,1,1}, DispatchIndirect ran exactly 256 invocations ──────
+	if (Resources.FramesRun > 0)
+	{
+		const Maho::FRHIBufferHandle OutputHandle =
+			Resources.OutputHistory[Resources.FramesRun - 1u];
+		std::vector<std::uint32_t> Values(256, 0u);
+		std::vector<std::byte>     Bytes(Values.size() * sizeof(std::uint32_t));
+		const bool                 bRead =
+			OutputHandle.IsValid() && RHI.ReadbackBuffer(OutputHandle, Bytes);
+		if (bRead)
+		{
+			std::memcpy(Values.data(), Bytes.data(), Bytes.size());
+		}
+		std::uint32_t Mismatches = 0;
+		for (std::size_t Index = 0; Index < Values.size(); ++Index)
+		{
+			if (Values[Index]
+				!= static_cast<std::uint32_t>(Index) * 3u + 7u)
+			{
+				++Mismatches;
+			}
+		}
+		Checks.Expect(bRead && Mismatches == 0,
+			"GPU-Driven: DispatchIndirect wrote all 256 pattern values EXACTLY (FillBuffer -> "
+			"IndirectRead barrier + indirect group counts)");
+	}
+	else
+	{
+		Checks.Expect(false, "GPU-Driven: no RDG frame recorded the indirect-dispatch chain");
+	}
+
+	// ── DoD 4: `CreateTransientBuffer` reused the SAME FRHIBuffer across frames of a slot ──
+	{
+		bool bRepeatedSlot = false;
+		bool bAllReused    = true;
+		for (std::size_t I = 0; I < Resources.FramesRun; ++I)
+		{
+			for (std::size_t J = I + 1; J < Resources.FramesRun; ++J)
+			{
+				if (Resources.SlotHistory[I] != Resources.SlotHistory[J])
+				{
+					continue;
+				}
+				bRepeatedSlot = true;
+				if (!(Resources.OutputHistory[I] == Resources.OutputHistory[J]))
+				{
+					bAllReused = false;
+				}
+			}
+		}
+		Checks.Expect(bRepeatedSlot,
+			"GPU-Driven: the synthetic frames covered a REPEATED ring slot (the reuse probe)");
+		Checks.Expect(bAllReused,
+			"GPU-Driven: CreateTransientBuffer handed back the SAME FRHIBuffer on the next frame of "
+			"the slot (zero vkCreateBuffer, zero leak)");
+	}
+
+	// ── DoD 2: the two indirect draws landed, and the GPU count really was 2 ───────────────
+	{
+		std::uint32_t          Count      = 0;
+		std::vector<std::byte> CountBytes(sizeof(std::uint32_t));
+		const bool             bCountRead = RHI.ReadbackBuffer(Resources.DrawCount, CountBytes);
+		if (bCountRead)
+		{
+			std::memcpy(&Count, CountBytes.data(), sizeof(Count));
+		}
+		Checks.Expect(bCountRead && Count == 2u,
+			"GPU-Driven: FillBuffer left `uint32_t == 2` in the indirect draw-count buffer");
+	}
+
+	const auto LitPixelCount = [&RHI](Maho::FRHITextureHandle Texture) -> std::uint32_t
+	{
+		std::uint32_t          Width  = 0;
+		std::uint32_t          Height = 0;
+		std::vector<std::byte> Rgba;
+		if (!RHI.ReadbackTexture(Texture, Width, Height, Rgba, Maho::ERHITextureState::ColorAttachment))
+		{
+			return 0;
+		}
+		std::uint32_t Lit = 0;
+		for (std::size_t Offset = 0; Offset + 4u <= Rgba.size(); Offset += 4u)
+		{
+			if (Rgba[Offset] != std::byte{ 0 } || Rgba[Offset + 1] != std::byte{ 0 }
+				|| Rgba[Offset + 2] != std::byte{ 0 })
+			{
+				++Lit;
+			}
+		}
+		return Lit;
+	};
+
+	Checks.Expect(LitPixelCount(Resources.IndirectTarget) > (64u * 64u) / 2u,
+		"GPU-Driven: DrawIndexedIndirect drew the triangle into its offscreen target");
+	if (Resources.bDrawIndirectCount)
+	{
+		Checks.Expect(LitPixelCount(Resources.IndirectCountTarget) > (64u * 64u) / 2u,
+			"GPU-Driven: DrawIndexedIndirectCount drew the GPU-counted triangle into its target");
+	}
+
+	// ── DoD 3: the Set 1 bindless table resolved BOTH pushed indices exactly ───────────────
+	if (Resources.BindlessPipeline.IsValid() && Resources.BindlessTarget.IsValid())
+	{
+		std::uint32_t          Width  = 0;
+		std::uint32_t          Height = 0;
+		std::vector<std::byte> Rgba;
+		const bool             bRead = RHI.ReadbackTexture(Resources.BindlessTarget, Width, Height, Rgba,
+			Maho::ERHITextureState::ColorAttachment);
+		Checks.Expect(bRead && Width == 64 && Height == 64 && Rgba.size() == 64u * 64u * 4u,
+			"GPU-Driven: the bindless result was read back as a 64x64 RGBA8 image");
+		if (bRead && Width == 64 && Height == 64 && Rgba.size() >= 64u * 64u * 4u)
+		{
+			std::uint32_t RedMatches   = 0;
+			std::uint32_t GreenMatches = 0;
+			std::uint32_t Others       = 0;
+			for (std::uint32_t Y = 0; Y < Height; ++Y)
+			{
+				for (std::uint32_t X = 0; X < Width; ++X)
+				{
+					const std::size_t Offset = (static_cast<std::size_t>(Y) * Width + X) * 4u;
+					const bool bRedPixel = Rgba[Offset] == std::byte{ 0xFF }
+						&& Rgba[Offset + 1] == std::byte{ 0 } && Rgba[Offset + 2] == std::byte{ 0 };
+					const bool bGreenPixel = Rgba[Offset] == std::byte{ 0 }
+						&& Rgba[Offset + 1] == std::byte{ 0xFF } && Rgba[Offset + 2] == std::byte{ 0 };
+					if (X < 32u)
+					{
+						if (bRedPixel)
+						{
+							++RedMatches;
+						}
+						else
+						{
+							++Others;
+						}
+					}
+					else
+					{
+						if (bGreenPixel)
+						{
+							++GreenMatches;
+						}
+						else
+						{
+							++Others;
+						}
+					}
+				}
+			}
+			Checks.Expect(RedMatches == 32u * 64u && GreenMatches == 32u * 64u && Others == 0,
+				"GPU-Driven: the two pushed bindless indices sampled EXACTLY red / green (Set 1 table "
+				"+ nonuniform indexing work)");
+		}
+
+		// Slot recycling: unregistering frees the index for the NEXT registration.
+		const std::uint32_t FreedRed = Resources.RedIndex;
+		RHI.UnregisterBindlessTexture(FreedRed);
+		const std::uint32_t Recycled =
+			RHI.RegisterBindlessTexture(RedTexture, Maho::ERHISamplerType::NearestClamp);
+		Checks.Expect(Recycled == FreedRed && Recycled != Resources.GreenIndex,
+			"GPU-Driven: UnregisterBindlessTexture recycled the freed Set 1 slot instead of leaking it");
+		RHI.UnregisterBindlessTexture(Recycled);
+		RHI.UnregisterBindlessTexture(Resources.GreenIndex);
+	}
+
+	// ── Teardown ───────────────────────────────────────────────────────────────────────────
+	Checks.Expect(Render.UnregisterFeature(&Feature),
+		"GPU-Driven: the RDG feature was unregistered");
+	if (Resources.DrawPipeline.IsValid())
+	{
+		RHI.DestroyPipeline(Resources.DrawPipeline);
+	}
+	if (Resources.BindlessPipeline.IsValid())
+	{
+		RHI.DestroyPipeline(Resources.BindlessPipeline);
+	}
+	if (Resources.DispatchPipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(Resources.DispatchPipeline);
+	}
+	if (Resources.IndexBuffer.IsValid())
+	{
+		RHI.DestroyBuffer(Resources.IndexBuffer);
+	}
+	if (Resources.DrawArgs.IsValid())
+	{
+		RHI.DestroyBuffer(Resources.DrawArgs);
+	}
+	if (Resources.DrawCount.IsValid())
+	{
+		RHI.DestroyBuffer(Resources.DrawCount);
+	}
+	if (Resources.IndirectTarget.IsValid())
+	{
+		RHI.DestroyTexture(Resources.IndirectTarget);
+	}
+	if (Resources.IndirectCountTarget.IsValid())
+	{
+		RHI.DestroyTexture(Resources.IndirectCountTarget);
+	}
+	if (Resources.BindlessTarget.IsValid())
+	{
+		RHI.DestroyTexture(Resources.BindlessTarget);
+	}
+	if (RedTexture.IsValid())
+	{
+		RHI.DestroyTexture(RedTexture);
+	}
+	if (GreenTexture.IsValid())
+	{
+		RHI.DestroyTexture(GreenTexture);
+	}
+	RHI.DestroyBuffer(Probe);
+	RHI.WaitIdle();
+}
+
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -1742,10 +2632,27 @@ int main(int Argc, char** Argv)
 			"S2.2: IRenderService::Initialize succeeded (the bake needs its RDG + GLSL bridge)");
 		Checks.Expect(Render->IsInitialized(), "S2.2: the renderer reports initialized");
 		RunPCGMaterialBakeCheck(*RHI, *Render, *Tasks, *Clock, BakeResolution, bDumpMaterials, Checks);
+
+		// ── GPU-Driven Step 1: RHI indirect / FillBuffer / Set 1 bindless + RDG buffer tracking ──
+		//
+		// Runs straight after the S2.2 bake, on the SAME renderer / task system, and drives its own
+		// synthetic frames (the RDG needs a real `BuildFrame` to exercise buffer reuse). The frames it
+		// consumes come out of `FTaskSystem`'s monotonic frame counter, so the wall clock is resynced
+		// past them afterwards and the interactive loop below keeps strictly increasing frame numbers.
+		RunGpuDrivenPrimitivesTest(*RHI, *Render, *Tasks, Checks);
+		while (Clock->GetFrameNumber() < Tasks->Frame())
+		{
+			(void)Clock->Tick();
+		}
 	}
 
 	// ── Frame loop ───────────────────────────────────────────────────────────────────────
-	const std::uint64_t MaxFrames = Runtime.GetMaxFrames();
+	// `--frames=N` counts the frames of THIS loop. The two checks above drove a few synthetic frames
+	// through the same monotonic `FTaskSystem` counter (the RDG can only be exercised inside a real
+	// `BuildFrame`), so that consumption is added on top instead of silently shortening the run.
+	const std::uint64_t RequestedFrames = Runtime.GetMaxFrames();
+	const std::uint64_t MaxFrames =
+		(RequestedFrames == 0) ? 0 : RequestedFrames + Clock->GetFrameNumber();
 
 	std::uint64_t FrameCount        = 0;
 	std::uint64_t SubmitFailures    = 0;
