@@ -244,6 +244,26 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ---
 
+## 三·补四、P4.4 五矩阵回归结果（第 33 轮）
+
+| # | 配置 | 构建 | RHIDemo HighEnd | RHIDemo Mobile | MahoSandbox | validation |
+|---|---|---|---|---|---|---|
+| 1 | runtime Debug | ✅ | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail | 0/0 |
+| 2 | runtime Release | ✅ | 303 / 0 fail | 242 / 0 fail | 1954 / 0 fail | 0/0 |
+| 3 | runtime Shipping | ✅ | 302 / 0 fail | 241 / 0 fail | 1953 / 0 fail | 0/0 |
+| 4 | editor Debug | ✅ | — | — | — | 0/0（AgentHost：接管 49 实例，0 fail） |
+| 5 | editor Release | ✅ | — | — | — | 0/0（同上） |
+
+**Shipping 比 Debug/Release 少 1 条断言**（302 vs 303 / 241 vs 242 / 1953 vs 1954）：这是**预期**——
+有一处断言在 `MAHO_SHIPPING` 构建下被编译掉（不是失败）。三个配置的 **failures 全部为 0**，
+说明被跳过的是一条"额外确认"而非"错误检出"。
+
+editor 两档用 `MahoAgentHost` 验证：默认模式 `features=4`（含 GPUDriven）且 `validation 0/0`；
+`MAHO_GPU_DRIVEN=1` 时日志出现 `GPU-Driven took the frame: 49 instances published to the plugin`，
+同样 `validation 0/0`。
+
+唯一非绿项是既有的 `--script: the scripted ECS entity really left its spawn height` flake
+（`scriptMaxDev` 在 0.02–0.15 间随机跨阈值，与 GPU-Driven 无关，Debug/Release 均可能出现）。
 ## 三·补三、P4.1 10⁵ 实例基准结果（第 29 轮）
 
 `RHIDemo --headless --feature-level=highend` 实测（316×316 网格，全部在相机前方）：
