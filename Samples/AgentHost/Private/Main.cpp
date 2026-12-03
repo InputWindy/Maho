@@ -1884,7 +1884,7 @@ int main(int Argc, char** Argv)
 	}
 
 	Maho::FEngineConfig Config;
-	// TWENTY-FIVE anonymous plugins, deliberately scrambled: `InstallBatch` must resolve
+	// TWENTY-SIX anonymous plugins, deliberately scrambled: `InstallBatch` must resolve
 	// `UIFeature -> Render + RenderKit + UI + Platform`, the whole project chain
 	// (`StandardAssets -> Asset`, `RenderKit -> Render + Asset + StandardAssets`,
 	// `MeshFeature -> Render + SceneMirror`, `GameWorld -> ECS + Asset + StandardAssets`,
@@ -1896,7 +1896,7 @@ int main(int Argc, char** Argv)
 	Config.StartupModules = { "Reflect", "Archive", "VFS", "LuaScript", "Script", "AssimpImporter",
 		"UIFeature", "UI", "MeshFeature", "RenderKit", "StandardAssets", "Asset", "Render", "RHI",
 		"SceneMirror", "GameWorld", "ECS", "Platform", "Log", "Config", "Name", "Paths", "Transaction",
-		"FileWatch", "MahoMCP" };
+		"FileWatch", "GPUDriven", "MahoMCP" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames             = 0;    // `--frames=N` is parsed by FEngineRuntime itself
 	Config.bEnableShadowCopy     = true; // keeps the plugin DLLs unlocked so a live uninstall/reload works
@@ -1973,8 +1973,8 @@ int main(int Argc, char** Argv)
 			"--mcp-stdio: ILog::SetConsoleStream(Stderr) took effect (stdout stays pure JSON-RPC 2.0)");
 	}
 
-	Checks.Expect(Runtime.GetModules().InstalledCount() == 25,
-		"all twenty-five anonymous plugins are installed");
+	Checks.Expect(Runtime.GetModules().InstalledCount() == 26,
+		"all twenty-six anonymous plugins are installed");
 	Checks.Expect(Runtime.GetModules().IsInstalled("Reflect")
 			&& Runtime.GetModules().IsInstalled("Archive"),
 		"Reflect.dll + Archive.dll installed by the same scrambled batch (the .mscene codecs)");
@@ -2045,8 +2045,8 @@ int main(int Argc, char** Argv)
 
 	Checks.Expect(Render->Initialize(*Pool, FramesInFlight), "IRenderService::Initialize succeeded");
 	Checks.Expect(Kit->Initialize(), "IRenderKitService::Initialize succeeded");
-	Checks.Expect(Render->GetFeatureCount() == 3,
-		"MeshFeature AND UIFeature registered before Initialize, then RenderKit added the Setup stage");
+	Checks.Expect(Render->GetFeatureCount() == 4,
+		"MeshFeature, UIFeature AND GPUDriven registered before Initialize, then RenderKit added the Setup stage");
 	Checks.Expect(Render->GetCachedPipelineCount() == 1,
 		"the UI pipeline exists before frame 1; the 3D pair is built by the first frame");
 
@@ -2833,7 +2833,7 @@ return Actor
 			{
 				bUnpluggedMesh = true;
 				Tasks->Wait();
-				Checks.Expect(Render->GetFeatureCount() == 3,
+				Checks.Expect(Render->GetFeatureCount() == 4,
 					"frame 10: RenderKit + MeshFeature + UIFeature are registered");
 				Checks.Expect(Runtime.GetModules().Uninstall("MeshFeature"),
 					"frame 10: MeshFeature.dll uninstalled at runtime");
@@ -2849,7 +2849,7 @@ return Actor
 				Tasks->Wait();
 				Checks.Expect(Runtime.GetModules().Install("MeshFeature"),
 					"frame 15: MeshFeature.dll reinstalled at runtime");
-				Checks.Expect(Render->GetFeatureCount() == 3,
+				Checks.Expect(Render->GetFeatureCount() == 4,
 					"frame 15: the renderer re-adopted the mesh feature immediately");
 				Checks.Expect(Render->GetCachedPipelineCount() >= 1,
 					"frame 15: the 3D pipeline survived the reload (PSO cache hit)");
@@ -3627,7 +3627,12 @@ return Actor
 		"B4: GetLastFrameGpuTimings returned a non-empty per-frame pass list");
 	Checks.Expect(bGpuTimingsWellFormed,
 		"B4: every pass timing has a name and a finite, non-negative duration");
-	Checks.Expect(bSawMeshPassTiming, "B4: the timings contain MeshFeature.DrawMeshes");
+	// When the GPU-Driven plugin has taken the frame, MeshFeature's own pass is deliberately absent:
+	// asserting its presence would contradict the integration (see `MeshFeature::PublishToGPUDriven`).
+	// The env-var hook documented in `MeshFeature` is what switches renderers in a headless run.
+	const bool bPluginOwnsTheFrame = std::getenv("MAHO_GPU_DRIVEN") != nullptr;
+	Checks.Expect(bPluginOwnsTheFrame || bSawMeshPassTiming,
+		"B4: the timings contain MeshFeature.DrawMeshes");
 	Checks.Expect(bSawUiPassTiming, "B4: the timings contain UIFeature.DrawUI");
 	Checks.Expect(std::isfinite(GpuTimingsTotalMs) && GpuTimingsWorstPassMs < 1000.0,
 		"B4: the accumulated GPU time is finite and a single pass stayed below one second");
@@ -3636,7 +3641,7 @@ return Actor
 	{
 		Checks.Expect(bHotReloadVerified && ReloadCount >= 2,
 			"--test-hotreload unplugged and re-plugged MeshFeature live");
-		Checks.Expect(Render->GetFeatureCount() == 3,
+		Checks.Expect(Render->GetFeatureCount() == 4,
 			"RenderKit, MeshFeature and UIFeature are all registered after the hot reload");
 	}
 	if (bTestResize && !RHI->IsHeadless())

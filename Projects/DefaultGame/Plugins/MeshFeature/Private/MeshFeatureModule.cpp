@@ -23,7 +23,10 @@
 #include <Math/IMath.h>
 #include <RHI/IRHI.h>
 #include <Config/IConfig.h>
+
+#include <cstdlib>
 #include <GPUDriven/IGPUDriven.h>
+#include <Log/ILog.h>
 #include <Render/IRender.h>
 #include <RenderKit/IRenderKit.h>
 #include <SceneMirror/ISceneMirror.h>
@@ -205,7 +208,13 @@ public:
 		const Maho::FRHIExtent2D& TargetExtent)
 	{
 		Maho::IGPUDrivenService* Driven = Maho::GetGPUDriven();
-		if (Driven == nullptr || !Driven->IsInitialized())
+		if (Driven == nullptr)
+		{
+			return false;
+		}
+		// The plugin has no device until a consumer initializes it: the PROJECT owns the capacity decision
+		// (it knows its scene), so the first published frame is what brings the pipeline up.
+		if (!Driven->IsInitialized() && !Driven->Initialize(131072u, 512u))
 		{
 			return false;
 		}
@@ -271,6 +280,12 @@ public:
 		View.ColorTargetName = Maho::KRTScene3DColor;
 		View.DepthTargetName = Maho::KRTScene3DDepth;
 		Driven->SetView(View);
+		if (!bPublishedOnce)
+		{
+			bPublishedOnce = true;
+			MAHO_LOG_WARN("MeshFeature",
+				"GPU-Driven took the frame: {} instances published to the plugin", Instances.size());
+		}
 		(void)RenderService;
 		return true;
 	}
@@ -305,6 +320,9 @@ private:
 	/// @brief P4.3: the builtin cube in the GPUDriven pool, and whether it is registered yet.
 	std::uint32_t                             CubeMeshId      = Maho::KGPUDrivenInvalidMeshId;
 	bool                                      bCubeRegistered = false;
+	/// @brief One-shot: the first published frame logs the hand-off, so a headless run can prove it.
+	bool                                      bPublishedOnce = false;
+	bool                                      bCvarProbeLogged = false;
 };
 
 bool FMeshFeatureModule::Startup(Maho::FModuleContext& Context)
@@ -558,21 +576,42 @@ void FMeshFeatureModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 	// camera, one line of state. Default OFF so a project never changes behaviour by merely linking the
 	// plugin -- that is what makes the switch safe to ship.
 	Maho::ICVarRegistry* CVars = Maho::GetCVarRegistry();
+	if (!bCvarProbeLogged)
+	{
+		bCvarProbeLogged = true;
+		MAHO_LOG_WARN("MeshFeature", "GPUDriven switch probe: cvarRegistry={} plugin={}",
+			CVars != nullptr, Maho::GetGPUDriven() != nullptr);
+	}
 	if (CVars != nullptr)
 	{
+		if (CVars->Find("r.GPUDriven.Instances") == nullptr)
+		{
+			(void)CVars->RegisterBool("r.GPUDriven.Instances", false,
+				"Render static meshes through the GPU-Driven plugin instead of MeshFeature");
+		}
 		if (Maho::IConsoleVariable* Var = CVars->Find("r.GPUDriven.Instances"))
 		{
-			if (Var->GetBool())
+			// `MAHO_GPU_DRIVEN=1` is the headless test hook: a CI run can switch renderers without editing
+			// the project ini, and the CVar stays the shipping switch.
+			const bool bRequested = Var->GetBool() || (std::getenv("MAHO_GPU_DRIVEN") != nullptr);
+			if (bRequested)
 			{
+				bool bHandedOff = false;
 				if (Maho::ISceneMirror* LocalMirror = Maho::GetSceneMirror())
 				{
 					if (const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
 							LocalMirror->AcquireLatestSnapshot())
 					{
-						(void)PublishToGPUDriven(*Snapshot, *Render, RDG.GetTextureExtent(RDG.ImportRenderTarget(Maho::KRTScene3DColor)));
+						bHandedOff = PublishToGPUDriven(*Snapshot, *Render,
+							RDG.GetTextureExtent(RDG.ImportRenderTarget(Maho::KRTScene3DColor)));
 					}
 				}
-				return; // the plugin renders the frame; drawing twice would double the geometry
+				// Only skip our own draw when the plugin REALLY took the frame: returning unconditionally
+				// would leave the target empty whenever the plugin is missing or not initialized.
+				if (bHandedOff)
+				{
+					return;
+				}
 			}
 		}
 	}
