@@ -22,6 +22,8 @@
 #include <Log/ILog.h>
 #include <Math/IMath.h>
 #include <RHI/IRHI.h>
+#include <Config/IConfig.h>
+#include <GPUDriven/IGPUDriven.h>
 #include <Render/IRender.h>
 #include <RenderKit/IRenderKit.h>
 #include <SceneMirror/ISceneMirror.h>
@@ -194,6 +196,85 @@ public:
 
 	bool InitializeResources(Maho::IRenderService& InRender, Maho::IRHI& InRHI) override;
 	void ReleaseResources(Maho::IRHI& InRHI) override;
+	/// @brief P4.3: publish the mirrored primitives to `GPUDriven` and let the plugin render them.
+	///
+	/// The plugin owns the resident scene, the cull and the multi-draw; this project only supplies the
+	/// per-frame instance list and the render targets. Returns `true` when the plugin handled the frame,
+	/// in which case the feature's own draw is skipped (one renderer, not two).
+	bool PublishToGPUDriven(const Maho::FRenderSceneSnapshot& Snapshot, Maho::IRenderService& RenderService,
+		const Maho::FRHIExtent2D& TargetExtent)
+	{
+		Maho::IGPUDrivenService* Driven = Maho::GetGPUDriven();
+		if (Driven == nullptr || !Driven->IsInitialized())
+		{
+			return false;
+		}
+
+		// The builtin cube is registered once: the plugin keeps its own quantized pool, so a scene of N
+		// cubes costs ONE pool upload and N x 112 B of instance data.
+		if (!bCubeRegistered)
+		{
+			static const Maho::FVec3 CubePositions[8] = {
+				{ -0.5f, -0.5f, -0.5f }, { 0.5f, -0.5f, -0.5f }, { 0.5f, 0.5f, -0.5f }, { -0.5f, 0.5f, -0.5f },
+				{ -0.5f, -0.5f, 0.5f }, { 0.5f, -0.5f, 0.5f }, { 0.5f, 0.5f, 0.5f }, { -0.5f, 0.5f, 0.5f } };
+			static const Maho::FVec3 CubeNormals[8] = {
+				{ 0.0f, 0.0f, -1.0f }, { 0.0f, 0.0f, -1.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f },
+				{ -1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f } };
+			static const Maho::FVec2 CubeUVs[8] = {
+				{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f },
+				{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+			static const std::uint32_t CubeIndices[36] = {
+				0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1,
+				3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7, 4, 1, 5, 6, 1, 6, 2 };
+
+			Maho::FGPUDrivenMeshDesc MeshDesc{};
+			MeshDesc.Positions = std::span<const Maho::FVec3>(CubePositions, 8);
+			MeshDesc.Normals   = std::span<const Maho::FVec3>(CubeNormals, 8);
+			MeshDesc.UV0       = std::span<const Maho::FVec2>(CubeUVs, 8);
+			MeshDesc.Indices   = std::span<const std::uint32_t>(CubeIndices, 36);
+			MeshDesc.DebugName = "BuiltinCube";
+			CubeMeshId         = Driven->RegisterMesh(MeshDesc);
+			if (CubeMeshId == Maho::KGPUDrivenInvalidMeshId)
+			{
+				return false;
+			}
+			bCubeRegistered = true;
+		}
+
+		std::vector<Maho::FGPUDrivenInstanceDesc> Instances;
+		Instances.reserve(Snapshot.Primitives.size());
+		for (const Maho::FRenderPrimitive& Primitive : Snapshot.Primitives)
+		{
+			Maho::FGPUDrivenInstanceDesc Instance{};
+			Instance.MeshId       = CubeMeshId;
+			Instance.Model        = Primitive.ObjectMatrix;
+			Instance.Tint         = Primitive.BaseColor;
+			Instance.BoundsCenter = Maho::FVec3{ Primitive.ObjectMatrix.At(3, 0),
+				Primitive.ObjectMatrix.At(3, 1), Primitive.ObjectMatrix.At(3, 2) };
+			Instance.BoundsRadius = 0.87f; // the cube's half-diagonal: a unit cube's bound
+			Instance.Bucket       = 0;
+			Instance.UserData     = Primitive.EntityIndex;
+			Instances.push_back(Instance);
+		}
+		Driven->SetInstances(Instances);
+
+		// The plugin draws into the SAME targets the feature would have used, so a project swaps renderers
+		// by flipping one CVar instead of rewiring its frame graph.
+		// The plugin takes a flat view description (its cull shader reads the planes, the draw shader the
+		// view-projection), so the project supplies both instead of handing over a camera object.
+		const float Aspect = (TargetExtent.Height == 0u) ? 1.0f
+			: static_cast<float>(TargetExtent.Width) / static_cast<float>(TargetExtent.Height);
+		Maho::FGPUDrivenViewDesc View{};
+		View.ViewProj = Maho::FMat4::Perspective(Snapshot.Camera.FovYRadians, Aspect,
+			Snapshot.Camera.NearZ, Snapshot.Camera.FarZ) * Snapshot.Camera.ViewMatrix;
+		View.CameraPos       = Snapshot.Camera.Position;
+		View.ColorTargetName = Maho::KRTScene3DColor;
+		View.DepthTargetName = Maho::KRTScene3DDepth;
+		Driven->SetView(View);
+		(void)RenderService;
+		return true;
+	}
+
 	void SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv) override;
 
 private:
@@ -221,6 +302,9 @@ private:
 	std::array<Maho::FRHIBufferHandle, KMaxFeatureSlots> SceneUniformBuffers{};
 	std::size_t                               SlotCount = 0;
 	bool                                      bResourcesReady = false;
+	/// @brief P4.3: the builtin cube in the GPUDriven pool, and whether it is registered yet.
+	std::uint32_t                             CubeMeshId      = Maho::KGPUDrivenInvalidMeshId;
+	bool                                      bCubeRegistered = false;
 };
 
 bool FMeshFeatureModule::Startup(Maho::FModuleContext& Context)
@@ -466,6 +550,31 @@ void FMeshFeatureModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 	if (!bResourcesReady || Render == nullptr)
 	{
 		return;
+	}
+
+	// ---- P4.3: opt-in GPU-Driven rendering ------------------------------------------------
+	//
+	// `r.GPUDriven.Instances` (default 0) swaps the static-mesh renderer for the plugin: same targets, same
+	// camera, one line of state. Default OFF so a project never changes behaviour by merely linking the
+	// plugin -- that is what makes the switch safe to ship.
+	Maho::ICVarRegistry* CVars = Maho::GetCVarRegistry();
+	if (CVars != nullptr)
+	{
+		if (Maho::IConsoleVariable* Var = CVars->Find("r.GPUDriven.Instances"))
+		{
+			if (Var->GetBool())
+			{
+				if (Maho::ISceneMirror* LocalMirror = Maho::GetSceneMirror())
+				{
+					if (const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
+							LocalMirror->AcquireLatestSnapshot())
+					{
+						(void)PublishToGPUDriven(*Snapshot, *Render, RDG.GetTextureExtent(RDG.ImportRenderTarget(Maho::KRTScene3DColor)));
+					}
+				}
+				return; // the plugin renders the frame; drawing twice would double the geometry
+			}
+		}
 	}
 
 	// The first frame after `RenderKit::Initialize`: the factory / geometry exist now, so the deferred

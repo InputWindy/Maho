@@ -11,7 +11,9 @@ maho_add_plugin(
 	SOURCES
 		Private/MeshFeatureModule.cpp
 	PRIVATE_DEPS
-		Render.Interfaces
+		Config.Interfaces
+	GPUDriven.Interfaces
+	Render.Interfaces
 		RenderKit.Interfaces
 		SceneMirror.Interfaces
 		RHI.Interfaces
