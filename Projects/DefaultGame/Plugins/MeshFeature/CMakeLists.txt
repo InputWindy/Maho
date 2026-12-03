@@ -12,8 +12,11 @@ maho_add_plugin(
 		Private/MeshFeatureModule.cpp
 	PRIVATE_DEPS
 		Config.Interfaces
-	GPUDriven.Interfaces
-	Render.Interfaces
+		GPUDriven.Interfaces
+		# The pure-CPU Cluster-LOD container (`FNanoMeshAsset`) this feature registers with the plugin.
+		# Header-only: an include path and NO import, so `NanoMesh.dll` stays out of the PE import table.
+		NanoMesh.Interfaces
+		Render.Interfaces
 		RenderKit.Interfaces
 		SceneMirror.Interfaces
 		RHI.Interfaces

@@ -22,10 +22,6 @@
 add_subdirectory(Common)
 add_subdirectory(Platform)
 add_subdirectory(Math)
-# `NanoMesh` is the pure-CPU Cluster-LOD DAG builder: it needs only `Math` (its Public header's value
-# vectors) and `Log.Interfaces` (Private sources), so it is configured right after `Math` -- before
-# every consumer of `NanoMesh.Interfaces` -- and it names no RHI / Render / platform target at all.
-add_subdirectory(NanoMesh)
 # `Physics` needs only `Math` (its Public header's value vectors) and `Log.Interfaces` (Private sources),
 # so it is configured right after `Math` and before every consumer of `Physics.Interfaces`.
 add_subdirectory(Physics)
@@ -34,6 +30,13 @@ add_subdirectory(RHI)
 # `Asset` is format-free and links NO Math: it is configured before `Render`, whose `.Interfaces`
 # target is then a pure include path as well.
 add_subdirectory(Asset)
+# `NanoMesh` is the pure-CPU Cluster-LOD DAG builder. Its `Public/NanoMesh/INanoMesh.h` needs only
+# `Math`, but its `.masset` persistence header (`Public/NanoMesh/NanoMeshCodec.h`) names the header-only
+# `Asset.Interfaces` target in its PRIVATE_DEPS -- so it is configured AFTER `Asset` and BEFORE
+# `GPUDriven` (the first consumer of `NanoMesh.Interfaces`). That ordering is a `target_link_libraries`
+# forward-reference requirement only: `NanoMesh.dll` still names no RHI / Render / platform / Asset
+# `.lib`, and `Asset` is probed at run time through `GetAssetService()`.
+add_subdirectory(NanoMesh)
 add_subdirectory(Render)
 # `GPUDriven` builds on the indirect / bindless primitives Step 1 added to `RHI` and on the RDG buffer
 # tracking in `Render`, so it is configured only after both header-only interface targets exist. It is a

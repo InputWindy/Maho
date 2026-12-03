@@ -332,6 +332,17 @@ struct FGPUDrivenViewDesc
 	/// same `FMeshGeometry` can be drawn as `Default` by the opaque pass and as `PositionOnly` by a depth
 	/// prepass without paying for the three streams it never reads".
 	bool bDepthOnly = false;
+
+	/// @brief Whether Phase 1 clears Color/Depth before drawing (`true` by default for standalone tests;
+	///        set `false` when an upstream Setup pass such as `RenderKit.SceneClearPass` already cleared
+	///        the targets with the project's backdrop colour).
+	///
+	/// `true` is the safe standalone default: a process that installs only `GPUDriven` gets a defined
+	/// image instead of whatever the swapchain happened to contain. A game pipeline clears ONCE in its
+	/// own `Setup` stage (the window backplate) and then asks every 3D view to `Load`, so the deep
+	/// blue-grey backdrop survives the geometry pass -- which is what makes "the frame is the backdrop
+	/// plus the scene" observable from a captured image.
+	bool bClearTargets = true;
 };
 
 /// @brief One in-place instance update: the slot to overwrite plus the new value.

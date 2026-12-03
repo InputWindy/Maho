@@ -23,10 +23,15 @@
 
 #include <Asset/IAsset.h>
 #include <Math/IMath.h>
+// The pure-CPU Cluster-LOD container this kit hands downstream. `NanoMesh.Interfaces` is a HEADER-ONLY
+// include path (it names `Math` and the standard library only), so this kit keeps its
+// `MahoCore.dll + CRT + KERNEL32.dll` import table even while it speaks `FNanoMeshAsset`.
+#include <NanoMesh/INanoMesh.h>
 #include <Render/IRender.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -95,6 +100,20 @@ public:
 	/// @brief The GPU mirror of a static-mesh asset, uploading it on first use.
 	/// @return A `MeshId` past the built-ins, or `KInvalidMeshId` when the asset is not `Ready`.
 	[[nodiscard]] virtual std::uint32_t ResolveMeshAsset(FAssetHandle Handle) = 0;
+
+	/// @brief Returns the pure-CPU NanoMesh Cluster-LOD asset built for `MeshId`
+	///        (built-ins 0=Cube / 1=Plane / 2=Sphere and every resolved `FStaticMeshAsset`),
+	///        or `nullptr` when `NanoMesh.dll` is not installed or `MeshId` is unknown.
+	///
+	/// The asset is the SAME geometry the GPU mesh mirror draws -- positions / normals / uv0 plus the
+	/// `Tangent` stream the generators / the importer produced -- cooked into a multi-level cluster DAG.
+	/// It is built ONCE per `MeshId` (at upload time, while the CPU streams still exist) and cached, so a
+	/// downstream `IGPUDrivenService::RegisterNanoMesh` is a pure pointer copy.
+	///
+	/// Ownership: the kit owns the storage; the returned `shared_ptr` keeps it alive even across a hot
+	/// reload of the recording feature, and the entry is dropped by `ReleaseAssetMirror` / `Shutdown`.
+	[[nodiscard]] virtual std::shared_ptr<const FNanoMeshAsset> GetMeshNanoAsset(
+		std::uint32_t MeshId) const noexcept = 0;
 
 	/// @brief Destroys the GPU texture mirror of `Handle` and forgets both cache entries.
 	virtual void ReleaseAssetMirror(FAssetHandle Handle) = 0;

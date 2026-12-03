@@ -10,12 +10,21 @@
 # header-only `Log.Interfaces` (the log macros resolve through the service registry, so they cost zero
 # link dependency).
 #
+# `.masset` persistence (Task 1): `Public/NanoMesh/NanoMeshCodec.h` specializes `TAssetCodec<
+# FNanoMeshAsset>`, so it needs the header-only `Asset.Interfaces` include path. That dependency is
+# PRIVATE on purpose -- `INanoMesh.h` stays a pure `Math` + `Core` contract, and `NanoMesh.Interfaces`
+# therefore does NOT drag `Asset` into every caller that only wants to build a DAG. `Asset.Interfaces`
+# is include-paths only, so no `Asset.lib` appears in this DLL's import table, and the runtime Hub is
+# probed through `GetAssetService()` (never a module dependency): `NanoMesh` installs and runs in a
+# process that has no `Asset` at all.
+#
 # `Engine/` is untouched by this slice: everything lives behind the pure `INanoMesh.h` value ABI.
 maho_add_plugin(
 	NAME NanoMesh
 	TYPE Runtime
 	HEADERS
 		Public/NanoMesh/INanoMesh.h
+		Public/NanoMesh/NanoMeshCodec.h
 		Private/NanoMeshBuilder.h
 	SOURCES
 		Private/NanoMeshModule.cpp
@@ -23,4 +32,5 @@ maho_add_plugin(
 		Math
 	PRIVATE_DEPS
 		Log.Interfaces
+		Asset.Interfaces
 )

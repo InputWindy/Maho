@@ -49,8 +49,14 @@
 #include <Components/StandardComponents.h>
 #include <Config/IConfig.h>
 #include <Core/MahoCore.h>
+// The default 3D pipeline: `GPUDriven` owns the cull + multi-draw, `NanoMesh` cooks the Cluster-LOD
+// assets. Both are HEADER-ONLY interface targets here -- the services are resolved through
+// `Maho::GetGPUDriven()` / `Maho::GetNanoMesh()` at run time, never through a `.lib`.
+#include <GPUDriven/IGPUDriven.h>
+#include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
 #include <Math/IMath.h>
+#include <NanoMesh/INanoMesh.h>
 #include <Paths/IPaths.h>
 #include <Platform/IPlatform.h>
 #include <RHI/IRHI.h>
@@ -395,7 +401,11 @@ struct FFrameOrderResult
 [[nodiscard]] FFrameOrderResult AnalyzeFrameOrder(const std::vector<FTraceSpan>& Spans,
 	std::string_view UiPassName)
 {
-	constexpr std::string_view KMeshPassName    = "MeshFeature.DrawMeshes";
+	// The 3D pass has TWO legal identities, and which one runs is a property of the pipeline the project
+	// configured: `GPUDriven.Draw.0` when the NanoMesh + multi-draw path owns the frame (the default), and
+	// `MeshFeature.DrawMeshes` on the classic per-object fallback. Asserting either one alone would make
+	// this demo fail for a legitimate configuration, so both are accepted and the ORDER is what is tested.
+	constexpr std::string_view K3DPassNames[] = { "GPUDriven.Draw.0", "MeshFeature.DrawMeshes" };
 	constexpr std::string_view KFrameMarkerName = "Render.SceneClearPass";
 
 	std::vector<const FTraceSpan*> Sorted;
@@ -444,7 +454,16 @@ struct FFrameOrderResult
 		{
 			continue;
 		}
-		if (Span->Name == KMeshPassName && MeshStart < 0)
+		bool bIs3DPass = false;
+		for (const std::string_view Candidate : K3DPassNames)
+		{
+			if (Span->Name == Candidate)
+			{
+				bIs3DPass = true;
+				break;
+			}
+		}
+		if (bIs3DPass && MeshStart < 0)
 		{
 			MeshStart = Span->StartUs;
 		}
@@ -455,6 +474,28 @@ struct FFrameOrderResult
 	}
 	FlushFrame();
 	return Result;
+}
+
+/// @brief `true` when this run is expected to use the `NanoMesh + GPUDriven` pipeline (the default).
+///
+/// Mirrors `MeshFeature`'s own precedence — `MAHO_GPU_DRIVEN` first (`0` selects the classic path), then
+/// the `r.GPUDriven.Instances` CVar (default `true`) — so the demo's assertions can verify WHICHEVER
+/// renderer the operator asked for instead of hard-coding one and turning the A/B switch into a failure.
+[[nodiscard]] bool ExpectGPUDrivenPipeline()
+{
+	char*  Value  = nullptr;
+	size_t Length = 0;
+	if (_dupenv_s(&Value, &Length, "MAHO_GPU_DRIVEN") == 0 && Value != nullptr)
+	{
+		const bool bDisabled = (Value[0] == '0' && Value[1] == '\0');
+		free(Value);
+		return !bDisabled;
+	}
+
+	const Maho::ICVarRegistry*    CVars = Maho::GetCVarRegistry();
+	const Maho::IConsoleVariable* Var =
+		(CVars != nullptr) ? CVars->Find("r.GPUDriven.Instances") : nullptr;
+	return (Var == nullptr) || Var->GetBool();
 }
 
 /// @brief HSV -> linear RGB, used to give every object its own rainbow colour.
@@ -580,11 +621,12 @@ int main(int Argc, char** Argv)
 	const Maho::ERHIFeatureLevel RequestedLevel = ParseFeatureLevel(FeatureText);
 
 	Maho::FEngineConfig Config;
-	// Deliberately scrambled install order of TWENTY-ONE anonymous plugins: `FModuleManager::InstallBatch`
+	// Deliberately scrambled install order of TWENTY-THREE anonymous plugins: `FModuleManager::InstallBatch`
 	// must topologically sort it (`Asset` -> `Render` -> `RHI` -> `Platform` / `Log` / `Config` / `Name` /
 	// `Paths`, `StandardAssets` -> `Asset`, `RenderKit` -> `Render` + `Asset` + `StandardAssets`,
 	// `MeshFeature` -> `Render` + `SceneMirror`, `GameWorld` -> `ECS` + `Asset` + `StandardAssets`,
-	// `SceneMirror` -> `GameWorld`, `UIFeature` -> `Render` + `UI` + `Platform` + `RHI` + `Log`, the
+	// `SceneMirror` -> `GameWorld`, `UIFeature` -> `Render` + `UI` + `Platform` + `RHI` + `Log`,
+	// `GPUDriven` -> `Render` + `RHI`, `NanoMesh` -> (pure CPU: nothing), the
 	// B2 pair `Archive` -> `Reflect` -> `Log`, and the B5 pair `Transaction` / `FileWatch` -> `Log`).
 	// `VFS` / `Reflect` / `Archive` / `Transaction` / `FileWatch` sit at the head of the list on purpose:
 	// they are the foundation plugins (B1 / B2 / B5), they depend on nothing but `Log`, and every other
@@ -594,7 +636,11 @@ int main(int Argc, char** Argv)
 	// of them: `Reflect` needs only `Log` while `StandardAssets` needs `Asset` -> `Paths` + `Name` + `Log`).
 	Config.StartupModules = { "Reflect", "Archive", "Transaction", "FileWatch", "VFS", "MeshFeature",
 		"UIFeature", "RenderKit", "StandardAssets", "Asset", "Render", "SceneMirror", "GameWorld", "ECS",
-		"Platform", "Log", "Config", "Name", "Paths", "RHI", "UI" };
+		"Platform", "Log", "Config", "Name", "Paths", "RHI", "UI",
+		// The DEFAULT 3D pipeline: `GPUDriven` owns the cull + multi-draw and `NanoMesh` cooks the
+		// Cluster-LOD assets the multi-draw consumes. Neither is a build-order dependency of `MeshFeature`
+		// (they are resolved anonymously at run time), which is exactly what the scrambled order proves.
+		"NanoMesh", "GPUDriven" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames         = 0;     // `--frames=N` is parsed by FEngineRuntime itself
 	Config.bEnableShadowCopy = true;  // keeps MeshFeature.dll unlocked so F5 can unload/reload it live
@@ -617,6 +663,8 @@ int main(int Argc, char** Argv)
 	Maho::IAssetService* Asset       = Maho::GetAssetService();
 	Maho::IUIService*    UI          = Maho::GetUIService();
 	Maho::IUIFeatureService* UIFeature = Maho::GetUIFeatureService();
+	Maho::IGPUDrivenService* Driven  = Maho::GetGPUDriven();
+	Maho::INanoMeshService*  Nano    = Maho::GetNanoMesh();
 	Maho::FTaskSystem*   Tasks       = Runtime.GetTaskSystem();
 	Maho::FWorkerPool*   Pool        = Runtime.GetWorkerPool();
 	Maho::FFrameClock*   Clock       = &Runtime.GetClock();
@@ -632,10 +680,16 @@ int main(int Argc, char** Argv)
 	Checks.Expect(Asset != nullptr, "IAssetService service resolved anonymously");
 	Checks.Expect(UI != nullptr, "IUIService resolved anonymously (UI.dll)");
 	Checks.Expect(UIFeature != nullptr, "IUIFeatureService resolved anonymously (UIFeature.dll)");
+	Checks.Expect(Driven != nullptr, "IGPUDrivenService resolved anonymously (GPUDriven.dll)");
+	Checks.Expect(Nano != nullptr, "INanoMeshService resolved anonymously (NanoMesh.dll)");
+	// Resolved AFTER `Runtime.Initialize`: `MeshFeature::Startup` registers `r.GPUDriven.Instances` during
+	// the install batch, so this is the first moment the CVar (and therefore the expectation) exists.
+	const bool bExpectGPUDriven = ExpectGPUDrivenPipeline();
 	Checks.Expect(Tasks != nullptr && Pool != nullptr, "host task system / worker pool present");
 	if (Platform == nullptr || RHI == nullptr || World == nullptr || Mirror == nullptr
 		|| Render == nullptr || Kit == nullptr || Asset == nullptr || UI == nullptr
-		|| UIFeature == nullptr || Tasks == nullptr || Pool == nullptr)
+		|| UIFeature == nullptr || Driven == nullptr || Nano == nullptr || Tasks == nullptr
+		|| Pool == nullptr)
 	{
 		std::printf("[Scene3DDemo] bootstrap failure; aborting\n");
 		Runtime.Shutdown();
@@ -652,9 +706,12 @@ int main(int Argc, char** Argv)
 		"Asset.dll installed by the batch (after Render / RHI, resolved from the scrambled list)");
 	Checks.Expect(Runtime.GetModules().IsInstalled("UI") && Runtime.GetModules().IsInstalled("UIFeature"),
 		"UI.dll + UIFeature.dll installed by the same scrambled batch (UIFeature sorted after Render/UI)");
-	Checks.Expect(Runtime.GetModules().InstalledCount() == 21,
-		"all twenty-one anonymous plugins are installed (ECS + GameWorld + the B1 VFS + the B2 "
-		"Reflect/Archive pair + the B5 Transaction/FileWatch pair included)");
+	Checks.Expect(Runtime.GetModules().InstalledCount() == 23,
+		"all twenty-three anonymous plugins are installed (ECS + GameWorld + the B1 VFS + the B2 "
+		"Reflect/Archive pair + the B5 Transaction/FileWatch pair + the NanoMesh/GPUDriven 3D pair)");
+	Checks.Expect(Runtime.GetModules().IsInstalled("NanoMesh")
+			&& Runtime.GetModules().IsInstalled("GPUDriven"),
+		"NanoMesh.dll + GPUDriven.dll installed by the same scrambled batch (the default 3D pipeline)");
 	Checks.Expect(Runtime.GetModules().IsInstalled("Reflect")
 			&& Runtime.GetModules().IsInstalled("Archive"),
 		"Reflect.dll + Archive.dll installed by the same scrambled batch (Archive sorted after Reflect)");
@@ -729,13 +786,15 @@ int main(int Argc, char** Argv)
 	Checks.Expect(Kit->IsInitialized(), "render kit reports initialized");
 	Checks.Expect(Render->GetFramesInFlight() == FramesInFlight,
 		"renderer adopted the host's single-sourced K");
-	Checks.Expect(Render->GetFeatureCount() == 3,
-		"MeshFeature AND UIFeature registered before Initialize, then RenderKit added the Setup stage");
-	// Only the UI pipeline exists at this instant: the 3D pair is built by MeshFeature on the FIRST frame,
-	// because a pipeline layout is derived from the standard factory plus a real uploaded geometry and
-	// `RenderKit::Initialize` (which uploads the built-in meshes) runs after this point by design.
-	Checks.Expect(Render->GetCachedPipelineCount() == 1,
-		"the UI pipeline exists before frame 1; the 3D pair is built by the first frame");
+	Checks.Expect(Render->GetFeatureCount() == 4,
+		"MeshFeature + UIFeature + GPUDriven registered before Initialize, then RenderKit added the "
+		"Setup stage");
+	// How many PSOs exist at this instant is now a property of the pipeline: `GPUDriven` compiles its cull
+	// and scatter kernels during `Initialize` (which `MeshFeature::InitializeResources` triggers), the UI
+	// feature builds its pipeline at the same point, and `MeshFeature`'s own 3D pair is only built when
+	// the classic fallback actually draws. The assertion is therefore a LOWER bound, not a magic number.
+	Checks.Expect(Render->GetCachedPipelineCount() >= 1,
+		"at least the compute / UI pipelines exist before frame 1 (the draw variants are built lazily)");
 	if (!Render->IsInitialized())
 	{
 		std::printf("[Scene3DDemo] renderer initialization failure; aborting\n");
@@ -1166,8 +1225,11 @@ int main(int Argc, char** Argv)
 		// GPU object can ever change while a recorded frame still samples it.
 		Asset->PumpCompleted();
 
-		// The imports are kicked off before the loop and awaited at frame 6: the gap is what proves the
+		// The imports are kicked off before the loop and awaited at frame 4: the gap is what proves the
 		// decode really happened off the frame thread (`WaitForAll` would mask a synchronous decode).
+		// Frame 4 (not 6) on purpose: the .obj entity is created on the frame the await lands, and the
+		// snapshot that carries it is only readable on the NEXT frame -- so a six-frame run
+		// (`--frames=6`, the Mobile acceptance command) has to fit await -> entity -> snapshot inside it.
 		if (Frame == 2 && !bAssetLoadsVerified)
 		{
 			Checks.Expect(Asset->GetState(PngAsset) != Maho::EAssetLoadState::Invalid,
@@ -1175,7 +1237,7 @@ int main(int Argc, char** Argv)
 			Checks.Expect(Asset->GetAssetCount() == 4,
 				"frame 2: four asset slots exist (checker + PNG + OBJ + disposable)");
 		}
-		else if (Frame == 6 && !bAssetLoadsVerified)
+		else if (Frame == 4 && !bAssetLoadsVerified)
 		{
 			bAssetLoadsVerified = true;
 			Asset->WaitForAll();
@@ -1183,9 +1245,9 @@ int main(int Argc, char** Argv)
 			const Maho::EAssetLoadState PngState  = Asset->GetState(PngAsset);
 			const Maho::EAssetLoadState MeshState = Asset->GetState(MeshAsset);
 			Checks.Expect(PngState == Maho::EAssetLoadState::Ready,
-				"frame 6: the exported PNG finished decoding into a Ready texture");
+				"frame 4: the exported PNG finished decoding into a Ready texture");
 			Checks.Expect(MeshState == Maho::EAssetLoadState::Ready,
-				"frame 6: the exported OBJ finished parsing into a Ready static mesh");
+				"frame 4: the exported OBJ finished parsing into a Ready static mesh");
 
 			// The import is the exact inverse of the export: the same pixels, the same vertices/indices.
 			const std::shared_ptr<const Maho::FTexture2DAsset> ImportedPixels =
@@ -1193,7 +1255,7 @@ int main(int Argc, char** Argv)
 			Checks.Expect(ImportedPixels != nullptr && ImportedPixels->Width == SourceTexture.Width
 					&& ImportedPixels->Height == SourceTexture.Height
 					&& ImportedPixels->Rgba8 == SourceTexture.Rgba8,
-				"frame 6: the imported PNG is PIXEL-IDENTICAL to the exported texture");
+				"frame 4: the imported PNG is PIXEL-IDENTICAL to the exported texture");
 
 			const std::shared_ptr<const Maho::FStaticMeshAsset> ImportedMesh =
 				Asset->Get<Maho::FStaticMeshAsset>(MeshAsset);
@@ -1201,17 +1263,17 @@ int main(int Argc, char** Argv)
 			// format), so the round trip is compared stream by stream.
 			Checks.Expect(ImportedMesh != nullptr
 					&& MeshStreamsMatchWithoutTangents(*ImportedMesh, SourceMesh),
-				"frame 6: the imported OBJ reproduces every position / normal / uv stream and index");
+				"frame 4: the imported OBJ reproduces every position / normal / uv stream and index");
 			Checks.Expect(ImportedMesh != nullptr && ImportedMesh->Tangents.empty(),
-				"frame 6: the OBJ text format carries no tangent (only the .masset payload does)");
+				"frame 4: the OBJ text format carries no tangent (only the .masset payload does)");
 
 			// The GPU mirrors: uploaded ONCE, and the CPU bulk is dropped with the upload.
 			LoadedTexture = Kit->ResolveTextureAsset(PngAsset);
 			LoadedMeshId  = Kit->ResolveMeshAsset(MeshAsset);
 			Checks.Expect(LoadedTexture.IsValid(),
-				"frame 6: RenderKit::ResolveTextureAsset produced the PNG's GPU mirror");
+				"frame 4: RenderKit::ResolveTextureAsset produced the PNG's GPU mirror");
 			Checks.Expect(LoadedMeshId != Maho::KInvalidMeshId && LoadedMeshId > 2u,
-				"frame 6: RenderKit::ResolveMeshAsset produced a real MeshId (past the built-ins)");
+				"frame 4: RenderKit::ResolveMeshAsset produced a real MeshId (past the built-ins)");
 			{
 				// The uploaded mirror is a FOUR-stream geometry even though the asset had no tangent:
 				// the renderer generated the orthogonal default, which is what keeps the 4-stream
@@ -1219,19 +1281,19 @@ int main(int Argc, char** Argv)
 				const Maho::FMeshGeometry LoadedGeometry = Render->GetMeshGeometry(LoadedMeshId);
 				Checks.Expect(LoadedGeometry.IsValid() && LoadedGeometry.StreamCount == 4
 						&& LoadedGeometry.FindElement(Maho::EVertexAttributeType::Tangent) != nullptr,
-					"frame 6: the .obj mirror became 4 GPU streams (a default tangent was generated)");
+					"frame 4: the .obj mirror became 4 GPU streams (a default tangent was generated)");
 			}
 			Checks.Expect(Asset->Get<Maho::FTexture2DAsset>(PngAsset) == nullptr
 					&& Asset->Get<Maho::FStaticMeshAsset>(MeshAsset) == nullptr,
-				"frame 6: both CPU payloads were RELEASED by the GPU upload (bHasPayload == false)");
+				"frame 4: both CPU payloads were RELEASED by the GPU upload (bHasPayload == false)");
 			Checks.Expect(Asset->GetState(PngAsset) == Maho::EAssetLoadState::Ready
 					&& Asset->GetState(MeshAsset) == Maho::EAssetLoadState::Ready,
-				"frame 6: the released assets keep their catalog entry and stay Ready");
+				"frame 4: the released assets keep their catalog entry and stay Ready");
 			Checks.Expect(Kit->GetMirroredAssetCount() >= 3,
-				"frame 6: the renderer caches one mirror per asset (checker + PNG + OBJ)");
+				"frame 4: the renderer caches one mirror per asset (checker + PNG + OBJ)");
 			Checks.Expect(Asset->GetState(CheckerAsset) == Maho::EAssetLoadState::Ready
 					&& Kit->ResolveTextureAsset(CheckerAsset) == CheckerTexture,
-				"frame 6: the procedural checkerboard survived the async import untouched");
+				"frame 4: the procedural checkerboard survived the async import untouched");
 
 			const std::vector<Maho::FAssetInfo> Listed = Asset->ListAssets();
 			std::size_t                         PayloadFree = 0;
@@ -1240,9 +1302,9 @@ int main(int Argc, char** Argv)
 				PayloadFree += Info.bHasPayload ? 0u : 1u;
 			}
 			Checks.Expect(Listed.size() == Asset->GetAssetCount() && (Listed.size() == 4 || Listed.size() == 3),
-				"frame 6: ListAssets mirrors GetAssetCount (the live slots)");
+				"frame 4: ListAssets mirrors GetAssetCount (the live slots)");
 			Checks.Expect(PayloadFree >= 3,
-				"frame 6: the catalog reports bHasPayload == false for every GPU-backed asset");
+				"frame 4: the catalog reports bHasPayload == false for every GPU-backed asset");
 		}
 
 		// ── Declarative HUD: re-declare the tree, then replay the interactions it produced ──
@@ -1377,14 +1439,24 @@ int main(int Argc, char** Argv)
 			if (Frame == 10)
 			{
 				Tasks->Wait();
-				Checks.Expect(Render->GetFeatureCount() == 3,
-					"frame 10: RenderKit + MeshFeature + UIFeature are registered");
+				Checks.Expect(Render->GetFeatureCount() == 4,
+					"frame 10: RenderKit + MeshFeature + UIFeature + GPUDriven are registered");
 				Checks.Expect(Runtime.GetModules().Uninstall("MeshFeature"),
 					"frame 10: MeshFeature.dll uninstalled at runtime");
 				Checks.Expect(!Runtime.GetModules().IsInstalled("MeshFeature"),
 					"frame 10: MeshFeature module is gone");
-				Checks.Expect(Render->GetFeatureCount() == 2,
-					"frame 10: the renderer dropped the mesh feature immediately (RenderKit + UIFeature stay)");
+				Checks.Expect(Render->GetFeatureCount() == 3,
+					"frame 10: the renderer dropped the mesh feature immediately (RenderKit + UIFeature + "
+					"GPUDriven stay)");
+				// The TWO halves of the hot-unplug contract, asserted where they are observable: the
+				// `Gather` hook is gone from the plugin's stage table (its vtable died with the DLL) and
+				// the plugin's instance table was cleared (no ghost geometry is left drawn).
+				Maho::IGPUDrivenStageRegistry* const StageRegistry = Maho::GetGPUDrivenStageRegistry();
+				Checks.Expect(StageRegistry != nullptr
+						&& StageRegistry->GetHookCount(Maho::EGPUDrivenStageType::Gather) == 0,
+					"frame 10: MeshFeature's Gather hook was unregistered before the DLL unloaded");
+				Checks.Expect(Driven != nullptr && Driven->GetInstanceCount() == 0,
+					"frame 10: the plugin's instance table was cleared (no ghost geometry after unplug)");
 				++ReloadCount;
 			}
 			else if (Frame == 12)
@@ -1396,8 +1468,9 @@ int main(int Argc, char** Argv)
 					"frame 12: the IUIFeatureService left the registry with the DLL");
 				Checks.Expect(UI->GetViewCount() == 1,
 					"frame 12: the declared HUD view outlived the translator (UI.dll owns it)");
-				Checks.Expect(Render->GetFeatureCount() == 1,
-					"frame 12: only RenderKit's Setup stage remains while both render features are unplugged");
+				Checks.Expect(Render->GetFeatureCount() == 2,
+					"frame 12: RenderKit's Setup stage + GPUDriven remain while both render features are "
+					"unplugged");
 				UIFeature = nullptr; // the DLL is unloaded: the pointer is dangling by construction
 				++ReloadCount;
 			}
@@ -1408,10 +1481,18 @@ int main(int Argc, char** Argv)
 					"frame 15: MeshFeature.dll reinstalled at runtime");
 				Checks.Expect(Runtime.GetModules().IsInstalled("MeshFeature"),
 					"frame 15: MeshFeature module is installed again");
-				Checks.Expect(Render->GetFeatureCount() == 2,
+				Checks.Expect(Render->GetFeatureCount() == 3,
 					"frame 15: the renderer re-adopted the mesh feature immediately");
 				Checks.Expect(Render->GetCachedPipelineCount() >= 1,
-					"frame 15: the 3D pipeline survived the reload (PSO cache hit)");
+					"frame 15: the 3D pipelines survived the reload (PSO cache hit)");
+				Maho::IGPUDrivenStageRegistry* const StageRegistry = Maho::GetGPUDrivenStageRegistry();
+				Checks.Expect(StageRegistry != nullptr
+						&& StageRegistry->GetHookCount(Maho::EGPUDrivenStageType::Gather)
+							== (bExpectGPUDriven ? std::size_t{ 1 } : std::size_t{ 0 }),
+					bExpectGPUDriven
+						? "frame 15: the reinstalled feature re-registered exactly one Gather hook (the "
+						  "GPU-Driven hand-off works regardless of module load order)"
+						: "frame 15: the classic path re-registered NO Gather hook (GPUDriven is off)");
 				++ReloadCount;
 				bHotReloadVerified = true;
 			}
@@ -1423,10 +1504,10 @@ int main(int Argc, char** Argv)
 				UIFeature = Maho::GetUIFeatureService();
 				Checks.Expect(UIFeature != nullptr,
 					"frame 17: the reinstalled DLL registered IUIFeatureService again");
-				Checks.Expect(Render->GetFeatureCount() == 3,
+				Checks.Expect(Render->GetFeatureCount() == 4,
 					"frame 17: the renderer re-adopted the UI feature immediately");
-				Checks.Expect(Render->GetCachedPipelineCount() == 3,
-					"frame 17: the UI pipeline survived the reload (PSO cache hit, three entries)");
+				Checks.Expect(Render->GetCachedPipelineCount() >= 3,
+					"frame 17: the UI pipeline survived the reload (PSO cache hit)");
 				if (UIFeature != nullptr)
 				{
 					UIFeature->SetRenderScope("Game");
@@ -1469,8 +1550,16 @@ int main(int Argc, char** Argv)
 				"trace contains the snapshot publish node (SceneMirror.PublishSnapshot)");
 			Checks.Expect(Json.find("Render.SceneClearPass") != std::string::npos,
 				"trace contains the RDG clear node (Render.SceneClearPass)");
-			Checks.Expect(Json.find("MeshFeature.DrawMeshes") != std::string::npos,
-				"trace contains the RDG feature node (MeshFeature.DrawMeshes)");
+			// The 3D node has two legal identities: `GPUDriven.Draw.0` on the default NanoMesh + multi-draw
+			// path, `MeshFeature.DrawMeshes` on the classic fallback. Whichever pipeline this run selected is
+			// the one that must be in the trace.
+			const bool bGPUDrawnTrace = Json.find("GPUDriven.Draw.0") != std::string::npos;
+			const bool bClassicTrace  = Json.find("MeshFeature.DrawMeshes") != std::string::npos;
+			Checks.Expect(bExpectGPUDriven ? bGPUDrawnTrace : bClassicTrace,
+				bExpectGPUDriven
+					? "trace contains the RDG 3D node GPUDriven.Draw.0 (the default NanoMesh + multi-draw "
+					  "pipeline)"
+					: "trace contains the RDG 3D node MeshFeature.DrawMeshes (the classic fallback)");
 			Checks.Expect(Json.find("UIFeature.DrawUI") != std::string::npos,
 				"trace contains the RDG UI node (UIFeature.DrawUI)");
 			Checks.Expect(Json.find("Render.PresentPass") != std::string::npos,
@@ -1480,23 +1569,24 @@ int main(int Argc, char** Argv)
 
 			// ── HARD ORDER ASSERTION (anti-regression) ────────────────────────────────────────────────
 			// Every name above can be present while the frame is drawn in the wrong ORDER — that is
-			// exactly the bug this guards: `UIFeature` registered before `MeshFeature` (the scrambled
+			// exactly the bug this guards: `UIFeature` registered before the 3D pass (the scrambled
 			// `InstallBatch` may resolve it that way), so its composite pass was submitted first and
 			// sampled a 3D target that had only been CLEARED. So the spans are parsed and the per-frame
-			// submission order is asserted: `MeshFeature.DrawMeshes` must start strictly BEFORE
-			// `UIFeature.DrawUI` (the game composite that samples the 3D image).
+			// submission order is asserted: the 3D pass (`GPUDriven.Draw.0`, or `MeshFeature.DrawMeshes`
+			// on the fallback path) must start strictly BEFORE `UIFeature.DrawUI` (the game composite
+			// that samples the 3D image).
 			const std::vector<FTraceSpan> Spans = ParseTraceSpans(Json);
 			Checks.Expect(Spans.size() == TraceEventCount,
 				"every recorded span was parsed back out of the exported trace");
 
 			const FFrameOrderResult GameOrder = AnalyzeFrameOrder(Spans, "UIFeature.DrawUI");
 			Checks.Expect(GameOrder.FramesChecked > 0,
-				"the trace holds frames that recorded BOTH MeshFeature.DrawMeshes and UIFeature.DrawUI");
+				"the trace holds frames that recorded BOTH the 3D pass and UIFeature.DrawUI");
 			Checks.Expect(static_cast<std::uint64_t>(GameOrder.FramesChecked) * 2u >= FrameCount,
 				"at least half of the run's frames carry both the 3D pass and the UI pass (order observable)");
 			Checks.Expect(GameOrder.FramesViolating == 0,
-				"HARD ORDER: MeshFeature.DrawMeshes starts strictly BEFORE UIFeature.DrawUI in every frame "
-				"(the UI composite samples an already-drawn 3D target)");
+				"HARD ORDER: the 3D pass (GPUDriven.Draw.0 / MeshFeature.DrawMeshes) starts strictly BEFORE "
+				"UIFeature.DrawUI in every frame (the UI composite samples an already-drawn 3D target)");
 			Checks.Expect(GameOrder.TightestGapUs > 0,
 				"every checked frame has a strictly positive 3D -> UI gap (never a simultaneous sample)");
 		}
@@ -1514,16 +1604,60 @@ int main(int Argc, char** Argv)
 	Checks.Expect(bSnapshotSeen && SnapshotMaxCount >= static_cast<std::uint64_t>(ObjectCount),
 		"ISceneMirror published every primitive of the scene to the renderer");
 
+	// ── POSITIVE: the selected 3D pipeline really took the frame ────────────────────────
+	//
+	// The old demo only proved that *a* 3D pass existed. With the default configuration these assertions
+	// prove the NanoMesh + cluster-LOD pipeline is the one running and that it is fed the scene's REAL
+	// multi-mesh geometry: the service is up, the plugin published instances this frame, and it holds
+	// several CLUSTER RANGES -- `1` range per cluster, so `>= 3` can never come from one hard-coded cube.
+	//
+	// With `MAHO_GPU_DRIVEN=0` (the documented A/B switch) the SAME block asserts the mirror image: the
+	// classic per-object path drew the frame and the plugin was never handed a single instance.
+	Checks.Expect(Driven != nullptr, "GPUDriven.dll is installed in either configuration");
+	Checks.Expect(Nano != nullptr, "NanoMesh.dll is installed in either configuration");
+	if (bExpectGPUDriven)
+	{
+		Checks.Expect(Driven->IsInitialized(),
+			"GPUDriven is initialized: the plugin owns the resident GPU scene of this frame");
+		Checks.Expect(Driven->GetLastFrameStats().Instances > 0,
+			"GPUDriven published instances: the scene is drawn by the multi-draw pipeline, not dropped");
+		Checks.Expect(Driven->GetMeshRangeCount() >= 3,
+			"GPUDriven holds >= 3 cluster ranges: the scene's REAL multi-mesh geometry was cooked and "
+			"registered through NanoMesh (no hard-coded cube)");
+		if (Kit != nullptr)
+		{
+			// The kit's bridge is what turns a `MeshId` into an `FNanoMeshAsset`; the cube (id 0) and the
+			// sphere (id 2) must both exist, and the sphere carries the Tangent stream its generator made.
+			const std::shared_ptr<const Maho::FNanoMeshAsset> CubeAsset = Kit->GetMeshNanoAsset(0);
+			const std::shared_ptr<const Maho::FNanoMeshAsset> SphereAsset = Kit->GetMeshNanoAsset(2);
+			Checks.Expect(CubeAsset != nullptr && CubeAsset->IsValid(),
+				"RenderKit::GetMeshNanoAsset(0) answered the Cube's Cluster-LOD asset");
+			Checks.Expect(SphereAsset != nullptr && SphereAsset->IsValid()
+					&& SphereAsset->HasAttribute(Maho::ENanoAttributeType::Tangent),
+				"RenderKit::GetMeshNanoAsset(2) answered the Sphere's Cluster-LOD asset WITH a Tangent "
+				"stream");
+		}
+	}
+	else
+	{
+		Checks.Expect(Driven->GetInstanceCount() == 0,
+			"MAHO_GPU_DRIVEN=0: the plugin was never handed an instance (the classic path owns the frame)");
+		Checks.Expect(Kit != nullptr && Kit->GetMeshNanoAsset(0) != nullptr,
+			"MAHO_GPU_DRIVEN=0: the Cluster-LOD assets are still cooked (the switch changes the DRAW, not "
+			"the asset chain)");
+	}
+
 	if (bTestHotReload)
 	{
 		Checks.Expect(bHotReloadVerified && ReloadCount >= 4,
 			"--test-hotreload completed BOTH uninstall -> reinstall cycles (MeshFeature + UIFeature)");
 		Checks.Expect(bUIHotReloadVerified,
 			"UIFeature.dll was genuinely unplugged and re-plugged while the frame loop ran");
-		Checks.Expect(Render->GetFeatureCount() == 3,
-			"RenderKit, MeshFeature and UIFeature are all registered after the hot reloads");
-		Checks.Expect(Render->GetCachedPipelineCount() == 3,
-			"all three PSO cache entries (opaque 3D + blended 3D + UI) survived the hot reloads");
+		Checks.Expect(Render->GetFeatureCount() == 4,
+			"RenderKit, MeshFeature, UIFeature and GPUDriven are all registered after the hot reloads");
+		Checks.Expect(Render->GetCachedPipelineCount() >= 3,
+			"every PSO cache entry (GPUDriven cull / scatter / draw + UI, plus the classic 3D pair when "
+			"the fallback drew) survived the hot reloads");
 	}
 	if (bTestResize && !RHI->IsHeadless())
 	{

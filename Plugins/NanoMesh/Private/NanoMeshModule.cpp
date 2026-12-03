@@ -14,12 +14,22 @@
 ///   - **Determinism is a feature, not luck.** Every stage of the builder sorts by a total order
 ///     (Morton code + triangle index, quadric cost + vertex indices), so a cooked asset can be hashed
 ///     and reproduced bit for bit -- the Sandbox suite asserts exactly that by building twice.
+///   - **Persistence is an OPTIONAL downstream, never a dependency.** `<NanoMesh/NanoMeshCodec.h>` gives
+///     `FNanoMeshAsset` a native `.masset` codec, and `Startup` PUBLISHES that codec into the asset Hub
+///     when -- and only when -- `Asset.dll` happens to be installed (`GetAssetService()` is a null-safe
+///     registry lookup, not a module dependency). A process with no `Asset` at all still gets the full
+///     builder, and `Shutdown` withdraws the registration in the same run so the hosted closure's code
+///     never outlives this image (see the unload-order `@warning` in `Asset/IAsset.h`).
+#include <Asset/IAsset.h>
+
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <NanoMesh/INanoMesh.h>
+#include <NanoMesh/NanoMeshCodec.h>
 
 #include "NanoMeshBuilder.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -42,6 +52,13 @@ public:
 
 	void SelectCut(const Maho::FNanoMeshAsset& Asset, float ErrorThreshold,
 		std::vector<std::uint32_t>& OutClusterIndices) const override;
+
+private:
+	/// @brief `true` while this module hosts the Hub Codec registration of `"FNanoMeshAsset"`.
+	///
+	/// The asset Hub is OPTIONAL, so the flag -- not the presence of the service -- is what makes
+	/// `Shutdown` withdraw exactly the registration `Startup` made (and nothing when it made none).
+	bool bCodecRegistered = false;
 };
 
 bool FNanoMeshModule::Startup(Maho::FModuleContext& Context)
@@ -56,14 +73,45 @@ bool FNanoMeshModule::Startup(Maho::FModuleContext& Context)
 		MAHO_LOG_ERROR("NanoMesh", "the INanoMeshService slot was rejected by the service registry");
 		return false;
 	}
+
+	// ── The OPTIONAL Hub registration ─────────────────────────────────────────────────────────
+	//
+	// `GetAssetService()` answers `nullptr` in a process that installed no `Asset.dll`, and this module
+	// deliberately does not declare `"Asset"` as a dependency: the builder must keep working in a CLI /
+	// server process (the Sandbox installs `NanoMesh` ALONE and drives the whole DAG surface). When the
+	// Hub IS there, publishing the codec is what makes a `.masset` loadable BY TYPE NAME -- the only
+	// thing a dependency-closure `RequestLoadAsync` has -- so a guid-addressed streaming load can
+	// materialize an `FNanoMeshAsset` without any call site naming the C++ type.
+	//
+	// The lambda that `RegisterAssetType<T>` builds lives in THIS image, which is exactly why
+	// `Shutdown` must withdraw it before the module unloads.
+	bCodecRegistered = false;
+	if (Maho::IAssetService* Asset = Maho::GetAssetService())
+	{
+		bCodecRegistered = Asset->RegisterAssetType<Maho::FNanoMeshAsset>();
+	}
+
 	MAHO_LOG_INFO("NanoMesh",
 		"pure-CPU Cluster-LOD DAG builder installed (Morton partition + boundary-locked QEM + monotone "
-		"DAG errors)");
+		"DAG errors); '{}' codec {}",
+		Maho::TAssetCodec<Maho::FNanoMeshAsset>::KTypeName,
+		bCodecRegistered ? "registered with the asset hub" : "not registered (no asset hub installed)");
 	return true;
 }
 
 void FNanoMeshModule::Shutdown(Maho::FModuleContext& Context)
 {
+	// BEFORE the service below, and only when `Startup` really registered it: the hosted closure reaches
+	// back into this module's code, so leaving it behind would be a dangling callable, not a leak.
+	if (bCodecRegistered)
+	{
+		if (Maho::IAssetService* Asset = Maho::GetAssetService())
+		{
+			(void)Asset->UnregisterAssetType(Maho::TAssetCodec<Maho::FNanoMeshAsset>::KTypeName);
+		}
+		bCodecRegistered = false;
+	}
+
 	(void)Context.Services.Unregister<Maho::INanoMeshService>(this);
 	MAHO_LOG_INFO("NanoMesh", "Cluster-LOD builder shut down (it owns no storage to release)");
 }

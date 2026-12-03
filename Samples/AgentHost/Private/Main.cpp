@@ -64,9 +64,15 @@
 #include <ECS/EntityQuery.h>
 #include <FileWatch/IFileWatch.h>
 #include <GameWorld/IGameWorld.h>
+// The DEFAULT 3D pipeline (header-only includes): `GPUDriven` owns the cull + multi-draw, `NanoMesh`
+// cooks the Cluster-LOD assets. Both services are resolved through `Maho::GetService<T>()` at run time,
+// so neither `.lib` is ever linked into this executable.
+#include <GPUDriven/IGPUDriven.h>
+#include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
 #include <MahoMCP/IMCP.h>
 #include <Math/IMath.h>
+#include <NanoMesh/INanoMesh.h>
 #include <Paths/IPaths.h>
 #include <Platform/IPlatform.h>
 #include <RHI/IRHI.h>
@@ -167,6 +173,10 @@ constexpr float KCameraMoveSpeed = 9.0f;
 constexpr std::uint64_t KMcpExitGraceFrames = 2;
 
 // ── Scripted regression timeline (one frame number per step) ──────────────────────────────────
+//
+// `KFrameCapture` sits at 11 on purpose: the capture step needs the asset entities (created at frame 6)
+// already drawn, and the whole `--test-assets --test-capture` acceptance run is 12 frames -- a later frame
+// would silently never execute the block, which is exactly the kind of "passing" test this host avoids.
 constexpr std::uint64_t KFrameAssetQueueCheck   = 2;
 constexpr std::uint64_t KFrameAssetWait         = 6;
 constexpr std::uint64_t KFrameHotUnplugMesh     = 10;
@@ -177,7 +187,7 @@ constexpr std::uint64_t KFramePlayEnter         = 20;
 constexpr std::uint64_t KFramePlayMutated       = 21;
 constexpr std::uint64_t KFramePlayExit          = 22;
 constexpr std::uint64_t KFramePlayVerified      = 23;
-constexpr std::uint64_t KFrameCapture           = 24;
+constexpr std::uint64_t KFrameCapture           = 11;
 constexpr std::uint64_t KFrameScriptActorCheck  = 8;
 constexpr std::uint64_t KFrameResizeMinimize    = 26;
 constexpr std::uint64_t KFrameResizeMinimized   = 27;
@@ -775,17 +785,43 @@ struct FCaptureStats
 // allocation at all: it walks the document once, tracks whether a 3D span closed since the last UI span,
 // and counts a violation whenever a UI span arrives without one.
 
+/// @brief `true` when this run is expected to use the `NanoMesh + GPUDriven` pipeline (the default).
+///
+/// Mirrors `MeshFeature`'s own precedence — `MAHO_GPU_DRIVEN` first (`0` selects the classic path), then
+/// the `r.GPUDriven.Instances` CVar (default `true`) — so the host's assertions verify WHICHEVER renderer
+/// the operator asked for, instead of turning the documented A/B switch into a test failure.
+[[nodiscard]] bool ExpectGPUDrivenPipeline()
+{
+	char*  Value  = nullptr;
+	size_t Length = 0;
+	if (_dupenv_s(&Value, &Length, "MAHO_GPU_DRIVEN") == 0 && Value != nullptr)
+	{
+		const bool bDisabled = (Value[0] == '0' && Value[1] == '\0');
+		free(Value);
+		return !bDisabled;
+	}
+
+	const Maho::ICVarRegistry*    CVars = Maho::GetCVarRegistry();
+	const Maho::IConsoleVariable* Var =
+		(CVars != nullptr) ? CVars->Find("r.GPUDriven.Instances") : nullptr;
+	return (Var == nullptr) || Var->GetBool();
+}
+
 /// @brief What one streamed pass over the exported trace found out about the 3D -> UI ordering.
 struct FSpanOrderResult
 {
-	std::size_t MeshSpans  = 0; ///< `MeshFeature.DrawMeshes` events seen
+	std::size_t MeshSpans  = 0; ///< 3D pass events seen (`GPUDriven.Draw.0` or `MeshFeature.DrawMeshes`)
 	std::size_t UiSpans    = 0; ///< `UIFeature.DrawUI` events seen
 	std::size_t Violations = 0; ///< UI spans NOT preceded by a 3D span since the previous UI span
 };
 
 [[nodiscard]] FSpanOrderResult AnalyzeSpanOrder(const std::string& Json)
 {
-	constexpr std::string_view KMeshName = "MeshFeature.DrawMeshes";
+	// The 3D pass has TWO legal identities and which one runs is a property of the configured pipeline:
+	// `GPUDriven.Draw.0` on the default NanoMesh + multi-draw path, `MeshFeature.DrawMeshes` on the
+	// classic per-object fallback. Both count, because the invariant being tested is the ORDER against
+	// the UI composite, not which renderer produced the 3D image.
+	constexpr std::string_view KMeshNames[]  = { "GPUDriven.Draw.0", "MeshFeature.DrawMeshes" };
 	constexpr std::string_view KUiName   = "UIFeature.DrawUI";
 	constexpr std::string_view KNameKey  = "\"name\":\"";
 
@@ -817,7 +853,16 @@ struct FSpanOrderResult
 		Cursor = NameEnd + 1u;
 
 		const std::string_view Name(Json.data() + NameBegin, NameEnd - NameBegin);
-		if (Name == KMeshName)
+		bool bIs3DPass = false;
+		for (const std::string_view Candidate : KMeshNames)
+		{
+			if (Name == Candidate)
+			{
+				bIs3DPass = true;
+				break;
+			}
+		}
+		if (bIs3DPass)
 		{
 			++Result.MeshSpans;
 			bMeshSinceLastUi = true;
@@ -1884,11 +1929,12 @@ int main(int Argc, char** Argv)
 	}
 
 	Maho::FEngineConfig Config;
-	// TWENTY-SIX anonymous plugins, deliberately scrambled: `InstallBatch` must resolve
+	// TWENTY-SEVEN anonymous plugins, deliberately scrambled: `InstallBatch` must resolve
 	// `UIFeature -> Render + RenderKit + UI + Platform`, the whole project chain
 	// (`StandardAssets -> Asset`, `RenderKit -> Render + Asset + StandardAssets`,
 	// `MeshFeature -> Render + SceneMirror`, `GameWorld -> ECS + Asset + StandardAssets`,
-	// `SceneMirror -> GameWorld`, `Render -> RHI + Platform`), the DCC importer
+	// `SceneMirror -> GameWorld`, `Render -> RHI + Platform`), the DEFAULT 3D pipeline
+	// (`GPUDriven -> Render + RHI`, and `NanoMesh`, which depends on nothing), the DCC importer
 	// (`AssimpImporter -> Asset + StandardAssets + Paths + Log`), the script pair
 	// (`LuaScript -> Script -> Log`, listed with the backend BEFORE its host on purpose), the
 	// foundation trio (`Archive -> Reflect -> Log`, `VFS -> Log`) and the B5/M2 trio
@@ -1896,7 +1942,7 @@ int main(int Argc, char** Argv)
 	Config.StartupModules = { "Reflect", "Archive", "VFS", "LuaScript", "Script", "AssimpImporter",
 		"UIFeature", "UI", "MeshFeature", "RenderKit", "StandardAssets", "Asset", "Render", "RHI",
 		"SceneMirror", "GameWorld", "ECS", "Platform", "Log", "Config", "Name", "Paths", "Transaction",
-		"FileWatch", "GPUDriven", "MahoMCP" };
+		"FileWatch", "NanoMesh", "GPUDriven", "MahoMCP" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames             = 0;    // `--frames=N` is parsed by FEngineRuntime itself
 	Config.bEnableShadowCopy     = true; // keeps the plugin DLLs unlocked so a live uninstall/reload works
@@ -1925,6 +1971,8 @@ int main(int Argc, char** Argv)
 	Maho::ITransactionService*   Transaction = Maho::GetTransactionService();
 	Maho::IFileWatchService*     FileWatch   = Maho::GetFileWatchService();
 	Maho::IMCPService*           Mcp         = Maho::GetMCPService();
+	Maho::IGPUDrivenService*     GPUDrivenService = Maho::GetGPUDriven();
+	Maho::INanoMeshService*      Nano        = Maho::GetNanoMesh();
 	Maho::ILog*                  Log         = Maho::GetLog();
 	Maho::FTaskSystem*           Tasks      = Runtime.GetTaskSystem();
 	Maho::FWorkerPool*           Pool       = Runtime.GetWorkerPool();
@@ -1949,12 +1997,19 @@ int main(int Argc, char** Argv)
 	Checks.Expect(FileWatch != nullptr, "IFileWatchService resolved anonymously (FileWatch.dll)");
 	Checks.Expect(Mcp != nullptr, "IMCPService resolved anonymously (MahoMCP.dll, TYPE Editor)");
 	Checks.Expect(Log != nullptr, "ILog service resolved anonymously (the console stream owner)");
+	Checks.Expect(GPUDrivenService != nullptr,
+		"IGPUDrivenService resolved anonymously (GPUDriven.dll)");
+	Checks.Expect(Nano != nullptr, "INanoMeshService resolved anonymously (NanoMesh.dll)");
+	// Resolved AFTER `Runtime.Initialize`: `MeshFeature::Startup` registers `r.GPUDriven.Instances` during
+	// the install batch, so the expectation exists from here on.
+	const bool bExpectGPUDriven = ExpectGPUDrivenPipeline();
 	Checks.Expect(Tasks != nullptr && Pool != nullptr, "host task system / worker pool present");
 	if (Platform == nullptr || ConfigFile == nullptr || CVars == nullptr || RHI == nullptr
 		|| World == nullptr || Mirror == nullptr || Render == nullptr || Kit == nullptr || Asset == nullptr
 		|| UI == nullptr || UIFeature == nullptr || Importer == nullptr || Script == nullptr
 		|| Vfs == nullptr || Transaction == nullptr || FileWatch == nullptr || Mcp == nullptr
-		|| Log == nullptr || Tasks == nullptr || Pool == nullptr)
+		|| Log == nullptr || GPUDrivenService == nullptr || Nano == nullptr || Tasks == nullptr
+		|| Pool == nullptr)
 	{
 		PrintHostDiagnostic(bStdoutIsProtocol, "[AgentHost] bootstrap failure; aborting\n");
 		Runtime.Shutdown();
@@ -1973,8 +2028,9 @@ int main(int Argc, char** Argv)
 			"--mcp-stdio: ILog::SetConsoleStream(Stderr) took effect (stdout stays pure JSON-RPC 2.0)");
 	}
 
-	Checks.Expect(Runtime.GetModules().InstalledCount() == 26,
-		"all twenty-six anonymous plugins are installed");
+	Checks.Expect(Runtime.GetModules().InstalledCount() == 27,
+		"all twenty-seven anonymous plugins are installed (NanoMesh + GPUDriven added: the default 3D "
+		"pipeline is part of the host's own plugin set)");
 	Checks.Expect(Runtime.GetModules().IsInstalled("Reflect")
 			&& Runtime.GetModules().IsInstalled("Archive"),
 		"Reflect.dll + Archive.dll installed by the same scrambled batch (the .mscene codecs)");
@@ -2528,6 +2584,8 @@ return Actor
 	std::size_t GpuTimingPasses       = 0;
 	bool        bGpuTimingsWellFormed = true;
 	bool        bSawMeshPassTiming    = false;
+	bool        bSawGPUDrawPassTiming = false;
+	bool        bSawClassicMeshPassTiming = false;
 	bool        bSawUiPassTiming      = false;
 	double      GpuTimingsTotalMs     = 0.0;
 	double      GpuTimingsWorstPassMs = 0.0;
@@ -2834,13 +2892,18 @@ return Actor
 				bUnpluggedMesh = true;
 				Tasks->Wait();
 				Checks.Expect(Render->GetFeatureCount() == 4,
-					"frame 10: RenderKit + MeshFeature + UIFeature are registered");
+					"frame 10: RenderKit + MeshFeature + UIFeature + GPUDriven are registered");
 				Checks.Expect(Runtime.GetModules().Uninstall("MeshFeature"),
 					"frame 10: MeshFeature.dll uninstalled at runtime");
 				Checks.Expect(!Runtime.GetModules().IsInstalled("MeshFeature"),
 					"frame 10: the mesh feature module is gone from the module table");
-				Checks.Expect(Render->GetFeatureCount() == 2,
-					"frame 10: the renderer dropped the mesh feature immediately (RenderKit + UIFeature stay)");
+				Checks.Expect(Render->GetFeatureCount() == 3,
+					"frame 10: the renderer dropped the mesh feature immediately (RenderKit + UIFeature + "
+					"GPUDriven stay)");
+				// The GPU-Driven half of the hot-unplug contract: the `Gather` hook went with the DLL and
+				// the plugin's instance table was cleared, so no ghost geometry keeps being drawn.
+				Checks.Expect(GPUDrivenService != nullptr && GPUDrivenService->GetInstanceCount() == 0,
+					"frame 10: GPUDriven's instance table was cleared by the unplugged feature");
 				++ReloadCount;
 			}
 			else if (Frame == KFrameHotReplugMesh && bUnpluggedMesh && !bRepluggedMesh)
@@ -3078,7 +3141,16 @@ return Actor
 					GpuTimingsWorstPassMs = (std::max)(GpuTimingsWorstPassMs, Timing.DurationMs);
 					if (Timing.PassName == "MeshFeature.DrawMeshes")
 					{
-						bSawMeshPassTiming = true;
+						bSawMeshPassTiming        = true;
+						bSawClassicMeshPassTiming = true;
+					}
+					else if (Timing.PassName == "GPUDriven.Draw.0")
+					{
+						// The DEFAULT pipeline: the 3D scene is drawn by the plugin's multi-draw, so the
+						// classic per-object pass legitimately does not exist. Both names count as
+						// "the frame's 3D pass" for the B4 ordering assertions below.
+						bSawMeshPassTiming    = true;
+						bSawGPUDrawPassTiming = true;
 					}
 					else if (Timing.PassName == "UIFeature.DrawUI")
 					{
@@ -3547,8 +3619,16 @@ return Actor
 				"trace contains the snapshot publish node (SceneMirror.PublishSnapshot)");
 			Checks.Expect(Json.find("Render.SceneClearPass") != std::string::npos,
 				"trace contains the scene clear node (Render.SceneClearPass)");
-			Checks.Expect(Json.find("MeshFeature.DrawMeshes") != std::string::npos,
-				"trace contains the RDG feature node (MeshFeature.DrawMeshes)");
+			// Exactly one of the two legal 3D identities must be present: the plugin's multi-draw on the
+			// default pipeline, or the classic per-object pass on the fallback. Which one is expected is a
+			// property of the configuration, not of the frame.
+			const bool bGPUDrawnTrace = Json.find("GPUDriven.Draw.0") != std::string::npos;
+			const bool bClassicTrace  = Json.find("MeshFeature.DrawMeshes") != std::string::npos;
+			Checks.Expect(bExpectGPUDriven ? bGPUDrawnTrace : bClassicTrace,
+				bExpectGPUDriven
+					? "trace contains the RDG 3D node GPUDriven.Draw.0 (the default NanoMesh + multi-draw "
+					  "pipeline)"
+					: "trace contains the RDG 3D node MeshFeature.DrawMeshes (the classic fallback)");
 			Checks.Expect(Json.find("UIFeature.DrawUI") != std::string::npos,
 				"trace contains the game UI pass (UIFeature.DrawUI -> GameCompositeColor)");
 			Checks.Expect(Json.find("Render.PresentPass") != std::string::npos,
@@ -3558,10 +3638,11 @@ return Actor
 
 			// ── HARD ORDER ASSERTION (anti-regression) ────────────────────────────────────────────
 			// The names above can ALL be present while the frame is drawn in the wrong order -- that is
-			// exactly the bug this guards: `UIFeature` registered before `MeshFeature`, so its composite
+			// exactly the bug this guards: `UIFeature` registered before the 3D pass, so its composite
 			// sampled a 3D target that had only been CLEARED. The exported events are emitted in the
 			// order the spans CLOSED, so a single pass over them is enough: every `UIFeature.DrawUI`
-			// must be preceded by at least one `MeshFeature.DrawMeshes` since the previous UI span.
+			// must be preceded by at least one 3D span (`GPUDriven.Draw.0` on the default pipeline,
+			// `MeshFeature.DrawMeshes` on the fallback) since the previous UI span.
 			const FSpanOrderResult Order = AnalyzeSpanOrder(Json);
 			Checks.Expect(Order.MeshSpans > 0 && Order.UiSpans > 0,
 				"HARD ORDER: both the 3D pass and the UI pass were recorded");
@@ -3576,14 +3657,15 @@ return Actor
 			if (bTestHotReload)
 			{
 				Checks.Expect(Order.Violations == MissingMeshPasses,
-					"HARD ORDER: every UI pass without a preceding 3D pass is a frame where MeshFeature "
-					"was unplugged -- never a reordering");
+					"HARD ORDER: every UI pass without a preceding 3D pass is a frame where the 3D "
+					"renderer was unplugged -- never a reordering");
 			}
 			else
 			{
 				Checks.Expect(Order.MeshSpans >= Order.UiSpans && Order.Violations == 0,
-					"HARD ORDER: MeshFeature.DrawMeshes starts strictly BEFORE UIFeature.DrawUI in every "
-					"frame (the UI composite samples an already-drawn 3D target)");
+					"HARD ORDER: the 3D pass (GPUDriven.Draw.0 / MeshFeature.DrawMeshes) starts strictly "
+					"BEFORE UIFeature.DrawUI in every frame (the UI composite samples an already-drawn 3D "
+					"target)");
 			}
 		}
 	}
@@ -3627,24 +3709,63 @@ return Actor
 		"B4: GetLastFrameGpuTimings returned a non-empty per-frame pass list");
 	Checks.Expect(bGpuTimingsWellFormed,
 		"B4: every pass timing has a name and a finite, non-negative duration");
-	// When the GPU-Driven plugin has taken the frame, MeshFeature's own pass is deliberately absent:
-	// asserting its presence would contradict the integration (see `MeshFeature::PublishToGPUDriven`).
-	// The env-var hook documented in `MeshFeature` is what switches renderers in a headless run.
-	bool bPluginOwnsTheFrame = false;
-	{
-		char*  EnvValue  = nullptr;
-		size_t EnvLength = 0;
-		if (_dupenv_s(&EnvValue, &EnvLength, "MAHO_GPU_DRIVEN") == 0 && EnvValue != nullptr)
-		{
-			bPluginOwnsTheFrame = true;
-			std::free(EnvValue);
-		}
-	}
-	Checks.Expect(bPluginOwnsTheFrame || bSawMeshPassTiming,
-		"B4: the timings contain MeshFeature.DrawMeshes");
+	// The frame's 3D pass now has TWO legal identities and exactly one of them runs: `GPUDriven.Draw.0` on
+	// the DEFAULT `NanoMesh + GPUDriven` pipeline, and `MeshFeature.DrawMeshes` on the classic fallback
+	// (`r.GPUDriven.Instances = 0` / `MAHO_GPU_DRIVEN=0`, or no `GPUDriven.dll`). Asserting only the
+	// classic name is what this host used to do, which made "the plugin owns the frame" a silent pass.
+	Checks.Expect(bSawMeshPassTiming,
+		"B4: the timings contain the frame's 3D pass (GPUDriven.Draw.0 by default, or "
+		"MeshFeature.DrawMeshes on the classic fallback)");
 	Checks.Expect(bSawUiPassTiming, "B4: the timings contain UIFeature.DrawUI");
 	Checks.Expect(std::isfinite(GpuTimingsTotalMs) && GpuTimingsWorstPassMs < 1000.0,
 		"B4: the accumulated GPU time is finite and a single pass stayed below one second");
+
+	// ── POSITIVE: NanoMesh + GPUDriven really took the 3D pipeline ──────────────────────────────────
+	//
+	// No environment variable, no CVar: this run uses the DEFAULT. The two services are installed, the
+	// plugin published a non-empty instance table (so the scene is genuinely drawn by the multi-draw), and
+	// it holds at least three CLUSTER RANGES -- one range per cluster, so three ranges cannot come from a
+	// single hard-coded cube: the server really cooked several different meshes through `NanoMesh`.
+	if (ObjectCount > 0)
+	{
+		if (bExpectGPUDriven)
+		{
+			Checks.Expect(bSawGPUDrawPassTiming,
+				"B4/POSITIVE: the 3D pass IS GPUDriven.Draw.0 -- the default pipeline took the frame (no "
+				"environment variable, no CVar override)");
+			Checks.Expect(!bSawClassicMeshPassTiming,
+				"B4/POSITIVE: the classic per-object pass did NOT run alongside the multi-draw");
+			Checks.Expect(GPUDrivenService->IsInitialized(),
+				"POSITIVE: GPUDriven is initialized and owns the resident GPU scene");
+			Checks.Expect(GPUDrivenService->GetLastFrameStats().Instances > 0,
+				"POSITIVE: GPUDriven published instances -- the scene is drawn by the multi-draw, not "
+				"dropped");
+			Checks.Expect(GPUDrivenService->GetMeshRangeCount() >= 3,
+				"POSITIVE: GPUDriven holds >= 3 cluster ranges -- several REAL meshes were cooked and "
+				"registered through NanoMesh (no hard-coded cube)");
+			Checks.Expect(Nano != nullptr, "POSITIVE: NanoMesh.dll is installed (the Cluster-LOD cook)");
+			if (Nano != nullptr && Kit != nullptr)
+			{
+				const std::shared_ptr<const Maho::FNanoMeshAsset> CubeAsset = Kit->GetMeshNanoAsset(0);
+				const std::shared_ptr<const Maho::FNanoMeshAsset> PlaneAsset = Kit->GetMeshNanoAsset(1);
+				Checks.Expect(CubeAsset != nullptr && CubeAsset->IsValid(),
+					"POSITIVE: RenderKit::GetMeshNanoAsset(0) answered the Cube's Cluster-LOD asset");
+				Checks.Expect(PlaneAsset != nullptr && PlaneAsset->IsValid(),
+					"POSITIVE: RenderKit::GetMeshNanoAsset(1) answered the Plane's Cluster-LOD asset (the "
+					"checkerboard ground is a real mesh, not the fallback cube)");
+			}
+		}
+		else
+		{
+			// `MAHO_GPU_DRIVEN=0`: the classic path owns the frame, so the mirror image is asserted.
+			Checks.Expect(!bSawGPUDrawPassTiming && GPUDrivenService->GetInstanceCount() == 0,
+				"A/B fallback: the plugin drew nothing and was handed no instance -- MeshFeature's own "
+				"pass owns the frame");
+			Checks.Expect(Kit != nullptr && Kit->GetMeshNanoAsset(0) != nullptr,
+				"A/B fallback: the Cluster-LOD assets are still cooked (the switch changes the DRAW, not "
+				"the asset chain)");
+		}
+	}
 
 	if (bTestHotReload)
 	{

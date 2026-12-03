@@ -28,7 +28,7 @@ maho_group_sources(MahoAgentHost)
 # surface (undo history + the asset/script/play-mode/inspect path) to be live on the first frame.
 add_dependencies(MahoAgentHost Paths Name Config Log Platform ECS GameWorld SceneMirror RHI Render
 	MeshFeature Asset UI UIFeature StandardAssets RenderKit AssimpImporter Script LuaScript VFS Reflect
-	Archive Transaction FileWatch MahoMCP)
+	Archive Transaction FileWatch NanoMesh GPUDriven MahoMCP)
 
 target_link_libraries(MahoAgentHost PRIVATE
 	MahoRuntime
@@ -48,6 +48,11 @@ target_link_libraries(MahoAgentHost PRIVATE
 	StandardAssets.Interfaces
 	RenderKit.Interfaces
 	UI.Interfaces
+	# The default 3D pipeline, header-only: the host asserts that `NanoMesh` cooked the Cluster-LOD
+	# assets and that `GPUDriven` really drew the scene, but it links neither `.lib` -- both services are
+	# resolved through `Maho::GetNanoMesh()` / `Maho::GetGPUDriven()` at run time.
+	NanoMesh.Interfaces
+	GPUDriven.Interfaces
 	AssimpImporter.Interfaces
 	# Step 4.2: include path only -- the host never links Script.dll and never sees Lua/sol2.
 	Script.Interfaces

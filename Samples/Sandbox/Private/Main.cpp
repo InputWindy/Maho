@@ -18,6 +18,7 @@
 #include <ScriptBindings/IScriptBindings.h>
 #include <Physics/IPhysics.h>
 #include <NanoMesh/INanoMesh.h>
+#include <NanoMesh/NanoMeshCodec.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -9370,6 +9371,75 @@ struct FNanoMeshTestMesh
 	return Total;
 }
 
+/// @brief `true` when two cooked DAGs agree in EVERY field a `.masset` round trip must preserve.
+///
+/// The comparison is deliberately exact: the float bulk is `memcmp`-ed byte for byte and every scalar is
+/// compared with `==`, so a codec that re-derived a bound, re-normalized a normal or re-quantized a
+/// tangent would drift in the last bit and be caught here instead of passing on an epsilon.
+[[nodiscard]] bool SameNanoMeshAsset(const Maho::FNanoMeshAsset& Left, const Maho::FNanoMeshAsset& Right)
+{
+	const auto SameSphere = [](const Maho::FNanoBoundingSphere& A, const Maho::FNanoBoundingSphere& B)
+	{
+		return A.Center.X == B.Center.X && A.Center.Y == B.Center.Y && A.Center.Z == B.Center.Z
+			&& A.Radius == B.Radius;
+	};
+	const auto SameBytes = [](const auto& A, const auto& B)
+	{
+		return A.size() == B.size()
+			&& (A.empty() || std::memcmp(A.data(), B.data(), A.size() * sizeof(A.front())) == 0);
+	};
+
+	if (Left.LodCount != Right.LodCount || !SameSphere(Left.TotalBounds, Right.TotalBounds)
+		|| Left.Clusters.size() != Right.Clusters.size()
+		|| Left.Groups.size() != Right.Groups.size()
+		|| Left.Attributes.size() != Right.Attributes.size()
+		|| !SameBytes(Left.Positions, Right.Positions) || !SameBytes(Left.Normals, Right.Normals)
+		|| !SameBytes(Left.UV0, Right.UV0) || Left.Indices != Right.Indices)
+	{
+		return false;
+	}
+
+	for (std::size_t Index = 0; Index < Left.Clusters.size(); ++Index)
+	{
+		const Maho::FNanoCluster& A = Left.Clusters[Index];
+		const Maho::FNanoCluster& B = Right.Clusters[Index];
+		if (A.FirstIndex != B.FirstIndex || A.IndexCount != B.IndexCount
+			|| A.VertexOffset != B.VertexOffset || A.LodLevel != B.LodLevel
+			|| A.GroupId != B.GroupId || A.GeneratingGroupId != B.GeneratingGroupId
+			|| !SameSphere(A.Bounds, B.Bounds) || !SameSphere(A.ParentBounds, B.ParentBounds)
+			|| A.SelfError != B.SelfError || A.ParentError != B.ParentError
+			|| A.NormalCone.Axis.X != B.NormalCone.Axis.X
+			|| A.NormalCone.Axis.Y != B.NormalCone.Axis.Y
+			|| A.NormalCone.Axis.Z != B.NormalCone.Axis.Z
+			|| A.NormalCone.Cutoff != B.NormalCone.Cutoff)
+		{
+			return false;
+		}
+	}
+	for (std::size_t Index = 0; Index < Left.Groups.size(); ++Index)
+	{
+		const Maho::FNanoClusterGroup& A = Left.Groups[Index];
+		const Maho::FNanoClusterGroup& B = Right.Groups[Index];
+		if (A.FirstCluster != B.FirstCluster || A.ClusterCount != B.ClusterCount
+			|| A.LodLevel != B.LodLevel || !SameSphere(A.Bounds, B.Bounds)
+			|| A.MaxParentError != B.MaxParentError)
+		{
+			return false;
+		}
+	}
+	for (std::size_t Index = 0; Index < Left.Attributes.size(); ++Index)
+	{
+		const Maho::FNanoAttributeStream& A = Left.Attributes[Index];
+		const Maho::FNanoAttributeStream& B = Right.Attributes[Index];
+		if (A.AttributeType != B.AttributeType || A.InterpolationType != B.InterpolationType
+			|| A.ComponentCount != B.ComponentCount || !SameBytes(A.Data, B.Data))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 // ── the four EXTRA attribute streams of the multi-stream contract ───────────────────────────────
 //
 // `Tangent` / `UV1` / `Color` / `BoneIndices` are exactly the semantics the pre-multi-stream builder
@@ -10286,9 +10356,312 @@ void TestNanoMeshPlugin()
 			"NanoMesh: the clamped build still produces a legal, multi-level DAG");
 	}
 
+	// ── Part B: `.masset` persistence -- the MEMORY round trip of the 6-stream asset ────────────
+	//
+	// The DAG is only useful if it survives a save / load cycle with NOT ONE BIT changed, and if a
+	// corrupt, truncated or hostile file is refused instead of crashing or allocating 4 GiB. This half is
+	// pure CPU (no Asset.dll, no Hub, no file): `TAssetCodec<FNanoMeshAsset>::Encode` -> `Decode`.
+	Maho::FNanoMeshAsset PersistAsset;
+	{
+		FNanoMeshExtraStreams PersistStreams = MakeNanoMeshExtraStreams(Source, 1.0f);
+		BindNanoMeshExtraViews(PersistStreams);
+		Maho::FNanoMeshBuildInput PersistInput = MakeNanoMeshTestInput(Source, "SandboxNanoPersist");
+		AttachNanoMeshExtraStreams(PersistInput, PersistStreams);
+
+		Expect(NanoMesh->BuildClusterHierarchy(PersistInput, Options, PersistAsset)
+				&& PersistAsset.IsValid() && PersistAsset.Attributes.size() == 6u,
+			"NanoMesh persist: the fixture with all 6 streams builds (Normal + UV0 + Tangent + UV1 + Color + Bones)");
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Validate(PersistAsset),
+			"NanoMesh persist: Validate accepts a builder-produced asset (ranges / widths / mirrors legal)");
+
+		std::vector<std::byte> Encoded;
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Encode(PersistAsset, Encoded)
+				&& !Encoded.empty() && Maho::IsMassetBytes(Encoded),
+			"NanoMesh persist: Encode wrapped the payload into a real `.masset` image (MAST magic)");
+
+		Maho::FNanoMeshAsset Loaded;
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Decode(Encoded, Loaded) && Loaded.IsValid(),
+			"NanoMesh persist: Decode accepted the `.masset` image");
+		Expect(SameNanoMeshAsset(PersistAsset, Loaded),
+			"NanoMesh persist: LodCount / TotalBounds / Positions / Normals / UV0 / Indices / Clusters / Groups are identical");
+		Expect(Loaded.Attributes.size() == 6u
+				&& Loaded.Normals.size() == Loaded.Positions.size()
+				&& Loaded.UV0.size() == Loaded.Positions.size(),
+			"NanoMesh persist: Decode rebuilt the legacy Normals / UV0 mirrors from their streams");
+
+		bool bMirrorsExact = Loaded.Normals.size() == PersistAsset.Normals.size()
+			&& Loaded.UV0.size() == PersistAsset.UV0.size()
+			&& std::memcmp(Loaded.Normals.data(), PersistAsset.Normals.data(),
+				   Loaded.Normals.size() * sizeof(Maho::FVec3))
+				== 0
+			&& std::memcmp(Loaded.UV0.data(), PersistAsset.UV0.data(),
+				   Loaded.UV0.size() * sizeof(Maho::FVec2))
+				== 0;
+		Expect(bMirrorsExact,
+			"NanoMesh persist: the rebuilt mirrors are bit-identical to the ones the builder wrote");
+
+		std::vector<std::byte> Payload;
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::EncodePayload(PersistAsset, Payload)
+				&& !Payload.empty() && !Maho::IsMassetBytes(Payload),
+			"NanoMesh persist: EncodePayload writes the NATIVE payload only (no MAST wrapper)");
+		{
+			Maho::FNanoMeshAsset PayloadLoaded;
+			Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Decode(Payload, PayloadLoaded)
+					&& SameNanoMeshAsset(PersistAsset, PayloadLoaded),
+				"NanoMesh persist: Decode also accepts a bare payload (what ExportMassetAsync stores)");
+		}
+		{
+			Maho::FMassetHeader        Header;
+			std::span<const std::byte> Unwrapped;
+			Expect(Maho::UnpackMassetPayload(Encoded, Header, Unwrapped)
+					&& Header.TypeName == "FNanoMeshAsset" && Header.Dependencies.empty()
+					&& Unwrapped.size() == Payload.size()
+					&& std::memcmp(Unwrapped.data(), Payload.data(), Payload.size()) == 0,
+				"NanoMesh persist: the container header names 'FNanoMeshAsset' and wraps the payload verbatim");
+		}
+
+		// ── negative validation: every corrupt / truncated / hostile image is refused CLEANLY ──
+		//
+		// `ExpectRejected` pre-fills the destination, so it also proves the decoder CLEARS the output
+		// instead of handing back a half-decoded asset a consumer would happily draw.
+		const auto ExpectRejected = [](std::span<const std::byte> Bytes, const char* Label)
+		{
+			Maho::FNanoMeshAsset Rejected;
+			Rejected.Positions.resize(3u);
+			Rejected.LodCount = 7u;
+			const bool bRejected = !Maho::TAssetCodec<Maho::FNanoMeshAsset>::Decode(Bytes, Rejected)
+				&& Rejected.Positions.empty() && Rejected.Indices.empty()
+				&& Rejected.Clusters.empty() && Rejected.Attributes.empty() && !Rejected.IsValid()
+				&& Rejected.LodCount == 0u;
+			Expect(bRejected, Label);
+		};
+
+		/// Writes one little-endian `u32` into an already encoded image (a deliberate corruption).
+		const auto PokeU32 = [](std::vector<std::byte>& Bytes, std::size_t Offset, std::uint32_t Value)
+		{
+			for (int Shift = 0; Shift < 32; Shift += 8)
+			{
+				Bytes[Offset + static_cast<std::size_t>(Shift / 8)] =
+					static_cast<std::byte>((Value >> Shift) & 0xFFu);
+			}
+		};
+
+		// The offsets this test pokes are the DOCUMENTED layout constants, not magic numbers.
+		const std::size_t HeaderBytes   = static_cast<std::size_t>(
+			Maho::NanoMeshCodecDetail::KPayloadHeaderBytes);
+		const std::size_t PositionBytes = PersistAsset.Positions.size() * sizeof(Maho::FVec3);
+		const std::size_t StreamsStart  = HeaderBytes + PositionBytes
+			+ PersistAsset.Indices.size() * sizeof(std::uint32_t)
+			+ PersistAsset.Clusters.size()
+				* static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KClusterRecordBytes)
+			+ PersistAsset.Groups.size()
+				* static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KGroupRecordBytes);
+		const std::size_t SecondStreamStart = StreamsStart
+			+ static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KStreamHeaderBytes)
+			+ PersistAsset.Attributes[0].Data.size() * sizeof(float);
+
+		std::vector<std::byte> Tampered;
+		Tampered    = Payload;
+		Tampered[0] = std::byte{ 0x00 };
+		ExpectRejected(Tampered, "NanoMesh persist: a corrupted payload magic is refused");
+
+		Tampered = Payload;
+		PokeU32(Tampered, 4u, 2u);
+		ExpectRejected(Tampered,
+			"NanoMesh persist: a future payload version is refused (never a silent misinterpretation)");
+
+		Tampered = Payload;
+		PokeU32(Tampered, 8u, 0u);
+		ExpectRejected(Tampered, "NanoMesh persist: LodCount == 0 is refused");
+
+		Tampered = Payload;
+		PokeU32(Tampered, 28u, 0xFFFFFFFFu);
+		ExpectRejected(Tampered,
+			"NanoMesh persist: a 4 G-vertex count in a small file is refused BEFORE any resize (no OOM)");
+
+		Tampered = Payload;
+		PokeU32(Tampered, HeaderBytes + PositionBytes, 0xFFFFFFFFu);
+		ExpectRejected(Tampered, "NanoMesh persist: an out-of-range index is refused");
+
+		Tampered               = Payload;
+		Tampered[StreamsStart] = std::byte{ 9 };
+		ExpectRejected(Tampered, "NanoMesh persist: an unknown AttributeType is refused");
+
+		Tampered                    = Payload;
+		Tampered[StreamsStart + 4u] = std::byte{ 9 };
+		ExpectRejected(Tampered, "NanoMesh persist: a ComponentCount outside [1, 4] is refused");
+
+		Tampered                    = Payload;
+		Tampered[StreamsStart + 2u] = std::byte{ 1 };
+		ExpectRejected(Tampered, "NanoMesh persist: a non-zero reserved word is refused");
+
+		Tampered                    = Payload;
+		Tampered[SecondStreamStart] = std::byte{ 1 }; // a SECOND `Normal` stream
+		ExpectRejected(Tampered, "NanoMesh persist: a duplicated AttributeType is refused");
+
+		{
+			std::vector<std::byte> CorruptContainer = Encoded;
+			CorruptContainer[0]                     = std::byte{ 'X' };
+			ExpectRejected(CorruptContainer, "NanoMesh persist: a corrupted `.masset` magic is refused");
+		}
+		ExpectRejected(std::span<const std::byte>(Encoded.data(), 32u),
+			"NanoMesh persist: a truncated `.masset` header is refused");
+		ExpectRejected(std::span<const std::byte>(Encoded.data(), Encoded.size() / 2u),
+			"NanoMesh persist: a half-truncated `.masset` is refused");
+		ExpectRejected(std::span<const std::byte>(Encoded.data(), Encoded.size() - 6u),
+			"NanoMesh persist: a payload cut by 6 bytes is refused (never a partial stream)");
+		ExpectRejected(std::span<const std::byte>(), "NanoMesh persist: empty bytes are refused");
+
+		// The ENCODER is just as strict: an asset whose cluster range leaves the index array cannot be
+		// written, so a `.masset` can never contain a DAG a consumer would read past.
+		{
+			Maho::FNanoMeshAsset BrokenRange = PersistAsset;
+			BrokenRange.Clusters[0].FirstIndex =
+				static_cast<std::uint32_t>(BrokenRange.Indices.size());
+			std::vector<std::byte> RejectedBytes;
+			Expect(!Maho::TAssetCodec<Maho::FNanoMeshAsset>::Validate(BrokenRange)
+					&& !Maho::TAssetCodec<Maho::FNanoMeshAsset>::EncodePayload(BrokenRange,
+						RejectedBytes)
+					&& RejectedBytes.empty(),
+				"NanoMesh persist: EncodePayload refuses a cluster range that leaves the index array");
+		}
+	}
+
 	Modules.UninstallAll();
 	Expect(Maho::GetNanoMesh() == nullptr && Modules.InstalledCount() == 0,
 		"NanoMesh: UninstallAll unloaded NanoMesh.dll and withdrew the INanoMeshService");
+
+	// ── Part C: the REAL disk `.masset` loop, with the OPTIONAL asset Hub ──────────────────────
+	//
+	// The first half of this group proved the plugin installs and runs ALONE (no Asset, no Log, no RHI).
+	// This half proves the OPTIONAL integration the persistence plan asks for: with `Asset.dll` present,
+	// `NanoMesh::Startup` publishes the `"FNanoMeshAsset"` codec into the Hub's runtime registry, a
+	// guid-addressed streaming request can therefore decode a NanoMesh container BY TYPE NAME, and
+	// `Shutdown` withdraws that registration cleanly (a leftover would be a dangling closure, not a
+	// leak). `Asset` is NOT a module dependency of `NanoMesh`: it is probed through `GetAssetService()`.
+	{
+		Maho::FModuleManager HubModules;
+		HubModules.SetShadowCopyEnabled(true);
+
+		const std::array<std::string_view, 5> AssetBatch{ "Paths", "Config", "Log", "Name", "Asset" };
+		Expect(HubModules.InstallBatch(AssetBatch) && HubModules.IsInstalled("Asset"),
+			"NanoMesh persist: the asset hub (Asset.dll + its Paths/Name/Log prerequisites) installed");
+
+		// `NanoMesh` is installed AFTER the hub on purpose, and that is an architectural fact rather than
+		// a test convenience: `Asset` declares `{"Paths", "Name", "Log"}` as module dependencies, while
+		// `NanoMesh` declares NONE (it must stay installable in a process with no asset layer at all), so
+		// a single `InstallBatch` would start `NanoMesh` FIRST and its optional probe would correctly find
+		// no hub. A host that wants the `"FNanoMeshAsset"` codec published simply brings the hub up first
+		// -- which is exactly what a hot-install of a content plugin looks like.
+		Expect(HubModules.Install("NanoMesh") && HubModules.IsInstalled("NanoMesh")
+				&& HubModules.InstalledCount() == 6,
+			"NanoMesh persist: NanoMesh.dll hot-installed next to a live asset hub");
+
+		Maho::IAssetService* Hub = Maho::GetAssetService();
+		Expect(Hub != nullptr && Maho::GetNanoMesh() != nullptr,
+			"NanoMesh persist: both services resolved across the DLL boundary");
+		if (Hub == nullptr)
+		{
+			HubModules.UninstallAll();
+			return;
+		}
+
+		Expect(Hub->GetRegisteredAssetTypeCount() == 1,
+			"NanoMesh persist: NanoMesh::Startup auto-registered exactly ONE hub codec ('FNanoMeshAsset')");
+		Expect(Hub->Initialize(), "NanoMesh persist: Initialize started the AssetIO thread");
+
+		std::error_code       ErrorCode;
+		std::filesystem::path Base = std::filesystem::path(".") / "Saved" / "NanoMeshPersistTest";
+		if (Maho::IPaths* Paths = Maho::GetPaths())
+		{
+			Base = Paths->GetExecutableDir() / "Saved" / "NanoMeshPersistTest";
+		}
+		std::filesystem::remove_all(Base, ErrorCode);
+		std::filesystem::create_directories(Base, ErrorCode);
+		Expect(!ErrorCode && std::filesystem::is_directory(Base, ErrorCode),
+			"NanoMesh persist: the temporary content root exists");
+
+		const auto ToUtf8 = [](const std::filesystem::path& Path)
+		{
+			const std::u8string Utf8 = Path.u8string();
+			return std::string(reinterpret_cast<const char*>(Utf8.data()), Utf8.size());
+		};
+
+		const Maho::FAssetGuid      Guid       = Maho::MakeDeterministicGuid("Maho/NanoMesh/SM_NanoHub");
+		const std::filesystem::path MassetPath = Base / "SM_NanoHub.masset";
+
+		Expect(Hub->ExportMassetAsync<Maho::FNanoMeshAsset>(ToUtf8(MassetPath), Guid, {}, PersistAsset)
+				.IsValid(),
+			"NanoMesh persist: ExportMassetAsync queued a real `.masset` write");
+		Hub->WaitForAll();
+
+		std::error_code FileError;
+		const auto      FileBytes = std::filesystem::exists(MassetPath, FileError)
+			? std::filesystem::file_size(MassetPath, FileError)
+			: 0u;
+		Expect(!FileError && FileBytes > 0u,
+			"NanoMesh persist: the `.masset` file really exists on disk and is not empty");
+
+		Expect(Hub->ScanContentRoot(ToUtf8(Base)) == 1,
+			"NanoMesh persist: ScanContentRoot indexed exactly one container (header-only read)");
+
+		Maho::FAssetRegistryEntry Entry;
+		Expect(Hub->FindRegistryEntry(Guid, Entry) && Entry.TypeName == "FNanoMeshAsset"
+				&& !Entry.PhysicalPath.empty() && Entry.VirtualPath == "SM_NanoHub.masset"
+				&& Entry.Dependencies.empty(),
+			"NanoMesh persist: the registry maps the guid to a 'FNanoMeshAsset' container");
+
+		{
+			const Maho::FAssetHandle Imported = Hub->ImportByGuidAsync<Maho::FNanoMeshAsset>(Guid);
+			Expect(Imported.IsValid(), "NanoMesh persist: ImportByGuidAsync<FNanoMeshAsset> resolved the guid");
+			Hub->WaitForAll();
+			{
+				const std::shared_ptr<const Maho::FNanoMeshAsset> Loaded =
+					Hub->Get<Maho::FNanoMeshAsset>(Imported);
+				Expect(Loaded != nullptr && Loaded->IsValid() && SameNanoMeshAsset(PersistAsset, *Loaded),
+					"NanoMesh persist: the disk load is byte-identical (positions, 6 streams, clusters, groups)");
+			}
+			Expect(Hub->ReleaseAsset(Imported), "NanoMesh persist: the imported slot was released");
+		}
+
+		{
+			// ONE guid and NO C++ type at the decoding site: the codec `NanoMesh` published by NAME is
+			// what turns the container's `TypeName` into a decoded payload here.
+			const Maho::FAssetRequestHandle Request = Hub->RequestLoadAsync(Guid);
+			Expect(Request.IsValid(), "NanoMesh persist: RequestLoadAsync({ guid }) opened the package");
+			Hub->WaitForAll();
+
+			const Maho::FAssetRequestProgress Progress = Hub->GetRequestProgress(Request);
+			Expect(Progress.TotalCount == 1 && Progress.ReadyCount == 1 && Progress.FailedCount == 0
+					&& Progress.bComplete && Progress.bSucceeded,
+				"NanoMesh persist: the hub decoded 'FNanoMeshAsset' through its registered codec alone");
+			{
+				const std::shared_ptr<const Maho::FNanoMeshAsset> Streamed =
+					Hub->Get<Maho::FNanoMeshAsset>(Hub->ResolveGuidHandle(Guid));
+				Expect(Streamed != nullptr && SameNanoMeshAsset(PersistAsset, *Streamed),
+					"NanoMesh persist: the streamed payload reproduces the built asset byte for byte");
+			}
+			Expect(Hub->ReleaseLoadRequest(Request), "NanoMesh persist: the package released cleanly");
+		}
+
+		Expect(Hub->GetRegisteredAssetTypeCount() == 1,
+			"NanoMesh persist: the codec registry still holds exactly the one NanoMesh codec");
+
+		// ── NanoMesh unloads while Asset STAYS resident: the registration must be withdrawn ─────
+		Expect(HubModules.Uninstall("NanoMesh") && Maho::GetNanoMesh() == nullptr,
+			"NanoMesh persist: NanoMesh.dll unloaded hot while Asset.dll stayed up");
+		Expect(Hub->GetRegisteredAssetTypeCount() == 0,
+			"NanoMesh persist: NanoMesh::Shutdown withdrew its hub codec (no dangling lambda)");
+
+		Hub->Shutdown();
+		HubModules.UninstallAll();
+		Expect(Maho::GetAssetService() == nullptr && HubModules.InstalledCount() == 0,
+			"NanoMesh persist: UninstallAll unloaded every DLL of the batch");
+
+		std::filesystem::remove_all(Base, ErrorCode);
+		Expect(!std::filesystem::exists(Base, ErrorCode),
+			"NanoMesh persist: the temporary content root was removed");
+	}
 }
 
 int main()

@@ -182,6 +182,8 @@ public:
 
 	[[nodiscard]] FRHITextureHandle ResolveTextureAsset(FAssetHandle Handle) override;
 	[[nodiscard]] std::uint32_t     ResolveMeshAsset(FAssetHandle Handle) override;
+	[[nodiscard]] std::shared_ptr<const FNanoMeshAsset> GetMeshNanoAsset(
+		std::uint32_t MeshId) const noexcept override;
 	void                            ReleaseAssetMirror(FAssetHandle Handle) override;
 	[[nodiscard]] std::size_t       GetMirroredAssetCount() const noexcept override;
 	std::size_t                     SyncAssetMirrors() override;
@@ -267,6 +269,19 @@ private:
 	[[nodiscard]] std::uint32_t UploadMeshAssetPayload(const FStaticMeshAsset& Asset,
 		std::string_view DebugName);
 
+	/// @brief Cooks one already-resolved CPU mesh into a `FNanoMeshAsset` and caches it under `MeshId`.
+	///
+	/// The four streams handed in here are exactly what the GPU mirror was uploaded from (the built-in
+	/// generators' own output, or the asset plus its generated fallbacks), so the Cluster-LOD asset and the
+	/// drawn mesh are the SAME geometry. A process without `NanoMesh.dll` probes a `nullptr` and this is a
+	/// no-op: the kit keeps working with zero behavioural change.
+	void CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
+		std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
+		std::span<const std::uint32_t> Indices, std::string_view DebugName);
+
+	/// @brief Forgets the cached NanoMesh asset of `MeshId` (safe for an id that never had one).
+	void DropNanoAsset(std::uint32_t MeshId);
+
 	void ReleaseAssetMirrors();
 
 	/// @brief Destroys the stale GPU objects of a reloaded asset and re-uploads the new payload if resident.
@@ -299,6 +314,14 @@ private:
 	mutable std::mutex                                   AssetMirrorMutex;
 	std::unordered_map<std::uint64_t, FRHITextureHandle> AssetTextures;
 	std::unordered_map<std::uint64_t, std::uint32_t>     AssetMeshes;
+
+	/// @brief The Cluster-LOD asset of every `MeshId` this kit has ever cooked (keyed by `MeshId`).
+	///
+	/// Separate from the asset-mirror maps on purpose: a BUILT-IN mesh (`0..2`) has no asset handle but
+	/// still owns a NanoMesh asset, and an asset mesh outlives its handle because the renderer's geometry
+	/// pool keeps the `MeshId` alive until `DestroyMeshGeometry`.
+	mutable std::mutex NanoAssetMutex;
+	std::unordered_map<std::uint32_t, std::shared_ptr<const FNanoMeshAsset>> MeshNanoAssets;
 
 	/// @brief THIS consumer's position in the asset hub's lifecycle ring (never shared with anyone).
 	std::uint64_t AssetEventCursor = 0;
@@ -413,6 +436,86 @@ void FRenderKitModule::Shutdown()
 
 // ── Built-in geometry ───────────────────────────────────────────────────────────────────
 
+void FRenderKitModule::CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
+	std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
+	std::span<const std::uint32_t> Indices, std::string_view DebugName)
+{
+	// Zero-regression probe: a process that never installed `NanoMesh.dll` still gets every built-in
+	// mesh, every asset mirror and every draw exactly as before.
+	INanoMeshService* const Nano = GetNanoMesh();
+	if (Nano == nullptr || MeshId == KInvalidMeshId || Positions.empty() || Indices.empty())
+	{
+		return;
+	}
+
+	// The tangent stream is optional: `TangentVec4` keeps `xyz` normalized through the collapses and
+	// treats `w` (the handedness) as discrete, which is the only correct interpolation for it.
+	const std::size_t TangentFloats = Tangents.size() * 4u;
+	std::vector<float> TangentData;
+	TangentData.reserve(TangentFloats);
+	for (const FVec4& Tangent : Tangents)
+	{
+		TangentData.push_back(Tangent.X);
+		TangentData.push_back(Tangent.Y);
+		TangentData.push_back(Tangent.Z);
+		TangentData.push_back(Tangent.W);
+	}
+
+	FNanoAttributeStreamView TangentStream{};
+	TangentStream.AttributeType     = ENanoAttributeType::Tangent;
+	TangentStream.InterpolationType = ENanoInterpolationType::TangentVec4;
+	TangentStream.ComponentCount    = 4;
+	TangentStream.Data              = std::span<const float>(TangentData.data(), TangentData.size());
+
+	FNanoMeshBuildInput Input{};
+	Input.Positions = Positions;
+	Input.Normals   = Normals;
+	Input.UV0       = UV0;
+	Input.Indices   = Indices;
+	Input.DebugName = DebugName;
+	// An EMPTY span when there is no tangent stream: the builder then derives nothing extra and the
+	// asset simply carries Normal + UV0, exactly like the legacy two-stream form.
+	Input.ExtraAttributes = TangentData.empty()
+		? std::span<const FNanoAttributeStreamView>{}
+		: std::span<const FNanoAttributeStreamView>(&TangentStream, 1);
+
+	const FNanoMeshBuildOptions Options{};
+	auto                        Asset = std::make_shared<FNanoMeshAsset>();
+	if (!Nano->BuildClusterHierarchy(Input, Options, *Asset) || !Asset->IsValid())
+	{
+		MAHO_LOG_WARN("RenderKit", "NanoMesh build failed for '{}' ({} vertices / {} indices)",
+			DebugName, Positions.size(), Indices.size());
+		return;
+	}
+
+	// `[[maybe_unused]]`: a Shipping build compiles `MAHO_LOG_INFO` out, and the three diagnostic
+// counts exist only for that one line.
+	[[maybe_unused]] const std::size_t   ClusterCount = Asset->Clusters.size();
+	[[maybe_unused]] const std::uint32_t LodCount     = Asset->LodCount;
+	[[maybe_unused]] const bool          bHasTangent  = Asset->HasAttribute(ENanoAttributeType::Tangent);
+	{
+		const std::lock_guard Lock(NanoAssetMutex);
+		MeshNanoAssets[MeshId] = std::move(Asset);
+	}
+	MAHO_LOG_INFO("RenderKit",
+		"NanoMesh asset cached for MeshId {} ('{}': {} clusters / {} LODs, tangent stream {})", MeshId,
+		DebugName, ClusterCount, LodCount, bHasTangent);
+}
+
+void FRenderKitModule::DropNanoAsset(std::uint32_t MeshId)
+{
+	const std::lock_guard Lock(NanoAssetMutex);
+	MeshNanoAssets.erase(MeshId);
+}
+
+std::shared_ptr<const FNanoMeshAsset> FRenderKitModule::GetMeshNanoAsset(
+	std::uint32_t MeshId) const noexcept
+{
+	const std::lock_guard Lock(NanoAssetMutex);
+	const auto            Existing = MeshNanoAssets.find(MeshId);
+	return (Existing != MeshNanoAssets.end()) ? Existing->second : nullptr;
+}
+
 bool FRenderKitModule::UploadBuiltinMeshes()
 {
 	if (Render == nullptr || RHI == nullptr)
@@ -461,6 +564,12 @@ bool FRenderKitModule::UploadBuiltinMeshes()
 			MAHO_LOG_ERROR("RenderKit", "built-in mesh {} upload returned MeshId {}", Index, MeshId);
 			return false;
 		}
+
+		// The CPU streams are still in hand here, which is the ONLY moment a Cluster-LOD asset can be
+		// cooked without re-reading the generator: the GPU mirror has no CPU copy to build from.
+		CacheNanoAsset(MeshId, std::span<const FVec3>(Data.Positions), std::span<const FVec3>(Data.Normals),
+			std::span<const FVec2>(Data.UV0), std::span<const FVec4>(Data.Tangents),
+			std::span<const std::uint32_t>(Data.Indices), KMeshNames[Index]);
 	}
 	return true;
 }
@@ -824,7 +933,18 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 	Desc.Indices     = Asset.Indices;
 	Desc.VertexCount = static_cast<std::uint32_t>(VertexCount);
 	Desc.DebugName   = DebugName;
-	return Render->UploadMeshGeometry(Desc);
+	const std::uint32_t MeshId = Render->UploadMeshGeometry(Desc);
+
+	// The resolved streams (asset + generated fallbacks) are exactly what the Cluster-LOD asset must be
+	// cooked from, so the field-by-field `Normals` / `Tangents` / `Uv0` selections above are reused
+	// verbatim instead of being recomputed with a second, divergent fallback rule.
+	if (MeshId != KInvalidMeshId)
+	{
+		CacheNanoAsset(MeshId, std::span<const FVec3>(Asset.Positions), std::span<const FVec3>(Normals),
+			std::span<const FVec2>(Uv0), std::span<const FVec4>(Tangents),
+			std::span<const std::uint32_t>(Asset.Indices), DebugName);
+	}
+	return MeshId;
 }
 
 void FRenderKitModule::ReleaseAssetMirror(FAssetHandle Handle)
@@ -858,6 +978,9 @@ void FRenderKitModule::ReleaseAssetMirror(FAssetHandle Handle)
 		{
 			(void)Render->DestroyMeshGeometry(MeshId);
 		}
+		// The cooked Cluster-LOD asset belongs to the mesh that just went away: keeping it would hand a
+		// downstream `RegisterNanoMesh` a window whose `MeshId` the renderer has already recycled.
+		DropNanoAsset(MeshId);
 		AssetMeshes.erase(Existing);
 	}
 }
@@ -974,6 +1097,12 @@ void FRenderKitModule::ReleaseAssetMirrors()
 	}
 	AssetTextures.clear();
 	AssetMeshes.clear();
+	// Every cooked Cluster-LOD asset goes with the meshes it was built from (the built-ins are released
+	// by the renderer's own pool shutdown, which happens after this kit goes down).
+	{
+		const std::lock_guard NanoLock(NanoAssetMutex);
+		MeshNanoAssets.clear();
+	}
 }
 
 // ── Setup stage ─────────────────────────────────────────────────────────────────────────

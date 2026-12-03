@@ -488,6 +488,12 @@ struct FGPUDrivenViewState
 	/// Such a view owns no colour attachment and derives its pipeline from
 	/// `EVertexFactoryPassType::PositionOnly` (one 8 B/vertex stream, no fragment stage).
 	bool        bDepthOnly = false;
+
+	/// @brief `true` when Phase 1 clears its targets (`FGPUDrivenViewDesc::bClearTargets`).
+	///
+	/// A game pipeline that cleared the pair in its own `Setup` stage publishes `false`, so the deep
+	/// blue-grey backplate survives the geometry pass instead of being replaced by opaque black.
+	bool        bClearTargets = true;
 };
 
 // ── The built-in vertex factory (`IVertexFactory`) ──────────────────────────────────────────

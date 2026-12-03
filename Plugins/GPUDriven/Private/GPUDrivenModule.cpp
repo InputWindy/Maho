@@ -2787,6 +2787,9 @@ void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
 	Target.LightDir  = InView.LightDir;
 	Target.CameraPos = InView.CameraPos;
 	Target.bDepthOnly = InView.bDepthOnly;
+	// The clear policy is part of the view, not of the plugin: a project that already cleared the pair
+	// publishes `false` here and keeps its own backplate colour.
+	Target.bClearTargets = InView.bClearTargets;
 	if (!InView.ColorTargetName.empty())
 	{
 		Target.ColorTargetName.assign(InView.ColorTargetName);
@@ -2821,6 +2824,7 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 		Target.ColorTargetName.assign(Source.ColorTargetName);
 		Target.DepthTargetName.assign(Source.DepthTargetName);
 		Target.bDepthOnly = Source.bDepthOnly;
+		Target.bClearTargets = Source.bClearTargets;
 		// A `PositionOnly` view owns no colour target: its liveness is the depth target alone.
 		Target.bActive = !Target.DepthTargetName.empty()
 			&& (Target.bDepthOnly || !Target.ColorTargetName.empty());
@@ -3389,11 +3393,11 @@ void FGPUDrivenModule::RecordStageHooks(IRDGBuilder& RDG, EGPUDrivenStageType St
 void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv)
 {
 	++FrameCounter;
-	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
-	LastStats.Instances  = static_cast<std::uint32_t>(InstanceTable.size());
 
-	if (!bResourcesReady || !bPipelinesReady || !HasWork() || ViewCount == 0u)
+	if (!bResourcesReady || !bPipelinesReady)
 	{
+		LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
+		LastStats.Instances  = static_cast<std::uint32_t>(InstanceTable.size());
 		return;
 	}
 
@@ -3407,15 +3411,31 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	// setup time, so they stay `{}` here; the handles a hook can actually use are the plugin-owned buffers
 	// (`Instances` = this slot's resident scene, `MeshRanges`, `VisibleCount` = this view's counters).
 	FGPUDrivenFramePayload Payload{};
-	Payload.Slot           = Slot;
-	Payload.Frame          = Adv.Frame;
+	Payload.Slot       = Slot;
+	Payload.Frame      = Adv.Frame;
+	Payload.Instances  = SceneBuffers[Slot];
+	Payload.MeshRanges = MeshRangeBuffer;
+
+	// ---- Gather runs FIRST, BEFORE the `HasWork()` gate --------------------------------------------
+	//
+	// A consumer (a game's mesh feature) publishes this frame's nano meshes, instances and view from a
+	// `Gather` hook. Running the hook before the work check is what makes the hand-off SAME-FRAME and
+	// completely independent of module install order: `Gather` may bring the scene from empty to
+	// drawable, and `HasWork()` right below sees the just-published state and records the frame.
+	//
+	// This is also why the counter refresh below happens AFTER the hook: `LastStats` / the payload counts
+	// must describe what `Gather` published, not what the previous frame left behind.
+	RecordStageHooks(RDG, EGPUDrivenStageType::Gather, Payload);
+
+	LastStats.MeshRanges   = static_cast<std::uint32_t>(Ranges.size());
+	LastStats.Instances    = static_cast<std::uint32_t>(InstanceTable.size());
 	Payload.InstanceCount  = static_cast<std::uint32_t>(InstanceTable.size());
 	Payload.MeshRangeCount = static_cast<std::uint32_t>(Ranges.size());
-	Payload.Instances      = SceneBuffers[Slot];
-	Payload.MeshRanges     = MeshRangeBuffer;
 
-	// ---- Gather: this frame's instances and ranges are published; hooks may inspect them ----
-	RecordStageHooks(RDG, EGPUDrivenStageType::Gather, Payload);
+	if (!HasWork() || ViewCount == 0u)
+	{
+		return;
+	}
 
 	// ONE resident scene feeds EVERY view: a shadow cascade and the main camera cull the same instance
 	// table, which is the point of a multi-view pipeline (no per-view duplicate upload).
@@ -3782,8 +3802,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 
 		const FTaskHandle Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands,
-			Count, CullTask, DrawPush, ViewBlock, Extent, true, KDrawNames[ViewIndex], DrawPipeline,
-			PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+			Count, CullTask, DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex],
+			DrawPipeline, PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
 
 		// ---- Draw: the consumer's shading hook, after the engine's minimal draw is recorded ----
 		RecordStageHooks(RDG, EGPUDrivenStageType::Draw, Payload);

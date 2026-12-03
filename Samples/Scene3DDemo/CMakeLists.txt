@@ -17,7 +17,7 @@ maho_group_sources(MahoScene3DDemo)
 # `Reflect` / `Archive` (B2) are build-order entries exactly like `VFS` (B1): this demo resolves them
 # through `Maho::GetService<T>()` at runtime, never through a load-time import.
 add_dependencies(MahoScene3DDemo Paths Name Config Log Platform ECS GameWorld SceneMirror RHI Render
-	MeshFeature Asset UI UIFeature StandardAssets RenderKit VFS Reflect Archive)
+	MeshFeature Asset UI UIFeature StandardAssets RenderKit VFS Reflect Archive NanoMesh GPUDriven)
 
 target_link_libraries(MahoScene3DDemo PRIVATE
 	MahoRuntime
@@ -36,6 +36,11 @@ target_link_libraries(MahoScene3DDemo PRIVATE
 	Asset.Interfaces
 	StandardAssets.Interfaces
 	RenderKit.Interfaces
+	# Pure header-only interface targets: the demo RESOLVES the services through
+	# `Maho::GetGPUDriven()` / `Maho::GetNanoMesh()` at run time, so neither `GPUDriven.dll` nor
+	# `NanoMesh.dll` ever reaches this executable's import table.
+	GPUDriven.Interfaces
+	NanoMesh.Interfaces
 	UI.Interfaces
 )
 target_compile_features(MahoScene3DDemo PRIVATE cxx_std_20)

@@ -31,6 +31,9 @@ maho_add_plugin(
 		Asset.Interfaces
 		StandardAssets.Interfaces
 		RHI.Interfaces
+		# The pure-CPU Cluster-LOD container (`FNanoMeshAsset`). Header-only: `INanoMesh.h` names `Math`
+		# and the standard library, so this adds an include path and NO import.
+		NanoMesh.Interfaces
 		Math
 	PRIVATE_DEPS
 		Config.Interfaces
