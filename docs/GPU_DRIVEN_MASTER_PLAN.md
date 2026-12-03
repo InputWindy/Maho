@@ -154,6 +154,18 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.2c 第三次尝试：错误从「无屏障」推进到「同一纹理两个状态机」（第 22 轮，已回滚）**
+> 本轮把链路全部打通（管线初始化、per-slot 链分配、`DepthToColor`/`HzbBuild` 两个 RDG Pass、上一帧武装、
+> occluder 经 `ImportExternalTexture(..., StorageWrite)` + `ReadTexture(..., ShaderRead)` 声明），
+> 校验错误从 `GENERAL vs UNDEFINED` 变成 **`expects GENERAL, current SHADER_READ_ONLY_OPTIMAL`** ——
+> 说明屏障本身生成对了，剩下的是**同一张纹理在同一帧被两个不同的导入句柄使用**：
+> cull 以 `ShaderRead` 采样 `HzbChain[prev][1]`，而 build 以 `StorageWrite` 写 `HzbChain[cur][1]`；
+> RDG 按**导入句柄**分别跟踪状态，两个句柄指向同一张 RHI 纹理，于是谁也不知道对方动过它。
+> **修法（下一轮直接做）**：让 build 不再写「本帧 cull 正在采样」的那张纹理 ——
+> 即链必须**按 (slot) 双缓冲到 (slot, view) 两级**，或简单地把 `SlotCount` 断言为 `>= 2` 并保证
+> `PreviousSlot != Slot`；同时给 `HzbSlotBuilt` 加"已采样"标记，避免同帧读后写。
+> 另一个更省事的方向：**每帧只建链、不采样**，把采样推迟一帧（现在的设计正是如此），
+> 那么只要保证 build 写的 slot ≠ cull 采样的 slot，两个状态机就不冲突 —— 关键是 `SlotCount >= 2` 时要成立。
 > **P3.2c 第二次尝试的精确断点（第 21 轮，已回滚）**——帧内链已经跑起来了，只差一处：
 > 1. ✅ `EnsureHzbPipelines()` 在 `Initialize` 建好两个 compute 管线（否则 `vkCmdDispatch` 无管线可绑）；
 > 2. ✅ 每 slot 一套 `DepthColor + 4 级金字塔`（`EnsureHzbChain`），`DepthToColor` 与 `HzbBuild` 两个 **RDG Pass** 录制成功；
