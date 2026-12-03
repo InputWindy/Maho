@@ -278,6 +278,14 @@ public:
 	virtual bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
 		std::uint32_t SourceHeight, std::uint32_t LevelCount,
 		std::vector<std::vector<std::byte>>& OutLevels) = 0;
+
+	/// @brief Arms (or disarms) the depth test the cull pass runs against a hierarchical-Z texture.
+	///
+	/// @param HzbTexture A sampled RGBA8 texture whose R channel holds the occluder depth (level 0 is what
+	///                   the cull fetches today; level selection lands with the two-phase loop).
+	/// @param bEnabled   `false` disables the test entirely -- the regression uses this as the A/B switch
+	///                   that must leave the visible set untouched.
+	virtual void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the HZB debug probe (`nullptr` when not installed).

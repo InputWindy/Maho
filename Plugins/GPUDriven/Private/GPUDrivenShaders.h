@@ -160,6 +160,9 @@ layout(set = 0, binding = 0) uniform CullView
   mat4 uViewProj;
 } uView;
 
+// Level 0 of the hierarchical-Z pyramid (P3.2). Sampled, not a storage image: the cull only reads it.
+layout(set = 0, binding = 4) uniform sampler2D uHzb;
+
 layout(push_constant) uniform Push
 {
   vec4 uParams; // x = count, y = per-bucket capacity, z = range count, w = occlusion enabled
@@ -189,6 +192,23 @@ void main()
       if (dot(uView.uPlanes[Plane].xyz, Inst.Bounds.xyz) + uView.uPlanes[Plane].w < -Radius)
       {
         return; // fully outside this plane
+      }
+    }
+  }
+
+  // Hierarchical-Z test (P3.2). Conservative by construction: the NEAR edge of the bound is compared
+  // against the occluder, so a box that merely touches the occluder stays visible.
+  if (pc.uParams.w > 0.5)
+  {
+    const vec4 Clip = uView.uViewProj * vec4(Inst.Bounds.xyz, 1.0);
+    if (Clip.w > 0.0)
+    {
+      const vec2  Uv       = clamp(Clip.xy / Clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+      const float Occluder = textureLod(uHzb, Uv, 0.0).r;
+      const float NearZ    = clamp(Clip.z / Clip.w, 0.0, 1.0) - Radius / max(Clip.w, 1.0e-3);
+      if (NearZ > Occluder)
+      {
+        return; // the whole bound is behind what the depth buffer already covers here
       }
     }
   }

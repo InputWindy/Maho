@@ -507,7 +507,8 @@ public:
 	/// @brief Builds the HZB chain from `Source` and reads every level back (blocking; debug only).
 	bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
 		std::uint32_t SourceHeight, std::uint32_t LevelCount,
-		std::vector<std::vector<std::byte>>& OutLevels) override;;
+		std::vector<std::vector<std::byte>>& OutLevels) override;
+	void SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled) override;;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
@@ -703,6 +704,12 @@ private:
 	std::uint32_t                     HzbLevelCount = 0;
 	std::uint32_t                     HzbWidth      = 0;
 	std::uint32_t                     HzbHeight     = 0;
+	/// @brief The occluder texture the cull pass samples (level 0) and whether the test is armed.
+	FRHITextureHandle HzbOccluder{};
+	/// @brief A 1x1 all-far pyramid bound when the test is disarmed (the layout always declares the slot).
+	FRHITextureHandle HzbFallback{};
+	bool              bOcclusionEnabled = false;
+
 	FRHIComputePipelineHandle         HzbPipeline{};
 	std::vector<std::uint32_t>        HzbSpirv;
 

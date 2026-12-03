@@ -3079,6 +3079,89 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			(void)Driven->SetViews(std::span<const Maho::FGPUDrivenViewDesc>(Views, 1));
 		}
 
+		// ---- P3.2: the HZB test gates the cull, and disarming it restores the full set ----
+		//
+		// Three directions, all on ONE instance, so the assertion is about the test itself rather than about
+		// where anything happens to sit on screen:
+		//   * an all-NEAR pyramid  -> the instance is behind it -> culled;
+		//   * an all-FAR pyramid   -> nothing occludes it      -> kept;
+		//   * occlusion disarmed   -> kept, whatever the pyramid says.
+		Maho::IGPUDrivenHzbProbe* HzbProbe = Maho::GetGPUDrivenHzbProbe();
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			const auto MakeDepthTexture = [&RHI](std::uint8_t DepthByte)
+			{
+				Maho::FRHITextureDesc Desc{};
+				Desc.Width     = 1;
+				Desc.Height    = 1;
+				Desc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+				Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst
+					| Maho::ERHITextureUsage::Storage;
+				Desc.DebugName = "P3.2.Hzb";
+				const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+				std::vector<std::byte> Bytes{ static_cast<std::byte>(DepthByte), std::byte{ 0 },
+					std::byte{ 0 }, std::byte{ 0xFF } };
+				(void)RHI.UploadTexture(Texture, Bytes);
+				return Texture;
+			};
+
+			const Maho::FRHITextureHandle NearHzb = MakeDepthTexture(0);
+			const Maho::FRHITextureHandle FarHzb  = MakeDepthTexture(255);
+			Checks.Expect(NearHzb.IsValid() && FarHzb.IsValid(),
+				"P3.2: two 1x1 occluder pyramids uploaded (all-near / all-far)");
+
+			// One instance in front of the camera, published on its own so nothing else moves the count.
+			std::vector<Maho::FGPUDrivenInstanceDesc> Single(1);
+			Single[0].MeshId       = MeshA;
+			Single[0].BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Single[0].BoundsRadius = 0.5f;
+			Single[0].Bucket       = 0;
+			Driven->SetInstances(Single);
+
+			std::uint32_t Seen = 0xFFFFFFFFu;
+			const auto RunOcclusionFrame = [&](std::uint64_t FrameOffset, Maho::FRHITextureHandle Hzb,
+											   bool bEnabled)
+			{
+				HzbProbe->SetOcclusionSource(Hzb, bEnabled);
+				const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + FrameOffset);
+				Render.BuildFrame(Tasks, Adv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+				(void)Driven->GetGpuVisibleCount(0u, Seen);
+			};
+
+			RunOcclusionFrame(9u, NearHzb, true);
+			Checks.Expect(Seen == 0u, "P3.2: an all-near pyramid culls the instance behind it");
+
+			RunOcclusionFrame(10u, FarHzb, true);
+			Checks.Expect(Seen == 1u, "P3.2: an all-far pyramid keeps it (no false positive)");
+
+			RunOcclusionFrame(11u, NearHzb, false);
+			Checks.Expect(Seen == 1u, "P3.2: disarming the test restores the instance");
+
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+			if (NearHzb.IsValid())
+			{
+				RHI.DestroyTexture(NearHzb);
+			}
+			if (FarHzb.IsValid())
+			{
+				RHI.DestroyTexture(FarHzb);
+			}
+			// Restore the full set AND render it once: the draw assertions below read back the LAST frame's
+			// colour target, which the single-instance frames above left white.
+			Driven->SetInstances(Culled);
+			// One frame per ring slot, so slot 0 -- the one the readback below samples -- is guaranteed to
+			// hold the restored material-coloured frame.
+			for (std::uint64_t Restore = 12u; Restore < 15u; ++Restore)
+			{
+				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
+				Render.BuildFrame(Tasks, RestoreAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in

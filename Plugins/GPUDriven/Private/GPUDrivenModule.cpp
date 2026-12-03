@@ -304,6 +304,25 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 
 	bIndirectSupported = InRHI.GetCapabilities().bMultiDrawIndirect;
 
+	// The all-far fallback the cull binds when no occluder is armed: the layout ALWAYS declares the sampled
+	// slot, and an unbound descriptor is a validation error even when the shader skips the fetch.
+	if (!HzbFallback.IsValid())
+	{
+		FRHITextureDesc HzbDesc{};
+		HzbDesc.Width     = 1;
+		HzbDesc.Height    = 1;
+		HzbDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+		HzbDesc.Usage     = ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst
+			| ERHITextureUsage::Storage;
+		HzbDesc.DebugName = "GPUDriven.HzbFallback";
+		HzbFallback = InRHI.CreateTexture(HzbDesc);
+		if (HzbFallback.IsValid())
+		{
+			const std::byte FarPixel[4] = { std::byte{ 0xFF }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0xFF } };
+			(void)InRHI.UploadTexture(HzbFallback, std::span<const std::byte>(FarPixel, 4));
+		}
+	}
+
 	// One instance buffer per ring slot: a slot's buffer is written while a previous frame that used the
 	// SAME slot has already been fenced (the renderer's admission task).
 	const std::size_t FramesInFlight = (std::max)(std::size_t{ 1 }, Render->GetFramesInFlight());
@@ -1081,6 +1100,12 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 	return true;
 }
 
+void FGPUDrivenModule::SetOcclusionSource(FRHITextureHandle HzbTexture, bool bEnabled)
+{
+	HzbOccluder        = HzbTexture;
+	bOcclusionEnabled  = bEnabled;
+}
+
 std::size_t FGPUDrivenModule::GetMaterialCount() const noexcept
 {
 	std::size_t Live = 0;
@@ -1413,6 +1438,7 @@ bool FGPUDrivenModule::CreatePipelines()
 	CullDesc.ComputeSpirv             = CullSpirv;
 	CullDesc.PushConstantBytes        = KCullPushBytes;
 	CullDesc.UniformBindingCount      = 1; // binding 0 = FGPUDrivenCullView
+	CullDesc.SampledTextureBindingCount = 1; // binding 4 = the HZB occluder
 	CullDesc.StorageBufferBindingCount = KGPUDrivenStorageBufferCount;
 	CullDesc.DebugName                = "GPUDriven.Cull";
 	CullPipeline = Render->GetOrCreateComputePipeline(CullDesc);
@@ -1872,7 +1898,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		FGPUDrivenCullPush CullPush{};
 		CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),
 			static_cast<float>(MaxInstances), static_cast<float>(Ranges.size()),
-			0.0f /* occlusion (P3.2) not wired yet */ };
+			(bOcclusionEnabled && HzbOccluder.IsValid()) ? 1.0f : 0.0f };
 		const std::uint32_t Groups = static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
 
 		const FTaskHandle CullTask = RDG.AddPass(KCullNames[ViewIndex],
@@ -1914,6 +1940,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 					List.BindComputePipeline(CullPipeline);
 					List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
+					List.BindSampledTexture(0, HzbOccluder.IsValid() ? HzbOccluder : HzbFallback, ERHISamplerType::NearestClamp);
 					List.BindStorageBuffer(0, InstanceBuffer);
 					List.BindStorageBuffer(1, RangeBuffer);
 					List.BindStorageBuffer(2, CommandBuffer);
