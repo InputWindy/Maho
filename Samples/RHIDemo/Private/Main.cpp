@@ -3294,7 +3294,6 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 			RHI.WaitIdle();
 		}
-
 		// ---- P4.1: the 100k-instance benchmark (the "is it industrial" number) ----
 		//
 		// A 316x316 grid of instances in front of the camera. The claims worth asserting are NOT "it is fast"
@@ -3320,7 +3319,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 			Driven->SetInstances(Bench);
 
-			std::uint64_t BenchFrame = 40u;
+			std::uint64_t BenchFrame = 110u;
 			const auto RunBenchFrame = [&]()
 			{
 				const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + BenchFrame);
@@ -3382,7 +3381,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 
 			// Restore the small material-coloured set for the draw assertions that follow.
 			Driven->SetInstances(Culled);
-			for (std::uint64_t Restore = 60u; Restore < 63u; ++Restore)
+			for (std::uint64_t Restore = 130u; Restore < 133u; ++Restore)
 			{
 				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
 				Render.BuildFrame(Tasks, RestoreAdv);

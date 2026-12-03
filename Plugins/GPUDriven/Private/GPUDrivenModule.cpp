@@ -2385,6 +2385,10 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 
 	const std::uint32_t ExtentW = Extent.Width;
 	const std::uint32_t ExtentH = Extent.Height;
+	// Declared OUTSIDE the mirror block: the Phase-2 re-test that follows it needs both, and a handle
+	// scoped to the build block is exactly how the first attempt at this wiring failed to compile.
+	FRDGTextureHandle Level1Graph{};
+	FTaskHandle       LastChainTask{};
 		const FRDGTextureHandle Mirror0 = RDG.ImportExternalTexture("GPUDriven.DepthColor",
 			HzbChain[ChainParity][0], [&]
 			{
@@ -2421,11 +2425,8 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 					};
 				});
 
-			// The Phase-2 re-test reads level 1 of THIS frame's chain. It must reuse the graph handle the
-			// build pass produced: importing the same texture a second time under another name gives the
-			// RDG two independent state machines on one image, which is exactly the bug that made the
-			// "closed" two-phase loop observe stale contents.
-			FRDGTextureHandle Level1Graph{};
+			// The Phase-2 re-test reads level 1 of THIS frame's chain, through the SAME graph handle the
+			// build pass produced (a second import of one texture is a second state machine on it).
 			for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
 			{
 				FRHITextureDesc LevelDesc{};
@@ -2441,6 +2442,10 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				{
 					break;
 				}
+				if (Level == 1u)
+				{
+					Level1Graph = Destination;
+				}
 				const FRDGTextureHandle Source = (Level == 1u)
 					? Mirror0 : RDG.ImportExternalTexture("GPUDriven.HzbChain",
 						HzbChain[ChainParity][Level - 1u], LevelDesc, ERHITextureState::Undefined);
@@ -2451,7 +2456,7 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				{
 					break;
 				}
-				(void)RDG.AddPass("GPUDriven.HzbBuild",
+				LastChainTask = RDG.AddPass("GPUDriven.HzbBuild",
 					[this, Source, Destination, LevelParams](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
 						Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
@@ -2482,22 +2487,14 @@ void FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	{
 		return;
 	}
-	const FRHITextureDesc LevelDesc = [&]
-	{
-		FRHITextureDesc D{};
-		D.Width     = (std::max)(1u, ExtentW >> 1u);
-		D.Height    = (std::max)(1u, ExtentH >> 1u);
-		D.MipLevels = 1;
-		D.Format    = ERHIFormat::R8G8B8A8_UNorm;
-		D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
-		return D;
-	}();
-	const FRDGTextureHandle CurrentHzb = RDG.ImportExternalTexture("GPUDriven.Phase2Hzb",
-		HzbChain[ChainParity][1], LevelDesc, ERHITextureState::StorageWrite);
-	if (!CurrentHzb.IsValid())
+	// Reuse the handle the build pass produced. Importing the SAME texture again under another name gives
+	// the RDG a second state machine on one image -- the level still holds `StorageWrite` state, the second
+	// import claims `Undefined`, and the re-test reads stale contents (or is never ordered after the build).
+	if (!Level1Graph.IsValid())
 	{
 		return;
 	}
+	const FRDGTextureHandle CurrentHzb = Level1Graph;
 
 	const std::uint32_t Phase2Params[4] = { static_cast<std::uint32_t>(InstanceTable.size()),
 		static_cast<std::uint32_t>(MaxInstances), static_cast<std::uint32_t>(Ranges.size()), 0u };
