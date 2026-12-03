@@ -1640,8 +1640,22 @@ void main()
     vec4 tint = vColor;
     if (type > 0.5 && type < 1.5)
     {
-        // A stroked line: the quad is already the ribbon, so only the edge needs anti-aliasing.
-        coverage = 1.0 - smoothstep(0.55, 1.0, abs(vUV.y * 2.0 - 1.0));
+        if (vParams2.z > 0.0)
+        {
+            // PIXEL-ACCURATE stroke (the vector font's segments): the quad is the ribbon plus a
+            // one-pixel margin, so the coverage can be derived from the real perpendicular distance
+            // in pixels. The old smoothstep on the parametric UV spent most of the ribbon on the
+            // ramp, which is why thin strokes looked dashed instead of solid.
+            vec2 dir = normalize(vParams1.yz + vec2(1e-4, 0.0));
+            vec2 perp = vec2(-dir.y, dir.x);
+            float dist = abs(dot(vPixel - vParams2.xy, perp));
+            coverage = clamp(vParams2.z + 0.5 - dist, 0.0, 1.0);
+        }
+        else
+        {
+            // A stroked line: the quad is already the ribbon, so only the edge needs anti-aliasing.
+            coverage = 1.0 - smoothstep(0.55, 1.0, abs(vUV.y * 2.0 - 1.0));
+        }
     }
     else if (type > 1.5 && type < 2.5)
     {

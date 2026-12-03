@@ -61,7 +61,7 @@ inline constexpr std::size_t KJimaoMaxSkinMatrices = 1024;
 inline constexpr std::size_t KJimaoMaxParticles = 8192;
 
 /// @brief How many HUD instances (expanded primitives / glyph quads) one frame may push.
-inline constexpr std::size_t KJimaoMaxHudInstances = 2048;
+inline constexpr std::size_t KJimaoMaxHudInstances = 8192;
 
 /// @brief What a particle billboard/beam/decal represents (drives blending + shading in one shader).
 ///

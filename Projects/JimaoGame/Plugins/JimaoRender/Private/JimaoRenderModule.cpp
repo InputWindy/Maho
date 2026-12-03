@@ -1,4 +1,4 @@
-﻿/// @file
+/// @file
 /// @brief `FJimaoRenderModule`: lifetime, GPU resources, the mesh / material registries, the per-frame
 ///        staging build and the `Jimao.SetupPass` + `Jimao.EnvBakePass` bodies.
 ///
@@ -1843,6 +1843,167 @@ void FJimaoRenderModule::BuildParticleStaging()
 	Append(Decals);
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// The HUD's VECTOR stroke font
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Every glyph is a set of line segments and circular arcs in an em box of 6 x 7 units (baseline at
+// y = 0, cap height 7). At emission time each arc is tessellated with a segment count derived from
+// its ON-SCREEN radius, so the curves stay smooth at any scale -- that is what a bitmap glyph can
+// never do, and what turned the old 5x7 raster into the blocky text this replaced.
+//
+// The stroke is drawn as an anti-aliased thick line per segment (the HUD's existing `Line`
+// primitive), with every segment extended by half the stroke width so the joints close up.
+
+namespace
+{
+
+/// @brief Pixels per em unit at `Scale` 1: cap height (7 em) ends up 12.6 px, advance 12 px.
+inline constexpr float KHudFontUnitPerScale = 12.0f / 6.6f;
+
+/// @brief Stroke width in em units (a segment is this thick on screen).
+inline constexpr float KHudFontStrokeEm = 1.45f;
+
+/// @brief Horizontal condensation: the em box is 6 units wide but the advance is 6.6, so the glyphs
+/// draw at 86% width to leave a real side bearing. Without it wide letters (M, W, R) touch their
+/// neighbours and a line reads as one continuous smear.
+inline constexpr float KHudFontWidthScale = 0.86f;
+
+/// @brief One segment sink: em-space line, already in screen pixels.
+template <typename FSegments>
+void EmitHudGlyph(char Code, float Unit, FSegments&& Segment)
+{
+	// `Line` / `Arc` speak em units; `Segment` receives PIXELS.
+	const auto Line = [&](float X0, float Y0, float X1, float Y1)
+	{
+		Segment(X0 * Unit * KHudFontWidthScale, Y0 * Unit, X1 * Unit * KHudFontWidthScale, Y1 * Unit);
+	};
+	const auto Arc = [&](float Cx, float Cy, float R, float A0Deg, float A1Deg)
+	{
+		const float A0 = A0Deg * 3.14159265f / 180.0f;
+		const float A1 = A1Deg * 3.14159265f / 180.0f;
+		// Screen-space tessellation: one segment per ~4 px of arc length, clamped.
+		const float ArcPixels = std::fabs(A1 - A0) * R * Unit;
+		const int   Steps = (std::max)(2, (std::min)(48, static_cast<int>(std::ceil(ArcPixels / 4.0f))));
+		float PrevX = Cx + std::cos(A0) * R;
+		float PrevY = Cy + std::sin(A0) * R;
+		for (int Step = 1; Step <= Steps; ++Step)
+		{
+			const float T = A0 + (A1 - A0) * (static_cast<float>(Step) / static_cast<float>(Steps));
+			const float X = Cx + std::cos(T) * R;
+			const float Y = Cy + std::sin(T) * R;
+			Segment(PrevX * Unit, PrevY * Unit, X * Unit, Y * Unit);
+			PrevX = X;
+			PrevY = Y;
+		}
+	};
+	const auto Circle = [&](float Cx, float Cy, float R) { Arc(Cx, Cy, R, 0.0f, 360.0f); };
+
+	switch (Code)
+	{
+	case 'A': Line(0.0f, 0.0f, 3.0f, 7.0f); Line(3.0f, 7.0f, 6.0f, 0.0f); Line(1.05f, 2.4f, 4.95f, 2.4f); break;
+	case 'B':
+		Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 3.1f, 7.0f);
+		Arc(3.1f, 5.25f, 1.75f, 90.0f, -90.0f); Line(0.0f, 3.5f, 3.1f, 3.5f);
+		Arc(3.1f, 1.75f, 1.75f, 90.0f, -90.0f); Line(0.0f, 0.0f, 3.1f, 0.0f);
+		break;
+	case 'C': Arc(3.0f, 3.5f, 2.95f, 48.0f, 312.0f); break;
+	case 'D':
+		Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 2.2f, 7.0f);
+		Arc(2.2f, 3.5f, 3.5f, 90.0f, -90.0f); Line(0.0f, 0.0f, 2.2f, 0.0f);
+		break;
+	case 'E': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 4.5f, 7.0f); Line(0.0f, 3.55f, 3.8f, 3.55f); Line(0.0f, 0.0f, 4.5f, 0.0f); break;
+	case 'F': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 4.5f, 7.0f); Line(0.0f, 3.7f, 3.6f, 3.7f); break;
+	case 'G': Arc(3.0f, 3.5f, 2.95f, 48.0f, 312.0f); Line(5.95f, 3.5f, 3.1f, 3.5f); break;
+	case 'H': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(6.0f, 0.0f, 6.0f, 7.0f); Line(0.0f, 3.5f, 6.0f, 3.5f); break;
+	case 'I': Line(1.10f, 7.0f, 3.10f, 7.0f); Line(1.10f, 0.0f, 3.10f, 0.0f); Line(2.10f, 7.0f, 2.10f, 0.0f); break;
+	case 'J': Line(4.6f, 7.0f, 4.6f, 1.9f); Arc(2.3f, 1.9f, 2.3f, 0.0f, -180.0f); break;
+	case 'K': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 3.3f, 5.2f, 7.0f); Line(0.0f, 3.3f, 5.4f, 0.0f); break;
+	case 'L': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 0.0f, 4.4f, 0.0f); break;
+	case 'M': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 3.0f, 2.2f); Line(3.0f, 2.2f, 6.0f, 7.0f); Line(6.0f, 7.0f, 6.0f, 0.0f); break;
+	case 'N': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 6.0f, 0.0f); Line(6.0f, 0.0f, 6.0f, 7.0f); break;
+	case 'O': Circle(3.0f, 3.5f, 2.95f); break;
+	case 'P': Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 3.3f, 7.0f); Arc(3.3f, 5.25f, 1.75f, 90.0f, -90.0f); Line(0.0f, 3.5f, 3.3f, 3.5f); break;
+	case 'Q': Circle(3.0f, 3.5f, 2.95f); Line(3.7f, 1.5f, 5.9f, 0.1f); break;
+	case 'R':
+		Line(0.0f, 0.0f, 0.0f, 7.0f); Line(0.0f, 7.0f, 3.3f, 7.0f);
+		Arc(3.3f, 5.25f, 1.75f, 90.0f, -90.0f); Line(0.0f, 3.5f, 3.3f, 3.5f); Line(3.0f, 3.5f, 5.8f, 0.0f);
+		break;
+	case 'S':
+		// Angular by design: the two-bowl arc version kept collapsing into a stack of bars at small
+		// sizes, and an S that reads as an equals sign is worse than an S that is not perfectly round.
+		Line(5.25f, 5.55f, 3.85f, 6.9f); Line(3.85f, 6.9f, 1.55f, 6.9f); Line(1.55f, 6.9f, 0.85f, 5.55f);
+		Line(0.85f, 5.55f, 3.60f, 3.60f); Line(3.60f, 3.60f, 5.25f, 1.60f); Line(5.25f, 1.60f, 4.25f, 0.15f);
+		Line(4.25f, 0.15f, 1.55f, 0.15f); Line(1.55f, 0.15f, 0.60f, 1.25f);
+		break;
+	case 'T': Line(0.0f, 7.0f, 6.0f, 7.0f); Line(3.0f, 7.0f, 3.0f, 0.0f); break;
+	case 'U': Line(0.0f, 7.0f, 0.0f, 2.2f); Arc(3.0f, 2.2f, 3.0f, 180.0f, 360.0f); Line(6.0f, 7.0f, 6.0f, 2.2f); break;
+	case 'V': Line(0.0f, 7.0f, 3.0f, 0.0f); Line(3.0f, 0.0f, 6.0f, 7.0f); break;
+	case 'W': Line(0.0f, 7.0f, 1.6f, 0.0f); Line(1.6f, 0.0f, 3.0f, 4.8f); Line(3.0f, 4.8f, 4.4f, 0.0f); Line(4.4f, 0.0f, 6.0f, 7.0f); break;
+	case 'X': Line(0.0f, 7.0f, 6.0f, 0.0f); Line(6.0f, 7.0f, 0.0f, 0.0f); break;
+	case 'Y': Line(0.0f, 7.0f, 3.0f, 3.4f); Line(6.0f, 7.0f, 3.0f, 3.4f); Line(3.0f, 3.4f, 3.0f, 0.0f); break;
+	case 'Z': Line(0.0f, 7.0f, 6.0f, 7.0f); Line(6.0f, 7.0f, 0.0f, 0.0f); Line(0.0f, 0.0f, 6.0f, 0.0f); break;
+
+	case '0': Circle(3.0f, 3.5f, 2.95f); Line(4.1f, 5.2f, 1.9f, 1.8f); break;
+	case '1': Line(1.0f, 5.4f, 3.0f, 7.0f); Line(3.0f, 7.0f, 3.0f, 0.0f); Line(1.0f, 0.0f, 5.0f, 0.0f); break;
+	case '2':
+		Line(0.75f, 5.75f, 2.05f, 6.90f); Line(2.05f, 6.90f, 4.05f, 6.90f); Line(4.05f, 6.90f, 5.25f, 5.55f);
+		Line(5.25f, 5.55f, 5.25f, 4.35f); Line(5.25f, 4.35f, 0.45f, 0.60f); Line(0.45f, 0.60f, 0.45f, 0.10f);
+		Line(0.45f, 0.10f, 5.70f, 0.10f);
+		break;
+	case '3':
+		Line(0.75f, 5.85f, 2.05f, 6.90f); Line(2.05f, 6.90f, 4.15f, 6.90f); Line(4.15f, 6.90f, 5.25f, 5.70f);
+		Line(5.25f, 5.70f, 5.25f, 4.20f); Line(5.25f, 4.20f, 3.90f, 3.55f); Line(3.90f, 3.55f, 5.35f, 2.85f);
+		Line(5.35f, 2.85f, 5.35f, 1.10f); Line(5.35f, 1.10f, 4.15f, 0.10f); Line(4.15f, 0.10f, 1.95f, 0.10f);
+		Line(1.95f, 0.10f, 0.65f, 1.20f); Line(3.90f, 3.55f, 1.70f, 3.55f);
+		break;
+	case '4': Line(4.3f, 0.0f, 4.3f, 7.0f); Line(4.3f, 7.0f, 0.2f, 2.3f); Line(0.2f, 2.3f, 5.7f, 2.3f); break;
+	case '5':
+		Line(5.25f, 6.90f, 1.35f, 6.90f); Line(1.35f, 6.90f, 1.05f, 4.05f); Line(1.05f, 4.05f, 3.80f, 4.05f);
+		Line(3.80f, 4.05f, 5.30f, 2.85f); Line(5.30f, 2.85f, 5.30f, 1.05f); Line(5.30f, 1.05f, 4.05f, 0.10f);
+		Line(4.05f, 0.10f, 1.55f, 0.10f); Line(1.55f, 0.10f, 0.60f, 1.10f);
+		break;
+	case '6':
+		Line(5.30f, 6.60f, 3.20f, 6.90f); Line(3.20f, 6.90f, 1.45f, 6.20f); Line(1.45f, 6.20f, 0.60f, 4.20f);
+		Line(0.60f, 4.20f, 0.60f, 1.60f); Line(0.60f, 1.60f, 1.70f, 0.10f); Line(1.70f, 0.10f, 4.15f, 0.10f);
+		Line(4.15f, 0.10f, 5.30f, 1.55f); Line(5.30f, 1.55f, 5.30f, 2.75f); Line(5.30f, 2.75f, 4.15f, 3.95f);
+		Line(4.15f, 3.95f, 0.75f, 3.95f);
+		break;
+	case '7': Line(0.2f, 7.0f, 5.8f, 7.0f); Line(5.8f, 7.0f, 2.4f, 0.0f); break;
+	case '8': Circle(3.0f, 5.2f, 1.8f); Circle(3.0f, 1.9f, 1.95f); break;
+	case '9':
+		Line(5.30f, 2.60f, 5.30f, 5.30f); Line(5.30f, 5.30f, 4.15f, 6.90f); Line(4.15f, 6.90f, 1.75f, 6.90f);
+		Line(1.75f, 6.90f, 0.65f, 5.45f); Line(0.65f, 5.45f, 0.65f, 4.20f); Line(0.65f, 4.20f, 1.80f, 3.00f);
+		Line(1.80f, 3.00f, 5.35f, 3.00f); Line(5.30f, 2.60f, 4.15f, 0.10f); Line(4.15f, 0.10f, 1.65f, 0.10f);
+		Line(1.65f, 0.10f, 0.60f, 1.15f);
+		break;
+
+	case '.': Line(0.15f, 0.0f, 0.75f, 0.0f); Line(0.75f, 0.0f, 0.75f, 0.6f); Line(0.75f, 0.6f, 0.15f, 0.6f); Line(0.15f, 0.6f, 0.15f, 0.0f); break;
+	case ',': Line(0.5f, 0.7f, 0.5f, 0.0f); Line(0.5f, 0.0f, 0.0f, -1.0f); break;
+	case ':': Line(0.3f, 1.6f, 0.85f, 1.6f); Line(0.3f, 0.0f, 0.85f, 0.0f); break;
+	case ';': Line(0.3f, 1.6f, 0.85f, 1.6f); Line(0.5f, 0.6f, 0.5f, 0.0f); Line(0.5f, 0.0f, 0.0f, -1.0f); break;
+	case '-': Line(0.7f, 3.4f, 4.3f, 3.4f); break;
+	case '_': Line(0.0f, -0.6f, 5.4f, -0.6f); break;
+	case '/': Line(5.6f, 7.2f, 0.3f, -0.6f); break;
+	case '%': Circle(1.7f, 5.4f, 1.35f); Circle(4.3f, 1.6f, 1.35f); Line(5.3f, 7.0f, 0.6f, 0.0f); break;
+	case '+': Line(0.6f, 3.4f, 5.0f, 3.4f); Line(2.8f, 1.2f, 2.8f, 5.6f); break;
+	case '*': Line(1.0f, 5.9f, 4.6f, 3.2f); Line(4.6f, 5.9f, 1.0f, 3.2f); Line(2.8f, 6.5f, 2.8f, 2.6f); break;
+	case '!': Line(0.55f, 7.0f, 0.55f, 2.0f); Line(0.55f, 0.7f, 0.55f, 0.1f); break;
+	case '?': Arc(2.6f, 5.2f, 1.9f, 200.0f, -40.0f); Line(2.6f, 4.3f, 2.6f, 2.2f); Line(2.6f, 0.7f, 2.6f, 0.1f); break;
+	case '(': Arc(3.4f, 3.5f, 3.4f, 125.0f, 235.0f); break;
+	case ')': Arc(0.8f, 3.5f, 3.4f, 55.0f, -55.0f); break;
+	case '<': Line(4.8f, 6.4f, 0.8f, 3.5f); Line(0.8f, 3.5f, 4.8f, 0.6f); break;
+	case '>': Line(0.4f, 6.4f, 4.4f, 3.5f); Line(4.4f, 3.5f, 0.4f, 0.6f); break;
+	case '=': Line(0.7f, 4.4f, 4.7f, 4.4f); Line(0.7f, 2.4f, 4.7f, 2.4f); break;
+	case '\'': Line(0.4f, 7.0f, 0.4f, 5.2f); break;
+	case '"': Line(0.3f, 7.0f, 0.3f, 5.2f); Line(1.1f, 7.0f, 1.1f, 5.2f); break;
+	case '[': Line(2.0f, 7.0f, 0.8f, 7.0f); Line(0.8f, 7.0f, 0.8f, 0.0f); Line(0.8f, 0.0f, 2.0f, 0.0f); break;
+	case ']': Line(0.4f, 7.0f, 1.6f, 7.0f); Line(1.6f, 7.0f, 1.6f, 0.0f); Line(1.6f, 0.0f, 0.4f, 0.0f); break;
+	default: break; // space and anything unsupported
+	}
+}
+
+} // namespace
 void FJimaoRenderModule::BuildHudInstances()
 {
 	FrameHudInstances.clear();
@@ -1907,112 +2068,61 @@ void FJimaoRenderModule::BuildHudInstances()
 			const FVec4& Origin   = Primitive.RectOrEndpoints;
 			const float  Scale    = (std::max)(Primitive.Scale, 0.4f);
 			const float  Tracking = Origin.W > 0.0f ? Origin.W : 1.0f;
-			// The atlas cell is 16x16, but the INK of a 5x7 glyph is only 10x14 texels starting at
-			// (2, 1) inside the cell (see `BuildFontAtlas`). Drawing the whole cell stretched the glyph
-			// and -- because the advance is smaller than the cell -- let each quad overlap its neighbour,
-			// which is what smeared every line of text. Address the ink box and advance by its width.
-			//
-			// The quad is also SNAPPED TO WHOLE PIXELS: the font is point-sampled, so a glyph whose
-			// 1-texel strokes land on fractional screen coordinates loses one stroke and duplicates
-			// another -- which silently turns an `E` into an `F`, an `R` into a `P` or a `U` into `II`
-			// (a whole line of text that "looks like the wrong letters" rather than mojibake).
-			constexpr float KAdvanceInk  = 12.0f;
-			const int   AdvancePx = (std::max)(1,
-				static_cast<int>(std::lround(KAdvanceInk * Scale * Tracking)));
-			int         CursorX   = static_cast<int>(std::lround(Origin.X));
-			const int   Top       = static_cast<int>(std::lround(Origin.Y));
 
-			// GLYPHS ARE DRAWN AS SOLID RECTANGLES, not sampled from the atlas.
-			//
-			// The atlas path was unfixable in practice: a point-sampled 10x14 glyph quad on an integer
-			// pixel grid kept losing its final rasterised row, which silently turned `E` into `F`, `R`
-			// into `P` and `U` into `II` ("the wrong letters" rather than mojibake). The 5x7 bitmap is
-			// therefore decomposed into MAXIMAL RECTANGLES and each one becomes a filled HUD rect -- the
-			// same primitive the bars and panels already use, with no texture, no UV rounding and no
-			// atlas lifetime to get wrong. Maximal rectangles (rather than one thin line per row) are
-			// what keep a vertical stroke from reading as a column of dashes.
-			const float Stroke   = (std::max)(1.0f, std::round(2.0f * Scale));
-			const float CellSize = Stroke;
+			// VECTOR TEXT: every glyph is stroked from the em-space definition in `EmitHudGlyph`,
+			// tessellated against the SCREEN radius, so a headline at 5x and a caption at 0.9x are the
+			// same letter shape. There is no atlas, no texel grid and therefore no way for a glyph to
+			// lose a stroke, which is what the old 5x7 raster kept doing.
+			const float Unit    = KHudFontUnitPerScale * Scale * Tracking; // pixels per em unit
+			const float Stroke  = KHudFontStrokeEm * Unit;                 // stroke width in pixels
+			const float Advance = 6.6f * Unit;                             // == 12 * Scale * Tracking
+			const float Half    = Stroke * 0.5f;
+
+			float PenX = Origin.X;
+			// The em box is 7 units tall with the baseline at 0, so the top of the text is 7 units up.
+			const float BaselineY = Origin.Y + 7.0f * Unit;
+
+			int Emitted = 0;
 			for (const char Code : Primitive.Text)
 			{
 				if (Code == ' ')
 				{
-					CursorX += AdvancePx;
+					PenX += Advance;
 					continue;
 				}
-				const std::uint32_t Glyph = GlyphIndexFor(Code);
-				const char* Bits = KGlyphBits[Glyph];
-				bool bLit[7][5] = {};
-				for (std::uint32_t Row = 0; Row < 7u; ++Row)
+				EmitHudGlyph(Code, Unit, [&](float X0, float Y0, float X1, float Y1)
 				{
-					for (std::uint32_t Column = 0; Column < 5u; ++Column)
+					const float Px0 = PenX + X0;
+					const float Py0 = BaselineY - Y0;
+					const float Px1 = PenX + X1;
+					const float Py1 = BaselineY - Y1;
+					float Dx = Px1 - Px0;
+					float Dy = Py1 - Py0;
+					const float Length = std::sqrt(Dx * Dx + Dy * Dy);
+					if (!(Length > 1.0e-4f))
 					{
-						bLit[Row][Column] = (Bits[Row * 5u + Column] == '1');
+						return;
 					}
-				}
-				bool bRanOut = false;
-				for (std::uint32_t Row = 0; Row < 7u && !bRanOut; ++Row)
-				{
-					for (std::uint32_t Column = 0; Column < 5u && !bRanOut; ++Column)
+					Dx /= Length;
+					Dy /= Length;
+					// Extend by half a stroke at both ends so consecutive segments share a solid joint
+					// instead of leaving a notch at every vertex.
+					const float MidX = (Px0 + Px1) * 0.5f;
+					const float MidY = (Py0 + Py1) * 0.5f;
+					FHudInstanceGpu Instance{};
+					Instance.Rect    = FVec4{ MidX, MidY, Length * 0.5f + Half, Half };
+					Instance.Color   = Primitive.Color;
+					Instance.Params0 = FVec4{ Stroke, 0.0f, 0.0f, 1.0f };
+					Instance.Params1 = FVec4{ 1.0f, Dx, Dy, 0.0f };
+					Instance.Params2 = FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
+					if (Push(Instance))
 					{
-						if (!bLit[Row][Column])
-						{
-							continue;
-						}
-						std::uint32_t Width = 1;
-						while (Column + Width < 5u && bLit[Row][Column + Width])
-						{
-							++Width;
-						}
-						std::uint32_t Height = 1;
-						bool bGrow = true;
-						while (bGrow && Row + Height < 7u)
-						{
-							for (std::uint32_t Offset = 0; Offset < Width; ++Offset)
-							{
-								if (!bLit[Row + Height][Column + Offset])
-								{
-									bGrow = false;
-									break;
-								}
-							}
-							if (bGrow)
-							{
-								++Height;
-							}
-						}
-						for (std::uint32_t FillRow = 0; FillRow < Height; ++FillRow)
-						{
-							for (std::uint32_t Offset = 0; Offset < Width; ++Offset)
-							{
-								bLit[Row + FillRow][Column + Offset] = false;
-							}
-						}
-						// A glyph rect that reaches the BOTTOM row is stretched two pixels downward:
-						// the HUD pass measurably loses the final rows of an axis-aligned quad, and this
-						// keeps the bottom bar of an E/B (the difference between E and F) visible.
-						const float ExtraBottom = (Row + Height >= 7u) ? 1.0f : 0.0f;
-						Instance.Rect = FVec4{
-							static_cast<float>(CursorX) + static_cast<float>(Column) * CellSize,
-							static_cast<float>(Top) + static_cast<float>(Row) * CellSize,
-							static_cast<float>(Width) * CellSize,
-							static_cast<float>(Height) * CellSize + ExtraBottom };
-						Instance.Params0 = FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
-						Instance.Params1 = FVec4{ 0.0f, 0.0f, 0.0f, 0.0f }; // type 0 = filled rect
-						Instance.Params2 = FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
-						if (!Push(Instance))
-						{
-							bRanOut = true;
-							break;
-						}
+						++Emitted;
 					}
-				}
-				if (bRanOut)
-				{
-					break;
-				}
-				CursorX += AdvancePx;
+				});
+				PenX += Advance;
 			}
+			(void)Emitted;
 			break;
 		}
 		}

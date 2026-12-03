@@ -767,23 +767,37 @@ void FJimaoWorldModule::BuildHud(FJimaoFrameScene& Scene, std::uint32_t Viewport
 			FVec4{ 0.98f, 0.86f, 0.42f, 0.55f });
 		Canvas.TextCentred(Cx - 168.0f, 240.0f, 5.4f, std::string(1, Mission.Grade),
 			FVec4{ 1.0f, 0.96f, 0.82f, 1.0f });
-		Canvas.TextCentred(Cx - 168.0f, 344.0f, 1.1f, "MISSION GRADE", KInkDim);
+		// Below the row block: at 344 the caption shared a line with the RETRIES row and the two
+		// strings ran into each other.
+		Canvas.TextCentred(Cx - 168.0f, 362.0f, 1.05f, "MISSION GRADE", KInkDim);
 
 		const float Accuracy = (Weapon.ShotsFired > 0u)
 			? 100.0f * static_cast<float>(Weapon.ShotsHit) / static_cast<float>(Weapon.ShotsFired)
 			: 0.0f;
-		const std::string Rows[6] = {
-			"TIME .............. " + FormatClock(Mission.Elapsed),
-			"RELAYS CUT ........ " + std::to_string(Mission.RelaysCut) + " / 3",
-			"MACHINES DESTROYED  " + std::to_string(Mission.EnemiesKilled),
-			"ACCURACY .......... " + std::to_string(static_cast<int>(Accuracy)) + " %",
-			"ROUNDS FIRED ...... " + std::to_string(Weapon.ShotsFired),
-			"RETRIES ........... " + std::to_string(Mission.Retries),
+		// LABEL + VALUE IN TWO COLUMNS. The dotted-leader string laid the value out right after a
+		// variable-length label, so six rows of numbers ended up in six different columns -- the
+		// briefing looked like it had been typed by hand. The value column is right-aligned to a fixed
+		// x, and the advance (12 px per glyph at scale 1) is the renderer's own, so it lines up.
+		const std::string Labels[6] = { "TIME", "RELAYS CUT", "MACHINES DESTROYED",
+			"ACCURACY", "ROUNDS FIRED", "RETRIES" };
+		const std::string Values[6] = {
+			FormatClock(Mission.Elapsed),
+			std::to_string(Mission.RelaysCut) + " / 3",
+			std::to_string(Mission.EnemiesKilled),
+			std::to_string(static_cast<int>(Accuracy)) + " %",
+			std::to_string(Weapon.ShotsFired),
+			std::to_string(Mission.Retries),
 		};
+		constexpr float KRowScale  = 1.15f;
+		constexpr float KGlyphAdv  = 12.0f;
+		const float     ValueRight = Cx + 258.0f;
 		for (int Row = 0; Row < 6; ++Row)
 		{
-			Canvas.Text(Cx - 60.0f, 222.0f + static_cast<float>(Row) * 24.0f, 1.3f, Rows[Row],
-				FVec4{ 0.86f, 0.90f, 0.84f, 0.92f });
+			const float Y = 222.0f + static_cast<float>(Row) * 24.0f;
+			Canvas.Text(Cx - 82.0f, Y, KRowScale, Labels[Row], FVec4{ 0.90f, 0.93f, 0.88f, 0.95f });
+			const float ValueWidth = KGlyphAdv * KRowScale * static_cast<float>(Values[Row].size());
+			Canvas.Text(ValueRight - ValueWidth, Y, KRowScale, Values[Row],
+				FVec4{ 0.42f, 0.98f, 0.86f, 1.0f });
 		}
 
 		Canvas.TextCentred(Cx, 404.0f, 1.1f,
