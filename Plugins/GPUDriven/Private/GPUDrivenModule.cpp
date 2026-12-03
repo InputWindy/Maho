@@ -14,6 +14,7 @@
 #include "GPUDrivenInternal.h"
 #include "GPUDrivenShaders.h"
 
+#include <GPUDriven/Hzb.h>
 #include <Log/ILog.h>
 
 #include <algorithm>
@@ -537,17 +538,15 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	HzbLevelCount = 0;
 	HzbWidth      = 0;
 	HzbHeight     = 0;
-	for (auto& Parity : HzbChain)
+	for (FRHITextureHandle& Texture : HzbPyramid)
 	{
-		for (FRHITextureHandle& Texture : Parity)
+		if (Texture.IsValid())
 		{
-			if (Texture.IsValid())
-			{
-				InRHI.DestroyTexture(Texture);
-			}
-			Texture = {};
+			InRHI.DestroyTexture(Texture);
 		}
+		Texture = {};
 	}
+	HzbPyramidMipLevels = 0;
 	HzbParityBuilt = { false, false };
 	HzbChainWidth  = 0;
 	HzbChainHeight = 0;
@@ -1451,43 +1450,64 @@ bool FGPUDrivenModule::EnsureHzbChain(std::uint32_t Width, std::uint32_t Height)
 	{
 		return false;
 	}
-	if (HzbChainWidth == Width && HzbChainHeight == Height && HzbChain[0][1].IsValid())
+
+	// `floor(log2(max(W, H))) + 1`, i.e. down to a 1x1 top level -- the SAME rule `Hzb::ComputeLevelCount`
+	// (and therefore `Hzb::BuildPyramid`) uses, capped at the storage-image / descriptor budget.
+	const std::uint32_t MipLevels = (std::min)(Hzb::ComputeLevelCount(Width, Height),
+		static_cast<std::uint32_t>(KMaxHzbLevels));
+	if (HzbChainWidth == Width && HzbChainHeight == Height && HzbPyramidMipLevels == MipLevels
+		&& HzbPyramid[0].IsValid() && HzbPyramid[1].IsValid())
 	{
+		// A parity flip does NOT recreate anything: both parities carry the same extent and level count.
 		return true;
 	}
-	for (std::size_t Parity = 0; Parity < 2; ++Parity)
+
+	for (FRHITextureHandle& Texture : HzbPyramid)
 	{
-		for (std::uint32_t Level = 0; Level < KHzbChainLevels; ++Level)
+		if (Texture.IsValid())
 		{
-			if (HzbChain[Parity][Level].IsValid())
-			{
-				RHI->DestroyTexture(HzbChain[Parity][Level]);
-			}
-			HzbChain[Parity][Level] = {};
+			RHI->DestroyTexture(Texture);
 		}
-		HzbParityBuilt[Parity] = false;
+		Texture = {};
 	}
-	for (std::size_t Parity = 0; Parity < 2; ++Parity)
+	HzbParityBuilt = { false, false };
+	HzbPyramidMipLevels = 0;
+
+	// ONE descriptor per parity, and `MipLevels` is the whole point: `CreateTexture` allocates the per-level
+	// `StorageMipViews` for a `Storage` texture with `MipLevels > 1`, so every `BindStorageTextureMip`
+	// below resolves a real `levelCount == 1` view instead of failing (or, worse, writing mip 0 twice).
+	FRHITextureDesc Desc{};
+	Desc.Width     = Width;
+	Desc.Height    = Height;
+	Desc.MipLevels = MipLevels;
+	Desc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+	// `TransferSrc` keeps the pyramid readable through `ReadbackTexture` for the debug probes;
+	// `Storage | Sampled` is what makes it both a compute target and a `textureLod` source.
+	Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+		| ERHITextureUsage::TransferSrc;
+	Desc.DebugName = "GPUDriven.HzbPyramid";
+	for (std::size_t Parity = 0; Parity < HzbPyramid.size(); ++Parity)
 	{
-		for (std::uint32_t Level = 0; Level < KHzbChainLevels; ++Level)
+		HzbPyramid[Parity] = RHI->CreateTexture(Desc);
+		if (!HzbPyramid[Parity].IsValid())
 		{
-			FRHITextureDesc Desc{};
-			Desc.Width     = (std::max)(1u, Width >> Level);
-			Desc.Height    = (std::max)(1u, Height >> Level);
-			Desc.MipLevels = 1;
-			Desc.Format    = ERHIFormat::R8G8B8A8_UNorm;
-			Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
-				| ERHITextureUsage::TransferSrc;
-			Desc.DebugName = "GPUDriven.HzbChain";
-			HzbChain[Parity][Level] = RHI->CreateTexture(Desc);
-			if (!HzbChain[Parity][Level].IsValid())
+			MAHO_LOG_ERROR("GPUDriven", "HZB pyramid {} creation failed ({}x{}, {} mips)", Parity,
+				Width, Height, MipLevels);
+			for (FRHITextureHandle& Texture : HzbPyramid)
 			{
-				return false;
+				if (Texture.IsValid())
+				{
+					RHI->DestroyTexture(Texture);
+				}
+				Texture = {};
 			}
+			return false;
 		}
 	}
-	HzbChainWidth  = Width;
-	HzbChainHeight = Height;
+
+	HzbPyramidMipLevels = MipLevels;
+	HzbChainWidth       = Width;
+	HzbChainHeight      = Height;
 	return true;
 }
 
@@ -2471,10 +2491,13 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		{
 			bViewChainReady = bOcclusionEnabled && EnsureHzbChain(ViewExtent.Width, ViewExtent.Height);
 			const std::size_t SampleParity = 1u - ChainParity;
+			// The occluder is the WHOLE multi-mip pyramid of the other parity, not one hand-picked level:
+			// the cull kernel picks its own level from each instance's screen rectangle, so binding a
+			// single level here is exactly what would make the choice impossible.
 			if (bViewChainReady && !bOccluderExplicit && HzbParityBuilt[SampleParity]
-				&& HzbChain[SampleParity][1].IsValid())
+				&& HzbPyramid[SampleParity].IsValid())
 			{
-				HzbOccluder = HzbChain[SampleParity][1];
+				HzbOccluder = HzbPyramid[SampleParity];
 			}
 			if (HzbChainWidth != 0u)
 			{
@@ -2539,19 +2562,26 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		FRDGTextureHandle OccluderGraph{};
 		if (bViewOcclusion)
 		{
+			// The import descriptor only feeds the graph's extent / format queries (the sampled descriptor
+			// always uses the RHI texture's own view), but it must still describe the REAL image:
+			//   * the frame-internal occluder is a full-extent, multi-mip pyramid -- one image, all levels;
+			//   * a caller-supplied occluder cannot be queried through this interface, so the historical
+			//     single-level, half-extent description is kept for it.
 			FRHITextureDesc OccluderDesc{};
-			OccluderDesc.Width     = (std::max)(1u, ViewExtent.Width >> 1);
-			OccluderDesc.Height    = (std::max)(1u, ViewExtent.Height >> 1);
-			OccluderDesc.MipLevels = 1;
+			OccluderDesc.Width     = bOccluderExplicit ? (std::max)(1u, ViewExtent.Width >> 1)
+													  : ViewExtent.Width;
+			OccluderDesc.Height    = bOccluderExplicit ? (std::max)(1u, ViewExtent.Height >> 1)
+													  : ViewExtent.Height;
+			OccluderDesc.MipLevels = bOccluderExplicit ? 1u : (std::max)(1u, HzbPyramidMipLevels);
 			OccluderDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
 			OccluderDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
 			// The entry layout is the SAME in both modes, and it is `ShaderRead` because that is what the
 			// previous frame really left behind:
 			//   * an EXPLICIT occluder was handed in by a caller and `UploadTexture` left it `ShaderRead`;
-			//   * the frame-internal chain's LAST use of level 1 is the Phase-2 SAMPLED re-test, so that
-			//     level also ends a frame in `ShaderRead`.
-			// Declaring `StorageWrite` here (the level's WRITE state earlier in the chain) asked the RDG for
-			// a `StorageWrite -> ShaderRead` transition on an image that was already `ShaderRead`, and the
+			//   * the frame-internal pyramid's LAST use is the Phase-2 SAMPLED re-test, so the whole image
+			//     (every mip level) also ends a frame in `ShaderRead`.
+			// Declaring `StorageWrite` here (the layout it held during the build) asked the RDG for a
+			// `StorageWrite -> ShaderRead` transition on an image that was already `ShaderRead`, and the
 			// mismatched old layout is what validation rejected.
 			const ERHITextureState InitialState = ERHITextureState::ShaderRead;
 			OccluderGraph = RDG.ImportExternalTexture("GPUDriven.Occluder", HzbOccluder, OccluderDesc,
@@ -2683,145 +2713,132 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex,
 	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName)
 {
-	if (!bChainReady || ViewIndex != 0u || !HzbChain[ChainParity][1].IsValid() || RHI == nullptr
-		|| !DepthToColorPipeline.IsValid() || !HzbPipeline.IsValid() || !Phase2Pipeline.IsValid()
-		|| !PreviousHzbGraph.IsValid())
+	const std::uint32_t MipCount = (std::min)(HzbPyramidMipLevels,
+		static_cast<std::uint32_t>(KMaxHzbLevels));
+	if (!bChainReady || ViewIndex != 0u || MipCount == 0u || !HzbPyramid[ChainParity].IsValid()
+		|| RHI == nullptr || !DepthToColorPipeline.IsValid() || !HzbPipeline.IsValid()
+		|| !Phase2Pipeline.IsValid() || !PreviousHzbGraph.IsValid())
 	{
 		return false;
 	}
 
 	const std::uint32_t ExtentW = Extent.Width;
 	const std::uint32_t ExtentH = Extent.Height;
-	// Declared OUTSIDE the mirror block: the Phase-2 re-test that follows it needs both, and a handle
-	// scoped to the build block is exactly how the first attempt at this wiring failed to compile.
-	FRDGTextureHandle Level1Graph{};
-	FTaskHandle       LastChainTask{};
-		const FRDGTextureHandle Mirror0 = RDG.ImportExternalTexture("GPUDriven.DepthColor",
-			HzbChain[ChainParity][0], [&]
-			{
-				FRHITextureDesc D{};
-				D.Width     = ExtentW;
-				D.Height    = ExtentH;
-				D.MipLevels = 1;
-				D.Format    = ERHIFormat::R8G8B8A8_UNorm;
-				D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
-					| ERHITextureUsage::TransferSrc;
-				return D;
-			}(), ERHITextureState::Undefined);
-		if (Mirror0.IsValid())
-		{
-			HzbParityBuilt[ChainParity] = true;
-			const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
-			LastChainTask = RDG.AddPass("GPUDriven.DepthToColor",
-				[this, Depth, Mirror0, Params, ExtentW, ExtentH, Draw1Task](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-				{
-					// The depth mirror must observe the FIRST draw. Without this edge the conversion is free
-					// to run before that draw wrote the depth it converts, the pyramid is then built from the
-					// previous frame's clear, and Phase 2 "recovers" nothing -- which is exactly the symptom
-					// (`visible=0, deferred=1`) the two-phase loop was stuck on.
-					if (Draw1Task.IsValid())
-					{
-						Pass.GetTaskBuilder().DependsOn(Draw1Task);
-					}
-					Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
-					Pass.WriteTexture(Mirror0, ERHITextureState::StorageWrite);
-					return [this, Depth, Mirror0, Params, ExtentW, ExtentH](const FRDGPassContext& Context)
-					{
-						IRHICommandList& List = Context.CommandList;
-						if (!DepthToColorPipeline.IsValid())
-						{
-							return;
-						}
-						List.BindComputePipeline(DepthToColorPipeline);
-						List.BindSampledTexture(0, Context.GetRHITexture(Depth), ERHISamplerType::NearestClamp);
-						List.BindStorageTexture(0, Context.GetRHITexture(Mirror0));
-						List.PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
-						List.Dispatch((ExtentW + 7u) / 8u, (ExtentH + 7u) / 8u, 1u);
-					};
-				});
+	if (ExtentW == 0u || ExtentH == 0u)
+	{
+		return false;
+	}
 
-			// The Phase-2 re-test reads level 1 of THIS frame's chain, through the SAME graph handle the
-			// build pass produced (a second import of one texture is a second state machine on it).
-			//
-			// The chain is a real DEPENDENCY CHAIN, not four independent passes: each level reads the
-			// graph handle the level before it WROTE and hangs off that level's task. Importing each source
-			// again under a fresh name (the old shape) gave the RDG a second state machine per texture, so
-			// nothing ordered level N after level N-1 and the pyramid was read while it was still empty.
-			FRDGTextureHandle PreviousLevel = Mirror0;
-			FTaskHandle       PreviousTask  = LastChainTask;
-			for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
+	// ONE import, of ONE texture, for the whole chain -- and the Phase-2 re-test below reuses THIS handle.
+	// The pyramid is a single multi-mip image now, so "level 1" is not a resource of its own: every level
+	// lives inside this graph resource, under one state machine, at one layout (`GENERAL`).
+	const FRHITextureHandle PyramidTex = HzbPyramid[ChainParity];
+	FRHITextureDesc PyramidDesc{};
+	PyramidDesc.Width     = ExtentW;
+	PyramidDesc.Height    = ExtentH;
+	PyramidDesc.MipLevels = MipCount;
+	PyramidDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+	PyramidDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+		| ERHITextureUsage::TransferSrc;
+	const FRDGTextureHandle PyramidGraph = RDG.ImportExternalTexture("GPUDriven.HzbPyramid",
+		PyramidTex, PyramidDesc, ERHITextureState::Undefined);
+	if (!PyramidGraph.IsValid())
+	{
+		return false;
+	}
+
+	HzbParityBuilt[ChainParity] = true;
+	const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
+
+	// THE WHOLE PYRAMID IS BUILT IN ONE PASS (depth -> mip 0, then mip 1 .. mip N-1), because the RDG
+	// cannot express the inter-level dependency: `FPassSetup::AddBarrier` skips the barrier when the
+	// tracked state already equals the desired one, and every level here WRITES the same image, so
+	// `StorageWrite -> StorageWrite` would emit nothing and level L would sample level L-1 with no
+	// `COMPUTE_SHADER_WRITE -> COMPUTE_SHADER_READ` memory dependency. Recording the chain by hand inside
+	// ONE pass (one command list, serialized dispatches, one explicit barrier per level) is the only shape
+	// that is ordered on every tier.
+	const FTaskHandle HzbBuildTask = RDG.AddPass("GPUDriven.HzbBuild",
+		[this, Depth, PyramidGraph, PyramidTex, MipCount, Params, ExtentW, ExtentH, Draw1Task](
+			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			// The pyramid must observe the FIRST draw. Without this edge the conversion is free to run
+			// before that draw wrote the depth it converts, the pyramid is then built from the previous
+			// frame's clear, and Phase 2 "recovers" nothing -- which is exactly the symptom
+			// (`visible=0, deferred=1`) the two-phase loop was stuck on.
+			if (Draw1Task.IsValid())
 			{
-				FRHITextureDesc LevelDesc{};
-				LevelDesc.Width     = (std::max)(1u, ExtentW >> Level);
-				LevelDesc.Height    = (std::max)(1u, ExtentH >> Level);
-				LevelDesc.MipLevels = 1;
-				LevelDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
-				LevelDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
-					| ERHITextureUsage::TransferSrc;
-				const FRDGTextureHandle Destination = RDG.ImportExternalTexture("GPUDriven.HzbChain",
-					HzbChain[ChainParity][Level], LevelDesc, ERHITextureState::Undefined);
-				if (!Destination.IsValid())
-				{
-					break;
-				}
-				if (Level == 1u)
-				{
-					Level1Graph = Destination;
-				}
-				const FRDGTextureHandle Source = PreviousLevel;
-				const std::uint32_t LevelParams[4] = { LevelDesc.Width, LevelDesc.Height,
-					(Level == 1u) ? ExtentW : (std::max)(1u, ExtentW >> (Level - 1u)),
-					(Level == 1u) ? ExtentH : (std::max)(1u, ExtentH >> (Level - 1u)) };
-				if (!Source.IsValid())
-				{
-					break;
-				}
-				const FTaskHandle SourceTask = PreviousTask;
-				LastChainTask = RDG.AddPass("GPUDriven.HzbBuild",
-					[this, Source, Destination, LevelParams, SourceTask](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-					{
-						if (SourceTask.IsValid())
-						{
-							Pass.GetTaskBuilder().DependsOn(SourceTask);
-						}
-						Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
-						Pass.WriteTexture(Destination, ERHITextureState::StorageWrite);
-						return [this, Source, Destination, LevelParams](const FRDGPassContext& Context)
-						{
-							IRHICommandList& List = Context.CommandList;
-							if (!HzbPipeline.IsValid())
-							{
-								return;
-							}
-							List.BindComputePipeline(HzbPipeline);
-							List.BindStorageTexture(0, Context.GetRHITexture(Source));
-							List.BindStorageTexture(1, Context.GetRHITexture(Destination));
-							List.PushComputeConstants(HzbPipeline, 0, 16u, LevelParams);
-							List.Dispatch((LevelParams[0] + 7u) / 8u, (LevelParams[1] + 7u) / 8u, 1u);
-						};
-					});
-				PreviousLevel = Destination;
-				PreviousTask  = LastChainTask;
+				Pass.GetTaskBuilder().DependsOn(Draw1Task);
 			}
-		}
+			Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
+			// ONE write claim for the ONE image: the RDG emits `Undefined -> StorageWrite` (i.e.
+			// `VK_IMAGE_LAYOUT_GENERAL`) over EVERY mip level before the pass body starts.
+			Pass.WriteTexture(PyramidGraph, ERHITextureState::StorageWrite);
+			return [this, Depth, PyramidTex, MipCount, Params, ExtentW, ExtentH](
+					   const FRDGPassContext& Context)
+			{
+				IRHICommandList& List = Context.CommandList;
+				if (!DepthToColorPipeline.IsValid() || !HzbPipeline.IsValid())
+				{
+					return;
+				}
+
+				// Step 0: the depth attachment -> RGBA8 (16-bit fixed point in R/G) into MIP 0. Naming the
+				// level explicitly (rather than the implicit `BindStorageTexture`) keeps this step honest
+				// about the image being multi-mip, and it is the same call the downsample loop makes.
+				List.BindComputePipeline(DepthToColorPipeline);
+				List.BindSampledTexture(0, Context.GetRHITexture(Depth), ERHISamplerType::NearestClamp);
+				List.BindStorageTextureMip(0, PyramidTex, 0u);
+				List.PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
+				List.Dispatch((ExtentW + 7u) / 8u, (ExtentH + 7u) / 8u, 1u);
+
+				// Step 1 .. MipCount-1: each level reads mip L-1 and writes mip L, both as storage images.
+				for (std::uint32_t Level = 1; Level < MipCount; ++Level)
+				{
+					const std::uint32_t DstW = (std::max)(1u, ExtentW >> Level);
+					const std::uint32_t DstH = (std::max)(1u, ExtentH >> Level);
+					const std::uint32_t SrcW = (std::max)(1u, ExtentW >> (Level - 1u));
+					const std::uint32_t SrcH = (std::max)(1u, ExtentH >> (Level - 1u));
+					const std::uint32_t LevelParams[4] = { DstW, DstH, SrcW, SrcH };
+
+					// The inter-level dependency the RDG CANNOT record (see the comment above the pass):
+					// `StorageWrite -> StorageWrite` keeps every mip in `GENERAL` and still records the
+					// full-image `COMPUTE_SHADER_WRITE -> COMPUTE_SHADER_READ|WRITE` memory barrier in both
+					// synchronization dialects (Synchronization2 and the legacy `vkCmdPipelineBarrier`).
+					List.TransitionTexture(PyramidTex, ERHITextureState::StorageWrite,
+						ERHITextureState::StorageWrite);
+					List.BindComputePipeline(HzbPipeline);
+					List.BindStorageTextureMip(0, PyramidTex, Level - 1u);
+					List.BindStorageTextureMip(1, PyramidTex, Level);
+					List.PushComputeConstants(HzbPipeline, 0, 16u, LevelParams);
+					List.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
+				}
+			};
+		});
+	if (!HzbBuildTask.IsValid())
+	{
+		return false;
+	}
+
+	// The Phase-2 re-test samples THIS frame's whole pyramid through the SAME graph handle the build pass
+	// produced (a second import of one texture is a second state machine on it), after the RDG's automatic
+	// `StorageWrite -> ShaderRead` transition over every mip level.
+	const FRDGTextureHandle CurrentHzb    = PyramidGraph;
+	const FTaskHandle       LastChainTask = HzbBuildTask;
+
 	// ---- Phase 2: re-test the deferred queue against the pyramid we just built, then draw again ----
 	//
 	// Phase 1 rejected those instances against the PREVIOUS frame's depth. A camera that moved may have
 	// revealed them, so every rejection was queued; this pass re-tests the queue with the CURRENT pyramid
 	// and appends whatever is provably visible into its bucket's command window. The second draw replays
 	// the accepted set (idempotent) plus these recoveries.
-	if (!Phase2Pipeline.IsValid())
+	//
+	// It samples the SAME graph handle the build pass produced (a second import of one texture would give
+	// the RDG a second state machine on one image: the import would claim `Undefined` while the image is
+	// really in `GENERAL`, and the re-test could read stale contents or be reordered before the build).
+	if (!LastChainTask.IsValid())
 	{
 		return false;
 	}
-	// Reuse the handle the build pass produced. Importing the SAME texture again under another name gives
-	// the RDG a second state machine on one image -- the level still holds `StorageWrite` state, the second
-	// import claims `Undefined`, and the re-test reads stale contents (or is never ordered after the build).
-	if (!Level1Graph.IsValid() || !LastChainTask.IsValid())
-	{
-		return false;
-	}
-	const FRDGTextureHandle CurrentHzb = Level1Graph;
 
 	const std::uint32_t Phase2Groups =
 		static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
@@ -2860,7 +2877,10 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 				// the re-test a different frustum than the one that produced the deferred set.
 				List.BindComputePipeline(Phase2Pipeline);
 				List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
-				// Sampled Set 0 slot 0 = the pyramid Phase 1 used, slot 1 = the one this frame built.
+				// Sampled Set 0 slot 0 = the pyramid Phase 1 used, slot 1 = the one this frame built. Both are
+				// WHOLE multi-mip images: the kernel picks a level per instance from its screen rectangle,
+				// so binding one hand-picked level would defeat the whole point (and `textureQueryLevels`
+				// would report 1).
 				List.BindSampledTexture(0, Context.GetRHITexture(PreviousHzbGraph),
 					ERHISamplerType::NearestClamp);
 				List.BindSampledTexture(1, Context.GetRHITexture(CurrentHzb),

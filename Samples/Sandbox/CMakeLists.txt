@@ -47,9 +47,14 @@ maho_group_sources(MahoSandbox)
 # one ALONE and drives the whole CPU bake / synthesis surface. `PCGAudio` is started in its SILENT mode, so
 # the sandbox asserts on the REAL software mixer output (`MixFramesForTest`) on a machine with no sound
 # card at all -- no device, no audio thread, no test-only mock.
+#
+# `NanoMesh` (S2.4) is the same kind of build-order-only entry: `TestNanoMeshPlugin` installs the pure-CPU
+# Cluster-LOD DAG builder ALONE (no Log, no Platform, no RHI, no Render) and drives a real 512-triangle
+# curved mesh through Morton partitioning, boundary-locked QEM edge collapse, monotone error propagation,
+# DAG cut selection, byte-for-byte determinism and a crack-free seam audit.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics ScriptBindings PCGGeom PCGTex2D PCGAudio)
+	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -75,6 +80,7 @@ target_link_libraries(MahoSandbox PRIVATE
 	Transaction.Interfaces
 	FileWatch.Interfaces
 	Physics.Interfaces
+	NanoMesh.Interfaces
 	ScriptBindings.Interfaces
 	PCGGeom.Interfaces
 	PCGTex2D.Interfaces

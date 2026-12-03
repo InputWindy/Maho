@@ -17,6 +17,7 @@
 #include <Script/IScript.h>
 #include <ScriptBindings/IScriptBindings.h>
 #include <Physics/IPhysics.h>
+#include <NanoMesh/INanoMesh.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -34,6 +35,7 @@
 #	include <cstdlib>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -44,6 +46,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -9267,6 +9270,579 @@ void TestPCGTex2DAndAudioPlugins()
 	}
 }
 
+// ── S2.4: the pure-CPU NanoMesh Cluster-LOD DAG builder (`NanoMesh.dll`) ─────────────────────────
+//
+// `NanoMesh` is an ENGINE plugin with zero app assumption, so it is installed ALONE here: no Log, no
+// Platform, no RHI, no Render. Everything below is the contract the plan states, asserted numerically on
+// a REAL curved 16x16 grid (512 triangles / 289 vertices):
+//   - the Morton partition covers the input exactly once and respects every cluster bound;
+//   - the DAG has more than one level and every cluster's `ParentError > SelfError` (strictly);
+//   - all children of a group share ONE `ParentBounds` and ONE `ParentError`;
+//   - `SelectCut(0)` is exactly the LOD 0 set and `SelectCut(1e20)` exactly the roots, with a monotonically
+//     shrinking triangle count in between;
+//   - every GROUP SEAM vertex survives the simplification with its exact original coordinates (the
+//     zero-crack proof, recomputed from the public tables rather than trusted);
+//   - the same input built twice is byte-identical.
+namespace
+{
+
+/// @brief The generated test surface: a curved 16x16 quad grid (512 triangles, 289 vertices).
+struct FNanoMeshTestMesh
+{
+	std::vector<Maho::FVec3>   Positions;
+	std::vector<Maho::FVec3>   Normals;
+	std::vector<Maho::FVec2>   UV0;
+	std::vector<std::uint32_t> Indices;
+};
+
+/// @brief Builds the curved grid: `Z = 0.35 * sin(pi * X) * cos(pi * Y)` over `[-1, 1]^2`.
+///
+/// The height field is deliberate: a FLAT grid would make every quadric cost exactly zero, so a builder
+/// that never accumulated a quadric would still pass. The curvature gives every level a real,
+/// monotonically growing error value.
+[[nodiscard]] FNanoMeshTestMesh MakeNanoMeshTestGrid(std::uint32_t Side)
+{
+	FNanoMeshTestMesh Mesh;
+	if (Side < 2u)
+	{
+		Side = 2u;
+	}
+	const std::size_t PerRow = static_cast<std::size_t>(Side) + 1u;
+
+	Mesh.Positions.resize(PerRow * PerRow);
+	Mesh.UV0.resize(PerRow * PerRow);
+	for (std::size_t Row = 0; Row < PerRow; ++Row)
+	{
+		for (std::size_t Column = 0; Column < PerRow; ++Column)
+		{
+			const float U = static_cast<float>(Column) / static_cast<float>(Side);
+			const float V = static_cast<float>(Row) / static_cast<float>(Side);
+			const float X = U * 2.0f - 1.0f;
+			const float Y = V * 2.0f - 1.0f;
+			const float Z = 0.35f * std::sin(Maho::KPi * X) * std::cos(Maho::KPi * Y);
+			Mesh.Positions[Row * PerRow + Column] = Maho::FVec3{ X, Y, Z };
+			Mesh.UV0[Row * PerRow + Column]       = Maho::FVec2{ U, V };
+		}
+	}
+
+	Mesh.Indices.reserve(static_cast<std::size_t>(Side) * static_cast<std::size_t>(Side) * 6u);
+	for (std::size_t Row = 0; Row < static_cast<std::size_t>(Side); ++Row)
+	{
+		for (std::size_t Column = 0; Column < static_cast<std::size_t>(Side); ++Column)
+		{
+			const std::uint32_t I0 = static_cast<std::uint32_t>(Row * PerRow + Column);
+			const std::uint32_t I1 = static_cast<std::uint32_t>(Row * PerRow + Column + 1u);
+			const std::uint32_t I2 = static_cast<std::uint32_t>((Row + 1u) * PerRow + Column);
+			const std::uint32_t I3 = static_cast<std::uint32_t>((Row + 1u) * PerRow + Column + 1u);
+			Mesh.Indices.push_back(I0);
+			Mesh.Indices.push_back(I1);
+			Mesh.Indices.push_back(I3);
+			Mesh.Indices.push_back(I0);
+			Mesh.Indices.push_back(I3);
+			Mesh.Indices.push_back(I2);
+		}
+	}
+	return Mesh;
+}
+
+/// @brief Wraps the generated mesh into the public build input (the spans borrow `Mesh`).
+[[nodiscard]] Maho::FNanoMeshBuildInput MakeNanoMeshTestInput(const FNanoMeshTestMesh& Mesh,
+	std::string_view DebugName)
+{
+	Maho::FNanoMeshBuildInput Input;
+	Input.Positions = std::span<const Maho::FVec3>(Mesh.Positions.data(), Mesh.Positions.size());
+	Input.Normals   = std::span<const Maho::FVec3>(Mesh.Normals.data(), Mesh.Normals.size());
+	Input.UV0       = std::span<const Maho::FVec2>(Mesh.UV0.data(), Mesh.UV0.size());
+	Input.Indices   = std::span<const std::uint32_t>(Mesh.Indices.data(), Mesh.Indices.size());
+	Input.DebugName = DebugName;
+	return Input;
+}
+
+/// @brief The triangle sum of one selected cut.
+[[nodiscard]] std::size_t CountCutTriangles(const Maho::FNanoMeshAsset& Asset,
+	const std::vector<std::uint32_t>& Cut)
+{
+	std::size_t Total = 0;
+	for (const std::uint32_t Cluster : Cut)
+	{
+		Total += static_cast<std::size_t>(Asset.Clusters[Cluster].IndexCount / 3u);
+	}
+	return Total;
+}
+
+} // namespace
+
+void TestNanoMeshPlugin()
+{
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetNanoMesh() == nullptr,
+		"NanoMesh: no INanoMeshService exists before NanoMesh.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "NanoMesh" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("NanoMesh"),
+		"NanoMesh: InstallBatch installed NanoMesh.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr && Maho::GetRenderService() == nullptr,
+		"NanoMesh: zero window / GPU / render dependency (a CLI or server process can build an asset)");
+
+	Maho::INanoMeshService* NanoMesh = Maho::GetNanoMesh();
+	Expect(NanoMesh != nullptr, "NanoMesh: GetNanoMesh() resolved across the DLL boundary without RTTI");
+	if (NanoMesh == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	const FNanoMeshTestMesh Source = MakeNanoMeshTestGrid(16u);
+	const std::size_t       SourceVertices  = Source.Positions.size();
+	const std::size_t       SourceTriangles = Source.Indices.size() / 3u;
+	Expect(SourceVertices == 289u && SourceTriangles == 512u,
+		"NanoMesh fixture: the generated curved 16x16 grid is 289 vertices / 512 triangles");
+
+	Maho::FNanoMeshBuildOptions Options;
+	Options.MaxClusterTriangles = 64u;
+	Options.MaxClusterVertices  = 128u;
+	Options.MaxLodLevels        = 8u;
+	Options.TargetReduction     = 0.5f;
+
+	// ── negative validation: every malformed input is refused and leaves NO asset behind ───────
+	{
+		Maho::FNanoMeshAsset Rejected;
+
+		Maho::FNanoMeshBuildInput Empty;
+		Expect(!NanoMesh->BuildClusterHierarchy(Empty, Options, Rejected) && !Rejected.IsValid(),
+			"NanoMesh: an empty input is rejected and leaves no asset behind");
+
+		{
+			FNanoMeshTestMesh Broken = MakeNanoMeshTestGrid(4u);
+			Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Broken, "BrokenIndex");
+			Broken.Indices[1] = static_cast<std::uint32_t>(Broken.Positions.size()) + 7u;
+			Input.Indices = std::span<const std::uint32_t>(Broken.Indices.data(), Broken.Indices.size());
+			Expect(!NanoMesh->BuildClusterHierarchy(Input, Options, Rejected) && !Rejected.IsValid(),
+				"NanoMesh: an out-of-range index is rejected (never a silent out-of-bounds read)");
+		}
+		{
+			FNanoMeshTestMesh Broken = MakeNanoMeshTestGrid(4u);
+			Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Broken, "BrokenNormals");
+			Input.Normals = std::span<const Maho::FVec3>(Broken.Positions.data(), Broken.Positions.size() - 1u);
+			Expect(!NanoMesh->BuildClusterHierarchy(Input, Options, Rejected) && !Rejected.IsValid(),
+				"NanoMesh: a Normals stream whose length differs from Positions is rejected");
+		}
+		{
+			FNanoMeshTestMesh Broken = MakeNanoMeshTestGrid(4u);
+			Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Broken, "BrokenUv");
+			Input.UV0 = std::span<const Maho::FVec2>(Broken.UV0.data(), Broken.UV0.size() - 1u);
+			Expect(!NanoMesh->BuildClusterHierarchy(Input, Options, Rejected) && !Rejected.IsValid(),
+				"NanoMesh: a UV0 stream whose length differs from Positions is rejected");
+		}
+		{
+			FNanoMeshTestMesh Broken = MakeNanoMeshTestGrid(4u);
+			Broken.Indices.pop_back();
+			const Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Broken, "BrokenTopology");
+			Expect(!NanoMesh->BuildClusterHierarchy(Input, Options, Rejected) && !Rejected.IsValid(),
+				"NanoMesh: an index count that is not a multiple of 3 is rejected");
+		}
+		{
+			FNanoMeshTestMesh Broken = MakeNanoMeshTestGrid(4u);
+			Broken.Positions[3].Z = std::numeric_limits<float>::quiet_NaN();
+			const Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Broken, "BrokenPosition");
+			Expect(!NanoMesh->BuildClusterHierarchy(Input, Options, Rejected) && !Rejected.IsValid(),
+				"NanoMesh: a non-finite position is rejected");
+		}
+	}
+
+	// ── the real build: a 512-triangle curved grid into a multi-level DAG ──────────────────────
+	const Maho::FNanoMeshBuildInput Input = MakeNanoMeshTestInput(Source, "SandboxNanoGrid");
+	Maho::FNanoMeshAsset            Asset;
+	Expect(NanoMesh->BuildClusterHierarchy(Input, Options, Asset) && Asset.IsValid(),
+		"NanoMesh: BuildClusterHierarchy built the 512-triangle grid");
+	if (!Asset.IsValid())
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	Expect(Asset.LodCount >= 2u,
+		"NanoMesh: the DAG really has more than one LOD level (not a flat LOD 0 partition)");
+	Expect(Asset.Groups.size() >= 1u, "NanoMesh: at least one simplification group was formed");
+	Expect(Asset.TotalBounds.Radius > 0.5f && std::isfinite(Asset.TotalBounds.Radius),
+		"NanoMesh: TotalBounds covers the mesh");
+
+	// Cluster shape rules: legal size, legal indices, sequential ranges in one contiguous array.
+	{
+		bool bSizesLegal   = true;
+		bool bIndicesLegal = true;
+		bool bRangesLegal  = true;
+		std::uint32_t ExpectedFirst = 0;
+		std::size_t LodZeroTriangles = 0;
+		std::size_t DistinctLevels   = 0;
+		std::vector<char> SeenLevel(64, 0);
+		for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+		{
+			bSizesLegal = bSizesLegal && Cluster.IndexCount > 0u && (Cluster.IndexCount % 3u) == 0u
+				&& (Cluster.IndexCount / 3u) <= Options.MaxClusterTriangles;
+			bRangesLegal = bRangesLegal && Cluster.FirstIndex == ExpectedFirst
+				&& Cluster.VertexOffset == 0u;
+			if (!bRangesLegal)
+			{
+				break;
+			}
+			ExpectedFirst += Cluster.IndexCount;
+			for (std::uint32_t Offset = 0; Offset < Cluster.IndexCount; ++Offset)
+			{
+				if (Asset.Indices[Cluster.FirstIndex + Offset] >= Asset.Positions.size())
+				{
+					bIndicesLegal = false;
+				}
+			}
+			if (Cluster.LodLevel == 0u)
+			{
+				LodZeroTriangles += Cluster.IndexCount / 3u;
+			}
+			if (Cluster.LodLevel < SeenLevel.size() && SeenLevel[Cluster.LodLevel] == 0)
+			{
+				SeenLevel[Cluster.LodLevel] = 1;
+				++DistinctLevels;
+			}
+		}
+		Expect(bSizesLegal, "NanoMesh: every cluster holds 1..MaxClusterTriangles whole triangles");
+		Expect(bIndicesLegal, "NanoMesh: every index addresses the shared vertex streams (VertexOffset == 0)");
+		Expect(bRangesLegal && ExpectedFirst == Asset.Indices.size(),
+			"NanoMesh: clusters tile the index array exactly (no gap, no overlap) -- one MegaPool upload");
+		Expect(LodZeroTriangles == SourceTriangles,
+			"NanoMesh: LOD 0 covers the input exactly once (512 cluster triangles == 512 input triangles)");
+		Expect(DistinctLevels == Asset.LodCount, "NanoMesh: LodCount matches the levels actually present");
+	}
+
+	// Vertex-count rule per cluster (the other half of the meshlet contract).
+	{
+		bool bVertexBudget = true;
+		for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+		{
+			std::vector<std::uint32_t> Unique;
+			for (std::uint32_t Offset = 0; Offset < Cluster.IndexCount; ++Offset)
+			{
+				Unique.push_back(Asset.Indices[Cluster.FirstIndex + Offset]);
+			}
+			std::sort(Unique.begin(), Unique.end());
+			Unique.erase(std::unique(Unique.begin(), Unique.end()), Unique.end());
+			bVertexBudget = bVertexBudget && Unique.size() <= Options.MaxClusterVertices;
+		}
+		Expect(bVertexBudget, "NanoMesh: every cluster stays inside MaxClusterVertices");
+	}
+
+	// ── the error monostring: ParentError > SelfError everywhere, LOD 0 == 0, roots == 1e30 ────
+	{
+		bool bStrictlyMonotone = true;
+		bool bLodZeroIsExact   = true;
+		bool bRootsTerminal    = true;
+		bool bFinite           = true;
+		float HighestSelfError = 0.0f;
+		std::uint32_t HighestLevel = 0;
+		for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+		{
+			bFinite = bFinite && std::isfinite(Cluster.SelfError) && std::isfinite(Cluster.ParentError);
+			bStrictlyMonotone = bStrictlyMonotone && Cluster.ParentError > Cluster.SelfError;
+			if (Cluster.LodLevel == 0u)
+			{
+				bLodZeroIsExact = bLodZeroIsExact && Cluster.SelfError == 0.0f;
+			}
+			else
+			{
+				bLodZeroIsExact = bLodZeroIsExact && Cluster.SelfError > 0.0f;
+			}
+			HighestSelfError = std::max(HighestSelfError, Cluster.SelfError);
+			HighestLevel     = std::max(HighestLevel, Cluster.LodLevel);
+		}
+		for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+		{
+			if (Cluster.LodLevel == HighestLevel)
+			{
+				bRootsTerminal = bRootsTerminal && Cluster.ParentError == Maho::KNanoMeshRootParentError;
+			}
+		}
+		Expect(bFinite, "NanoMesh: every error value is finite (no NaN / inf leaks into the DAG)");
+		Expect(bStrictlyMonotone, "NanoMesh: EVERY cluster satisfies ParentError > SelfError (strict)");
+		Expect(bLodZeroIsExact, "NanoMesh: LOD 0 clusters carry SelfError == 0 and LOD > 0 strictly above");
+		Expect(bRootsTerminal,
+			"NanoMesh: the highest level is terminal (ParentError == 1.0e30f, never replaced again)");
+		Expect(HighestSelfError > 0.0f && HighestSelfError < 1.0e29f,
+			"NanoMesh: the monotone error chain really grew (a finite, non-trivial top error)");
+	}
+
+	// ── group consistency: one ParentBounds / one ParentError for ALL children of a group ──────
+	{
+		bool bGroupsValid = true;
+		for (std::size_t GroupIndex = 0; GroupIndex < Asset.Groups.size(); ++GroupIndex)
+		{
+			const Maho::FNanoClusterGroup& Group = Asset.Groups[GroupIndex];
+			bGroupsValid = bGroupsValid && Group.ClusterCount >= 2u
+				&& Group.ClusterCount <= 8u
+				&& static_cast<std::size_t>(Group.FirstCluster) + Group.ClusterCount
+					<= Asset.Clusters.size();
+			if (!bGroupsValid)
+			{
+				break;
+			}
+			const Maho::FNanoCluster& Reference = Asset.Clusters[Group.FirstCluster];
+			for (std::uint32_t Member = 0; Member < Group.ClusterCount; ++Member)
+			{
+				const Maho::FNanoCluster& Child = Asset.Clusters[Group.FirstCluster + Member];
+				bGroupsValid = bGroupsValid && Child.GroupId == GroupIndex
+					&& Child.LodLevel == Group.LodLevel && Child.ParentError == Group.MaxParentError
+					&& Child.ParentBounds.Center.X == Reference.ParentBounds.Center.X
+					&& Child.ParentBounds.Center.Y == Reference.ParentBounds.Center.Y
+					&& Child.ParentBounds.Center.Z == Reference.ParentBounds.Center.Z
+					&& Child.ParentBounds.Radius == Reference.ParentBounds.Radius;
+			}
+		}
+		Expect(bGroupsValid,
+			"NanoMesh: every group has 2+ children that share ONE ParentBounds and ONE ParentError");
+	}
+
+	// ── SelectCut: threshold 0 == exactly LOD 0; threshold 1e20 == exactly the roots ───────────
+	std::vector<std::uint32_t> Cut;
+	{
+		NanoMesh->SelectCut(Asset, 0.0f, Cut);
+		std::vector<std::uint32_t> Expected;
+		for (std::size_t Cluster = 0; Cluster < Asset.Clusters.size(); ++Cluster)
+		{
+			if (Asset.Clusters[Cluster].LodLevel == 0u)
+			{
+				Expected.push_back(static_cast<std::uint32_t>(Cluster));
+			}
+		}
+		Expect(Cut == Expected,
+			"NanoMesh: SelectCut(0) selects EXACTLY the LOD 0 cluster set (nothing more, nothing less)");
+		Expect(CountCutTriangles(Asset, Cut) == SourceTriangles,
+			"NanoMesh: the threshold-0 cut is the full-resolution mesh (512 triangles)");
+
+		std::vector<std::uint32_t> Roots;
+		for (std::size_t Cluster = 0; Cluster < Asset.Clusters.size(); ++Cluster)
+		{
+			if (Asset.Clusters[Cluster].ParentError >= 1.0e29f)
+			{
+				Roots.push_back(static_cast<std::uint32_t>(Cluster));
+			}
+		}
+		NanoMesh->SelectCut(Asset, 1.0e20f, Cut);
+		Expect(Cut == Roots,
+			"NanoMesh: SelectCut(1e20) selects EXACTLY the terminal root clusters");
+		const std::size_t RootTriangles = CountCutTriangles(Asset, Cut);
+		Expect(!Roots.empty() && RootTriangles < SourceTriangles,
+			"NanoMesh: the root cut is a real simplification (fewer triangles than LOD 0)");
+		Expect(RootTriangles * 4u <= SourceTriangles * 3u,
+			"NanoMesh: the root cut keeps at most 75% of the LOD 0 triangles (significant reduction)");
+
+		// A negative budget is not a valid cut request and selects nothing.
+		NanoMesh->SelectCut(Asset, -1.0f, Cut);
+		Expect(Cut.empty(), "NanoMesh: a negative error budget selects nothing");
+	}
+
+	// ── the cut is monotone across the whole budget range AND at every exact group flip point ──
+	{
+		const float Thresholds[] = { 0.0f, 1.0e-6f, 5.0e-6f, 1.0e-5f, 2.0e-5f, 1.0e-4f, 1.0e-3f,
+			1.0e-2f, 1.0e-1f, 1.0f, 10.0f, 1.0e6f, 1.0e20f };
+
+		std::size_t Previous  = SourceTriangles + 1u;
+		bool        bMonotone = true;
+		bool        bNonEmpty = true;
+		std::size_t FirstCut  = 0;
+		std::size_t LastCut   = 0;
+		bool        bFirst    = true;
+		for (const float Threshold : Thresholds)
+		{
+			std::vector<std::uint32_t> ThresholdCut;
+			NanoMesh->SelectCut(Asset, Threshold, ThresholdCut);
+			bNonEmpty = bNonEmpty && !ThresholdCut.empty();
+			const std::size_t Triangles = CountCutTriangles(Asset, ThresholdCut);
+			bMonotone = bMonotone && Triangles <= Previous;
+			Previous  = Triangles;
+			if (bFirst)
+			{
+				FirstCut = Triangles;
+				bFirst   = false;
+			}
+			LastCut = Triangles;
+		}
+		Expect(bNonEmpty, "NanoMesh: every threshold in [0, 1e20] selects a NON-EMPTY cut");
+		Expect(bMonotone, "NanoMesh: the selected triangle count never grows as the budget grows");
+		Expect(LastCut < FirstCut, "NanoMesh: the highest budget selects strictly fewer triangles");
+
+		bool bFlipExact = true;
+		for (const Maho::FNanoClusterGroup& Group : Asset.Groups)
+		{
+			std::vector<std::uint32_t> FlipCut;
+			NanoMesh->SelectCut(Asset, Group.MaxParentError, FlipCut);
+
+			bool bAnyChildSelected = false;
+			for (std::uint32_t Member = 0; Member < Group.ClusterCount; ++Member)
+			{
+				const std::uint32_t ChildIndex = Group.FirstCluster + Member;
+				if (std::find(FlipCut.begin(), FlipCut.end(), ChildIndex) != FlipCut.end())
+				{
+					bAnyChildSelected = true;
+				}
+			}
+			bool bAnyParentSelected = false;
+			for (const std::uint32_t Selected : FlipCut)
+			{
+				if (Asset.Clusters[Selected].GeneratingGroupId
+					== static_cast<std::uint32_t>(&Group - Asset.Groups.data()))
+				{
+					bAnyParentSelected = true;
+				}
+			}
+			bFlipExact = bFlipExact && !bAnyChildSelected && bAnyParentSelected;
+		}
+		Expect(bFlipExact,
+			"NanoMesh: at the exact group error the children leave the cut and their parents enter it");
+	}
+
+	// ── ZERO CRACKS: every group seam vertex survives with its exact original coordinates ──────
+	{
+		bool bSeamFound    = false;
+		bool bSeamIntact   = true;
+		bool bSeamPinned   = true;
+		std::size_t SeamVertices = 0;
+
+		for (std::uint32_t Level = 1; Level < Asset.LodCount; ++Level)
+		{
+			const std::uint32_t ChildLevel = Level - 1u;
+			for (std::size_t GroupIndex = 0; GroupIndex < Asset.Groups.size(); ++GroupIndex)
+			{
+				const Maho::FNanoClusterGroup& Group = Asset.Groups[GroupIndex];
+				if (Group.LodLevel != ChildLevel)
+				{
+					continue;
+				}
+
+				std::vector<char> InGroup(Asset.Positions.size(), 0);
+				std::vector<char> Outside(Asset.Positions.size(), 0);
+				std::vector<char> InParent(Asset.Positions.size(), 0);
+
+				for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+				{
+					if (Cluster.LodLevel == ChildLevel && Cluster.GroupId == GroupIndex)
+					{
+						for (std::uint32_t Offset = 0; Offset < Cluster.IndexCount; ++Offset)
+						{
+							InGroup[Asset.Indices[Cluster.FirstIndex + Offset]] = 1;
+						}
+					}
+				}
+				for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+				{
+					if (Cluster.GeneratingGroupId == GroupIndex)
+					{
+						for (std::uint32_t Offset = 0; Offset < Cluster.IndexCount; ++Offset)
+						{
+							InParent[Asset.Indices[Cluster.FirstIndex + Offset]] = 1;
+						}
+					}
+				}
+				for (const Maho::FNanoCluster& Cluster : Asset.Clusters)
+				{
+					if (Cluster.LodLevel != ChildLevel || Cluster.GroupId == GroupIndex)
+					{
+						continue;
+					}
+					for (std::uint32_t Offset = 0; Offset < Cluster.IndexCount; ++Offset)
+					{
+						Outside[Asset.Indices[Cluster.FirstIndex + Offset]] = 1;
+					}
+				}
+
+				for (std::size_t Vertex = 0; Vertex < InGroup.size(); ++Vertex)
+				{
+					if (InGroup[Vertex] == 0 || Outside[Vertex] == 0)
+					{
+						continue;
+					}
+					bSeamFound = true;
+					++SeamVertices;
+					if (InParent[Vertex] == 0)
+					{
+						bSeamIntact = false; // the parent dropped a seam vertex -> a T-junction hole
+					}
+					if (Vertex < SourceVertices
+						&& !(Asset.Positions[Vertex].X == Source.Positions[Vertex].X
+							&& Asset.Positions[Vertex].Y == Source.Positions[Vertex].Y
+							&& Asset.Positions[Vertex].Z == Source.Positions[Vertex].Z))
+					{
+						bSeamPinned = false; // a seam vertex drifted -> a crack between two groups
+					}
+				}
+			}
+		}
+		Expect(bSeamFound && SeamVertices > 0,
+			"NanoMesh: the fixture really has cross-group seam vertices to protect");
+		Expect(bSeamIntact,
+			"NanoMesh: every seam vertex of a group survives in the simplified parent (no T-junction)");
+		Expect(bSeamPinned,
+			"NanoMesh: every seam vertex keeps its EXACT original coordinates (no drift, zero cracks)");
+	}
+
+	// ── determinism: the same input built twice is byte-identical ──────────────────────────────
+	{
+		Maho::FNanoMeshAsset Again;
+		Expect(NanoMesh->BuildClusterHierarchy(Input, Options, Again) && Again.IsValid(),
+			"NanoMesh: the same input builds a second time");
+		bool bIdentical = Again.Clusters.size() == Asset.Clusters.size()
+			&& Again.Groups.size() == Asset.Groups.size() && Again.Indices == Asset.Indices
+			&& Again.Positions.size() == Asset.Positions.size() && Again.LodCount == Asset.LodCount;
+		if (bIdentical)
+		{
+			for (std::size_t Index = 0; Index < Asset.Positions.size(); ++Index)
+			{
+				bIdentical = bIdentical && Asset.Positions[Index].X == Again.Positions[Index].X
+					&& Asset.Positions[Index].Y == Again.Positions[Index].Y
+					&& Asset.Positions[Index].Z == Again.Positions[Index].Z;
+			}
+			for (std::size_t Index = 0; Index < Asset.Clusters.size(); ++Index)
+			{
+				const Maho::FNanoCluster& Left  = Asset.Clusters[Index];
+				const Maho::FNanoCluster& Right = Again.Clusters[Index];
+				bIdentical = bIdentical && Left.FirstIndex == Right.FirstIndex
+					&& Left.IndexCount == Right.IndexCount && Left.LodLevel == Right.LodLevel
+					&& Left.GroupId == Right.GroupId
+					&& Left.GeneratingGroupId == Right.GeneratingGroupId
+					&& Left.SelfError == Right.SelfError && Left.ParentError == Right.ParentError
+					&& Left.Bounds.Center.X == Right.Bounds.Center.X
+					&& Left.Bounds.Radius == Right.Bounds.Radius
+					&& Left.ParentBounds.Radius == Right.ParentBounds.Radius;
+			}
+		}
+		Expect(bIdentical,
+			"NanoMesh: two builds of the same input agree byte for byte (counts, indices, bounds, errors)");
+	}
+
+	// ── an option clamp never produces an illegal cluster (a caller may pass nonsense) ──────────
+	{
+		Maho::FNanoMeshBuildOptions Hostile;
+		Hostile.MaxClusterTriangles = 0u;      // clamped up to 4
+		Hostile.MaxClusterVertices  = 1u;      // clamped up to 12
+		Hostile.MaxLodLevels        = 400u;    // clamped down to 16
+		Hostile.TargetReduction     = 0.0f;    // clamped up to 0.05
+		Maho::FNanoMeshAsset Clamped;
+		Expect(NanoMesh->BuildClusterHierarchy(Input, Hostile, Clamped) && Clamped.IsValid(),
+			"NanoMesh: absurd options are clamped instead of trusted");
+		bool bLegal = true;
+		for (const Maho::FNanoCluster& Cluster : Clamped.Clusters)
+		{
+			bLegal = bLegal && Cluster.IndexCount > 0u && (Cluster.IndexCount / 3u) >= 1u
+				&& Cluster.ParentError > Cluster.SelfError;
+		}
+		Expect(bLegal && Clamped.LodCount >= 2u,
+			"NanoMesh: the clamped build still produces a legal, multi-level DAG");
+	}
+
+	Modules.UninstallAll();
+	Expect(Maho::GetNanoMesh() == nullptr && Modules.InstalledCount() == 0,
+		"NanoMesh: UninstallAll unloaded NanoMesh.dll and withdrew the INanoMeshService");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -9294,6 +9870,7 @@ int main()
 	TestSceneSerializationAndPlayMode();
 	TestPlatformCursorLockHeadless();
 	TestPhysicsPlugin();
+	TestNanoMeshPlugin();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();
 	TestScriptBindingsAndVfsRequire();

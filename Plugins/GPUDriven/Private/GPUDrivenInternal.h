@@ -798,15 +798,23 @@ private:
 	std::uint32_t                     HzbLevelCount = 0;
 	std::uint32_t                     HzbWidth      = 0;
 	std::uint32_t                     HzbHeight     = 0;
-	/// @brief The occluder texture the cull pass samples (level 0) and whether the test is armed.
-	/// @brief The depth mirror + pyramid, DOUBLE-buffered by FRAME PARITY (not by ring slot).
+	/// @brief The HZB pyramids: TWO complete, MULTI-MIP textures, DOUBLE-buffered by FRAME PARITY.
 	///
 	/// The frame slot cannot be used: with FramesInFlight == 1 every frame reuses slot 0, so "the previous
 	/// frame's pyramid" and "this frame's pyramid" would be the SAME texture -- the cull would sample it as a
 	/// sampled image while the build writes it as a storage image, and the RDG tracks those as two separate
 	/// state machines on two imports of one texture.
-	static constexpr std::uint32_t KHzbChainLevels = 4;
-	std::array<std::array<FRHITextureHandle, KHzbChainLevels>, 2> HzbChain{};
+	///
+	/// ONE texture per parity (not four single-mip textures, the shape this used to have): a cull kernel can
+	/// only pick a GOOD level when the levels live in one image. `textureQueryLevels` reports the real top
+	/// level, `textureLod` reaches any of them through the full-mip sampled view, and
+	/// `BindStorageTextureMip` writes exactly one level per dispatch through the per-level storage views the
+	/// RHI creates for a `Storage` texture with `MipLevels > 1`. Four separate images could only ever be
+	/// sampled at one fixed level (which is why levels 2 and 3 were dead weight before).
+	std::array<FRHITextureHandle, 2> HzbPyramid{};
+
+	/// @brief Levels of `HzbPyramid[0..1]`: `floor(log2(max(W, H))) + 1`, capped at `KMaxHzbLevels` (12).
+	std::uint32_t                HzbPyramidMipLevels = 0;
 	std::array<bool, 2>          HzbParityBuilt{};
 	std::uint32_t                HzbParity = 0;
 	std::uint32_t                HzbChainWidth  = 0;
@@ -815,6 +823,9 @@ private:
 	/// @brief A caller armed an explicit occluder; the auto-arm must not override it.
 	bool bOccluderExplicit = false;
 
+	/// @brief The pyramid texture the cull pass samples, or an explicit caller-supplied one. The WHOLE
+	///        multi-mip image is bound (never one hand-picked level): the kernel chooses its own level from
+	///        the instance's screen rectangle, and `textureQueryLevels` needs the full view to do it.
 	FRHITextureHandle HzbOccluder{};
 	/// @brief A 1x1 all-far pyramid bound when the test is disarmed (the layout always declares the slot).
 	FRHITextureHandle HzbFallback{};

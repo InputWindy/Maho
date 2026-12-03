@@ -22,6 +22,10 @@
 add_subdirectory(Common)
 add_subdirectory(Platform)
 add_subdirectory(Math)
+# `NanoMesh` is the pure-CPU Cluster-LOD DAG builder: it needs only `Math` (its Public header's value
+# vectors) and `Log.Interfaces` (Private sources), so it is configured right after `Math` -- before
+# every consumer of `NanoMesh.Interfaces` -- and it names no RHI / Render / platform target at all.
+add_subdirectory(NanoMesh)
 # `Physics` needs only `Math` (its Public header's value vectors) and `Log.Interfaces` (Private sources),
 # so it is configured right after `Math` and before every consumer of `Physics.Interfaces`.
 add_subdirectory(Physics)

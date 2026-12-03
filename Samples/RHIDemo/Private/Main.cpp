@@ -3486,6 +3486,198 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			RHI.WaitIdle();
 		}
 
+		// ---- P3.2g: the CULL chooses the pyramid LEVEL from the screen rectangle (math counter-example) ----
+		//
+		// "It culled something" cannot tell a correct multi-level pyramid from a shader that hard-codes
+		// `textureLod(..., 0.0)`, so this is a CONSTRUCTED counter-example where the two answers differ:
+		//
+		//   * an 8x8, 4-level pyramid (8x8 -> 4x4 -> 2x2 -> 1x1) whose mip 0 is uniformly NEAR except for
+		//     ONE far pixel at (2,5), with mips 1..3 built by the SAME conservative MAX rule `KHzbShader`
+		//     uses. The far pixel therefore reaches (1,2) at mip 1, (0,1) at mip 2 and the single mip-3
+		//     texel -- it is never "lost" by the reduction;
+		//   * a bound covering the WHOLE screen (radius 5 at the origin, camera at z = +6, the view every
+		//     P3.x block above uses), whose projected rectangle clamps to [0,1]x[0,1] and whose near depth
+		//     is ~0.90: strictly behind 0xFFFF, strictly in front of 0x0000.
+		//
+		// At mip 0 the four corners + the centre land on (0,0), (0,7), (7,0), (7,7) and (3|4, 3|4) -- all
+		// NEAR -- so a shader pinned to lod 0 CULLS the bound. The rectangle is 8x8 pixels, which selects
+		// level ceil(log2(8 * 0.5)) = 2, and there the bottom-left corner sample lands on texel (0,1), the
+		// far parent, so the bound is KEPT. The all-near control (same size, same selected level) must still
+		// cull it -- which is what rules out "the assertion passes because occlusion is switched off".
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			constexpr std::uint32_t KHzbGrid   = 8u;
+			constexpr std::uint32_t KHzbMips   = 4u;
+			constexpr std::uint32_t KFarPixelX = 2u;
+			constexpr std::uint32_t KFarPixelY = 5u;
+
+			// One `UploadTexture` per level with an EXPLICIT `Region.MipLevel`: the `{0,0,0}` extent
+			// resolves to "the whole mip" (never one texel), which is the only way to fill a real mip chain
+			// from the CPU through this interface.
+			std::vector<std::vector<std::uint16_t>> FarLevels;
+			std::vector<std::vector<std::uint16_t>> NearLevels;
+			const auto MakeMultiMipPyramid = [&RHI](const char* Name, bool bHideFarPixel,
+												 std::vector<std::vector<std::uint16_t>>& OutLevels)
+			{
+				OutLevels.clear();
+				Maho::FRHITextureDesc Desc{};
+				Desc.Width     = KHzbGrid;
+				Desc.Height    = KHzbGrid;
+				Desc.MipLevels = KHzbMips;
+				Desc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+				Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst
+					| Maho::ERHITextureUsage::Storage;
+				Desc.DebugName = Name;
+				const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+				if (!Texture.IsValid())
+				{
+					return Texture;
+				}
+
+				std::vector<std::uint16_t> Current(static_cast<std::size_t>(KHzbGrid) * KHzbGrid, 0u);
+				if (bHideFarPixel)
+				{
+					Current[static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] = 0xFFFFu;
+				}
+
+				bool bUploaded = true;
+				for (std::uint32_t Level = 0; Level < KHzbMips; ++Level)
+				{
+					OutLevels.push_back(Current);
+					const std::uint32_t Width  = (std::max)(1u, KHzbGrid >> Level);
+					const std::uint32_t Height = (std::max)(1u, KHzbGrid >> Level);
+					std::vector<std::byte> Pixels(static_cast<std::size_t>(Width) * Height * 4u, std::byte{ 0 });
+					for (std::size_t Index = 0; Index < Current.size(); ++Index)
+					{
+						// The 16-bit fixed point encoding the cull decodes: R = high byte, G = low byte.
+						Pixels[Index * 4u + 0u] = static_cast<std::byte>(Current[Index] >> 8u);
+						Pixels[Index * 4u + 1u] = static_cast<std::byte>(Current[Index] & 0xFFu);
+						Pixels[Index * 4u + 3u] = std::byte{ 0xFF };
+					}
+					Maho::FRHITextureCopyRegion Region{};
+					Region.MipLevel = Level;
+					bUploaded       = bUploaded && RHI.UploadTexture(Texture, Pixels, Region);
+
+					if (Level + 1u < KHzbMips)
+					{
+						// The conservative MAX reduction of `KHzbShader` / `Hzb::BuildPyramid`, including the
+						// clamp-to-edge rule for a partial last block (a missing child is IGNORED, never 1.0).
+						const std::uint32_t NextWidth  = (std::max)(1u, KHzbGrid >> (Level + 1u));
+						const std::uint32_t NextHeight = (std::max)(1u, KHzbGrid >> (Level + 1u));
+						std::vector<std::uint16_t> Next(
+							static_cast<std::size_t>(NextWidth) * NextHeight, 0u);
+						for (std::uint32_t Y = 0; Y < NextHeight; ++Y)
+						{
+							for (std::uint32_t X = 0; X < NextWidth; ++X)
+							{
+								std::uint16_t Maximum = 0u;
+								for (std::uint32_t OffsetY = 0; OffsetY < 2u; ++OffsetY)
+								{
+									for (std::uint32_t OffsetX = 0; OffsetX < 2u; ++OffsetX)
+									{
+										const std::uint32_t ChildX = X * 2u + OffsetX;
+										const std::uint32_t ChildY = Y * 2u + OffsetY;
+										if (ChildX >= Width || ChildY >= Height)
+										{
+											continue;
+										}
+										Maximum = (std::max)(Maximum,
+											Current[static_cast<std::size_t>(ChildY) * Width + ChildX]);
+									}
+								}
+								Next[static_cast<std::size_t>(Y) * NextWidth + X] = Maximum;
+							}
+						}
+						Current = std::move(Next);
+					}
+				}
+
+				if (!bUploaded)
+				{
+					RHI.DestroyTexture(Texture);
+					return Maho::FRHITextureHandle{};
+				}
+				return Texture;
+			};
+
+			const Maho::FRHITextureHandle FarPyramid =
+				MakeMultiMipPyramid("P3.2g.HzbFarPyramid", true, FarLevels);
+			const Maho::FRHITextureHandle NearPyramid =
+				MakeMultiMipPyramid("P3.2g.HzbNearPyramid", false, NearLevels);
+			Checks.Expect(FarPyramid.IsValid() && NearPyramid.IsValid()
+					&& FarLevels.size() == KHzbMips && NearLevels.size() == KHzbMips,
+				"P3.2g: both 8x8 4-level occlusion pyramids were created and every mip level uploaded");
+
+			// The CPU oracle for the chain this test depends on: the ONE far pixel must survive to the coarse
+			// levels that cover it, and the control pyramid must be uniformly near.
+			bool bChainOk = FarLevels.size() == KHzbMips && NearLevels.size() == KHzbMips;
+			if (bChainOk)
+			{
+				bChainOk = FarLevels[0].size() == 64u
+					&& FarLevels[0][static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] == 0xFFFFu
+					&& FarLevels[1].size() == 16u && FarLevels[1][2u * 4u + 1u] == 0xFFFFu
+					&& FarLevels[2].size() == 4u && FarLevels[2][1u * 2u + 0u] == 0xFFFFu
+					&& FarLevels[3].size() == 1u && FarLevels[3][0] == 0xFFFFu;
+				for (const std::vector<std::uint16_t>& Level : NearLevels)
+				{
+					for (const std::uint16_t Value : Level)
+					{
+						bChainOk = bChainOk && Value == 0u;
+					}
+				}
+			}
+			Checks.Expect(bChainOk,
+				"P3.2g: the MAX chain carries the far pixel to (1,2) / (0,1) / (0,0), and the control is "
+				"uniformly near");
+
+			// The bound that covers the whole screen: its corner samples clamp to [0,1]^2 and its near
+			// depth is ~0.90 -- behind the far pixel, in front of every near one.
+			std::vector<Maho::FGPUDrivenInstanceDesc> BigBall(1);
+			BigBall[0].MeshId       = MeshA;
+			BigBall[0].BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			BigBall[0].BoundsRadius = 5.0f;
+			BigBall[0].Model        = Maho::FMat4::Identity();
+			Driven->SetInstances(BigBall);
+
+			std::uint32_t PyramidSeen = 0xFFFFFFFFu;
+			const auto    RunPyramidFrame = [&](std::uint64_t Offset, Maho::FRHITextureHandle Hzb)
+			{
+				HzbProbe->SetOcclusionSource(Hzb, true);
+				const Maho::FFrameAdvance PyramidAdv = Tasks.Advance(BaseFrame + Offset);
+				Render.BuildFrame(Tasks, PyramidAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+				(void)Driven->GetGpuVisibleCount(0u, PyramidSeen);
+			};
+
+			RunPyramidFrame(46u, NearPyramid);
+			Checks.Expect(PyramidSeen == 0u,
+				"P3.2g: the all-near 8x8 4-level pyramid CULLS the full-screen bound (control: the test really "
+				"is armed, so the assertion below is not passing because occlusion is off)");
+			RunPyramidFrame(47u, FarPyramid);
+			Checks.Expect(PyramidSeen == 1u,
+				"P3.2g: the same bound SURVIVES a far pixel that only a COARSE mip covers -- the GPU really "
+				"picked the level from the screen rectangle instead of sampling lod 0");
+
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+			if (FarPyramid.IsValid())
+			{
+				RHI.DestroyTexture(FarPyramid);
+			}
+			if (NearPyramid.IsValid())
+			{
+				RHI.DestroyTexture(NearPyramid);
+			}
+			Driven->SetInstances(Culled);
+			for (std::uint64_t Restore = 48u; Restore < 51u; ++Restore)
+			{
+				const Maho::FFrameAdvance RestoreAdv = Tasks.Advance(BaseFrame + Restore);
+				Render.BuildFrame(Tasks, RestoreAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+		}
+
 		// ---- P4.1: the 100k-instance benchmark (the "is it industrial" number) ----
 		//
 		// A 316x316 grid of instances in front of the camera. The claims worth asserting are NOT "it is fast"

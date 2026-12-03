@@ -158,7 +158,7 @@ layout(set = 0, binding = 0) uniform CullView
   vec4 uParams;   // x = instance count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
 
-// CONSERVATIVE hierarchical-Z test (P3.2).
+// CONSERVATIVE hierarchical-Z test (P3.2), on an ADAPTIVE pyramid level (P3.2g).
 //
 // Projecting the sphere's CENTRE to a single texel under-estimates its footprint: an object can sit behind a
 // narrow occluder at its centre while its silhouette pokes out on both sides, and a single-texel answer then
@@ -167,6 +167,11 @@ layout(set = 0, binding = 0) uniform CullView
 // pyramid at its four corners plus the centre, and compares the bound's NEAR depth against the MAXIMUM of the
 // five occluders. Taking the maximum is the only conservative reduction for a standard (larger == farther)
 // depth encoding: `NearZ > max(occluders)` is the exact statement "every texel this bound covers is in front".
+//
+// The five fetches happen at the mip level whose texel is as large as half the rectangle (see the level
+// selection below), which is what makes those five points cover the WHOLE rectangle instead of five isolated
+// texels: a full-screen bound reads a coarse, conservatively MAX-reduced level, so a single far pixel buried
+// anywhere under it survives the reduction and keeps the bound visible.
 //
 // A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
 // rectangle means anything: report "not occluded" and keep it.
@@ -192,6 +197,23 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   const vec2 Lo = clamp(MinUv, vec2(0.0), vec2(1.0));
   const vec2 Hi = clamp(MaxUv, vec2(0.0), vec2(1.0));
 
+  // ADAPTIVE LEVEL SELECTION (P3.2g): the pyramid is ONE multi-mip image, so the level is a real choice
+  // instead of a hard-coded `0.0`. A level-L texel covers 2^L mip-0 texels, so the level whose texel spans
+  // at least half the rectangle's longest side makes the four corner samples + the centre cover the WHOLE
+  // rectangle -- a finer level would walk a huge rectangle with 5 fetches (and miss whatever hides between
+  // them), a coarser one would let one texel straddle more than the object itself.
+  //
+  //   MaxDim px -> level ceil(log2(MaxDim * 0.5))  (0 for a sub-2-pixel rectangle)
+  //
+  // Clamped to `textureQueryLevels - 1`, and a single-mip pyramid (a 1x1 / 8x1 unit-test occluder) reports
+  // MaxMip == 0, so its behaviour is EXACTLY the fixed level 0 the earlier tests pinned.
+  const ivec2 BaseSize = textureSize(Pyramid, 0);
+  const int   MaxMip   = max(textureQueryLevels(Pyramid) - 1, 0);
+  const vec2  RectPx   = (Hi - Lo) * vec2(BaseSize);
+  const float MaxDim   = max(RectPx.x, RectPx.y);
+  const float RawMip   = (MaxDim > 1.0) ? ceil(log2(max(MaxDim * 0.5, 1.0))) : 0.0;
+  const float MipLevel = clamp(RawMip, 0.0, float(MaxMip));
+
   vec2 Samples[5];
   Samples[0] = Lo;
   Samples[1] = vec2(Lo.x, Hi.y);
@@ -202,7 +224,7 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   uint MaxOccluder = 0u;
   for (int Index = 0; Index < 5; ++Index)
   {
-    const vec4 Texel = textureLod(Pyramid, Samples[Index], 0.0);
+    const vec4 Texel = textureLod(Pyramid, Samples[Index], MipLevel);
     MaxOccluder = max(MaxOccluder,
       uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
   }
@@ -379,7 +401,9 @@ layout(set = 0, binding = 0) uniform CullView
   vec4 uParams;    // x = count, y = per-bucket capacity, z = range count, w = occlusion armed
 } uView;
 
-// Level 0 of the hierarchical-Z pyramid (P3.2). Sampled, not a storage image: the cull only reads it.
+// The WHOLE hierarchical-Z pyramid (P3.2 / P3.2g), as a sampled image: the cull only reads it, and it must
+// be the full-mip view -- `textureQueryLevels` reports ONE level for a single-level view, which would silently
+// pin every instance to mip 0.
 layout(set = 0, binding = 4) uniform sampler2D uHzb;
 
 // CONSERVATIVE hierarchical-Z test (P3.2): see `KPhase2Shader` -- both kernels share the SAME arithmetic, so
@@ -391,6 +415,10 @@ layout(set = 0, binding = 4) uniform sampler2D uHzb;
 // rectangle's four corners plus its centre, and keeps the MAXIMUM of the five occluders. Under a standard
 // depth encoding that maximum is the conservative one: `NearZ > max(occluders)` means "every texel this
 // bound covers is strictly in front of the deepest occluder behind it".
+//
+// The level is chosen from the rectangle's pixel size (P3.2g): at level ceil(log2(MaxDim / 2)) one texel spans
+// half the rectangle, so the five fetches cover it entirely -- a full-screen bound reads a coarse, MAX-reduced
+// level and a single far pixel under it keeps the bound, while a small bound still reads the full-res mip 0.
 //
 // A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
 // rectangle is meaningful: report "not occluded" so it is kept.
@@ -416,6 +444,24 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   const vec2 Lo = clamp(MinUv, vec2(0.0), vec2(1.0));
   const vec2 Hi = clamp(MaxUv, vec2(0.0), vec2(1.0));
 
+  // ADAPTIVE LEVEL SELECTION: identical arithmetic to `KPhase2Shader` (a Phase-2 recovery must agree with
+  // the Phase-1 rejection it re-tests). The pyramid is ONE multi-mip image, so a level-L texel covers 2^L
+  // mip-0 texels and the level whose texel spans at least half the rectangle's longest side makes the four
+  // corner samples + the centre cover the WHOLE rectangle. A fixed level 0 would fetch 5 isolated texels in
+  // a large rectangle and miss anything hiding between them (that is the false cull `P3.2g` pins); a coarser
+  // level would let one texel straddle more than the object itself.
+  //
+  //   MaxDim px -> level ceil(log2(MaxDim * 0.5))  (0 for a sub-2-pixel rectangle)
+  //
+  // Clamped to `textureQueryLevels - 1`: a single-mip pyramid reports MaxMip == 0, so the 1x1 / 8x1 unit-test
+  // occluders keep exactly the fixed-level-0 behaviour the earlier assertions pinned.
+  const ivec2 BaseSize = textureSize(Pyramid, 0);
+  const int   MaxMip   = max(textureQueryLevels(Pyramid) - 1, 0);
+  const vec2  RectPx   = (Hi - Lo) * vec2(BaseSize);
+  const float MaxDim   = max(RectPx.x, RectPx.y);
+  const float RawMip   = (MaxDim > 1.0) ? ceil(log2(max(MaxDim * 0.5, 1.0))) : 0.0;
+  const float MipLevel = clamp(RawMip, 0.0, float(MaxMip));
+
   vec2 Samples[5];
   Samples[0] = Lo;
   Samples[1] = vec2(Lo.x, Hi.y);
@@ -426,7 +472,7 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   uint MaxOccluder = 0u;
   for (int Index = 0; Index < 5; ++Index)
   {
-    const vec4 Texel = textureLod(Pyramid, Samples[Index], 0.0);
+    const vec4 Texel = textureLod(Pyramid, Samples[Index], MipLevel);
     MaxOccluder = max(MaxOccluder,
       uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
   }
