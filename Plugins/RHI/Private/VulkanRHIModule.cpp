@@ -189,6 +189,14 @@ public:
 	{
 		return Resources.BlockingReadbackCount();
 	}
+	[[nodiscard]] std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept override
+	{
+		if (!Context.Capabilities().bBufferDeviceAddress)
+		{
+			return 0;
+		}
+		return Resources.GetBufferDeviceAddress(Buffer);
+	}
 
 private:
 	[[nodiscard]] bool InitializeOnServer(std::size_t FramesInFlight,

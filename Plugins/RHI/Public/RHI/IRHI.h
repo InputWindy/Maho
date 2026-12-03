@@ -837,6 +837,22 @@ public:
 	virtual bool               UploadBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
 		std::uint64_t DstOffset = 0) = 0;
 
+	/// @brief Device address of `Buffer`, for `GL_EXT_buffer_reference` / GPU-side pointer arithmetic.
+	///
+	/// The escape hatch for the fixed Set 0 binding table: a compute or graphics shader can reach an
+	/// arbitrary number of buffers through `layout(buffer_reference) buffer` pointers passed in a push
+	/// constant or a uniform block, which is how a modern GPU-driven pipeline addresses its instance table,
+	/// BVH nodes, visible lists and material table without consuming a descriptor slot each.
+	///
+	/// @return The `VkDeviceAddress`, or `0` when the device does not enable
+	///         `IRHI::GetCapabilities().bBufferDeviceAddress` (the Vulkan 1.1 Mobile tier), when the handle
+	///         is stale, or when the device predates `vkGetBufferDeviceAddress`.
+	/// @note Buffers created while BDA is available are automatically created with
+	///       `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, so no extra descriptor flag is needed at the call
+	///       site. An address is stable for the buffer's lifetime.
+	[[nodiscard]] virtual std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const
+		noexcept = 0;
+
 	virtual FRHITextureHandle  CreateTexture(const FRHITextureDesc& Desc) = 0;
 	virtual void               DestroyTexture(FRHITextureHandle Texture) = 0;
 

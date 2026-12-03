@@ -68,6 +68,12 @@ struct FVulkanBuffer
 	std::uint64_t     Size       = 0;
 	ERHIBufferUsage   Usage      = ERHIBufferUsage::None;
 	ERHIMemoryUsage   Memory     = ERHIMemoryUsage::GpuOnly;
+
+	/// @brief `vkGetBufferDeviceAddress` result captured at creation (`0` when BDA is unavailable).
+	///
+	/// Resolved ONCE, because an address never changes for a buffer's lifetime; a per-call query would put a
+	/// driver call on the hot path of every GPU-driven pass.
+	std::uint64_t     DeviceAddress = 0;
 };
 
 struct FVulkanTexture
@@ -270,6 +276,8 @@ public:
 
 	[[nodiscard]] FRHIBufferHandle   CreateBuffer(const FRHIBufferDesc& Desc);
 	[[nodiscard]] bool               DestroyBuffer(FRHIBufferHandle Handle);
+	/// @brief `vkGetBufferDeviceAddress` of a live buffer (`0` when BDA is off or the handle is stale).
+	[[nodiscard]] std::uint64_t      GetBufferDeviceAddress(FRHIBufferHandle Handle) const noexcept;
 	[[nodiscard]] bool               UploadBuffer(FRHIBufferHandle Handle, std::span<const std::byte> Data,
 		std::uint64_t DestinationOffset);
 

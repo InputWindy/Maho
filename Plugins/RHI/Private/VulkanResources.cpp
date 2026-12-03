@@ -657,7 +657,15 @@ FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc
 	VkBufferCreateInfo BufferInfo{};
 	BufferInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	BufferInfo.size        = Desc.SizeBytes;
-	BufferInfo.usage       = ToVkBufferUsage(Desc.Usage);
+	// BDA: every buffer created while the device enables `bufferDeviceAddress` advertises the address bit,
+	// so a shader can address it through `buffer_reference` without spending a Set 0 descriptor slot. The
+	// capability is read once here rather than at each call site.
+	const bool bDeviceAddress = (Context != nullptr) && Context->Capabilities().bBufferDeviceAddress;
+	BufferInfo.usage = ToVkBufferUsage(Desc.Usage);
+	if (bDeviceAddress)
+	{
+		BufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	}
 	BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	if (BufferInfo.usage == 0)
 	{
@@ -698,7 +706,24 @@ FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc
 	Entry.Size       = Desc.SizeBytes;
 	Entry.Usage      = Desc.Usage;
 	Entry.Memory     = Desc.Memory;
+	if (bDeviceAddress)
+	{
+		VkBufferDeviceAddressInfo AddressInfo{};
+		AddressInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+		AddressInfo.buffer = Buffer;
+		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
+	}
 	return Buffers.Add(Entry);
+}
+
+std::uint64_t FVulkanResourceManager::GetBufferDeviceAddress(FRHIBufferHandle Handle) const noexcept
+{
+	FVulkanBuffer Entry;
+	if (!Buffers.Get(Handle, Entry))
+	{
+		return 0;
+	}
+	return Entry.DeviceAddress;
 }
 
 bool FVulkanResourceManager::DestroyBuffer(FRHIBufferHandle Handle)

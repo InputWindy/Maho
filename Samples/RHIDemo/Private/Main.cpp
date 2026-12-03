@@ -2480,6 +2480,30 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 	Checks.Expect(Driven->IsIndirectSupported() == RHI.GetCapabilities().bMultiDrawIndirect,
 		"S2a: IsIndirectSupported mirrors the device's multiDrawIndirect capability");
 
+	// ── P0.3: BDA is the escape hatch from the fixed Set 0 binding table ──────────────────
+	//
+	// Phase 3 needs instances + mesh ranges + commands + count + BVH nodes + visible list + disoccluded
+	// list + material table POSSIBLY IN ONE SHADER, which the 4 Set 0 storage-buffer slots cannot hold.
+	// A device address lets the shader reach any buffer through `buffer_reference` without a slot.
+	{
+		Maho::FRHIBufferDesc AddressDesc{};
+		AddressDesc.SizeBytes = 256;
+		AddressDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+		AddressDesc.Memory    = Maho::ERHIMemoryUsage::GpuOnly;
+		AddressDesc.DebugName = "P0.3.BdaProbe";
+		const Maho::FRHIBufferHandle Probe   = RHI.CreateBuffer(AddressDesc);
+		const std::uint64_t          Address = Probe.IsValid() ? RHI.GetBufferDeviceAddress(Probe) : 0;
+		const bool                   bBdaCap = RHI.GetCapabilities().bBufferDeviceAddress;
+
+		Checks.Expect(Probe.IsValid(), "P0.3: the BDA probe buffer was created");
+		Checks.Expect(bBdaCap ? (Address != 0u) : (Address == 0u),
+			"P0.3: GetBufferDeviceAddress mirrors the capability (valid only where BDA is enabled)");
+		Checks.Expect(RHI.GetBufferDeviceAddress(Maho::FRHIBufferHandle{}) == 0u,
+			"P0.3: a stale handle answers 0 instead of a garbage address");
+
+		RHI.DestroyBuffer(Probe);
+	}
+
 	// ── One unit cube built inside the test (the plugin must not need PCGGeom to be exercised) ──
 	std::vector<Maho::FVec3> Positions;
 	std::vector<Maho::FVec3> Normals;
