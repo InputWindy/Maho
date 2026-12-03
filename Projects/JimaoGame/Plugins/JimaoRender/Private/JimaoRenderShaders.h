@@ -684,6 +684,17 @@ void main()
 // 2) The scene fragment stage: PCSS + sky IBL + wet PBR + weathering + emission + interior haze
 // ==============================================================================================
 
+// THE SKY LIGHT SWITCH.
+//
+// Every surface used to receive a blue-grey ambient term from the baked dawn probe (plus a constant
+// fill of the same hue), on top of the sun. That is what made the picture read as if a blue skylight
+// had been laid over the frame.  .0 turns the skylight OFF: surfaces are lit by the sun, their own
+// albedo and the small neutral bounce only, which is the look the headless captures have.
+//
+// It is a single place to change it back: 0.0 = off, 1.0 = the original full strength, in between
+// scales the whole ambient contribution linearly.
+inline constexpr float KJimaoSkyLightScale = 0.0f;
+
 inline constexpr const char* KSceneFragment = R"GLSL(
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec3 vNormal;
@@ -700,6 +711,8 @@ layout(set = 0, binding = 7) uniform sampler2D uShadowMap;
 layout(set = 0, binding = 8) uniform sampler2D uEnvMap;
 
 layout(location = 0) out vec4 OutColor;
+
+#define JI_SKY_LIGHT 0.0
 
 void main()
 {
@@ -813,7 +826,7 @@ void main()
     float envScale = mix(1.0, 0.22, interior);
     vec3 f0 = mix(vec3(0.04), albedo, metalness);
     vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, roughness) * albedo * (1.0 - metalness) * ao * envScale
-        * vec3(0.82, 0.80, 0.76); // warm + reduce the dawn sky's blue ambient
+        * vec3(0.82, 0.80, 0.76) * JI_SKY_LIGHT; // JI_SKY_LIGHT == 0 disables the skylight
     vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, roughness, f0) * ao * envScale
         * mix(1.0, 0.25, bSign);
 
@@ -829,7 +842,7 @@ void main()
     // the sun term entirely. The IBL already carries the sky's colour, so what is left here is a
     // small, nearly achromatic bounce that only keeps pure black from appearing.
     vec3 fillLight = mix(vec3(0.022, 0.021, 0.020), vec3(0.048, 0.046, 0.043), 0.5 + 0.5 * n.y)
-        * ao * envScale * 0.55;
+        * ao * envScale * 0.55 * JI_SKY_LIGHT;
 
     vec3 color = diffuseIbl + specularIbl + diffuseDirect + specularDirect + albedo * fillLight;
 
@@ -924,6 +937,7 @@ layout(set = 0, binding = 7) uniform sampler2D uDetailN;
 layout(set = 0, binding = 8) uniform sampler2D uShadowMap;
 layout(set = 0, binding = 9) uniform sampler2D uEnvMap;
 
+#define JI_SKY_LIGHT 0.0
 layout(location = 0) out vec4 OutColor;
 
 // 16-tap B-spline bicubic: the puddle mask is a 512 px map over 80 m, so bilinear would band badly.
@@ -1107,7 +1121,7 @@ void main()
     vec3 diffuseDirect = vec3(0.0);
     vec3 specularDirect = jiDirectLight(n, toCamera, toSun, alb, rough, metalness,
         uScene.SunColor.rgb * shadow, diffuseDirect);
-    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb * mix(0.22, 0.42, puddle);
+    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb * mix(0.22, 0.42, puddle) * JI_SKY_LIGHT;
     vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0);
     // Grazing-angle sheen: a wet apron is almost white at the horizon.
     float grazing = pow(1.0 - max(dot(n, toCamera), 0.0), 5.0);
@@ -1192,6 +1206,7 @@ layout(set = 0, binding = 4) uniform sampler2D uDetail;
 layout(set = 0, binding = 5) uniform sampler2D uDetailN;
 layout(set = 0, binding = 6) uniform sampler2D uEnvMap;
 
+#define JI_SKY_LIGHT 0.0
 layout(location = 0) out vec4 OutColor;
 
 void main()
@@ -1252,7 +1267,7 @@ void main()
     vec3 diffuseDirect = vec3(0.0);
     vec3 specularDirect = jiDirectLight(n, toCamera, toSun, alb, rough, 0.0,
         uScene.SunColor.rgb, diffuseDirect);
-    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb;
+    vec3 diffuseIbl = jiDiffuseIbl(uEnvMap, n, rough) * alb * JI_SKY_LIGHT;
     vec3 specularIbl = jiSpecularIbl(uEnvMap, n, toCamera, rough, f0) * spark;
     vec3 color = diffuseIbl + specularIbl + diffuseDirect + specularDirect;
     // Sun glitter on the swell crests (the reference's "----" highlight).
