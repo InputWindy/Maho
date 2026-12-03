@@ -1636,7 +1636,12 @@ void main()
         localPos = (skin * vec4(localPos, 1.0)).xyz;
     }
     vec4 world = uPush.Model * vec4(localPos, 1.0);
-    gl_Position = uScene.ShadowMatrix * world;
+    // The vertex layout is SHARED with the other scene pipelines, so every attribute must stay live:
+    // one the compiler optimises away makes the pipeline's vertex input state reference an
+    // unconsumed location, which the validation layer reports. Scaling by a tiny epsilon keeps the
+    // depth unchanged while forcing the loads.
+    vec3 keepAlive = (InNormal + vec3(InUV, InTangent.x) + InColor.rgb) * 1e-30;
+    gl_Position = uScene.ShadowMatrix * world + vec4(keepAlive, 0.0);
 }
 )GLSL";
 
