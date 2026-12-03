@@ -1,0 +1,175 @@
+/// @file
+/// @brief The GLSL `#version 450` sources `GPUDriven.dll` renders with: the per-instance cull compute
+///        kernel, and the vertex / fragment pair of the one multi-draw-indirect call.
+///
+/// Why a string literal instead of a `.glsl` asset: the shaders are compiled through
+/// `IRenderService::CompileGlslStageToSpirv` (the renderer's shaderc), so this DLL never links a shader
+/// compiler and its PE import table cannot gain one. The exact C++ mirrors of the two buffer structs live
+/// in `GPUDrivenInternal.h`, with `static_assert`ed byte sizes (112 B instance / 32 B range) — nothing in
+/// the compiler checks a GLSL layout, so those assertions are the only guard against a silent misalignment.
+#pragma once
+
+#include <string_view>
+
+namespace Maho::GPUDriven::Detail
+{
+
+/// @brief The per-instance cull kernel (`local_size_x = 64`: one lane per instance).
+///
+/// Contract: an instance whose `MeshRange` is the invalid sentinel or out of range is SKIPPED (never drawn
+/// with a stale range). A non-positive `Bounds.w` disables the frustum test for that instance (it is kept),
+/// which is the safe default for a caller that published no bound. A kept instance claims a command slot
+/// with `atomicAdd` and writes the five words of a `VkDrawIndexedIndirectCommand` verbatim, so the host
+/// uploads nothing per object.
+inline constexpr std::string_view KCullShader = R"GLSL(#version 450
+
+layout(local_size_x = 64) in;
+
+// Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenMeshRangeGpu` (32 B), byte for byte.
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;   // xyz = world centre, w = world radius (<= 0 disables culling)
+  uvec4 Meta;    // x = mesh range index, y = UserData, zw = reserved
+};
+
+struct MeshRange
+{
+  uvec4 Range;   // x = FirstIndex, y = IndexCount, z = VertexBase, w = UserData
+  vec4  Bounds;  // xyz = object centre, w = radius
+};
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+// The command list is written as FIVE uints per entry, which is the exact 20 B stride of
+// `VkDrawIndexedIndirectCommand`; a `uvec4`-based struct could not express that stride.
+layout(set = 0, binding = 14) writeonly buffer DrawCommands { uint uWords[]; };
+layout(set = 0, binding = 15) buffer DrawCount { uint uCount; };
+
+layout(push_constant) uniform Push
+{
+  vec4 uPlanes[6]; // xyz = unit inward normal, w = d   (inside when dot(n, p) + d >= 0)
+  vec4 uParams;    // x = instance count, y = max instances, z = mesh range count, w = unused
+} pc;
+
+void main()
+{
+  const uint Id = gl_GlobalInvocationID.x;
+  if (Id >= uint(pc.uParams.x))
+  {
+    return;
+  }
+
+  const Instance Inst = uInstances[Id];
+  const uint RangeIndex = Inst.Meta.x;
+  if (RangeIndex == 0xFFFFFFFFu || RangeIndex >= uint(pc.uParams.z))
+  {
+    return; // a stale MeshId: never draw it with another mesh's range
+  }
+  const MeshRange Range = uRanges[RangeIndex];
+
+  const float Radius = Inst.Bounds.w;
+  if (Radius > 0.0)
+  {
+    for (int Plane = 0; Plane < 6; ++Plane)
+    {
+      if (dot(pc.uPlanes[Plane].xyz, Inst.Bounds.xyz) + pc.uPlanes[Plane].w < -Radius)
+      {
+        return; // fully outside this plane
+      }
+    }
+  }
+
+  const uint Slot = atomicAdd(uCount, 1u);
+  if (Slot >= uint(pc.uParams.y))
+  {
+    return; // the command table is full: drop instead of overrunning it
+  }
+
+  const uint Base = Slot * 5u;
+  uWords[Base + 0u] = Range.Range.y; // indexCount
+  uWords[Base + 1u] = 1u;            // instanceCount
+  uWords[Base + 2u] = Range.Range.x; // firstIndex
+  uWords[Base + 3u] = Range.Range.z; // vertexOffset (bit pattern; always non-negative here)
+  uWords[Base + 4u] = Id;            // firstInstance -> the instance record the VS reads
+}
+)GLSL";
+
+/// @brief The vertex stage of the MDI draw: `gl_InstanceIndex` selects the instance record.
+///
+/// This is the whole point of the pipeline: no per-object uniform, no per-object push constant, no
+/// per-object bind. The same five attributes + one storage buffer serve every draw the cull pass emits.
+inline constexpr std::string_view KVertexShader = R"GLSL(#version 450
+
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;
+  uvec4 Meta;
+};
+
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+
+layout(push_constant) uniform Push
+{
+  mat4 uViewProj;
+  vec4 uLightDir;
+  vec4 uCameraPos;
+} pc;
+
+layout(location = 0) out vec3 vNormal;
+layout(location = 1) out vec3 vWorld;
+layout(location = 2) out vec4 vTint;
+layout(location = 3) out vec2 vUV;
+
+void main()
+{
+  const Instance Inst = uInstances[gl_InstanceIndex];
+  const vec4 World = Inst.Model * vec4(aPosition, 1.0);
+  vNormal = mat3(Inst.Model) * aNormal;
+  vWorld  = World.xyz;
+  vTint   = Inst.Tint;
+  vUV     = aUV;
+  gl_Position = pc.uViewProj * World;
+}
+)GLSL";
+
+/// @brief The fragment stage: one Lambert term plus the instance tint, sRGB-encoded on write.
+///
+/// The colour target is `R8G8B8A8_UNorm` (a `Storage`-free target with no automatic encode), so the
+/// shader writes `pow(colour, 1/2.2)` itself — the same encoding convention the PCG material bakery uses.
+inline constexpr std::string_view KFragmentShader = R"GLSL(#version 450
+
+layout(location = 0) in vec3 vNormal;
+layout(location = 1) in vec3 vWorld;
+layout(location = 2) in vec4 vTint;
+layout(location = 3) in vec2 vUV;
+
+layout(push_constant) uniform Push
+{
+  mat4 uViewProj;
+  vec4 uLightDir;
+  vec4 uCameraPos;
+} pc;
+
+layout(location = 0) out vec4 oColor;
+
+void main()
+{
+  const vec3 N = normalize(vNormal);
+  const vec3 L = normalize(pc.uLightDir.xyz);
+  const float NdotL = max(dot(N, L), 0.0);
+  // A constant ambient keeps a back-facing triangle visible, so "the draw landed" is testable from any
+  // camera pose instead of only from a lit one.
+  const vec3 Linear = vTint.rgb * (0.22 + 0.78 * NdotL);
+  oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));
+}
+)GLSL";
+
+} // namespace Maho::GPUDriven::Detail

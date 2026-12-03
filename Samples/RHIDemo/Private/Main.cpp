@@ -2382,7 +2382,43 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 /// buffers, every registered mesh lands as ONE contiguous pool window with the right bounds, a degenerate
 /// descriptor is REJECTED instead of corrupting the pool, and the published instance table maps a stale
 /// `MeshId` to an invalid range (so the future cull pass skips it instead of drawing garbage).
-void RunGPUDrivenPoolTest(Maho::IRHI& RHI, FCheckTracker& Checks)
+/// @brief Gribb-Hartmann plane extraction for `FMat4`'s COLUMN-major `M * v` convention.
+///
+/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the near plane is row 2
+/// itself (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the far plane is `row3 - row2`.
+/// Every plane is normalized to `{xyz = unit normal, w = d}` with "inside" being `dot(n, p) + d >= 0`.
+void ExtractFrustumPlanes(const Maho::FMat4& Matrix, Maho::FVec4 OutPlanes[6])
+{
+	const auto Row = [&Matrix](int Index)
+	{
+		return Maho::FVec4{ Matrix.At(0, Index), Matrix.At(1, Index), Matrix.At(2, Index),
+			Matrix.At(3, Index) };
+	};
+	const Maho::FVec4 R0 = Row(0);
+	const Maho::FVec4 R1 = Row(1);
+	const Maho::FVec4 R2 = Row(2);
+	const Maho::FVec4 R3 = Row(3);
+
+	const auto Normalize = [](const Maho::FVec4& Plane)
+	{
+		const float Length = std::sqrt(Plane.X * Plane.X + Plane.Y * Plane.Y + Plane.Z * Plane.Z);
+		if (!(Length > 1.0e-6f))
+		{
+			return Maho::FVec4{ 0.0f, 0.0f, 0.0f, 1.0f }; // admits everything, never a NaN plane
+		}
+		return Maho::FVec4{ Plane.X / Length, Plane.Y / Length, Plane.Z / Length, Plane.W / Length };
+	};
+
+	OutPlanes[0] = Normalize(Maho::FVec4{ R3.X + R0.X, R3.Y + R0.Y, R3.Z + R0.Z, R3.W + R0.W });
+	OutPlanes[1] = Normalize(Maho::FVec4{ R3.X - R0.X, R3.Y - R0.Y, R3.Z - R0.Z, R3.W - R0.W });
+	OutPlanes[2] = Normalize(Maho::FVec4{ R3.X + R1.X, R3.Y + R1.Y, R3.Z + R1.Z, R3.W + R1.W });
+	OutPlanes[3] = Normalize(Maho::FVec4{ R3.X - R1.X, R3.Y - R1.Y, R3.Z - R1.Z, R3.W - R1.W });
+	OutPlanes[4] = Normalize(R2);
+	OutPlanes[5] = Normalize(Maho::FVec4{ R3.X - R2.X, R3.Y - R2.Y, R3.Z - R2.Z, R3.W - R2.W });
+}
+
+void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
 {
 	Maho::IGPUDrivenService* Driven = Maho::GetGPUDriven();
 	Checks.Expect(Driven != nullptr, "S2a: IGPUDrivenService resolved anonymously (GPUDriven.dll)");
@@ -2462,9 +2498,121 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, FCheckTracker& Checks)
 	Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
 	Checks.Expect(true, "S2a: SetView / SetRenderTargets are accepted before the targets exist");
 
-	// 2a has no cull pass, so the readback is documented to answer `false`; it must never crash.
-	std::uint32_t Visible = 0xFFFFFFFFu;
-	(void)Driven->GetGpuVisibleCount(Visible);
+	// ══════════════════════════════════════════════════════════════════════════════════════════
+	// Stage 2b: upload -> cull -> ONE DrawIndexedIndirectCount, decided on the GPU
+	// ══════════════════════════════════════════════════════════════════════════════════════════
+
+	// Two real targets, so the feature actually records its passes (it skips when either is missing).
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width     = 128;
+	ColorDesc.Height    = 128;
+	ColorDesc.MipLevels = 1;
+	ColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	ColorDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+		| Maho::ERHITextureUsage::TransferSrc;
+	ColorDesc.DebugName = "GPUDrivenTestColor";
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width     = 128;
+	DepthDesc.Height    = 128;
+	DepthDesc.MipLevels = 1;
+	DepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+	DepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment
+		| Maho::ERHITextureUsage::Sampled;
+	DepthDesc.DebugName = "GPUDrivenTestDepth";
+
+	const bool bTargetsCreated = Render.CreateOrResizeRenderTarget("GPUDrivenTestColor", ColorDesc)
+		&& Render.CreateOrResizeRenderTarget("GPUDrivenTestDepth", DepthDesc);
+	Checks.Expect(bTargetsCreated, "S2b: the colour / depth targets the draw needs were created");
+
+	if (bTargetsCreated)
+	{
+		// A camera at z = +6 looking at the origin: 32 instances in front of it, 32 behind it.
+		const Maho::FVec3 Eye{ 0.0f, 0.0f, 6.0f };
+		const Maho::FMat4 Projection = Maho::FMat4::Perspective(1.0471976f, 1.0f, 0.1f, 100.0f);
+		const Maho::FMat4 ViewMatrix = Maho::FMat4::LookAt(Eye, Maho::FVec3{ 0.0f, 0.0f, 0.0f },
+			Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		View.ViewProj  = Projection * ViewMatrix;
+		View.CameraPos = Eye;
+		ExtractFrustumPlanes(View.ViewProj, View.FrustumPlanes);
+		Driven->SetView(View);
+
+		std::vector<Maho::FGPUDrivenInstanceDesc> Culled(64);
+		for (std::size_t Index = 0; Index < Culled.size(); ++Index)
+		{
+			const bool bInFront = Index < 32u;
+			Culled[Index].MeshId = MeshA;
+			Culled[Index].BoundsRadius = 0.5f;
+			Culled[Index].BoundsCenter = bInFront
+				? Maho::FVec3{ (static_cast<float>(Index % 8u) - 3.5f) * 0.4f,
+					  (static_cast<float>((Index / 8u) % 4u) - 1.5f) * 0.4f, 0.0f }
+				: Maho::FVec3{ 0.0f, 0.0f, 30.0f }; // far BEHIND the camera
+			Culled[Index].Model = Maho::FMat4::Translation(Culled[Index].BoundsCenter);
+			Culled[Index].Tint  = bInFront ? Maho::FVec4{ 0.9f, 0.5f, 0.2f, 1.0f }
+										   : Maho::FVec4{ 0.1f, 0.9f, 0.3f, 1.0f };
+			Culled[Index].UserData = static_cast<std::uint32_t>(Index);
+		}
+		Driven->SetInstances(Culled);
+		Checks.Expect(Driven->GetInstanceCount() == 64u, "S2b: 64 instances published");
+
+		// Three synthetic frames. The frame numbers come from `FTaskSystem::Frame()` (not the wall clock):
+		// the step-1 test above already advanced it, and `Advance` requires strictly increasing numbers.
+		// The demo's clock catches up in the resync loop right after this test.
+		const std::uint64_t BaseFrame = Tasks.Frame();
+		for (int FrameIndex = 0; FrameIndex < 3; ++FrameIndex)
+		{
+			const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + static_cast<std::uint64_t>(FrameIndex) + 1u);
+			Render.BuildFrame(Tasks, Adv);
+			Tasks.Wait(Render.GetLastSubmitTaskHandle());
+		}
+		RHI.WaitIdle();
+
+		Checks.Expect(Driven->GetLastFrameStats().Instances == 64u,
+			"S2b: the frame stats report the 64 published instances");
+
+		std::uint32_t Visible = 0xFFFFFFFFu;
+		const bool     bRead   = Driven->GetGpuVisibleCount(Visible);
+		if (Maho::GetRHI()->GetCapabilities().bMultiDrawIndirect)
+		{
+			Checks.Expect(bRead, "S2b: the GPU draw counter was read back (blocking, one readback)");
+			Checks.Expect(Visible == 32u,
+				"S2b: exactly the 32 instances in front of the camera survived the cull");
+			Checks.Expect(Visible < 64u,
+				"S2b: the cull really DISCARDED the 32 behind the camera (never a full pass-through)");
+		}
+
+		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
+		{
+			const Maho::FRHITextureHandle ColorTexture =
+				Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+			std::uint32_t            Width  = 0;
+			std::uint32_t            Height = 0;
+			std::vector<std::byte>   Pixels;
+			const bool bReadback = ColorTexture.IsValid()
+				&& RHI.ReadbackTexture(ColorTexture, Width, Height, Pixels,
+					Maho::ERHITextureState::ColorAttachment);
+			std::size_t LitPixels = 0;
+			if (bReadback)
+			{
+				for (std::size_t Index = 0; Index + 3u < Pixels.size(); Index += 4u)
+				{
+					const int R = std::to_integer<int>(Pixels[Index + 0u]);
+					const int G = std::to_integer<int>(Pixels[Index + 1u]);
+					const int B = std::to_integer<int>(Pixels[Index + 2u]);
+					if (R > 10 || G > 10 || B > 10)
+					{
+						++LitPixels;
+					}
+				}
+			}
+			Checks.Expect(bReadback && Width == 128u && Height == 128u,
+				"S2b: the 128x128 colour target was read back");
+			Checks.Expect(LitPixels > 100u,
+				"S2b: the MDI draw really rasterized geometry into the colour target");
+		}
+
+		(void)Render.DestroyRenderTarget("GPUDrivenTestColor");
+		(void)Render.DestroyRenderTarget("GPUDrivenTestDepth");
+	}
 
 	Driven->ClearMeshes();
 	Checks.Expect(Driven->GetMeshRangeCount() == 0u, "S2a: ClearMeshes drops every range");
@@ -2743,17 +2891,18 @@ int main(int Argc, char** Argv)
 		// consumes come out of `FTaskSystem`'s monotonic frame counter, so the wall clock is resynced
 		// past them afterwards and the interactive loop below keeps strictly increasing frame numbers.
 		RunGpuDrivenPrimitivesTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── GPU-Driven Step 2b: the plugin's own upload -> compute cull -> one MDI draw ──
+		//
+		// Runs BEFORE the clock resync below: it drives three synthetic frames of its own, so the wall
+		// clock has to catch up with `FTaskSystem::Frame()` afterwards (the loop's `Advance` requires
+		// strictly increasing frame numbers).
+		RunGPUDrivenPoolTest(*RHI, *Render, *Tasks, Checks);
+
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{
 			(void)Clock->Tick();
 		}
-
-		// ── GPU-Driven Step 2a: the `Plugins/GPUDriven` plugin itself ──────────────────────
-		//
-		// Stage 2a installs the plugin, sizes its per-slot instance buffers and grows the SoA mega pool;
-		// the cull compute pass and the one MDI draw are stage 2b. It consumes no frames, so it runs after
-		// the clock resync above.
-		RunGPUDrivenPoolTest(*RHI, Checks);
 	}
 
 	// ── Frame loop ───────────────────────────────────────────────────────────────────────

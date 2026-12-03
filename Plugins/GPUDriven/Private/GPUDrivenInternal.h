@@ -92,6 +92,34 @@ static_assert(sizeof(FGPUDrivenInstanceGpu) == KInstanceBytes,
 static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceGpu>,
 	"the instance table is one raw memcpy / UploadBuffer");
 
+// ── Push constants ───────────────────────────────────────────────────────────────────────────
+
+/// @brief The cull kernel's block: six planes + one `vec4` of counts (112 B, inside the 128 B floor).
+struct FGPUDrivenCullPush
+{
+	/// @brief `xyz` = unit inward normal, `w` = `d` (inside when `dot(n, p) + d >= 0`).
+	FVec4 Planes[KGPUDrivenFrustumPlaneCount]{};
+
+	/// @brief `x` = instance count, `y` = max instances, `z` = mesh range count, `w` = unused.
+	FVec4 Params{};
+};
+
+inline constexpr std::uint32_t KCullPushBytes = 112;
+static_assert(sizeof(FGPUDrivenCullPush) == KCullPushBytes,
+	"FGPUDrivenCullPush must stay exactly 112 B (vec4 x7)");
+
+/// @brief The draw pipeline's block: `ViewProj` + light + camera (96 B, inside the 128 B floor).
+struct FGPUDrivenDrawPush
+{
+	FMat4 ViewProj;
+	FVec4 LightDir{ 0.35f, 0.86f, 0.36f, 0.0f };
+	FVec4 CameraPos{};
+};
+
+inline constexpr std::uint32_t KDrawPushBytes = 96;
+static_assert(sizeof(FGPUDrivenDrawPush) == KDrawPushBytes,
+	"FGPUDrivenDrawPush must stay exactly 96 B (mat4 + vec4 x2)");
+
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 class FGPUDrivenModule;
@@ -178,6 +206,18 @@ private:
 	/// @brief `true` when at least one range and one instance are published (nothing to draw otherwise).
 	[[nodiscard]] bool HasWork() const noexcept;
 
+	/// @brief Compiles the cull / draw shaders and creates both pipelines (needs `IRenderService` up).
+	bool CreatePipelines();
+
+	/// @brief Creates the DRAW pipeline for the owner's actual attachment formats (cached by format).
+	bool EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat DepthFormat);
+
+	/// @brief Pushes the mesh range table to the GPU (called after a successful `RegisterMesh`).
+	bool UploadMeshRanges();
+
+	/// @brief Destroys the pipelines, the shader blobs and the range buffer.
+	void ReleasePipelineResources();
+
 	IRenderService* Render = nullptr;
 	IRHI*           RHI    = nullptr;
 
@@ -208,6 +248,36 @@ private:
 	// ── The GPU scene ────────────────────────────────────────────────────────────────────
 	static constexpr std::size_t KMaxSlots = 16;
 	std::array<FRHIBufferHandle, KMaxSlots> InstanceBuffers{};
+
+	/// @brief Per-slot `uint32` draw counter the cull pass `atomicAdd`s and the draw reads as a count.
+	std::array<FRHIBufferHandle, KMaxSlots> CountBuffers{};
+
+	/// @brief The mesh range table (32 B per entry), uploaded once per `RegisterMesh` batch.
+	FRHIBufferHandle MeshRangeBuffer{};
+
+	/// @brief Bytes actually allocated for `MeshRangeBuffer` (the growth check uses it).
+	std::uint64_t MeshRangeCapacityBytes = 0;
+
+	/// @brief This frame's indirect command list (an RDG transient: reused across frames by descriptor).
+	FRDGBufferHandle FrameCommandBuffer{};
+
+	// ── Pipelines / shader blobs ─────────────────────────────────────────────────────────
+	FRHIComputePipelineHandle CullPipeline{};
+	FRHIPipelineHandle        DrawPipeline{};
+	std::vector<std::uint32_t> CullSpirv;
+	std::vector<std::uint32_t> VertexSpirv;
+	std::vector<std::uint32_t> FragmentSpirv;
+	bool                       bPipelinesReady = false;
+
+	/// @brief The attachment formats the current `DrawPipeline` was built for (a change rebuilds it).
+	ERHIFormat DrawColorFormat = ERHIFormat::Unknown;
+	ERHIFormat DrawDepthFormat = ERHIFormat::Unknown;
+
+	/// @brief The ring slot whose count buffer holds the most recent cull result.
+	std::size_t LastCullSlot = 0;
+
+	/// @brief `true` once a frame actually recorded the upload / cull / draw chain.
+	bool bPassesRecorded = false;
 
 	/// @brief CPU mirror of the instance table (rebuilt by `SetInstances`).
 	std::vector<FGPUDrivenInstanceGpu> InstanceTable;

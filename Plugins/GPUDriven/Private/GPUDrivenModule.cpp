@@ -12,6 +12,7 @@
 /// vertex pipeline is SoA (`VertexFactory.h`), so a position-only consumer pays 12 B per vertex instead
 /// of 32, and a mesh append is a `push_back` into four vectors with no repacking at upload time.
 #include "GPUDrivenInternal.h"
+#include "GPUDrivenShaders.h"
 
 #include <Log/ILog.h>
 
@@ -237,7 +238,11 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 	// SAME slot has already been fenced (the renderer's admission task).
 	const std::size_t FramesInFlight = (std::max)(std::size_t{ 1 }, Render->GetFramesInFlight());
 	SlotCount = (std::min)(FramesInFlight, KMaxSlots);
-	return CreateSlotBuffers(SlotCount);
+	if (!CreateSlotBuffers(SlotCount))
+	{
+		return false;
+	}
+	return CreatePipelines();
 }
 
 bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
@@ -255,21 +260,39 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 
 	for (std::size_t Slot = 0; Slot < InSlotCount && Slot < KMaxSlots; ++Slot)
 	{
-		if (InstanceBuffers[Slot].IsValid())
-		{
-			continue;
-		}
-		FRHIBufferDesc Desc{};
-		Desc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
-		Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
-		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
-		Desc.DebugName = "GPUDriven.Instances";
-		InstanceBuffers[Slot] = RHI->CreateBuffer(Desc);
 		if (!InstanceBuffers[Slot].IsValid())
 		{
-			MAHO_LOG_ERROR("GPUDriven", "instance buffer creation failed (slot={})", Slot);
-			ReleaseSlotBuffers();
-			return false;
+			FRHIBufferDesc Desc{};
+			Desc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
+			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+			Desc.DebugName = "GPUDriven.Instances";
+			InstanceBuffers[Slot] = RHI->CreateBuffer(Desc);
+			if (!InstanceBuffers[Slot].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "instance buffer creation failed (slot={})", Slot);
+				ReleaseSlotBuffers();
+				return false;
+			}
+		}
+		if (!CountBuffers[Slot].IsValid())
+		{
+			// A single `uint32` the cull pass `atomicAdd`s; `Indirect` because
+			// `DrawIndexedIndirectCount` reads it as the draw count, and `TransferSrc` because the
+			// verification hook copies it back (`ReadbackBuffer` stages FROM it).
+			FRHIBufferDesc Desc{};
+			Desc.SizeBytes = sizeof(std::uint32_t);
+			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
+				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
+			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+			Desc.DebugName = "GPUDriven.DrawCount";
+			CountBuffers[Slot] = RHI->CreateBuffer(Desc);
+			if (!CountBuffers[Slot].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "draw counter creation failed (slot={})", Slot);
+				ReleaseSlotBuffers();
+				return false;
+			}
 		}
 	}
 	return true;
@@ -278,6 +301,14 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 void FGPUDrivenModule::ReleaseSlotBuffers()
 {
 	for (FRHIBufferHandle& Buffer : InstanceBuffers)
+	{
+		if (Buffer.IsValid() && RHI != nullptr)
+		{
+			RHI->DestroyBuffer(Buffer);
+		}
+		Buffer = {};
+	}
+	for (FRHIBufferHandle& Buffer : CountBuffers)
 	{
 		if (Buffer.IsValid() && RHI != nullptr)
 		{
@@ -305,7 +336,16 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 		}
 		Buffer = {};
 	}
+	for (FRHIBufferHandle& Buffer : CountBuffers)
+	{
+		if (Buffer.IsValid())
+		{
+			InRHI.DestroyBuffer(Buffer);
+		}
+		Buffer = {};
+	}
 
+	ReleasePipelineResources();
 	PoolPositions.clear();
 	PoolNormals.clear();
 	PoolUV0.clear();
@@ -499,6 +539,11 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 	}
 
 	Ranges.push_back(Range);
+	if (!UploadMeshRanges())
+	{
+		Ranges.pop_back();
+		return KGPUDrivenInvalidMeshId;
+	}
 	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
 	return Range.UserData;
 }
@@ -585,33 +630,403 @@ FGPUDrivenFrameStats FGPUDrivenModule::GetLastFrameStats() const noexcept
 
 bool FGPUDrivenModule::GetGpuVisibleCount(std::uint32_t& OutVisible)
 {
-	// Stage 2a: the cull pass does not exist yet, so there is no device-side counter to read back.
-	// Stage 2b adds the count buffer and turns this into a real verification hook.
 	OutVisible = 0;
-	return false;
+	if (!bResourcesReady || !bPassesRecorded || RHI == nullptr || LastCullSlot >= KMaxSlots)
+	{
+		return false;
+	}
+	if (!CountBuffers[LastCullSlot].IsValid())
+	{
+		return false;
+	}
+
+	// BLOCKING by contract (one device readback): the caller is a test / a stats overlay at a frame
+	// boundary, and the cull of that slot must have finished before the counter means anything.
+	RHI->WaitIdle();
+	std::byte Bytes[sizeof(std::uint32_t)] = {};
+	if (!RHI->ReadbackBuffer(CountBuffers[LastCullSlot], Bytes))
+	{
+		return false;
+	}
+	std::memcpy(&OutVisible, Bytes, sizeof(std::uint32_t));
+	LastStats.Visible   = OutVisible;
+	LastStats.DrawCalls = OutVisible;
+	return true;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
-// Frame hook
+// Pipelines / shader blobs
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+
+bool FGPUDrivenModule::CreatePipelines()
+{
+	if (bPipelinesReady)
+	{
+		return true;
+	}
+	if (Render == nullptr || RHI == nullptr)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "CreatePipelines before the module was installed");
+		return false;
+	}
+
+	// The cull kernel has no attachments, so it is format independent and can be built once. The DRAW
+	// pipeline depends on the owner's colour / depth formats, so it is created on the first frame that
+	// actually imports them (`EnsureDrawPipeline`).
+	if (!Render->CompileGlslStageToSpirv(Detail::KCullShader, EShaderStageType::Compute, CullSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the cull compute stage failed to compile");
+		return false;
+	}
+	FRHIComputePipelineDesc CullDesc{};
+	CullDesc.ComputeSpirv             = CullSpirv;
+	CullDesc.PushConstantBytes        = KCullPushBytes;
+	CullDesc.StorageBufferBindingCount = KGPUDrivenStorageBufferCount;
+	CullDesc.DebugName                = "GPUDriven.Cull";
+	CullPipeline = Render->GetOrCreateComputePipeline(CullDesc);
+	if (!CullPipeline.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the cull compute pipeline could not be created");
+		return false;
+	}
+
+	if (!Render->CompileGlslStageToSpirv(Detail::KVertexShader, EShaderStageType::Vertex, VertexSpirv)
+		|| !Render->CompileGlslStageToSpirv(Detail::KFragmentShader, EShaderStageType::Fragment,
+			FragmentSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the draw stages failed to compile");
+		return false;
+	}
+
+	bPipelinesReady = true;
+	MAHO_LOG_INFO("GPUDriven", "cull kernel + draw stages compiled ({} / {} SPIR-V words)", CullSpirv.size(),
+		VertexSpirv.size() + FragmentSpirv.size());
+	return true;
+}
+
+bool FGPUDrivenModule::EnsureDrawPipeline(ERHIFormat ColorFormat, ERHIFormat DepthFormat)
+{
+	if (DrawPipeline.IsValid() && ColorFormat == DrawColorFormat && DepthFormat == DrawDepthFormat)
+	{
+		return true;
+	}
+	if (Render == nullptr)
+	{
+		return false;
+	}
+
+	const FRHIVertexBinding Bindings[3] = {
+		{ 0u, static_cast<std::uint32_t>(sizeof(FVec3)), false },
+		{ 1u, static_cast<std::uint32_t>(sizeof(FVec3)), false },
+		{ 2u, static_cast<std::uint32_t>(sizeof(FVec2)), false },
+	};
+	const FRHIVertexAttribute Attributes[3] = {
+		{ 0u, 0u, ERHIVertexFormat::Float3, 0u },
+		{ 1u, 1u, ERHIVertexFormat::Float3, 0u },
+		{ 2u, 2u, ERHIVertexFormat::Float2, 0u },
+	};
+
+	FRHIGraphicsPipelineDesc Desc{};
+	Desc.VertexSpirv             = VertexSpirv;
+	Desc.FragmentSpirv           = FragmentSpirv;
+	Desc.VertexBindings          = Bindings;
+	Desc.VertexAttributes        = Attributes;
+	Desc.ColorFormat             = ColorFormat;
+	Desc.DepthFormat             = DepthFormat;
+	Desc.PushConstantBytes       = KDrawPushBytes;
+	Desc.StorageBufferBindingCount = 1; // binding 12 = the instance table
+	Desc.bDepthTest              = (DepthFormat != ERHIFormat::Unknown);
+	Desc.bDepthWrite             = (DepthFormat != ERHIFormat::Unknown);
+	Desc.DepthCompareOp          = ERHICompareOp::Less;
+	// The pool is shared by every instance, so the plugin cannot assume a winding: a mirrored instance
+	// transform would flip it. Culling is therefore off and the fragment stage stays two-sided.
+	Desc.CullMode                = ERHICullMode::None;
+	Desc.DebugName               = "GPUDriven.Draw";
+
+	const FRHIPipelineHandle Created = Render->GetOrCreateGraphicsPipeline(Desc);
+	if (!Created.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the draw pipeline could not be created (color={} depth={})",
+			static_cast<int>(ColorFormat), static_cast<int>(DepthFormat));
+		return false;
+	}
+	DrawPipeline    = Created;
+	DrawColorFormat = ColorFormat;
+	DrawDepthFormat = DepthFormat;
+	return true;
+}
+
+void FGPUDrivenModule::ReleasePipelineResources()
+{
+	if (RHI != nullptr)
+	{
+		// The DRAW pipeline is renderer-cached (`GetOrCreateGraphicsPipeline`), so it is released by the
+		// renderer's PSO cache; only the compute pipeline is plugin-owned.
+		if (CullPipeline.IsValid())
+		{
+			RHI->DestroyComputePipeline(CullPipeline);
+		}
+		if (MeshRangeBuffer.IsValid())
+		{
+			RHI->DestroyBuffer(MeshRangeBuffer);
+		}
+	}
+	CullPipeline    = {};
+	DrawPipeline    = {};
+	MeshRangeBuffer = {};
+	bPipelinesReady = false;
+	CullSpirv.clear();
+	VertexSpirv.clear();
+	FragmentSpirv.clear();
+}
+
+bool FGPUDrivenModule::UploadMeshRanges()
+{
+	if (RHI == nullptr)
+	{
+		return false;
+	}
+	if (Ranges.empty())
+	{
+		return true;
+	}
+	const std::uint64_t RequiredBytes = static_cast<std::uint64_t>(Ranges.size()) * sizeof(FGPUDrivenMeshRangeGpu);
+
+	if (!MeshRangeBuffer.IsValid() || RequiredBytes > MeshRangeCapacityBytes)
+	{
+		// Grow to the configured cap once, so a level load does not re-create the buffer per mesh.
+		const std::uint64_t CapacityBytes =
+			static_cast<std::uint64_t>(MaxMeshRanges) * sizeof(FGPUDrivenMeshRangeGpu);
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = (CapacityBytes > RequiredBytes) ? CapacityBytes : RequiredBytes;
+		Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+		Desc.DebugName = "GPUDriven.MeshRanges";
+		const FRHIBufferHandle NewBuffer = RHI->CreateBuffer(Desc);
+		if (!NewBuffer.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "mesh range buffer creation failed ({} ranges)", Ranges.size());
+			return false;
+		}
+		if (MeshRangeBuffer.IsValid())
+		{
+			RHI->DestroyBuffer(MeshRangeBuffer);
+		}
+		MeshRangeBuffer        = NewBuffer;
+		MeshRangeCapacityBytes = Desc.SizeBytes;
+	}
+
+	return RHI->UploadBuffer(MeshRangeBuffer,
+		std::as_bytes(std::span<const FGPUDrivenMeshRangeGpu>(Ranges.data(), Ranges.size())));
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// Frame hook: upload -> cull -> one MDI draw
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
 void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv)
 {
-	(void)RDG;
-	(void)Adv;
 	++FrameCounter;
 	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
 	LastStats.Instances  = static_cast<std::uint32_t>(InstanceTable.size());
 
-	if (!bResourcesReady || !HasWork())
+	if (!bResourcesReady || !bPipelinesReady || !HasWork())
 	{
 		return;
 	}
 
-	// Stage 2b records here: `GPUDriven.Upload` -> `GPUDriven.Cull` -> `GPUDriven.Draw`, with the
-	// instance SSBO imported per slot and the indirect command / count buffers imported as external.
-	LastStats.DrawCalls = 0;
-	LastStats.Visible   = 0;
+	const std::size_t Slot = (std::min)(static_cast<std::size_t>(Adv.Slot),
+		(SlotCount > 0) ? (SlotCount - 1u) : 0u);
+	LastCullSlot           = Slot;
+
+	const FRDGTextureHandle Color = RDG.ImportRenderTarget(ColorTargetName);
+	const FRDGTextureHandle Depth = RDG.ImportRenderTarget(DepthTargetName);
+	if (!Color.IsValid() || !Depth.IsValid())
+	{
+		return;
+	}
+	if (!EnsureDrawPipeline(RDG.GetTextureFormat(Color), RDG.GetTextureFormat(Depth)))
+	{
+		return;
+	}
+
+	// ── The three resources this frame touches ────────────────────────────────────────────
+	FRHIBufferDesc InstanceDesc{};
+	InstanceDesc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
+	InstanceDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+	InstanceDesc.DebugName = "GPUDriven.Instances";
+	const FRDGBufferHandle Instances = RDG.ImportExternalBuffer("GPUDriven.Instances",
+		InstanceBuffers[Slot], InstanceDesc, ERHIBufferState::StorageReadWrite);
+
+	FRHIBufferDesc RangeDesc{};
+	RangeDesc.SizeBytes = MeshRangeCapacityBytes;
+	RangeDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+	RangeDesc.DebugName = "GPUDriven.MeshRanges";
+	const FRDGBufferHandle MeshRangesGraph = RDG.ImportExternalBuffer("GPUDriven.MeshRanges",
+		MeshRangeBuffer, RangeDesc, ERHIBufferState::ShaderRead);
+
+	FRHIBufferDesc CountDesc{};
+	CountDesc.SizeBytes = sizeof(std::uint32_t);
+	CountDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
+		| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
+	CountDesc.DebugName = "GPUDriven.DrawCount";
+	const FRDGBufferHandle Count = RDG.ImportExternalBuffer("GPUDriven.DrawCount", CountBuffers[Slot],
+		CountDesc, ERHIBufferState::StorageReadWrite);
+
+	FRHIBufferDesc CommandDesc{};
+	CommandDesc.SizeBytes = static_cast<std::uint64_t>(MaxInstances) * 20u;
+	CommandDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
+		| ERHIBufferUsage::TransferDst;
+	CommandDesc.DebugName = "GPUDriven.Commands";
+	const FRDGBufferHandle Commands = RDG.CreateTransientBuffer(CommandDesc);
+
+	if (!Instances.IsValid() || !MeshRangesGraph.IsValid() || !Count.IsValid() || !Commands.IsValid())
+	{
+		return;
+	}
+
+	// ── Pass 1: upload this slot's instance table (the ONLY place the frame uploads) ───────
+	const FTaskHandle UploadTask = RDG.AddPass("GPUDriven.Upload",
+		[this, Instances](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			Pass.WriteBuffer(Instances, ERHIBufferState::StorageReadWrite);
+			return [this, Instances](const FRDGPassContext& Context)
+			{
+				const FRHIBufferHandle Buffer = Context.GetRHIBuffer(Instances);
+				if (!Buffer.IsValid() || RHI == nullptr || InstanceTable.empty())
+				{
+					return;
+				}
+				// The slot fence was waited by the admission task this pass depends on, so a blocking
+				// one-shot upload here cannot race a frame still reading the buffer.
+				(void)RHI->UploadBuffer(Buffer,
+					std::as_bytes(std::span<const FGPUDrivenInstanceGpu>(InstanceTable.data(),
+						InstanceTable.size())));
+			};
+		});
+
+	// ── Pass 2: the cull kernel (one lane per instance) ───────────────────────────────────
+	FGPUDrivenCullPush CullPush{};
+	for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
+	{
+		CullPush.Planes[Plane] = View.FrustumPlanes[Plane];
+	}
+	CullPush.Params = FVec4{ static_cast<float>(InstanceTable.size()),
+		static_cast<float>(MaxInstances), static_cast<float>(Ranges.size()), 0.0f };
+	const std::uint32_t Groups = static_cast<std::uint32_t>(
+		(InstanceTable.size() + 63u) / 64u);
+
+	const FTaskHandle CullTask = RDG.AddPass("GPUDriven.Cull",
+		[this, Instances, MeshRangesGraph, Count, Commands, CullPush, Groups, UploadTask](
+			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			// The RDG has no body for the instance upload (it is a blocking one-shot), so the ordering
+			// edge is declared explicitly instead of relying on the ledger alone.
+			Pass.GetTaskBuilder().DependsOn(UploadTask);
+			Pass.ReadBuffer(Instances, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			Pass.WriteBuffer(Commands, ERHIBufferState::StorageReadWrite);
+			Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
+
+			return [this, Instances, MeshRangesGraph, Count, Commands, CullPush,
+					   Groups](const FRDGPassContext& Context)
+			{
+				IRHICommandList& List = Context.CommandList;
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Instances);
+				const FRHIBufferHandle RangeBuffer    = Context.GetRHIBuffer(MeshRangesGraph);
+				const FRHIBufferHandle CountBuffer     = Context.GetRHIBuffer(Count);
+				const FRHIBufferHandle CommandBuffer   = Context.GetRHIBuffer(Commands);
+				if (!InstanceBuffer.IsValid() || !RangeBuffer.IsValid() || !CountBuffer.IsValid()
+					|| !CommandBuffer.IsValid() || !CullPipeline.IsValid())
+				{
+					return;
+				}
+
+				// Reset the counter with a fill (the RDG left it in `StorageReadWrite`). `FillBuffer` is a
+				// transfer op, so it needs its own two transitions around it.
+				List.BufferBarrier(CountBuffer, ERHIBufferState::StorageReadWrite,
+					ERHIBufferState::TransferDst);
+				List.FillBuffer(CountBuffer, 0, sizeof(std::uint32_t), 0u);
+				List.BufferBarrier(CountBuffer, ERHIBufferState::TransferDst,
+					ERHIBufferState::StorageReadWrite);
+
+				List.BindComputePipeline(CullPipeline);
+				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindStorageBuffer(1, RangeBuffer);
+				List.BindStorageBuffer(2, CommandBuffer);
+				List.BindStorageBuffer(3, CountBuffer);
+				List.PushComputeConstants(CullPipeline, 0, KCullPushBytes, &CullPush);
+				List.Dispatch(Groups, 1, 1);
+			};
+		});
+
+	// ── Pass 3: ONE multi-draw-indirect call for every visible instance ──────────────────
+	FGPUDrivenDrawPush DrawPush{};
+	DrawPush.ViewProj  = View.ViewProj;
+	DrawPush.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
+	DrawPush.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
+
+	const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
+	(void)RDG.AddPass("GPUDriven.Draw",
+		[this, Color, Depth, Instances, Commands, Count, CullTask, DrawPush, Extent](
+			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			Pass.GetTaskBuilder().DependsOn(CullTask);
+			Pass.ReadBuffer(Commands, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Instances, ERHIBufferState::ShaderRead);
+			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
+			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+
+			return [this, Color, Depth, Instances, Commands, Count, DrawPush,
+					   Extent](const FRDGPassContext& Context)
+			{
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Instances);
+				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
+				const FRHIBufferHandle CountBuffer     = Context.GetRHIBuffer(Count);
+				if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
+					|| !DrawPipeline.IsValid())
+				{
+					return;
+				}
+
+				IRHICommandList& List = Context.CommandList;
+				FRHIRenderingColorAttachment ColorAttachment{};
+				ColorAttachment.Texture    = Context.GetRHITexture(Color);
+				ColorAttachment.LoadOp     = ERHILoadOp::Clear;
+				ColorAttachment.StoreOp    = ERHIStoreOp::Store;
+				ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+				FRHIRenderingDepthAttachment DepthAttachment{};
+				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
+				DepthAttachment.LoadOp     = ERHILoadOp::Clear;
+				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
+				DepthAttachment.ClearDepth = 1.0f;
+
+				FRHIRenderingInfo Info{};
+				Info.RenderArea       = Extent;
+				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				Info.DepthAttachment  = &DepthAttachment;
+				List.BeginRendering(Info);
+				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
+					static_cast<float>(Extent.Height));
+				List.SetScissor(0, 0, Extent.Width, Extent.Height);
+
+				List.BindPipeline(DrawPipeline);
+				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindVertexBuffer(0, PositionBuffer, 0);
+				List.BindVertexBuffer(1, NormalBuffer, 0);
+				List.BindVertexBuffer(2, UVBuffer, 0);
+				List.BindIndexBuffer(IndexBuffer, 0, true);
+				List.PushConstants(DrawPipeline, 0, KDrawPushBytes, &DrawPush);
+				// THE payload of this whole plugin: one call, the GPU decides how many draws it is.
+				List.DrawIndexedIndirectCount(CommandBuffer, 0, CountBuffer, 0, MaxInstances,
+					sizeof(FRHIDrawIndexedIndirectCommand));
+				List.EndRendering();
+			};
+		});
+
+	bPassesRecorded = true;
 }
 
 } // namespace Maho::GPUDriven

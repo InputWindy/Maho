@@ -99,12 +99,13 @@ Set 0 绑定：`12 = instances`、`13 = meshRanges`、`14 = commands`、`15 = co
 
 ## 六、分片（每片都要单独编译 + 真机验收）
 
-- **2a 骨架（本次）**：插件 + 公开 ABI + MegaGeometryPool 的真实 GPU 缓冲 + 每 slot 实例 SSBO +
-  注册 `Scene3D` 特性（此时 `SetupPasses` 提前返回，不产 Pass）。验收：能编译、能装载、
-  `RegisterMesh` 让池增长、`GetMeshRangeCount()` 正确。
-- **2b 剔除 + MDI**：上传 Pass、Cull compute、Draw `DrawIndexedIndirectCount`、统计回读。
-  验收：N 个实例，镜头外的被剔除（`Visible < Instances`），画面非黑，`validation 0/0`。
-- **2c HZB 2-Pass**：上一帧深度 → 金字塔 → 深度区间剔除。验收：被墙挡住的实例 `Visible` 下降，
+- **2a 骨架（已完成）**：插件 + 公开 ABI + MegaGeometryPool 的真实 GPU 缓冲 + 每 slot 实例 SSBO +
+  注册 `Scene3D` 特性。验收：能编译、能装载、`RegisterMesh` 让池增长、`GetMeshRangeCount()` 正确。
+- **2b 剔除 + MDI（已完成）**：上传 Pass、Cull compute（一实例一线程、6 平面球测试、`atomicAdd`）、
+  一次 `DrawIndexedIndirectCount`、`GetGpuVisibleCount` 阻塞回读。
+  **实测（RTX 5070 / HighEnd）**：64 实例、32 个在镜头后用视锥剔除掉 → GPU 计数回读 **恰好 32**，
+  128×128 颜色目标有 **>100 个亮像素**，`validation 0 error / 0 warning`，RHIDemo `checks=224 failures=0`。
+- **2c HZB 2-Pass（待做）**：上一帧深度 → 金字塔 → 深度区间剔除。验收：被墙挡住的实例 `Visible` 下降，
   且**画面像素不变**（剔除正确性的黄金标准）。
 
 ---
