@@ -154,6 +154,19 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.2c 第二次尝试的精确断点（第 21 轮，已回滚）**——帧内链已经跑起来了，只差一处：
+> 1. ✅ `EnsureHzbPipelines()` 在 `Initialize` 建好两个 compute 管线（否则 `vkCmdDispatch` 无管线可绑）；
+> 2. ✅ 每 slot 一套 `DepthColor + 4 级金字塔`（`EnsureHzbChain`），`DepthToColor` 与 `HzbBuild` 两个 **RDG Pass** 录制成功；
+> 3. ✅ 用 `Slot-1` 的金字塔武装本帧 Cull（一帧延迟 = Phase 1 语义）；
+> 4. ❌ **唯一失败点**：下一帧 Cull **采样**该纹理时，它的实际布局仍是 `STORAGE_WRITE`（GENERAL），
+>    而采样描述符要求 `SHADER_READ_ONLY` → `VUID-vkCmdDraw-None-09600`（1 条）。
+> **修法**：在 Cull 的 pass builder 里把 occluder 作为外部纹理导入并声明读，让 RDG 生成
+> `StorageWrite → ShaderRead` 屏障，形如
+> `const FRDGTextureHandle OccluderGraph = Pass.UseExternalTexture(HzbOccluder, HzbDesc, ERHITextureState::StorageWrite);`
+> `Pass.ReadTexture(OccluderGraph, ERHITextureState::ShaderRead);`
+> 并把绑定改成 `Context.GetRHITexture(OccluderGraph)`。
+> **注意**：该断言的插入点（cull pass 里 `Pass.ReadStorageBuffer(...)` 那一行）名字与实际不符，下一轮先
+> `Select-String` 出 cull pass 的真实声明行再插入，别再猜锚点。
 > **P3.2c 黄金断言的阻塞点（第 20 轮，已验证并回滚）**：
 > 试图用探针在帧间「取上一帧深度 → 建金字塔 → 武装下一帧」时，出现 **10 条 validation error + 5 条断言失败**。
 > 根因：探针内部会 `BeginFrameSlot(0)` + `SubmitFrameAndPresent` **手工提交**，夹在渲染器自己的帧序列中间，
