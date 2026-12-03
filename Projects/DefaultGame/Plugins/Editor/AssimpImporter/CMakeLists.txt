@@ -29,10 +29,15 @@ set(_maho_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
 set(ASSIMP_INJECT_DEBUG_POSTFIX OFF CACHE BOOL "" FORCE)
 set(CMAKE_DEBUG_POSTFIX "" CACHE STRING "" FORCE)
 
-# Note: Assimp 5.4.3 writes `add_custom_command(TARGET ...)` without a stage keyword, which CMake 4
-# reports as a CMP0175 *developer* warning (it cannot be suppressed from a subdirectory -- the variable
-# `CMAKE_SUPPRESS_DEVELOPER_WARNINGS` is read at configure start). Configure with `cmake -Wno-dev` to
-# keep the matrix log free of third-party CMake notices; no compiler warning is involved.
+# Assimp 5.4.3 writes `add_custom_command(TARGET ...)` without a stage keyword. CMake 3.31+ flags that
+# as the CMP0175 *developer* warning; the pre-3.31 behavior -- assume POST_BUILD -- is exactly what
+# those copy commands need. Scope the OLD behavior to this vendored subdirectory:
+#   - a plain `cmake_policy(SET CMP0175 OLD)` would be reset by Assimp's own
+#     `cmake_minimum_required(3.22)`, so set the policy DEFAULT instead;
+#   - unset it again after `add_subdirectory()` so Maho's own CMakeLists keep the strict NEW checking.
+if(POLICY CMP0175)
+	set(CMAKE_POLICY_DEFAULT_CMP0175 OLD)
+endif()
 
 set(BUILD_SHARED_LIBS                OFF CACHE BOOL "" FORCE)
 set(ASSIMP_BUILD_TESTS               OFF CACHE BOOL "" FORCE)
@@ -50,6 +55,9 @@ set(ASSIMP_BUILD_PLY_IMPORTER        ON  CACHE BOOL "" FORCE)
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/ThirdParty/assimp"
 	"${CMAKE_BINARY_DIR}/ThirdParty/assimp" EXCLUDE_FROM_ALL)
+if(POLICY CMP0175)
+	unset(CMAKE_POLICY_DEFAULT_CMP0175)
+endif()
 
 set(BUILD_SHARED_LIBS "${_maho_saved_build_shared_libs}" CACHE BOOL "" FORCE)
 
