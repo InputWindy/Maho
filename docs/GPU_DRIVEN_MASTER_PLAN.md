@@ -154,6 +154,16 @@ Maho 的 GPU-Driven 管线类比**硬件光追管线（`VK_KHR_ray_tracing_pipel
 
 ### Phase 3 · 真正的 Two-Phase HZB 遮挡剔除与层次化 LOD（P0，10–14 人日）
 
+> **P3.2d 发现的真实缺陷：8 位 HZB 精度不足（第 24 轮）**
+> 给测试加了一个位于 z=2、半径 2 的大遮挡物（32 个立方体在 z=0），期望「开遮挡后可见数严格下降」，
+> 结果 `VisibleArmed == VisiblePlain` —— 遮挡一台都没剔掉。
+> 原因不是逻辑错，是**精度**：`near=0.1 / far=100` 的透视深度在 4–6 m 处被压缩到 `249..250 / 255`，
+> 8 位量化后两者不可区分，`NearZ > Occluder` 恒不成立。
+> **修法（下一轮）**：HZB 用 **R/G 双通道编码 16 位深度**（R = 高 8 位，G = 低 8 位），
+> 着色器读取时重建 `depth16 = R + G/255`；这样既保留 16 位精度，又**仍然走 RGBA8 回读**（`ReadbackTexture`
+> 的限制不必打破），CPU oracle 也照旧可逐字节比对。
+> 需要改三处：`KDepthToColorShader`（写 hi/lo）、`KHzbShader`（读 hi/lo、按 16 位比较、写 hi/lo）、
+> `Cull` 的遮挡比较（重建 16 位）。测试的期望值也要按 hi/lo 解码。
 > **P3.2c 第三次尝试：错误从「无屏障」推进到「同一纹理两个状态机」（第 22 轮，已回滚）**
 > 本轮把链路全部打通（管线初始化、per-slot 链分配、`DepthToColor`/`HzbBuild` 两个 RDG Pass、上一帧武装、
 > occluder 经 `ImportExternalTexture(..., StorageWrite)` + `ReadTexture(..., ShaderRead)` 声明），
