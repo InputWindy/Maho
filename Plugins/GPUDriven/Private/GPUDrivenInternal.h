@@ -14,6 +14,7 @@
 
 #include <Core/Module/Module.h>
 #include <GPUDriven/IGPUDriven.h>
+#include <GPUDriven/IGPUDrivenStage.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 
@@ -120,6 +121,93 @@ inline constexpr std::uint32_t KDrawPushBytes = 96;
 static_assert(sizeof(FGPUDrivenDrawPush) == KDrawPushBytes,
 	"FGPUDrivenDrawPush must stay exactly 96 B (mat4 + vec4 x2)");
 
+// ── The stage-hook table ────────────────────────────────────────────────────────────────────
+
+/// @brief The fixed-slot hook table: one `std::array` per stage, so insertion never has to sort.
+///
+/// The table is FRAME-STATIC by contract (register at setup, never mid-frame), which is what makes the stage
+/// machine able to walk it without a lock and lets a hook's lifetime be the registering module's problem.
+struct FGPUDrivenHookTable
+{
+	/// @brief Per-stage slot lists, in registration order (a predicate list, not a single hook).
+	std::array<std::array<IGPUDrivenStageHook*, KGPUDrivenMaxHooksPerStage>, KGPUDrivenStageCount> Slots{};
+
+	/// @brief How many slots of each stage are occupied.
+	std::array<std::size_t, KGPUDrivenStageCount> Counts{};
+
+	[[nodiscard]] std::size_t GetCount(EGPUDrivenStageType Stage) const noexcept
+	{
+		const auto Index = static_cast<std::size_t>(Stage);
+		return (Index < KGPUDrivenStageCount) ? Counts[Index] : 0u;
+	}
+
+	[[nodiscard]] bool HasAny(EGPUDrivenStageType Stage) const noexcept { return GetCount(Stage) > 0u; }
+
+	/// @brief `true` when another hook already owns `Name` (a duplicate would make a log ambiguous).
+	[[nodiscard]] bool IsNameTaken(std::string_view Name) const noexcept
+	{
+		for (const auto& StageSlots : Slots)
+		{
+			for (IGPUDrivenStageHook* Hook : StageSlots)
+			{
+				if (Hook != nullptr && Hook->GetName() == Name)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/// @brief Total registered hooks across every stage (diagnostics / acceptance assertions).
+	[[nodiscard]] std::size_t GetTotalCount() const noexcept
+	{
+		std::size_t Total = 0;
+		for (const std::size_t Count : Counts)
+		{
+			Total += Count;
+		}
+		return Total;
+	}
+
+	/// @brief Appends `Hook` to its stage. Returns `false` when the stage is full or already contains it.
+	bool Insert(IGPUDrivenStageHook& Hook) noexcept
+	{
+		const auto Index = static_cast<std::size_t>(Hook.GetStageType());
+		if (Index >= KGPUDrivenStageCount || Counts[Index] >= KGPUDrivenMaxHooksPerStage)
+		{
+			return false;
+		}
+		Slots[Index][Counts[Index]] = &Hook;
+		++Counts[Index];
+		return true;
+	}
+
+	/// @brief Removes `Hook`, keeping the stage's registration order. Returns `false` when it is absent.
+	bool Remove(IGPUDrivenStageHook& Hook) noexcept
+	{
+		const auto Index = static_cast<std::size_t>(Hook.GetStageType());
+		if (Index >= KGPUDrivenStageCount)
+		{
+			return false;
+		}
+		for (std::size_t Slot = 0; Slot < Counts[Index]; ++Slot)
+		{
+			if (Slots[Index][Slot] == &Hook)
+			{
+				for (std::size_t Shift = Slot; Shift + 1u < Counts[Index]; ++Shift)
+				{
+					Slots[Index][Shift] = Slots[Index][Shift + 1u];
+				}
+				Slots[Index][Counts[Index] - 1u] = nullptr;
+				--Counts[Index];
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 class FGPUDrivenModule;
@@ -151,6 +239,7 @@ private:
 class FGPUDrivenModule final
 	: public Maho::IModule
 	, public Maho::IGPUDrivenService
+	, public Maho::IGPUDrivenStageRegistry
 {
 public:
 	FGPUDrivenModule();
@@ -183,6 +272,15 @@ public:
 
 	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
 	bool GetGpuVisibleCount(std::uint32_t& OutVisible) override;
+
+	// ── IGPUDrivenStageRegistry ───────────────────────────────────────────────────────────
+	[[nodiscard]] bool IsRegistryReady() const noexcept override;
+	[[nodiscard]] EGPUDrivenHookResult RegisterHook(IGPUDrivenStageHook& Hook) override;
+	[[nodiscard]] EGPUDrivenHookResult UnregisterHook(IGPUDrivenStageHook& Hook) override;
+	[[nodiscard]] std::size_t GetHookCount(EGPUDrivenStageType Stage) const noexcept override;
+	[[nodiscard]] std::string_view GetHookName(EGPUDrivenStageType Stage,
+		std::size_t Index) const noexcept override;
+	[[nodiscard]] bool HasHook(EGPUDrivenStageType Stage) const noexcept override;
 
 	// ── Called by the draw feature ────────────────────────────────────────────────────────
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
@@ -289,6 +387,12 @@ private:
 
 	/// @brief Frames / draws / culls routed through this plugin (diagnostics for the acceptance run).
 	std::uint64_t FrameCounter = 0;
+
+	/// @brief The stage-hook table (frame-static; `RegisterHook` is a setup-time call).
+	FGPUDrivenHookTable Hooks;
+
+	/// @brief `true` between `Startup` and `Shutdown`: the registry only accepts hooks while installed.
+	bool bInstalled = false;
 };
 
 } // namespace Maho::GPUDriven

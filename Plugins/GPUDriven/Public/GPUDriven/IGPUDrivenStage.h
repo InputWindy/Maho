@@ -1,0 +1,234 @@
+/// @file
+/// @brief The GPU-Driven **builtin pipeline's stage contract**: the fixed stage sequence, the value that
+///        one stage hands to the next (`FGPUDrivenFramePayload`), and the hook interface a consumer
+///        specializes per stage.
+///
+/// Why this header exists separately from `IGPUDriven.h`: the service header stays GPU-type free (it only
+/// speaks about meshes / instances / counters), while a hook necessarily names RHI handles. Keeping them
+/// apart means a consumer that only publishes instances never pulls `<RHI/IRHI.h>` in, and a consumer that
+/// implements a stage hook does — the same split the engine already uses between mechanism headers.
+///
+/// The model is the HARDWARE RAY-TRACING PIPELINE (`VK_KHR_ray_tracing_pipeline`), not a bag of RDG passes:
+///   - the TRAVERSAL is fixed (in RT: the hardware; here: the engine's own frustum / HZB walk),
+///   - the per-stage SLOTS are fixed (RayGen / Intersect / AnyHit / ClosestHit / Miss;
+///     here: Gather / Prepare / Cull / Classify / Args / Draw / Post),
+///   - what a consumer supplies is a **hook per slot** (in RT: an SBT entry), plus the payload that flows
+///     between slots (in RT: `RayPayload`).
+///
+/// @warning A hook MUST NOT introduce CPU↔GPU synchronization: no `ReadbackBuffer`, no `WaitIdle`, no
+///          blocking upload. The payload hands out GPU handles and GPU-side counters only; anything the CPU
+///          must observe goes through the `Post` stage's delayed counter history. The stage machine asserts
+///          this in `MAHO_DO_CHECK` builds (`bInHook`), because a single sync inside a hook turns the whole
+///          pipeline back into a CPU-driven one with extra steps.
+#pragma once
+
+#include <Core/Module/ServiceRegistry.h>
+#include <RHI/IRHI.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <type_traits>
+
+namespace Maho
+{
+
+// Forward-declared on purpose: a hook only ever receives these by reference, so this header does not pull
+// `<Render/IRender.h>` (and its whole frame-graph surface) into every consumer of the stage contract.
+class IRenderService;
+class IRDGBuilder;
+
+/// @brief The builtin pipeline's execution stages, in the ONLY legal order.
+///
+/// The ordinal is the execution order (a frozen `std::uint8_t`, like every other engine enum a script or a
+/// tool may read), so the stage machine never sorts: `Gather` runs before `Prepare`, `Cull` before `Args`,
+/// and a hook is inserted into its own slot. `Count` is the sentinel and is never a legal hook stage.
+enum class EGPUDrivenStageType : std::uint8_t
+{
+	/// @brief Publish this frame's instances and mesh ranges (the "RayGen" of the pipeline).
+	Gather = 0,
+	/// @brief Engine-owned: dirty uploads, pool growth, HZB build chain, per-frame constants.
+	Prepare = 1,
+	/// @brief Engine-owned traversal (frustum / HZB). Hooks may only ADD predicates or REJECT instances.
+	Cull = 2,
+	/// @brief Bucket the visible set (opaque / alpha / per-PSO) for state-sorted submission.
+	Classify = 3,
+	/// @brief Engine-owned: compress the visible set into indirect draw arguments.
+	Args = 4,
+	/// @brief The consumer's shading (the "ClosestHit" of the pipeline).
+	Draw = 5,
+	/// @brief Engine-owned statistics / timing; the only stage allowed to touch the CPU (delayed).
+	Post = 6,
+	Count = 7,
+};
+
+/// @brief Number of real stages (`Count` excluded).
+inline constexpr std::size_t KGPUDrivenStageCount = static_cast<std::size_t>(EGPUDrivenStageType::Count);
+
+/// @brief How many hooks one stage may hold (a predicate list: extra tests, not a replacement).
+///
+/// `Cull` needs several independent predicates (LOD bias, gameplay visibility, material culling), and `Draw`
+/// can be split per bucket, so four slots per stage are the practical ceiling; the stage machine rejects a
+/// fifth at REGISTRATION time instead of silently dropping it at frame time.
+inline constexpr std::size_t KGPUDrivenMaxHooksPerStage = 4;
+
+/// @brief Human-readable stage name (`"Cull"`, ...); `"Unknown"` for an out-of-range ordinal.
+[[nodiscard]] constexpr const char* ToString(EGPUDrivenStageType Stage) noexcept
+{
+	switch (Stage)
+	{
+	case EGPUDrivenStageType::Gather:   return "Gather";
+	case EGPUDrivenStageType::Prepare:  return "Prepare";
+	case EGPUDrivenStageType::Cull:     return "Cull";
+	case EGPUDrivenStageType::Classify: return "Classify";
+	case EGPUDrivenStageType::Args:     return "Args";
+	case EGPUDrivenStageType::Draw:     return "Draw";
+	case EGPUDrivenStageType::Post:     return "Post";
+	default:                            return "Unknown";
+	}
+}
+
+/// @brief `true` when `Stage` is a real stage a hook may claim (`Count` and beyond are not).
+[[nodiscard]] constexpr bool IsValidStage(EGPUDrivenStageType Stage) noexcept
+{
+	return static_cast<std::uint8_t>(Stage) < static_cast<std::uint8_t>(EGPUDrivenStageType::Count);
+}
+
+/// @brief Everything one stage hands to the next: GPU handles + counts, NEVER a CPU pointer.
+///
+/// The layout is the ABI between stages, so it is a plain value: every member is 8 bytes or a scalar, and a
+/// stale handle is detectable (`IsValid`) rather than dangling. A field is `{}` until the stage that owns it
+/// has run — `VisibleCount` is invalid in `Prepare`, `Commands` is invalid before `Args`.
+struct FGPUDrivenFramePayload
+{
+	/// @brief Instance table written by `Gather` / `Prepare` (112 B per instance).
+	FRHIBufferHandle Instances{};
+
+	/// @brief Mesh range table (32 B per range), owned by the pool.
+	FRHIBufferHandle MeshRanges{};
+
+	/// @brief Dense list of VISIBLE instance indices, written by `Cull`.
+	FRHIBufferHandle VisibleList{};
+
+	/// @brief One `uint32` holding the visible count, written by `Cull`.
+	FRHIBufferHandle VisibleCount{};
+
+	/// @brief Indirect draw arguments, written by `Args` (20 B per command).
+	FRHIBufferHandle Commands{};
+
+	/// @brief Per-bucket `[firstCommand, count]` pairs, written by `Classify` (8 B per bucket).
+	FRHIBufferHandle Buckets{};
+
+	/// @brief The ring slot this frame is recording into.
+	std::size_t Slot = 0;
+
+	/// @brief The monotonic frame number (matches `FTaskSystem::Frame()`).
+	std::uint64_t Frame = 0;
+
+	/// @brief How many instances `Gather` published (the cull dispatch's upper bound).
+	std::uint32_t InstanceCount = 0;
+
+	/// @brief How many mesh ranges the pool holds (the validity bound for `Instances[i].MeshRange`).
+	std::uint32_t MeshRangeCount = 0;
+
+	/// @brief How many buckets `Classify` produced (`0` before it runs).
+	std::uint32_t BucketCount = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<FGPUDrivenFramePayload>,
+	"the stage payload is passed by const reference and memcpy'd by nobody: it must stay a plain value");
+
+/// @brief One consumer-supplied stage specialization (the "SBT entry" of this pipeline).
+///
+/// Registration rules the stage machine enforces at `RegisterHook` time (never at frame time):
+///   - `GetStageType()` must be a REAL stage (`IsValidStage`), and `Count` is rejected;
+///   - `GetName()` must be non-empty and UNIQUE across the whole table (a diagnostic needs one owner);
+///   - a stage may hold at most `KGPUDrivenMaxHooksPerStage` hooks;
+///   - a hook registered while a frame is being recorded is rejected (the table is frame-static).
+///
+/// `Cull` hooks may only ADD a test or REJECT an instance — they cannot replace the traversal, reorder it,
+/// or write the payload's engine-owned buffers. That restriction is what keeps the pipeline's barriers and
+/// indirect arguments correct without the consumer having to know about them (the same reason an RT pipeline
+/// does not let you replace traversal).
+class IGPUDrivenStageHook
+{
+public:
+	virtual ~IGPUDrivenStageHook() = default;
+
+	/// @brief Which slot this hook occupies.
+	[[nodiscard]] virtual EGPUDrivenStageType GetStageType() const noexcept = 0;
+
+	/// @brief A stable, human-readable, TABLE-UNIQUE name (`"RenderKit.OpaqueDraw"`).
+	[[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
+
+	/// @brief One-time GPU/PSO creation for this stage (called once, after the renderer is up).
+	virtual bool OnStageResources(IRenderService& Render, IRHI& RHI) = 0;
+
+	/// @brief Releases whatever `OnStageResources` created (idempotent, safe after a failed init).
+	virtual void OnStageRelease(IRHI& RHI) = 0;
+
+	/// @brief Records this stage's extra work inside the frame graph.
+	///
+	/// @param RDG     The frame's builder: add ONE pass per call (the stage machine nests it under the
+	///                stage's own pass so the trace reads `GPUDriven.<Stage>.<Hook>`).
+	/// @param Payload What the previous stages produced. Read-only: the hook must not write an engine-owned
+	///                buffer (the stage machine hands out the writes itself).
+	/// @warning Called on the frame thread during setup. No GPU sync, no blocking upload, no allocation of a
+	///          per-frame GPU object that the stage machine cannot see.
+	virtual void OnStageRecord(IRDGBuilder& RDG, const FGPUDrivenFramePayload& Payload) = 0;
+};
+
+/// @brief Why a `RegisterHook` call was rejected (so a caller can log the exact reason).
+enum class EGPUDrivenHookResult : std::uint8_t
+{
+	Accepted          = 0,
+	InvalidStage      = 1, ///< `Count` (or an ordinal beyond it) is not a hook slot.
+	EmptyName         = 2, ///< `GetName()` answered empty.
+	DuplicateName     = 3, ///< another hook already owns that name.
+	StageFull         = 4, ///< the stage already holds `KGPUDrivenMaxHooksPerStage` hooks.
+	RegistryNotReady  = 5, ///< the service is not installed / initialized yet.
+	NotRegistered     = 6, ///< `UnregisterHook` on a hook that is not in the table.
+};
+
+/// @brief The stage-hook registry (implemented by `GPUDriven.dll`, resolved anonymously).
+///
+/// A separate service from `IGPUDrivenService` on purpose: publishing instances must not force a consumer to
+/// pull `<RHI/IRHI.h>` in, and a hook author must not be able to drive the pipeline's lifetime.
+class IGPUDrivenStageRegistry
+{
+public:
+	virtual ~IGPUDrivenStageRegistry() = default;
+
+	[[nodiscard]] virtual bool IsRegistryReady() const noexcept = 0;
+
+	/// @brief Inserts `Hook` into its stage's slot list. The table is frame-static, so this is a setup-time call.
+	[[nodiscard]] virtual EGPUDrivenHookResult RegisterHook(IGPUDrivenStageHook& Hook) = 0;
+
+	/// @brief Removes `Hook` (it is never destroyed here — the registering module owns it and MUST remove it
+	///        before unloading, because its vtable lives in that module).
+	[[nodiscard]] virtual EGPUDrivenHookResult UnregisterHook(IGPUDrivenStageHook& Hook) = 0;
+
+	/// @brief How many hooks a stage holds right now.
+	[[nodiscard]] virtual std::size_t GetHookCount(EGPUDrivenStageType Stage) const noexcept = 0;
+
+	/// @brief Name of the `Index`-th hook of `Stage` (`""` when out of range) — for logs / tools.
+	[[nodiscard]] virtual std::string_view GetHookName(EGPUDrivenStageType Stage,
+		std::size_t Index) const noexcept = 0;
+
+	/// @brief `true` once a hook occupies `Stage` (a `Draw` hook is optional: the builtin minimal draw runs).
+	[[nodiscard]] virtual bool HasHook(EGPUDrivenStageType Stage) const noexcept = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the stage-hook registry (`nullptr` when not installed).
+[[nodiscard]] inline IGPUDrivenStageRegistry* GetGPUDrivenStageRegistry() noexcept
+{
+	return GetService<IGPUDrivenStageRegistry>();
+}
+
+static_assert(sizeof(EGPUDrivenStageType) == 1, "EGPUDrivenStageType is a frozen std::uint8_t ordinal");
+static_assert(static_cast<std::uint8_t>(EGPUDrivenStageType::Count) == 7,
+	"the stage count is part of the ABI: appending a stage is a version change, reordering one is a bug");
+static_assert(!std::is_polymorphic_v<FGPUDrivenFramePayload>,
+	"the payload must stay vtable-free: it is copied by value into every stage call");
+
+} // namespace Maho

@@ -137,14 +137,39 @@ bool FGPUDrivenModule::Startup(FModuleContext& Context)
 		(void)RenderService->UnregisterFeature(&Feature);
 		return false;
 	}
+	if (!Context.Services.Register<IGPUDrivenStageRegistry>(static_cast<IGPUDrivenStageRegistry*>(this)))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenStageRegistry slot was already taken");
+		(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
+		(void)RenderService->UnregisterFeature(&Feature);
+		return false;
+	}
+	bInstalled = true;
 
-	MAHO_LOG_INFO("GPUDriven", "installed: Scene3D draw feature + IGPUDrivenService (features={})",
+	MAHO_LOG_INFO("GPUDriven", "installed: Scene3D draw feature + service + stage registry (features={})",
 		RenderService->GetFeatureCount());
 	return true;
 }
 
 void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 {
+	// Every hook's vtable lives in the module that registered it, so the table MUST be empty before this
+	// module unloads: a leftover pointer would be called through an unmapped image.
+	for (auto& StageSlots : Hooks.Slots)
+	{
+		for (IGPUDrivenStageHook* Hook : StageSlots)
+		{
+			if (Hook != nullptr && RHI != nullptr)
+			{
+				Hook->OnStageRelease(*RHI);
+			}
+		}
+	}
+	Hooks = FGPUDrivenHookTable{};
+	bInstalled = false;
+
+	(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
+		static_cast<IGPUDrivenStageRegistry*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
 
 	if (IRenderService* const RenderService = GetRenderService())
@@ -195,8 +220,9 @@ bool FGPUDrivenModule::Initialize(std::uint32_t InMaxInstances, std::uint32_t In
 
 	bResourcesReady = true;
 	MAHO_LOG_INFO("GPUDriven",
-		"initialized: maxInstances={} maxMeshRanges={} slots={} indirect={}", MaxInstances,
-		MaxMeshRanges, SlotCount, bIndirectSupported);
+		"initialized: maxInstances={} maxMeshRanges={} slots={} indirect={} hooks={} (Draw: {})",
+		MaxInstances, MaxMeshRanges, SlotCount, bIndirectSupported, Hooks.GetTotalCount(),
+		Hooks.HasAny(EGPUDrivenStageType::Draw) ? "consumer hook" : "builtin fallback");
 	return true;
 }
 
@@ -818,6 +844,106 @@ bool FGPUDrivenModule::UploadMeshRanges()
 
 	return RHI->UploadBuffer(MeshRangeBuffer,
 		std::as_bytes(std::span<const FGPUDrivenMeshRangeGpu>(Ranges.data(), Ranges.size())));
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// The stage-hook registry
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+
+bool FGPUDrivenModule::IsRegistryReady() const noexcept
+{
+	return bInstalled;
+}
+
+EGPUDrivenHookResult FGPUDrivenModule::RegisterHook(IGPUDrivenStageHook& Hook)
+{
+	if (!bInstalled)
+	{
+		return EGPUDrivenHookResult::RegistryNotReady;
+	}
+	if (!IsValidStage(Hook.GetStageType()))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "hook '{}' claims stage {} which is not a hook slot",
+			Hook.GetName(), static_cast<int>(Hook.GetStageType()));
+		return EGPUDrivenHookResult::InvalidStage;
+	}
+	const std::string_view Name = Hook.GetName();
+	if (Name.empty())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "hook for stage {} has an empty name",
+			ToString(Hook.GetStageType()));
+		return EGPUDrivenHookResult::EmptyName;
+	}
+	if (Hooks.IsNameTaken(Name))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "hook name '{}' is already registered", Name);
+		return EGPUDrivenHookResult::DuplicateName;
+	}
+	if (Hooks.GetCount(Hook.GetStageType()) >= KGPUDrivenMaxHooksPerStage)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "stage {} already holds {} hooks", ToString(Hook.GetStageType()),
+			KGPUDrivenMaxHooksPerStage);
+		return EGPUDrivenHookResult::StageFull;
+	}
+	if (!Hooks.Insert(Hook))
+	{
+		return EGPUDrivenHookResult::StageFull;
+	}
+
+	// A hook that cannot create its GPU resources must NOT be left in the table: the stage machine would
+	// call it every frame and it would record nothing (a silent black image instead of a loud failure).
+	bool bResourcesReadyHook = false;
+	if (RHI != nullptr && Render != nullptr)
+	{
+		bResourcesReadyHook = Hook.OnStageResources(*Render, *RHI);
+	}
+	if (!bResourcesReadyHook)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "hook '{}' failed to create its resources; removing it", Name);
+		(void)Hooks.Remove(Hook);
+		return EGPUDrivenHookResult::RegistryNotReady;
+	}
+
+	MAHO_LOG_INFO("GPUDriven", "hook '{}' registered at stage {} (stage now holds {})", Name,
+		ToString(Hook.GetStageType()), Hooks.GetCount(Hook.GetStageType()));
+	return EGPUDrivenHookResult::Accepted;
+}
+
+EGPUDrivenHookResult FGPUDrivenModule::UnregisterHook(IGPUDrivenStageHook& Hook)
+{
+	if (!Hooks.Remove(Hook))
+	{
+		return EGPUDrivenHookResult::NotRegistered;
+	}
+	if (RHI != nullptr)
+	{
+		Hook.OnStageRelease(*RHI);
+	}
+	MAHO_LOG_INFO("GPUDriven", "hook '{}' unregistered from stage {}", Hook.GetName(),
+		ToString(Hook.GetStageType()));
+	return EGPUDrivenHookResult::Accepted;
+}
+
+std::size_t FGPUDrivenModule::GetHookCount(EGPUDrivenStageType Stage) const noexcept
+{
+	return Hooks.GetCount(Stage);
+}
+
+std::string_view FGPUDrivenModule::GetHookName(EGPUDrivenStageType Stage,
+	std::size_t Index) const noexcept
+{
+	const auto StageIndex = static_cast<std::size_t>(Stage);
+	if (StageIndex >= KGPUDrivenStageCount || Index >= Hooks.Counts[StageIndex])
+	{
+		return {};
+	}
+	IGPUDrivenStageHook* const Hook = Hooks.Slots[StageIndex][Index];
+	return (Hook != nullptr) ? Hook->GetName() : std::string_view{};
+}
+
+bool FGPUDrivenModule::HasHook(EGPUDrivenStageType Stage) const noexcept
+{
+	return Hooks.HasAny(Stage);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════

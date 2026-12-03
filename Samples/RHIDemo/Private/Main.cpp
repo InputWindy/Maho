@@ -16,6 +16,7 @@
 #include <Config/IConfig.h>
 #include <Core/MahoCore.h>
 #include <GPUDriven/IGPUDriven.h>
+#include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
 #include <Platform/IPlatform.h>
 #include <PCGMaterial/IPCGMaterial.h>
@@ -2417,6 +2418,27 @@ void ExtractFrustumPlanes(const Maho::FMat4& Matrix, Maho::FVec4 OutPlanes[6])
 	OutPlanes[5] = Normalize(Maho::FVec4{ R3.X - R2.X, R3.Y - R2.Y, R3.Z - R2.Z, R3.W - R2.W });
 }
 
+/// @brief A minimal stage hook used to prove the registry's rules (`S0'`): it creates nothing.
+class FRHIDemoStageHook final : public Maho::IGPUDrivenStageHook
+{
+public:
+	FRHIDemoStageHook(Maho::EGPUDrivenStageType InStage, const char* InName)
+		: Stage(InStage)
+		, Name(InName)
+	{
+	}
+
+	[[nodiscard]] Maho::EGPUDrivenStageType GetStageType() const noexcept override { return Stage; }
+	[[nodiscard]] std::string_view GetName() const noexcept override { return Name; }
+	bool OnStageResources(Maho::IRenderService&, Maho::IRHI&) override { return true; }
+	void OnStageRelease(Maho::IRHI&) override {}
+	void OnStageRecord(Maho::IRDGBuilder&, const Maho::FGPUDrivenFramePayload&) override {}
+
+private:
+	Maho::EGPUDrivenStageType Stage;
+	const char*               Name;
+};
+
 void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
 	FCheckTracker& Checks)
 {
@@ -2490,6 +2512,60 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 	Checks.Expect(Driven->GetInstanceCount() == 3u, "S2a: three instances published");
 	Checks.Expect(Driven->GetLastFrameStats().MeshRanges == 2u,
 		"S2a: the published stats report the two mesh ranges");
+	// ── S0': the stage-hook registry enforces its rules at REGISTRATION time ──────────────
+	{
+		Maho::IGPUDrivenStageRegistry* Stages = Maho::GetGPUDrivenStageRegistry();
+		Checks.Expect(Stages != nullptr, "S0': IGPUDrivenStageRegistry resolved anonymously");
+		if (Stages != nullptr)
+		{
+			FRHIDemoStageHook First(Maho::EGPUDrivenStageType::Cull, "Demo.Cull.First");
+			FRHIDemoStageHook Second(Maho::EGPUDrivenStageType::Cull, "Demo.Cull.Second");
+			FRHIDemoStageHook BadStage(Maho::EGPUDrivenStageType::Count, "Demo.Count");
+
+			Checks.Expect(Stages->RegisterHook(First) == Maho::EGPUDrivenHookResult::Accepted,
+				"S0': a well-formed Cull hook is accepted");
+			Checks.Expect(Stages->RegisterHook(Second) == Maho::EGPUDrivenHookResult::Accepted,
+				"S0': a stage holds MORE than one hook (a predicate list, like several AnyHit shaders)");
+			Checks.Expect(Stages->GetHookCount(Maho::EGPUDrivenStageType::Cull) == 2u,
+				"S0': the registry reports two Cull hooks");
+			Checks.Expect(Stages->RegisterHook(First) == Maho::EGPUDrivenHookResult::DuplicateName,
+				"S0': a duplicate hook name is rejected (a log needs one owner per name)");
+			Checks.Expect(Stages->RegisterHook(BadStage) == Maho::EGPUDrivenHookResult::InvalidStage,
+				"S0': claiming the `Count` sentinel as a stage is rejected");
+			Checks.Expect(Stages->GetHookName(Maho::EGPUDrivenStageType::Cull, 0u) == "Demo.Cull.First",
+				"S0': hook order is registration order");
+
+			Checks.Expect(Stages->UnregisterHook(First) == Maho::EGPUDrivenHookResult::Accepted
+					&& Stages->GetHookCount(Maho::EGPUDrivenStageType::Cull) == 1u,
+				"S0': unregister removes exactly one hook");
+			Checks.Expect(Stages->GetHookName(Maho::EGPUDrivenStageType::Cull, 0u) == "Demo.Cull.Second",
+				"S0': the survivor keeps its identity after a removal");
+			Checks.Expect(Stages->UnregisterHook(First) == Maho::EGPUDrivenHookResult::NotRegistered,
+				"S0': unregistering twice is a rejected no-op, never a crash");
+			Checks.Expect(Stages->UnregisterHook(Second) == Maho::EGPUDrivenHookResult::Accepted,
+				"S0': the last Cull hook is removable");
+
+			// Overflow: the 5th hook of one stage must be refused at registration, not dropped at frame time.
+			FRHIDemoStageHook Fill0(Maho::EGPUDrivenStageType::Cull, "Demo.Fill.0");
+			FRHIDemoStageHook Fill1(Maho::EGPUDrivenStageType::Cull, "Demo.Fill.1");
+			FRHIDemoStageHook Fill2(Maho::EGPUDrivenStageType::Cull, "Demo.Fill.2");
+			FRHIDemoStageHook Fill3(Maho::EGPUDrivenStageType::Cull, "Demo.Fill.3");
+			FRHIDemoStageHook Fill4(Maho::EGPUDrivenStageType::Cull, "Demo.Fill.4");
+			const bool bFilled = Stages->RegisterHook(Fill0) == Maho::EGPUDrivenHookResult::Accepted
+				&& Stages->RegisterHook(Fill1) == Maho::EGPUDrivenHookResult::Accepted
+				&& Stages->RegisterHook(Fill2) == Maho::EGPUDrivenHookResult::Accepted
+				&& Stages->RegisterHook(Fill3) == Maho::EGPUDrivenHookResult::Accepted;
+			Checks.Expect(bFilled, "S0': a stage accepts exactly KGPUDrivenMaxHooksPerStage hooks");
+			Checks.Expect(Stages->RegisterHook(Fill4) == Maho::EGPUDrivenHookResult::StageFull,
+				"S0': the overflow hook is refused at registration (never silently dropped per frame)");
+			for (FRHIDemoStageHook* Hook : { &Fill0, &Fill1, &Fill2, &Fill3 })
+			{
+				(void)Stages->UnregisterHook(*Hook);
+			}
+			Checks.Expect(Stages->GetHookCount(Maho::EGPUDrivenStageType::Cull) == 0u,
+				"S0': the table is clean again after the acceptance block");
+		}
+	}
 
 	Maho::FGPUDrivenViewDesc View{};
 	View.ViewProj    = Maho::FMat4::Identity();

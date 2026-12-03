@@ -16,11 +16,14 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/GPUDriven/IGPUDriven.h
+		Public/GPUDriven/IGPUDrivenStage.h
 		Private/GPUDrivenInternal.h
+		Private/GPUDrivenShaders.h
 	SOURCES
 		Private/GPUDrivenModule.cpp
 	INTERFACE_DEPS
 		Math
+		RHI.Interfaces
 	PRIVATE_DEPS
 		RHI.Interfaces
 		Render.Interfaces
