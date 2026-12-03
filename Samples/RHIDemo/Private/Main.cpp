@@ -3205,6 +3205,56 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 		}
 
+		// ---- P3.2c GOLDEN: occlusion culling must not change ONE pixel ----
+		//
+		// The scene is static, so the pyramid from frame N is a valid occluder for frame N+1 -- exactly the
+		// Phase-1 contract. Two runs over the same frames (armed via the auto-armed chain, then disarmed)
+		// must produce byte-identical colour targets, and the armed run must cull no fewer instances.
+		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
+		{
+			std::uint64_t GoldenFrame = 20u;
+			const auto RunGolden = [&](bool bArmed)
+			{
+				HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, bArmed);
+				for (int Step = 0; Step < 3; ++Step)
+				{
+					const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + GoldenFrame);
+					++GoldenFrame;
+					Render.BuildFrame(Tasks, Adv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				}
+				RHI.WaitIdle();
+			};
+			const auto CaptureColour = [&]()
+			{
+				std::vector<std::byte> Pixels;
+				const Maho::FRHITextureHandle Colour = Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+				std::uint32_t Width = 0, Height = 0;
+				(void)RHI.ReadbackTexture(Colour, Width, Height, Pixels,
+					Maho::ERHITextureState::ColorAttachment);
+				return Pixels;
+			};
+
+			RunGolden(true);
+			std::uint32_t VisibleArmed = 0;
+			(void)Driven->GetGpuVisibleCount(0u, VisibleArmed);
+			const std::vector<std::byte> ArmedPixels = CaptureColour();
+
+			RunGolden(false);
+			std::uint32_t VisiblePlain = 0;
+			(void)Driven->GetGpuVisibleCount(0u, VisiblePlain);
+			const std::vector<std::byte> PlainPixels = CaptureColour();
+
+			Checks.Expect(!ArmedPixels.empty() && ArmedPixels.size() == PlainPixels.size(),
+				"P3.2c: both golden runs produced a colour target of the same size");
+			Checks.Expect(ArmedPixels == PlainPixels,
+				"P3.2c: arming HZB occlusion changed NO pixel (zero false negatives)");
+			Checks.Expect(VisibleArmed <= VisiblePlain,
+				"P3.2c: the armed run culls at least as many instances as the plain one");
+
+			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in

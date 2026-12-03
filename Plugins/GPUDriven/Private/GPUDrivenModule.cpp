@@ -306,6 +306,8 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 
 	// The all-far fallback the cull binds when no occluder is armed: the layout ALWAYS declares the sampled
 	// slot, and an unbound descriptor is a validation error even when the shader skips the fetch.
+	(void)EnsureHzbPipelines();
+
 	if (!HzbFallback.IsValid())
 	{
 		FRHITextureDesc HzbDesc{};
@@ -1097,6 +1099,97 @@ bool FGPUDrivenModule::BuildAndRead(FRHITextureHandle Source, std::uint32_t Sour
 			return false;
 		}
 	}
+	return true;
+}
+
+bool FGPUDrivenModule::EnsureHzbPipelines()
+{
+	if (RHI == nullptr || Render == nullptr)
+	{
+		return false;
+	}
+	if (!DepthToColorPipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KDepthToColorShader, EShaderStageType::Compute,
+				DepthToColorSpirv))
+		{
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv               = DepthToColorSpirv;
+		Desc.PushConstantBytes          = 16u;
+		Desc.SampledTextureBindingCount = 1;
+		Desc.StorageImageBindingCount   = 1;
+		Desc.DebugName                  = "GPUDriven.DepthToColor";
+		DepthToColorPipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!DepthToColorPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!HzbPipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KHzbShader, EShaderStageType::Compute, HzbSpirv))
+		{
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv             = HzbSpirv;
+		Desc.PushConstantBytes        = 16u;
+		Desc.StorageImageBindingCount = 2;
+		Desc.DebugName                = "GPUDriven.Hzb";
+		HzbPipeline = Render->GetOrCreateComputePipeline(Desc);
+		if (!HzbPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool FGPUDrivenModule::EnsureHzbChain(std::uint32_t Width, std::uint32_t Height)
+{
+	if (RHI == nullptr || Width == 0u || Height == 0u)
+	{
+		return false;
+	}
+	if (HzbChainWidth == Width && HzbChainHeight == Height && HzbChain[0][1].IsValid())
+	{
+		return true;
+	}
+	for (std::size_t Parity = 0; Parity < 2; ++Parity)
+	{
+		for (std::uint32_t Level = 0; Level < KHzbChainLevels; ++Level)
+		{
+			if (HzbChain[Parity][Level].IsValid())
+			{
+				RHI->DestroyTexture(HzbChain[Parity][Level]);
+			}
+			HzbChain[Parity][Level] = {};
+		}
+		HzbParityBuilt[Parity] = false;
+	}
+	for (std::size_t Parity = 0; Parity < 2; ++Parity)
+	{
+		for (std::uint32_t Level = 0; Level < KHzbChainLevels; ++Level)
+		{
+			FRHITextureDesc Desc{};
+			Desc.Width     = (std::max)(1u, Width >> Level);
+			Desc.Height    = (std::max)(1u, Height >> Level);
+			Desc.MipLevels = 1;
+			Desc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+			Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+				| ERHITextureUsage::TransferSrc;
+			Desc.DebugName = "GPUDriven.HzbChain";
+			HzbChain[Parity][Level] = RHI->CreateTexture(Desc);
+			if (!HzbChain[Parity][Level].IsValid())
+			{
+				return false;
+			}
+		}
+	}
+	HzbChainWidth  = Width;
+	HzbChainHeight = Height;
 	return true;
 }
 
@@ -1962,6 +2055,24 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		{
 			continue;
 		}
+		const FRDGTextureHandle Color0 = RDG.ImportRenderTarget(View.ColorTargetName);
+		const FRHIExtent2D ViewExtent = RDG.GetTextureExtent(Color0);
+		const bool bChainReady = bOcclusionEnabled
+			&& EnsureHzbChain(ViewExtent.Width, ViewExtent.Height);
+		// Build into THIS frame's parity, sample the OTHER one: with `FramesInFlight == 1` the ring slot is
+		// always the same, so the parity is what keeps the read and the write on different textures.
+		const std::size_t ChainParity  = HzbParity;
+		const std::size_t SampleParity = 1u - ChainParity;
+		if (bChainReady && !bOccluderExplicit && HzbParityBuilt[SampleParity]
+			&& HzbChain[SampleParity][1].IsValid())
+		{
+			HzbOccluder = HzbChain[SampleParity][1];
+		}
+		if (HzbChainWidth != 0u)
+		{
+			HzbParity = 1u - HzbParity;
+		}
+
 		const FRDGTextureHandle Color = RDG.ImportRenderTarget(View.ColorTargetName);
 		const FRDGTextureHandle Depth = RDG.ImportRenderTarget(View.DepthTargetName);
 		if (!Color.IsValid() || !Depth.IsValid())
@@ -2007,17 +2118,34 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			(bOcclusionEnabled && HzbOccluder.IsValid()) ? 1.0f : 0.0f };
 		const std::uint32_t Groups = static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
 
+		FRDGTextureHandle OccluderGraph{};
+		if (bChainReady && !bOccluderExplicit && HzbOccluder.IsValid())
+		{
+			FRHITextureDesc OccluderDesc{};
+			OccluderDesc.Width     = (std::max)(1u, ViewExtent.Width >> 1);
+			OccluderDesc.Height    = (std::max)(1u, ViewExtent.Height >> 1);
+			OccluderDesc.MipLevels = 1;
+			OccluderDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+			OccluderDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+			OccluderGraph = RDG.ImportExternalTexture("GPUDriven.Occluder", HzbOccluder, OccluderDesc,
+				ERHITextureState::Undefined);
+		}
+
 		const FTaskHandle CullTask = RDG.AddPass(KCullNames[ViewIndex],
-			[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups, ViewBlock, ViewIndex, Slot](
-				IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups, ViewBlock, ViewIndex, Slot,
+				OccluderGraph](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 			{
+				if (OccluderGraph.IsValid())
+				{
+					Pass.ReadTexture(OccluderGraph, ERHITextureState::ShaderRead);
+				}
 				Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 				Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
 				Pass.WriteBuffer(Commands, ERHIBufferState::StorageReadWrite);
 				Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
 
 				return [this, Scene, MeshRangesGraph, Count, Commands, CullPush,
-						   Groups, ViewBlock, ViewIndex, Slot](const FRDGPassContext& Context)
+						   Groups, ViewBlock, ViewIndex, Slot, OccluderGraph](const FRDGPassContext& Context)
 				{
 					IRHICommandList& List = Context.CommandList;
 					const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
@@ -2046,7 +2174,9 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 					List.BindComputePipeline(CullPipeline);
 					List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
-					List.BindSampledTexture(0, HzbOccluder.IsValid() ? HzbOccluder : HzbFallback, ERHISamplerType::NearestClamp);
+					List.BindSampledTexture(0, OccluderGraph.IsValid()
+							? Context.GetRHITexture(OccluderGraph) : HzbFallback,
+						ERHISamplerType::NearestClamp);
 					List.BindStorageBuffer(0, InstanceBuffer);
 					List.BindStorageBuffer(1, RangeBuffer);
 					List.BindStorageBuffer(2, CommandBuffer);
@@ -2133,6 +2263,94 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.EndRendering();
 				};
 			});
+		// ---- P3.2c: build THIS frame's pyramid into `ChainParity` (depth -> RGBA8 -> 4 levels) ----
+		if (ViewIndex == 0u && bChainReady && HzbChain[ChainParity][1].IsValid())
+		{
+			const std::uint32_t ExtentW = ViewExtent.Width;
+			const std::uint32_t ExtentH = ViewExtent.Height;
+			const FRDGTextureHandle Mirror0 = RDG.ImportExternalTexture("GPUDriven.DepthColor",
+				HzbChain[ChainParity][0], [&]
+				{
+					FRHITextureDesc D{};
+					D.Width     = ExtentW;
+					D.Height    = ExtentH;
+					D.MipLevels = 1;
+					D.Format    = ERHIFormat::R8G8B8A8_UNorm;
+					D.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+						| ERHITextureUsage::TransferSrc;
+					return D;
+				}(), ERHITextureState::Undefined);
+			if (Mirror0.IsValid())
+			{
+				HzbParityBuilt[ChainParity] = true;
+				const std::uint32_t Params[4] = { ExtentW, ExtentH, 0u, 0u };
+				(void)RDG.AddPass("GPUDriven.DepthToColor",
+					[this, Depth, Mirror0, Params, ExtentW, ExtentH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						Pass.ReadTexture(Depth, ERHITextureState::ShaderRead);
+						Pass.WriteTexture(Mirror0, ERHITextureState::StorageWrite);
+						return [this, Depth, Mirror0, Params, ExtentW, ExtentH](const FRDGPassContext& Context)
+						{
+							IRHICommandList& List = Context.CommandList;
+							if (!DepthToColorPipeline.IsValid())
+							{
+								return;
+							}
+							List.BindComputePipeline(DepthToColorPipeline);
+							List.BindSampledTexture(0, Context.GetRHITexture(Depth), ERHISamplerType::NearestClamp);
+							List.BindStorageTexture(0, Context.GetRHITexture(Mirror0));
+							List.PushComputeConstants(DepthToColorPipeline, 0, 16u, Params);
+							List.Dispatch((ExtentW + 7u) / 8u, (ExtentH + 7u) / 8u, 1u);
+						};
+					});
+
+				for (std::uint32_t Level = 1; Level < KHzbChainLevels; ++Level)
+				{
+					FRHITextureDesc LevelDesc{};
+					LevelDesc.Width     = (std::max)(1u, ExtentW >> Level);
+					LevelDesc.Height    = (std::max)(1u, ExtentH >> Level);
+					LevelDesc.MipLevels = 1;
+					LevelDesc.Format    = ERHIFormat::R8G8B8A8_UNorm;
+					LevelDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+						| ERHITextureUsage::TransferSrc;
+					const FRDGTextureHandle Destination = RDG.ImportExternalTexture("GPUDriven.HzbChain",
+						HzbChain[ChainParity][Level], LevelDesc, ERHITextureState::Undefined);
+					if (!Destination.IsValid())
+					{
+						break;
+					}
+					const FRDGTextureHandle Source = (Level == 1u)
+						? Mirror0 : RDG.ImportExternalTexture("GPUDriven.HzbChain",
+							HzbChain[ChainParity][Level - 1u], LevelDesc, ERHITextureState::Undefined);
+					const std::uint32_t LevelParams[4] = { LevelDesc.Width, LevelDesc.Height,
+						(Level == 1u) ? ExtentW : (std::max)(1u, ExtentW >> (Level - 1u)),
+						(Level == 1u) ? ExtentH : (std::max)(1u, ExtentH >> (Level - 1u)) };
+					if (!Source.IsValid())
+					{
+						break;
+					}
+					(void)RDG.AddPass("GPUDriven.HzbBuild",
+						[this, Source, Destination, LevelParams](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							Pass.ReadTexture(Source, ERHITextureState::StorageWrite);
+							Pass.WriteTexture(Destination, ERHITextureState::StorageWrite);
+							return [this, Source, Destination, LevelParams](const FRDGPassContext& Context)
+							{
+								IRHICommandList& List = Context.CommandList;
+								if (!HzbPipeline.IsValid())
+								{
+									return;
+								}
+								List.BindComputePipeline(HzbPipeline);
+								List.BindStorageTexture(0, Context.GetRHITexture(Source));
+								List.BindStorageTexture(1, Context.GetRHITexture(Destination));
+								List.PushComputeConstants(HzbPipeline, 0, 16u, LevelParams);
+								List.Dispatch((LevelParams[0] + 7u) / 8u, (LevelParams[1] + 7u) / 8u, 1u);
+							};
+						});
+				}
+			}
+		}
 	}
 
 	bPassesRecorded     = true;

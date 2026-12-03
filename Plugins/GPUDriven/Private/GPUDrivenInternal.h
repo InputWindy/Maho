@@ -503,6 +503,12 @@ public:
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
+	/// @brief Creates (or re-creates on an extent change) the double-buffered depth mirror + pyramid.
+	bool EnsureHzbChain(std::uint32_t Width, std::uint32_t Height);
+
+	/// @brief Creates the depth->RGBA8 and HZB compute pipelines (idempotent).
+	bool EnsureHzbPipelines();
+
 	// ---- IGPUDrivenHzbProbe --------------------------------------------------------------
 	/// @brief Builds the HZB chain from `Source` and reads every level back (blocking; debug only).
 	bool BuildAndRead(FRHITextureHandle Source, std::uint32_t SourceWidth,
@@ -709,6 +715,22 @@ private:
 	std::uint32_t                     HzbWidth      = 0;
 	std::uint32_t                     HzbHeight     = 0;
 	/// @brief The occluder texture the cull pass samples (level 0) and whether the test is armed.
+	/// @brief The depth mirror + pyramid, DOUBLE-buffered by FRAME PARITY (not by ring slot).
+	///
+	/// The frame slot cannot be used: with FramesInFlight == 1 every frame reuses slot 0, so "the previous
+	/// frame's pyramid" and "this frame's pyramid" would be the SAME texture -- the cull would sample it as a
+	/// sampled image while the build writes it as a storage image, and the RDG tracks those as two separate
+	/// state machines on two imports of one texture.
+	static constexpr std::uint32_t KHzbChainLevels = 4;
+	std::array<std::array<FRHITextureHandle, KHzbChainLevels>, 2> HzbChain{};
+	std::array<bool, 2>          HzbParityBuilt{};
+	std::uint32_t                HzbParity = 0;
+	std::uint32_t                HzbChainWidth  = 0;
+	std::uint32_t                HzbChainHeight = 0;
+
+	/// @brief A caller armed an explicit occluder; the auto-arm must not override it.
+	bool bOccluderExplicit = false;
+
 	FRHITextureHandle HzbOccluder{};
 	/// @brief A 1x1 all-far pyramid bound when the test is disarmed (the layout always declares the slot).
 	FRHITextureHandle HzbFallback{};
