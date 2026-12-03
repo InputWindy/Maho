@@ -21,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -372,6 +373,18 @@ private:
 	std::size_t             AllocatedElements = 0;
 };
 
+/// @brief One published view: its camera state plus the targets it draws into (owned strings).
+struct FGPUDrivenViewState
+{
+	FMat4  ViewProj;
+	FVec4  Planes[KGPUDrivenFrustumPlaneCount]{};
+	FVec3  LightDir{ 0.35f, 0.86f, 0.36f };
+	FVec3  CameraPos{};
+	std::string ColorTargetName;
+	std::string DepthTargetName;
+	bool        bActive = false;
+};
+
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 class FGPUDrivenModule;
@@ -434,11 +447,13 @@ public:
 	void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) override;
 	[[nodiscard]] std::size_t GetInstanceCount() const noexcept override;
 	void SetView(const FGPUDrivenViewDesc& View) override;
+	std::uint32_t SetViews(std::span<const FGPUDrivenViewDesc> Views) override;
+	[[nodiscard]] std::uint32_t GetViewCount() const noexcept override;
 	void SetRenderTargets(std::string_view ColorTargetName,
 		std::string_view DepthTargetName) override;
 
 	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
-	bool GetGpuVisibleCount(std::uint32_t& OutVisible) override;
+	bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) override;
 
 	// ── IGPUDrivenStageRegistry ───────────────────────────────────────────────────────────
 	[[nodiscard]] bool IsRegistryReady() const noexcept override;
@@ -553,22 +568,36 @@ private:
 	/// @brief This frame's scatter batch, packed on the CPU before the upload pass runs.
 	std::vector<FGPUDrivenScatterEntry> DeltaScratch;
 
+	/// @brief The entries actually uploaded this frame (this slot's own batch plus what it had missed).
+	std::vector<FGPUDrivenScatterEntry> ScatterUpload;
+
+	/// @brief The last few batches, so a slot that was not the most recent one can CATCH UP.
+	///
+	/// The GPU scene is per ring slot, but a delta is produced by the frame that emitted it. A slot used
+	/// again K frames later would otherwise hold a scene from K frames ago — the stale-scene bug this log
+	/// exists to prevent. Each entry is one frame's batch plus the global sequence it produced.
+	struct FScatterBatch
+	{
+		std::uint64_t                     Sequence = 0;
+		std::vector<FGPUDrivenScatterEntry> Entries;
+	};
+
+	std::deque<FScatterBatch> BatchLog;
+
+	/// @brief The global sequence the scene is at (bumped once per frame that produced a batch).
+	std::uint64_t SceneSequence = 0;
+
+	/// @brief Per slot: the sequence that slot's scene has already folded in (`0` = never filled).
+	std::array<std::uint64_t, KMaxSlots> SlotSequence{};
+
 	/// @brief Updates published by `UpdateInstances`, applied to the CPU mirror on the next frame.
 	std::vector<FGPUDrivenInstanceUpdate> PendingUpdates;
 
 	/// @brief `true` when the CPU mirror was replaced wholesale and every row must be scattered once.
 	bool bFullRebuildPending = false;
 
-	/// @brief Per-slot "this slot's scene buffer already holds the whole table" flag.
-	///
-	/// The scene is PER RING SLOT, so a wholesale `SetInstances` must reach every slot before that slot's
-	/// cull can be trusted: a frame that lands on a slot which never saw the full batch would cull an EMPTY
-	/// scene. This flag is what makes that impossible — a slot's first use after a rebuild forces a full
-	/// scatter for that slot only.
-	std::array<bool, KMaxSlots> bSceneSlotValid{};
-
-	/// @brief Per-slot `uint32` draw counter the cull pass `atomicAdd`s and the draw reads as a count.
-	std::array<FRHIBufferHandle, KMaxSlots> CountBuffers{};
+	/// @brief Per-slot, per-view `uint32` draw counter the cull pass `atomicAdd`s and the draw reads.
+	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> CountBuffers{};
 
 	/// @brief The mesh range table (32 B per entry), uploaded once per `RegisterMesh` batch.
 	FRHIBufferHandle MeshRangeBuffer{};
@@ -602,9 +631,8 @@ private:
 	/// @brief CPU mirror of the instance table (rebuilt by `SetInstances`).
 	std::vector<FGPUDrivenInstanceGpu> InstanceTable;
 
-	FGPUDrivenViewDesc  View{};
-	std::string         ColorTargetName;
-	std::string         DepthTargetName;
+	FGPUDrivenViewState Views[KGPUDrivenMaxViews]{};
+	std::uint32_t       ViewCount = 0;
 	FGPUDrivenFrameStats LastStats{};
 
 	/// @brief Frames / draws / culls routed through this plugin (diagnostics for the acceptance run).

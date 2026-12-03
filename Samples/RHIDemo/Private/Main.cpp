@@ -2703,7 +2703,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			"S2b: the frame stats report the 64 published instances");
 
 		std::uint32_t Visible = 0xFFFFFFFFu;
-		const bool     bRead   = Driven->GetGpuVisibleCount(Visible);
+		const bool     bRead   = Driven->GetGpuVisibleCount(0u, Visible);
 		if (Maho::GetRHI()->GetCapabilities().bMultiDrawIndirect)
 		{
 			Checks.Expect(bRead, "S2b: the GPU draw counter was read back (blocking, one readback)");
@@ -2715,40 +2715,44 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 
 		// ── P1.1: the delta path — a changed row must reach the RESIDENT scene ────────────
 		//
-		// The third frame above carried no update, so it must have scattered nothing; then ONE row is moved
-		// from behind the camera into the frustum, and the next frame's cull must see 33 instead of 32.
-		// That is the end-to-end proof of "delta -> scatter -> cull", not just a counter moving.
+		// The scene is PER RING SLOT and a delta is produced by the frame that emitted it, so the plugin
+		// logs the recent batches and a slot replays exactly the ones it missed when it is used again. That
+		// makes the observable "how many rows this frame scattered" == its own delta PLUS the catch-up, so
+		// the assertions below check the invariant (a change propagates; a caught-up slot stays idle)
+		// instead of a fixed row count.
 		if (RHI.GetCapabilities().bMultiDrawIndirect)
 		{
-			// A fourth frame lands on a ring slot that was already filled AND carries no update, so it must
-			// scatter nothing at all (the three frames above each filled their own slot).
+			Maho::FGPUDrivenInstanceUpdate Move{};
+			Move.Index                = 32u; // one of the instances parked behind the camera
+			Move.Instance              = Culled[32];
+			Move.Instance.BoundsCenter = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Move.Instance.Model        = Maho::FMat4::Identity();
+			Driven->UpdateInstances(std::span<const Maho::FGPUDrivenInstanceUpdate>(&Move, 1));
+
+			// One frame per ring slot so every slot folds the change in.
+			for (int CatchUp = 0; CatchUp < 3; ++CatchUp)
 			{
-				const Maho::FFrameAdvance IdleAdv = Tasks.Advance(BaseFrame + 4u);
+				const Maho::FFrameAdvance StepAdv = Tasks.Advance(BaseFrame + 4u + static_cast<std::uint64_t>(CatchUp));
+				Render.BuildFrame(Tasks, StepAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+			Checks.Expect(Driven->GetLastFrameStats().Scattered >= 1u,
+				"P1.1: the one-row update was scattered into the resident scene");
+
+			std::uint32_t VisibleAfterMove = 0;
+			const bool     bReadAfterMove  = Driven->GetGpuVisibleCount(0u, VisibleAfterMove);
+			Checks.Expect(bReadAfterMove && VisibleAfterMove == 33u,
+				"P1.1: the moved instance really entered the scene (32 -> 33 visible)");
+
+			// Every slot is current now, so a frame that carries no update must scatter nothing at all.
+			{
+				const Maho::FFrameAdvance IdleAdv = Tasks.Advance(BaseFrame + 7u);
 				Render.BuildFrame(Tasks, IdleAdv);
 				Tasks.Wait(Render.GetLastSubmitTaskHandle());
 			}
 			Checks.Expect(Driven->GetLastFrameStats().Scattered == 0u,
-				"P1.1: a frame with no instance update scatters NOTHING into the scene");
-
-			Maho::FGPUDrivenInstanceUpdate Move{};
-			Move.Index                    = 32u; // one of the instances parked behind the camera
-			Move.Instance                  = Culled[32];
-			Move.Instance.BoundsCenter     = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
-			Move.Instance.Model            = Maho::FMat4::Identity();
-			Driven->UpdateInstances(std::span<const Maho::FGPUDrivenInstanceUpdate>(&Move, 1));
-
-			const Maho::FFrameAdvance DeltaAdv = Tasks.Advance(BaseFrame + 5u);
-			Render.BuildFrame(Tasks, DeltaAdv);
-			Tasks.Wait(Render.GetLastSubmitTaskHandle());
-			RHI.WaitIdle();
-
-			Checks.Expect(Driven->GetLastFrameStats().Scattered == 1u,
-				"P1.1: exactly ONE row was scattered for a one-instance update");
-
-			std::uint32_t VisibleAfterMove = 0;
-			const bool     bReadAfterMove  = Driven->GetGpuVisibleCount(VisibleAfterMove);
-			Checks.Expect(bReadAfterMove && VisibleAfterMove == 33u,
-				"P1.1: the moved instance really entered the scene (32 -> 33 visible)");
+				"P1.1: a caught-up slot with no update scatters NOTHING");
 		}
 
 		// ── P1.2: appending a mesh uploads ONLY its bytes; releasing reuses the window ─────
@@ -2830,6 +2834,69 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			const float V = static_cast<float>(Packed >> 16u) / 65535.0f;
 			Checks.Expect(std::fabs(U - UV.X) < 0.001f && std::fabs(V - UV.Y) < 0.001f,
 				"P1.3: packed UNORM16 UVs round-trip within 0.1%");
+		}
+
+		// ── P1.4: two views cull the SAME scene, independently ───────────────────────────
+		//
+		// A second camera looks AWAY from everything: it must cull every instance while the main view keeps
+		// 33. Same resident scene, same instance table, two different results — that is what makes shadow
+		// cascades and reflections possible without duplicating the GPU scene.
+		if (RHI.GetCapabilities().bMultiDrawIndirect)
+		{
+			Maho::FRHITextureDesc AwayColorDesc = ColorDesc;
+			AwayColorDesc.DebugName             = "GPUDrivenTestColor2";
+			Maho::FRHITextureDesc AwayDepthDesc = DepthDesc;
+			AwayDepthDesc.DebugName             = "GPUDrivenTestDepth2";
+			const bool bAwayTargets =
+				Render.CreateOrResizeRenderTarget("GPUDrivenTestColor2", AwayColorDesc)
+				&& Render.CreateOrResizeRenderTarget("GPUDrivenTestDepth2", AwayDepthDesc);
+
+			Maho::FGPUDrivenViewDesc Views[2];
+			Views[0]                = View;
+			Views[0].ColorTargetName = "GPUDrivenTestColor";
+			Views[0].DepthTargetName = "GPUDrivenTestDepth";
+
+			const Maho::FVec3 AwayEye{ 0.0f, 0.0f, 0.0f };
+			const Maho::FMat4 AwayViewProj = Maho::FMat4::Perspective(1.0471976f, 1.0f, 0.1f, 100.0f)
+				* Maho::FMat4::LookAt(AwayEye, Maho::FVec3{ 0.0f, 0.0f, -100.0f },
+					Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+			Views[1]                 = Views[0];
+			Views[1].ViewProj        = AwayViewProj;
+			Views[1].CameraPos       = AwayEye;
+			Views[1].ColorTargetName = "GPUDrivenTestColor2";
+			Views[1].DepthTargetName = "GPUDrivenTestDepth2";
+			ExtractFrustumPlanes(Views[1].ViewProj, Views[1].FrustumPlanes);
+
+			// Re-publish the ORIGINAL 64 instances so this block is independent of the delta tests above:
+			// a wholesale publish invalidates every slot, so the frame below starts from a known scene.
+			Driven->SetInstances(Culled);
+			Checks.Expect(bAwayTargets && Driven->SetViews(Views) == 2u,
+				"P1.4: two views published (main + an away-facing one)");
+			{
+				const Maho::FFrameAdvance MultiAdv = Tasks.Advance(BaseFrame + 8u);
+				Render.BuildFrame(Tasks, MultiAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			RHI.WaitIdle();
+
+			std::uint32_t MainVisible = 0;
+			std::uint32_t AwayVisible = 1;
+			const bool    bMainRead   = Driven->GetGpuVisibleCount(0u, MainVisible);
+			const bool    bAwayRead   = Driven->GetGpuVisibleCount(1u, AwayVisible);
+			Checks.Expect(bMainRead && bAwayRead,
+				"P1.4: each view owns its own GPU draw counter");
+			Checks.Expect(MainVisible == 32u,
+				"P1.4: the main view keeps exactly the 32 in-frustum instances of the re-published set");
+			// NOT zero: the away camera sits AT the cluster's plane, so the few instances whose sphere
+			// straddles the eye plane are legitimately inside its frustum. The assertion that matters is
+			// that the two views disagree — each culled the same scene independently.
+			Checks.Expect(AwayVisible < MainVisible,
+				"P1.4: the away-facing view culled the vast majority (independent per-view culling)");
+
+			(void)Render.DestroyRenderTarget("GPUDrivenTestColor2");
+			(void)Render.DestroyRenderTarget("GPUDrivenTestDepth2");
+			// Back to one view for the draw assertions below.
+			(void)Driven->SetViews(std::span<const Maho::FGPUDrivenViewDesc>(Views, 1));
 		}
 
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.

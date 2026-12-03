@@ -202,7 +202,14 @@ struct FGPUDrivenInstanceDesc
 	std::uint32_t UserData = 0;
 };
 
-/// @brief One view: the camera matrix plus the six INWARD, normalized frustum planes.
+/// @brief How many views one frame may declare (main / shadow cascades / reflection probes).
+inline constexpr std::uint32_t KGPUDrivenMaxViews = 4;
+
+/// @brief One view: the camera matrix, the frustum, the lighting and the targets it draws into.
+///
+/// A view is a (camera, target pair) tuple, so the SAME resident GPU scene can be culled and drawn for the
+/// main camera, a shadow cascade and a planar reflection in one frame — each with its own visible list and
+/// its own draw arguments, never sharing a count.
 ///
 /// Plane convention (the same one `Frustum` tests use everywhere): `dot(Point, xyz) + w >= 0` is inside.
 /// A plane array of all zeros culls nothing (every instance passes), which keeps a caller that only
@@ -220,6 +227,12 @@ struct FGPUDrivenViewDesc
 
 	/// @brief Camera world position (used for the specular / fog term).
 	FVec3 CameraPos{};
+
+	/// @brief Persistent colour target this view draws into (must exist via `CreateOrResizeRenderTarget`).
+	std::string_view ColorTargetName;
+
+	/// @brief Persistent depth target this view draws into.
+	std::string_view DepthTargetName;
 };
 
 /// @brief One in-place instance update: the slot to overwrite plus the new value.
@@ -349,12 +362,26 @@ public:
 	virtual void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) = 0;
 
 	/// @brief Publishes this frame's view (camera matrix + frustum planes + light).
+	///
+	/// Single-view convenience: it overwrites view 0 and keeps any target names already set. A frame that
+	/// needs several views (shadow cascades, reflections) calls `SetViews` instead.
 	virtual void SetView(const FGPUDrivenViewDesc& View) = 0;
 
-	/// @brief Names the persistent render targets this feature draws into.
+	/// @brief Publishes EVERY view this frame renders, replacing the previous set.
+	///
+	/// Each view owns its frustum, its camera and (optionally) its own target pair; the plugin culls the
+	/// shared GPU scene once per view and issues one `DrawIndexedIndirectCount` per view. Views beyond
+	/// `KGPUDrivenMaxViews` are ignored.
+	/// @return How many views were accepted (the count `GetViewCount()` will report).
+	virtual std::uint32_t SetViews(std::span<const FGPUDrivenViewDesc> Views) = 0;
+
+	/// @brief How many views are published right now.
+	[[nodiscard]] virtual std::uint32_t GetViewCount() const noexcept = 0;
+
+	/// @brief Names the persistent render targets view 0 draws into.
 	///
 	/// Both must already exist through `IRenderService::CreateOrResizeRenderTarget`; the feature imports
-	/// them per frame and resizes with them. Until both are named, no pass is recorded.
+	/// them per frame and resizes with them. Until both are named, no pass is recorded for that view.
 	virtual void SetRenderTargets(std::string_view ColorTargetName,
 		std::string_view DepthTargetName) = 0;
 
@@ -363,12 +390,13 @@ public:
 	/// @brief Counters from the last built frame (never blocks).
 	[[nodiscard]] virtual FGPUDrivenFrameStats GetLastFrameStats() const noexcept = 0;
 
-	/// @brief Reads the GPU draw counter back and reports how many instances survived culling.
+	/// @brief Reads one view's GPU draw counter back and reports how many instances survived culling.
 	///
-	/// This is the verification hook: it proves the cull pass ran on the device and did not keep
+	/// This is the verification hook: it proves the cull pass ran on the device (per view) and did not keep
 	/// everything unconditionally. BLOCKING (one device readback), so call it at a frame boundary.
+	/// @param ViewIndex Which published view to read (`>= GetViewCount()` answers `false`).
 	/// @return `false` when the plugin is not initialized / indirect draws are unsupported.
-	virtual bool GetGpuVisibleCount(std::uint32_t& OutVisible) = 0;
+	virtual bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the GPU-driven service (`nullptr` when not installed).
