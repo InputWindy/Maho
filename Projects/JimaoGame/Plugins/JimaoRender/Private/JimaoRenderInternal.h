@@ -222,6 +222,7 @@ inline constexpr std::uint32_t Unlit     = 1u << 2; ///< pure emission (picket l
 enum class EPipelineType : std::uint8_t
 {
 	Shadow = 0,
+	ShadowVertex,
 	Opaque,
 	Ground,
 	Sky,

@@ -1598,6 +1598,48 @@ void main()
 }
 )GLSL";
 
+
+// ==============================================================================================
+// The SHADOW vertex stage
+// ==============================================================================================
+//
+// The depth-only sun pass needs its OWN projection: it renders into the light's orthographic
+// frustum while everything else renders into the camera. Sharing `KSceneVertex` meant the "shadow
+// map" was really a depth image of the CAMERA, so every light-space lookup compared against
+// nonsense and no surface was ever shadowed.
+inline constexpr const char* KShadowVertex = R"GLSL(
+layout(location = 0) in vec3 InPosition;
+layout(location = 1) in vec3 InNormal;
+layout(location = 2) in vec2 InUV;
+layout(location = 3) in vec4 InTangent;
+layout(location = 5) in vec4 InColor;
+layout(location = 6) in uvec4 InBoneIndices;
+layout(location = 7) in vec4 InBoneWeights;
+
+void main()
+{
+    vec3 localPos = InPosition;
+    if ((uPush.ObjectParams.z & 1u) != 0u)
+    {
+        uint base = uPush.ObjectParams.y;
+        mat4 skin = mat4(0.0);
+        for (int i = 0; i < 4; ++i)
+        {
+            float w = InBoneWeights[i];
+            if (w <= 0.0)
+            {
+                continue;
+            }
+            uint idx = min(InBoneIndices[i], 1023u);
+            skin += uSkinBlock.SkinMatrices[base + idx] * w;
+        }
+        localPos = (skin * vec4(localPos, 1.0)).xyz;
+    }
+    vec4 world = uPush.Model * vec4(localPos, 1.0);
+    gl_Position = uScene.ShadowMatrix * world;
+}
+)GLSL";
+
 // ==============================================================================================
 // 8) The 2D vector HUD
 // ==============================================================================================

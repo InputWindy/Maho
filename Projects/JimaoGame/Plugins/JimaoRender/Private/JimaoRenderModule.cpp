@@ -926,6 +926,18 @@ bool FJimaoRenderModule::CreatePipelines()
 	}
 	const std::vector<std::uint32_t>& SceneVertexSpirv = Spirv[static_cast<std::size_t>(EPipelineType::Shadow)];
 
+	// The depth-only sun pass gets its own vertex stage: same skinning, LIGHT projection.
+	{
+		const std::vector<std::string_view> Parts = Assembled(
+			{ KSceneBlockGlsl, KSkinBlockGlsl, KScenePushGlsl, KShadowVertex });
+		if (!Compile(Parts, EShaderStageType::Vertex, EPipelineType::ShadowVertex))
+		{
+			return false;
+		}
+	}
+	const std::vector<std::uint32_t>& ShadowVertexSpirv =
+		Spirv[static_cast<std::size_t>(EPipelineType::ShadowVertex)];
+
 	const std::vector<std::uint32_t> EnvlessFragment = [&]()
 	{
 		// The scene fragment needs the material table, the sky palette is unused here.
@@ -1089,7 +1101,7 @@ bool FJimaoRenderModule::CreatePipelines()
 	// The shadow map is DEPTH-ONLY: no colour format, no fragment stage at all.
 	{
 		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexSpirv               = std::span<const std::uint32_t>(SceneVertexWords);
+		Desc.VertexSpirv               = std::span<const std::uint32_t>(ShadowVertexSpirv);
 		Desc.VertexBindings            = SceneLayout.Bindings;
 		Desc.VertexAttributes          = SceneLayout.Attributes;
 		Desc.ColorFormat               = ERHIFormat::Unknown;
