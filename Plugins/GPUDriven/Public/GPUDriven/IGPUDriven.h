@@ -118,6 +118,21 @@ struct FGPUDrivenViewDesc
 	FVec3 CameraPos{};
 };
 
+/// @brief One in-place instance update: the slot to overwrite plus the new value.
+///
+/// The delta form of `SetInstances`. A world that moves a handful of objects per frame must not re-upload a
+/// 100k-entry table: it publishes only the entries that actually changed, and the plugin scatters them into
+/// the resident GPU scene. `Index` is the position in the table published by `SetInstances` (or by an
+/// earlier update), so the caller owns that mapping.
+struct FGPUDrivenInstanceUpdate
+{
+	/// @brief Target row in the GPU scene (`>= InstanceCount` is ignored, never clamped onto another row).
+	std::uint32_t Index = 0;
+
+	/// @brief The new value for that row.
+	FGPUDrivenInstanceDesc Instance{};
+};
+
 /// @brief What the GPU actually did last frame (the observable that proves culling ran).
 struct FGPUDrivenFrameStats
 {
@@ -132,6 +147,12 @@ struct FGPUDrivenFrameStats
 
 	/// @brief Instances the cull pass kept (`0` until `GetGpuVisibleCount` read the counter back).
 	std::uint32_t Visible = 0;
+
+	/// @brief How many rows the GPU scene had scattered into it last frame (`0` when nothing changed).
+	///
+	/// The observable behind the "delta, not full re-upload" claim: a steady-state frame that only moves ten
+	/// objects must report `10`, and a frame with no change must report `0` (and record no scatter pass).
+	std::uint32_t Scattered = 0;
 };
 
 /// @brief The GPU-driven geometry mechanism (implemented by the anonymous `GPUDriven.dll` plugin).
@@ -196,6 +217,18 @@ public:
 
 	/// @brief How many instances are published (the count `SetInstances` truncated to the cap).
 	[[nodiscard]] virtual std::size_t GetInstanceCount() const noexcept = 0;
+
+	/// @brief Overwrites specific rows of the GPU scene, re-uploading ONLY those rows.
+	///
+	/// This is the steady-state path: a moving object publishes one update, the plugin writes one 128 B
+	/// scatter record and lets a compute pass fold it into the resident scene. Batching many updates in one
+	/// call is the intended usage (one dispatch for the whole batch), and an empty span is a no-op that
+	/// records nothing at all.
+	///
+	/// @note The CPU mirror is updated too, so a later `GetLastFrameStats()` / re-publish sees the same data.
+	///       An `Index` beyond the published count is SKIPPED (never folded onto row 0), which keeps a stale
+	///       index from silently teleporting an unrelated object.
+	virtual void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) = 0;
 
 	/// @brief Publishes this frame's view (camera matrix + frustum planes + light).
 	virtual void SetView(const FGPUDrivenViewDesc& View) = 0;

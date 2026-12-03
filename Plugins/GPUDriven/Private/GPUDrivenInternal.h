@@ -208,6 +208,41 @@ struct FGPUDrivenHookTable
 	}
 };
 
+/// @brief One scatter record: the target row plus the full instance value (std430, 128 B).
+///
+/// 128 B is the whole point of the layout: every member is 16-byte aligned, so a `memcpy` of the CPU array
+/// is already a legal std430 buffer. The row index rides in the FIRST vec4 so the GPU never needs a parallel
+/// index array.
+struct FGPUDrivenScatterEntry
+{
+	/// @brief `x` = target row, `yzw` = reserved (keeps the struct 16-byte aligned).
+	std::uint32_t Index   = 0;
+	std::uint32_t Reserved0 = 0;
+	std::uint32_t Reserved1 = 0;
+	std::uint32_t Reserved2 = 0;
+
+	FMat4         Model;
+	FVec4         Tint{ 1.0f, 1.0f, 1.0f, 1.0f };
+	FVec4         Bounds;
+	std::uint32_t MeshRange = KGPUDrivenInvalidMeshId;
+	std::uint32_t UserData  = 0;
+	std::uint32_t Reserved3 = 0;
+	std::uint32_t Reserved4 = 0;
+};
+
+inline constexpr std::uint32_t KScatterEntryBytes = 128;
+static_assert(sizeof(FGPUDrivenScatterEntry) == KScatterEntryBytes,
+	"FGPUDrivenScatterEntry must stay exactly 128 B (uvec4 + mat4 + vec4 x2 + uvec4)");
+static_assert(std::is_trivially_copyable_v<FGPUDrivenScatterEntry>,
+	"the scatter batch is one memcpy into a persistently mapped buffer");
+
+/// @brief Push block of the scatter kernel: `x` = entry count, `y` = scene capacity.
+struct FGPUDrivenScatterPush
+{
+	FVec4 Params;
+};
+static_assert(sizeof(FGPUDrivenScatterPush) == 16, "the scatter push block is one vec4");
+
 // ── The module ───────────────────────────────────────────────────────────────────────────────
 
 class FGPUDrivenModule;
@@ -265,6 +300,7 @@ public:
 	[[nodiscard]] std::size_t GetPoolVertexCount() const noexcept override;
 
 	void SetInstances(std::span<const FGPUDrivenInstanceDesc> Instances) override;
+	void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) override;
 	[[nodiscard]] std::size_t GetInstanceCount() const noexcept override;
 	void SetView(const FGPUDrivenViewDesc& View) override;
 	void SetRenderTargets(std::string_view ColorTargetName,
@@ -298,6 +334,14 @@ private:
 
 	/// @brief Creates one instance buffer per ring slot (`Storage | TransferDst`).
 	bool CreateSlotBuffers(std::size_t SlotCount);
+
+	/// @brief Converts one descriptor to the GPU mirror (`MeshId` folded to a range index or the sentinel).
+	[[nodiscard]] FGPUDrivenInstanceGpu MakeInstanceGpu(const FGPUDrivenInstanceDesc& Source) const noexcept;
+
+	/// @brief Packs this frame's scatter batch from the full-rebuild flag / pending updates.
+	/// @param bForceFull Scatter the WHOLE table even when only deltas are pending (a slot whose scene was
+	///                   never filled, or a just-published table).
+	void BuildScatterBatch(bool bForceFull);
 
 	void ReleaseSlotBuffers();
 
@@ -345,7 +389,35 @@ private:
 
 	// ── The GPU scene ────────────────────────────────────────────────────────────────────
 	static constexpr std::size_t KMaxSlots = 16;
-	std::array<FRHIBufferHandle, KMaxSlots> InstanceBuffers{};
+
+	/// @brief The RESIDENT scene the cull pass reads (`GpuOnly`, `Storage|TransferDst`).
+	///
+	/// It is no longer rebuilt from the CPU every frame: `DeltaBuffers` + `GPUDriven.Scatter` fold changed
+	/// rows into it, so a steady-state frame touches only the rows that moved.
+	std::array<FRHIBufferHandle, KMaxSlots> SceneBuffers{};
+
+	/// @brief Per-slot scatter input (`CpuToGpu`, mapped): `KScatterEntryBytes` records, `x` = target row.
+	std::array<FRHIBufferHandle, KMaxSlots> DeltaBuffers{};
+
+	/// @brief Bytes allocated per `DeltaBuffers` entry (`0` until the first scatter).
+	std::uint64_t DeltaCapacityBytes = 0;
+
+	/// @brief This frame's scatter batch, packed on the CPU before the upload pass runs.
+	std::vector<FGPUDrivenScatterEntry> DeltaScratch;
+
+	/// @brief Updates published by `UpdateInstances`, applied to the CPU mirror on the next frame.
+	std::vector<FGPUDrivenInstanceUpdate> PendingUpdates;
+
+	/// @brief `true` when the CPU mirror was replaced wholesale and every row must be scattered once.
+	bool bFullRebuildPending = false;
+
+	/// @brief Per-slot "this slot's scene buffer already holds the whole table" flag.
+	///
+	/// The scene is PER RING SLOT, so a wholesale `SetInstances` must reach every slot before that slot's
+	/// cull can be trusted: a frame that lands on a slot which never saw the full batch would cull an EMPTY
+	/// scene. This flag is what makes that impossible — a slot's first use after a rebuild forces a full
+	/// scatter for that slot only.
+	std::array<bool, KMaxSlots> bSceneSlotValid{};
 
 	/// @brief Per-slot `uint32` draw counter the cull pass `atomicAdd`s and the draw reads as a count.
 	std::array<FRHIBufferHandle, KMaxSlots> CountBuffers{};
@@ -361,8 +433,10 @@ private:
 
 	// ── Pipelines / shader blobs ─────────────────────────────────────────────────────────
 	FRHIComputePipelineHandle CullPipeline{};
+	FRHIComputePipelineHandle ScatterPipeline{};
 	FRHIPipelineHandle        DrawPipeline{};
 	std::vector<std::uint32_t> CullSpirv;
+	std::vector<std::uint32_t> ScatterSpirv;
 	std::vector<std::uint32_t> VertexSpirv;
 	std::vector<std::uint32_t> FragmentSpirv;
 	bool                       bPipelinesReady = false;

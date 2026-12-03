@@ -2713,6 +2713,44 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				"S2b: the cull really DISCARDED the 32 behind the camera (never a full pass-through)");
 		}
 
+		// ── P1.1: the delta path — a changed row must reach the RESIDENT scene ────────────
+		//
+		// The third frame above carried no update, so it must have scattered nothing; then ONE row is moved
+		// from behind the camera into the frustum, and the next frame's cull must see 33 instead of 32.
+		// That is the end-to-end proof of "delta -> scatter -> cull", not just a counter moving.
+		if (RHI.GetCapabilities().bMultiDrawIndirect)
+		{
+			// A fourth frame lands on a ring slot that was already filled AND carries no update, so it must
+			// scatter nothing at all (the three frames above each filled their own slot).
+			{
+				const Maho::FFrameAdvance IdleAdv = Tasks.Advance(BaseFrame + 4u);
+				Render.BuildFrame(Tasks, IdleAdv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			}
+			Checks.Expect(Driven->GetLastFrameStats().Scattered == 0u,
+				"P1.1: a frame with no instance update scatters NOTHING into the scene");
+
+			Maho::FGPUDrivenInstanceUpdate Move{};
+			Move.Index                    = 32u; // one of the instances parked behind the camera
+			Move.Instance                  = Culled[32];
+			Move.Instance.BoundsCenter     = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Move.Instance.Model            = Maho::FMat4::Identity();
+			Driven->UpdateInstances(std::span<const Maho::FGPUDrivenInstanceUpdate>(&Move, 1));
+
+			const Maho::FFrameAdvance DeltaAdv = Tasks.Advance(BaseFrame + 5u);
+			Render.BuildFrame(Tasks, DeltaAdv);
+			Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			RHI.WaitIdle();
+
+			Checks.Expect(Driven->GetLastFrameStats().Scattered == 1u,
+				"P1.1: exactly ONE row was scattered for a one-instance update");
+
+			std::uint32_t VisibleAfterMove = 0;
+			const bool     bReadAfterMove  = Driven->GetGpuVisibleCount(VisibleAfterMove);
+			Checks.Expect(bReadAfterMove && VisibleAfterMove == 33u,
+				"P1.1: the moved instance really entered the scene (32 -> 33 visible)");
+		}
+
 		// The draw itself: the colour target must hold the cube pixels, not the clear colour.
 		//
 		// GATED ON THE DEVICE, because on Vulkan 1.1 `DrawIndexedIndirectCount` is a documented no-op in

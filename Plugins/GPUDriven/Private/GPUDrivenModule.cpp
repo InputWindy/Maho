@@ -286,24 +286,40 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 
 	for (std::size_t Slot = 0; Slot < InSlotCount && Slot < KMaxSlots; ++Slot)
 	{
-		if (!InstanceBuffers[Slot].IsValid())
+		if (!SceneBuffers[Slot].IsValid())
 		{
+			// The RESIDENT scene the cull pass reads. `GpuOnly`: it survives a level load and is only
+			// touched by the scatter kernel, never mapped by the CPU (that is the whole point of P1.1).
 			FRHIBufferDesc Desc{};
 			Desc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
 			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
-			// PERSISTENTLY MAPPED, not `GpuOnly`: the instance table is rewritten every frame, and a
-			// `GpuOnly` write goes through staging + a fence wait (a full device round trip per frame).
-			// The ring-slot model already guarantees this slot's previous frame is fenced, so a mapped
-			// `memcpy` here is both safe and stall-free — the G1 ("steady state never synchronizes") gate.
-			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
-			Desc.DebugName = "GPUDriven.Instances";
-			InstanceBuffers[Slot] = RHI->CreateBuffer(Desc);
-			if (!InstanceBuffers[Slot].IsValid())
+			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+			Desc.DebugName = "GPUDriven.Scene";
+			SceneBuffers[Slot] = RHI->CreateBuffer(Desc);
+			if (!SceneBuffers[Slot].IsValid())
 			{
-				MAHO_LOG_ERROR("GPUDriven", "instance buffer creation failed (slot={})", Slot);
+				MAHO_LOG_ERROR("GPUDriven", "scene buffer creation failed (slot={})", Slot);
 				ReleaseSlotBuffers();
 				return false;
 			}
+		}
+		if (!DeltaBuffers[Slot].IsValid())
+		{
+			// The scatter input, PERSISTENTLY MAPPED: writing this frame's changed rows is a plain memcpy,
+			// so a steady-state frame performs no blocking (staged) upload at all — the G1 gate.
+			FRHIBufferDesc Desc{};
+			Desc.SizeBytes = static_cast<std::uint64_t>(KScatterEntryBytes) * MaxInstances;
+			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
+			Desc.DebugName = "GPUDriven.ScatterDelta";
+			DeltaBuffers[Slot] = RHI->CreateBuffer(Desc);
+			if (!DeltaBuffers[Slot].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "scatter delta buffer creation failed (slot={})", Slot);
+				ReleaseSlotBuffers();
+				return false;
+			}
+			DeltaCapacityBytes = Desc.SizeBytes;
 		}
 		if (!CountBuffers[Slot].IsValid())
 		{
@@ -330,7 +346,15 @@ bool FGPUDrivenModule::CreateSlotBuffers(std::size_t InSlotCount)
 
 void FGPUDrivenModule::ReleaseSlotBuffers()
 {
-	for (FRHIBufferHandle& Buffer : InstanceBuffers)
+	for (FRHIBufferHandle& Buffer : SceneBuffers)
+	{
+		if (Buffer.IsValid() && RHI != nullptr)
+		{
+			RHI->DestroyBuffer(Buffer);
+		}
+		Buffer = {};
+	}
+	for (FRHIBufferHandle& Buffer : DeltaBuffers)
 	{
 		if (Buffer.IsValid() && RHI != nullptr)
 		{
@@ -358,7 +382,15 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 		}
 		*Buffer = {};
 	}
-	for (FRHIBufferHandle& Buffer : InstanceBuffers)
+	for (FRHIBufferHandle& Buffer : SceneBuffers)
+	{
+		if (Buffer.IsValid())
+		{
+			InRHI.DestroyBuffer(Buffer);
+		}
+		Buffer = {};
+	}
+	for (FRHIBufferHandle& Buffer : DeltaBuffers)
 	{
 		if (Buffer.IsValid())
 		{
@@ -604,9 +636,24 @@ std::size_t FGPUDrivenModule::GetPoolVertexCount() const noexcept
 // The GPU scene
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
+FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
+	const FGPUDrivenInstanceDesc& Source) const noexcept
+{
+	FGPUDrivenInstanceGpu Target{};
+	Target.Model  = Source.Model;
+	Target.Tint   = Source.Tint;
+	Target.Bounds = FVec4{ Source.BoundsCenter.X, Source.BoundsCenter.Y, Source.BoundsCenter.Z,
+		Source.BoundsRadius };
+	Target.MeshRange = (Source.MeshId < Ranges.size()) ? Source.MeshId : KGPUDrivenInvalidMeshId;
+	Target.UserData  = Source.UserData;
+	return Target;
+}
+
 void FGPUDrivenModule::SetInstances(std::span<const FGPUDrivenInstanceDesc> InInstances)
 {
 	InstanceTable.clear();
+	PendingUpdates.clear();
+	bFullRebuildPending = false;
 	if (!bResourcesReady || InInstances.empty())
 	{
 		LastStats.Instances = 0;
@@ -617,17 +664,79 @@ void FGPUDrivenModule::SetInstances(std::span<const FGPUDrivenInstanceDesc> InIn
 	InstanceTable.reserve(Count);
 	for (std::size_t Index = 0; Index < Count; ++Index)
 	{
-		const FGPUDrivenInstanceDesc& Source = InInstances[Index];
-		FGPUDrivenInstanceGpu Target{};
-		Target.Model    = Source.Model;
-		Target.Tint     = Source.Tint;
-		Target.Bounds   = FVec4{ Source.BoundsCenter.X, Source.BoundsCenter.Y, Source.BoundsCenter.Z,
-			  Source.BoundsRadius };
-		Target.MeshRange = (Source.MeshId < Ranges.size()) ? Source.MeshId : KGPUDrivenInvalidMeshId;
-		Target.UserData  = Source.UserData;
-		InstanceTable.push_back(Target);
+		InstanceTable.push_back(MakeInstanceGpu(InInstances[Index]));
+	}
+	// A wholesale replacement invalidates every row, so the next frame scatters the whole table ONCE. This
+	// is the level-load / scene-switch path, not the steady-state one — that is `UpdateInstances`.
+	bFullRebuildPending = true;
+	// The scene lives per ring slot: every slot must be re-filled before its cull result is trustworthy.
+	bSceneSlotValid.fill(false);
+	LastStats.Instances = static_cast<std::uint32_t>(InstanceTable.size());
+}
+
+void FGPUDrivenModule::UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> InUpdates)
+{
+	if (!bResourcesReady || InUpdates.empty() || InstanceTable.empty())
+	{
+		return;
+	}
+	for (const FGPUDrivenInstanceUpdate& Update : InUpdates)
+	{
+		if (Update.Index >= InstanceTable.size())
+		{
+			continue; // a stale row is dropped, never folded onto another object
+		}
+		InstanceTable[Update.Index] = MakeInstanceGpu(Update.Instance);
+		PendingUpdates.push_back(Update);
 	}
 	LastStats.Instances = static_cast<std::uint32_t>(InstanceTable.size());
+}
+
+void FGPUDrivenModule::BuildScatterBatch(bool bForceFull)
+{
+	DeltaScratch.clear();
+	if (!bResourcesReady || InstanceTable.empty())
+	{
+		return;
+	}
+
+	const auto Pack = [this](std::uint32_t Row)
+	{
+		const FGPUDrivenInstanceGpu& Source = InstanceTable[Row];
+		FGPUDrivenScatterEntry Entry{};
+		Entry.Index     = Row;
+		Entry.Model     = Source.Model;
+		Entry.Tint      = Source.Tint;
+		Entry.Bounds    = Source.Bounds;
+		Entry.MeshRange = Source.MeshRange;
+		Entry.UserData  = Source.UserData;
+		DeltaScratch.push_back(Entry);
+	};
+
+	if (bForceFull || bFullRebuildPending)
+	{
+		// Every row once, in row order: a level load / a slot that has never been filled.
+		DeltaScratch.reserve(InstanceTable.size());
+		for (std::size_t Row = 0; Row < InstanceTable.size(); ++Row)
+		{
+			Pack(static_cast<std::uint32_t>(Row));
+		}
+		bFullRebuildPending = false;
+		PendingUpdates.clear();
+		return;
+	}
+
+	// Steady state: ONE record per row that actually moved. A frame with no updates produces an EMPTY batch,
+	// which records no scatter pass at all.
+	DeltaScratch.reserve(PendingUpdates.size());
+	for (const FGPUDrivenInstanceUpdate& Update : PendingUpdates)
+	{
+		if (Update.Index < InstanceTable.size())
+		{
+			Pack(Update.Index);
+		}
+	}
+	PendingUpdates.clear();
 }
 
 std::size_t FGPUDrivenModule::GetInstanceCount() const noexcept
@@ -728,9 +837,28 @@ bool FGPUDrivenModule::CreatePipelines()
 		return false;
 	}
 
+	// The scatter kernel that folds this frame's changed rows into the resident scene (P1.1).
+	if (!Render->CompileGlslStageToSpirv(Detail::KScatterShader, EShaderStageType::Compute, ScatterSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the scatter compute stage failed to compile");
+		return false;
+	}
+	FRHIComputePipelineDesc ScatterDesc{};
+	ScatterDesc.ComputeSpirv              = ScatterSpirv;
+	ScatterDesc.PushConstantBytes         = static_cast<std::uint32_t>(sizeof(FGPUDrivenScatterPush));
+	ScatterDesc.StorageBufferBindingCount = 2; // binding 12 = delta, 13 = scene
+	ScatterDesc.DebugName                 = "GPUDriven.Scatter";
+	ScatterPipeline = Render->GetOrCreateComputePipeline(ScatterDesc);
+	if (!ScatterPipeline.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the scatter compute pipeline could not be created");
+		return false;
+	}
+
 	bPipelinesReady = true;
-	MAHO_LOG_INFO("GPUDriven", "cull kernel + draw stages compiled ({} / {} SPIR-V words)", CullSpirv.size(),
-		VertexSpirv.size() + FragmentSpirv.size());
+	MAHO_LOG_INFO("GPUDriven",
+		"cull + scatter kernels + draw stages compiled ({} / {} / {} SPIR-V words)", CullSpirv.size(),
+		ScatterSpirv.size(), VertexSpirv.size() + FragmentSpirv.size());
 	return true;
 }
 
@@ -797,13 +925,15 @@ void FGPUDrivenModule::ReleasePipelineResources()
 	{
 		RHI->DestroyBuffer(MeshRangeBuffer);
 	}
-	CullPipeline    = {};
-	DrawPipeline    = {};
-	MeshRangeBuffer = {};
-	bPipelinesReady = false;
-	DrawColorFormat = ERHIFormat::Unknown;
-	DrawDepthFormat = ERHIFormat::Unknown;
+	CullPipeline     = {};
+	ScatterPipeline  = {};
+	DrawPipeline     = {};
+	MeshRangeBuffer  = {};
+	bPipelinesReady  = false;
+	DrawColorFormat  = ERHIFormat::Unknown;
+	DrawDepthFormat  = ERHIFormat::Unknown;
 	CullSpirv.clear();
+	ScatterSpirv.clear();
 	VertexSpirv.clear();
 	FragmentSpirv.clear();
 }
@@ -978,13 +1108,31 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		return;
 	}
 
-	// ── The three resources this frame touches ────────────────────────────────────────────
-	FRHIBufferDesc InstanceDesc{};
-	InstanceDesc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
-	InstanceDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
-	InstanceDesc.DebugName = "GPUDriven.Instances";
-	const FRDGBufferHandle Instances = RDG.ImportExternalBuffer("GPUDriven.Instances",
-		InstanceBuffers[Slot], InstanceDesc, ERHIBufferState::StorageReadWrite);
+	// This frame's batch: changed rows only (empty on a frame where nothing moved). A wholesale
+	// `SetInstances` sets the rebuild flag, so the batch is the whole table exactly once — and a slot whose
+	// scene was never filled forces it too, because the scene is PER RING SLOT.
+	const bool bForceFull = !bSceneSlotValid[Slot];
+	BuildScatterBatch(bForceFull);
+	const std::size_t ScatterCount = DeltaScratch.size();
+	if (ScatterCount > 0)
+	{
+		bSceneSlotValid[Slot] = true;
+	}
+
+	// ── The resources this frame touches ──────────────────────────────────────────────────
+	FRHIBufferDesc SceneDesc{};
+	SceneDesc.SizeBytes = static_cast<std::uint64_t>(KInstanceBytes) * MaxInstances;
+	SceneDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+	SceneDesc.DebugName = "GPUDriven.Scene";
+	const FRDGBufferHandle Scene = RDG.ImportExternalBuffer("GPUDriven.Scene", SceneBuffers[Slot],
+		SceneDesc, ERHIBufferState::StorageReadWrite);
+
+	FRHIBufferDesc DeltaDesc{};
+	DeltaDesc.SizeBytes = DeltaCapacityBytes;
+	DeltaDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+	DeltaDesc.DebugName = "GPUDriven.ScatterDelta";
+	const FRDGBufferHandle Delta = RDG.ImportExternalBuffer("GPUDriven.ScatterDelta",
+		DeltaBuffers[Slot], DeltaDesc, ERHIBufferState::StorageReadWrite);
 
 	FRHIBufferDesc RangeDesc{};
 	RangeDesc.SizeBytes = MeshRangeCapacityBytes;
@@ -1008,30 +1156,69 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	CommandDesc.DebugName = "GPUDriven.Commands";
 	const FRDGBufferHandle Commands = RDG.CreateTransientBuffer(CommandDesc);
 
-	if (!Instances.IsValid() || !MeshRangesGraph.IsValid() || !Count.IsValid() || !Commands.IsValid())
+	if (!Scene.IsValid() || !Delta.IsValid() || !MeshRangesGraph.IsValid() || !Count.IsValid()
+		|| !Commands.IsValid())
 	{
 		return;
 	}
 
-	// ── Pass 1: upload this slot's instance table (the ONLY place the frame uploads) ───────
-	const FTaskHandle UploadTask = RDG.AddPass("GPUDriven.Upload",
-		[this, Instances](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-		{
-			Pass.WriteBuffer(Instances, ERHIBufferState::StorageReadWrite);
-			return [this, Instances](const FRDGPassContext& Context)
+	// ── Pass 1: push this frame's scatter batch into the mapped delta buffer ──────────────
+	//
+	// A `CpuToGpu` write is a memcpy, so this pass performs NO device round trip even on a frame that moved
+	// 100k rows — the G1 gate. A frame with an empty batch records no pass at all.
+	FTaskHandle ScatterInputTask{};
+	if (ScatterCount > 0)
+	{
+		ScatterInputTask = RDG.AddPass("GPUDriven.Upload",
+			[this, Delta, ScatterCount](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 			{
-				const FRHIBufferHandle Buffer = Context.GetRHIBuffer(Instances);
-				if (!Buffer.IsValid() || RHI == nullptr || InstanceTable.empty())
+				Pass.WriteBuffer(Delta, ERHIBufferState::StorageReadWrite);
+				return [this, Delta, ScatterCount](const FRDGPassContext& Context)
 				{
-					return;
-				}
-				// The slot fence was waited by the admission task this pass depends on, so a blocking
-				// one-shot upload here cannot race a frame still reading the buffer.
-				(void)RHI->UploadBuffer(Buffer,
-					std::as_bytes(std::span<const FGPUDrivenInstanceGpu>(InstanceTable.data(),
-						InstanceTable.size())));
-			};
-		});
+					const FRHIBufferHandle Buffer = Context.GetRHIBuffer(Delta);
+					if (!Buffer.IsValid() || RHI == nullptr || ScatterCount == 0u)
+					{
+						return;
+					}
+					(void)RHI->UploadBuffer(Buffer,
+						std::as_bytes(std::span<const FGPUDrivenScatterEntry>(DeltaScratch.data(),
+							ScatterCount)));
+				};
+			});
+	}
+
+	// ── Pass 2: fold the batch into the RESIDENT scene (compute) ──────────────────────────
+	const FGPUDrivenScatterPush ScatterPush{ FVec4{ static_cast<float>(ScatterCount),
+		static_cast<float>(MaxInstances), 0.0f, 0.0f } };
+	const std::uint32_t ScatterGroups = static_cast<std::uint32_t>((ScatterCount + 63u) / 64u);
+	if (ScatterCount > 0)
+	{
+		(void)RDG.AddPass("GPUDriven.Scatter",
+			[this, Delta, Scene, ScatterPush, ScatterGroups, ScatterInputTask](
+				IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			{
+				Pass.GetTaskBuilder().DependsOn(ScatterInputTask);
+				Pass.ReadBuffer(Delta, ERHIBufferState::ShaderRead);
+				Pass.WriteBuffer(Scene, ERHIBufferState::StorageReadWrite);
+
+				return [this, Delta, Scene, ScatterPush, ScatterGroups](const FRDGPassContext& Context)
+				{
+					const FRHIBufferHandle DeltaBuffer = Context.GetRHIBuffer(Delta);
+					const FRHIBufferHandle SceneBuffer = Context.GetRHIBuffer(Scene);
+					if (!DeltaBuffer.IsValid() || !SceneBuffer.IsValid() || !ScatterPipeline.IsValid())
+					{
+						return;
+					}
+					IRHICommandList& List = Context.CommandList;
+					List.BindComputePipeline(ScatterPipeline);
+					List.BindStorageBuffer(0, DeltaBuffer);
+					List.BindStorageBuffer(1, SceneBuffer);
+					List.PushComputeConstants(ScatterPipeline, 0,
+						static_cast<std::uint32_t>(sizeof(FGPUDrivenScatterPush)), &ScatterPush);
+					List.Dispatch(ScatterGroups, 1, 1);
+				};
+			});
+	}
 
 	// ── Pass 2: the cull kernel (one lane per instance) ───────────────────────────────────
 	FGPUDrivenCullPush CullPush{};
@@ -1045,22 +1232,21 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		(InstanceTable.size() + 63u) / 64u);
 
 	const FTaskHandle CullTask = RDG.AddPass("GPUDriven.Cull",
-		[this, Instances, MeshRangesGraph, Count, Commands, CullPush, Groups, UploadTask](
+		[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups](
 			IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
-			// The RDG has no body for the instance upload (it is a blocking one-shot), so the ordering
-			// edge is declared explicitly instead of relying on the ledger alone.
-			Pass.GetTaskBuilder().DependsOn(UploadTask);
-			Pass.ReadBuffer(Instances, ERHIBufferState::ShaderRead);
+			// The scatter pass WRITES `Scene` and this pass reads it, so the memory-access ledger derives the
+			// ordering and the barrier without an explicit edge.
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
 			Pass.WriteBuffer(Commands, ERHIBufferState::StorageReadWrite);
 			Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
 
-			return [this, Instances, MeshRangesGraph, Count, Commands, CullPush,
+			return [this, Scene, MeshRangesGraph, Count, Commands, CullPush,
 					   Groups](const FRDGPassContext& Context)
 			{
 				IRHICommandList& List = Context.CommandList;
-				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Instances);
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
 				const FRHIBufferHandle RangeBuffer    = Context.GetRHIBuffer(MeshRangesGraph);
 				const FRHIBufferHandle CountBuffer     = Context.GetRHIBuffer(Count);
 				const FRHIBufferHandle CommandBuffer   = Context.GetRHIBuffer(Commands);
@@ -1096,20 +1282,20 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 	const FRHIExtent2D Extent = RDG.GetTextureExtent(Color);
 	(void)RDG.AddPass("GPUDriven.Draw",
-		[this, Color, Depth, Instances, Commands, Count, CullTask, DrawPush, Extent](
+		[this, Color, Depth, Scene, Commands, Count, CullTask, DrawPush, Extent](
 			IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
 			Pass.GetTaskBuilder().DependsOn(CullTask);
 			Pass.ReadBuffer(Commands, ERHIBufferState::IndirectRead);
 			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
-			Pass.ReadBuffer(Instances, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
-			return [this, Color, Depth, Instances, Commands, Count, DrawPush,
+			return [this, Color, Depth, Scene, Commands, Count, DrawPush,
 					   Extent](const FRDGPassContext& Context)
 			{
-				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Instances);
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
 				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
 				const FRHIBufferHandle CountBuffer     = Context.GetRHIBuffer(Count);
 				if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
@@ -1155,6 +1341,7 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		});
 
 	bPassesRecorded = true;
+	LastStats.Scattered = static_cast<std::uint32_t>(ScatterCount);
 }
 
 } // namespace Maho::GPUDriven
