@@ -54,6 +54,8 @@ add_subdirectory(Projects/DefaultGame)
 # factory, render targets and material table, and imports no `DefaultGame` target in any form.
 add_subdirectory(Projects/JimaoGame)
 
+add_subdirectory(Projects/FantasyWorld)
+
 if(MAHO_BUILD_SAMPLES)
 	add_subdirectory(Samples/SandboxPlugin)
 	add_subdirectory(Samples/Sandbox)
