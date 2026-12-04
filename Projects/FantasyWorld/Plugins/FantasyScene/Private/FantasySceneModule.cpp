@@ -1303,11 +1303,11 @@ bool FFantasySceneModule::InitializeRenderServices()
 	FWaterConfig WaterConfig{};
 	WaterConfig.WaterLevelY     = KWaterLevel;
 	WaterConfig.WaveCount       = KWaterMaxGerstnerWaves;
-	// The water mechanism draws a CAMERA-CENTRED patch that the scene depth does not occlude: any
-	// fragment whose bed is above `WaterLevelY` gets `WaterDepth == 0`, and the surface then carries the
-	// Fresnel sky reflection over dry ground. The patch is therefore kept to the lake's own footprint
-	// (a 208 m square around the camera), and every key frame that wants water is composed over the lake.
-	WaterConfig.MeshWorldSize   = 208.0f;
+	// The lake is ANCHORED to the valley: one 512 m patch centred on the world origin, i.e. it covers the
+	// whole 512 x 512 m basin and does not move with the eye. (The water pass also occludes itself against
+	// the scene depth now, so the mesh may safely span the entire terrain: the hills, the shore and every
+	// landmark in front of a water fragment discard it.)
+	WaterConfig.MeshWorldSize   = 512.0f;
 	WaterConfig.MeshResolution  = (Level == ERHIFeatureLevel::Mobile) ? 96u : 160u;
 	WaterConfig.AbsorptionRGB   = FVec3{ 0.40f, 0.13f, 0.090f };
 	WaterConfig.ScatterColor    = FVec3{ 0.028f, 0.135f, 0.155f };
@@ -1800,13 +1800,30 @@ void FFantasySceneModule::MoveFreeCamera(float DeltaSecondsIn, const FVec3& Loca
 		FreePitch    = std::asin((std::max)(-1.0f, (std::min)(CameraForward.Y, 1.0f)));
 	}
 
-	FreeYaw += YawDeltaRadians;
+	// The yaw sign is NOT free: `FreeYaw` is the angle of `Forward = (sin, .., cos)`, so its derivative is
+	// `(cos, 0, -sin)` == MINUS the screen-right vector `Side == Forward x Up` (see `FMat4::LookAt`). A
+	// positive mouse delta means "look right", so the yaw must DECREASE -- adding it turned the view left,
+	// which is exactly the reported "the mouse turns the wrong way" bug.
+	FreeYaw -= YawDeltaRadians;
 	FreePitch = (std::max)(-1.45f, (std::min)(FreePitch + PitchDeltaRadians, 1.45f));
 
 	const FVec3 Forward{ std::sin(FreeYaw) * std::cos(FreePitch), std::sin(FreePitch),
 		std::cos(FreeYaw) * std::cos(FreePitch) };
-	const FVec3 Right{ std::cos(FreeYaw), 0.0f, -std::sin(FreeYaw) };
-	const FVec3 Up = Right.Cross(Forward);
+	// The strafe axis is `Forward x Up` -- the SAME expression, in the same order, as `FMat4::LookAt`'s
+	// `Side`, i.e. the world vector the projection maps to screen +X. `D` therefore always walks to the
+	// right of the image and `A` to the left, for every yaw, every pitch and every key frame.
+	FVec3 Right = Forward.Cross(FVec3{ 0.0f, 1.0f, 0.0f }).Normalized();
+	if (!(Right.LengthSq() > 0.5f))
+	{
+		Right = FVec3{ 1.0f, 0.0f, 0.0f }; // looking straight up / down: any stable horizontal basis
+	}
+	// `Q` / `E` rise and fall along the camera's own up vector (the same `Side x Forward` `LookAt` builds),
+	// so a pitched eye climbs along its view and not along a world axis it is not looking at.
+	FVec3 Up = Right.Cross(Forward).Normalized();
+	if (!(Up.LengthSq() > 0.5f))
+	{
+		Up = FVec3{ 0.0f, 1.0f, 0.0f };
+	}
 
 	const float Speed = 16.0f; // m/s; the host multiplies the intent for the 3x sprint
 	FreePosition = FreePosition
@@ -2453,7 +2470,63 @@ void FFantasySceneModule::RecordEffectStack(IRDGBuilder& RDG, const FFrameAdvanc
 		return;
 	}
 
-	// ── 4) Aerial perspective: the assembled HDR scene -> the fogged HDR scene (A -> B) ──────
+	// ── 4) The GPU grass sea (+ wind + the interaction bend), into the REAL HDR scene and the REAL
+	//       Reverse-Z scene depth, BEFORE the aerial perspective ─────────────────────────────────────
+	// Two things depend on this order and neither is cosmetic:
+	//   - the blades test against (and write into) the SAME `SceneDepth` the terrain, the rocks, the trunks
+	//     and the buildings wrote, so a blade can never be drawn in front of a stone it stands behind;
+	//   - the far meadow then walks through `Fantasy.AerialPerspective` exactly like the terrain does, so it
+	//     dissolves into the same light-blue haze instead of staying a crisp green band at 110 m.
+	const bool bSkipGrass = DebugSkip("MAHO_FX_NO_GRASS");
+	if (!bSkipGrass)
+	{
+	(void)RDG.AddPass("Fantasy.Foliage",
+		[this, Scene, Depth, Density](IRDGPassBuilder& Builder) -> FRDGExecuteFn
+	{
+		Builder.ReadTexture(Density, ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Scene, ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+		return [this, Scene, Depth, Density](const FRDGPassContext& Context)
+		{
+			if (Foliage == nullptr || !Foliage->IsGpuReady())
+			{
+				return;
+			}
+			const FRHITextureHandle Color    = Context.GetRHITexture(Scene);
+			const FRHITextureHandle DstDepth = Context.GetRHITexture(Depth);
+			const FRHITextureHandle Mask     = Context.GetRHITexture(Density);
+			if (!Color.IsValid() || !DstDepth.IsValid() || !Mask.IsValid())
+			{
+				return;
+			}
+
+			FFoliageDrawDesc Desc{};
+			Desc.ViewProj     = ViewProj;
+			Desc.CameraPos    = CameraPos;
+			Desc.SunDirection = SunDirection;
+			// The meadow's shader outputs a display-referred colour (it clamps to [0,1] and gamma-encodes),
+			// so its sun gain stays low: the HDR target must not receive a blown-out green.
+			Desc.SunIntensity = 0.62f;
+			Desc.TimeSeconds  = TimeSeconds;
+			Desc.DeltaSeconds = DeltaSeconds;
+			Desc.ColorTarget  = Color;
+			Desc.DepthTarget  = DstDepth;
+			Desc.Extent       = FRHIExtent2D{ Width, Height };
+			Desc.bClearColor  = false; // the meadow composites over the terrain
+			Desc.bClearDepth  = false; // ... and shares the terrain's hardware Reverse-Z depth
+			// The terrain's OWN height map is the meadow's ground: the placement kernel and the terrain
+			// surface therefore sample one identical source (no second import, no resample mismatch).
+			Desc.HeightmapTexture   = Terrain->GetHeightmapTexture();
+			Desc.DensityMaskTexture = Mask;
+			Desc.ColorCurrentState  = ERHITextureState::ColorAttachment;
+			Desc.DepthCurrentState  = ERHITextureState::DepthStencilAttachment;
+			(void)Foliage->RecordFoliagePass(*Rhi, Context.CommandList, Desc);
+		};
+	});
+	++Stats.FoliagePasses;
+	}
+
+	// ── 5) Aerial perspective: the assembled HDR scene (terrain + landmarks + meadow) -> HDR B ─────
 	// `MAHO_FX_NO_FOG` zeroes the density instead of dropping the pass, so an ablation still produces
 	// the target every later stage reads.
 	const bool bNoFog = DebugSkip("MAHO_FX_NO_FOG");
@@ -2491,58 +2564,11 @@ void FFantasySceneModule::RecordEffectStack(IRDGBuilder& RDG, const FFrameAdvanc
 	});
 	++Stats.FogPasses;
 
-	// ── 5) The GPU grass sea (+ wind + the interaction bend), over the fogged scene ─────────
-	const bool bSkipGrass = DebugSkip("MAHO_FX_NO_GRASS");
-	if (!bSkipGrass)
-	{
-	(void)RDG.AddPass("Fantasy.Foliage",
-		[this, Fogged, Depth, EffectDepthHandle, Density](IRDGPassBuilder& Builder) -> FRDGExecuteFn
-	{
-		Builder.ReadTexture(Density, ERHITextureState::ShaderRead);
-		Builder.WriteTexture(Fogged, ERHITextureState::ColorAttachment);
-		Builder.WriteTexture(EffectDepthHandle, ERHITextureState::DepthStencilAttachment);
-		return [this, Fogged, Depth, EffectDepthHandle, Density](const FRDGPassContext& Context)
-		{
-			if (Foliage == nullptr || !Foliage->IsGpuReady())
-			{
-				return;
-			}
-			const FRHITextureHandle Color    = Context.GetRHITexture(Fogged);
-			const FRHITextureHandle DstDepth = Context.GetRHITexture(EffectDepthHandle);
-			const FRHITextureHandle Mask     = Context.GetRHITexture(Density);
-			if (!Color.IsValid() || !DstDepth.IsValid() || !Mask.IsValid())
-			{
-				return;
-			}
-
-			FFoliageDrawDesc Desc{};
-			Desc.ViewProj     = ViewProj;
-			Desc.CameraPos    = CameraPos;
-			Desc.SunDirection = SunDirection;
-			// The meadow's shader outputs a display-referred colour (it clamps to [0,1] and gamma-encodes),
-			// so its sun gain stays low: the HDR target must not receive a blown-out green.
-			Desc.SunIntensity = 0.62f;
-			Desc.TimeSeconds  = TimeSeconds;
-			Desc.DeltaSeconds = DeltaSeconds;
-			Desc.ColorTarget  = Color;
-			Desc.DepthTarget  = DstDepth;
-			Desc.Extent       = FRHIExtent2D{ Width, Height };
-			Desc.bClearColor  = false; // the meadow composites over the fogged scene
-			Desc.bClearDepth  = true;  // its own depth layer starts empty every frame
-			Desc.ClearDepth   = 0.0f;
-			// The terrain's OWN height map is the meadow's ground: the placement kernel and the terrain
-			// surface therefore sample one identical source (no second import, no resample mismatch).
-			Desc.HeightmapTexture   = Terrain->GetHeightmapTexture();
-			Desc.DensityMaskTexture = Mask;
-			Desc.ColorCurrentState  = ERHITextureState::ColorAttachment;
-			Desc.DepthCurrentState  = ERHITextureState::DepthStencilAttachment;
-			(void)Foliage->RecordFoliagePass(*Rhi, Context.CommandList, Desc);
-		};
-	});
-	++Stats.FoliagePasses;
-	}
-
 	// ── 6) The Gerstner lake: refraction from the unfogged scene, its own depth layer ───────
+	// The mesh is ANCHORED at the valley's world origin, so the lake is a fixed piece of geography: the
+	// shoreline, the wave pattern and the mesh boundary stay put while the camera flies. The fragment stage
+	// discards every pixel the opaque scene already covers (`SceneDepthValue >= gl_FragCoord.z`), which is
+	// what keeps the foam and the sky reflection off the dry hills.
 	const bool bSkipWater = DebugSkip("MAHO_FX_NO_WATER");
 	if (!bSkipWater)
 	{
@@ -2582,6 +2608,11 @@ void FFantasySceneModule::RecordEffectStack(IRDGBuilder& RDG, const FFrameAdvanc
 			Desc.bClearColor  = false; // the lake is composited over the meadow
 			Desc.bClearDepth  = true;
 			Desc.ClearDepth   = 0.0f;
+			// The lake is a 512 m patch pinned to the valley's own world origin (`KWorldSizeX/Z` is centred
+			// there), NOT a patch that follows the eye: `uMeshParams.zw` carries `MeshCenterXZ` straight
+			// through, so no vertex of the lake can translate with the camera.
+			Desc.bAnchorMeshToWorld = true;
+			Desc.MeshCenterXZ       = FVec2{ 0.0f, 0.0f };
 			// The refraction source is the PRE-FOG scene buffer: sampling the fogged target this pass
 			// writes into would be an attachment feedback loop.
 			Desc.SceneColorTexture = Refraction;

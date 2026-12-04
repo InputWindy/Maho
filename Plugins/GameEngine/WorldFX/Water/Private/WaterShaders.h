@@ -22,11 +22,16 @@
 namespace Maho::WaterShaders
 {
 
-/// @brief The mesh vertex stage: one camera-centred Gerstner grid, decoded from `gl_VertexIndex`.
+/// @brief The mesh vertex stage: ONE Gerstner grid, decoded from `gl_VertexIndex`.
 ///
 /// Six vertices per quad (no index buffer): `gl_VertexIndex / 6` selects the cell and `% 6` the corner.
 /// The displacement comes from the SAME `WaterGerstnerSum` the CPU reference mirrors, so a wave crest the
 /// shader draws is the crest `EvaluateGerstnerCpu` reports to a buoyancy probe.
+///
+/// The patch is placed from the push constant ALONE (`uMeshParams.zw == MeshCenterXZ`), never from the
+/// eye: an anchored body (a lake) therefore keeps every vertex, wave crest and shoreline on a fixed world
+/// position while the camera flies, and the open-ocean mode only moves by whole cells (the module does the
+/// `floor`), so a vertex never swims between two frames.
 ///
 /// The Gerstner displacement is evaluated at the UNDISPLACED world XZ -- the standard Gerstner
 /// parameterisation, where the horizontal displacement is a function of the flat coordinate. That is what
@@ -37,7 +42,7 @@ namespace Maho::WaterShaders
 	return BuildWaterGlsl(R"GLSL(
 layout(push_constant) uniform WaterPassPush
 {
-  vec4 uMeshParams;   // x = quads per edge, y = world size (metres), z / w reserved
+  vec4 uMeshParams;   // x = quads per edge, y = world size (metres), zw = the patch's world centre
 } uPush;
 
 layout(location = 0) out vec3  vWorldPosition;
@@ -57,8 +62,10 @@ void main()
   vec2 Cell   = vec2(float(Quad % Grid), float(Quad / Grid));
   vec2 Local  = (Cell + Corners[Corner]) / float(Grid);
 
-  // The patch follows the eye, so an "infinite" ocean needs a bounded mesh and no per-frame upload.
-  vec2 BaseXZ = uWater.uCameraPosition.xz + (Local - vec2(0.5)) * max(uPush.uMeshParams.y, 1.0);
+  // The patch centre arrives in the push constant: an anchored lake is pinned to its own world XZ (the
+  // module writes `MeshCenterXZ`), an open ocean gets the eye snapped to a whole cell. Either way this
+  // line never reads the raw camera position, so no vertex can drift with the eye.
+  vec2 BaseXZ = uPush.uMeshParams.zw + (Local - vec2(0.5)) * max(uPush.uMeshParams.y, 1.0);
 
   vec3  Displacement;
   vec3  Tangent;
@@ -81,6 +88,9 @@ void main()
 /// @brief One fragment variant of the water optics.
 ///
 /// The order of the steps is the physical order, and the demo grades each of them:
+///   0. **occlusion**: one Reverse-Z compare against the opaque scene depth DISCARDS every fragment the
+///      terrain / shore / rock / tree / building already covers. Without it the water is a sheet of foam
+///      and sky reflection painted over dry land, because the water pass tests its own (cleared) depth;
 ///   1. reconstruct the seabed world position from the stored Reverse-Z depth (inverse projection);
 ///   2. `WaterDepth = max(WaterY - SceneWorldY, 0)` and the screen-space refraction, whose offset is
 ///      DEPTH GATED: an offset that lands on a world point ABOVE the surface is a foreground object seen
@@ -137,6 +147,16 @@ void main()
 {
   vec2  Uv              = clamp(gl_FragCoord.xy * uWater.uExtent.zw, vec2(0.0), vec2(1.0));
   float SceneDepthValue = texture(uSceneDepth, Uv).r;
+
+  // --- 0) Reverse-Z occlusion against the opaque scene depth (near == 1.0, far == 0.0) -----------
+  // Any opaque geometry (mountain, shore, rock, tree, building) at or in front of this water surface
+  // fragment has SceneDepthValue >= gl_FragCoord.z and MUST occlude the water. Without this compare the
+  // water pass only tests its own cleared depth, so a lake would paint foam and sky reflection straight
+  // over the dry hillside behind it.
+  if (SceneDepthValue >= gl_FragCoord.z)
+  {
+    discard;
+  }
 
   // --- 1) the Reverse-Z inverse projection ------------------------------------------------
   vec3  SceneWorld = WaterReconstructWorldPosition(Uv, SceneDepthValue);

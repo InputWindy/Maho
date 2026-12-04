@@ -8,10 +8,11 @@
 /// server anywhere in the process (audited at run time AND with `dumpbin /DEPENDENTS`).
 ///
 /// Modes:
-///   * **double-click / `FantasyWorld.exe`** — a 1280x720 resizable window. `WASD` + `Q`/`E` flies,
-///     `Shift` sprints (3x), holding the right mouse button or `Tab` locks the cursor for looking,
-///     `1`-`4` jump to the four composed key frames, `T` cycles golden -> noon -> twilight, `F12` saves
-///     a PPM next to the executable, and `ESC` quits after releasing the cursor.
+///   * **double-click / `FantasyWorld.exe`** — a 1280x720 resizable window. `WASD` + `Q`/`E` flies at any
+///     time (no cursor lock needed), `Shift` sprints (3x), holding the right mouse button or `Tab` locks
+///     the cursor for LOOKING, `1`-`4` jump to the four composed key frames, `T` cycles
+///     golden -> noon -> twilight, `F12` saves a PPM next to the executable, and `ESC` quits after
+///     releasing the cursor. The opening mood is `noon` (a clean white daylight), not a dusk.
 ///   * **`--headless --frames=N --capture=path.ppm`** — the deterministic automated verification: the
 ///     host advances fixed 1/60 s steps, the world renders the whole stack, and the finished LDR frame is
 ///     read back as a real PPM so the frame can be asserted (not black, not a flat colour) and inspected.
@@ -306,15 +307,17 @@ int main(int Argc, char** Argv)
 			CameraPreset = Maho::EFantasyCameraPreset::Vista;
 		}
 	}
-	Maho::EFantasyTimePreset TimePreset = Maho::EFantasyTimePreset::Golden;
+	// The shipped default is `noon`: a clean white 52-degree sun, a 6500 K neutral grade and a light blue
+	// aerial perspective. `--time=golden|twilight` (and the `T` key) still switch the other two moods.
+	Maho::EFantasyTimePreset TimePreset = Maho::EFantasyTimePreset::Noon;
 	if (!Cli.Get("time", "").empty())
 	{
-		const std::string TimeText = Cli.Get("time", "golden");
+		const std::string TimeText = Cli.Get("time", "noon");
 		if (!Maho::ParseFantasyTimePreset(TimeText, TimePreset))
 		{
-			std::fprintf(stderr, "[FantasyWorld] unknown --time='%s' (defaulting to golden)\n",
+			std::fprintf(stderr, "[FantasyWorld] unknown --time='%s' (defaulting to noon)\n",
 				TimeText.c_str());
-			TimePreset = Maho::EFantasyTimePreset::Golden;
+			TimePreset = Maho::EFantasyTimePreset::Noon;
 		}
 	}
 
@@ -628,7 +631,11 @@ int main(int Argc, char** Argv)
 			}
 		}
 
-		if (Platform->IsCursorLocked())
+		// ── movement: `WASD` + `Q`/`E` fly at ANY time ─────────────────────────────────────────
+		// The movement keys are deliberately NOT gated on the cursor lock: flying with the keyboard and
+		// looking with the mouse are two independent things, and demanding a right-drag before `W` works is
+		// the "the controls feel dead" half of the feedback. The cursor lock (right button held / `Tab`)
+		// still gates LOOKING only, which is what keeps the OS pointer usable for the rest of the time.
 		{
 			const auto Held = [&PressedKeys](std::uint32_t Key) { return PressedKeys.count(Key) != 0u; };
 			const float ForwardAxis = (Held(0x57u) ? 1.0f : 0.0f) - (Held(0x53u) ? 1.0f : 0.0f); // W / S
@@ -691,6 +698,88 @@ int main(int Argc, char** Argv)
 	Checks.Expect(FinalStats.PostPasses >= FinalStats.Frames,
 		"the HDR -> LDR chain recorded in every frame");
 	Checks.Expect(FinalStats.SetupFailures == 0u, "no render pass hit a missing service or target");
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// The screen-space direction self-check (the "A / D are swapped, the mouse turns the wrong way" bug)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// A rendered frame cannot prove a control's SIGN, so the control is graded as the arithmetic it is:
+	//   - `LocalMove = (+1, 0, 0)` (press `D`) must put the new eye on the image's +X, i.e. a point ahead of
+	//     the new eye must project to NDC `x > 0` through the ORIGINAL view-projection;
+	//   - `YawDelta > 0` (the mouse moves right) must turn `Forward` towards the eye's own right vector
+	//     (`Forward x Up`, the exact `Side` of `FMat4::LookAt`), i.e. `dot(NewForward, Right) > 0`.
+	// It runs after the frame loop so it can never perturb the frame counters the checks above grade.
+	{
+		Scene->SetTourEnabled(false); // the tour would re-impose a key frame on every `Tick`
+		const Maho::FFantasyCameraPose Pose = Scene->GetCurrentPose();
+		const float Aspect = static_cast<float>((std::max)(1u, WindowDesc.Width))
+			/ static_cast<float>((std::max)(1u, WindowDesc.Height));
+		const Maho::FMat4 View = Maho::FMat4::LookAt(Pose.Position, Pose.Target,
+			Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		const Maho::FMat4 Proj = Maho::FMat4::Perspective(Pose.FovYDegrees * Maho::KPi / 180.0f, Aspect,
+			0.1f, 8000.0f);
+		const Maho::FMat4 ViewProj = Proj * View;
+
+		Maho::FVec3 Forward = (Pose.Target - Pose.Position).Normalized();
+		if (!(Forward.LengthSq() > 0.5f))
+		{
+			Forward = Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+		}
+		const Maho::FVec3 CameraRight = Forward.Cross(Maho::FVec3{ 0.0f, 1.0f, 0.0f }).Normalized();
+
+		// (a) `D`: the eye walks along the screen's +X.
+		Scene->MoveFreeCamera(0.25f, Maho::FVec3{ 1.0f, 0.0f, 0.0f }, 0.0f, 0.0f);
+		Scene->Tick(0.0f);
+		const Maho::FFantasyCameraPose MovedRight = Scene->GetCurrentPose();
+		const Maho::FVec3 RightOffset = MovedRight.Position - Pose.Position;
+		// A probe 20 m ahead of the ORIGINAL eye: it sits at a real depth, so the projection is the true one
+		// (a point level with the eye would be at `w == 0` and say nothing).
+		const Maho::FVec3 Probe = MovedRight.Position + Forward * 20.0f;
+		const Maho::FVec4 Clip = ViewProj * Maho::FVec4{ Probe.X, Probe.Y, Probe.Z, 1.0f };
+		const float NdcX = (std::fabs(Clip.W) > 1.0e-6f) ? (Clip.X / Clip.W) : 0.0f;
+		std::printf("[FantasyWorld] controls: D -> offset (%.2f,%.2f,%.2f) dot(right)=%.2f ndcX=%.3f\n",
+			static_cast<double>(RightOffset.X), static_cast<double>(RightOffset.Y),
+			static_cast<double>(RightOffset.Z),
+			static_cast<double>(RightOffset.Dot(CameraRight)), static_cast<double>(NdcX));
+		Checks.Expect(RightOffset.Dot(CameraRight) > 0.05f,
+			"controls: HARD: pressing `D` moves the eye along `Forward x Up` -- the SAME axis "
+			"`FMat4::LookAt` projects to screen +X (a 90-degree error here is the A/D swap)");
+		Checks.Expect(NdcX > 0.0f,
+			"controls: HARD: pressing `D` moves the eye to the RIGHT of the image (NDC x > 0)");
+
+		// (b) `A`: exactly the opposite screen direction from the same place.
+		Scene->MoveFreeCamera(0.25f, Maho::FVec3{ -1.0f, 0.0f, 0.0f }, 0.0f, 0.0f);
+		Scene->Tick(0.0f);
+		const Maho::FFantasyCameraPose MovedLeft = Scene->GetCurrentPose();
+		const Maho::FVec3 LeftOffset = MovedLeft.Position - MovedRight.Position;
+		Checks.Expect(LeftOffset.Dot(CameraRight) < -0.05f,
+			"controls: HARD: pressing `A` moves the eye to the LEFT of the image (the exact opposite of `D`)");
+
+		// (c) The mouse: a positive yaw delta must turn the view towards the eye's own right vector.
+		const Maho::FFantasyCameraPose BeforeYaw = Scene->GetCurrentPose();
+		Maho::FVec3 YawForward = (BeforeYaw.Target - BeforeYaw.Position).Normalized();
+		if (!(YawForward.LengthSq() > 0.5f))
+		{
+			YawForward = Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+		}
+		const Maho::FVec3 YawRight = YawForward.Cross(Maho::FVec3{ 0.0f, 1.0f, 0.0f }).Normalized();
+		Scene->MoveFreeCamera(0.0f, Maho::FVec3{ 0.0f, 0.0f, 0.0f }, 0.05f, 0.0f);
+		Scene->Tick(0.0f);
+		const Maho::FFantasyCameraPose AfterYaw = Scene->GetCurrentPose();
+		const Maho::FVec3 TurnedForward = (AfterYaw.Target - AfterYaw.Position).Normalized();
+		const float TurnDot = TurnedForward.Dot(YawRight);
+		std::printf("[FantasyWorld] controls: yaw+0.05 -> dot(turned, right)=%.4f\n",
+			static_cast<double>(TurnDot));
+		Checks.Expect(TurnDot > 0.0f,
+			"controls: HARD: `YawDelta > 0` (mouse moves RIGHT) turns the view towards the RIGHT of the "
+			"image -- `FreeYaw -= YawDelta`, not `+=`");
+		Checks.Expect(std::fabs(TurnedForward.Dot(YawForward) - std::cos(0.05f)) < 1.0e-3f,
+			"controls: the yaw step is exactly `0.05 rad` (the turn is proportional to the mouse, not "
+			"scaled by some hidden factor)");
+
+		// Leave the world on the opening key frame it reported in its stats line.
+		Scene->SetCameraPreset(FinalStats.Camera);
+		Scene->SetTourEnabled(FinalStats.bTour);
+	}
 
 	std::size_t PpmBytes = 0;
 	if (!CapturePath.empty())

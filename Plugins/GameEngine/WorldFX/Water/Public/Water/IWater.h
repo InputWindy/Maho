@@ -269,23 +269,32 @@ static_assert(offsetof(FWaterGpuFrame, CameraPosition) == 128 && offsetof(FWater
 		&& offsetof(FWaterGpuFrame, Waves) == 288 && offsetof(FWaterGpuFrame, WavePhase) == 416,
 	"the GLSL block declares these exact std140 offsets");
 
-/// @brief The 16 B push-constant block the water mesh's vertex stage reads.
+/// @brief The 16 B push-constant block the water mesh's vertex stage reads (`uMeshParams` in GLSL).
 ///
 /// A push constant (not a UBO member) because the mesh granularity is a PASS property: the same frame
 /// block serves a coarse far-field patch and a fine near-field one, and switching it costs no upload.
+///
+/// `MeshCenterX` / `MeshCenterZ` fill what used to be two reserved words and are the ONLY thing that
+/// decides where the patch sits (the vertex stage is `BaseXZ = uMeshParams.zw + (Local - 0.5) * Size`):
+///   - an ANCHORED body (a lake / a river / a valley basin, `bAnchorMeshToWorld == true`) puts the patch
+///     on its own world centre, so the shoreline, the mesh boundary and every vertex are pinned to the
+///     world and never move when the eye does;
+///   - the open ocean (`false`) puts it on the eye SNAPPED to a whole cell (`floor(eye / cell) * cell`),
+///     which follows the eye and still produces zero per-vertex swimming once the eye moves a fraction
+///     of a cell (the offsets stay on the same lattice).
 struct FWaterPassPush
 {
 	/// @brief Quads per mesh edge (`gl_VertexIndex / 6` decodes the cell from it).
 	float MeshResolution = 96.0f;
 
-	/// @brief World extent of the camera-centred patch, in metres.
+	/// @brief World extent of the patch, in metres.
 	float MeshWorldSize = 256.0f;
 
-	/// @brief Reserved (`0`). Keeps the block 16 B / std430-friendly.
-	float Reserved0 = 0.0f;
+	/// @brief World `X` of the patch centre (`FWaterDrawDesc::MeshCenterXZ.X` when anchored).
+	float MeshCenterX = 0.0f;
 
-	/// @brief Reserved (`0`).
-	float Reserved1 = 0.0f;
+	/// @brief World `Z` of the patch centre (`FWaterDrawDesc::MeshCenterXZ.Y` when anchored).
+	float MeshCenterZ = 0.0f;
 };
 
 static_assert(sizeof(FWaterPassPush) == 16u, "the water push block is one std430 vec4 row");
@@ -856,6 +865,14 @@ struct FWaterDrawDesc
 
 	/// @brief Culls back faces (`false` == draw both sides: a wave trough seen from inside must not vanish).
 	bool bCullBackFaces = false;
+
+	/// @brief When `true`, the water mesh is anchored at `MeshCenterXZ` in WORLD space (for lakes,
+	///        rivers, valleys -- never follows the camera!). When `false`, the ocean patch follows the
+	///        camera SNAPPED to integer grid cells so vertices never swim.
+	bool  bAnchorMeshToWorld = false;
+
+	/// @brief World XZ the anchored mesh is centred on (`bAnchorMeshToWorld == true` only).
+	FVec2 MeshCenterXZ{ 0.0f, 0.0f };
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

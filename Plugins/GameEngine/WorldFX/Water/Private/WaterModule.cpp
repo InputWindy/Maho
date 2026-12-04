@@ -471,6 +471,26 @@ bool FWaterModule::RecordWaterPass(IRHI& Rhi, IRHICommandList& List, const FWate
 	Push.MeshResolution = static_cast<float>(Config.MeshResolution);
 	Push.MeshWorldSize = Config.MeshWorldSize;
 
+	// The patch centre (`uMeshParams.zw`) is the WHOLE placement of the mesh:
+	//   - anchored: the caller's world centre, so a lake keeps every vertex on a fixed world position;
+	//   - open ocean: the eye snapped down to a whole cell, so the patch still follows the eye but a
+	//     vertex offset is always a multiple of the cell -- `floor` is what removes the "swimming" that
+	//     a raw camera position produces (every frame's vertices would otherwise land between two cells).
+	const float CellSize = (Config.MeshWorldSize > 1.0f
+			&& Config.MeshResolution > 0u)
+		? (Config.MeshWorldSize / static_cast<float>(Config.MeshResolution))
+		: 1.0f;
+	if (Desc.bAnchorMeshToWorld)
+	{
+		Push.MeshCenterX = Desc.MeshCenterXZ.X;
+		Push.MeshCenterZ = Desc.MeshCenterXZ.Y;
+	}
+	else
+	{
+		Push.MeshCenterX = std::floor(Desc.CameraPos.X / CellSize) * CellSize;
+		Push.MeshCenterZ = std::floor(Desc.CameraPos.Z / CellSize) * CellSize;
+	}
+
 	// 2) Record: transition, clear, bind the four slots, draw the whole patch in ONE call.
 	List.TransitionTexture(Desc.ColorTarget, Desc.ColorCurrentState, ERHITextureState::ColorAttachment);
 	List.TransitionTexture(Desc.DepthTarget, Desc.DepthCurrentState,

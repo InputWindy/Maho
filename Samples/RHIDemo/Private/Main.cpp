@@ -11201,7 +11201,10 @@ void main()
 //   2. `Water` shades that scene and the readback proves the optics: the SHALLOW band is measurably
 //      brighter than the deep one, carries near-white foam / caustic filaments and reads cyan, while the
 //      DEEP band is blue-dominant because Beer-Lambert killed the red;
-//   3. the whole block performs ZERO blocking uploads, records ZERO validation errors and leaks no handle.
+//   3. the whole block performs ZERO blocking uploads, records ZERO validation errors and leaks no handle;
+//   4. OCCLUSION: a headland standing in the lake, its crest above the surface, keeps its own land colour
+//      pixel for pixel -- the water fragment stage discards every pixel the opaque scene depth already
+//      covers, so foam and sky reflection can never be painted over dry land.
 //
 // Every one of those external textures is handed to the plugin as a bare `FRHITextureHandle`: `Water.dll`
 // links nothing here and names none of this code. The seabed / sky / distance field are a FIXTURE this
@@ -11240,6 +11243,30 @@ struct FSeabedVertex
 {
 	return -0.5f - WaterFixtureSlope() * (WaterFixtureShoreX() - WorldX);
 }
+
+// ── The occlusion fixture: a headland standing IN the water, its crest above the surface ─────────────
+//
+// The water fragment stage now discards every pixel the opaque scene already covers
+// (`SceneDepthValue >= gl_FragCoord.z`). A sea-only fixture cannot tell that apart from "the water simply
+// drew nothing", so the demo puts a wall of land in front of the camera with its crest ABOVE the surface:
+// those pixels must survive as LAND, and the water behind them must be gone. The wall is close
+// enough (20 m) that the whole crest is in front of the water surface intersection, i.e. the comparison
+// really is "land at or in front of the water", not "water behind the horizon".
+[[nodiscard]] constexpr float WaterHeadlandZ() noexcept { return -10.0f; }
+[[nodiscard]] constexpr float WaterHeadlandMinX() noexcept { return -4.0f; }
+[[nodiscard]] constexpr float WaterHeadlandMaxX() noexcept { return 4.0f; }
+[[nodiscard]] constexpr float WaterHeadlandMinY() noexcept { return -1.6f; }
+[[nodiscard]] constexpr float WaterHeadlandMaxY() noexcept { return 3.6f; }
+/// @brief The crest band graded as "land above the water" (`y > 0.6` is clear of any Gerstner crest).
+[[nodiscard]] constexpr float WaterHeadlandLandY() noexcept { return 0.6f; }
+/// @brief The LAND colour the headland's pixel stage writes: a dry earth brown, R-dominant.
+///
+/// Deliberately a colour water cannot be (every water pixel in this fixture is green/blue-dominant, and
+/// the foam is near white), so "the pixel kept the land colour" and "the pixel is water" are mutually
+/// exclusive even before the exact-value comparison.
+[[nodiscard]] constexpr float WaterHeadlandColorR() noexcept { return 0.33f; }
+[[nodiscard]] constexpr float WaterHeadlandColorG() noexcept { return 0.22f; }
+[[nodiscard]] constexpr float WaterHeadlandColorB() noexcept { return 0.10f; }
 
 /// @brief `P4.5`: renders the water optics over an inclined Reverse-Z seabed and grades the readback.
 void RunWaterTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
@@ -11430,15 +11457,22 @@ void RunWaterTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& 
 	Checks.Expect(SkyCube.IsValid() && ShoreSdf.IsValid(),
 		"P4.5: the native TextureCube sky and the OPTIONAL shoreline distance field were created");
 
-	// The seabed mesh: six vertices of one big inclined quad. `CpuToGpu` + `UploadBuffer` is a memcpy, so
-	// the fixture itself costs zero blocking uploads.
-	const std::array<FSeabedVertex, 6> Seabed = {
+	// The seabed mesh: six vertices of one big inclined quad, then six more for the headland wall. Both
+	// live in ONE `CpuToGpu` vertex buffer (a memcpy, so the fixture costs zero blocking uploads).
+	const std::array<FSeabedVertex, 12> Seabed = {
 		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), -12.0f },
 		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), -12.0f },
 		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), 140.0f },
 		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), -12.0f },
 		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), 140.0f },
 		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), 140.0f },
+		// The headland: a vertical wall across the lake, its crest ~3 m above the mean surface.
+		FSeabedVertex{ WaterHeadlandMinX(), WaterHeadlandMinY(), WaterHeadlandZ() },
+		FSeabedVertex{ WaterHeadlandMaxX(), WaterHeadlandMinY(), WaterHeadlandZ() },
+		FSeabedVertex{ WaterHeadlandMaxX(), WaterHeadlandMaxY(), WaterHeadlandZ() },
+		FSeabedVertex{ WaterHeadlandMinX(), WaterHeadlandMinY(), WaterHeadlandZ() },
+		FSeabedVertex{ WaterHeadlandMaxX(), WaterHeadlandMaxY(), WaterHeadlandZ() },
+		FSeabedVertex{ WaterHeadlandMinX(), WaterHeadlandMaxY(), WaterHeadlandZ() },
 	};
 	Maho::FRHIBufferDesc SeabedDesc{};
 	SeabedDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FSeabedVertex) * Seabed.size());
@@ -11449,7 +11483,8 @@ void RunWaterTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& 
 	Checks.Expect(SeabedVertices.IsValid()
 			&& RHI.UploadBuffer(SeabedVertices,
 				std::as_bytes(std::span<const FSeabedVertex>(Seabed.data(), Seabed.size()))),
-		"P4.5: the inclined seabed quad was written through the mapped vertex buffer");
+		"P4.5: the inclined seabed quad and the headland wall were written through the mapped vertex "
+		"buffer");
 
 	// ── (c) the seabed pipeline (a plain Reverse-Z opaque pass, built by the demo, not by the plugin) ──
 	const std::string SeabedGlsl = std::string("#version 450\n") + R"GLSL(
@@ -11472,8 +11507,19 @@ void main()
 layout(location = 0) in vec3 vWorldPosition;
 layout(location = 0) out vec4 oColor;
 
+// The headland's own colour. A dry earth brown, R-dominant: no water pixel in this fixture can look like
+// it (the lake reads green/blue and the foam reads near white), so a single pixel keeping this value is
+// proof that the water fragment stage DISCARDED itself there.
+const vec3 KLAND_COLOR = vec3(0.33, 0.22, 0.10);
+
 void main()
 {
+  // Anything above the mean surface belongs to the headland, not to the bed.
+  if (vWorldPosition.y > 0.05)
+  {
+    oColor = vec4(KLAND_COLOR, 1.0);
+    return;
+  }
   // A warm sand bed with a soft checker and a fine grain: enough structure that a caustic web crossing it
   // is visible in the readback, and flat enough that it never competes with the water's own colour.
   vec2  P        = vWorldPosition.xz;
@@ -11536,6 +11582,13 @@ void main()
 	WaterDesc.SkyReflectionCube = SkyCube;
 	WaterDesc.ShoreSdfWorldSize = KSdfExtent;
 	WaterDesc.ShoreSdfFoamRange = 4.0f;
+	// The water is COMPOSITED over an opaque frame that is already there (exactly what a game does: it
+	// draws the terrain / land first and then lets the lake paint over it). The fixture below fills the
+	// water target with the same 12 vertices before the pass, which is the only way "the land survived the
+	// water pass" can be measured at all -- a cleared target could only ever show the water's own output.
+	WaterDesc.bClearColor = false;
+	WaterDesc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+	WaterDesc.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
 
 	bool       bSeabedRecorded = false;
 	bool       bWaterRecorded  = false;
@@ -11607,9 +11660,45 @@ void main()
 		List->SetScissor(0, 0, KExtent, KExtent);
 		List->PushConstants(SeabedPipeline, 0u, static_cast<std::uint32_t>(sizeof(Maho::FMat4)),
 			&ViewProjection);
-		List->Draw(6u);
+		List->Draw(12u); // the inclined bed (6) + the headland wall (6)
 		List->EndRendering();
 		bSeabedRecorded = true;
+
+		// (d2b) THE OPAQUE COMPOSITE: the same 12 vertices into the WATER target, so the lake is shaded on
+		//       top of a real land / bed image instead of over a cleared colour. This is the exact shape
+		//       `FantasyScene` uses (the water pass LOADs the HDR scene and composites into it).
+		List->TransitionTexture(WaterColorTarget, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::ColorAttachment);
+		List->TransitionTexture(WaterDepth, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::DepthStencilAttachment);
+
+		Maho::FRHIRenderingColorAttachment CompositeColor{};
+		CompositeColor.Texture = WaterColorTarget;
+		CompositeColor.LoadOp = Maho::ERHILoadOp::Clear;
+		CompositeColor.StoreOp = Maho::ERHIStoreOp::Store;
+		CompositeColor.ClearValue = WaterDesc.ClearColor; // the sky the fixture never draws
+
+		Maho::FRHIRenderingDepthAttachment CompositeDepth{};
+		CompositeDepth.Texture = WaterDepth;
+		CompositeDepth.LoadOp = Maho::ERHILoadOp::Clear;
+		CompositeDepth.StoreOp = Maho::ERHIStoreOp::Store;
+		CompositeDepth.ClearDepth = 0.0f; // Reverse-Z far plane
+
+		Maho::FRHIRenderingInfo CompositeInfo{};
+		CompositeInfo.RenderArea = Maho::FRHIExtent2D{ KExtent, KExtent };
+		CompositeInfo.ColorAttachments =
+			std::span<const Maho::FRHIRenderingColorAttachment>(&CompositeColor, 1);
+		CompositeInfo.DepthAttachment = &CompositeDepth;
+
+		List->BeginRendering(CompositeInfo);
+		List->BindPipeline(SeabedPipeline);
+		List->BindVertexBuffer(0, SeabedVertices);
+		List->SetViewport(0.0f, 0.0f, static_cast<float>(KExtent), static_cast<float>(KExtent));
+		List->SetScissor(0, 0, KExtent, KExtent);
+		List->PushConstants(SeabedPipeline, 0u, static_cast<std::uint32_t>(sizeof(Maho::FMat4)),
+			&ViewProjection);
+		List->Draw(12u);
+		List->EndRendering();
 
 		// (d3) hand the opaque snapshot to the water, which knows nothing about who made it.
 		List->TransitionTexture(SceneColor, Maho::ERHITextureState::ColorAttachment,
@@ -11688,11 +11777,15 @@ void main()
 		float       MaxDepth = -1.0e9f;
 		/// @brief Sum of the pixel X indices, so the block can prove shallow really is on the LEFT.
 		double      SumPixelX = 0.0;
+		/// @brief Pixels that look like water (B-dominant) instead of like the land they should be.
+		std::size_t WaterLikePixels = 0;
 	};
 
 	FRegion Shallow{};
 	FRegion Deep{};
+	FRegion Land{};
 	std::size_t Unclassified = 0;
+	std::size_t HeadlandFootprint = 0;
 
 	for (std::uint32_t PixelY = 0; PixelY < KExtent; ++PixelY)
 	{
@@ -11710,6 +11803,54 @@ void main()
 				continue;
 			}
 			const Maho::FVec3 Direction = (FarPoint - NearPoint).Normalized();
+
+			// ── the occlusion fixture: the headland wall, BEFORE any water classification ──────────────
+			// A pixel the wall covers is either the crest (graded as LAND: the water must have discarded it)
+			// or the underwater foot of the wall (excluded, exactly like a pixel the bed itself owns).
+			if (std::fabs(Direction.Z) > 1.0e-6f)
+			{
+				const float WallT = (WaterHeadlandZ() - Eye.Z) / Direction.Z;
+				if (WallT > 0.0f)
+				{
+					const Maho::FVec3 Wall = Eye + Direction * WallT;
+					// A quarter-metre margin (~4 px at 20 m) keeps the rasteriser's coverage decision and
+					// this analytic test from disagreeing on a silhouette pixel.
+					constexpr float KMargin = 0.25f;
+					if (Wall.X > WaterHeadlandMinX() + KMargin && Wall.X < WaterHeadlandMaxX() - KMargin
+						&& Wall.Y > WaterHeadlandMinY() + KMargin
+						&& Wall.Y < WaterHeadlandMaxY() - KMargin)
+					{
+						++HeadlandFootprint;
+						if (Wall.Y > WaterHeadlandLandY())
+						{
+							const std::size_t Offset =
+								(static_cast<std::size_t>(PixelY) * KExtent + PixelX) * 4u;
+							const double R =
+								static_cast<double>(std::to_integer<int>(Pixels[Offset + 0u])) / 255.0;
+							const double G =
+								static_cast<double>(std::to_integer<int>(Pixels[Offset + 1u])) / 255.0;
+							const double B =
+								static_cast<double>(std::to_integer<int>(Pixels[Offset + 2u])) / 255.0;
+							const double Luminance = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+							++Land.Pixels;
+							Land.SumR += R;
+							Land.SumG += G;
+							Land.SumB += B;
+							Land.SumLuminance += Luminance;
+							Land.MaxLuminance = (Luminance > Land.MaxLuminance) ? Luminance
+																			   : Land.MaxLuminance;
+							// Water in this fixture is B/G-dominant and its foam is near white; the land is
+							// R-dominant and dark. Both tests would fire if a water fragment survived.
+							if (B > R + 0.03 || Luminance > 0.45)
+							{
+								++Land.WaterLikePixels;
+							}
+						}
+						continue; // the wall owns this pixel: neither a shallow nor a deep water column
+					}
+				}
+			}
+
 			if (!(Direction.Y < -0.02f))
 			{
 				++Unclassified; // the ray never reaches a bed below the surface (sky / horizon)
@@ -11844,6 +11985,33 @@ void main()
 	Checks.Expect(ShallowLum > 0.10 && DeepLum > 0.02,
 		"P4.5: both classes are genuinely shaded water (not the clear colour, which would mean the pass "
 		"drew nothing)");
+
+	// ── (e2) THE OCCLUSION COUNTER-PROOF: the headland keeps its colour, the water is gone ────────────
+	// Without the Reverse-Z discard the water pass paints its whole mesh over the frame (its own depth
+	// target is cleared to the far plane), so the crest of this wall would read as foam / sky reflection.
+	// Every land pixel must therefore still carry the land shader's OWN colour -- measured, not assumed.
+	const double LandR = Mean(Land, Land.SumR);
+	const double LandG = Mean(Land, Land.SumG);
+	const double LandB = Mean(Land, Land.SumB);
+	const double LandLum = Mean(Land, Land.SumLuminance);
+	std::printf("[P4.5] occluder: footprint=%llu px, land above water=%llu px, rgb=(%.4f,%.4f,%.4f) "
+				"lum=%.4f waterlike=%llu\n",
+		static_cast<unsigned long long>(HeadlandFootprint), static_cast<unsigned long long>(Land.Pixels),
+		LandR, LandG, LandB, LandLum, static_cast<unsigned long long>(Land.WaterLikePixels));
+	Checks.Expect(HeadlandFootprint > 3000u && Land.Pixels > 3000u,
+		"P4.5: the fixture really puts a headland ABOVE the water in the frame (>= 3000 land pixels) -- "
+		"the occlusion proof needs an occluder, not an empty claim");
+	Checks.Expect(std::fabs(LandR - static_cast<double>(WaterHeadlandColorR())) < 0.02
+			&& std::fabs(LandG - static_cast<double>(WaterHeadlandColorG())) < 0.02
+			&& std::fabs(LandB - static_cast<double>(WaterHeadlandColorB())) < 0.02,
+		"P4.5: HARD: the land at or in front of the water keeps the LAND shader's exact colour -- the water "
+		"pass discarded itself there instead of blending foam and sky reflection over dry ground");
+	Checks.Expect(Land.WaterLikePixels == 0u,
+		"P4.5: HARD: NOT ONE land pixel carries water colour (B-dominant or near-white) -- `if "
+		"(SceneDepthValue >= gl_FragCoord.z) discard;` is a per-pixel compare, not a pass-wide guess");
+	Checks.Expect(LandR > LandB * 2.0,
+		"P4.5: HARD: the surviving land is warm and R-dominant, i.e. it is the land and not a blue-tinted "
+		"water surface that happens to be dark");
 
 	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
 		"P4.5: HARD: the whole water block (cube + SDF upload, seabed pass, water pass, readback) recorded "

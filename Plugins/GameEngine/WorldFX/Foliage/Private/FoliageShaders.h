@@ -30,7 +30,9 @@ namespace Maho::FoliageShaders
 /// @brief `Foliage.Generate`: one invocation per density cell, `atomicAdd` into the compact blade list.
 ///
 /// The pass exists to make the plan a GPU-side one. Per cell it
-///   1. derives the cell's lattice centre and a deterministic hash jitter (`FoliageHash3`, sin-free),
+///   1. snaps the layer grid to whole WORLD lattice cells, derives the cell's world lattice centre and a
+///      deterministic hash jitter from the WORLD cell (`FoliageHash3`, sin-free) -- never from the
+///      layer-local thread index, so no blade can follow the camera,
 ///   2. rejects the annulus' outside (`InnerRadius` / `OuterRadius`),
 ///   3. samples the caller's height map for the ground height AND the central-difference normal (a steep
 ///      slope grows no grass),
@@ -86,12 +88,17 @@ void main()
     return;
   }
 
-  // 1) The lattice centre, then the deterministic jitter. `FoliageCellCenter` in the public header is the
-  //    CPU mirror of this exact expression.
-  vec2 Lattice = uGen.uGrid.xy + (vec2(Cell) + vec2(0.5) - 0.5 * vec2(uGen.uLayer.yz)) * uGen.uGrid.z;
-  vec3 TextureSeed = vec3(float(Cell.x), float(Cell.y), float(uGen.uLayer.w & 0xFFFF));
+  // 1) The world lattice centre, then the deterministic jitter. The grid ORIGIN is snapped to whole world
+  //    cells (`floor(center / spacing)`) and the hash takes the WORLD cell, so every blade stays 100 %
+  //    anchored to world coordinates regardless of camera motion: hashing the layer-local `Cell` (what
+  //    this kernel used to do) made the whole meadow translate rigidly with the eye, jitter and all.
+  //    `FoliageWorldCellOf` / `FoliageCellLattice` in `KFoliageGlsl` are the exact CPU mirrors.
+  float Spacing   = max(uGen.uGrid.z, 1.0e-3);
+  ivec2 WorldCell = FoliageWorldCellOf(uGen.uGrid.xy, Cell, uGen.uLayer.yz, Spacing);
+  vec2  Lattice   = FoliageCellLattice(WorldCell, Spacing);
+  vec3 TextureSeed = vec3(float(WorldCell.x), float(WorldCell.y), float(uGen.uLayer.w & 0xFFFF));
   vec3 JitterHash  = FoliageHash3(TextureSeed);
-  vec2 WorldXZ = Lattice + (JitterHash.xy - vec2(0.5)) * 2.0 * uGen.uGrid.w * uGen.uGrid.z;
+  vec2 WorldXZ = Lattice + (JitterHash.xy - vec2(0.5)) * 2.0 * uGen.uGrid.w * Spacing;
 
   // 2) The annulus: a square grid covers the layer's outer circle, the ring throws the corners away.
   vec2  Delta    = WorldXZ - uGen.uGrid.xy;

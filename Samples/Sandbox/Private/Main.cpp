@@ -16143,6 +16143,119 @@ void TestFoliagePlugin()
 			"Foliage: every cell is counted once (visible + culled never exceeds the grid)");
 	}
 
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2b) THE WORLD ANCHOR: the meadow is pinned to world coordinates and does NOT follow the camera
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// The bug this grades: the generator used to hash the LAYER-LOCAL cell index and to put the lattice
+	// origin at the raw camera XZ, so moving the eye by a centimetre translated the whole sea by that
+	// centimetre -- every blade slid along with the camera and popped every time a cell crossed the ring.
+	// Now the lattice is snapped to whole WORLD cells and every hash takes the WORLD cell, so a blade's
+	// world position is a pure function of the world: it may be SHOWN or not by the window the camera
+	// covers, but it can never move.
+	{
+		// One dense, fade-free probe layer: no distance fade means a cell's survival is decided by the hash
+		// alone, which is exactly what makes the two layouts comparable cell for cell.
+		Maho::FFoliageLayerPlan PlanA = Probe;
+		PlanA.CenterX = 0.0f;
+		PlanA.CenterZ = 0.0f;
+		PlanA.Spacing = 0.25f;
+		PlanA.CountX = 160u;
+		PlanA.CountZ = 160u;
+		PlanA.InnerRadius = 0.0f;
+		PlanA.OuterRadius = 18.0f;
+		PlanA.FadeStart = 18.0f;
+		PlanA.FadeEnd = 18.0f;
+
+		const std::array<float, 2> Steps{ 0.13f, 1.37f };
+		for (const float Step : Steps)
+		{
+			const Maho::FVec2 CameraA{ 0.0f, 0.0f };
+			const Maho::FVec2 CameraB{ Step, Step * 0.5f };
+			Maho::FFoliageLayerPlan PlanB = PlanA;
+			PlanB.CenterX = CameraB.X;
+			PlanB.CenterZ = CameraB.Y;
+
+			// The integer shift between the two windows: `worldCell = floor(eye / spacing) + cell - count/2`,
+			// so the cell of B that has the SAME world identity as cell `i` of A is `i + (centerCellB -
+			// centerCellA)`. Deriving it from the public helper keeps the test free of a second formula.
+			const Maho::FFoliageWorldCell WorldA0 = Maho::FoliageWorldCellOf(CameraA, 0u, 0u, PlanA.CountX,
+				PlanA.CountZ, PlanA.Spacing);
+			const Maho::FFoliageWorldCell WorldB0 = Maho::FoliageWorldCellOf(CameraB, 0u, 0u, PlanB.CountX,
+				PlanB.CountZ, PlanB.Spacing);
+			const std::int32_t DeltaX = WorldB0.X - WorldA0.X;
+			const std::int32_t DeltaZ = WorldB0.Z - WorldA0.Z;
+
+			std::uint32_t Compared = 0u;
+			std::uint32_t Mismatched = 0u;
+			double        WorstSlip = 0.0;
+			for (std::uint32_t CellZ = 0u; CellZ < PlanB.CountZ; ++CellZ)
+			{
+				for (std::uint32_t CellX = 0u; CellX < PlanB.CountX; ++CellX)
+				{
+					const std::int32_t CellAX = static_cast<std::int32_t>(CellX) + DeltaX;
+					const std::int32_t CellAZ = static_cast<std::int32_t>(CellZ) + DeltaZ;
+					if (CellAX < 0 || CellAZ < 0 || CellAX >= static_cast<std::int32_t>(PlanA.CountX)
+						|| CellAZ >= static_cast<std::int32_t>(PlanA.CountZ))
+					{
+						continue;
+					}
+					const Maho::FFoliageBladeCpu BladeB = Maho::FoliageEvaluateBladePlacementCpu(Config,
+						PlanB, CellX, CellZ, Input, NoFrustum, CameraB);
+					// Only the cells that are safely INSIDE both rings: the ring test itself is a function of
+					// the eye by definition, and grading it would grade the window, not the anchor.
+					const float DistB = std::sqrt(BladeB.WorldPosition.X * BladeB.WorldPosition.X
+						+ BladeB.WorldPosition.Z * BladeB.WorldPosition.Z);
+					const float DistA = std::sqrt(
+						(BladeB.WorldPosition.X - CameraA.X) * (BladeB.WorldPosition.X - CameraA.X)
+						+ (BladeB.WorldPosition.Z - CameraA.Y) * (BladeB.WorldPosition.Z - CameraA.Y));
+					if (DistB > PlanA.OuterRadius * 0.6f || DistA > PlanA.OuterRadius * 0.6f)
+					{
+						continue;
+					}
+					const Maho::FFoliageBladeCpu BladeA = Maho::FoliageEvaluateBladePlacementCpu(Config,
+						PlanA, static_cast<std::uint32_t>(CellAX), static_cast<std::uint32_t>(CellAZ),
+						Input, NoFrustum, CameraA);
+					if (!BladeA.bValid && !BladeB.bValid)
+					{
+						continue; // both windows agree the cell grows nothing: nothing to measure
+					}
+					++Compared;
+					const double SlipX = std::fabs(static_cast<double>(BladeA.Blade.WorldPos.X)
+						- static_cast<double>(BladeB.Blade.WorldPos.X));
+					const double SlipZ = std::fabs(static_cast<double>(BladeA.Blade.WorldPos.Z)
+						- static_cast<double>(BladeB.Blade.WorldPos.Z));
+					WorstSlip = (std::max)(WorstSlip, (std::max)(SlipX, SlipZ));
+					if (!BladeA.bValid || !BladeB.bValid
+						|| BladeA.Blade.WorldPos.X != BladeB.Blade.WorldPos.X
+						|| BladeA.Blade.WorldPos.Z != BladeB.Blade.WorldPos.Z
+						|| BladeA.Blade.WorldPos.Y != BladeB.Blade.WorldPos.Y
+						|| BladeA.Blade.PackedYawScale != BladeB.Blade.PackedYawScale
+						|| BladeA.Blade.TintR != BladeB.Blade.TintR
+						|| BladeA.Blade.TintG != BladeB.Blade.TintG
+						|| BladeA.Blade.TintB != BladeB.Blade.TintB
+						|| BladeA.Blade.BendFactor != BladeB.Blade.BendFactor)
+					{
+						++Mismatched;
+					}
+				}
+			}
+
+			std::printf("[Foliage] anchor: eye moved %.2f m -> %u shared blades, %u moved, worst slip %.9f m\n",
+				static_cast<double>(Step), static_cast<unsigned>(Compared),
+				static_cast<unsigned>(Mismatched), WorstSlip);
+			Expect(Compared > 2000u,
+				"Foliage: the anti-slip probe shares a real meadow between the two camera positions "
+				"(> 2000 common blades)");
+			Expect(Mismatched == 0u,
+				"Foliage: HARD: the meadow does NOT follow the camera -- every blade keeps its exact world "
+				"(x, z), yaw, scale, tint and wind phase when the eye moves (the lattice is snapped to whole "
+				"WORLD cells and every hash takes the world cell)");
+			Expect(WorstSlip == 0.0,
+				"Foliage: HARD: ZERO world-space slip (the worst displacement of a shared blade is exactly "
+				"0 m, not 'a small fraction of a cell')");
+		}
+	}
+
 	// The yaw/scale packing round-trips.
 	{
 		bool  bPacking = true;

@@ -583,29 +583,34 @@ struct FTimeRecipe
 [[nodiscard]] inline const std::array<FTimeRecipe, KFantasyTimePresetCount>& GetTimeRecipes()
 {
 	static const std::array<FTimeRecipe, KFantasyTimePresetCount> Recipes{ {
-	// ==== Golden: the fantasy dawn, a 16-degree sun, a gold horizon and an ozone-blue zenith ========
+	// ==== Golden: the fantasy dawn, a 16-degree sun, a CLEAR pale horizon and an ozone-blue zenith ======
+	// Deliberately free of the "muddy yellow" trap: the white balance is pulled back to 6300 K, the lift is
+	// zero and the fog is thin, so the morning reads as a clean transparent sunrise instead of a sepia wash.
 	{
 		"golden",
 		MakeDirection(-0.352f, 0.276f, 0.895f), // ~16 deg elevation, 65 deg off the vista axis
-		FVec3{ 118.0f, 92.0f, 64.0f },
-		4.6f, 1.00f,
-		0.52f, 1.00f, FVec3{ 0.16f, 0.24f, 0.15f }, 0.24f,
-		0.0007f, 0.026f, FVec3{ 0.185f, 0.230f, 0.320f }, FVec3{ 1.12f, 0.82f, 0.50f }, 7.5f,
-		FVec3{ 0.098f, 0.170f, 0.360f }, FVec3{ 0.560f, 0.430f, 0.300f }, FVec3{ 0.120f, 0.112f, 0.096f },
-		FVec3{ 1.00f, 0.70f, 0.34f }, 22.0f, 30.0f,
-		1.15f, 1.06f, FVec3{ 0.012f, 0.005f, -0.006f }, FVec3{ 1.07f, 1.01f, 0.93f }, 5880.0f, 1.05f,
+		FVec3{ 96.0f, 88.0f, 74.0f },
+		4.4f, 1.05f,
+		0.40f, 1.00f, FVec3{ 0.16f, 0.24f, 0.15f }, 0.24f,
+		0.00045f, 0.028f, FVec3{ 0.300f, 0.360f, 0.460f }, FVec3{ 1.10f, 0.92f, 0.72f }, 9.0f,
+		FVec3{ 0.090f, 0.185f, 0.400f }, FVec3{ 0.620f, 0.560f, 0.460f }, FVec3{ 0.120f, 0.112f, 0.096f },
+		FVec3{ 1.00f, 0.88f, 0.70f }, 14.0f, 60.0f,
+		1.10f, 1.04f, FVec3{ 0.0f, 0.0f, 0.0f }, FVec3{ 1.03f, 1.01f, 0.99f }, 6300.0f, 1.00f,
 	},
-	// ==== Noon: a 72-degree sun, a saturated blue zenith, a crisp long view =========================
+	// ==== Noon (THE DEFAULT): a 52-degree sun, a clean white beam, a neutral 6500 K grade ==============
+	// The opening look of the world: 56 lux of un-tinted sunlight ({56, 55.5, 54} is white to within 4 %),
+	// a strict D65 white balance and a neutral gain, so the frame reads as a clear high-noon day with a deep
+	// blue sky, a crisp emerald meadow and only a light blue aerial perspective (0.00055 / m).
 	{
 		"noon",
-		MakeDirection(-0.220f, 0.930f, 0.292f),
-		FVec3{ 52.0f, 50.5f, 47.5f },
-		5.2f, 1.12f,
-		0.45f, 1.00f, FVec3{ 0.20f, 0.26f, 0.16f }, 0.24f,
-		0.0021f, 0.032f, FVec3{ 0.46f, 0.58f, 0.74f }, FVec3{ 1.05f, 1.02f, 0.98f }, 18.0f,
-		FVec3{ 0.085f, 0.230f, 0.560f }, FVec3{ 0.480f, 0.600f, 0.760f }, FVec3{ 0.150f, 0.160f, 0.150f },
-		FVec3{ 1.00f, 0.96f, 0.86f }, 12.0f, 90.0f,
-		1.06f, 1.03f, FVec3{ 0.0f, 0.0f, 0.0f }, FVec3{ 1.0f, 1.0f, 1.0f }, 6480.0f, 0.92f,
+		MakeDirection(-0.370f, 0.788f, 0.492f), // ~52 deg elevation: modelling light, no dusk warmth
+		FVec3{ 56.0f, 55.5f, 54.0f },
+		5.4f, 1.10f,
+		0.42f, 1.00f, FVec3{ 0.20f, 0.26f, 0.16f }, 0.24f,
+		0.00055f, 0.030f, FVec3{ 0.520f, 0.640f, 0.800f }, FVec3{ 1.02f, 1.01f, 0.99f }, 20.0f,
+		FVec3{ 0.070f, 0.215f, 0.560f }, FVec3{ 0.560f, 0.690f, 0.830f }, FVec3{ 0.150f, 0.160f, 0.150f },
+		FVec3{ 1.00f, 0.99f, 0.96f }, 10.0f, 140.0f,
+		1.10f, 1.06f, FVec3{ 0.0f, 0.0f, 0.0f }, FVec3{ 1.0f, 1.0f, 1.0f }, 6500.0f, 1.00f,
 	},
 	// ==== Twilight: a 5-degree sun, a pink-violet horizon and a cyan zenith ========================
 	{

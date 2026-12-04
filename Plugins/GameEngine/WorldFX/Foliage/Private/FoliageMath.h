@@ -103,6 +103,10 @@ namespace Maho::FoliageDetail
 
 /// @brief Resolves `LayerCount` layers into concrete grids centred on `CameraXZ`.
 ///
+/// `Plan.CenterX / CenterZ` is the eye (the ring / fade / density window), NOT the lattice origin: the
+/// lattice itself is snapped to whole WORLD cells by `FoliageWorldCellOf`, which is what keeps every blade
+/// pinned to a world position instead of sliding along with the camera.
+///
 /// A layer's square grid has to COVER its outer circle, so `Count = ceil(2 * OuterRadius / Spacing)`; the
 /// annulus rejection then throws away the corners it does not need. That keeps the dispatch a plain 2D
 /// grid (no per-layer offset table, no scatter list) while the cells themselves are still a disc.
@@ -315,11 +319,14 @@ namespace Maho::FoliageDetail
 
 				// The jitter is recomputed here only to know WHERE to sample: the placement kernel below
 				// derives the identical position from the identical hash, so there is no second source of
-				// truth for a cell's world position.
-				const FVec3 Cell{ static_cast<float>(CellX), static_cast<float>(CellZ),
-					static_cast<float>(Plan.Seed & 0xFFFFu) };
+				// truth for a cell's world position. The hash input is the WORLD cell (not the layer-local
+				// index): that is what keeps the CPU fallback's meadow anchored to the ground exactly like
+				// the GPU `Foliage.Generate` kernel.
+				const FVec2 PlanCenter{ Plan.CenterX, Plan.CenterZ };
+				const FVec3 Cell = FoliageCellSeed(FoliageWorldCellOf(PlanCenter, CellX, CellZ,
+					Plan.CountX, Plan.CountZ, Plan.Spacing), Plan.Seed);
 				const FVec3 JitterHash = FoliageHash3(Cell);
-				const FVec2 Lattice = FoliageCellCenter(FVec2{ Plan.CenterX, Plan.CenterZ }, CellX, CellZ,
+				const FVec2 Lattice = FoliageCellCenter(PlanCenter, CellX, CellZ,
 					Plan.CountX, Plan.CountZ, Plan.Spacing);
 				const float SampleX = Lattice.X
 					+ (JitterHash.X - 0.5f) * 2.0f * Config.Jitter * Plan.Spacing;

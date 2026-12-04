@@ -183,8 +183,9 @@ struct FFantasySceneConfig
 	/// @brief The opening camera key frame.
 	EFantasyCameraPreset CameraPreset = EFantasyCameraPreset::Vista;
 
-	/// @brief The opening time of day.
-	EFantasyTimePreset TimePreset = EFantasyTimePreset::Golden;
+	/// @brief The opening time of day. `Noon` is the shipped default: a clean white sun, a neutral grade
+	///        and a light blue aerial perspective (the `T` key still cycles golden -> noon -> twilight).
+	EFantasyTimePreset TimePreset = EFantasyTimePreset::Noon;
 
 	/// @brief The tour schedule (the plugin cycles all four camera presets and all three time presets).
 	bool bTour = false;
@@ -243,7 +244,7 @@ struct FFantasySceneStats
 	std::uint32_t           Width  = 0;
 	std::uint32_t           Height = 0;
 	EFantasyCameraPreset    Camera = EFantasyCameraPreset::Vista;
-	EFantasyTimePreset      Time   = EFantasyTimePreset::Golden;
+	EFantasyTimePreset      Time   = EFantasyTimePreset::Noon;
 	bool                    bTour  = false;
 	ERHIFeatureLevel        FeatureLevel = ERHIFeatureLevel::HighEnd;
 };

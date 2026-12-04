@@ -834,41 +834,85 @@ struct FFoliageBladeCpu
 	EFoliageReject Reject = EFoliageReject::None;
 };
 
-/// @brief The lattice centre of one cell (`Center + (cell + 0.5 - 0.5 * Count) * Spacing`).
+/// @brief The integer WORLD lattice cell one grid cell of a layer maps to.
+///
+/// `X` / `Z` are GLOBAL integers (not the layer-local `0 .. Count-1` thread index), which is the whole
+/// anchor: `floor(center / spacing)` changes only when the eye crosses a whole cell, so the world lattice
+/// a camera sees is a STABLE set of world points, and a blade's jitter / yaw / scale / tint (which are all
+/// hashed from these integers) can never slide or pop as the camera moves.
+struct FFoliageWorldCell
+{
+	std::int32_t X = 0;
+	std::int32_t Z = 0;
+};
+
+/// @brief The world lattice cell of grid cell `(CellX, CellZ)` of a plan centred on `Center`.
+///
+/// `CenterCell = floor(Center / Spacing)`, `WorldCell = CenterCell + Cell - Count / 2`. Both the CPU kernel
+/// and the `Foliage.Generate` kernel evaluate exactly this (`FoliageWorldCellOf` in `KFoliageGlsl`), so a
+/// cell has ONE world identity no matter which side of the DLL boundary computes it.
+[[nodiscard]] inline FFoliageWorldCell FoliageWorldCellOf(FVec2 Center, std::uint32_t CellX,
+	std::uint32_t CellZ, std::uint32_t CountX, std::uint32_t CountZ, float Spacing) noexcept
+{
+	const float SafeSpacing = (Spacing > 0.0f) ? Spacing : 0.25f;
+	const std::int32_t CenterCellX = static_cast<std::int32_t>(std::floor(Center.X / SafeSpacing));
+	const std::int32_t CenterCellZ = static_cast<std::int32_t>(std::floor(Center.Y / SafeSpacing));
+	FFoliageWorldCell World{};
+	World.X = CenterCellX + static_cast<std::int32_t>(CellX)
+		- static_cast<std::int32_t>(((CountX > 0u) ? CountX : 1u) / 2u);
+	World.Z = CenterCellZ + static_cast<std::int32_t>(CellZ)
+		- static_cast<std::int32_t>(((CountZ > 0u) ? CountZ : 1u) / 2u);
+	return World;
+}
+
+/// @brief The hash input of a world cell: `(worldX, worldZ, seed & 0xFFFF)`, the SAME triple the GLSL hashes.
+///
+/// Hashing the WORLD cell (never the local thread index) is what makes every blade's jitter, yaw, scale,
+/// tint and density decision a pure function of world position -- i.e. what pins a blade to the ground.
+[[nodiscard]] inline FVec3 FoliageCellSeed(FFoliageWorldCell World, std::uint32_t Seed) noexcept
+{
+	return FVec3{ static_cast<float>(World.X), static_cast<float>(World.Z),
+		static_cast<float>(Seed & 0xFFFFu) };
+}
+
+/// @brief The WORLD position of one cell's lattice centre: `(WorldCell + 0.5) * Spacing`.
 ///
 /// Both the CPU kernel and `Foliage.Generate` evaluate exactly this, so a cell has ONE world position no
-/// matter which side of the DLL boundary computes it.
+/// matter which side of the DLL boundary computes it. It depends on the camera only through the whole-cell
+/// snap of `FoliageWorldCellOf`: a 0.13 m step of the eye moves NO blade unless it crosses a cell edge,
+/// and when it does the grid shifts by exactly one whole cell (a blade never slides part of the way).
 [[nodiscard]] inline FVec2 FoliageCellCenter(FVec2 Center, std::uint32_t CellX, std::uint32_t CellZ,
 	std::uint32_t CountX, std::uint32_t CountZ, float Spacing) noexcept
 {
 	const float SafeSpacing = (Spacing > 0.0f) ? Spacing : 0.0f;
-	const float OffsetX = static_cast<float>(CellX) + 0.5f
-		- 0.5f * static_cast<float>((CountX > 0u) ? CountX : 1u);
-	const float OffsetZ = static_cast<float>(CellZ) + 0.5f
-		- 0.5f * static_cast<float>((CountZ > 0u) ? CountZ : 1u);
-	return FVec2{ Center.X + OffsetX * SafeSpacing, Center.Y + OffsetZ * SafeSpacing };
+	const FFoliageWorldCell World = FoliageWorldCellOf(Center, CellX, CellZ, CountX, CountZ, Spacing);
+	return FVec2{ (static_cast<float>(World.X) + 0.5f) * SafeSpacing,
+		(static_cast<float>(World.Z) + 0.5f) * SafeSpacing };
 }
 
 /// @brief The shared placement kernel: jitter, ring test, slope / water / density filters, fade, frustum.
 ///
 /// This is the CPU half of `Foliage.Generate`, and it runs the identical arithmetic:
 /// @code
-///   cellWorld = Center + ((cell + 0.5) / Count - 0.5) * (Count * Spacing)
-///   jitter    = (hash3(cell, seed).xy - 0.5) * 2 * Jitter * Spacing
+///   worldCell = floor(Center / Spacing) + cell - Count / 2      // the camera positions the WINDOW only
+///   cellWorld = (worldCell + 0.5) * Spacing                     // ... the blade lives at a WORLD point
+///   jitter    = (hash3(worldCell, seed).xy - 0.5) * 2 * Jitter * Spacing
 ///   reject if  |cellWorld - Center| outside [Inner, Outer]
 ///   reject if  1 - Normal.y > SlopeThreshold              (a cliff)
 ///   reject if  Height < WaterLevel + WaterClearance        (a lake bed)
-///   reject if  hash3(cell + k2, seed + k3).x > Density * DensityScale
-///   reject if  hash3(cell + k4, seed + k5).y > fade        (the distance fade)
+///   reject if  hash3(worldCell + k2, seed + k3).x > Density * DensityScale
+///   reject if  hash3(worldCell + k4, seed + k5).y > fade        (the distance fade)
 ///   reject if  !FoliageSphereInFrustum(root, 0.5 * height * scale)
 ///   keep:      yaw = hash.z * 2pi, scale = lerp(Min, Max, hash2.y), tint from hash2.z
 /// @endcode
+/// Every hash above takes the WORLD cell, never the layer-local index, which is exactly why the meadow is
+/// anchored: the camera only decides which window of the world lattice is drawn, never where a blade is.
 /// @param Config The meadow configuration.
 /// @param Plan The resolved layer this cell belongs to.
 /// @param CellX / CellZ The cell coordinate inside the layer's square grid.
 /// @param Input The height / normal / density the caller sampled AT the jittered position.
 /// @param FrustumPlanes The six planes (an empty span culls nothing).
-/// @param CameraXZ The camera's world XZ (the ring / fade centre; it IS the plan's centre).
+/// @param CameraXZ The camera's world XZ (the ring / fade centre; it is NOT the lattice origin).
 [[nodiscard]] inline FFoliageBladeCpu FoliageEvaluateBladePlacementCpu(const FFoliageConfig& Config,
 	const FFoliageLayerPlan& Plan, std::uint32_t CellX, std::uint32_t CellZ,
 	const FFoliagePlacementInput& Input, std::span<const FVec4> FrustumPlanes, FVec2 CameraXZ) noexcept
@@ -879,12 +923,13 @@ struct FFoliageBladeCpu
 	const float Spacing = (Plan.Spacing > 0.0f) ? Plan.Spacing : 0.25f;
 	const float Jitter = (Config.Jitter > 0.0f) ? ((Config.Jitter < 1.0f) ? Config.Jitter : 1.0f) : 0.0f;
 
-	const FVec3 Cell{ static_cast<float>(CellX), static_cast<float>(CellZ),
-		static_cast<float>(Plan.Seed & 0xFFFFu) };
+	const FVec2 PlanCenter{ Plan.CenterX, Plan.CenterZ };
+	const FFoliageWorldCell World = FoliageWorldCellOf(PlanCenter, CellX, CellZ, Plan.CountX,
+		Plan.CountZ, Spacing);
+	const FVec3 Cell = FoliageCellSeed(World, Plan.Seed);
 
 	// The un-jittered lattice point of this cell (its centre), then the deterministic jitter.
-	const FVec2 Lattice = FoliageCellCenter(FVec2{ Plan.CenterX, Plan.CenterZ }, CellX, CellZ,
-		Plan.CountX, Plan.CountZ, Spacing);
+	const FVec2 Lattice = FoliageCellCenter(PlanCenter, CellX, CellZ, Plan.CountX, Plan.CountZ, Spacing);
 
 	const FVec3 JitterHash = FoliageHash3(Cell);
 	const float WorldX = Lattice.X + (JitterHash.X - 0.5f) * 2.0f * Jitter * Spacing;
@@ -1461,6 +1506,26 @@ vec3 FoliageHash3(vec3 P)
   float Hz = Z + D;
   return vec3(FoliageFract((Hx + Hy) * Hz), FoliageFract((Hx + Hz) * Hy),
     FoliageFract((Hy + Hz) * Hx));
+}
+
+// The integer WORLD lattice cell of one layer cell -- the CPU mirror is `FoliageWorldCellOf`.
+//
+// `floor(center / spacing)` only changes when the eye crosses a whole cell, so the world lattice a camera
+// sees is a STABLE set of world points: a blade's jitter / yaw / scale / tint / density decision is hashed
+// from these integers, so it can never slide or pop as the camera moves. Hashing the layer-LOCAL cell
+// index instead would make the whole meadow translate rigidly with the eye -- the exact bug this fixes.
+ivec2 FoliageWorldCellOf(vec2 CenterXZ, ivec2 Cell, ivec2 Count, float Spacing)
+{
+  float SafeSpacing = max(Spacing, 1.0e-3);
+  ivec2 CenterCell  = ivec2(floor(CenterXZ / SafeSpacing));
+  return CenterCell + Cell - (Count / 2);
+}
+
+// The world position of a world cell's lattice centre (`(worldCell + 0.5) * spacing`), the CPU mirror of
+// `FoliageCellCenter`.
+vec2 FoliageCellLattice(ivec2 WorldCell, float Spacing)
+{
+  return (vec2(WorldCell) + vec2(0.5)) * max(Spacing, 1.0e-3);
 }
 
 // The 32 B blade record, decoded from its EIGHT uint words.
