@@ -118,8 +118,8 @@ maho_group_sources(MahoSandbox)
 # `GPUParticles.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel VoxelSDF
-	SurfaceCache Atmosphere PostProcess Terrain Water Foliage VolumetricCloud GPUParticles)
+	Physics NanoMesh ScriptBindings PCGGeom PCGScatter PCGTex2D PCGAudio VirtualTexture SpatialAccel
+	VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage VolumetricCloud GPUParticles)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -148,6 +148,13 @@ target_link_libraries(MahoSandbox PRIVATE
 	NanoMesh.Interfaces
 	ScriptBindings.Interfaces
 	PCGGeom.Interfaces
+	# `PCGScatter/IPCGScatter.h` (M4-B installs the plugin ALONE first -- proving it has no runtime
+	# dependency at all -- scatters a three-layer ecology over a real height field, audits every spacing /
+	# suppression / spline / filter rule, and then drives the whole `PCGGeom -> NanoMesh + MeshSDF ->
+	# `.masset` -> VFS -> decode` production loop) is header-only too: include paths only, zero `.lib`.
+	# Its `NanoMesh.Interfaces` / `VoxelSDF.Interfaces` / `Asset.Interfaces` dependencies are the same
+	# headers this target already names transitively.
+	PCGScatter.Interfaces
 	PCGTex2D.Interfaces
 	PCGAudio.Interfaces
 	VirtualTexture.Interfaces

@@ -103,7 +103,7 @@ bool FPCGMaterialService::Startup(Maho::FModuleContext& Context)
 		return false;
 	}
 	MAHO_LOG_INFO("PCGMaterial",
-		"GPU procedural-material service installed (29 bake kernels + 48 named PBR presets)");
+		"GPU procedural-material service installed (35 bake kernels + 37 sets + 60 named PBR presets)");
 	return true;
 }
 
@@ -170,7 +170,7 @@ bool FPCGMaterialService::Initialize(std::uint32_t BaseResolution)
 	MaterialPipelines.assign(KSurfTypeCount, FPipelineEntry{});
 	SobelPipeline = FPipelineEntry{};
 
-	// The Sobel kernel is needed by EVERY bake, so it is compiled here (one shader); the 27 material
+	// The Sobel kernel is needed by EVERY bake, so it is compiled here (one shader); the 35 material
 	// kernels are compiled lazily, the first time a set that needs one is baked.
 	if (!EnsureSobelPipeline())
 	{

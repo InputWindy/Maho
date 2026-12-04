@@ -1,0 +1,483 @@
+/// @file
+/// @brief Pure interface for the ECOLOGY SCATTER + OFFLINE PCG ASSET BAKERY mechanism
+///        (`IPCGScatterService`): a deterministic Bridson blue-noise scatter engine over a caller-supplied
+///        height field, and the `FPCGMeshData -> NanoMesh Cluster-LOD DAG + MeshSDF -> .masset` production
+///        pipeline.
+///
+/// Design red lines this header encodes (each one is a build-level guarantee, not a convention):
+///   - **ZERO RHI / ZERO Render / ZERO WorldFX / ZERO GPUDriven / ZERO VirtualTexture.** The header
+///     includes `Math`, the three pure value headers (`PCGGeom/IPCGGeom.h`, `NanoMesh/INanoMesh.h`,
+///     `VoxelSDF/IVoxelSDF.h`) and the `.masset` container header -- nothing else. There is no texture
+///     handle, no pipeline, no command list and no Vulkan type anywhere in the ABI, so `PCGScatter.dll`
+///     installs in a CLI / cooker / server process and its PE import table stays
+///     `MahoCore.dll + CRT + KERNEL32.dll`.
+///   - **ZERO terrain coupling.** `FPCGScatterSurfaceView` is a plain height grid: any producer (the
+///     `Terrain` plugin's CDLOD height field, a cooked `.raw`, an imported DEM, a test fixture) fills the
+///     same value, and the scatter engine never learns where it came from.
+///   - **ZERO app assumption.** The header never mentions an entity, a level, a scene or a game mode. It
+///     speaks about surfaces, layers and instances; the game decides what an archetype id means.
+///   - **Deterministic by construction.** Every random decision comes from a SplitMix64 stream seeded by
+///     `FPCGBiomeLayerDesc::Seed`, and the output is emitted in a total order (`LayerId`, then `Z`, then
+///     `X`, then `SeedHash`), so the same input always yields a byte-identical instance array -- on any
+///     machine, in any process, on any run.
+///
+/// @note The scatter contract (what "zero interpenetration" really means here):
+///       - **Same-layer spacing**: for any two instances of ONE layer, `distance >= MinSpacing` exactly.
+///         The sampler is Bridson's Poisson-disk algorithm with a `MinSpacing / sqrt(2)` cell grid, whose
+///         rejection test is `dist^2 < r^2`, so an accepted sample is never closer than `r` to another.
+///       - **Cross-layer suppression**: a candidate of layer `L` is REJECTED when an already accepted
+///         instance of a `bDominant` layer `D` that comes BEFORE `L` in the layer array lies inside
+///         `D::ExclusionRadius` -- unless `L` declares an `UnderstoryBoost`, which is the one documented
+///         exception (a forest floor is supposed to grow inside the canopy). That is what makes "a big
+///         tree suppresses the other trees / a boulder keeps the shrubs out" a hard rule instead of a
+///         weight, and the order of the layer array is the priority order.
+///       - **Understory boost**: a candidate inside a dominant instance's radius is accepted with the
+///         probability `min(Density * (1 + UnderstoryBoost), 1)`, which is how a forest floor raises its
+///         shrub / mushroom weight without ever breaking a spacing rule.
+///       - **Filters are hard**: `[MinHeight, MaxHeight]`, `[MinSlopeDeg, MaxSlopeDeg]` and
+///         `[MinDistanceFromWater, MaxDistanceFromWater]` are exact inclusive ranges on the sampled
+///         surface, and every exclusion spline rejects anything inside `HalfWidth` of its polyline.
+#pragma once
+
+#include <Asset/AssetContainer.h>
+#include <Core/Module/ServiceRegistry.h>
+#include <Math/IMath.h>
+#include <NanoMesh/INanoMesh.h>
+#include <PCGGeom/IPCGGeom.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace Maho
+{
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 1) The terrain abstraction (a height grid, never a `Terrain` handle)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief A borrowed height field: the ONLY thing the scatter engine knows about the ground.
+///
+/// The grid is `GridWidth * GridHeight` metres, row-major (`Z * GridWidth + X`), and covers the world
+/// rectangle `[WorldOriginX, WorldOriginX + WorldSizeX] x [WorldOriginZ, WorldOriginZ + WorldSizeZ]`.
+/// Texel `(x, z)` is the surface height AT ITS CENTRE, i.e. `WorldOriginX + (x + 0.5) * WorldSizeX /
+/// GridWidth`, which is the same bilinear convention the `Terrain` shader samples with.
+///
+/// `WaterLevel` is the world `Y` of the water plane; the "distance from water" filter is
+/// `SampleHeight - WaterLevel` (positive above the surface, negative under it), so a reed layer is
+/// `[0.05, 1.2]` and a river-bed gravel layer is `[-3, -0.05]` with the same field.
+struct FPCGScatterSurfaceView
+{
+	/// @brief World X of the grid's first texel centre minus half a texel (`origin` of the rectangle).
+	float WorldOriginX = 0.0f;
+
+	/// @brief World Z of the grid's rectangle origin.
+	float WorldOriginZ = 0.0f;
+
+	/// @brief World extent along X, in metres.
+	float WorldSizeX = 0.0f;
+
+	/// @brief World extent along Z, in metres.
+	float WorldSizeZ = 0.0f;
+
+	/// @brief Texels along X (`>= 2`).
+	std::uint32_t GridWidth = 0;
+
+	/// @brief Texels along Z (`>= 2`).
+	std::uint32_t GridHeight = 0;
+
+	/// @brief `GridWidth * GridHeight` heights, row-major (`Z * GridWidth + X`).
+	std::span<const float> Heights{};
+
+	/// @brief World `Y` of the water plane (the reference of the water-distance filter).
+	float WaterLevel = 0.0f;
+
+	/// @brief `true` when the grid is consistent (positive extents, `>= 2` texels, exact sample count).
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		if (!(WorldSizeX > 0.0f) || !(WorldSizeZ > 0.0f) || GridWidth < 2u || GridHeight < 2u)
+		{
+			return false;
+		}
+		return Heights.size() == static_cast<std::size_t>(GridWidth) * GridHeight;
+	}
+};
+
+/// @brief A path / river / plaza centreline that NOTHING may grow inside.
+///
+/// The polyline is a list of world `XZ` points (at least two for a real segment); `HalfWidth` is the
+/// exclusion radius around it, in metres. A stone road, a river bed and a village square are all the same
+/// value: the scatter engine rejects any candidate whose `XZ` distance to the polyline is `<= HalfWidth`.
+struct FPCGExclusionSpline
+{
+	/// @brief World `XZ` points of the centreline (2+ for a segment; a single point is a disc).
+	std::vector<FVec2> Points;
+
+	/// @brief Exclusion radius around the polyline, in metres (`0` disables the spline).
+	float HalfWidth = 0.0f;
+
+	/// @brief Diagnostic label (`"VillageRoad"`); never a lookup key.
+	std::string DebugName;
+};
+
+/// @brief What the surface answers at one world position (the inputs every filter grades).
+struct FPCGScatterSurfaceSample
+{
+	/// @brief Bilinear surface height at the sample, in metres.
+	float Height = 0.0f;
+
+	/// @brief Unit surface normal from the central differences.
+	FVec3 Normal{ 0.0f, 1.0f, 0.0f };
+
+	/// @brief Slope in degrees (`0` == flat, `90` == a vertical wall).
+	float SlopeDegrees = 0.0f;
+
+	/// @brief `Height - WaterLevel` in metres (negative under water).
+	float DistanceFromWater = 0.0f;
+
+	/// @brief `true` when the sample is inside the grid rectangle (edge queries still answer a value).
+	bool bInsideWorld = false;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 2) The ecology rules
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief Which of the four offline-baked fantasy assets a layer instantiates.
+///
+/// The ordinals are FROZEN because they are written into `FPCGScatterInstance::ArchetypeId` and travel
+/// into a cooked layout file. They match the order `PCGGeom` grew them in for M4-A, so a layer's
+/// archetype id is also the index of the generator that produces its mesh.
+enum class EPCGScatterArchetypeType : std::uint8_t
+{
+	Tree          = 0, ///< `MakeTree` -- the ancient tree / conifer / cherry.
+	Rock          = 1, ///< `MakeRock` -- the boulder, the cliff block, the floating island.
+	FantasyArch   = 2, ///< `MakeFantasyArch` -- the ruin portal / bridge arch.
+	FantasyTower  = 3, ///< `MakeFantasyTower` -- the spire / mill / castle lookout.
+};
+
+/// @brief One ecology layer: what to place, how densely, where it may go and how it is transformed.
+///
+/// The filter fields are INCLUSIVE ranges and are compared against `FPCGScatterSurfaceSample`, so a layer
+/// that only wants a cliff is `[35, 90]` on slope and a layer that only wants a river bank is
+/// `[0.05, 1.5]` on the water distance.
+struct FPCGBiomeLayerDesc
+{
+	/// @brief Stable id written into every instance of this layer (also the output sort key).
+	std::uint32_t LayerId = 0;
+
+	/// @brief Which baked archetype this layer instances (see `EPCGScatterArchetypeType`).
+	std::uint32_t AssetArchetypeId = 0;
+
+	/// @brief Minimum centre distance between two instances of THIS layer, in metres (`>= 0`).
+	float MinSpacing = 4.0f;
+
+	/// @brief Radius inside which an instance of this layer suppresses EVERY other layer (`0` = never).
+	float ExclusionRadius = 0.0f;
+
+	/// @brief `true` when this layer suppresses the others (big trees / boulders), `false` when it is
+	///        suppressed (shrubs, flowers, mushrooms). Process dominant layers first.
+	bool bDominant = false;
+
+	/// @brief Acceptance-probability multiplier for a candidate inside a dominant instance's radius.
+	///
+	/// `0` == no boost (the layer is suppressed exactly like everything else), `1` == doubled weight,
+	/// `3` == quadrupled. The probability is `min(Density * (1 + UnderstoryBoost), 1)`, so it can only
+	/// ever raise a candidate's chance -- a spacing rule is never weakened by it.
+	float UnderstoryBoost = 0.0f;
+
+	/// @brief Base acceptance probability of a candidate that passes every filter (`1` == accept all).
+	float Density = 1.0f;
+
+	/// @brief Inclusive surface-height range, in metres.
+	float MinHeight = -1.0e9f;
+	float MaxHeight = 1.0e9f;
+
+	/// @brief Inclusive slope range, in degrees.
+	float MinSlopeDeg = 0.0f;
+	float MaxSlopeDeg = 90.0f;
+
+	/// @brief Inclusive distance-from-water range, in metres (negative == under the water plane).
+	float MinDistanceFromWater = -1.0e9f;
+	float MaxDistanceFromWater = 1.0e9f;
+
+	/// @brief Uniform scale range (`MinScale == MaxScale` disables the per-instance variation).
+	float MinScale = 1.0f;
+	float MaxScale = 1.0f;
+
+	/// @brief How far the instance's up axis follows the surface normal.
+	///
+	/// `0` == perfectly vertical (a tree trunk), `0.8` == mostly following the slope (a boulder bedded
+	/// into a hillside), `1` == exactly the surface normal. The blend is a slerp of `+Y` towards `Normal`.
+	float AlignToNormalFactor = 0.0f;
+
+	/// @brief How far the instance is pushed INTO the ground along `-Y`, in metres (never a floating prop).
+	float SinkIntoGround = 0.0f;
+
+	/// @brief Keeps every instance at least this far from the surface rectangle's border, in metres.
+	float EdgeMargin = 0.0f;
+
+	/// @brief Hard cap on the instances of this layer (`0` == no instances at all).
+	std::uint32_t MaxInstances = 4096;
+
+	/// @brief Deterministic seed of this layer's random stream (spacing, scale, yaw, probability).
+	std::uint32_t Seed = 1;
+};
+
+/// @brief The whole scatter job: one surface, N layers and the exclusion paths.
+struct FPCGScatterWorldDesc
+{
+	/// @brief The ground (see `FPCGScatterSurfaceView`).
+	FPCGScatterSurfaceView Surface{};
+
+	/// @brief The ecology layers, in PROCESS order (dominant layers first).
+	std::vector<FPCGBiomeLayerDesc> Layers;
+
+	/// @brief Roads / rivers / plazas nothing may grow inside.
+	std::vector<FPCGExclusionSpline> ExclusionSplines;
+
+	/// @brief Radius of the central difference the slope normal is taken with, in metres (`0.5` default).
+	float SlopeSampleRadius = 0.5f;
+};
+
+/// @brief One placed instance: transform, identity and the sample it was accepted against.
+struct FPCGScatterInstance
+{
+	/// @brief World position of the instance origin (already `SinkIntoGround`-adjusted).
+	FVec3 Position{};
+
+	/// @brief `Rz * Ry * Rx` Euler rotation in RADIANS (the `FMat4::MakeTRS` convention).
+	FVec3 RotationEuler{};
+
+	/// @brief Uniform scale applied on every axis.
+	FVec3 Scale{ 1.0f, 1.0f, 1.0f };
+
+	/// @brief `T * R * S`: exactly `FMat4::MakeTRS(Position, RotationEuler, Scale)`.
+	FMat4 ModelMatrix{};
+
+	/// @brief The layer that produced this instance.
+	std::uint32_t LayerId = 0;
+
+	/// @brief The archetype (see `EPCGScatterArchetypeType`).
+	std::uint32_t ArchetypeId = 0;
+
+	/// @brief Deterministic per-instance hash (usable as a per-prop shader seed).
+	std::uint32_t SeedHash = 0;
+
+	/// @brief The surface height BEFORE `SinkIntoGround` was applied (metres).
+	float GroundHeight = 0.0f;
+
+	/// @brief The surface slope at the accepted position, in degrees.
+	float GroundSlopeDeg = 0.0f;
+};
+
+/// @brief How many interpenetration / filter violations one scatter run produced.
+///
+/// The service reports them instead of hiding them: every field must be `0` for a legal layout, and a
+/// regression asserts exactly that. `UntestedPairs` is the number of same-layer pairs the audit visited,
+/// so "0 violations" can never be the trivial answer of an empty audit.
+struct FPCGScatterAudit
+{
+	/// @brief Same-layer pairs closer than their layer's `MinSpacing`.
+	std::uint64_t SpacingViolations = 0;
+
+	/// @brief Pairs where a dominant layer's `ExclusionRadius` was violated by another layer.
+	std::uint64_t ExclusionViolations = 0;
+
+	/// @brief Instances whose `XZ` distance to an exclusion spline is `<= HalfWidth`.
+	std::uint64_t SplineViolations = 0;
+
+	/// @brief Instances outside their layer's `[MinHeight, MaxHeight]` range.
+	std::uint64_t HeightViolations = 0;
+
+	/// @brief Instances outside their layer's `[MinSlopeDeg, MaxSlopeDeg]` range.
+	std::uint64_t SlopeViolations = 0;
+
+	/// @brief Instances outside their layer's water-distance range.
+	std::uint64_t WaterViolations = 0;
+
+	/// @brief Same-layer pairs the audit actually examined (`n * (n - 1) / 2` per layer, summed).
+	std::uint64_t TestedPairs = 0;
+
+	/// @brief The worst same-layer distance the audit measured (metres; `+inf` when nothing was tested).
+	float WorstSpacing = 1.0e30f;
+
+	/// @brief `true` when every violation counter is zero AND at least one pair was tested.
+	[[nodiscard]] bool IsClean() const noexcept
+	{
+		return SpacingViolations == 0u && ExclusionViolations == 0u && SplineViolations == 0u
+			&& HeightViolations == 0u && SlopeViolations == 0u && WaterViolations == 0u
+			&& TestedPairs > 0u;
+	}
+};
+
+/// @brief The statistics of one scatter run (the numbers a production report prints).
+struct FPCGScatterStats
+{
+	std::uint64_t CandidateAttempts = 0; ///< Bridson candidates the sampler tried.
+	std::uint64_t SpacingRejections  = 0; ///< candidates killed by the same-layer Poisson-disk radius.
+	std::uint64_t FilterRejections   = 0; ///< candidates killed by a height / slope / water / edge filter.
+	std::uint64_t SplineRejections   = 0; ///< candidates killed by an exclusion spline.
+	std::uint64_t ExclusionRejections = 0; ///< candidates killed by a dominant layer's radius.
+	std::uint64_t UnderstoryBoosts   = 0; ///< candidates whose weight was raised by an understory layer.
+	std::uint64_t DensityRejections  = 0; ///< candidates killed by the (boosted) density probability.
+	std::uint64_t AcceptedInstances  = 0; ///< instances written to the output.
+	std::uint32_t LayersProcessed    = 0; ///< how many layers the run visited.
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 3) The offline PCG asset bakery (`PCGGeom -> NanoMesh + MeshSDF -> .masset`)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief One bake job: a procedural mesh, where to write it and the two cook knobs.
+///
+/// The source mesh is a `PCGGeom` value, so the caller does:
+/// @code
+/// FPCGBakeRequest Request;
+/// Request.SourceMesh     = Geom->MakeTree(TreeDesc);
+/// Request.VirtualOutputDir = "/Game/PCG/Fantasy";
+/// Request.AssetBaseName  = "AncientTree";
+/// FPCGBakeResult Result;
+/// Scatter->BakePcgMeshToDisk(Request, Result);
+/// @endcode
+/// and the runtime then streams `<Base>.nanomesh.masset` page by page into `GPUDriven`
+/// (`RegisterStreamingNanoMesh`) and reloads `<Base>.meshsdf.masset` into `VoxelSDF`.
+struct FPCGBakeRequest
+{
+	/// @brief The procedural mesh (positions / normals / UV0 / indices, plus optional tangents + colours).
+	FPCGMeshData SourceMesh;
+
+	/// @brief Canonical virtual directory (`"/Game/PCG"`), no trailing `/`.
+	std::string VirtualOutputDir = "/Game/PCG";
+
+	/// @brief Base name of the two files (`"AncientTree"` -> `AncientTree.nanomesh.masset`, ...).
+	std::string AssetBaseName = "PCGAsset";
+
+	/// @brief The Cluster-LOD DAG knobs handed to `INanoMeshService::BuildClusterHierarchy`.
+	FNanoMeshBuildOptions NanoOptions{};
+
+	/// @brief Voxels per axis of the baked mesh SDF (clamped to `[8, 256]`).
+	std::uint32_t SdfResolution = 24;
+
+	/// @brief AABB expansion of the SDF block, as a fraction of its largest extent.
+	float SdfBoundsMargin = 0.25f;
+
+	/// @brief PHYSICAL directory used when no writable VFS mount accepted the file (may be empty).
+	///
+	/// Empty means "VFS only": a process with no `VFS` (or with a read-only mount table) then fails the
+	/// bake instead of silently writing nowhere. A non-empty value is the offline-cooker path.
+	std::string PhysicalOutputDir;
+};
+
+/// @brief What one bake produced: identities, paths, the DAG shape and the two payload sizes.
+struct FPCGBakeResult
+{
+	/// @brief Deterministic guid of the `.masset` holding the Cluster-LOD DAG.
+	FAssetGuid NanoMeshGuid{};
+
+	/// @brief Deterministic guid of the `.masset` holding the 3D mesh SDF.
+	FAssetGuid MeshSdfGuid{};
+
+	/// @brief The virtual path the DAG was written to (empty when only the physical path was used).
+	std::string NanoMeshVirtualPath;
+
+	/// @brief The virtual path the SDF was written to.
+	std::string MeshSdfVirtualPath;
+
+	/// @brief The physical path actually written (empty when the VFS took the file).
+	std::string NanoMeshPhysicalPath;
+	std::string MeshSdfPhysicalPath;
+
+	std::uint32_t ClusterCount      = 0; ///< clusters of the baked DAG.
+	std::uint32_t GroupCount        = 0; ///< simplification groups.
+	std::uint32_t LodCount          = 0; ///< LOD levels the DAG really has (>= 1).
+	std::uint32_t PageCount         = 0; ///< streaming pages (`Pages[0]` is the Root Page).
+	std::uint32_t VertexCount       = 0; ///< vertices of the cooked asset.
+	std::uint32_t TriangleCount     = 0; ///< triangles of the cooked index array.
+	std::uint64_t NanoMeshBytes     = 0; ///< `.masset` image size, header included.
+	std::uint64_t SdfBytes          = 0; ///< `.masset` image size, header included.
+
+	/// @brief `true` when the two files went through `IVirtualFileSystem::WriteFile`.
+	bool bWroteThroughVfs = false;
+
+	/// @brief `true` when BOTH assets were encoded and written (the only success value).
+	bool bSucceeded = false;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 4) The service
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The ecology-scatter + offline-bake mechanism (implemented by `PCGScatter.dll`).
+///
+/// Every method is `const` because the service owns no mutable state at all -- it is a pure function
+/// table behind a DLL boundary, so any number of threads may scatter / bake concurrently as long as
+/// each call owns its own request and output.
+class IPCGScatterService
+{
+public:
+	virtual ~IPCGScatterService() = default;
+
+	/// @brief Samples the surface at one world position (the CPU reference every filter uses).
+	///
+	/// Returns `false` (with `OutSample` cleared) for an invalid surface view; a position OUTSIDE the
+	/// rectangle is clamped to the nearest edge texel and still answers, with `bInsideWorld == false`.
+	virtual bool SampleSurface(const FPCGScatterSurfaceView& Surface, float WorldX, float WorldZ,
+		FPCGScatterSurfaceSample& OutSample) const = 0;
+
+	/// @brief Runs the whole scatter job and replaces `OutInstances` with the accepted layout.
+	///
+	/// The output is a total order (`LayerId`, `Z`, `X`, `SeedHash`), so two runs of the same
+	/// description are byte-identical. `OutStats` (optional) receives the run's counters.
+	/// @return `false` (with `OutInstances` cleared) for an invalid surface or an empty layer list.
+	virtual bool ScatterWorld(const FPCGScatterWorldDesc& Desc,
+		std::vector<FPCGScatterInstance>& OutInstances, FPCGScatterStats* OutStats = nullptr) const = 0;
+
+	/// @brief Audits a layout against the rules it was generated from (the "0 violations" proof).
+	///
+	/// The audit is a brute-force oracle independent of the sampler: it re-samples the surface at every
+	/// instance, re-measures every same-layer pair, every dominant-layer pair and every spline distance,
+	/// and reports what it found. It is O(n^2) on purpose -- a regression wants the naive truth.
+	virtual void AuditScatter(const FPCGScatterWorldDesc& Desc,
+		std::span<const FPCGScatterInstance> Instances, FPCGScatterAudit& OutAudit) const = 0;
+
+	/// @brief Bakes ONE procedural mesh into a paged NanoMesh `.masset` AND a MeshSDF `.masset`.
+	///
+	/// The steps are the plan's "zero external DCC" workflow:
+	///   1. `FPCGMeshData` (positions / normals / UV0 / indices, plus the optional `Tangents` and
+	///      `Colors` streams) becomes an `FNanoMeshBuildInput` whose `ExtraAttributes` carry
+	///      `ENanoAttributeType::Tangent` (4 floats, `TangentVec4`) and `ENanoAttributeType::Color`
+	///      (4 floats, `Linear`);
+	///   2. `GetNanoMesh()->BuildClusterHierarchy(...)` builds the paged Cluster-LOD DAG;
+	///   3. `GetVoxelSDF()->BakeMeshSdf(...)` bakes the exact 3D distance block of the same triangles;
+	///   4. `TAssetCodec<FNanoMeshAsset>::Encode` / `TAssetCodec<FMeshSdfAsset>::Encode` produce the two
+	///      standard `.masset` images, written through `GetVFS()->WriteFile` (or the physical fallback),
+	///      with a deterministic `FAssetGuid` derived from the virtual path.
+	/// @return `Request.bSucceeded`-style success in `OutResult`; the return value is `OutResult.bSucceeded`.
+	virtual bool BakePcgMeshToDisk(const FPCGBakeRequest& Request, FPCGBakeResult& OutResult) const = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the scatter / bakery service (`nullptr` when absent).
+[[nodiscard]] inline IPCGScatterService* GetPCGScatter() noexcept
+{
+	return GetService<IPCGScatterService>();
+}
+
+static_assert(std::is_trivially_copyable_v<FPCGScatterSurfaceView>
+		&& std::is_trivially_copyable_v<FPCGScatterSurfaceSample>
+		&& std::is_trivially_copyable_v<FPCGScatterInstance>
+		&& std::is_trivially_copyable_v<FPCGBiomeLayerDesc>
+		&& std::is_trivially_copyable_v<FPCGScatterAudit>
+		&& std::is_trivially_copyable_v<FPCGScatterStats>,
+	"Every record that crosses the scatter DLL boundary must stay trivially copyable: a caller may memcpy "
+	"one into its own job queue");
+static_assert(std::is_trivially_copyable_v<EPCGScatterArchetypeType>,
+	"EPCGScatterArchetypeType is packed into a script number as its ordinal, so it must stay a uint8 enum");
+static_assert(!std::is_polymorphic_v<FPCGScatterInstance>,
+	"FPCGScatterInstance is a plain SoA-of-one value: no virtual function may ever appear in this ABI");
+
+} // namespace Maho

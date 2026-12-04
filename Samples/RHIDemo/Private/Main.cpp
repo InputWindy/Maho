@@ -23,6 +23,12 @@
 #include <NanoMesh/NanoMeshCodec.h>
 #include <Platform/IPlatform.h>
 #include <PCGMaterial/IPCGMaterial.h>
+// M4-A / M4-B: the procedural geometry generators and the ecology-scatter + offline-bake plugin. Both
+// are header-only interface targets here: `PCGGeom.dll` / `PCGScatter.dll` are installed by
+// `StartupModules` and resolved through `Maho::GetPCGGeomService()` / `Maho::GetPCGScatter()`, so
+// `MahoRHIDemo.exe` never imports either `.lib` (P4.9 drives the whole production chain through them).
+#include <PCGGeom/IPCGGeom.h>
+#include <PCGScatter/IPCGScatter.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <Runtime/EngineRuntime.h>
@@ -33,6 +39,9 @@
 // Batch 2 / 2A: the INDEPENDENT voxel / SDF plugin. Header-only include path -- `VoxelSDF.dll` is
 // installed by `StartupModules` and resolved through `Maho::GetVoxelSDF()`, never linked.
 #include <VoxelSDF/IVoxelSDF.h>
+// `VoxelSDF/VoxelSDFCodec.h` is the persistence adapter P4.9 needs to reload the BAKED MeshSDF `.masset`
+// as the particle collision field (a header-only codec: zero `.lib`, zero RHI type).
+#include <VoxelSDF/VoxelSDFCodec.h>
 // Batch 2 / 2B: the INDEPENDENT surface-cache plugin. Header-only include path -- `SurfaceCache.dll` is
 // installed by `StartupModules` and resolved through `Maho::GetSurfaceCache()`, never linked.
 #include <SurfaceCache/ISurfaceCache.h>
@@ -2037,8 +2046,14 @@ void RunTexture3DAndCubeTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FChe
 // ── S2.2: GPU compute procedural PBR material bake (`PCGMaterial.dll`) ──────────────────────
 //
 // What this proves on REAL hardware, on both tracks (Desktop 1.3 / Mobile 1.1):
-//   - `Initialize(128)` registers 29 procedural sets + 48 named presets (the reference tables);
+//   - `Initialize(128)` registers 37 procedural sets + 60 named presets (the reference tables plus the
+//     twelve M4-A fantasy naturals);
 //   - six representative presets bake through the SYNCHRONOUS path and hand back live GPU handles;
+//   - the eight M4-A fantasy natural / ancient kernels (`lush_grass`, `mossy_rock`, `cliff_stone`,
+//     `ancient_bark`, `cobble_stone`, `roof_shingle`, `fantasy_sand`, `snow_drift`) ALL compile and bake,
+//     and three of them are measured pixel by pixel: albedo spread, the physics of the ORM channels, the
+//     Sobel relief of the Normal, and — new for the natural family — that the tile really WRAPS (the step
+//     across the tile edge is statistically the same as a step inside the tile, in both directions);
 //   - the pixels are genuinely procedural (not a constant clear): Albedo has spread, ORM matches the
 //     material's PHYSICS (galvanised steel is metal, asphalt is a rough dielectric), and the Normal map
 //     has a +Z-biased but non-uniform tangent-space field, which is only possible if the periodic Sobel
@@ -2129,6 +2144,130 @@ struct FTextureStats
 	return Stats;
 }
 
+/// @brief How well one baked tile WRAPS in each direction: the step across the tile edge versus a step
+///        inside the tile.
+///
+/// This is the assertion a seamless procedural material lives or dies by. A truly periodic kernel has
+/// `WrapX ~ InteriorX` and `WrapY ~ InteriorY`: crossing from the last column to the first is exactly as
+/// smooth as crossing any two neighbouring columns. A clamped (non-periodic) noise field makes the wrap
+/// step an order of magnitude larger, which is the visible seam this check exists to catch.
+///
+/// The reference is the MAXIMUM interior step rather than the mean on purpose: a legitimately patterned
+/// material (roof shingles, brick courses) has a hard edge inside the tile every row, and the tile edge
+/// is allowed to land on exactly such an edge. A real seam is a step that no interior pair ever shows.
+struct FSeamStats
+{
+	bool   bValid         = false;
+	double WrapStepX      = 0.0;
+	double InteriorStepX  = 0.0;
+	double MaxInteriorStepX = 0.0;
+	double WrapStepY      = 0.0;
+	double InteriorStepY  = 0.0;
+	double MaxInteriorStepY = 0.0;
+};
+
+/// @brief Reads mip 0 back and measures the wrap discontinuity against the interior gradient.
+[[nodiscard]] FSeamStats ReadbackSeamStats(Maho::IRHI& RHI, Maho::FRHITextureHandle Texture,
+	std::uint32_t ExpectedEdge)
+{
+	FSeamStats Stats;
+	std::uint32_t          Width  = 0;
+	std::uint32_t          Height = 0;
+	std::vector<std::byte> Pixels;
+	if (!RHI.ReadbackTexture(Texture, Width, Height, Pixels, Maho::ERHITextureState::ShaderRead))
+	{
+		return Stats;
+	}
+	if (Width != ExpectedEdge || Height != ExpectedEdge || Width < 4u || Height < 4u)
+	{
+		return Stats;
+	}
+	if (Pixels.size() != static_cast<std::size_t>(Width) * Height * 4u)
+	{
+		return Stats;
+	}
+
+	const unsigned char* const Base = reinterpret_cast<const unsigned char*>(Pixels.data());
+	const auto PixelAt = [Base, Width](std::uint32_t X, std::uint32_t Y) -> const unsigned char*
+	{
+		return Base + (static_cast<std::size_t>(Y) * Width + X) * 4u;
+	};
+
+	double      WrapX = 0.0;
+	double      InnerX = 0.0;
+	double      MaxInnerX = 0.0;
+	double      WrapY = 0.0;
+	double      InnerY = 0.0;
+	double      MaxInnerY = 0.0;
+	std::size_t WrapCount = 0;
+	std::size_t InnerCount = 0;
+
+	for (std::uint32_t Y = 0; Y < Height; ++Y)
+	{
+		const unsigned char* First = PixelAt(0u, Y);
+		const unsigned char* Last  = PixelAt(Width - 1u, Y);
+		for (int Channel = 0; Channel < 3; ++Channel)
+		{
+			WrapX += std::fabs(static_cast<double>(First[Channel]) - static_cast<double>(Last[Channel]));
+			++WrapCount;
+		}
+		for (std::uint32_t X = 0; X + 1u < Width; ++X)
+		{
+			const unsigned char* A = PixelAt(X, Y);
+			const unsigned char* B = PixelAt(X + 1u, Y);
+			for (int Channel = 0; Channel < 3; ++Channel)
+			{
+				const double Step = std::fabs(static_cast<double>(A[Channel])
+					- static_cast<double>(B[Channel]));
+				InnerX += Step;
+				++InnerCount;
+				if (Step > MaxInnerX)
+				{
+					MaxInnerX = Step;
+				}
+			}
+		}
+	}
+	for (std::uint32_t X = 0; X < Width; ++X)
+	{
+		const unsigned char* First = PixelAt(X, 0u);
+		const unsigned char* Last  = PixelAt(X, Height - 1u);
+		for (int Channel = 0; Channel < 3; ++Channel)
+		{
+			WrapY += std::fabs(static_cast<double>(First[Channel]) - static_cast<double>(Last[Channel]));
+			++WrapCount;
+		}
+	}
+	for (std::uint32_t Y = 0; Y + 1u < Height; ++Y)
+	{
+		for (std::uint32_t X = 0; X < Width; ++X)
+		{
+			const unsigned char* A = PixelAt(X, Y);
+			const unsigned char* B = PixelAt(X, Y + 1u);
+			for (int Channel = 0; Channel < 3; ++Channel)
+			{
+				const double Step = std::fabs(static_cast<double>(A[Channel])
+					- static_cast<double>(B[Channel]));
+				InnerY += Step;
+				++InnerCount;
+				if (Step > MaxInnerY)
+				{
+					MaxInnerY = Step;
+				}
+			}
+		}
+	}
+
+	Stats.bValid           = true;
+	Stats.WrapStepX        = (WrapCount > 0u) ? (WrapX / static_cast<double>(WrapCount)) : 0.0;
+	Stats.WrapStepY        = (WrapCount > 0u) ? (WrapY / static_cast<double>(WrapCount)) : 0.0;
+	Stats.InteriorStepX    = (InnerCount > 0u) ? (InnerX / static_cast<double>(InnerCount)) : 0.0;
+	Stats.InteriorStepY    = (InnerCount > 0u) ? (InnerY / static_cast<double>(InnerCount)) : 0.0;
+	Stats.MaxInteriorStepX = MaxInnerX;
+	Stats.MaxInteriorStepY = MaxInnerY;
+	return Stats;
+}
+
 /// @brief Reads mip 0 of one baked texture back and returns its statistics.
 [[nodiscard]] FTextureStats ReadbackStats(Maho::IRHI& RHI, Maho::FRHITextureHandle Texture,
 	std::uint32_t ExpectedEdge)
@@ -2204,12 +2343,12 @@ void RunPCGMaterialBakeCheck(Maho::IRHI& RHI, Maho::IRenderService& Render,
 	Checks.Expect(Bakery->Initialize(KResolution),
 		"S2.2: PCGMaterial::Initialize(128) succeeded");
 	Checks.Expect(Bakery->IsInitialized(), "S2.2: the material bakery reports initialized");
-	Checks.Expect(Bakery->GetSetCount() >= 25,
-		"S2.2: at least 25 procedural texture sets are registered");
-	Checks.Expect(Bakery->GetSetCount() == 29, "S2.2: all 29 procedural sets are registered");
-	Checks.Expect(Bakery->GetPresetCount() >= 42,
-		"S2.2: at least 42 named PBR presets are registered");
-	Checks.Expect(Bakery->GetPresetCount() == 48, "S2.2: all 48 named presets are registered");
+	Checks.Expect(Bakery->GetSetCount() >= 33,
+		"S2.2: at least 33 procedural texture sets are registered");
+	Checks.Expect(Bakery->GetSetCount() == 37, "S2.2: all 37 procedural sets are registered");
+	Checks.Expect(Bakery->GetPresetCount() >= 54,
+		"S2.2: at least 54 named PBR presets are registered");
+	Checks.Expect(Bakery->GetPresetCount() == 60, "S2.2: all 60 named presets are registered");
 	Checks.Expect(Bakery->ListPresetNames().size() == Bakery->GetPresetCount(),
 		"S2.2: ListPresetNames() agrees with GetPresetCount()");
 
@@ -2225,6 +2364,50 @@ void RunPCGMaterialBakeCheck(Maho::IRHI& RHI, Maho::IRenderService& Render,
 		Maho::FPCGMaterialPreset Unknown;
 		Checks.Expect(!Bakery->GetPreset("this_preset_does_not_exist", Unknown),
 			"S2.2: an unknown preset name is rejected instead of aliased");
+	}
+
+	// ── The M4-A fantasy naturals: the table rows, the sets and the presets are all wired ─────
+	{
+		const char* const FantasyPresets[12] = { "fantasy_grass", "fantasy_flower_meadow",
+			"mossy_cliff", "ancient_stone", "floating_island_rock", "ancient_bark", "cherry_bark",
+			"village_cobble", "castle_masonry", "blue_roof_shingle", "warm_roof_shingle", "alpine_snow" };
+		const char* const ExpectedSets[12] = { "lush_grass", "lush_grass", "mossy_rock", "cliff_stone",
+			"mossy_rock", "ancient_bark", "ancient_bark", "cobble_stone", "cliff_stone",
+			"roof_shingle", "roof_shingle", "snow_drift" };
+		bool bAllResolved = true;
+		bool bAllDielectric = true;
+		for (std::size_t Index = 0; Index < 12u; ++Index)
+		{
+			Maho::FPCGMaterialPreset Preset;
+			if (!Bakery->GetPreset(FantasyPresets[Index], Preset) || Preset.SetName != ExpectedSets[Index])
+			{
+				bAllResolved = false;
+				continue;
+			}
+			if (Preset.TintType != Maho::EPCGMaterialTintType::Multiply)
+			{
+				bAllDielectric = false;
+			}
+		}
+		Checks.Expect(bAllResolved,
+			"S2.2: all 12 fantasy-natural presets resolve and name their procedural set");
+		Checks.Expect(bAllDielectric,
+			"S2.2: every fantasy-natural preset is an albedo MULTIPLY (they are all dielectrics)");
+
+		// Every new SET must exist by name even before it is baked, and must report not-baked.
+		const char* const FantasySets[8] = { "lush_grass", "mossy_rock", "cliff_stone", "ancient_bark",
+			"cobble_stone", "roof_shingle", "fantasy_sand", "snow_drift" };
+		bool bAllSetsKnown = true;
+		for (const char* SetName : FantasySets)
+		{
+			Maho::FPCGMaterialSet Set;
+			if (!Bakery->GetMaterialSet(SetName, Set) || Set.bBaked || Set.Name != SetName)
+			{
+				bAllSetsKnown = false;
+			}
+		}
+		Checks.Expect(bAllSetsKnown,
+			"S2.2: all 8 fantasy-natural sets are registered un-baked (a name, a tile size, no pixels yet)");
 	}
 
 	// ── Six representative presets through the SYNCHRONOUS path ─────────────────────────────
@@ -2334,6 +2517,119 @@ void RunPCGMaterialBakeCheck(Maho::IRHI& RHI, Maho::IRenderService& Render,
 		Checks.Expect(Orm.bValid, "S2.2: gunmetal ORM read back");
 		Checks.Expect((Orm.MeanB / 255.0) > 0.5,
 			"S2.2: gunmetal is a metal (mean metalness > 0.5)");
+	}
+
+	// ── The M4-A fantasy naturals: 8 new GPU kernels compile and bake; 3 are measured ────────
+	//
+	// Every one of the eight new kernels is baked, so a GLSL typo in ANY of them fails this check even
+	// though only three are asserted on pixel by pixel (grass, moss and the roof tiles are the three the
+	// fantasy world actually puts in front of the camera most often).
+	{
+		const char* const NewSetNames[8] = { "lush_grass", "mossy_rock", "cliff_stone", "ancient_bark",
+			"cobble_stone", "roof_shingle", "fantasy_sand", "snow_drift" };
+		Maho::FPCGMaterialSet NewBaked[8];
+		for (std::size_t Index = 0; Index < 8u; ++Index)
+		{
+			const std::string Label = std::string("S2.2: BakeSetImmediate('") + NewSetNames[Index] + "')";
+			Checks.Expect(Bakery->BakeSetImmediate(NewSetNames[Index], &NewBaked[Index]), Label.c_str());
+			Checks.Expect(NewBaked[Index].bBaked && NewBaked[Index].Albedo.IsValid()
+					&& NewBaked[Index].Orm.IsValid() && NewBaked[Index].Normal.IsValid(),
+				(std::string("S2.2: '") + NewSetNames[Index]
+					+ "' returned three live GPU handles").c_str());
+			Checks.Expect(NewBaked[Index].Resolution == KResolution,
+				(std::string("S2.2: '") + NewSetNames[Index]
+					+ "' baked at the requested resolution").c_str());
+			Checks.Expect(NewBaked[Index].TileMeters.X > 0.0f && NewBaked[Index].TileMeters.Y > 0.0f,
+				(std::string("S2.2: '") + NewSetNames[Index]
+					+ "' carries a physical tile size").c_str());
+		}
+
+		const Maho::FPCGMaterialSet& Grass   = NewBaked[0];
+		const Maho::FPCGMaterialSet& Mossy   = NewBaked[1];
+		const Maho::FPCGMaterialSet& Shingle = NewBaked[5];
+
+		CheckAlbedo(Grass, "lush_grass");
+		CheckAlbedo(Mossy, "mossy_rock");
+		CheckAlbedo(Shingle, "roof_shingle");
+
+		// lush_grass must actually be GREEN: a procedural meadow whose albedo came out grey would pass
+		// the generic "not flat / not black" gates while being useless as grass.
+		{
+			const FTextureStats Albedo = ReadbackStats(RHI, Grass.Albedo, KResolution);
+			Checks.Expect(Albedo.MeanG > Albedo.MeanR && Albedo.MeanG > Albedo.MeanB,
+				"S2.2: lush_grass albedo is green-dominant (a meadow, not grey noise)");
+		}
+
+		const FTextureStats GrassNormal  = CheckNormal(Grass, "lush_grass", 4.0);
+		const FTextureStats MossyNormal  = CheckNormal(Mossy, "mossy_rock", 4.0);
+		const FTextureStats ShingleNormal = CheckNormal(Shingle, "roof_shingle", 5.0);
+		Checks.Expect(ShingleNormal.RedStdDev > GunmetalNormal.RedStdDev * 3.0,
+			"S2.2: the roof shingle's lap joints cut far deeper relief than bead-blasted gunmetal");
+		Checks.Expect(MossyNormal.GreenStdDev > 3.0,
+			"S2.2: mossy_rock's normal carries the Voronoi joint pattern (real relief)");
+
+		// ORM physics of the natural family: all three are rough dielectrics with a valid AO channel.
+		const auto CheckNaturalOrm = [&](const Maho::FPCGMaterialSet& Set, const char* Label,
+			double MinRoughness, double MaxRoughness, double MinRoughnessSpread)
+		{
+			const FTextureStats Orm = ReadbackStats(RHI, Set.Orm, KResolution);
+			Checks.Expect(Orm.bValid, (std::string("S2.2: ") + Label + " ORM read back").c_str());
+			Checks.Expect((Orm.MeanB / 255.0) < 0.05,
+				(std::string("S2.2: ") + Label + " is a dielectric (mean metalness < 0.05)").c_str());
+			Checks.Expect((Orm.MeanG / 255.0) > MinRoughness && (Orm.MeanG / 255.0) < MaxRoughness,
+				(std::string("S2.2: ") + Label + " has a plausible mean roughness").c_str());
+			Checks.Expect(Orm.GreenStdDev > MinRoughnessSpread,
+				(std::string("S2.2: ") + Label + " roughness really varies across the tile").c_str());
+			Checks.Expect((Orm.MeanR / 255.0) > 0.35 && (Orm.MeanR / 255.0) <= 1.0,
+				(std::string("S2.2: ") + Label + " ORM red is a valid AO term").c_str());
+			Checks.Expect((Orm.MeanA / 255.0) > 0.99,
+				(std::string("S2.2: ") + Label + " ORM alpha is 1 (a linear data texture)").c_str());
+		};
+		CheckNaturalOrm(Grass, "lush_grass", 0.55, 1.0, 4.0);
+		// Wet moss is the LOW-roughness part of a mossy rock, so its mean must sit well below a dry stone.
+		CheckNaturalOrm(Mossy, "mossy_rock", 0.25, 0.92, 5.0);
+		CheckNaturalOrm(Shingle, "roof_shingle", 0.55, 1.0, 4.0);
+
+		// SEAMLESSNESS: a step across the tile edge must never be larger than a step the tile already
+		// shows INSIDE itself (a course joint, a blade edge). A clamped, non-periodic noise field fails
+		// this: its wrap step is a random jump that no interior neighbour pair ever reproduces.
+		const auto CheckSeamless = [&](const Maho::FPCGMaterialSet& Set, Maho::FRHITextureHandle Texture,
+			const char* MapName)
+		{
+			const FSeamStats Seam = ReadbackSeamStats(RHI, Texture, KResolution);
+			const std::string Prefix = std::string("S2.2: ") + Set.Name + " " + MapName;
+			Checks.Expect(Seam.bValid, (Prefix + " read back for the seam check").c_str());
+			Checks.Expect(Seam.WrapStepX <= Seam.MaxInteriorStepX * 1.35 + 3.0,
+				(Prefix + " tiles seamlessly along U (the wrap step matches an interior step)").c_str());
+			Checks.Expect(Seam.WrapStepY <= Seam.MaxInteriorStepY * 1.35 + 3.0,
+				(Prefix + " tiles seamlessly along V (the wrap step matches an interior step)").c_str());
+		};
+		CheckSeamless(Grass, Grass.Albedo, "albedo");
+		CheckSeamless(Grass, Grass.Normal, "normal");
+		CheckSeamless(Mossy, Mossy.Albedo, "albedo");
+		CheckSeamless(Mossy, Mossy.Normal, "normal");
+		CheckSeamless(Shingle, Shingle.Albedo, "albedo");
+		CheckSeamless(Shingle, Shingle.Normal, "normal");
+
+		// The fantasy PRESETS must bake too, and must land on the same set's texture content.
+		{
+			Maho::FPCGMaterialSet FantasyGrass;
+			Checks.Expect(Bakery->BakePresetImmediate("fantasy_grass", &FantasyGrass),
+				"S2.2: BakePresetImmediate('fantasy_grass')");
+			Checks.Expect(FantasyGrass.bBaked && FantasyGrass.Albedo.IsValid(),
+				"S2.2: the fantasy_grass preset produced live GPU handles");
+			const FTextureStats Stats = ReadbackStats(RHI, FantasyGrass.Albedo, KResolution);
+			Checks.Expect(Stats.bValid && Stats.LumaStdDev > 4.0 && Stats.DistinctColors > 64,
+				"S2.2: the fantasy_grass preset baked real tinted grass albedo pixels");
+
+			Maho::FPCGMaterialSet AlpineSnow;
+			Checks.Expect(Bakery->BakePresetImmediate("alpine_snow", &AlpineSnow),
+				"S2.2: BakePresetImmediate('alpine_snow')");
+			const FTextureStats SnowStats = ReadbackStats(RHI, AlpineSnow.Albedo, KResolution);
+			Checks.Expect(SnowStats.bValid && SnowStats.MeanR > 120.0 && SnowStats.MeanG > 120.0
+					&& SnowStats.MeanB > 120.0,
+				"S2.2: alpine_snow baked a genuinely BRIGHT albedo (snow, not a dark rock)");
+		}
 	}
 
 	// ── The frame-graph path: a `Setup`-stage RDG pass bakes it inside a real BuildFrame ─────
@@ -13727,6 +14023,1729 @@ void main()
 
 } // namespace
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.9: FANTASY WORLD END-TO-END PIPELINE -- M1 + M2 + M3 + M4 driven in ONE real frame
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The point of this block is that NOTHING here is a fixture drawn by a test-owned shader: every pixel
+// comes out of a plugin, and every asset comes out of `PCGGeom` + `PCGScatter` at run time (there is no
+// external model, no imported texture and no hand-authored mesh anywhere in the chain).
+//
+// The frame is assembled as ONE frame graph (`IRenderService::BuildFrame`) so the eight services really
+// composite into one HDR image instead of eight independent images:
+//
+//   Setup stage        P4.9.Sky        Atmosphere: bake the 3 LUTs -> Froxel scatter+integrate ->
+//                                      the Reverse-Z sky pass (CLEARS the HDR colour + Reverse-Z depth)
+//                      P4.9.Terrain    Terrain: CDLOD cut + the 8-layer surface model (LOADs both)
+//   Scene3D stage      GPUDriven       the 4 baked PCG NanoMesh assets, culled + drawn as clusters
+//   PostProcess stage  P4.9.Fog        Atmosphere: aerial perspective + Froxel integration (HDR A -> HDR B)
+//                      P4.9.Foliage    Foliage: the GPU grass sea + wind + interaction bend
+//                      P4.9.Water      Water: Gerstner + flow + Beer-Lambert + caustics over HDR B
+//                      P4.9.Clouds     VolumetricCloud: the Beer-Powder deck, composited over HDR B
+//                      P4.9.Particles  GPUParticles: curl-noise petals + light dust, VoxelSDF collided
+//                      P4.9.Post       PostProcess: 5-level Bloom -> 64-bin exposure -> AgX -> FXAA -> LDR
+//
+// Two HDR colour targets are the minimum a legal graph needs: `Water` samples the opaque scene colour
+// while writing its own surface, and Vulkan forbids sampling the attachment you are writing (an
+// attachment feedback loop needs an extension this engine does not enable). The `P4.9.Fog` pass is what
+// turns the first target into the second, so the "copy" the chain needs is the fog pass itself.
+//
+// Scheduling: `IRenderFeature` stages are walked in the fixed order Setup -> Scene3D -> PostProcess, so
+// this demo registers its scene-building work in `Setup`, lets `GPUDriven`'s own `Scene3D` feature draw
+// the PCG props on top of the terrain, and registers the effect stack in `PostProcess` -- the pass order
+// above is enforced by the renderer, not by a comment.
+
+namespace
+{
+
+/// @brief One persistent render target the P4.9 frame owns.
+struct FPCG9Target
+{
+	Maho::FRHITextureHandle Texture{};
+	Maho::FRHITextureDesc   Desc{};
+	std::string             Name;
+
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		return Texture.IsValid();
+	}
+};
+
+/// @brief Builds a render-target descriptor with the usage bits the chain needs.
+[[nodiscard]] Maho::FRHITextureDesc PCG9TargetDesc(std::uint32_t Width, std::uint32_t Height,
+	Maho::ERHIFormat Format, Maho::ERHITextureUsage Usage, const char* DebugName)
+{
+	Maho::FRHITextureDesc Desc{};
+	Desc.Width      = Width;
+	Desc.Height     = Height;
+	Desc.MipLevels  = 1;
+	Desc.Format     = Format;
+	Desc.Usage      = Usage;
+	Desc.DebugName  = DebugName;
+	return Desc;
+}
+
+/// @brief The `XZ` distance from a world position to a polyline (the demo's own road-distance oracle).
+///
+/// The bakery / scatter plugin keeps its spline query private on purpose (a consumer must not depend on a
+/// plugin's `Private/` header), so the demo re-implements the trivial segment distance it needs to carve
+/// the grass mask along the same road the scatter engine excluded.
+[[nodiscard]] float PCG9DistanceToPolyline(const std::vector<Maho::FVec2>& Points, float WorldX,
+	float WorldZ)
+{
+	if (Points.empty())
+	{
+		return 1.0e30f;
+	}
+	if (Points.size() == 1u)
+	{
+		const float Dx = WorldX - Points[0].X;
+		const float Dz = WorldZ - Points[0].Y;
+		return std::sqrt(Dx * Dx + Dz * Dz);
+	}
+	float Best = 1.0e30f;
+	for (std::size_t Index = 0; (Index + 1u) < Points.size(); ++Index)
+	{
+		const Maho::FVec2& A = Points[Index];
+		const Maho::FVec2& B = Points[Index + 1u];
+		const float AbX = B.X - A.X;
+		const float AbZ = B.Y - A.Y;
+		const float ApX = WorldX - A.X;
+		const float ApZ = WorldZ - A.Y;
+		const float LengthSq = AbX * AbX + AbZ * AbZ;
+		float       T = 0.0f;
+		if (LengthSq > 1.0e-12f)
+		{
+			T = (ApX * AbX + ApZ * AbZ) / LengthSq;
+			T = (T < 0.0f) ? 0.0f : ((T > 1.0f) ? 1.0f : T);
+		}
+		const float Dx = ApX - AbX * T;
+		const float Dz = ApZ - AbZ * T;
+		Best = (std::min)(Best, std::sqrt(Dx * Dx + Dz * Dz));
+	}
+	return Best;
+}
+
+/// @brief The eight services the integrated frame drives (every one resolved anonymously).
+struct FPCG9Services
+{
+	Maho::IRHI*                    Rhi       = nullptr;
+	Maho::IAtmosphereService*      Atmos     = nullptr;
+	Maho::ITerrainService*         Terrain   = nullptr;
+	Maho::IFoliageService*         Foliage   = nullptr;
+	Maho::IWaterService*           Water     = nullptr;
+	Maho::IVolumetricCloudService* Clouds    = nullptr;
+	Maho::IGPUParticlesService*    Particles = nullptr;
+	Maho::IPostProcessService*     Post      = nullptr;
+};
+
+/// @brief The CPU mirror of the baked mesh SDF the particle collision field is built from.
+struct FPCG9SdfProbe
+{
+	const Maho::FMeshSdfAsset* Asset = nullptr;
+	Maho::FMat4                WorldToLocal{};
+	float                      MinScale = 1.0f;
+};
+
+/// @brief The plain function pointer the sparse volume / the CPU fallback calls (no closure, no ABI heap).
+[[nodiscard]] float PCG9MeshSdfSampler(const Maho::FVec3& WorldPos, void* UserData)
+{
+	const FPCG9SdfProbe* Probe = static_cast<const FPCG9SdfProbe*>(UserData);
+	if (Probe == nullptr || Probe->Asset == nullptr)
+	{
+		return 1.0f;
+	}
+	return Probe->Asset->SampleWorldDistance(WorldPos, Probe->WorldToLocal, Probe->MinScale);
+}
+
+/// @brief Everything one integrated frame needs, owned by the check and referenced by the two features.
+struct FPCG9Frame
+{
+	FPCG9Services Services{};
+
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+
+	FPCG9Target HdrScene;   ///< sky + terrain + the PCG props (`R16G16B16A16_SFloat`)
+	FPCG9Target HdrFogged;  ///< the same frame with aerial perspective, then the effect stack
+	FPCG9Target SceneDepth; ///< the Reverse-Z scene depth (`D32_SFloat`, sampled by water/clouds/particles)
+	FPCG9Target EffectDepth;///< the transparent stack's own depth
+	FPCG9Target LdrColor;   ///< the finished LDR image (`R8G8B8A8_UNorm`, read back)
+
+	Maho::FRHITextureHandle DensityMask{};      ///< the foliage density mask (`R8_UNorm`)
+	Maho::FRHITextureDesc   DensityMaskDesc{};
+	Maho::FRHIBufferHandle  DensityUpload{};    ///< the staging buffer the mask is copied from
+
+	Maho::FMat4 ViewProj{};
+	Maho::FMat4 InvViewProj{};
+	Maho::FMat4 PrevViewProj{};
+	Maho::FVec3 CameraPos{};
+	Maho::FVec3 CameraRight{ 1.0f, 0.0f, 0.0f };
+	Maho::FVec3 CameraUp{ 0.0f, 1.0f, 0.0f };
+	Maho::FVec3 CameraForward{ 0.0f, 0.0f, -1.0f };
+	Maho::FVec3 SunDirection{ 0.36f, 0.66f, -0.66f };
+	float       SunIntensity = 18.0f;
+	float       TimeSeconds  = 0.0f;
+	std::uint32_t FrameIndex = 0;
+
+	Maho::FAtmosphereFrameDesc AtmosFrame{};
+
+	std::vector<Maho::FParticleEmitterDesc> Emitters;
+	Maho::FParticleSimParams                Sim{};
+	Maho::FParticlesSdfBinding              Sdf{};
+	FPCG9SdfProbe                           SdfProbe{};
+
+	std::uint32_t LutBakes       = 0;
+	std::uint32_t SkyPasses      = 0;
+	std::uint32_t FroxelPasses   = 0;
+	std::uint32_t FogPasses      = 0;
+	std::uint32_t TerrainPasses  = 0;
+	std::uint32_t FoliagePasses  = 0;
+	std::uint32_t WaterPasses    = 0;
+	std::uint32_t CloudPasses    = 0;
+	std::uint32_t ParticlePasses = 0;
+	std::uint32_t PostPasses     = 0;
+	std::uint32_t SetupFailures  = 0;
+};
+
+/// @brief The `Setup`-stage feature: the sky, the terrain and the density-mask upload.
+class FPCG9SetupFeature final : public Maho::IRenderFeature
+{
+public:
+	explicit FPCG9SetupFeature(FPCG9Frame& InFrame) noexcept : Frame(InFrame) {}
+
+	[[nodiscard]] std::string_view GetName() const noexcept override
+	{
+		return "PCG9.WorldSetup";
+	}
+
+	[[nodiscard]] Maho::ERenderFeatureStage GetStage() const noexcept override
+	{
+		return Maho::ERenderFeatureStage::Setup;
+	}
+
+	bool InitializeResources(Maho::IRenderService&, Maho::IRHI&) override
+	{
+		return true;
+	}
+
+	void ReleaseResources(Maho::IRHI&) override {}
+
+	void SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv) override;
+
+private:
+	FPCG9Frame& Frame;
+};
+
+/// @brief The `PostProcess`-stage feature: aerial perspective, then the whole effect stack into the LDR.
+class FPCG9EffectFeature final : public Maho::IRenderFeature
+{
+public:
+	explicit FPCG9EffectFeature(FPCG9Frame& InFrame) noexcept : Frame(InFrame) {}
+
+	[[nodiscard]] std::string_view GetName() const noexcept override
+	{
+		return "PCG9.WorldEffects";
+	}
+
+	[[nodiscard]] Maho::ERenderFeatureStage GetStage() const noexcept override
+	{
+		return Maho::ERenderFeatureStage::PostProcess;
+	}
+
+	bool InitializeResources(Maho::IRenderService&, Maho::IRHI&) override
+	{
+		return true;
+	}
+
+	void ReleaseResources(Maho::IRHI&) override {}
+
+	void SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv) override;
+
+private:
+	FPCG9Frame& Frame;
+};
+
+// ── The `Setup` stage: sky (LUTs + Froxel + Reverse-Z sky draw) and the CDLOD terrain ─────────────
+
+void FPCG9SetupFeature::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
+{
+	(void)Adv;
+	if (Frame.Services.Rhi == nullptr || Frame.Services.Atmos == nullptr
+		|| Frame.Services.Terrain == nullptr)
+	{
+		++Frame.SetupFailures;
+		return;
+	}
+
+	const Maho::FRDGTextureHandle Scene = RDG.ImportExternalTexture("P4.9.HdrScene",
+		Frame.HdrScene.Texture, Frame.HdrScene.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Depth = RDG.ImportExternalTexture("P4.9.SceneDepth",
+		Frame.SceneDepth.Texture, Frame.SceneDepth.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Density = RDG.ImportExternalTexture("P4.9.DensityMask",
+		Frame.DensityMask, Frame.DensityMaskDesc, Maho::ERHITextureState::Undefined);
+	if (!Scene.IsValid() || !Depth.IsValid() || !Density.IsValid())
+	{
+		++Frame.SetupFailures;
+		return;
+	}
+
+	// ── 1) The density mask upload (the ONE fixture byte-push of the whole block) ───────────────────
+	(void)RDG.AddPass("P4.9.DensityMaskUpload",
+		[this, Density](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.WriteTexture(Density, Maho::ERHITextureState::TransferDst);
+		return [this, Density](const Maho::FRDGPassContext& Context)
+		{
+			const Maho::FRHITextureHandle Mask = Context.GetRHITexture(Density);
+			if (!Mask.IsValid() || !Frame.DensityUpload.IsValid())
+			{
+				return;
+			}
+			Maho::FRHITextureCopyRegion Region{};
+			Region.Extent = Maho::FRHIExtent3D{ Frame.DensityMaskDesc.Width,
+				Frame.DensityMaskDesc.Height, 1u };
+			Context.CommandList.CopyBufferToTexture(Frame.DensityUpload, Mask, Region);
+		};
+	});
+
+	// ── 2) The physical sky: the three LUTs, the Froxel volume and the Reverse-Z sky draw ────────────
+	(void)RDG.AddPass("P4.9.Sky",
+		[this, Scene, Depth](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.WriteTexture(Scene, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(Depth, Maho::ERHITextureState::DepthStencilAttachment);
+		return [this, Scene, Depth](const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList&      List  = Context.CommandList;
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Scene);
+			const Maho::FRHITextureHandle DstDepth = Context.GetRHITexture(Depth);
+			if (!Color.IsValid() || !DstDepth.IsValid())
+			{
+				return;
+			}
+
+			// (a) The three Bruneton/Hillaire LUTs.
+			if (Frame.Services.Atmos->UpdatePrecomputedLuts(*Frame.Services.Rhi, List))
+			{
+				++Frame.LutBakes;
+			}
+
+			// (b) The Froxel scatter + integrate (the CSM atlas is P4.2's subject; the four cascades are
+			//     computed and graded below, and this frame's volume runs on the plugin's white fallback).
+			if (Frame.Services.Atmos->RenderFroxelVolume(Frame.AtmosFrame, *Frame.Services.Rhi, List))
+			{
+				++Frame.FroxelPasses;
+			}
+
+			// (c) The sky pass LOADs its pair, so the frame's ONE clear happens here first.
+			Maho::FRHIRenderingColorAttachment ClearColor{};
+			ClearColor.Texture    = Color;
+			ClearColor.LoadOp     = Maho::ERHILoadOp::Clear;
+			ClearColor.StoreOp    = Maho::ERHIStoreOp::Store;
+			ClearColor.ClearValue = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+			Maho::FRHIRenderingDepthAttachment ClearDepth{};
+			ClearDepth.Texture    = DstDepth;
+			ClearDepth.LoadOp     = Maho::ERHILoadOp::Clear;
+			ClearDepth.StoreOp    = Maho::ERHIStoreOp::Store;
+			ClearDepth.ClearDepth = 0.0f; // Reverse-Z: 0.0 is the FAR plane
+
+			Maho::FRHIRenderingInfo Info{};
+			Info.RenderArea       = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Info.ColorAttachments = std::span<const Maho::FRHIRenderingColorAttachment>(&ClearColor, 1);
+			Info.DepthAttachment  = &ClearDepth;
+			List.BeginRendering(Info);
+			List.EndRendering();
+
+			Maho::FAtmosphereSkyPassDesc Sky{};
+			Sky.Frame         = Frame.AtmosFrame;
+			Sky.ColorTarget   = Color;
+			Sky.DepthTarget   = DstDepth;
+			Sky.ColorFormat   = Maho::ERHIFormat::R16G16B16A16_SFloat;
+			Sky.Frame.ViewportWidth  = Frame.Width;
+			Sky.Frame.ViewportHeight = Frame.Height;
+			if (Frame.Services.Atmos->RecordSkyPass(*Frame.Services.Rhi, List, Sky))
+			{
+				++Frame.SkyPasses;
+			}
+		};
+	});
+
+	// ── 3) The CDLOD terrain over the sky, into the SAME HDR pair ───────────────────────────────────
+	(void)RDG.AddPass("P4.9.Terrain",
+		[this, Scene, Depth](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.WriteTexture(Scene, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(Depth, Maho::ERHITextureState::DepthStencilAttachment);
+		return [this, Scene, Depth](const Maho::FRDGPassContext& Context)
+		{
+			Maho::IRHICommandList&      List  = Context.CommandList;
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Scene);
+			const Maho::FRHITextureHandle DstDepth = Context.GetRHITexture(Depth);
+			if (!Color.IsValid() || !DstDepth.IsValid())
+			{
+				return;
+			}
+
+			Maho::FTerrainDrawDesc Desc{};
+			Desc.ViewProj          = Frame.ViewProj;
+			Desc.CameraPos         = Frame.CameraPos;
+			Desc.SunDirection      = Frame.SunDirection;
+			Desc.ColorTarget       = Color;
+			Desc.DepthTarget       = DstDepth;
+			Desc.Extent            = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Desc.bClearColor       = false; // the sky pass already cleared the pair
+			Desc.bClearDepth       = false;
+			Desc.Mode              = Maho::ETerrainShadingMode::DirectDraw;
+			Desc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+			Desc.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
+			if (Frame.Services.Terrain->RecordTerrainPass(*Frame.Services.Rhi, List, Desc))
+			{
+				++Frame.TerrainPasses;
+			}
+		};
+	});
+}
+
+// ── The `PostProcess` stage: fog, grass, water, clouds, particles, then the LDR chain ─────────────
+
+void FPCG9EffectFeature::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
+{
+	(void)Adv;
+	if (Frame.Services.Rhi == nullptr || Frame.Services.Atmos == nullptr)
+	{
+		++Frame.SetupFailures;
+		return;
+	}
+
+	const Maho::FRDGTextureHandle Scene = RDG.ImportExternalTexture("P4.9.HdrScene",
+		Frame.HdrScene.Texture, Frame.HdrScene.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Fogged = RDG.ImportExternalTexture("P4.9.HdrFogged",
+		Frame.HdrFogged.Texture, Frame.HdrFogged.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Depth = RDG.ImportExternalTexture("P4.9.SceneDepth",
+		Frame.SceneDepth.Texture, Frame.SceneDepth.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle EffectDepth = RDG.ImportExternalTexture("P4.9.EffectDepth",
+		Frame.EffectDepth.Texture, Frame.EffectDepth.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Ldr = RDG.ImportExternalTexture("P4.9.LdrColor",
+		Frame.LdrColor.Texture, Frame.LdrColor.Desc, Maho::ERHITextureState::Undefined);
+	const Maho::FRDGTextureHandle Density = RDG.ImportExternalTexture("P4.9.DensityMask",
+		Frame.DensityMask, Frame.DensityMaskDesc, Maho::ERHITextureState::Undefined);
+	if (!Scene.IsValid() || !Fogged.IsValid() || !Depth.IsValid() || !EffectDepth.IsValid()
+		|| !Ldr.IsValid() || !Density.IsValid())
+	{
+		++Frame.SetupFailures;
+		return;
+	}
+
+	// ── 4) Aerial perspective: reads the assembled HDR scene, writes the fogged HDR scene ───────────
+	(void)RDG.AddPass("P4.9.AerialPerspective",
+		[this, Scene, Fogged, Depth](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Scene, Maho::ERHITextureState::ShaderRead);
+		Builder.ReadTexture(Depth, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Fogged, Maho::ERHITextureState::ColorAttachment);
+		return [this, Scene, Fogged, Depth](const Maho::FRDGPassContext& Context)
+		{
+			const Maho::FRHITextureHandle Source = Context.GetRHITexture(Scene);
+			const Maho::FRHITextureHandle Target = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle SourceDepth = Context.GetRHITexture(Depth);
+			if (!Source.IsValid() || !Target.IsValid() || !SourceDepth.IsValid())
+			{
+				return;
+			}
+			Maho::FAtmosphereFogPassDesc Fog{};
+			Fog.Frame        = Frame.AtmosFrame;
+			Fog.SceneColor   = Source;
+			Fog.DepthTexture = SourceDepth;
+			Fog.ColorTarget  = Target;
+			Fog.ColorFormat  = Maho::ERHIFormat::R16G16B16A16_SFloat;
+			Fog.Frame.ViewportWidth  = Frame.Width;
+			Fog.Frame.ViewportHeight = Frame.Height;
+			if (Frame.Services.Atmos->RecordApplyFog(*Frame.Services.Rhi, Context.CommandList, Fog))
+			{
+				++Frame.FogPasses;
+			}
+		};
+	});
+
+	// ── 5) The GPU grass sea (+ wind + the interaction bend), over the fogged scene ──────────────────
+	(void)RDG.AddPass("P4.9.Foliage",
+		[this, Fogged, Depth, EffectDepth, Density](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Density, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Fogged, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(EffectDepth, Maho::ERHITextureState::DepthStencilAttachment);
+		return [this, Fogged, Depth, EffectDepth,
+				   Density](const Maho::FRDGPassContext& Context)
+		{
+			if (Frame.Services.Foliage == nullptr || !Frame.Services.Foliage->IsGpuReady())
+			{
+				return;
+			}
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle DstDepth = Context.GetRHITexture(EffectDepth);
+			const Maho::FRHITextureHandle Mask = Context.GetRHITexture(Density);
+			if (!Color.IsValid() || !DstDepth.IsValid() || !Mask.IsValid())
+			{
+				return;
+			}
+
+			Maho::FFoliageDrawDesc Desc{};
+			Desc.ViewProj         = Frame.ViewProj;
+			Desc.CameraPos        = Frame.CameraPos;
+			Desc.SunDirection     = Frame.SunDirection;
+			Desc.SunIntensity     = 3.2f;
+			Desc.TimeSeconds      = Frame.TimeSeconds;
+			Desc.DeltaSeconds     = 1.0f / 60.0f;
+			Desc.ColorTarget      = Color;
+			Desc.DepthTarget      = DstDepth;
+			Desc.Extent           = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Desc.bClearColor      = false; // the meadow composites over the fogged scene
+			Desc.bClearDepth      = true;  // its own depth layer starts empty every frame
+			Desc.ClearDepth       = 0.0f;
+			// The terrain's OWN height map is the meadow's ground: the M2-A field and the M2-C placement
+			// kernel therefore sample one identical source (no second import, no resample mismatch).
+			Desc.HeightmapTexture = Frame.Services.Terrain->GetHeightmapTexture();
+			Desc.DensityMaskTexture = Mask;
+			Desc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+			Desc.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
+			if (Frame.Services.Foliage->RecordFoliagePass(*Frame.Services.Rhi, Context.CommandList, Desc))
+			{
+				++Frame.FoliagePasses;
+			}
+		};
+	});
+
+	// ── 6) The Gerstner lake: refraction from the unfogged scene, its own depth layer ───────────────
+	(void)RDG.AddPass("P4.9.Water",
+		[this, Scene, Fogged, Depth, EffectDepth](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Scene, Maho::ERHITextureState::ShaderRead);
+		Builder.ReadTexture(Depth, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Fogged, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(EffectDepth, Maho::ERHITextureState::DepthStencilAttachment);
+		return [this, Scene, Fogged, Depth, EffectDepth](const Maho::FRDGPassContext& Context)
+		{
+			if (Frame.Services.Water == nullptr || !Frame.Services.Water->IsGpuReady())
+			{
+				return;
+			}
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle DstDepth = Context.GetRHITexture(EffectDepth);
+			const Maho::FRHITextureHandle Refraction = Context.GetRHITexture(Scene);
+			const Maho::FRHITextureHandle SceneDepth = Context.GetRHITexture(Depth);
+			if (!Color.IsValid() || !DstDepth.IsValid() || !Refraction.IsValid()
+				|| !SceneDepth.IsValid())
+			{
+				return;
+			}
+
+			Maho::FWaterDrawDesc Desc{};
+			Desc.ViewProj     = Frame.ViewProj;
+			Desc.InvViewProj  = Frame.InvViewProj;
+			Desc.CameraPos    = Frame.CameraPos;
+			Desc.SunDirection = Frame.SunDirection;
+			Desc.TimeSeconds  = Frame.TimeSeconds;
+			Desc.SunIntensity = 4.0f;
+			Desc.ColorTarget  = Color;
+			Desc.DepthTarget  = DstDepth;
+			Desc.Extent       = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Desc.bClearColor  = false; // the lake is composited over the meadow
+			Desc.bClearDepth  = true;
+			Desc.ClearDepth   = 0.0f;
+			// The refraction source is the PRE-FOG scene buffer: sampling the fogged target this pass
+			// writes into would be an attachment feedback loop, and the two differ only by the aerial
+			// perspective of the same depth.
+			Desc.SceneColorTexture = Refraction;
+			Desc.SceneDepthTexture = SceneDepth;
+			Desc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+			Desc.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
+			if (Frame.Services.Water->RecordWaterPass(*Frame.Services.Rhi, Context.CommandList, Desc))
+			{
+				++Frame.WaterPasses;
+			}
+		};
+	});
+
+	// ── 7) The volumetric cloud deck, composited over the same HDR target ────────────────────────────
+	(void)RDG.AddPass("P4.9.Clouds",
+		[this, Fogged, Depth](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Depth, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Fogged, Maho::ERHITextureState::ColorAttachment);
+		return [this, Fogged, Depth](const Maho::FRDGPassContext& Context)
+		{
+			if (Frame.Services.Clouds == nullptr || !Frame.Services.Clouds->IsGpuReady())
+			{
+				return;
+			}
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle SceneDepth = Context.GetRHITexture(Depth);
+			if (!Color.IsValid() || !SceneDepth.IsValid())
+			{
+				return;
+			}
+
+			Maho::FCloudRenderDesc Desc{};
+			Desc.ViewProj       = Frame.ViewProj;
+			Desc.InvViewProj    = Frame.InvViewProj;
+			Desc.PrevViewProj   = Frame.PrevViewProj;
+			Desc.CameraPos      = Frame.CameraPos;
+			Desc.SunDirection   = Frame.SunDirection;
+			Desc.SunIntensity   = 4.5f;
+			Desc.TimeSeconds    = Frame.TimeSeconds;
+			Desc.FrameIndex     = Frame.FrameIndex;
+			Desc.bFullResolutionThisFrame = true;
+			Desc.ColorTarget    = Color;
+			Desc.SceneDepthTexture = SceneDepth;
+			Desc.Extent         = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Desc.bClearColor    = false;
+			Desc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+			Desc.ShadowCenter   = Maho::FVec2{ Frame.CameraPos.X, Frame.CameraPos.Z };
+			if (Frame.Services.Clouds->RecordCloudPass(*Frame.Services.Rhi, Context.CommandList, Desc))
+			{
+				++Frame.CloudPasses;
+			}
+		};
+	});
+
+	// ── 8) The petals / light dust, colliding with the volume built from the BAKED mesh SDF ──────────
+	(void)RDG.AddPass("P4.9.Particles", [this, Fogged, Depth, EffectDepth](
+											Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Depth, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Fogged, Maho::ERHITextureState::ColorAttachment);
+		Builder.WriteTexture(EffectDepth, Maho::ERHITextureState::DepthStencilAttachment);
+		return [this, Fogged, Depth, EffectDepth](const Maho::FRDGPassContext& Context)
+		{
+			if (Frame.Services.Particles == nullptr || !Frame.Services.Particles->IsGpuReady()
+				|| Frame.Emitters.empty())
+			{
+				return;
+			}
+			const Maho::FRHITextureHandle Color = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle DstDepth = Context.GetRHITexture(EffectDepth);
+			const Maho::FRHITextureHandle SceneDepth = Context.GetRHITexture(Depth);
+			if (!Color.IsValid() || !DstDepth.IsValid() || !SceneDepth.IsValid())
+			{
+				return;
+			}
+
+			Maho::FParticlesFrameDesc Desc{};
+			Desc.ViewProj       = Frame.ViewProj;
+			Desc.CameraPos      = Frame.CameraPos;
+			Desc.CameraRight    = Frame.CameraRight;
+			Desc.CameraUp       = Frame.CameraUp;
+			Desc.SunDirection   = Frame.SunDirection;
+			Desc.SunIntensity   = 1.5f;
+			Desc.TimeSeconds    = Frame.TimeSeconds;
+			Desc.DeltaSeconds   = 1.0f / 60.0f;
+			Desc.Emitters      = std::span<const Maho::FParticleEmitterDesc>(Frame.Emitters.data(),
+				Frame.Emitters.size());
+			Desc.Sim            = Frame.Sim;
+			Desc.Sdf            = Frame.Sdf;
+			Desc.ColorTarget    = Color;
+			Desc.DepthTarget    = DstDepth;
+			Desc.SceneDepthTexture = SceneDepth;
+			Desc.Extent         = Maho::FRHIExtent2D{ Frame.Width, Frame.Height };
+			Desc.bClearColor    = false;
+			Desc.bClearDepth    = true;
+			Desc.ClearDepth     = 0.0f;
+			Desc.BlendMode      = Maho::EParticleBlendMode::Additive;
+			Desc.ColorCurrentState = Maho::ERHITextureState::ColorAttachment;
+			Desc.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
+			if (Frame.Services.Particles->RecordFrame(*Frame.Services.Rhi, Context.CommandList, Desc))
+			{
+				++Frame.ParticlePasses;
+			}
+		};
+	});
+
+	// ── 9) HDR -> LDR: Bloom -> histogram exposure -> AgX -> FXAA ─────────────────────────────────
+	(void)RDG.AddPass("P4.9.PostProcess",
+		[this, Fogged, Ldr](Maho::IRDGPassBuilder& Builder) -> Maho::FRDGExecuteFn
+	{
+		Builder.ReadTexture(Fogged, Maho::ERHITextureState::ShaderRead);
+		Builder.WriteTexture(Ldr, Maho::ERHITextureState::ColorAttachment);
+		return [this, Fogged, Ldr](const Maho::FRDGPassContext& Context)
+		{
+			if (Frame.Services.Post == nullptr || !Frame.Services.Post->IsInitialized())
+			{
+				return;
+			}
+			const Maho::FRHITextureHandle Source = Context.GetRHITexture(Fogged);
+			const Maho::FRHITextureHandle Target = Context.GetRHITexture(Ldr);
+			if (!Source.IsValid() || !Target.IsValid())
+			{
+				return;
+			}
+			Maho::FPostProcessFrameDesc Desc{};
+			Desc.SceneColor       = Source;
+			Desc.LdrColor          = Target;
+			Desc.LdrFormat         = Maho::ERHIFormat::R8G8B8A8_UNorm;
+			Desc.Width             = Frame.Width;
+			Desc.Height            = Frame.Height;
+			Desc.DeltaTimeSeconds  = 1.0f / 60.0f;
+			Desc.bResetExposure    = (Frame.FrameIndex == 0u);
+			if (Frame.Services.Post->RecordPostProcess(*Frame.Services.Rhi, Context.CommandList, Desc))
+			{
+				++Frame.PostPasses;
+			}
+		};
+	});
+}
+
+} // namespace
+
+/// @brief `P4.9`: builds the whole fantasy world from PCG (no external model), bakes it, scatters it, and
+///        renders the complete M1..M4 stack into ONE HDR -> LDR frame that is then graded on real pixels.
+///
+/// What it proves, in order:
+///   1. `PCGGeom` produces 4 fantasy assets (ancient tree, floating island, gothic arch, spire) with
+///      tangents AND vertex colours, and `PCGScatter::BakePcgMeshToDisk` turns each one into a paged
+///      NanoMesh `.masset` + a MeshSDF `.masset` that both decode back out of the VFS;
+///   2. `PCGMaterial` bakes the fantasy natural PBR sets (grass / mossy rock / ancient bark / roof tiles);
+///   3. `Terrain` generates the fantasy valley, and `PCGScatter::ScatterWorld` lays out three ecology
+///      layers over it (trees, boulders, understory pebbles) with a road spline, a blue-noise spacing per
+///      layer and a dominant-layer suppression -- audited to ZERO violations;
+///   4. one `Render.BuildFrame` drives Atmosphere -> Terrain -> GPUDriven (the baked assets) -> Foliage ->
+///      Water -> VolumetricCloud -> GPUParticles (VoxelSDF collided) -> PostProcess, and the finished LDR
+///      frame is read back and graded (colour richness, lit coverage, sky/ground separation);
+///   5. every service shuts down and the block ends with 0 validation errors / warnings.
+void RunFantasyWorldPipelineTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	const Maho::ERHIFeatureLevel Level = RHI.GetFeatureLevel();
+	std::printf("[P4.9] fantasy world pipeline: tier=%s\n", Maho::ToString(Level));
+
+	// ── 0) Every service this frame composes, resolved anonymously ───────────────────────────────────
+	Maho::IPCGGeomService*        Geom    = Maho::GetPCGGeomService();
+	Maho::IPCGScatterService*     Scatter = Maho::GetPCGScatter();
+	Maho::INanoMeshService*       Nano    = Maho::GetNanoMesh();
+	Maho::IVoxelSDFService*       Voxel   = Maho::GetVoxelSDF();
+	Maho::IVirtualFileSystem*     Vfs     = Maho::GetVFS();
+	Maho::IAtmosphereService*     Atmos   = Maho::GetAtmosphere();
+	Maho::ITerrainService*        Terrain = Maho::GetTerrain();
+	Maho::IFoliageService*        Foliage = Maho::GetFoliage();
+	Maho::IWaterService*          Water   = Maho::GetWater();
+	Maho::IVolumetricCloudService* Clouds = Maho::GetVolumetricCloud();
+	Maho::IGPUParticlesService*   Particles = Maho::GetGPUParticles();
+	Maho::IPostProcessService*    Post    = Maho::GetPostProcess();
+	Maho::IPCGMaterialService*    Material = Maho::GetPCGMaterialService();
+	Maho::IGPUDrivenService*      Driven  = Maho::GetGPUDriven();
+
+	Checks.Expect(Geom != nullptr && Scatter != nullptr && Nano != nullptr && Voxel != nullptr
+			&& Vfs != nullptr,
+		"P4.9: PCGGeom / PCGScatter / NanoMesh / VoxelSDF / VFS all resolved anonymously (zero .lib)");
+	Checks.Expect(Atmos != nullptr && Terrain != nullptr && Foliage != nullptr && Water != nullptr
+			&& Clouds != nullptr && Particles != nullptr && Post != nullptr && Driven != nullptr,
+		"P4.9: the eight M1/M2/M3/M4 render plugins resolved anonymously (zero .lib)");
+	Checks.Expect(Material != nullptr, "P4.9: the GPU material bakery resolved anonymously");
+	if (Geom == nullptr || Scatter == nullptr || Atmos == nullptr || Terrain == nullptr
+		|| Foliage == nullptr || Water == nullptr || Clouds == nullptr || Particles == nullptr
+		|| Post == nullptr || Driven == nullptr)
+	{
+		return;
+	}
+
+	const std::uint32_t Width  = 640;
+	const std::uint32_t Height = 360;
+
+	// ── 1) PCG asset production: 0 external models ──────────────────────────────────────────────────
+	const Maho::FVFSMountHandle Mount = Vfs->MountMemory("/Game");
+	Checks.Expect(Mount.IsValid(),
+		"P4.9: a writable in-memory VFS mount at '/Game' is the bake destination (no disk involved)");
+
+	Maho::FPCGTreeDesc TreeDesc{};
+	TreeDesc.Seed           = 2026;
+	TreeDesc.Height         = 8.0f;
+	TreeDesc.TrunkRadius    = 0.34f;
+	TreeDesc.BranchLevels   = 3;
+	TreeDesc.BranchesPerLevel = 3;
+	TreeDesc.LeafClusters   = 16;
+	TreeDesc.RadialSegments = 8;
+	TreeDesc.TrunkRings     = 8;
+
+	Maho::FPCGRockDesc IslandDesc{};
+	IslandDesc.Seed             = 91;
+	IslandDesc.Radius           = 3.4f;
+	IslandDesc.HeightScale      = 1.15f;
+	IslandDesc.bFloatingIsland  = true;
+	IslandDesc.PlateauHeight    = 0.40f;
+	IslandDesc.HangingSpikes    = 6;
+	IslandDesc.SpikeDepth       = 1.45f;
+	IslandDesc.Subdivisions     = 2;
+
+	Maho::FPCGArchDesc ArchDesc{};
+	ArchDesc.Seed          = 42;
+	ArchDesc.ArchType      = Maho::EPCGArchType::PointedGothic;
+	ArchDesc.Span          = 3.4f;
+	ArchDesc.SpringHeight  = 2.8f;
+	ArchDesc.VoussoirCount = 11;
+	ArchDesc.Weathering    = 1.0f;
+
+	Maho::FPCGTowerDesc TowerDesc{};
+	TowerDesc.Seed           = 9;
+	TowerDesc.BaseRadius     = 2.1f;
+	TowerDesc.BodyHeight     = 10.0f;
+	TowerDesc.RadialSegments = 14;
+	TowerDesc.WindowRows     = 3;
+	TowerDesc.RoofHeight     = 5.0f;
+	TowerDesc.RoofTileLobes  = 10;
+
+	struct FBakedAsset
+	{
+		std::string          Name;
+		Maho::FPCGMeshData   Mesh;
+		Maho::FPCGBakeResult Result;
+		Maho::FNanoMeshAsset Decoded;
+		Maho::FAssetGuid     Guid{};
+	};
+
+	std::array<FBakedAsset, 4> Assets{ FBakedAsset{ "AncientTree", Geom->MakeTree(TreeDesc) },
+		FBakedAsset{ "FloatingIsland", Geom->MakeRock(IslandDesc) },
+		FBakedAsset{ "AncientArch", Geom->MakeFantasyArch(ArchDesc) },
+		FBakedAsset{ "FantasySpire", Geom->MakeFantasyTower(TowerDesc) } };
+
+	std::uint64_t TotalNanoBytes = 0;
+	std::uint64_t TotalSdfBytes  = 0;
+	for (FBakedAsset& Asset : Assets)
+	{
+		Checks.Expect(Asset.Mesh.IsValid() && Asset.Mesh.HasColors()
+				&& Asset.Mesh.Tangents.size() == Asset.Mesh.Positions.size(),
+			"P4.9: PCGGeom produced a valid SoA mesh with tangents AND vertex colours");
+
+		Maho::FPCGBakeRequest Request{};
+		Request.SourceMesh       = Asset.Mesh;
+		Request.VirtualOutputDir = "/Game/PCG/Fantasy";
+		Request.AssetBaseName    = Asset.Name;
+		Request.SdfResolution    = 24u;
+		Request.NanoOptions.MaxClusterTriangles = 64u;
+		Request.NanoOptions.MaxLodLevels        = 4u;
+
+		Checks.Expect(Scatter->BakePcgMeshToDisk(Request, Asset.Result) && Asset.Result.bSucceeded,
+			"P4.9: BakePcgMeshToDisk produced the paged NanoMesh + MeshSDF `.masset` pair");
+		Checks.Expect(Asset.Result.bWroteThroughVfs && Asset.Result.ClusterCount > 0u
+				&& Asset.Result.PageCount > 0u && Asset.Result.LodCount >= 1u,
+			"P4.9: HARD: both assets were written through VFS::WriteFile and the DAG is paged");
+
+		std::vector<std::byte>              NanoBytes;
+		std::vector<Maho::FNanoMeshPageDesc> Pages;
+		Checks.Expect(Vfs->ReadFile(Asset.Result.NanoMeshVirtualPath, NanoBytes)
+				&& Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodePageDirectory(NanoBytes, Pages)
+				&& Pages.size() == Asset.Result.PageCount && Pages[0].bIsRootPage != 0u,
+			"P4.9: the baked `.masset` was read back and its page directory decoded (Root Page present)");
+		Checks.Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Decode(NanoBytes, Asset.Decoded)
+				&& Asset.Decoded.IsValid()
+				&& Asset.Decoded.HasAttribute(Maho::ENanoAttributeType::Tangent)
+				&& Asset.Decoded.HasAttribute(Maho::ENanoAttributeType::Color),
+			"P4.9: HARD: the cooked asset decodes back with its tangent and colour streams intact");
+
+		Maho::FMeshSdfAsset SdfAsset;
+		std::vector<std::byte> SdfBytes;
+		Checks.Expect(Vfs->ReadFile(Asset.Result.MeshSdfVirtualPath, SdfBytes)
+				&& Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(SdfBytes, SdfAsset)
+				&& SdfAsset.IsValid(),
+			"P4.9: the baked MeshSDF `.masset` decodes back into a valid distance block");
+
+		Asset.Guid = Asset.Result.NanoMeshGuid;
+		TotalNanoBytes += Asset.Result.NanoMeshBytes;
+		TotalSdfBytes += Asset.Result.SdfBytes;
+		std::printf("[P4.9] asset %-14s verts=%u tris=%u clusters=%u lods=%u pages=%u nano=%llu B "
+					"sdf=%llu B guid=%s\n",
+			Asset.Name.c_str(), Asset.Result.VertexCount, Asset.Result.TriangleCount,
+			Asset.Result.ClusterCount, Asset.Result.LodCount, Asset.Result.PageCount,
+			static_cast<unsigned long long>(Asset.Result.NanoMeshBytes),
+			static_cast<unsigned long long>(Asset.Result.SdfBytes),
+			Maho::GuidToString(Asset.Guid).c_str());
+	}
+	Checks.Expect(TotalNanoBytes > 0u && TotalSdfBytes > 0u,
+		"P4.9: the four baked assets total a real byte count (the cook really produced content)");
+
+	// ── 2) The fantasy natural PBR materials ────────────────────────────────────────────────────────
+	{
+		Checks.Expect(Material->Initialize(256), "P4.9: the GPU material bakery initialized at 256^2");
+		const std::array<std::string_view, 4> Sets{ "lush_grass", "mossy_rock", "ancient_bark",
+			"roof_shingle" };
+		std::size_t BakedSets = 0;
+		for (const std::string_view SetName : Sets)
+		{
+			Maho::FPCGMaterialSet Set{};
+			const bool bBaked = Material->BakeSetImmediate(SetName, &Set);
+			BakedSets += bBaked ? 1u : 0u;
+			std::printf("[P4.9] material %-14s baked=%d res=%u albedo=%d orm=%d normal=%d\n",
+				std::string(SetName).c_str(), bBaked ? 1 : 0, Set.Resolution,
+				Set.Albedo.IsValid() ? 1 : 0, Set.Orm.IsValid() ? 1 : 0, Set.Normal.IsValid() ? 1 : 0);
+		}
+		Checks.Expect(BakedSets == Sets.size(),
+			"P4.9: HARD: the four fantasy natural material sets (lush_grass / mossy_rock / ancient_bark / "
+			"roof_shingle) baked their Albedo + ORM + Normal triples on the GPU");
+		Checks.Expect(Material->GetBakedSetCount() >= Sets.size(),
+			"P4.9: the bakery reports every one of them resident");
+	}
+
+	// ── 3) The fantasy valley + the three-layer ecology scatter ────────────────────────────────────
+	Maho::FTerrainConfig TerrainConfig{};
+	TerrainConfig.WorldSizeX          = 512.0f;
+	TerrainConfig.WorldSizeZ          = 512.0f;
+	TerrainConfig.HeightScale         = 90.0f;
+	TerrainConfig.HeightmapResolution = 257u;
+	TerrainConfig.LodLevels           = 6u;
+	TerrainConfig.ColorFormat         = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	TerrainConfig.DepthFormat         = Maho::ERHIFormat::D32_SFloat;
+	TerrainConfig.RngSeed             = 0x5EED2026u;
+	Checks.Expect(Terrain->Initialize(TerrainConfig) && Terrain->IsGpuReady(),
+		"P4.9: Terrain initialized the fantasy valley (height field + CDLOD + RVT-ready surfaces)");
+
+	const std::span<const float> TerrainHeights = Terrain->GetHeightmap();
+	Checks.Expect(TerrainHeights.size() == 257u * 257u,
+		"P4.9: the 257^2 height field is published for the scatter engine (zero Terrain coupling)");
+
+	constexpr float KWaterLevel = 18.0f;
+
+	Maho::FPCGScatterSurfaceView Surface{};
+	Surface.WorldOriginX = -TerrainConfig.WorldSizeX * 0.5f;
+	Surface.WorldOriginZ = -TerrainConfig.WorldSizeZ * 0.5f;
+	Surface.WorldSizeX   = TerrainConfig.WorldSizeX;
+	Surface.WorldSizeZ   = TerrainConfig.WorldSizeZ;
+	Surface.GridWidth    = TerrainConfig.HeightmapResolution;
+	Surface.GridHeight   = TerrainConfig.HeightmapResolution;
+	Surface.Heights      = TerrainHeights;
+	Surface.WaterLevel   = KWaterLevel;
+	Checks.Expect(Surface.IsValid(), "P4.9: the terrain height field is a valid scatter surface view");
+
+	Maho::FPCGScatterWorldDesc ScatterDesc{};
+	ScatterDesc.Surface          = Surface;
+	ScatterDesc.SlopeSampleRadius = 1.0f;
+
+	Maho::FPCGBiomeLayerDesc TreeLayer{};
+	TreeLayer.LayerId             = 1;
+	TreeLayer.AssetArchetypeId    = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Tree);
+	TreeLayer.MinSpacing          = 11.0f;
+	TreeLayer.ExclusionRadius     = 4.5f;
+	TreeLayer.bDominant           = true;
+	TreeLayer.MinDistanceFromWater = KWaterLevel * 0.0f + 2.0f;
+	TreeLayer.MaxSlopeDeg         = 32.0f;
+	TreeLayer.MinScale            = 0.85f;
+	TreeLayer.MaxScale            = 1.30f;
+	TreeLayer.SinkIntoGround      = 0.25f;
+	TreeLayer.EdgeMargin          = 12.0f;
+	TreeLayer.MaxInstances        = 160u;
+	TreeLayer.Seed                = 3;
+
+	Maho::FPCGBiomeLayerDesc RockLayer{};
+	RockLayer.LayerId             = 2;
+	RockLayer.AssetArchetypeId    = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Rock);
+	RockLayer.MinSpacing          = 7.0f;
+	RockLayer.ExclusionRadius     = 2.0f;
+	RockLayer.bDominant           = true;
+	RockLayer.MinSlopeDeg         = 18.0f;
+	RockLayer.MinDistanceFromWater = 0.5f;
+	RockLayer.AlignToNormalFactor = 0.6f;
+	RockLayer.SinkIntoGround      = 0.35f;
+	RockLayer.MinScale            = 0.22f; // the baked island mesh at boulder scale
+	RockLayer.MaxScale            = 0.55f;
+	RockLayer.EdgeMargin          = 8.0f;
+	RockLayer.MaxInstances        = 140u;
+	RockLayer.Seed                = 5;
+
+	Maho::FPCGBiomeLayerDesc PebbleLayer{};
+	PebbleLayer.LayerId             = 3;
+	PebbleLayer.AssetArchetypeId    =
+		static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Rock);
+	PebbleLayer.MinSpacing          = 3.0f;
+	PebbleLayer.UnderstoryBoost     = 1.5f; // the understory layer: it MAY grow under the canopy
+	PebbleLayer.Density             = 0.7f;
+	PebbleLayer.MinDistanceFromWater = 1.0f;
+	PebbleLayer.MaxSlopeDeg         = 36.0f;
+	PebbleLayer.SinkIntoGround      = 0.12f;
+	PebbleLayer.MinScale            = 0.05f;
+	PebbleLayer.MaxScale            = 0.12f;
+	PebbleLayer.EdgeMargin          = 6.0f;
+	PebbleLayer.MaxInstances        = 300u;
+	PebbleLayer.Seed                = 7;
+
+	ScatterDesc.Layers = { TreeLayer, RockLayer, PebbleLayer };
+
+	Maho::FPCGExclusionSpline Road{};
+	Road.Points = { { -256.0f, -40.0f }, { -90.0f, 10.0f }, { 60.0f, -20.0f }, { 256.0f, 30.0f } };
+	Road.HalfWidth  = 9.0f;
+	Road.DebugName  = "ValleyRoad";
+	ScatterDesc.ExclusionSplines = { Road };
+
+	std::vector<Maho::FPCGScatterInstance> Layout;
+	Maho::FPCGScatterStats                 ScatterStats{};
+	Checks.Expect(Scatter->ScatterWorld(ScatterDesc, Layout, &ScatterStats),
+		"P4.9: PCGScatter::ScatterWorld laid out the whole ecology over the terrain height field");
+
+	std::size_t TreeCount = 0;
+	std::size_t RockCount = 0;
+	std::size_t PebbleCount = 0;
+	for (const Maho::FPCGScatterInstance& Instance : Layout)
+	{
+		TreeCount += (Instance.LayerId == TreeLayer.LayerId) ? 1u : 0u;
+		RockCount += (Instance.LayerId == RockLayer.LayerId) ? 1u : 0u;
+		PebbleCount += (Instance.LayerId == PebbleLayer.LayerId) ? 1u : 0u;
+	}
+
+	Maho::FPCGScatterAudit Audit{};
+	Scatter->AuditScatter(ScatterDesc,
+		std::span<const Maho::FPCGScatterInstance>(Layout.data(), Layout.size()), Audit);
+	std::printf("[P4.9] scatter: %zu instances (trees=%zu rocks=%zu pebbles=%zu) pairs=%llu "
+				"worstSpacing=%.3f m auditClean=%d (spacing=%llu excl=%llu spline=%llu h=%llu s=%llu w=%llu)\n",
+		Layout.size(), TreeCount, RockCount, PebbleCount,
+		static_cast<unsigned long long>(Audit.TestedPairs), static_cast<double>(Audit.WorstSpacing),
+		Audit.IsClean() ? 1 : 0, static_cast<unsigned long long>(Audit.SpacingViolations),
+		static_cast<unsigned long long>(Audit.ExclusionViolations),
+		static_cast<unsigned long long>(Audit.SplineViolations),
+		static_cast<unsigned long long>(Audit.HeightViolations),
+		static_cast<unsigned long long>(Audit.SlopeViolations),
+		static_cast<unsigned long long>(Audit.WaterViolations));
+	Checks.Expect(TreeCount > 10u && RockCount > 5u && PebbleCount > 10u,
+		"P4.9: HARD: all three ecology layers produced instances on the generated terrain");
+	Checks.Expect(Audit.IsClean(),
+		"P4.9: HARD: the scatter audit reports ZERO spacing / suppression / spline / height / slope / "
+		"water violations on the real valley");
+	Checks.Expect(ScatterStats.SplineRejections > 0u,
+		"P4.9: HARD: the road spline really rejected candidates (no tree grows on the road)");
+
+	// The two services must agree on the field: the scatter's own sample and Terrain's bilinear height.
+	{
+		float WorstHeightDelta = 0.0f;
+		for (const Maho::FPCGScatterInstance& Instance : Layout)
+		{
+			const float TerrainHeight = Terrain->SampleHeight(Instance.Position.X, Instance.Position.Z);
+			WorstHeightDelta =
+				(std::max)(WorstHeightDelta, std::fabs(TerrainHeight - Instance.GroundHeight));
+		}
+		std::printf("[P4.9] surface cross-check: |Terrain::SampleHeight - scatter height| <= %.4f m\n",
+			static_cast<double>(WorstHeightDelta));
+		Checks.Expect(WorstHeightDelta < 1.25f,
+			"P4.9: the scatter's bilinear surface and Terrain::SampleHeight agree (the same field, no "
+			"half-texel offset)");
+	}
+
+	// ── 4) The GPU scene: the four baked NanoMesh assets, driven by GPUDriven ───────────────────────
+	Checks.Expect(Driven->Initialize(65536u, 512u), "P4.9: GPUDriven initialized its 64 K instance scene");
+
+	Maho::FGPUDrivenNanoMeshHandle TreeHandle{};
+	Maho::FGPUDrivenNanoMeshHandle IslandHandle{};
+	Maho::FGPUDrivenNanoMeshHandle ArchHandle{};
+	Maho::FGPUDrivenNanoMeshHandle TowerHandle{};
+	TreeHandle   = Driven->RegisterNanoMesh(Assets[0].Decoded);
+	IslandHandle = Driven->RegisterNanoMesh(Assets[1].Decoded);
+	ArchHandle   = Driven->RegisterNanoMesh(Assets[2].Decoded);
+	TowerHandle  = Driven->RegisterNanoMesh(Assets[3].Decoded);
+	Checks.Expect(TreeHandle.IsValid() && IslandHandle.IsValid() && ArchHandle.IsValid()
+			&& TowerHandle.IsValid(),
+		"P4.9: HARD: all four baked Cluster-LOD DAGs registered into the GPU geometry pool");
+	Checks.Expect(Driven->GetMeshRangeCount()
+			== static_cast<std::size_t>(TreeHandle.ClusterCount + IslandHandle.ClusterCount
+				+ ArchHandle.ClusterCount + TowerHandle.ClusterCount),
+		"P4.9: one mesh range per cluster -- the pool really holds the whole DAG");
+
+	// The camera: standing in the valley, looking up the road towards the ridge and the spire.
+	const Maho::FVec3 Eye{ -120.0f, 58.0f, -150.0f };
+	const Maho::FVec3 Target{ 10.0f, 34.0f, 30.0f };
+	const float       FovY   = 1.0471976f; // 60 degrees
+	const float       NearZ  = 0.5f;
+	const float       FarZ   = 4000.0f;
+	const Maho::FVec3 SunDir = Maho::FVec3{ 0.34f, 0.62f, -0.71f }.Normalized();
+
+	Maho::FVec3 CameraForward = (Target - Eye).Normalized();
+	Maho::FVec3 CameraRight   = CameraForward.Cross(Maho::FVec3{ 0.0f, 1.0f, 0.0f }).Normalized();
+	Maho::FVec3 CameraUp      = CameraRight.Cross(CameraForward).Normalized();
+
+	Maho::FMat4 ViewMatrix = Maho::FMat4::LookAt(Eye, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	Maho::FMat4 Projection = Maho::FMat4::Perspective(FovY,
+		static_cast<float>(Width) / static_cast<float>(Height), NearZ, FarZ);
+
+	std::vector<Maho::FGPUDrivenInstanceDesc> GpuInstances;
+	GpuInstances.reserve(Layout.size() * 8u);
+
+	const auto AppendScattered = [&](const Maho::FGPUDrivenNanoMeshHandle& Handle, float AssetScale,
+									 std::uint32_t LayerIdToPlace, const Maho::FVec4& Tint)
+	{
+		const float BakedRadius = Assets[(LayerIdToPlace == TreeLayer.LayerId) ? 0u : 1u]
+			.Decoded.TotalBounds.Radius;
+		for (const Maho::FPCGScatterInstance& Instance : Layout)
+		{
+			if (Instance.LayerId != LayerIdToPlace)
+			{
+				continue;
+			}
+			Maho::FGPUDrivenInstanceDesc Template{};
+			Template.Model = AssetScale == 1.0f
+				? Instance.ModelMatrix
+				: Instance.ModelMatrix * Maho::FMat4::Scale(Maho::FVec3{ AssetScale, AssetScale,
+					  AssetScale });
+			Template.Tint         = Tint;
+			Template.BoundsCenter = Instance.Position;
+			Template.BoundsRadius = BakedRadius * AssetScale * Instance.Scale.X + 0.5f;
+			Template.UserData     = Instance.SeedHash;
+			Template.Bucket       = 0u;
+			Driven->AppendNanoMeshInstances(Handle, Template, GpuInstances);
+		}
+	};
+
+	AppendScattered(TreeHandle, 1.0f, TreeLayer.LayerId, Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
+	AppendScattered(IslandHandle, 1.0f, RockLayer.LayerId, Maho::FVec4{ 0.92f, 0.90f, 0.86f, 1.0f });
+	AppendScattered(IslandHandle, 1.0f, PebbleLayer.LayerId, Maho::FVec4{ 0.86f, 0.84f, 0.80f, 1.0f });
+
+	// The two LANDMARKS: the floating island over the lake and the spire on the ridge (plus the arch
+	// framing the road), placed by hand because a landmark is authored, not scattered.
+	const std::size_t ScatterInstanceCount = GpuInstances.size();
+	{
+		Maho::FGPUDrivenInstanceDesc Island{};
+		Island.Model = Maho::FMat4::MakeTRS(Maho::FVec3{ 70.0f, KWaterLevel + 32.0f, 60.0f },
+			Maho::FVec3{ 0.0f, 0.4f, 0.0f }, Maho::FVec3{ 2.4f, 2.4f, 2.4f });
+		Island.BoundsCenter = Maho::FVec3{ 70.0f, KWaterLevel + 32.0f, 60.0f };
+		Island.BoundsRadius = Assets[1].Decoded.TotalBounds.Radius * 2.4f;
+		Driven->AppendNanoMeshInstances(IslandHandle, Island, GpuInstances);
+
+		const float TowerX = 40.0f;
+		const float TowerZ = 70.0f;
+		Maho::FGPUDrivenInstanceDesc Tower{};
+		Tower.Model = Maho::FMat4::MakeTRS(
+			Maho::FVec3{ TowerX, Terrain->SampleHeight(TowerX, TowerZ) - 0.6f, TowerZ },
+			Maho::FVec3{ 0.0f, 0.9f, 0.0f }, Maho::FVec3{ 1.15f, 1.15f, 1.15f });
+		Tower.BoundsCenter = Maho::FVec3{ TowerX, Terrain->SampleHeight(TowerX, TowerZ) + 12.0f, TowerZ };
+		Tower.BoundsRadius = Assets[3].Decoded.TotalBounds.Radius * 1.15f + 4.0f;
+		Driven->AppendNanoMeshInstances(TowerHandle, Tower, GpuInstances);
+
+		const float ArchX = -20.0f;
+		const float ArchZ = -30.0f;
+		Maho::FGPUDrivenInstanceDesc Arch{};
+		Arch.Model = Maho::FMat4::MakeTRS(
+			Maho::FVec3{ ArchX, Terrain->SampleHeight(ArchX, ArchZ) - 0.3f, ArchZ },
+			Maho::FVec3{ 0.0f, 1.9f, 0.0f }, Maho::FVec3{ 1.1f, 1.1f, 1.1f });
+		Arch.BoundsCenter = Maho::FVec3{ ArchX, Terrain->SampleHeight(ArchX, ArchZ) + 3.0f, ArchZ };
+		Arch.BoundsRadius = Assets[2].Decoded.TotalBounds.Radius * 1.1f + 2.0f;
+		Driven->AppendNanoMeshInstances(ArchHandle, Arch, GpuInstances);
+	}
+	std::printf("[P4.9] gpu scene: %zu cluster instances (%zu from the scatter + 3 landmark objects)\n",
+		GpuInstances.size(), ScatterInstanceCount);
+	Checks.Expect(GpuInstances.size() > ScatterInstanceCount + 3u,
+		"P4.9: the scatter expanded into one GPU instance per cluster (a real Cluster-LOD scene)");
+	Driven->SetInstances(GpuInstances);
+
+	Maho::FGPUDrivenViewDesc View{};
+	View.ViewProj  = Projection * ViewMatrix;
+	View.CameraPos = Eye;
+	View.LightDir  = SunDir;
+	ExtractFrustumPlanes(View.ViewProj, View.FrustumPlanes);
+	View.bClearTargets = false; // the sky pass owns the frame's single clear
+	Driven->SetView(View);
+	Driven->SetRenderTargets("P4.9.HdrScene", "P4.9.SceneDepth");
+	Driven->SetLodErrorThreshold(0.004f);
+	Checks.Expect(Driven->GetInstanceCount() == GpuInstances.size() && Driven->GetViewCount() == 1u,
+		"P4.9: the GPU scene and its one view are published");
+
+	// ── 5) The render services ─────────────────────────────────────────────────────────────────────
+	Checks.Expect(Atmos->Initialize(Maho::FAtmosphereConfig{}),
+		"P4.9: Atmosphere initialized (3 LUTs + the Froxel volume + the CSM config)");
+
+	Maho::FFoliageConfig FoliageConfig{};
+	FoliageConfig.WorldSizeX          = TerrainConfig.WorldSizeX;
+	FoliageConfig.WorldSizeZ          = TerrainConfig.WorldSizeZ;
+	FoliageConfig.HeightmapResolution = TerrainConfig.HeightmapResolution;
+	FoliageConfig.WaterLevel          = KWaterLevel;
+	FoliageConfig.ColorFormat         = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	FoliageConfig.DepthFormat         = Maho::ERHIFormat::D32_SFloat;
+	FoliageConfig.MaxVisibleBlades    = 65536u;
+	Checks.Expect(Foliage->Initialize(FoliageConfig) && Foliage->IsGpuReady(),
+		"P4.9: Foliage initialized (the blade strip, the compact buffer, the field and both compute "
+		"pipelines)");
+
+	Maho::FWaterConfig WaterConfig{};
+	WaterConfig.WaterLevelY   = KWaterLevel;
+	WaterConfig.MeshWorldSize = 512.0f;
+	WaterConfig.MeshResolution = 128u;
+	WaterConfig.ColorFormat   = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	WaterConfig.DepthFormat   = Maho::ERHIFormat::D32_SFloat;
+	Checks.Expect(Water->Initialize(WaterConfig) && Water->IsGpuReady(),
+		"P4.9: Water initialized (the 8-train Gerstner stack + the four shading variants)");
+
+	Maho::FCloudConfig CloudConfig{};
+	CloudConfig.LayerBottomY = 900.0f;
+	CloudConfig.LayerTopY    = 2100.0f;
+	CloudConfig.StepCount    = 48u;
+	CloudConfig.ColorFormat  = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	Checks.Expect(Clouds->Initialize(CloudConfig) && Clouds->IsGpuReady(),
+		"P4.9: VolumetricCloud initialized (64^3 base + 32^3 detail + 256^2 weather + the shadow map)");
+
+	Maho::FParticlesConfig ParticleConfig{};
+	ParticleConfig.MaxParticles  = 4096u;
+	ParticleConfig.MaxEmitters   = 2u;
+	ParticleConfig.ColorFormat   = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	ParticleConfig.DepthFormat   = Maho::ERHIFormat::D32_SFloat;
+	ParticleConfig.NearZ         = NearZ;
+	ParticleConfig.FarZ          = FarZ;
+	Checks.Expect(Particles->Initialize(ParticleConfig) && Particles->IsGpuReady(),
+		"P4.9: GPUParticles initialized (the 64 B records, the indirect args, the pipelines)");
+	Checks.Expect(Particles->IsGpuSimulationActive()
+			== (Level != Maho::ERHIFeatureLevel::Mobile),
+		"P4.9: the particle system resolved its simulation path from the tier (device on Desktop/HighEnd, "
+		"the deterministic CPU mirror on Mobile)");
+
+	Maho::FPostProcessConfig PostConfig{};
+	PostConfig.InitialWidth  = Width;
+	PostConfig.InitialHeight = Height;
+	PostConfig.Params.bEnableBloom  = true;
+	PostConfig.Params.BloomThreshold = 1.1f;
+	PostConfig.Params.BloomIntensity = 0.07f;
+	PostConfig.Params.bAutoExposure  = true;
+	PostConfig.Params.ToneMapper     = Maho::EToneMapperType::AgX;
+	PostConfig.Params.bEnableFxaa    = true;
+	PostConfig.Params.Saturation     = 1.08f;
+	Checks.Expect(Post->Initialize(PostConfig) && Post->IsInitialized(),
+		"P4.9: PostProcess initialized (the 5-level Bloom pyramid, the histogram and every pipeline)");
+
+	// The VoxelSDF half the particles collide with: a two-level sparse brick volume SAMPLED FROM THE
+	// BAKED MeshSDF `.masset` -- the loop "PCG -> .masset -> runtime collision field" closes here.
+	Maho::FVoxelSdfConfig VoxelConfig{};
+	VoxelConfig.BricksX     = 16u;
+	VoxelConfig.BricksY     = 16u;
+	VoxelConfig.BricksZ     = 16u;
+	VoxelConfig.VoxelSize   = 0.4f;
+	VoxelConfig.MaxDistance = 2.0f;
+	Checks.Expect(Voxel->Initialize(VoxelConfig), "P4.9: VoxelSDF initialized its sparse brick textures");
+
+	Maho::FMeshSdfAsset CollisionSdf;
+	{
+		std::vector<std::byte> SdfBytes;
+		Checks.Expect(Vfs->ReadFile(Assets[2].Result.MeshSdfVirtualPath, SdfBytes)
+				&& Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(SdfBytes, CollisionSdf)
+				&& CollisionSdf.IsValid(),
+			"P4.9: the ARCH's baked MeshSDF was reloaded as the collision field source");
+	}
+
+	FPCG9SdfProbe Probe{};
+	Probe.Asset = &CollisionSdf;
+	// The baked block lives in the arch's OWN object space (`[-1, 1]`-ish). Placing it in the world is
+	// `Model = T(centre) * S(2)`, so the world -> local map the sampler needs is `S(1/2) * T(-centre)` and
+	// the world distance is the local distance times the uniform 2x scale.
+	Probe.WorldToLocal = Maho::FMat4::Scale(Maho::FVec3{ 0.5f, 0.5f, 0.5f })
+		* Maho::FMat4::Translation(Maho::FVec3{ -20.0f, -30.0f, -10.0f });
+	Probe.MinScale = 2.0f;
+
+	Maho::FSparseVolumeBuildDesc VolumeDesc{};
+	VolumeDesc.WorldOrigin = Maho::FVec3{ 20.0f - 8.0f, 30.0f - 6.0f, 10.0f - 8.0f };
+	VolumeDesc.VoxelSize   = 0.35f;
+	VolumeDesc.GridDimX    = 48u;
+	VolumeDesc.GridDimY    = 36u;
+	VolumeDesc.GridDimZ    = 48u;
+	VolumeDesc.MaxDistance = 2.0f;
+	VolumeDesc.Sampler     = &PCG9MeshSdfSampler;
+	VolumeDesc.UserData    = &Probe;
+
+	Maho::FSparseVoxelVolume CollisionVolume;
+	Checks.Expect(Voxel->BuildSparseVolume(VolumeDesc, CollisionVolume) && CollisionVolume.IsValid(),
+		"P4.9: the sparse collision volume was built from the baked MeshSDF (real signed distances)");
+	{
+		const Maho::FSparseVoxelVolumeStats VolumeStats = CollisionVolume.ComputeStats();
+		std::printf("[P4.9] collision volume: bricks=%llu allocated=%llu empty=%llu solid=%llu "
+					"compression=%.2fx\n",
+			static_cast<unsigned long long>(VolumeStats.TotalIndirectionCells),
+			static_cast<unsigned long long>(VolumeStats.AllocatedBricks),
+			static_cast<unsigned long long>(VolumeStats.EmptyCells),
+			static_cast<unsigned long long>(VolumeStats.SolidCells),
+			static_cast<double>(VolumeStats.CompressionRatio));
+		Checks.Expect(VolumeStats.AllocatedBricks > 0u,
+			"P4.9: the collision volume allocated real bricks (the arch's distance field is not empty)");
+	}
+
+	// ── 6) The persistent targets the frame graph composes into ───────────────────────────────────
+	FPCG9Frame Frame{};
+	Frame.Services.Rhi       = &RHI;
+	Frame.Services.Atmos     = Atmos;
+	Frame.Services.Terrain   = Terrain;
+	Frame.Services.Foliage   = Foliage;
+	Frame.Services.Water     = Water;
+	Frame.Services.Clouds    = Clouds;
+	Frame.Services.Particles = Particles;
+	Frame.Services.Post      = Post;
+	Frame.Width  = Width;
+	Frame.Height = Height;
+
+	Frame.HdrScene.Name   = "P4.9.HdrScene";
+	Frame.HdrScene.Desc   = PCG9TargetDesc(Width, Height, Maho::ERHIFormat::R16G16B16A16_SFloat,
+		Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+			| Maho::ERHITextureUsage::TransferSrc,
+		"P4.9.HdrScene");
+	Frame.HdrFogged.Name  = "P4.9.HdrFogged";
+	Frame.HdrFogged.Desc  = PCG9TargetDesc(Width, Height, Maho::ERHIFormat::R16G16B16A16_SFloat,
+		Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+			| Maho::ERHITextureUsage::TransferSrc,
+		"P4.9.HdrFogged");
+	Frame.SceneDepth.Name = "P4.9.SceneDepth";
+	Frame.SceneDepth.Desc = PCG9TargetDesc(Width, Height, Maho::ERHIFormat::D32_SFloat,
+		Maho::ERHITextureUsage::DepthStencilAttachment | Maho::ERHITextureUsage::Sampled,
+		"P4.9.SceneDepth");
+	Frame.EffectDepth.Name = "P4.9.EffectDepth";
+	Frame.EffectDepth.Desc = PCG9TargetDesc(Width, Height, Maho::ERHIFormat::D32_SFloat,
+		Maho::ERHITextureUsage::DepthStencilAttachment | Maho::ERHITextureUsage::Sampled,
+		"P4.9.EffectDepth");
+	Frame.LdrColor.Name   = "P4.9.LdrColor";
+	Frame.LdrColor.Desc   = PCG9TargetDesc(Width, Height, Maho::ERHIFormat::R8G8B8A8_UNorm,
+		Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+			| Maho::ERHITextureUsage::TransferSrc,
+		"P4.9.LdrColor");
+
+	const bool bTargetsCreated = Render.CreateOrResizeRenderTarget(Frame.HdrScene.Name, Frame.HdrScene.Desc)
+		&& Render.CreateOrResizeRenderTarget(Frame.HdrFogged.Name, Frame.HdrFogged.Desc)
+		&& Render.CreateOrResizeRenderTarget(Frame.SceneDepth.Name, Frame.SceneDepth.Desc)
+		&& Render.CreateOrResizeRenderTarget(Frame.EffectDepth.Name, Frame.EffectDepth.Desc)
+		&& Render.CreateOrResizeRenderTarget(Frame.LdrColor.Name, Frame.LdrColor.Desc);
+	Checks.Expect(bTargetsCreated,
+		"P4.9: the two HDR targets, the two Reverse-Z depth targets and the LDR target were created");
+	if (!bTargetsCreated)
+	{
+		Driven->Shutdown();
+		return;
+	}
+	Frame.HdrScene.Texture   = Render.GetRenderTargetTexture(Frame.HdrScene.Name, 0);
+	Frame.HdrFogged.Texture  = Render.GetRenderTargetTexture(Frame.HdrFogged.Name, 0);
+	Frame.SceneDepth.Texture = Render.GetRenderTargetTexture(Frame.SceneDepth.Name, 0);
+	Frame.EffectDepth.Texture = Render.GetRenderTargetTexture(Frame.EffectDepth.Name, 0);
+	Frame.LdrColor.Texture   = Render.GetRenderTargetTexture(Frame.LdrColor.Name, 0);
+	Checks.Expect(Frame.HdrScene.IsValid() && Frame.HdrFogged.IsValid()
+			&& Frame.SceneDepth.IsValid() && Frame.EffectDepth.IsValid() && Frame.LdrColor.IsValid(),
+		"P4.9: every persistent target resolved to a live RHI handle");
+
+	// The foliage density mask: the valley's own slope/road carve, so the grass follows the ecology.
+	{
+		const std::uint32_t MaskRes = TerrainConfig.HeightmapResolution;
+		std::vector<std::byte> Mask(MaskRes * MaskRes);
+		for (std::uint32_t Z = 0; Z < MaskRes; ++Z)
+		{
+			for (std::uint32_t X = 0; X < MaskRes; ++X)
+			{
+				const float U = static_cast<float>(X) / static_cast<float>(MaskRes - 1u);
+				const float V = static_cast<float>(Z) / static_cast<float>(MaskRes - 1u);
+				const float WorldX = Surface.WorldOriginX + U * Surface.WorldSizeX;
+				const float WorldZ = Surface.WorldOriginZ + V * Surface.WorldSizeZ;
+
+				Maho::FPCGScatterSurfaceSample Sample{};
+				float Density = 0.0f;
+				if (Scatter->SampleSurface(Surface, WorldX, WorldZ, Sample))
+				{
+					// Grass grows on the meadow (not on the cliffs, not under the lake) and never on the
+					// road -- the SAME rules the tree layer used, expressed as a coverage mask.
+					const bool bDry = Sample.DistanceFromWater > 1.5f;
+					const bool bFlat = Sample.SlopeDegrees < 34.0f;
+					const float DistanceToRoad = PCG9DistanceToPolyline(Road.Points, WorldX, WorldZ);
+					const bool bOffRoad = DistanceToRoad > Road.HalfWidth + 1.0f;
+					Density = (bDry && bFlat && bOffRoad) ? 0.85f : 0.05f;
+				}
+				Mask[static_cast<std::size_t>(Z) * MaskRes + X] =
+					static_cast<std::byte>(static_cast<std::uint8_t>(Density * 255.0f));
+			}
+		}
+
+		Maho::FRHITextureDesc MaskDesc{};
+		MaskDesc.Width     = MaskRes;
+		MaskDesc.Height    = MaskRes;
+		MaskDesc.MipLevels = 1;
+		MaskDesc.Format    = Maho::ERHIFormat::R8_UNorm;
+		MaskDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+		MaskDesc.DebugName = "P4.9.DensityMask";
+		Frame.DensityMaskDesc = MaskDesc;
+		Frame.DensityMask = RHI.CreateTexture(MaskDesc);
+
+		Maho::FRHIBufferDesc UploadDesc{};
+		UploadDesc.SizeBytes = Mask.size();
+		UploadDesc.Usage     = Maho::ERHIBufferUsage::TransferSrc;
+		UploadDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+		UploadDesc.DebugName = "P4.9.DensityMaskUpload";
+		Frame.DensityUpload = RHI.CreateBuffer(UploadDesc);
+		Checks.Expect(Frame.DensityMask.IsValid() && Frame.DensityUpload.IsValid()
+				&& RHI.UploadBuffer(Frame.DensityUpload, std::span<const std::byte>(Mask.data(),
+					Mask.size())),
+			"P4.9: the 257^2 foliage density mask (the valley's dry, flat, off-road area) was uploaded");
+
+		Maho::FFoliageCpuTerrainSource Source{};
+		Source.Heightmap    = TerrainHeights;
+		Source.DensityMask  = std::span<const std::uint8_t>(
+			reinterpret_cast<const std::uint8_t*>(Mask.data()), Mask.size());
+		Source.Resolution   = MaskRes;
+		Foliage->SetCpuTerrainSource(Source);
+	}
+
+	// The camera / sun / cascade block every atmosphere pass reads.
+	Frame.CameraPos     = Eye;
+	Frame.CameraRight   = CameraRight;
+	Frame.CameraUp      = CameraUp;
+	Frame.CameraForward = CameraForward;
+	Frame.SunDirection  = SunDir;
+	Frame.ViewProj      = Projection * ViewMatrix;
+	Frame.PrevViewProj  = Frame.ViewProj;
+	Frame.AtmosFrame.ViewProj          = Frame.ViewProj;
+	Frame.AtmosFrame.CameraPosition    = Eye;
+	Frame.AtmosFrame.CameraRight       = CameraRight;
+	Frame.AtmosFrame.CameraUp          = CameraUp;
+	Frame.AtmosFrame.CameraForward     = CameraForward;
+	Frame.AtmosFrame.TanHalfFovY       = std::tan(FovY * 0.5f);
+	Frame.AtmosFrame.TanHalfFovX       = Frame.AtmosFrame.TanHalfFovY
+		* (static_cast<float>(Width) / static_cast<float>(Height));
+	Frame.AtmosFrame.NearZ             = NearZ;
+	Frame.AtmosFrame.FarZ              = FarZ;
+	Frame.AtmosFrame.ViewportWidth     = Width;
+	Frame.AtmosFrame.ViewportHeight    = Height;
+	Frame.AtmosFrame.SunDirection      = SunDir;
+	Frame.AtmosFrame.SunIlluminance    = Maho::FVec3{ 18.0f, 15.5f, 12.5f };
+
+	// The four CSM cascades (computed, texel-snapped and graded here; the atlas itself is P4.2's subject).
+	{
+		const Maho::FAtmosphereConfig AtmosConfig = Atmos->GetConfig();
+		std::array<Maho::FCsmCascadeData, Maho::KCsmMaxCascades> Cascades{};
+		const bool bCsm = Atmos->ComputeCsmCascades(ViewMatrix, FovY,
+			static_cast<float>(Width) / static_cast<float>(Height), NearZ, FarZ, SunDir,
+			AtmosConfig.Csm, std::span<Maho::FCsmCascadeData>(Cascades.data(), Cascades.size()));
+		Checks.Expect(bCsm, "P4.9: the 4-cascade CSM split was computed for the frame's camera");
+		Frame.AtmosFrame.CascadeCount = bCsm
+			? static_cast<std::uint32_t>((std::min)(AtmosConfig.Csm.CascadeCount,
+				  Maho::KCsmMaxCascades))
+			: 0u;
+		if (bCsm)
+		{
+			Frame.AtmosFrame.Cascades[0] = Cascades[0];
+			Frame.AtmosFrame.Cascades[1] = Cascades[1];
+			Frame.AtmosFrame.Cascades[2] = Cascades[2];
+			Frame.AtmosFrame.Cascades[3] = Cascades[3];
+			std::printf("[P4.9] csm: cascades=%u splits=%.2f / %.2f / %.2f / %.2f m\n",
+				Frame.AtmosFrame.CascadeCount, static_cast<double>(Cascades[0].SplitNearFar.Y),
+				static_cast<double>(Cascades[1].SplitNearFar.Y),
+				static_cast<double>(Cascades[2].SplitNearFar.Y),
+				static_cast<double>(Cascades[3].SplitNearFar.Y));
+			Checks.Expect(Cascades[0].SplitNearFar.Y > 0.0f
+					&& Cascades[3].SplitNearFar.Y > Cascades[0].SplitNearFar.Y,
+				"P4.9: the cascade splits are monotone (a real 4-cascade ladder)");
+		}
+	}
+
+	// The particle emitters: the fantasy petals + light dust, and the SDF they bounce off.
+	{
+		Maho::FParticleEmitterDesc Petals{};
+		Petals.Position     = Maho::FVec3{ 20.0f, 34.0f, 10.0f };
+		Petals.Radius       = 3.0f;
+		Petals.Shape        = static_cast<std::uint32_t>(Maho::EParticleEmitterShape::Sphere);
+		Petals.Direction    = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+		Petals.ConeAngle    = 1.4f;
+		Petals.ColorStart   = Maho::FVec3{ 3.2f, 1.4f, 2.2f };
+		Petals.ColorEnd     = Maho::FVec3{ 0.9f, 0.3f, 0.6f };
+		Petals.LifetimeMin  = 3.0f;
+		Petals.LifetimeMax  = 5.0f;
+		Petals.SizeStart    = 0.22f;
+		Petals.SizeEnd      = 0.10f;
+		Petals.SpeedMin     = 0.6f;
+		Petals.SpeedMax     = 1.8f;
+		Petals.GravityScale = 0.12f;
+		Petals.Turbulence   = 1.0f;
+		Petals.Restitution  = 0.55f;
+		Petals.Rate         = 90.0f;
+		Petals.Seed         = 0x51ED2026u;
+
+		Maho::FParticleEmitterDesc Dust{};
+		Dust.Position     = Maho::FVec3{ -20.0f, 26.0f, -30.0f };
+		Dust.Radius       = 5.0f;
+		Dust.Shape        = static_cast<std::uint32_t>(Maho::EParticleEmitterShape::Sphere);
+		Dust.Direction    = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+		Dust.ConeAngle    = 3.1f;
+		Dust.ColorStart   = Maho::FVec3{ 2.4f, 2.2f, 1.2f };
+		Dust.ColorEnd     = Maho::FVec3{ 0.6f, 0.7f, 1.0f };
+		Dust.LifetimeMin  = 4.0f;
+		Dust.LifetimeMax  = 7.0f;
+		Dust.SizeStart    = 0.10f;
+		Dust.SizeEnd      = 0.04f;
+		Dust.SpeedMin     = 0.2f;
+		Dust.SpeedMax     = 0.9f;
+		Dust.GravityScale = 0.02f;
+		Dust.Turbulence   = 1.6f;
+		Dust.Rate         = 60.0f;
+		Dust.Seed         = 0xD05E2026u;
+
+		Frame.Emitters = { Petals, Dust };
+
+		Frame.Sim.Gravity        = Maho::FVec3{ 0.0f, -9.81f, 0.0f };
+		Frame.Sim.GlobalWind     = Maho::FVec3{ 1.4f, 0.2f, -0.8f };
+		Frame.Sim.Drag           = 0.25f;
+		Frame.Sim.CurlFrequency  = 0.55f;
+		Frame.Sim.CurlAmplitude  = 3.2f;
+		Frame.Sim.GroundPlaneY   = KWaterLevel;
+		Frame.Sim.ParticleRadius = 0.06f;
+		Frame.Sim.bGroundCollision = true;
+
+		Frame.SdfProbe = Probe;
+		Frame.Sdf.IndirectionTexture = Voxel->GetIndirectionTexture();
+		Frame.Sdf.BrickPoolTexture   = Voxel->GetBrickPoolTexture();
+		Frame.Sdf.WorldOrigin = VolumeDesc.WorldOrigin;
+		Frame.Sdf.VoxelSize   = VolumeDesc.VoxelSize;
+		Frame.Sdf.GridDim     = Maho::FVec3{ static_cast<float>(VolumeDesc.GridDimX),
+			  static_cast<float>(VolumeDesc.GridDimY), static_cast<float>(VolumeDesc.GridDimZ) };
+		Frame.Sdf.MaxDistance = VolumeDesc.MaxDistance;
+		Frame.Sdf.BrickDim = Maho::FVec3{
+			std::ceil(static_cast<float>(VolumeDesc.GridDimX) / 6.0f),
+			std::ceil(static_cast<float>(VolumeDesc.GridDimY) / 6.0f),
+			std::ceil(static_cast<float>(VolumeDesc.GridDimZ) / 6.0f) };
+		Frame.Sdf.CpuSampler  = &PCG9MeshSdfSampler;
+		Frame.Sdf.CpuUserData = &Frame.SdfProbe;
+		Checks.Expect(Frame.Sdf.IsGpuBound() && Frame.Sdf.IsCpuBound(),
+			"P4.9: the particle collision field is bound to the uploaded sparse volume AND its CPU mirror");
+		Foliage->SetInteractors(std::span<const Maho::FFoliageInteractor>());
+	}
+
+	// ── 7) The one-shot bake: the cloud noise + the sparse volume upload, then the frames ──────────
+	const auto SubmitOnce = [&RHI](auto&& Record) -> bool
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		Record(*List);
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		return bSubmitted;
+	};
+
+	const bool bBaked = SubmitOnce(
+		[&](Maho::IRHICommandList& List)
+		{
+			(void)Clouds->RecordNoiseBake(RHI, List);
+			(void)Voxel->UploadSparseVolumeToGpu(RHI, CollisionVolume, List);
+		});
+	Checks.Expect(bBaked && Clouds->IsNoiseBaked(),
+		"P4.9: the cloud noise volumes baked and the collision volume uploaded in one transfer submit");
+
+	FPCG9SetupFeature  SetupFeature(Frame);
+	FPCG9EffectFeature EffectFeature(Frame);
+	Checks.Expect(Render.RegisterFeature(&SetupFeature) && Render.RegisterFeature(&EffectFeature),
+		"P4.9: the world-setup and world-effects render features registered with the frame graph");
+
+	constexpr int KFrames = 4;
+	const std::uint64_t BaseFrame = Tasks.Frame();
+	for (int FrameIndex = 0; FrameIndex < KFrames; ++FrameIndex)
+	{
+		Frame.FrameIndex  = static_cast<std::uint32_t>(FrameIndex);
+		Frame.TimeSeconds = static_cast<float>(FrameIndex) * (1.0f / 60.0f);
+		Frame.AtmosFrame.SunDirection = Frame.SunDirection;
+
+		const Maho::FFrameAdvance Adv =
+			Tasks.Advance(BaseFrame + static_cast<std::uint64_t>(FrameIndex) + 1u);
+		Render.BuildFrame(Tasks, Adv);
+		Tasks.Wait(Render.GetLastSubmitTaskHandle());
+		Frame.PrevViewProj = Frame.ViewProj;
+	}
+	RHI.WaitIdle();
+
+	std::printf("[P4.9] frame: sky=%u terrain=%u fog=%u foliage=%u water=%u clouds=%u particles=%u "
+				"post=%u luts=%u froxel=%u failures=%u\n",
+		Frame.SkyPasses, Frame.TerrainPasses, Frame.FogPasses, Frame.FoliagePasses, Frame.WaterPasses,
+		Frame.CloudPasses, Frame.ParticlePasses, Frame.PostPasses, Frame.LutBakes, Frame.FroxelPasses,
+		Frame.SetupFailures);
+
+	// ── 8) Every module of the ONE frame must have really recorded ───────────────────────────────────
+	Checks.Expect(Frame.SkyPasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: Atmosphere recorded its Reverse-Z sky pass in EVERY frame");
+	Checks.Expect(Frame.LutBakes == static_cast<std::uint32_t>(KFrames) && Frame.FroxelPasses > 0u,
+		"P4.9: HARD: the 3 physical-sky LUTs and the Froxel volume were recorded in the same frames");
+	Checks.Expect(Frame.TerrainPasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: Terrain recorded its CDLOD pass into the same HDR pair, in every frame");
+	Checks.Expect(Frame.FogPasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: Atmosphere's aerial perspective bridged the two HDR targets in every frame");
+	Checks.Expect(Frame.FoliagePasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: Foliage recorded the GPU grass sea over the fogged scene");
+	Checks.Expect(Frame.WaterPasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: Water recorded the Gerstner lake (refraction + caustics) into the same frame");
+	Checks.Expect(Frame.CloudPasses == static_cast<std::uint32_t>(KFrames),
+		"P4.9: HARD: VolumetricCloud composited the Beer-Powder deck over the same frame");
+	Checks.Expect(Frame.ParticlePasses == static_cast<std::uint32_t>(KFrames)
+			&& Particles->GetStats().TotalEmitted > 0u,
+		"P4.9: HARD: GPUParticles ran Emit -> Simulate -> Compact -> Draw and really emitted");
+	Checks.Expect(Frame.PostPasses == static_cast<std::uint32_t>(KFrames)
+			&& Post->GetStats().ToneMapPasses == static_cast<std::uint64_t>(KFrames),
+		"P4.9: HARD: PostProcess ran the whole HDR -> LDR chain (Bloom + exposure + AgX + FXAA)");
+	Checks.Expect(Frame.SetupFailures == 0u,
+		"P4.9: no render pass in the block hit an invalid import or a missing service");
+
+	// GPUDriven really culled and drew the PCG scene (its counters are per-view GPU readbacks).
+	{
+		std::uint32_t Visible = 0;
+		const bool    bRead   = Driven->GetGpuVisibleCount(0u, Visible);
+		std::printf("[P4.9] gpu-driven: instances=%zu meshRanges=%zu visible=%u indirect=%d\n",
+			Driven->GetInstanceCount(), Driven->GetMeshRangeCount(), Visible,
+			Driven->IsIndirectSupported() ? 1 : 0);
+		if (Driven->IsIndirectSupported())
+		{
+			Checks.Expect(bRead && Visible > 0u && Visible < Driven->GetInstanceCount(),
+				"P4.9: HARD: the GPU cull kept a real visible subset of the PCG cluster instances (it "
+				"really culled, and it really drew)");
+		}
+		else
+		{
+			Checks.Expect(Driven->GetLastFrameBvhStats().bActive
+					|| Driven->GetLastFrameStats().Instances == Driven->GetInstanceCount(),
+				"P4.9: on the non-indirect tier the scene is published and the traversal counters run");
+		}
+		Checks.Expect(Driven->GetLastFrameStats().Instances == GpuInstances.size(),
+			"P4.9: the frame stats report every published instance");
+	}
+
+	// ── 9) The finished LDR frame: colour richness, coverage and sky/ground separation ────────────
+	std::uint32_t          ReadWidth  = 0;
+	std::uint32_t          ReadHeight = 0;
+	std::vector<std::byte> LdrPixels;
+	// The RDG leaves the LDR target in `ColorAttachment` (this headless graph has no `Render.PresentPass`),
+	// so the readback is told the truth: it transitions to `TransferSrc` itself and puts the target back.
+	Checks.Expect(RHI.ReadbackTexture(Frame.LdrColor.Texture, ReadWidth, ReadHeight, LdrPixels,
+					 Maho::ERHITextureState::ColorAttachment)
+			&& ReadWidth == Width && ReadHeight == Height,
+		"P4.9: the finished LDR frame was read back from the device at the frame's own resolution");
+	Checks.Expect(LdrPixels.size() == static_cast<std::size_t>(Width) * Height * 4u,
+		"P4.9: the readback is a complete RGBA8 image");
+
+	if (LdrPixels.size() == static_cast<std::size_t>(Width) * Height * 4u)
+	{
+		std::array<bool, 32768> Buckets{};
+		std::uint32_t           UniqueBuckets = 0;
+		std::uint64_t           LitPixels     = 0;
+		std::uint64_t           SkyPixels     = 0;
+		std::uint64_t           GroundPixels  = 0;
+		double                  SkyR = 0.0;
+		double                  SkyG = 0.0;
+		double                  SkyB = 0.0;
+		double                  GroundR = 0.0;
+		double                  GroundG = 0.0;
+		double                  GroundB = 0.0;
+
+		const std::uint32_t SkyRows    = Height / 8u;          // the top 12.5 %: pure sky
+		const std::uint32_t GroundStart = (Height * 7u) / 8u;  // the bottom 12.5 %: the valley floor
+
+		for (std::uint32_t Y = 0; Y < Height; ++Y)
+		{
+			for (std::uint32_t X = 0; X < Width; ++X)
+			{
+				const std::size_t Offset = (static_cast<std::size_t>(Y) * Width + X) * 4u;
+				const std::uint8_t R = static_cast<std::uint8_t>(LdrPixels[Offset + 0u]);
+				const std::uint8_t G = static_cast<std::uint8_t>(LdrPixels[Offset + 1u]);
+				const std::uint8_t B = static_cast<std::uint8_t>(LdrPixels[Offset + 2u]);
+
+				const std::uint32_t Bucket = (static_cast<std::uint32_t>(R >> 3u) << 10u)
+					| (static_cast<std::uint32_t>(G >> 3u) << 5u)
+					| static_cast<std::uint32_t>(B >> 3u);
+				if (!Buckets[Bucket])
+				{
+					Buckets[Bucket] = true;
+					++UniqueBuckets;
+				}
+
+				const float Rf = static_cast<float>(R) * (1.0f / 255.0f);
+				const float Gf = static_cast<float>(G) * (1.0f / 255.0f);
+				const float Bf = static_cast<float>(B) * (1.0f / 255.0f);
+				const float Luma = 0.2126f * Rf + 0.7152f * Gf + 0.0722f * Bf;
+				LitPixels += (Luma > 0.06f) ? 1u : 0u;
+
+				if (Y < SkyRows)
+				{
+					++SkyPixels;
+					SkyR += static_cast<double>(Rf);
+					SkyG += static_cast<double>(Gf);
+					SkyB += static_cast<double>(Bf);
+				}
+				else if (Y >= GroundStart)
+				{
+					++GroundPixels;
+					GroundR += static_cast<double>(Rf);
+					GroundG += static_cast<double>(Gf);
+					GroundB += static_cast<double>(Bf);
+				}
+			}
+		}
+
+		const double SkyDen    = (SkyPixels > 0u) ? static_cast<double>(SkyPixels) : 1.0;
+		const double GroundDen = (GroundPixels > 0u) ? static_cast<double>(GroundPixels) : 1.0;
+		SkyR /= SkyDen;
+		SkyG /= SkyDen;
+		SkyB /= SkyDen;
+		GroundR /= GroundDen;
+		GroundG /= GroundDen;
+		GroundB /= GroundDen;
+		const double Separation = std::fabs(SkyR - GroundR) + std::fabs(SkyG - GroundG)
+			+ std::fabs(SkyB - GroundB);
+		const double LitRatio = static_cast<double>(LitPixels)
+			/ static_cast<double>(static_cast<std::uint64_t>(Width) * Height);
+
+		std::printf("[P4.9] ldr: uniqueBuckets=%u litPixels=%llu (%.1f %%) sky=(%.3f,%.3f,%.3f) "
+					"ground=(%.3f,%.3f,%.3f) separation=%.3f\n",
+			UniqueBuckets, static_cast<unsigned long long>(LitPixels), LitRatio * 100.0, SkyR, SkyG,
+			SkyB, GroundR, GroundG, GroundB, Separation);
+
+		Checks.Expect(UniqueBuckets > 64u,
+			"P4.9: HARD: the composed frame is colour-RICH (> 64 distinct 5-bit RGB buckets) -- the sky, "
+			"the terrain, the grass, the water and the clouds really differ");
+		Checks.Expect(LitRatio > 0.5,
+			"P4.9: HARD: more than 50 % of the frame is lit (not a black / clear-colour image)");
+		Checks.Expect(Separation > 0.10,
+			"P4.9: HARD: the sky band and the valley floor are measurably DIFFERENT colours (the frame is a "
+			"world, not a single flat wash)");
+	}
+
+	// ── 10) Teardown: every service releases, and the block leaves 0 validation errors ─────────────
+	const std::uint64_t ValidationErrorsBefore = RHI.GetValidationErrorCount();
+	const std::uint64_t ValidationWarningsBefore = RHI.GetValidationWarningCount();
+
+	Checks.Expect(Render.UnregisterFeature(&SetupFeature) && Render.UnregisterFeature(&EffectFeature),
+		"P4.9: the two world features unregistered");
+
+	Particles->Shutdown();
+	Clouds->Shutdown();
+	Water->Shutdown();
+	Foliage->Shutdown();
+	Atmos->Shutdown();
+	Voxel->Shutdown();
+	Post->Shutdown();
+	Material->ReleaseAllBakedTextures();
+	Material->Shutdown();
+	Terrain->Shutdown();
+	Driven->ClearMeshes();
+	Driven->Shutdown();
+
+	RHI.DestroyTexture(Frame.DensityMask);
+	RHI.DestroyBuffer(Frame.DensityUpload);
+	(void)Render.DestroyRenderTarget(Frame.HdrScene.Name);
+	(void)Render.DestroyRenderTarget(Frame.HdrFogged.Name);
+	(void)Render.DestroyRenderTarget(Frame.SceneDepth.Name);
+	(void)Render.DestroyRenderTarget(Frame.EffectDepth.Name);
+	(void)Render.DestroyRenderTarget(Frame.LdrColor.Name);
+	// "0 leaked handles" = every NAMED target this block created no longer resolves, and the two raw RHI
+	// objects it owned are destroyed. (The Vulkan validation layer independently reports a leaked object as
+	// an error at `DestroyDevice`, which the global check at the end of `main` already covers.)
+	// "0 leaked handles": the 5 persistent targets no longer resolve by name, and the renderer holds
+	// ZERO targets afterwards. (The two raw RHI objects are destroyed above too; a `DestroyTexture` keeps
+	// the caller's handle as a non-aliasing token, so the leak proof for them is the validation layer's
+	// own "object leaked" error at `DestroyDevice`, which the global check at the end of `main` grades.)
+	Checks.Expect(!Render.GetRenderTargetTexture(Frame.HdrScene.Name, 0).IsValid()
+			&& !Render.GetRenderTargetTexture(Frame.HdrFogged.Name, 0).IsValid()
+			&& !Render.GetRenderTargetTexture(Frame.SceneDepth.Name, 0).IsValid()
+			&& !Render.GetRenderTargetTexture(Frame.EffectDepth.Name, 0).IsValid()
+			&& !Render.GetRenderTargetTexture(Frame.LdrColor.Name, 0).IsValid()
+			&& Render.GetRenderTargetCount() == 0u,
+		"P4.9: HARD: every persistent target this block owned is gone (0 leaked GPU handles, and the "
+		"renderer's target table is empty again)");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationErrorsBefore
+			&& RHI.GetValidationWarningCount() == ValidationWarningsBefore,
+		"P4.9: HARD: the whole integrated block recorded 0 Vulkan validation errors AND 0 warnings");
+
+	(void)Vfs->Unmount(Mount);
+}
+
 int main(int Argc, char** Argv)
 {
 	FCheckTracker Checks;
@@ -13752,9 +15771,9 @@ int main(int Argc, char** Argv)
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
-		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel", "VoxelSDF",
-		"SurfaceCache", "Atmosphere", "PostProcess", "Terrain", "Water", "Foliage", "VolumetricCloud",
-		"GPUParticles" };
+		"PCGGeom", "PCGScatter", "Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture",
+		"SpatialAccel", "VoxelSDF", "SurfaceCache", "Atmosphere", "PostProcess", "Terrain", "Water",
+		"Foliage", "VolumetricCloud", "GPUParticles" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -14115,6 +16134,17 @@ int main(int Argc, char** Argv)
 		// per frame on HighEnd / ONE `DrawIndexed` on Mobile, `LitPixels > 100`, and zero blocking
 		// uploads / readbacks.
 		RunGPUParticlesTest(*RHI, *Render, Checks);
+
+		// ── P4.9: the FANTASY WORLD end-to-end pipeline (M1 + M2 + M3 + M4 in ONE frame) ─────────────
+		//
+		// The finale, and the only block that composes EVERY module instead of one: `PCGGeom` generates
+		// four fantasy assets (ancient tree / floating island / gothic arch / spire), `PCGScatter` bakes
+		// them into paged NanoMesh + MeshSDF `.masset` pairs in the VFS and lays out a three-layer ecology
+		// over the `Terrain` valley, `PCGMaterial` bakes the natural PBR sets, and ONE frame graph drives
+		// Atmosphere -> Terrain -> GPUDriven (the baked assets) -> Foliage -> Water -> VolumetricCloud ->
+		// GPUParticles (colliding with a sparse volume built from the baked MeshSDF) -> PostProcess into a
+		// finished LDR frame that is read back and graded.
+		RunFantasyWorldPipelineTest(*RHI, *Render, *Tasks, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{

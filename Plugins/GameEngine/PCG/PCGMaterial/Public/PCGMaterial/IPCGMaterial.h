@@ -1,12 +1,15 @@
 /// @file
 /// @brief Pure interface for the GPU COMPUTE PROCEDURAL MATERIAL mechanism (`IPCGMaterialService`):
-///        twenty-seven procedural surface kernels (asphalt, concrete, brick, epoxy, paint, hazard, hull,
-///        galvanised steel, brushed metal, rust, diamond plate, corrugated iron, chain-link, gunmetal,
-///        polymer, carbon, fabric, armour, wood, plastic, tarp, cardboard, rope, tyre, glass, water)
-///        registered as twenty-nine texture SETS (two are seed/parameter aliases of another kernel), all
-///        baked on the GPU into a complete PBR texture triple — `Albedo` + `ORM` + `Normal`, each with a
-///        full mip chain — plus the forty-eight NAMED PBR presets the game composes with
-///        (`asphalt`, `concrete`, `paint_red`, `steel_galv`, `gunmetal`, `hazard_stripes`, `hull_paint`, ...).
+///        thirty-five procedural surface kernels (the twenty-seven hard-surface ones — asphalt,
+///        concrete, brick, epoxy, paint, hazard, hull, galvanised steel, brushed metal, rust, diamond
+///        plate, corrugated iron, chain-link, gunmetal, polymer, carbon, fabric, armour, wood, plastic,
+///        tarp, cardboard, rope, tyre, glass, water — plus the eight M4-A fantasy natural / ancient
+///        architecture ones: lush grass, mossy rock, cliff stone, ancient bark, cobble stone, roof
+///        shingle, fantasy sand, snow drift) registered as thirty-seven texture SETS (two are
+///        seed/parameter aliases of another kernel), all baked on the GPU into a complete PBR texture
+///        triple — `Albedo` + `ORM` + `Normal`, each with a full mip chain — plus the sixty NAMED PBR
+///        presets the game composes with (`asphalt`, `paint_red`, `steel_galv`, `fantasy_grass`,
+///        `mossy_cliff`, `castle_masonry`, `alpine_snow`, ...).
 ///
 /// Design red lines this header encodes (each one is a build-level guarantee, not a convention):
 ///   - **ZERO app assumption.** The header never mentions a level, a weapon, a mesh or an entity: it
@@ -153,10 +156,10 @@ public:
 
 	[[nodiscard]] virtual bool IsInitialized() const noexcept = 0;
 
-	/// @brief Number of registered procedural SETS (29: one per reference material function + 2 aliases).
+	/// @brief Number of registered procedural SETS (37: one per kernel, plus the two aliases).
 	[[nodiscard]] virtual std::size_t GetSetCount() const noexcept = 0;
 
-	/// @brief Number of registered NAMED PRESETS (48).
+	/// @brief Number of registered NAMED PRESETS (60).
 	[[nodiscard]] virtual std::size_t GetPresetCount() const noexcept = 0;
 
 	/// @brief Copies one preset's description (`false` + untouched `OutPreset` when unknown).

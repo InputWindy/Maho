@@ -64,10 +64,20 @@ enum class EPCGSurfType : std::uint8_t
 	Tire,
 	Glass,
 	Water,
+
+	// ── M4-A: the fantasy natural / ancient-architecture family (APPENDED, never re-ordered) ──
+	LushGrass,
+	MossyRock,
+	CliffStone,
+	AncientBark,
+	CobbleStone,
+	RoofShingle,
+	FantasySand,
+	SnowDrift,
 };
 
-/// @brief Number of distinct kernels (`EPCGSurfType::Water + 1`), i.e. one compute pipeline each.
-inline constexpr std::size_t KSurfTypeCount = 27;
+/// @brief Number of distinct kernels (`EPCGSurfType::SnowDrift + 1`), i.e. one compute pipeline each.
+inline constexpr std::size_t KSurfTypeCount = 35;
 
 /// @brief One procedural texture SET, as it appears in the reference `c3` material-set table.
 struct FPCGSetDesc

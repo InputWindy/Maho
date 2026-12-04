@@ -1,6 +1,8 @@
 # Anonymous procedural-geometry plugin (`PCGGeom.dll`): hard-surface primitives, bevels, lathes,
 # polygon-with-hole extrusion, Catmull-Rom tube sweeps, struts, deterministic 3D value-noise vertex
-# weathering, mesh batching, bone rigs and an analytic two-bone IK solver.
+# weathering, mesh batching, bone rigs and an analytic two-bone IK solver -- plus (M4-A) the four
+# natural / fantasy-world generators: recursive-branch trees, faceted rock bodies and floating islands,
+# parametric stone arches and parametric fantasy towers.
 #
 # Zero third-party: there is no earcut / libtess / CGAL / libigl / GLM include path and no such source
 # anywhere in this target, so its PE import table cannot gain a geometry DLL even by accident. The only
@@ -21,6 +23,7 @@ maho_add_plugin(
 		Private/PCGGeomPrimitives.cpp
 		Private/PCGGeomExtrude.cpp
 		Private/PCGGeomSkinning.cpp
+		Private/PCGGeomNature.cpp
 	INTERFACE_DEPS
 		Math
 	PRIVATE_DEPS

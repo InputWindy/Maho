@@ -135,7 +135,7 @@ bool FPCGMaterialService::EnsureMaterialPipeline(EPCGSurfType Surf)
 		return Entry.Handle.IsValid();
 	}
 	// Set BEFORE the attempt: a failed compile must not be retried once per bake (a shader error is
-	// permanent, and retrying it 48 times would only spam the log).
+	// permanent, and retrying it once per preset would only spam the log).
 	Entry.bAttempted = true;
 
 	if (Render == nullptr)

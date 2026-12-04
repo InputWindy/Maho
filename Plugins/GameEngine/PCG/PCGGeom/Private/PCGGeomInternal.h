@@ -116,6 +116,12 @@ public:
 		std::span<const FVec3> LocalRotationsEuler,
 		std::vector<FMat4>& OutSkinMatrices) const override;
 
+	// ── natural / fantasy generators (M4-A) ──────────────────────────────────────────────────
+	FPCGMeshData MakeTree(const FPCGTreeDesc& Desc) const override;
+	FPCGMeshData MakeRock(const FPCGRockDesc& Desc) const override;
+	FPCGMeshData MakeFantasyArch(const FPCGArchDesc& Desc) const override;
+	FPCGMeshData MakeFantasyTower(const FPCGTowerDesc& Desc) const override;
+
 private:
 	/// @brief Revolves a profile (already expanded to per-face normals) -- the body of `MakeLathe`.
 	[[nodiscard]] static FPCGMeshData BuildLathe(std::span<const FPCGLathePoint> Profile,

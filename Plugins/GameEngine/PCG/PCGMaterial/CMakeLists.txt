@@ -1,6 +1,6 @@
-# Anonymous GPU PROCEDURAL-MATERIAL plugin (`PCGMaterial.dll`): 29 procedural surface kernels baked on the
+# Anonymous GPU PROCEDURAL-MATERIAL plugin (`PCGMaterial.dll`): 35 procedural surface kernels baked on the
 # GPU by compute dispatches into a complete PBR texture triple (Albedo + ORM + Normal, each with a full
-# mip chain), plus the 48 named PBR presets that compose them.
+# mip chain), registered as 37 texture sets and composed into 60 named PBR presets.
 #
 # Zero third-party: the GLSL is a string literal in `Private/PCGMaterialShaders.h` and is compiled by
 # `IRenderService::CompileGlslStageToSpirv` (the renderer's shaderc), so this target's PE import table can

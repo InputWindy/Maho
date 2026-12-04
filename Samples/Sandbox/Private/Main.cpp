@@ -68,6 +68,7 @@
 // `FRHITextureHandle`s plus a plain CPU function pointer, so this plugin never names `VoxelSDF` either.
 #include <GPUParticles/IGPUParticles.h>
 #include <PCGGeom/IPCGGeom.h>
+#include <PCGScatter/IPCGScatter.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
 #include <Transaction/ITransaction.h>
@@ -8824,6 +8825,324 @@ void TestPCGGeomPlugin()
 			"PCGGeom BuildSkinnedRig: a part bound to a non-existent bone is skipped, not trusted");
 	}
 
+	// ── 13) M4-A: the four natural / fantasy generators ────────────────────────────────────────
+	//
+	// Each generator is measured on the SAME three axes the hard-surface primitives are: (a) a valid,
+	// outward-wound, closed mesh with a strictly positive signed volume, (b) the semantic content of its
+	// vertex-colour channels, and (c) 100% determinism. The assertions below therefore FAIL if a
+	// generator silently collapses to a blob (the volume drops), if a colour channel is left constant
+	// (the spread collapses), or if the "randomness" stops being a pure function of `Seed`.
+	const auto SamePositions = [](const Maho::FPCGMeshData& Lhs, const Maho::FPCGMeshData& Rhs) -> bool
+	{
+		if (Lhs.Positions.size() != Rhs.Positions.size())
+		{
+			return false;
+		}
+		for (std::size_t Vertex = 0; Vertex < Lhs.Positions.size(); ++Vertex)
+		{
+			if (Lhs.Positions[Vertex].X != Rhs.Positions[Vertex].X
+				|| Lhs.Positions[Vertex].Y != Rhs.Positions[Vertex].Y
+				|| Lhs.Positions[Vertex].Z != Rhs.Positions[Vertex].Z)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+
+	// ── 13a) MakeTree: recursive bark tubes plus a volumetric (bark / leaf) canopy ──────────────
+	{
+		Maho::FPCGTreeDesc Desc;
+		Desc.Seed = 7717u;
+		const Maho::FPCGMeshData Tree = Geom->MakeTree(Desc);
+		ExpectPCGMeshValid("PCGGeom MakeTree", Tree);
+		ComputePCGBounds(Tree, Minimum, Maximum);
+		Expect(ComputePCGVolume(Tree) > 0.0f,
+			"PCGGeom MakeTree: every bark tube and leaf cluster is closed and winds outward");
+		Expect(Minimum.Y > -0.05f && Maximum.Y > Desc.Height * 0.9f,
+			"PCGGeom MakeTree: the tree stands on y == 0 and reaches its requested trunk height");
+		Expect((Maximum.X - Minimum.X) > Desc.Height * 0.20f
+				&& (Maximum.Z - Minimum.Z) > Desc.Height * 0.20f,
+			"PCGGeom MakeTree: the crown genuinely spreads horizontally (not a vertical stick)");
+		Expect(Tree.Colors.size() == Tree.Positions.size(),
+			"PCGGeom MakeTree: every vertex carries the wind / canopy colour record");
+
+		// A = 0 is bark, A = 1 is the leaf canopy: BOTH must be present, and the canopy must be a real
+		// part of the mesh (a bare trunk would fail this immediately).
+		std::size_t BarkVertices = 0;
+		std::size_t LeafVertices = 0;
+		float MinimumPhase = 1.0e30f;
+		float MaximumPhase = -1.0e30f;
+		float MinimumAo = 1.0e30f;
+		float MaximumAo = -1.0e30f;
+		for (const Maho::FVec4& Color : Tree.Colors)
+		{
+			if (Color.W > 0.5f)
+			{
+				++LeafVertices;
+				MinimumPhase = std::min(MinimumPhase, Color.Y);
+				MaximumPhase = std::max(MaximumPhase, Color.Y);
+				MinimumAo = std::min(MinimumAo, Color.Z);
+				MaximumAo = std::max(MaximumAo, Color.Z);
+			}
+			else
+			{
+				++BarkVertices;
+			}
+		}
+		Expect(BarkVertices > 100u && LeafVertices > 100u,
+			"PCGGeom MakeTree: the mesh really contains both a bark body and a leaf canopy");
+		Expect((MaximumPhase - MinimumPhase) > 0.2f,
+			"PCGGeom MakeTree: the leaf-tip flutter phase (G) is per-cluster random, not a constant");
+		Expect(MinimumAo < 0.85f && MaximumAo > 0.9f,
+			"PCGGeom MakeTree: the canopy AO (B) darkens the inside of the crown and brightens its rim");
+
+		// R = sway weight: it must GROW with the distance from the trunk axis, which is the whole point
+		// of the channel (a foliage shader multiplies its wind offset by it).
+		double InnerSway = 0.0;
+		double OuterSway = 0.0;
+		std::size_t InnerCount = 0;
+		std::size_t OuterCount = 0;
+		const float CrownRadius = Desc.Height * Desc.CrownSpread;
+		for (std::size_t Vertex = 0; Vertex < Tree.Positions.size(); ++Vertex)
+		{
+			const float Radial = std::sqrt(Tree.Positions[Vertex].X * Tree.Positions[Vertex].X
+				+ Tree.Positions[Vertex].Z * Tree.Positions[Vertex].Z);
+			if (Radial < CrownRadius * 0.25f)
+			{
+				InnerSway += static_cast<double>(Tree.Colors[Vertex].X);
+				++InnerCount;
+			}
+			else if (Radial > CrownRadius * 0.55f)
+			{
+				OuterSway += static_cast<double>(Tree.Colors[Vertex].X);
+				++OuterCount;
+			}
+		}
+		Expect(InnerCount > 0u && OuterCount > 0u,
+			"PCGGeom MakeTree: the crown has vertices both near and far from the trunk axis");
+		Expect((OuterSway / static_cast<double>(OuterCount))
+				> (InnerSway / static_cast<double>(InnerCount)) + 0.15,
+			"PCGGeom MakeTree: the sway weight (R) grows with the distance from the trunk");
+
+		// Determinism: the same seed is byte-identical, a different seed is not.
+		Expect(SamePositions(Tree, Geom->MakeTree(Desc)),
+			"PCGGeom MakeTree: the same Seed reproduces the mesh byte for byte");
+		Maho::FPCGTreeDesc OtherSeed = Desc;
+		OtherSeed.Seed = 991u;
+		Expect(!SamePositions(Tree, Geom->MakeTree(OtherSeed)),
+			"PCGGeom MakeTree: a different Seed produces a different tree");
+
+		Maho::FPCGTreeDesc Bare = Desc;
+		Bare.LeafClusters = 0u;
+		const Maho::FPCGMeshData BareTree = Geom->MakeTree(Bare);
+		ExpectPCGMeshValid("PCGGeom MakeTree bare", BareTree);
+		Expect(BareTree.Positions.size() < Tree.Positions.size(),
+			"PCGGeom MakeTree: LeafClusters == 0 really removes the canopy (and only it)");
+	}
+
+	// ── 13b) MakeRock: noise displacement + faceting + the floating island ────────────────────
+	{
+		Maho::FPCGRockDesc Desc;
+		Desc.Seed   = 4242u;
+		Desc.Radius = 1.0f;
+		const Maho::FPCGMeshData Rock = Geom->MakeRock(Desc);
+		ExpectPCGMeshValid("PCGGeom MakeRock", Rock);
+		ComputePCGBounds(Rock, Minimum, Maximum);
+		Expect(ComputePCGVolume(Rock) > 0.0f,
+			"PCGGeom MakeRock: the subdivided icosahedron is closed and winds outward");
+		Expect(Maximum.X > Desc.Radius * 0.7f && Maximum.X < Desc.Radius * 2.0f,
+			"PCGGeom MakeRock: the displaced boulder keeps the requested radius (not a spike ball)");
+		Expect(Rock.Colors.size() == Rock.Positions.size(),
+			"PCGGeom MakeRock: every vertex carries the moss / crack colour record");
+
+		// R = moss coverage: up-facing skin must be mossier than the underside.
+		double UpMoss = 0.0;
+		double DownMoss = 0.0;
+		std::size_t UpCount = 0;
+		std::size_t DownCount = 0;
+		float MinimumCrack = 1.0e30f;
+		float MaximumCrack = -1.0e30f;
+		for (std::size_t Vertex = 0; Vertex < Rock.Positions.size(); ++Vertex)
+		{
+			const float Up = Rock.Normals[Vertex].Y;
+			if (Up > 0.55f)
+			{
+				UpMoss += static_cast<double>(Rock.Colors[Vertex].X);
+				++UpCount;
+			}
+			else if (Up < -0.25f)
+			{
+				DownMoss += static_cast<double>(Rock.Colors[Vertex].X);
+				++DownCount;
+			}
+			MinimumCrack = std::min(MinimumCrack, Rock.Colors[Vertex].Z);
+			MaximumCrack = std::max(MaximumCrack, Rock.Colors[Vertex].Z);
+		}
+		Expect(UpCount > 0u && DownCount > 0u,
+			"PCGGeom MakeRock: the boulder has both an up-facing skin and an underside");
+		Expect((DownCount == 0u) || (UpMoss / static_cast<double>(UpCount))
+				> (DownMoss / static_cast<double>(DownCount)) + 0.10,
+			"PCGGeom MakeRock: moss coverage (R) concentrates on the up-facing skin");
+		Expect((MaximumCrack - MinimumCrack) > 0.15f,
+			"PCGGeom MakeRock: the crack occlusion (B) really varies across the surface");
+
+		Expect(SamePositions(Rock, Geom->MakeRock(Desc)),
+			"PCGGeom MakeRock: the same Seed reproduces the boulder byte for byte");
+		Maho::FPCGRockDesc OtherSeed = Desc;
+		OtherSeed.Seed = 77u;
+		Expect(!SamePositions(Rock, Geom->MakeRock(OtherSeed)),
+			"PCGGeom MakeRock: a different Seed produces a different boulder");
+
+		// The floating island: a flat mossy mesa on top and inverted spikes hanging below.
+		Maho::FPCGRockDesc Island = Desc;
+		Island.bFloatingIsland = true;
+		const Maho::FPCGMeshData Floating = Geom->MakeRock(Island);
+		ExpectPCGMeshValid("PCGGeom MakeRock floating island", Floating);
+		ComputePCGBounds(Floating, Minimum, Maximum);
+		Expect(ComputePCGVolume(Floating) > 0.0f,
+			"PCGGeom MakeRock: the floating island's mesa + hanging spikes are all outward-wound");
+		Expect(Maximum.Y < Desc.Radius * 0.55f,
+			"PCGGeom MakeRock: the floating island's summit is clamped into a flat mesa");
+		Expect(Minimum.Y < -Desc.Radius * 0.9f,
+			"PCGGeom MakeRock: the floating island hangs real rock spikes under its base");
+		Expect(Maximum.Y > Minimum.Y + Desc.Radius,
+			"PCGGeom MakeRock: the floating island still has a substantial body between them");
+	}
+
+	// ── 13c) MakeFantasyArch: piers, wedge voussoirs, a proud keystone and a chamfer ───────────
+	{
+		Maho::FPCGArchDesc Desc;
+		Desc.Seed = 909u;
+		Desc.Span = 3.0f;
+		Desc.SpringHeight = 2.4f;
+		const Maho::FPCGMeshData Round = Geom->MakeFantasyArch(Desc);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyArch", Round);
+		ComputePCGBounds(Round, Minimum, Maximum);
+		Expect(ComputePCGVolume(Round) > 0.0f,
+			"PCGGeom MakeFantasyArch: every pier block and voussoir is a closed, outward-wound solid");
+		Expect(Minimum.Y > -0.02f, "PCGGeom MakeFantasyArch: the piers stand on y == 0");
+		Expect(Maximum.X > Desc.Span * 0.5f + Desc.PierWidth * 0.7f,
+			"PCGGeom MakeFantasyArch: the piers reach out past the clear opening");
+		Expect(Maximum.Y > Desc.SpringHeight + Desc.Span * 0.45f,
+			"PCGGeom MakeFantasyArch: the semicircular extrados rises above the springing line");
+		Expect(Minimum.Y >= -0.02f && Minimum.X < -Desc.Span * 0.5f,
+			"PCGGeom MakeFantasyArch: the arch is symmetric about the opening");
+
+		// A pointed Gothic arch is TALLER than the semicircular one for the same span.
+		Maho::FPCGArchDesc Pointed = Desc;
+		Pointed.ArchType = Maho::EPCGArchType::PointedGothic;
+		const Maho::FPCGMeshData Gothic = Geom->MakeFantasyArch(Pointed);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyArch pointed", Gothic);
+		Maho::FVec3 GothicMinimum{};
+		Maho::FVec3 GothicMaximum{};
+		ComputePCGBounds(Gothic, GothicMinimum, GothicMaximum);
+		Expect(ComputePCGVolume(Gothic) > 0.0f,
+			"PCGGeom MakeFantasyArch: the pointed arch's two mirrored halves both wind outward");
+		Expect(GothicMaximum.Y > Maximum.Y + Desc.Span * 0.25f,
+			"PCGGeom MakeFantasyArch: the pointed Gothic arch really is taller than the round one");
+		Expect(!SamePositions(Gothic, Round),
+			"PCGGeom MakeFantasyArch: EPCGArchType::PointedGothic changes the silhouette");
+
+		// The voussoir count really drives the ring (a stone per wedge, no hidden tessellation).
+		Maho::FPCGArchDesc Dense = Desc;
+		Dense.VoussoirCount = 23u;
+		const Maho::FPCGMeshData ManyStones = Geom->MakeFantasyArch(Dense);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyArch 23 voussoirs", ManyStones);
+		Expect(ManyStones.Positions.size() > Round.Positions.size(),
+			"PCGGeom MakeFantasyArch: a higher VoussoirCount emits more arch stones");
+
+		Expect(SamePositions(Round, Geom->MakeFantasyArch(Desc)),
+			"PCGGeom MakeFantasyArch: the same descriptor reproduces the arch byte for byte");
+	}
+
+	// ── 13d) MakeFantasyTower: real window niches, corbel, timber storey, tiled spire ─────────
+	{
+		Maho::FPCGTowerDesc Desc;
+		Desc.Seed = 3131u;
+		const Maho::FPCGMeshData Tower = Geom->MakeFantasyTower(Desc);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyTower", Tower);
+		ComputePCGBounds(Tower, Minimum, Maximum);
+		Expect(ComputePCGVolume(Tower) > 0.0f,
+			"PCGGeom MakeFantasyTower: base + hollow shaft + corbel + timber storey + roof all wind out");
+		Expect(Minimum.Y > -0.02f, "PCGGeom MakeFantasyTower: the base sits on y == 0");
+		Expect(Maximum.Y > Desc.BodyHeight + Desc.UpperHeight + Desc.RoofHeight * 0.8f,
+			"PCGGeom MakeFantasyTower: the spire reaches the full designed height");
+		Expect(Maximum.X > Desc.BaseRadius * 1.05f,
+			"PCGGeom MakeFantasyTower: the stepped base is wider than the shaft it carries");
+
+		// The windows must be GEOMETRIC niches: vertices strictly between the inner skin and the outer
+		// face (the reveal / back plate), and NONE at all when the same tower carries no windows.
+		const float ShaftBaseTop = std::max(0.6f, Desc.BodyHeight * 0.10f);
+		const auto CountRecessVertices = [&](const Maho::FPCGMeshData& Mesh) -> std::size_t
+		{
+			std::size_t Count = 0;
+			for (const Maho::FVec3& Position : Mesh.Positions)
+			{
+				if (Position.Y < ShaftBaseTop || Position.Y > ShaftBaseTop + Desc.BodyHeight * 0.85f)
+				{
+					continue;
+				}
+				const float Taper = (Position.Y - ShaftBaseTop) / std::max(Desc.BodyHeight, 1.0e-3f);
+				const float Outer = Desc.BaseRadius + (Desc.BaseRadius * 0.92f - Desc.BaseRadius) * Taper;
+				const float Radius = std::sqrt(Position.X * Position.X + Position.Z * Position.Z);
+				const float Inset = Outer - Radius;
+				if (Inset > Desc.WallThickness * 0.25f && Inset < Desc.WallThickness * 0.92f)
+				{
+					++Count;
+				}
+			}
+			return Count;
+		};
+		const std::size_t WindowVertices = CountRecessVertices(Tower);
+		Expect(WindowVertices > 40u,
+			"PCGGeom MakeFantasyTower: the shaft carries real recessed window reveals and back plates");
+
+		Maho::FPCGTowerDesc Windowless = Desc;
+		Windowless.WindowsPerRow = 0u;
+		const Maho::FPCGMeshData SolidTower = Geom->MakeFantasyTower(Windowless);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyTower windowless", SolidTower);
+		Expect(CountRecessVertices(SolidTower) == 0u,
+			"PCGGeom MakeFantasyTower: WindowsPerRow == 0 removes every niche (proving they are real)");
+		Expect(Tower.Positions.size() > SolidTower.Positions.size(),
+			"PCGGeom MakeFantasyTower: the niches add geometry instead of replacing the wall");
+
+		// The roof scallops are a geometric property of the lathe, so they change the silhouette.
+		Maho::FPCGTowerDesc PlainRoof = Desc;
+		PlainRoof.RoofTileLobes = 0u;
+		const Maho::FPCGMeshData Plain = Geom->MakeFantasyTower(PlainRoof);
+		ExpectPCGMeshValid("PCGGeom MakeFantasyTower plain roof", Plain);
+		Expect(!SamePositions(Tower, Plain),
+			"PCGGeom MakeFantasyTower: RoofTileLobes really scallops the spire");
+
+		Expect(SamePositions(Tower, Geom->MakeFantasyTower(Desc)),
+			"PCGGeom MakeFantasyTower: the same descriptor reproduces the tower byte for byte");
+		Maho::FPCGTowerDesc OtherSeed = Desc;
+		OtherSeed.Seed = 5150u;
+		{
+			// The layout is parametric, so a new seed re-weathers the stone: same silhouette, new tints.
+			const Maho::FPCGMeshData Weather = Geom->MakeFantasyTower(OtherSeed);
+			ExpectPCGMeshValid("PCGGeom MakeFantasyTower reseeded", Weather);
+			bool bColorDiffers = Weather.Colors.size() == Tower.Colors.size();
+			if (bColorDiffers)
+			{
+				bool bAnyDifference = false;
+				for (std::size_t Vertex = 0; Vertex < Tower.Colors.size(); ++Vertex)
+				{
+					if (!NearlyEqual(Weather.Colors[Vertex].X, Tower.Colors[Vertex].X, 1e-5f)
+						|| !NearlyEqual(Weather.Colors[Vertex].Z, Tower.Colors[Vertex].Z, 1e-5f))
+					{
+						bAnyDifference = true;
+						break;
+					}
+				}
+				bColorDiffers = bAnyDifference;
+			}
+			Expect(bColorDiffers,
+				"PCGGeom MakeFantasyTower: a different Seed re-weathers the stone (new vertex tints)");
+		}
+	}
+
 	Modules.UninstallAll();
 	Expect(Maho::GetPCGGeomService() == nullptr && Modules.InstalledCount() == 0,
 		"PCGGeom: UninstallAll unloaded PCGGeom.dll and withdrew the IPCGGeomService");
@@ -17285,6 +17604,786 @@ void TestGPUParticlesPlugin()
 		"GPUParticles: UninstallAll unloaded GPUParticles.dll and withdrew the service");
 }
 
+namespace
+{
+
+/// @brief `true` when two scatter layouts are the same instance array, field for field.
+[[nodiscard]] bool ScatterLayoutsMatch(const std::vector<Maho::FPCGScatterInstance>& Lhs,
+	const std::vector<Maho::FPCGScatterInstance>& Rhs)
+{
+	if (Lhs.size() != Rhs.size())
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < Lhs.size(); ++Index)
+	{
+		const Maho::FPCGScatterInstance& A = Lhs[Index];
+		const Maho::FPCGScatterInstance& B = Rhs[Index];
+		if (A.Position.X != B.Position.X || A.Position.Y != B.Position.Y || A.Position.Z != B.Position.Z
+			|| A.RotationEuler.X != B.RotationEuler.X || A.RotationEuler.Y != B.RotationEuler.Y
+			|| A.RotationEuler.Z != B.RotationEuler.Z || A.Scale.X != B.Scale.X
+			|| A.Scale.Y != B.Scale.Y || A.Scale.Z != B.Scale.Z || A.LayerId != B.LayerId
+			|| A.ArchetypeId != B.ArchetypeId || A.SeedHash != B.SeedHash
+			|| A.GroundHeight != B.GroundHeight || A.GroundSlopeDeg != B.GroundSlopeDeg)
+		{
+			return false;
+		}
+		if (std::memcmp(A.ModelMatrix.M, B.ModelMatrix.M, sizeof(A.ModelMatrix.M)) != 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief The height field the PCG scatter test scatters over (a valley with one steep ridge and a lake).
+///
+/// `u` / `v` are the normalized grid coordinates. Left half is high ground (trees), the Gaussian ridge at
+/// `u = 0.62` is a 36-degree cliff band (rocks), the right half dips under the 0 m water plane (a lake).
+[[nodiscard]] float ScatterTestHeight(float U, float V)
+{
+	float Height = 6.0f - 12.0f * U; // a 12 m ramp from +6 (u = 0) down to -6 (u = 1)
+	const float Ridge = (U - 0.62f) * 20.0f;
+	Height += 11.0f * std::exp(-(Ridge * Ridge));
+	Height += std::sin(V * 6.2831853f) * 0.75f;
+	return Height;
+}
+
+} // namespace
+
+void TestPCGScatterPlugin()
+{
+	// ── 0) The frozen value layouts the ABI relies on ────────────────────────────────────────────────
+	static_assert(std::is_trivially_copyable_v<Maho::FPCGScatterInstance>,
+		"a scatter instance crosses the DLL boundary by value");
+	static_assert(std::is_trivially_copyable_v<Maho::FPCGBiomeLayerDesc>,
+		"the layer rules are a plain value a caller may memcpy");
+	static_assert(std::is_trivially_copyable_v<Maho::FPCGScatterSurfaceView>,
+		"the surface view is a span + four numbers: no Terrain dependency in the ABI");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetPCGScatter() == nullptr,
+		"PCGScatter: no IPCGScatterService exists before PCGScatter.dll is installed");
+
+	const std::array<std::string_view, 1> ScatterBatch{ "PCGScatter" };
+	Expect(Modules.InstallBatch(ScatterBatch) && Modules.IsInstalled("PCGScatter"),
+		"PCGScatter: InstallBatch installed PCGScatter.dll completely on its own (zero runtime deps)");
+	Expect(Maho::GetPCGGeomService() == nullptr && Maho::GetNanoMesh() == nullptr
+			&& Maho::GetVoxelSDF() == nullptr && Maho::GetVFS() == nullptr
+			&& Maho::GetRHI() == nullptr && Maho::GetRenderService() == nullptr,
+		"PCGScatter: zero window / GPU / render / NanoMesh / VoxelSDF / VFS dependency at load time -- a "
+		"cooker process installs it and resolves every capability per call");
+
+	Maho::IPCGScatterService* Scatter = Maho::GetPCGScatter();
+	Expect(Scatter != nullptr,
+		"PCGScatter: GetPCGScatter() resolved across the DLL boundary without RTTI");
+	if (Scatter == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ── 1) The surface sampler: bilinear height, analytic normal, slope and water distance ────────────
+	{
+		// A 2x2 flat field at y = 5 with the water plane at y = 1: every derived value is analytic.
+		const std::array<float, 4> Flat{ 5.0f, 5.0f, 5.0f, 5.0f };
+		Maho::FPCGScatterSurfaceView View{};
+		View.WorldOriginX = -10.0f;
+		View.WorldOriginZ = -10.0f;
+		View.WorldSizeX = 20.0f;
+		View.WorldSizeZ = 20.0f;
+		View.GridWidth = 2;
+		View.GridHeight = 2;
+		View.Heights = std::span<const float>(Flat.data(), Flat.size());
+		View.WaterLevel = 1.0f;
+		Expect(View.IsValid(), "PCGScatter: a 2x2 / 4-sample surface view is valid");
+
+		Maho::FPCGScatterSurfaceSample Sample{};
+		Expect(Scatter->SampleSurface(View, 0.0f, 0.0f, Sample),
+			"PCGScatter: SampleSurface answered for a flat field");
+		Expect(NearlyEqual(Sample.Height, 5.0f, 1e-6f) && NearlyEqual(Sample.DistanceFromWater, 4.0f, 1e-6f),
+			"PCGScatter: HARD: a flat field samples its exact height (5 m) and water distance (4 m)");
+		Expect(NearlyEqual(Sample.SlopeDegrees, 0.0f, 1e-4f)
+				&& NearlyEqual(Sample.Normal, Maho::FVec3{ 0.0f, 1.0f, 0.0f }, 1e-6f),
+			"PCGScatter: HARD: a flat field has a zero slope and a +Y normal");
+		Expect(Sample.bInsideWorld, "PCGScatter: an interior sample reports bInsideWorld");
+
+		Expect(Scatter->SampleSurface(View, 500.0f, -500.0f, Sample) && !Sample.bInsideWorld
+				&& NearlyEqual(Sample.Height, 5.0f, 1e-6f),
+			"PCGScatter: an outside query clamps to the edge texel and flags bInsideWorld == false");
+
+		Maho::FPCGScatterSurfaceView Broken{};
+		Broken.WorldSizeX = 0.0f;
+		Expect(!Scatter->SampleSurface(Broken, 0.0f, 0.0f, Sample),
+			"PCGScatter: an invalid surface view is refused instead of read out of bounds");
+	}
+
+	// ── 2) The real field the three layers scatter over ──────────────────────────────────────────────
+	constexpr std::uint32_t KResolution = 129u;
+	constexpr float         KWorldSize = 256.0f;
+	constexpr float         KWorldOrigin = -128.0f;
+	constexpr float         KWaterLevel = 0.0f;
+
+	std::vector<float> Heights(static_cast<std::size_t>(KResolution) * KResolution);
+	for (std::uint32_t Z = 0; Z < KResolution; ++Z)
+	{
+		for (std::uint32_t X = 0; X < KResolution; ++X)
+		{
+			const float U = static_cast<float>(X) / static_cast<float>(KResolution - 1u);
+			const float V = static_cast<float>(Z) / static_cast<float>(KResolution - 1u);
+			Heights[static_cast<std::size_t>(Z) * KResolution + X] = ScatterTestHeight(U, V);
+		}
+	}
+
+	Maho::FPCGScatterSurfaceView Surface{};
+	Surface.WorldOriginX = KWorldOrigin;
+	Surface.WorldOriginZ = KWorldOrigin;
+	Surface.WorldSizeX = KWorldSize;
+	Surface.WorldSizeZ = KWorldSize;
+	Surface.GridWidth = KResolution;
+	Surface.GridHeight = KResolution;
+	Surface.Heights = std::span<const float>(Heights.data(), Heights.size());
+	Surface.WaterLevel = KWaterLevel;
+	Expect(Surface.IsValid(), "PCGScatter: the 129x129 fantasy valley surface view is valid");
+
+	// The three ecology layers: ancient trees (dominant), ridge rocks (dominant), understory shrubs.
+	Maho::FPCGScatterWorldDesc Desc{};
+	Desc.Surface = Surface;
+	// The same 0.5 m central-difference radius `SampleSurface` uses, so the test's oracle re-samples the
+	// EXACT surface the sampler filtered against.
+	Desc.SlopeSampleRadius = 0.5f;
+
+	Maho::FPCGBiomeLayerDesc Trees{};
+	Trees.LayerId = 1;
+	Trees.AssetArchetypeId = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Tree);
+	Trees.MinSpacing = 8.0f;
+	Trees.ExclusionRadius = 3.0f;
+	Trees.bDominant = true;
+	Trees.MinHeight = 1.0f;
+	Trees.MinDistanceFromWater = 1.0f;
+	Trees.MaxSlopeDeg = 26.0f;
+	Trees.MinScale = 0.85f;
+	Trees.MaxScale = 1.25f;
+	Trees.SinkIntoGround = 0.15f;
+	Trees.EdgeMargin = 4.0f;
+	Trees.MaxInstances = 400;
+	Trees.Seed = 7;
+
+	Maho::FPCGBiomeLayerDesc Rocks{};
+	Rocks.LayerId = 2;
+	Rocks.AssetArchetypeId = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Rock);
+	Rocks.MinSpacing = 5.0f;
+	Rocks.ExclusionRadius = 1.5f;
+	Rocks.bDominant = true;
+	Rocks.MinSlopeDeg = 10.0f;
+	Rocks.MinDistanceFromWater = -1.5f;
+	Rocks.MaxDistanceFromWater = 8.0f;
+	Rocks.AlignToNormalFactor = 0.7f;
+	Rocks.SinkIntoGround = 0.2f;
+	Rocks.EdgeMargin = 2.0f;
+	Rocks.MaxInstances = 300;
+	Rocks.Seed = 11;
+
+	Maho::FPCGBiomeLayerDesc Shrubs{};
+	Shrubs.LayerId = 3;
+	Shrubs.AssetArchetypeId = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Rock);
+	Shrubs.MinSpacing = 2.0f;
+	Shrubs.UnderstoryBoost = 2.0f;
+	Shrubs.Density = 0.55f;
+	Shrubs.MinHeight = 0.4f;
+	Shrubs.MinDistanceFromWater = 0.3f;
+	Shrubs.MaxSlopeDeg = 34.0f;
+	Shrubs.SinkIntoGround = 0.05f;
+	Shrubs.MaxInstances = 600;
+	Shrubs.Seed = 13;
+
+	// The fern layer is the CONTROL for the suppression rule: it lives in exactly the tree layer's domain,
+	// declares NO understory boost, and must therefore be kept out of every 3 m canopy disc.
+	Maho::FPCGBiomeLayerDesc Ferns{};
+	Ferns.LayerId = 4;
+	Ferns.AssetArchetypeId = static_cast<std::uint32_t>(Maho::EPCGScatterArchetypeType::Tree);
+	Ferns.MinSpacing = 3.0f;
+	Ferns.MinHeight = 0.8f;
+	Ferns.MinDistanceFromWater = 0.8f;
+	Ferns.MaxSlopeDeg = 28.0f;
+	Ferns.MinScale = 0.9f;
+	Ferns.MaxScale = 1.4f;
+	Ferns.SinkIntoGround = 0.04f;
+	Ferns.MaxInstances = 500;
+	Ferns.Seed = 17;
+
+	// Order IS priority: trees first (they suppress everything after them), then the ferns (suppressed by
+	// the trees), then the rocks, then the understory shrubs (the one boosted layer).
+	Desc.Layers = { Trees, Ferns, Rocks, Shrubs };
+
+	Maho::FPCGExclusionSpline Road{};
+	Road.Points = { { -128.0f, -10.0f }, { -30.0f, 6.0f }, { 40.0f, -4.0f }, { 128.0f, 14.0f } };
+	Road.HalfWidth = 6.0f;
+	Road.DebugName = "VillageRoad";
+	Desc.ExclusionSplines = { Road };
+
+	// ── 3) The scatter run: every rule must hold ─────────────────────────────────────────────────────
+	std::vector<Maho::FPCGScatterInstance> Layout;
+	Maho::FPCGScatterStats                 Stats{};
+	Expect(Scatter->ScatterWorld(Desc, Layout, &Stats),
+		"PCGScatter: ScatterWorld ran the whole three-layer job over a 256 x 256 m height field");
+	std::printf("[PCGScatter] scatter: %zu instances (trees/rocks/shrubs), attempts=%llu spacingRej=%llu "
+				"filterRej=%llu splineRej=%llu exclRej=%llu boost=%llu densityRej=%llu\n",
+		Layout.size(), static_cast<unsigned long long>(Stats.CandidateAttempts),
+		static_cast<unsigned long long>(Stats.SpacingRejections),
+		static_cast<unsigned long long>(Stats.FilterRejections),
+		static_cast<unsigned long long>(Stats.SplineRejections),
+		static_cast<unsigned long long>(Stats.ExclusionRejections),
+		static_cast<unsigned long long>(Stats.UnderstoryBoosts),
+		static_cast<unsigned long long>(Stats.DensityRejections));
+
+	std::size_t TreeCount = 0;
+	std::size_t RockCount = 0;
+	std::size_t ShrubCount = 0;
+	std::size_t FernCount = 0;
+	for (const Maho::FPCGScatterInstance& Instance : Layout)
+	{
+		TreeCount += (Instance.LayerId == Trees.LayerId) ? 1u : 0u;
+		RockCount += (Instance.LayerId == Rocks.LayerId) ? 1u : 0u;
+		ShrubCount += (Instance.LayerId == Shrubs.LayerId) ? 1u : 0u;
+		FernCount += (Instance.LayerId == Ferns.LayerId) ? 1u : 0u;
+	}
+	std::printf("[PCGScatter] layers: trees=%zu ferns=%zu rocks=%zu shrubs=%zu (caps %u / %u / %u / %u)\n",
+		TreeCount, FernCount, RockCount, ShrubCount, Trees.MaxInstances, Ferns.MaxInstances,
+		Rocks.MaxInstances, Shrubs.MaxInstances);
+	Expect(TreeCount > 20u && RockCount > 20u && ShrubCount > 20u && FernCount > 20u,
+		"PCGScatter: HARD: all four layers really produced instances (the ridge is not empty and the "
+		"lake / road filters did not eat the whole domain)");
+	Expect(Stats.AcceptedInstances == Layout.size(),
+		"PCGScatter: the accepted counter matches the emitted array");
+	Expect(Stats.SpacingRejections > 0u && Stats.SplineRejections > 0u
+			&& Stats.FilterRejections > 0u && Stats.ExclusionRejections > 0u
+			&& Stats.UnderstoryBoosts > 0u && Stats.DensityRejections > 0u,
+		"PCGScatter: HARD: every rejection path actually FIRED (the Poisson radius, the spline, the three "
+		"surface filters, the dominant suppression, the understory boost and the density probability) -- "
+		"none of the rules is vacuous");
+
+	// ── 4) The brute-force oracle inside the test (independent of the service's own audit) ────────────
+	{
+		std::uint64_t SpacingViolations = 0;
+		std::uint64_t CrossLayerViolations = 0;
+		std::uint64_t SplineViolations = 0;
+		std::uint64_t HeightViolations = 0;
+		std::uint64_t SlopeViolations = 0;
+		std::uint64_t WaterViolations = 0;
+		std::uint64_t PairCount = 0;
+		float         WorstSpacing = 1.0e30f;
+
+		const auto LayerOf = [&Desc](std::uint32_t LayerId) -> const Maho::FPCGBiomeLayerDesc*
+		{
+			for (const Maho::FPCGBiomeLayerDesc& Layer : Desc.Layers)
+			{
+				if (Layer.LayerId == LayerId)
+				{
+					return &Layer;
+				}
+			}
+			return nullptr;
+		};
+		const auto OrderOf = [&Desc](std::uint32_t LayerId) -> int
+		{
+			for (std::size_t Index = 0; Index < Desc.Layers.size(); ++Index)
+			{
+				if (Desc.Layers[Index].LayerId == LayerId)
+				{
+					return static_cast<int>(Index);
+				}
+			}
+			return -1;
+		};
+		// The suppression rule the sampler applies: an EARLIER dominant layer with a positive radius
+		// rejects a later layer's candidate, unless that later layer asked for an understory boost.
+		const auto Suppresses = [&Desc](int SuppressorIndex, int SuppressedIndex) -> bool
+		{
+			if (SuppressorIndex < 0 || SuppressedIndex < 0 || SuppressorIndex >= SuppressedIndex)
+			{
+				return false;
+			}
+			const Maho::FPCGBiomeLayerDesc& Suppressor =
+				Desc.Layers[static_cast<std::size_t>(SuppressorIndex)];
+			const Maho::FPCGBiomeLayerDesc& Suppressed =
+				Desc.Layers[static_cast<std::size_t>(SuppressedIndex)];
+			return Suppressor.bDominant && Suppressor.ExclusionRadius > 0.0f
+				&& !(Suppressed.UnderstoryBoost > 0.0f);
+		};
+
+		// The worst same-layer spacing PER LAYER (each layer has its own `MinSpacing`).
+		std::vector<float> WorstSpacingPerLayer(Desc.Layers.size(), 1.0e30f);
+
+		for (std::size_t IndexA = 0; IndexA < Layout.size(); ++IndexA)
+		{
+			const Maho::FPCGScatterInstance& A = Layout[IndexA];
+			const Maho::FPCGBiomeLayerDesc*  LayerA = LayerOf(A.LayerId);
+
+			// The filters, re-sampled from the field the layer was generated over.
+			Maho::FPCGScatterSurfaceSample Sample{};
+			(void)Scatter->SampleSurface(Surface, A.Position.X, A.Position.Z, Sample);
+			if (LayerA != nullptr)
+			{
+				if (Sample.Height < LayerA->MinHeight - 1.0e-3f
+					|| Sample.Height > LayerA->MaxHeight + 1.0e-3f)
+				{
+					++HeightViolations;
+				}
+				if (Sample.SlopeDegrees < LayerA->MinSlopeDeg - 1.0e-2f
+					|| Sample.SlopeDegrees > LayerA->MaxSlopeDeg + 1.0e-2f)
+				{
+					++SlopeViolations;
+				}
+				if (Sample.DistanceFromWater < LayerA->MinDistanceFromWater - 1.0e-3f
+					|| Sample.DistanceFromWater > LayerA->MaxDistanceFromWater + 1.0e-3f)
+				{
+					++WaterViolations;
+				}
+			}
+
+			// The road / river spline: the distance to the polyline must stay outside its half width.
+			float SplineDistance = 1.0e30f;
+			for (std::size_t Segment = 0; (Segment + 1u) < Road.Points.size(); ++Segment)
+			{
+				const Maho::FVec2& P0 = Road.Points[Segment];
+				const Maho::FVec2& P1 = Road.Points[Segment + 1u];
+				const float AbX = P1.X - P0.X;
+				const float AbZ = P1.Y - P0.Y;
+				const float ApX = A.Position.X - P0.X;
+				const float ApZ = A.Position.Z - P0.Y;
+				const float LengthSq = AbX * AbX + AbZ * AbZ;
+				float       T = 0.0f;
+				if (LengthSq > 1.0e-12f)
+				{
+					T = ((ApX * AbX + ApZ * AbZ) / LengthSq);
+					T = (T < 0.0f) ? 0.0f : ((T > 1.0f) ? 1.0f : T);
+				}
+				const float Dx = ApX - AbX * T;
+				const float Dz = ApZ - AbZ * T;
+				SplineDistance = (std::min)(SplineDistance, std::sqrt(Dx * Dx + Dz * Dz));
+			}
+			if (SplineDistance <= Road.HalfWidth)
+			{
+				++SplineViolations;
+			}
+
+			for (std::size_t IndexB = IndexA + 1u; IndexB < Layout.size(); ++IndexB)
+			{
+				const Maho::FPCGScatterInstance& B = Layout[IndexB];
+				const float Dx = A.Position.X - B.Position.X;
+				const float Dz = A.Position.Z - B.Position.Z;
+				const float DistanceSq = Dx * Dx + Dz * Dz;
+
+				if (B.LayerId == A.LayerId)
+				{
+					++PairCount;
+					const float Distance = std::sqrt(DistanceSq);
+					WorstSpacing = (std::min)(WorstSpacing, Distance);
+					const int Order = OrderOf(A.LayerId);
+					if (Order >= 0)
+					{
+						WorstSpacingPerLayer[static_cast<std::size_t>(Order)] =
+							(std::min)(WorstSpacingPerLayer[static_cast<std::size_t>(Order)], Distance);
+					}
+					if (Distance < LayerA->MinSpacing - 1.0e-4f)
+					{
+						++SpacingViolations;
+					}
+					continue;
+				}
+
+				// Cross-layer: an earlier dominant layer's radius, unless the later layer asked for an
+				// understory boost (which is exactly the documented exception).
+				const int        OrderA = OrderOf(A.LayerId);
+				const int        OrderB = OrderOf(B.LayerId);
+				const Maho::FPCGBiomeLayerDesc* LayerB = LayerOf(B.LayerId);
+				if (Suppresses(OrderA, OrderB)
+					&& DistanceSq < LayerA->ExclusionRadius * LayerA->ExclusionRadius)
+				{
+					++CrossLayerViolations;
+				}
+				else if (LayerB != nullptr && Suppresses(OrderB, OrderA)
+					&& DistanceSq < LayerB->ExclusionRadius * LayerB->ExclusionRadius)
+				{
+					++CrossLayerViolations;
+				}
+			}
+		}
+
+		std::printf("[PCGScatter] oracle: pairs=%llu worstSpacing=%.4f m (tree %.3f / fern %.3f / rock %.3f "
+					"/ shrub %.3f) violations spacing=%llu crossLayer=%llu spline=%llu height=%llu "
+					"slope=%llu water=%llu\n",
+			static_cast<unsigned long long>(PairCount), static_cast<double>(WorstSpacing),
+			static_cast<double>(WorstSpacingPerLayer[0]), static_cast<double>(WorstSpacingPerLayer[1]),
+			static_cast<double>(WorstSpacingPerLayer[2]), static_cast<double>(WorstSpacingPerLayer[3]),
+			static_cast<unsigned long long>(SpacingViolations),
+			static_cast<unsigned long long>(CrossLayerViolations),
+			static_cast<unsigned long long>(SplineViolations),
+			static_cast<unsigned long long>(HeightViolations),
+			static_cast<unsigned long long>(SlopeViolations),
+			static_cast<unsigned long long>(WaterViolations));
+
+		Expect(PairCount > 10000u,
+			"PCGScatter: HARD: the oracle really examined a dense pair set (> 10,000 same-layer pairs), so "
+			"the zero-violation answers below cannot be trivially empty");
+		Expect(SpacingViolations == 0u,
+			"PCGScatter: HARD: ZERO same-layer spacing violations -- the Bridson Poisson-disk invariant holds "
+			"for every tree/fern/rock/shrub pair of the same layer (no interpenetration)");
+		Expect(WorstSpacingPerLayer[0] >= Trees.MinSpacing - 1.0e-4f
+				&& WorstSpacingPerLayer[1] >= Ferns.MinSpacing - 1.0e-4f
+				&& WorstSpacingPerLayer[2] >= Rocks.MinSpacing - 1.0e-4f
+				&& WorstSpacingPerLayer[3] >= Shrubs.MinSpacing - 1.0e-4f,
+			"PCGScatter: HARD: EACH layer's worst pair is still at least its OWN MinSpacing (8 / 3 / 5 / 2 "
+			"m) -- the blue-noise radius is per layer, not a global compromise");
+		Expect(CrossLayerViolations == 0u,
+			"PCGScatter: HARD: ZERO cross-layer penetration -- neither the ferns nor the rocks grew inside a "
+			"tree's 3 m exclusion radius, and the only layer allowed inside a canopy is the boosted one");
+		Expect(SplineViolations == 0u,
+			"PCGScatter: HARD: ZERO instances inside the 6 m half width of the village road spline");
+		Expect(HeightViolations == 0u && SlopeViolations == 0u && WaterViolations == 0u,
+			"PCGScatter: HARD: ZERO height / slope / water-distance violations -- the filters are exact");
+	}
+
+	// ── 5) The service's own audit agrees (and the two oracles cannot both be wrong) ─────────────────
+	{
+		Maho::FPCGScatterAudit Audit{};
+		Scatter->AuditScatter(Desc, std::span<const Maho::FPCGScatterInstance>(Layout.data(),
+									Layout.size()), Audit);
+		std::printf("[PCGScatter] audit: testedPairs=%llu worstSpacing=%.4f clean=%d\n",
+			static_cast<unsigned long long>(Audit.TestedPairs), static_cast<double>(Audit.WorstSpacing),
+			Audit.IsClean() ? 1 : 0);
+		Expect(Audit.IsClean(),
+			"PCGScatter: HARD: IPCGScatterService::AuditScatter reports a completely clean layout");
+		Expect(Audit.TestedPairs > 0u && Audit.SpacingViolations == 0u && Audit.ExclusionViolations == 0u
+				&& Audit.SplineViolations == 0u && Audit.HeightViolations == 0u
+				&& Audit.SlopeViolations == 0u && Audit.WaterViolations == 0u,
+			"PCGScatter: every audit counter is exactly 0");
+	}
+
+	// ── 6) Determinism: the same description is byte-identical, a new seed is not ────────────────────
+	{
+		std::vector<Maho::FPCGScatterInstance> Again;
+		Expect(Scatter->ScatterWorld(Desc, Again, nullptr) && ScatterLayoutsMatch(Layout, Again),
+			"PCGScatter: HARD: the same description scatters to a BYTE-IDENTICAL layout (100 % "
+			"deterministic, which is what makes an offline layout cook reproducible)");
+
+		Maho::FPCGScatterWorldDesc Reseeded = Desc;
+		Reseeded.Layers[0].Seed = Trees.Seed + 101u;
+		std::vector<Maho::FPCGScatterInstance> Different;
+		Expect(Scatter->ScatterWorld(Reseeded, Different, nullptr) && !ScatterLayoutsMatch(Layout, Different),
+			"PCGScatter: a changed tree seed really produces a DIFFERENT layout (the seed is not ignored)");
+
+		Maho::FPCGScatterWorldDesc Empty = Desc;
+		Empty.Layers.clear();
+		std::vector<Maho::FPCGScatterInstance> Nothing;
+		Expect(!Scatter->ScatterWorld(Empty, Nothing, nullptr) && Nothing.empty(),
+			"PCGScatter: an empty layer list is refused and leaves the output empty");
+	}
+
+	// ── 7) The transform rules: align-to-normal, sink, scale and the model matrix ─────────────────────
+	{
+		float WorstTiltError = 0.0f;
+		float WorstScaleError = 0.0f;
+		float WorstSinkError = 0.0f;
+		float WorstMatrixError = 0.0f;
+		for (const Maho::FPCGScatterInstance& Instance : Layout)
+		{
+			if (Instance.LayerId != Rocks.LayerId)
+			{
+				continue;
+			}
+			// The local +Y axis must have followed 70 % of the way towards the surface normal.
+			const Maho::FVec4 Up = Instance.ModelMatrix * Maho::FVec4{ 0.0f, 1.0f, 0.0f, 0.0f };
+			const Maho::FVec3 UpAxis = Maho::FVec3{ Up.X, Up.Y, Up.Z }.Normalized();
+
+			Maho::FPCGScatterSurfaceSample Sample{};
+			(void)Scatter->SampleSurface(Surface, Instance.Position.X, Instance.Position.Z, Sample);
+			const Maho::FVec3 Expected = Maho::FVec3{ 0.0f, 1.0f, 0.0f } * 0.3f + Sample.Normal * 0.7f;
+			const float       TiltError = (UpAxis - Expected.Normalized()).Length();
+			WorstTiltError = (std::max)(WorstTiltError, TiltError);
+
+			// The sink really moved the instance into the ground by 0.2 m.
+			const float SinkError = std::fabs((Sample.Height - Instance.Position.Y) - Rocks.SinkIntoGround);
+			WorstSinkError = (std::max)(WorstSinkError, SinkError);
+
+			// A uniform scale inside the declared range, reproduced by the model matrix.
+			const Maho::FVec4 Scaled = Instance.ModelMatrix * Maho::FVec4{ 1.0f, 0.0f, 0.0f, 0.0f };
+			const float       ScaleError = std::fabs(Maho::FVec3{ Scaled.X, Scaled.Y, Scaled.Z }.Length()
+				- Instance.Scale.X);
+			WorstScaleError = (std::max)(WorstScaleError, ScaleError);
+			if (Instance.Scale.X < Rocks.MinScale - 1.0e-5f || Instance.Scale.X > Rocks.MaxScale + 1.0e-5f)
+			{
+				WorstScaleError = 1.0e9f;
+			}
+
+			// `ModelMatrix` is exactly `MakeTRS(Position, RotationEuler, Scale)`.
+			const Maho::FMat4 Rebuilt =
+				Maho::FMat4::MakeTRS(Instance.Position, Instance.RotationEuler, Instance.Scale);
+			for (int Component = 0; Component < 16; ++Component)
+			{
+				WorstMatrixError =
+					(std::max)(WorstMatrixError, std::fabs(Rebuilt.M[Component] - Instance.ModelMatrix.M[Component]));
+			}
+		}
+		std::printf("[PCGScatter] transforms: tiltErr=%.4f scaleErr=%.4f sinkErr=%.5f matrixErr=%.6f\n",
+			static_cast<double>(WorstTiltError), static_cast<double>(WorstScaleError),
+			static_cast<double>(WorstSinkError), static_cast<double>(WorstMatrixError));
+		Expect(WorstTiltError < 5.0e-3f,
+			"PCGScatter: HARD: AlignToNormalFactor 0.7 really tilts every rock 70 % of the way onto its "
+			"slope normal (the baked model matrix, not a Euler guess)");
+		Expect(WorstSinkError < 5.0e-3f,
+			"PCGScatter: HARD: SinkIntoGround really buries each rock 0.2 m -- no prop floats");
+		Expect(WorstScaleError < 1.0e-4f,
+			"PCGScatter: every instance carries a uniform scale inside its declared range");
+		Expect(WorstMatrixError < 1.0e-4f,
+			"PCGScatter: ModelMatrix is exactly MakeTRS(Position, RotationEuler, Scale)");
+	}
+
+	// ── 8) The offline bake: `PCGGeom -> NanoMesh + MeshSDF -> .masset` (the full closure) ────────────
+	//
+	// The three plugins the bakery needs are installed AFTER PCGScatter, which proves the per-call
+	// resolution: the scatter DLL was already live when NanoMesh / VoxelSDF / VFS arrived.
+	const std::array<std::string_view, 4> BakeBatch{ "VFS", "PCGGeom", "NanoMesh", "VoxelSDF" };
+	Expect(Modules.InstallBatch(BakeBatch),
+		"PCGScatter: VFS / PCGGeom / NanoMesh / VoxelSDF installed AFTER the scatter plugin (late binding)");
+
+	Maho::IPCGGeomService*        Geom = Maho::GetPCGGeomService();
+	Maho::IVirtualFileSystem*     Vfs = Maho::GetVFS();
+	Expect(Geom != nullptr && Maho::GetNanoMesh() != nullptr && Maho::GetVoxelSDF() != nullptr,
+		"PCGScatter: the procedural geometry, Cluster-LOD and mesh-SDF services resolved anonymously");
+	if (Geom == nullptr || Vfs == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// A writable in-memory mount: the whole production loop runs with no disk at all.
+	const Maho::FVFSMountHandle Mount = Vfs->MountMemory("/Game");
+	Expect(Mount.IsValid(), "PCGScatter: a writable in-memory VFS mount was created at '/Game'");
+
+	Maho::FPCGTreeDesc   TreeDesc{};
+	TreeDesc.Seed = 2025;
+	TreeDesc.Height = 7.5f;
+	TreeDesc.BranchLevels = 2;
+	TreeDesc.BranchesPerLevel = 3;
+	TreeDesc.LeafClusters = 12;
+	TreeDesc.RadialSegments = 6;
+	TreeDesc.TrunkRings = 6;
+
+	Maho::FPCGRockDesc RockDesc{};
+	RockDesc.Seed = 77;
+	RockDesc.Radius = 1.6f;
+	RockDesc.bFloatingIsland = true;
+	RockDesc.HangingSpikes = 4;
+	RockDesc.Subdivisions = 2;
+
+	Maho::FPCGArchDesc ArchDesc{};
+	ArchDesc.Seed = 31;
+	ArchDesc.ArchType = Maho::EPCGArchType::PointedGothic;
+	ArchDesc.VoussoirCount = 9;
+
+	Maho::FPCGTowerDesc TowerDesc{};
+	TowerDesc.Seed = 5;
+	TowerDesc.BaseRadius = 1.9f;
+	TowerDesc.BodyHeight = 8.0f;
+	TowerDesc.RadialSegments = 12;
+	TowerDesc.RoofTileLobes = 8;
+
+	struct FBakeCase
+	{
+		const char*       Name;
+		Maho::FPCGMeshData Mesh;
+	};
+
+	std::array<FBakeCase, 4> Cases{ FBakeCase{ "AncientTree", Geom->MakeTree(TreeDesc) },
+		FBakeCase{ "FloatingIsland", Geom->MakeRock(RockDesc) },
+		FBakeCase{ "AncientArch", Geom->MakeFantasyArch(ArchDesc) },
+		FBakeCase{ "FantasySpire", Geom->MakeFantasyTower(TowerDesc) } };
+
+	for (const FBakeCase& Case : Cases)
+	{
+		Expect(Case.Mesh.IsValid(),
+			"PCGScatter: the PCG generator produced a valid mesh to bake (positions/normals/UV0/indices)");
+		Expect(Case.Mesh.HasColors() && Case.Mesh.Tangents.size() == Case.Mesh.Positions.size(),
+			"PCGScatter: the generated asset carries BOTH the tangent and the vertex-colour stream the "
+			"bakery must forward into the NanoMesh `ExtraAttributes`");
+
+		Maho::FPCGBakeRequest Request{};
+		Request.SourceMesh = Case.Mesh;
+		Request.VirtualOutputDir = "/Game/PCG/Fantasy";
+		Request.AssetBaseName = Case.Name;
+		Request.NanoOptions.MaxClusterTriangles = 64u;
+		Request.NanoOptions.MaxLodLevels = 4u;
+		Request.SdfResolution = 24u;
+
+		Maho::FPCGBakeResult Result{};
+		Expect(Scatter->BakePcgMeshToDisk(Request, Result) && Result.bSucceeded,
+			"PCGScatter: BakePcgMeshToDisk produced both `.masset` assets for a PCG generator output");
+		Expect(Result.ClusterCount > 0u && Result.LodCount >= 1u && Result.PageCount >= 1u
+				&& Result.VertexCount > 0u && Result.TriangleCount > 0u,
+			"PCGScatter: HARD: the baked DAG has real clusters / LOD levels / streaming pages");
+		Expect(Result.NanoMeshBytes > 0u && Result.SdfBytes > 0u && Result.bWroteThroughVfs,
+			"PCGScatter: HARD: both `.masset` images were written through VFS::WriteFile");
+		Expect(Result.NanoMeshGuid.IsValid() && Result.MeshSdfGuid.IsValid()
+				&& Result.NanoMeshGuid != Result.MeshSdfGuid,
+			"PCGScatter: the two assets carry distinct, deterministic guids");
+		std::printf("[PCGScatter] bake %-14s clusters=%u groups=%u lods=%u pages=%u verts=%u tris=%u "
+					"nano=%llu B sdf=%llu B\n",
+			Case.Name, Result.ClusterCount, Result.GroupCount, Result.LodCount, Result.PageCount,
+			Result.VertexCount, Result.TriangleCount,
+			static_cast<unsigned long long>(Result.NanoMeshBytes),
+			static_cast<unsigned long long>(Result.SdfBytes));
+
+		// ── Read the NanoMesh back EXACTLY the way a streaming runtime does ──────────────────────────
+		std::vector<std::byte> NanoBytes;
+		Expect(Vfs->ReadFile(Result.NanoMeshVirtualPath, NanoBytes),
+			"PCGScatter: the baked NanoMesh `.masset` was read back from the VFS");
+		Expect(NanoBytes.size() == Result.NanoMeshBytes,
+			"PCGScatter: the read-back image is exactly the persisted byte count");
+
+		std::vector<Maho::FNanoMeshPageDesc> Pages;
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodePageDirectory(NanoBytes, Pages),
+			"PCGScatter: DecodePageDirectory parsed the streaming plan from the payload header");
+		Expect(Pages.size() == Result.PageCount && !Pages.empty() && Pages[0].bIsRootPage != 0u,
+			"PCGScatter: HARD: the page table matches the bake and page 0 is the resident Root Page");
+		bool bPagesContiguous = true;
+		for (const Maho::FNanoMeshPageDesc& Page : Pages)
+		{
+			bPagesContiguous = bPagesContiguous
+				&& Page.ByteSize == static_cast<std::uint64_t>(Page.IndexCount) * sizeof(std::uint32_t);
+		}
+		Expect(bPagesContiguous,
+			"PCGScatter: every page's ByteSize is exactly `IndexCount * 4` -- one page is one "
+			"`ReadFileRange`");
+
+		// ONE page really streams through a byte-range read.
+		if (!Pages.empty())
+		{
+			std::vector<std::byte> PageBytes;
+			std::vector<std::uint32_t> PageIndices;
+			Expect(Vfs->ReadFileRange(Result.NanoMeshVirtualPath, Pages[0].FileOffset,
+					static_cast<std::size_t>(Pages[0].ByteSize), PageBytes),
+				"PCGScatter: the Root Page streamed through VFS::ReadFileRange");
+			Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodeSinglePageIndices(PageBytes, PageIndices)
+					&& PageIndices.size() == Pages[0].IndexCount,
+				"PCGScatter: the page payload decoded to exactly its declared index count");
+		}
+
+		Maho::FNanoMeshAsset DecodedNano;
+		Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::Decode(NanoBytes, DecodedNano)
+				&& DecodedNano.IsValid(),
+			"PCGScatter: the whole `.masset` decoded back into a valid FNanoMeshAsset");
+		Expect(DecodedNano.Clusters.size() == Result.ClusterCount
+				&& DecodedNano.Pages.size() == Result.PageCount
+				&& DecodedNano.Positions.size() == Result.VertexCount
+				&& DecodedNano.LodCount == Result.LodCount,
+			"PCGScatter: HARD: the decoded DAG shape equals the bake result exactly");
+		Expect(DecodedNano.HasAttribute(Maho::ENanoAttributeType::Tangent)
+				&& DecodedNano.HasAttribute(Maho::ENanoAttributeType::Color)
+				&& DecodedNano.HasAttribute(Maho::ENanoAttributeType::Normal)
+				&& DecodedNano.HasAttribute(Maho::ENanoAttributeType::UV0),
+			"PCGScatter: HARD: the cooked asset carries Normal + UV0 + the forwarded TANGENT and COLOR "
+			"streams (the attribute forwarding really survived the QEM simplification)");
+		{
+			const Maho::FNanoAttributeStream* ColorStream =
+				DecodedNano.FindAttribute(Maho::ENanoAttributeType::Color);
+			const Maho::FNanoAttributeStream* TangentStream =
+				DecodedNano.FindAttribute(Maho::ENanoAttributeType::Tangent);
+			Expect(ColorStream != nullptr && ColorStream->ComponentCount == 4u
+					&& ColorStream->Data.size() == DecodedNano.Positions.size() * 4u,
+				"PCGScatter: the colour stream is a 4-component RGBA array parallel to the vertices");
+			Expect(TangentStream != nullptr && TangentStream->ComponentCount == 4u
+					&& TangentStream->InterpolationType
+						== Maho::ENanoInterpolationType::TangentVec4,
+				"PCGScatter: the tangent stream keeps the `TangentVec4` interpolation (unit xyz + "
+				"handedness)");
+			float WorstHandedness = 0.0f;
+			for (std::size_t Vertex = 0; Vertex < TangentStream->VertexCount(); ++Vertex)
+			{
+				const float Handedness = TangentStream->Data[Vertex * 4u + 3u];
+				WorstHandedness = (std::max)(WorstHandedness, std::fabs(std::fabs(Handedness) - 1.0f));
+			}
+			Expect(WorstHandedness < 1.0e-5f,
+				"PCGScatter: HARD: every baked tangent's `w` is exactly +/-1 (the discrete handedness was "
+				"never averaged into a fractional value)");
+		}
+
+		// ── Read the MeshSDF back ────────────────────────────────────────────────────────────────────
+		std::vector<std::byte> SdfBytes;
+		Expect(Vfs->ReadFile(Result.MeshSdfVirtualPath, SdfBytes),
+			"PCGScatter: the baked MeshSDF `.masset` was read back from the VFS");
+		Maho::FMeshSdfAsset DecodedSdf;
+		Expect(Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(SdfBytes, DecodedSdf) && DecodedSdf.IsValid(),
+			"PCGScatter: the SDF `.masset` decoded back into a valid FMeshSdfAsset");
+		Expect(DecodedSdf.ResolutionX == 24u && DecodedSdf.ResolutionY == 24u
+				&& DecodedSdf.ResolutionZ == 24u && DecodedSdf.GetVoxelCount() == 24u * 24u * 24u,
+			"PCGScatter: HARD: the SDF block is the requested 24^3 resolution");
+		{
+			std::uint64_t NegativeVoxels = 0;
+			std::uint64_t PositiveVoxels = 0;
+			for (const std::uint8_t Byte : DecodedSdf.Voxels)
+			{
+				NegativeVoxels += (Byte < 128u) ? 1u : 0u;
+				PositiveVoxels += (Byte > 128u) ? 1u : 0u;
+			}
+			std::printf("[PCGScatter] sdf %-14s inside=%llu outside=%llu of %llu voxels\n", Case.Name,
+				static_cast<unsigned long long>(NegativeVoxels),
+				static_cast<unsigned long long>(PositiveVoxels),
+				static_cast<unsigned long long>(DecodedSdf.Voxels.size()));
+			Expect(NegativeVoxels > 0u && PositiveVoxels > 0u,
+				"PCGScatter: HARD: the distance block has BOTH an interior (< 0) and an exterior (> 0) -- it "
+				"is a real signed field, not a constant");
+			Expect(NegativeVoxels < DecodedSdf.Voxels.size(),
+				"PCGScatter: and the block is not solid everywhere (the AABB margin really added air)");
+		}
+
+		// ── Determinism of the bake itself ──────────────────────────────────────────────────────────
+		Maho::FPCGBakeResult Second{};
+		std::vector<std::byte> SecondBytes;
+		Expect(Scatter->BakePcgMeshToDisk(Request, Second) && Second.bSucceeded,
+			"PCGScatter: the same bake request runs a second time");
+		Expect(Second.NanoMeshGuid == Result.NanoMeshGuid && Second.MeshSdfGuid == Result.MeshSdfGuid
+				&& Second.NanoMeshBytes == Result.NanoMeshBytes && Second.SdfBytes == Result.SdfBytes
+				&& Second.ClusterCount == Result.ClusterCount && Second.PageCount == Result.PageCount,
+			"PCGScatter: HARD: the re-bake is identical (same guids, same byte counts, same DAG shape) -- "
+			"the cook pipeline is deterministic end to end");
+		Expect(Vfs->ReadFile(Result.NanoMeshVirtualPath, SecondBytes) && SecondBytes == NanoBytes,
+			"PCGScatter: HARD: the second `.masset` image is BYTE-IDENTICAL to the first");
+	}
+
+	// ── 9) The bakery's failure paths are clean (no half-written result) ─────────────────────────────
+	{
+		Maho::FPCGBakeRequest Broken{};
+		Broken.VirtualOutputDir = "/Game/PCG";
+		Broken.AssetBaseName = "Empty";
+		Maho::FPCGBakeResult Result{};
+		Expect(!Scatter->BakePcgMeshToDisk(Broken, Result) && !Result.bSucceeded
+				&& Result.NanoMeshBytes == 0u && !Result.NanoMeshGuid.IsValid(),
+			"PCGScatter: an invalid source mesh is refused with an EMPTY result (never a half bake)");
+
+		// A mesh whose index stream addresses a vertex that does not exist must be rejected by the DAG
+		// builder, and the bakery must surface that as a clean failure.
+		Maho::FPCGBakeRequest Hostile{};
+		Hostile.SourceMesh.Positions = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f } };
+		Hostile.SourceMesh.Normals = { { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f } };
+		Hostile.SourceMesh.UV0 = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.0f, 1.0f } };
+		Hostile.SourceMesh.Indices = { 0u, 1u, 2u, 2u, 1u, 99u };
+		Hostile.VirtualOutputDir = "/Game/PCG";
+		Hostile.AssetBaseName = "Hostile";
+		Maho::FPCGBakeResult HostileResult{};
+		Expect(!Scatter->BakePcgMeshToDisk(Hostile, HostileResult) && !HostileResult.bSucceeded,
+			"PCGScatter: an out-of-range index is refused by the bakery instead of reaching the GPU pool");
+	}
+
+	(void)Vfs->Unmount(Mount);
+	Modules.UninstallAll();
+	Expect(Maho::GetPCGScatter() == nullptr && Modules.InstalledCount() == 0,
+		"PCGScatter: UninstallAll unloaded every plugin and withdrew the service");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -17325,6 +18424,7 @@ int main()
 	TestGPUParticlesPlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
+	TestPCGScatterPlugin();
 	TestPCGTex2DAndAudioPlugins();
 	TestScriptBindingsAndVfsRequire();
 

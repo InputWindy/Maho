@@ -259,6 +259,256 @@ struct FPCGWeatheringDesc
 	std::uint32_t Seed = 0;
 };
 
+/// @brief Which silhouette a fantasy arch's opening follows (a FROZEN `std::uint8_t` order).
+///
+/// The values are a frozen order for the same reason every other enum here is: a script binding packs
+/// the ordinal into a number, so a new shape may only ever be APPENDED.
+enum class EPCGArchType : std::uint8_t
+{
+	/// @brief One half circle of radius `Span / 2` centred on the springing line (a Roman arch).
+	Semicircular = 0,
+
+	/// @brief Two arcs struck from the springing line (an equilateral / pointed Gothic arch).
+	PointedGothic = 1,
+};
+
+/// @brief The description of a procedural fantasy tree (ancient broadleaf, conifer or cherry).
+///
+/// The builder is a recursive branch grower: a Root-Flare trunk (a lobed ellipse that shrinks with
+/// height), `BranchLevels` generations of gravity-bent and twisted child branches, and a volumetric
+/// leaf-cluster canopy at the deepest tips. Everything is a pure function of `Seed` + the parameters
+/// below, so the same description always yields the byte-identical mesh.
+struct FPCGTreeDesc
+{
+	/// @brief Deterministic grow seed: the same seed always produces the same tree.
+	std::uint32_t Seed = 1;
+
+	/// @brief Overall trunk height in metres (the trunk, not the canopy, ends here).
+	float Height = 7.0f;
+
+	/// @brief Trunk radius just under the first branch, in metres.
+	float TrunkRadius = 0.32f;
+
+	/// @brief Extra radius at the very base as a FRACTION of `TrunkRadius` (`0.65` = 65% wider).
+	float RootFlare = 0.65f;
+
+	/// @brief How many lobed buttress roots the flare is split into (`>= 3`).
+	std::uint32_t RootLobes = 5;
+
+	/// @brief Rings along the trunk (more rings = a smoother bend; clamped to `[2, 64]`).
+	std::uint32_t TrunkRings = 14;
+
+	/// @brief Segments around every tube (clamped to `[3, 32]`).
+	std::uint32_t RadialSegments = 10;
+
+	/// @brief Recursive branch generations BELOW the trunk (`0` = a bare trunk, clamped to `[0, 4]`).
+	std::uint32_t BranchLevels = 3;
+
+	/// @brief Children spawned per branch (clamped to `[0, 6]`).
+	std::uint32_t BranchesPerLevel = 4;
+
+	/// @brief Child length as a fraction of its parent's (the classic `0.62` self-similarity).
+	float BranchLengthScale = 0.62f;
+
+	/// @brief Child base radius as a fraction of its parent's.
+	float BranchRadiusScale = 0.56f;
+
+	/// @brief Angle between a child branch and its parent, in degrees.
+	float BranchAngleDeg = 42.0f;
+
+	/// @brief How strongly a branch droops toward `-Y` as it grows (`0` = rigid, `1` = strongly bent).
+	float GravityBend = 0.28f;
+
+	/// @brief Bark twisting: radians of spiral applied from the base to the tip.
+	float TwistStrength = 0.16f;
+
+	/// @brief Radial bark displacement amplitude as a fraction of the radius (`0` = smooth).
+	float BarkRoughness = 0.06f;
+
+	/// @brief How many volumetric leaf clusters the canopy carries (`0` = a bare tree).
+	std::uint32_t LeafClusters = 32;
+
+	/// @brief Radius of ONE leaf cluster in metres (the canopy is these blobs, not flat cards).
+	float LeafClusterRadius = 0.85f;
+
+	/// @brief Fraction of the clusters that are actually emitted (`1` = full canopy).
+	float LeafCoverage = 1.0f;
+
+	/// @brief Horizontal crown spread as a fraction of `Height` (how far the tips lean outward).
+	float CrownSpread = 0.55f;
+
+	/// @brief `true` = bare branch tips are pushed UP as well as OUT (a cherry/broadleaf crown).
+	bool bRoundedCrown = true;
+};
+
+/// @brief The description of a procedural rock body, cliff boulder or FLOATING ISLAND.
+///
+/// The base is a subdivided icosahedron (so the topology is closed and the winding is outward by
+/// construction) displaced by multi-octave 3D value noise, then FACETED by a set of deterministic
+/// half-space planes (the stylised "chiselled rock" look) and finally TERRACED into sediment strata.
+/// `bFloatingIsland` adds the two signatures of the fantasy landmark: a flattened mossy mesa on top
+/// and inverted conical rock spikes hanging from the underside.
+struct FPCGRockDesc
+{
+	/// @brief Deterministic shape seed.
+	std::uint32_t Seed = 1;
+
+	/// @brief Mean radius in metres (the object fits roughly `2 * Radius` on `X` and `Z`).
+	float Radius = 1.0f;
+
+	/// @brief Vertical stretch: `1` = a round boulder, `0.4` = a flat slab, `2` = a standing stone.
+	float HeightScale = 1.0f;
+
+	/// @brief Icosahedron subdivisions (`0..3`; clamped, so the sphere stays closed and outward).
+	std::uint32_t Subdivisions = 2;
+
+	/// @brief Peak radial displacement as a fraction of `Radius`.
+	float NoiseAmplitude = 0.22f;
+
+	/// @brief Base frequency of the displacement noise (higher = more, smaller lumps).
+	float NoiseFrequency = 2.2f;
+
+	/// @brief Octave count of the displacement noise (clamped to `[1, 6]`).
+	std::int32_t NoiseOctaves = 4;
+
+	/// @brief Strength of the Voronoi facet clipping (`0` = a smooth blob, `1` = hard chiselled planes).
+	float FacetStrength = 0.45f;
+
+	/// @brief How many clipping planes the faceting uses (`0` disables the facet pass).
+	std::uint32_t FacetPlanes = 14;
+
+	/// @brief Number of sediment strata steps (`0` disables terracing).
+	std::uint32_t TerraceSteps = 7;
+
+	/// @brief Blend weight of the terraced radius against the smooth one.
+	float TerraceStrength = 0.55f;
+
+	/// @brief `true` = the fantasy floating island (flat mossy mesa + inverted hanging spikes).
+	bool bFloatingIsland = false;
+
+	/// @brief Height of the flat mesa as a fraction of `Radius` (only used when floating).
+	float PlateauHeight = 0.42f;
+
+	/// @brief How many rock spikes hang from the underside (only used when floating).
+	std::uint32_t HangingSpikes = 5;
+
+	/// @brief Length of the longest hanging spike as a fraction of `Radius`.
+	float SpikeDepth = 1.35f;
+};
+
+/// @brief The description of a procedural fantasy stone arch (a ruin portal, a bridge arch, a gate).
+///
+/// The builder is fully parametric: two piers (plinth + shaft + capital, each a bevelled block),
+/// then `VoussoirCount` wedge-shaped arch stones swept from the springing line along a semicircular
+/// or pointed-Gothic intrados, with an emphasised, protruding KEYSTONE at the crown.
+struct FPCGArchDesc
+{
+	/// @brief Deterministic weathering seed (bark-like mottling on every vertex colour).
+	std::uint32_t Seed = 1;
+
+	/// @brief Which intrados curve the opening follows.
+	EPCGArchType ArchType = EPCGArchType::Semicircular;
+
+	/// @brief Clear width of the opening (the intrados diameter), in metres.
+	float Span = 3.0f;
+
+	/// @brief Height of the springing line, i.e. where the arch curve starts, in metres.
+	float SpringHeight = 2.4f;
+
+	/// @brief Thickness of the arch through `Z` (the wall depth), in metres.
+	float Depth = 0.7f;
+
+	/// @brief Radial thickness of the arch ring (`extrados - intrados`), in metres.
+	float RingThickness = 0.55f;
+
+	/// @brief Number of wedge stones around the arch (clamped to `[3, 48]`).
+	std::uint32_t VoussoirCount = 11;
+
+	/// @brief The keystone's radial extent as a multiple of a normal voussoir's (`1.25` = proud).
+	float KeystoneScale = 1.25f;
+
+	/// @brief Width of each pier face-on, in metres.
+	float PierWidth = 0.78f;
+
+	/// @brief Height of the plinth under each pier (`0` disables it).
+	float PlinthHeight = 0.45f;
+
+	/// @brief Height of the capital on top of each pier (`0` disables it).
+	float CapitalHeight = 0.32f;
+
+	/// @brief Weathering chamfer on every block edge, in metres (`0` = a hard, sharp block).
+	float BevelSize = 0.03f;
+
+	/// @brief Strength of the per-vertex weathering mottling (`0` = pristine).
+	float Weathering = 1.0f;
+};
+
+/// @brief The description of a procedural fantasy tower (a spire, a mill, a castle lookout).
+///
+/// The builder stacks, bottom to top: a stepped stone base, a hollow stone shaft whose wall carries
+/// REAL recessed window openings (the reveals are modelled, so the niches are geometric, not a
+/// texture), a corbelled overhang, a timber-framed upper storey, and a curved lathe roof whose tiles
+/// are scalloped by a radial lobe modulation.
+struct FPCGTowerDesc
+{
+	/// @brief Deterministic weathering / layout seed.
+	std::uint32_t Seed = 1;
+
+	/// @brief Radius of the stone shaft at its base, in metres.
+	float BaseRadius = 2.2f;
+
+	/// @brief Height of the stone shaft (from the top of the base to the corbel), in metres.
+	float BodyHeight = 9.0f;
+
+	/// @brief Wall thickness of the hollow shaft (the window reveals are this deep at minimum).
+	float WallThickness = 0.45f;
+
+	/// @brief Segments around the shaft (clamped to `[6, 48]`).
+	std::uint32_t RadialSegments = 16;
+
+	/// @brief Vertical window courses (clamped to `[0, 8]`).
+	std::uint32_t WindowRows = 3;
+
+	/// @brief Windows per course (clamped to `[0, 16]`; a course wraps the shaft evenly).
+	std::uint32_t WindowsPerRow = 3;
+
+	/// @brief How far a window is recessed past the wall face, in metres.
+	float WindowRecessDepth = 0.28f;
+
+	/// @brief Window width as a fraction of one wall cell (`0.1..0.9`).
+	float WindowWidthFraction = 0.42f;
+
+	/// @brief Window height as a fraction of one wall cell (`0.1..0.9`).
+	float WindowHeightFraction = 0.55f;
+
+	/// @brief Radial overhang of the corbelled timber storey, in metres.
+	float CorbelOverhang = 0.38f;
+
+	/// @brief Height of the timber-framed upper storey, in metres.
+	float UpperHeight = 2.2f;
+
+	/// @brief Height of the conical / curved lathe roof, in metres.
+	float RoofHeight = 4.2f;
+
+	/// @brief How many scallop lobes the roof carries around its circumference (`0` = a plain cone).
+	std::uint32_t RoofTileLobes = 12;
+
+	/// @brief Depth of the roof scallop as a fraction of the local roof radius.
+	float RoofTileDepth = 0.07f;
+
+	/// @brief Number of vertical buttresses around the shaft (`0` = none).
+	std::uint32_t ButtressCount = 4;
+
+	/// @brief How far a buttress stands proud of the wall, in metres.
+	float ButtressDepth = 0.22f;
+
+	/// @brief Weathering chamfer on every stone block edge, in metres.
+	float BevelSize = 0.03f;
+
+	/// @brief Strength of the per-vertex weathering mottling (`0` = pristine).
+	float Weathering = 1.0f;
+};
+
 /// @brief The procedural-geometry mechanism: primitives in, plain SoA meshes out.
 ///
 /// Every method is `const` because the service owns no mutable state at all -- it is a pure function
@@ -401,6 +651,37 @@ public:
 	virtual void ComputeSkinMatrices(std::span<const FPCGBoneDef> Bones,
 		std::span<const FVec3> LocalRotationsEuler,
 		std::vector<FMat4>& OutSkinMatrices) const = 0;
+
+	// ── natural / fantasy-world generators (M4-A; appended, never re-ordered) ────────────────
+	//
+	// These four slots are APPENDED to the end of the vtable on purpose: an existing consumer that was
+	// built against the previous header keeps every slot it knows about, because nothing above moved.
+	// All four are pure CPU, fully deterministic (same `Seed` => byte-identical mesh) and always return a
+	// `Mesh.IsValid()` SoA with unit normals, unit orthogonal tangents and world-scale UV0.
+
+	/// @brief A recursive-branch fantasy tree: Root-Flare trunk, gravity-bent branches, leaf canopy.
+	///
+	/// The bark tubes are swept along a Catmull-Rom-smoothed spine with a rotation-minimizing frame (so
+	/// the bark never twists), and the canopy is a set of volumetric leaf clusters rather than cards.
+	/// @note `Mesh.Colors` (always present) carries the wind / lighting channels a foliage shader wants:
+	///       - `R` = primary-branch sway weight (grows with the distance from the trunk axis),
+	///       - `G` = per-cluster leaf-tip flutter phase (deterministic, one value per cluster),
+	///       - `B` = canopy ambient occlusion (dark deep inside the crown, bright at its rim),
+	///       - `A` = `0` for bark, `1` for the leaf canopy (the material split a two-draw tree uses).
+	virtual FPCGMeshData MakeTree(const FPCGTreeDesc& Desc) const = 0;
+
+	/// @brief A noise-displaced, faceted, terraced rock body -- optionally a floating island.
+	///
+	/// @note `Mesh.Colors` carries `R` = top moss / grass coverage weight (up-facing surfaces), `B` =
+	///       crack ambient occlusion (the Voronoi crease depth) and `A` = `1`.
+	virtual FPCGMeshData MakeRock(const FPCGRockDesc& Desc) const = 0;
+
+	/// @brief A parametric stone arch: piers, wedge voussoirs, a proud keystone and a weathered chamfer.
+	virtual FPCGMeshData MakeFantasyArch(const FPCGArchDesc& Desc) const = 0;
+
+	/// @brief A parametric fantasy tower: stepped base, hollow shaft with real window niches, a
+	///        corbelled timber storey and a curved lathe roof with scalloped tiles.
+	virtual FPCGMeshData MakeFantasyTower(const FPCGTowerDesc& Desc) const = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the procedural geometry service (`nullptr` when absent).
@@ -412,6 +693,14 @@ public:
 static_assert(std::is_trivially_copyable_v<FPCGTransform> && std::is_trivially_copyable_v<FPCGLathePoint>
 		&& std::is_trivially_copyable_v<FPCGTwoBoneIKResult> && std::is_trivially_copyable_v<FPCGWeatheringDesc>,
 	"Every PCG value that crosses the DLL boundary must stay trivially copyable");
+
+static_assert(std::is_trivially_copyable_v<FPCGTreeDesc> && std::is_trivially_copyable_v<FPCGRockDesc>
+		&& std::is_trivially_copyable_v<FPCGArchDesc> && std::is_trivially_copyable_v<FPCGTowerDesc>,
+	"The M4-A nature / fantasy descriptors cross the same DLL boundary, so they must stay plain values "
+	"(a caller may memcpy one into its own job description)");
+
+static_assert(std::is_trivially_copyable_v<EPCGArchType>,
+	"EPCGArchType is packed into a script number as its ordinal, so it must stay a plain uint8 enum");
 
 static_assert(!std::is_polymorphic_v<FPCGMeshData> && std::is_default_constructible_v<FPCGMeshData>,
 	"FPCGMeshData must stay a vtable-free, default-constructible SoA value (a project memcpys the arrays "

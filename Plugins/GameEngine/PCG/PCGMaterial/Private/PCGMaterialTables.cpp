@@ -22,12 +22,14 @@ namespace Maho::PCGMaterial
 namespace
 {
 
-/// @brief The 29 procedural sets. Columns: Name, kernel, `size` (m of one UV tile), `tile` X / Y,
+/// @brief The 37 procedural sets. Columns: Name, kernel, `size` (m of one UV tile), `tile` X / Y,
 ///        `bump` (Sobel strength), `seed`, `uP.x`.
 ///
 /// The reference table's `tile` is a scalar for most sets and a pair for the two anisotropic ones
 /// (`corrugated` 0.762 x 2.286, `tire` 0.5 x 0.3), which is why the pair is stored as two floats.
-constexpr std::array<FPCGSetDesc, 29> KSetTable = { {
+/// The eight M4-A rows at the end are the fantasy natural / ancient-architecture family; their seeds
+/// are all `1` on purpose so ONE baking recipe covers the whole family and a preset re-seeds instead.
+constexpr std::array<FPCGSetDesc, 37> KSetTable = { {
 	{ "asphalt",      EPCGSurfType::Asphalt,    1.00f, 2.000f, 2.000f,  1.60f,  1.0f, 0.50f },
 	{ "concrete",     EPCGSurfType::Concrete,   1.00f, 3.000f, 3.000f,  2.50f,  1.0f, 0.50f },
 	{ "brick",        EPCGSurfType::Brick,      0.50f, 1.800f, 1.800f,  6.00f,  1.0f, 0.50f },
@@ -57,6 +59,18 @@ constexpr std::array<FPCGSetDesc, 29> KSetTable = { {
 	{ "glass",        EPCGSurfType::Glass,      0.50f, 1.500f, 1.500f,  1.50f,  1.0f, 0.30f },
 	{ "glass_dirty",  EPCGSurfType::Glass,      0.50f, 1.500f, 1.500f,  1.50f, 40.0f, 1.00f },
 	{ "water",        EPCGSurfType::Water,      0.25f, 4.000f, 4.000f, 30.00f,  1.0f, 0.50f },
+
+	// ── M4-A: the fantasy natural / ancient-architecture family ───────────────────────────────
+	// `size` is the physical span of one UV tile, `bump` is the Sobel strength that reads the surface
+	// relief (a grass blade is soft, a cobble joint is deep), `uP.x` is the kernel's own material knob.
+	{ "lush_grass",     EPCGSurfType::LushGrass,    1.00f, 0.800f, 0.800f,  3.20f,  1.0f, 0.55f },
+	{ "mossy_rock",     EPCGSurfType::MossyRock,    1.00f, 1.600f, 1.600f,  3.60f,  1.0f, 0.55f },
+	{ "cliff_stone",    EPCGSurfType::CliffStone,   1.00f, 3.000f, 3.000f,  3.00f,  1.0f, 0.50f },
+	{ "ancient_bark",   EPCGSurfType::AncientBark,  0.50f, 1.000f, 1.000f,  4.20f,  1.0f, 0.50f },
+	{ "cobble_stone",   EPCGSurfType::CobbleStone,  0.50f, 1.200f, 1.200f,  5.20f,  1.0f, 0.50f },
+	{ "roof_shingle",   EPCGSurfType::RoofShingle,  0.50f, 1.000f, 1.000f,  6.00f,  1.0f, 0.50f },
+	{ "fantasy_sand",   EPCGSurfType::FantasySand,  0.50f, 1.500f, 1.500f,  2.20f,  1.0f, 0.50f },
+	{ "snow_drift",     EPCGSurfType::SnowDrift,    1.00f, 2.000f, 2.000f,  1.60f,  1.0f, 0.50f },
 } };
 
 // The reference table's shared wet / macro parameter tuples, named so a preset row reads like the
@@ -78,8 +92,19 @@ constexpr FVec4 KGunmetalMacro{ 0.08f, 0.06f, 6.00f, 0.00f };
 constexpr FVec4 KPolymerWet{ 0.00f, 0.70f, 0.60f, 0.50f };
 constexpr FVec4 KPolymerMacro{ 0.06f, 0.06f, 6.00f, 0.00f };
 
-/// @brief The 48 named presets (reference `l1`), in registration order.
-constexpr std::array<FPCGPresetDesc, 48> KPresetTable = { {
+// The four M4-A parameter families: a damp meadow, a rain-wet stone face, a dry weathered timber and
+// a wind-packed snow field. Sharing them across the twelve rows keeps the new family readable.
+constexpr FVec4 KMeadowWet{ 0.12f, 0.55f, 0.60f, 0.45f };
+constexpr FVec4 KMeadowMacro{ 0.18f, 0.12f, 1.60f, 0.25f };
+constexpr FVec4 KStoneWet{ 0.26f, 0.52f, 0.62f, 0.20f };
+constexpr FVec4 KStoneMacro{ 0.16f, 0.12f, 0.80f, 0.35f };
+constexpr FVec4 KTimberWet{ 0.34f, 0.58f, 0.60f, 0.00f };
+constexpr FVec4 KTimberMacro{ 0.22f, 0.14f, 1.10f, 0.30f };
+constexpr FVec4 KSnowWet{ 0.04f, 0.46f, 0.50f, 0.65f };
+constexpr FVec4 KSnowMacro{ 0.10f, 0.08f, 2.20f, 0.05f };
+
+/// @brief The 60 named presets (48 reference `l1` rows plus the twelve M4-A fantasy naturals).
+constexpr std::array<FPCGPresetDesc, 60> KPresetTable = { {
 	{ .Name = "asphalt", .SetName = "asphalt", .TintType = EPCGMaterialTintType::Multiply,
 		.WetParams = { 0.45f, 0.30f, 0.50f, 0.00f }, .MacroParams = Ko1Macro },
 	{ .Name = "concrete", .SetName = "concrete", .TintType = EPCGMaterialTintType::Multiply,
@@ -186,6 +211,53 @@ constexpr std::array<FPCGPresetDesc, 48> KPresetTable = { {
 		.BaseColorSrgb = 6233880u, .WetParams = KcWet, .MacroParams = Ko1Macro },
 	{ .Name = "water_dark", .SetName = "water", .TintType = EPCGMaterialTintType::Multiply,
 		.WetParams = Ks1Wet, .MacroParams = Ka1Macro },
+
+	// ── M4-A: the twelve fantasy natural / ancient-architecture presets ───────────────────────
+	//
+	// Every one is a dielectric MULTIPLY: the baked kernel is the full albedo of the surface (grass,
+	// moss, stone, bark, timber, snow), so the preset only re-tints it, never replaces it. `SeedOverride`
+	// re-seeds the same kernel so a castle wall and a village street do not share a noise phase.
+	{ .Name = "fantasy_grass", .SetName = "lush_grass", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00A6D46Eu, .RoughnessScale = 0.94f,
+		.WetParams = KMeadowWet, .MacroParams = KMeadowMacro, .SeedOverride = 1.0f },
+	{ .Name = "fantasy_flower_meadow", .SetName = "lush_grass",
+		.TintType = EPCGMaterialTintType::Multiply, .BaseColorSrgb = 0x00CFD489u,
+		.RoughnessScale = 0.90f, .WetParams = KMeadowWet,
+		.MacroParams = { 0.20f, 0.14f, 2.10f, 0.15f }, .SeedOverride = 19.0f },
+	{ .Name = "mossy_cliff", .SetName = "mossy_rock", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x008C9E7Au, .WetParams = KStoneWet, .MacroParams = KStoneMacro,
+		.SeedOverride = 1.0f },
+	{ .Name = "ancient_stone", .SetName = "cliff_stone", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00B2A894u, .WetParams = KStoneWet, .MacroParams = KStoneMacro,
+		.SeedOverride = 7.0f },
+	{ .Name = "floating_island_rock", .SetName = "mossy_rock",
+		.TintType = EPCGMaterialTintType::Multiply, .BaseColorSrgb = 0x00808C74u,
+		.NormalScale = 1.25f, .WetParams = KStoneWet,
+		.MacroParams = { 0.24f, 0.18f, 0.55f, 0.45f }, .SeedOverride = 31.0f },
+	{ .Name = "ancient_bark", .SetName = "ancient_bark", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x008C7358u, .NormalScale = 1.35f, .WetParams = KTimberWet,
+		.MacroParams = KTimberMacro, .SeedOverride = 3.0f },
+	{ .Name = "cherry_bark", .SetName = "ancient_bark", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00C69C97u, .NormalScale = 1.10f, .WetParams = KTimberWet,
+		.MacroParams = { 0.18f, 0.12f, 1.40f, 0.15f }, .SeedOverride = 23.0f },
+	{ .Name = "village_cobble", .SetName = "cobble_stone", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00AAA69Bu, .WetParams = { 0.30f, 0.50f, 0.62f, 0.25f },
+		.MacroParams = KStoneMacro, .SeedOverride = 5.0f },
+	{ .Name = "castle_masonry", .SetName = "cliff_stone", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00B8B4A8u, .RoughnessScale = 0.92f,
+		.WetParams = { 0.22f, 0.54f, 0.64f, 0.15f },
+		.MacroParams = { 0.14f, 0.10f, 0.60f, 0.40f }, .SeedOverride = 41.0f },
+	{ .Name = "blue_roof_shingle", .SetName = "roof_shingle",
+		.TintType = EPCGMaterialTintType::Multiply, .BaseColorSrgb = 0x006282ACu,
+		.RoughnessScale = 0.86f, .WetParams = KTimberWet, .MacroParams = KTimberMacro,
+		.SeedOverride = 11.0f },
+	{ .Name = "warm_roof_shingle", .SetName = "roof_shingle",
+		.TintType = EPCGMaterialTintType::Multiply, .BaseColorSrgb = 0x00C48C5Cu,
+		.RoughnessScale = 0.90f, .WetParams = KTimberWet, .MacroParams = KTimberMacro,
+		.SeedOverride = 13.0f },
+	{ .Name = "alpine_snow", .SetName = "snow_drift", .TintType = EPCGMaterialTintType::Multiply,
+		.BaseColorSrgb = 0x00E9F1FAu, .RoughnessScale = 0.82f, .NormalScale = 0.85f,
+		.WetParams = KSnowWet, .MacroParams = KSnowMacro, .SeedOverride = 2.0f },
 } };
 
 } // namespace

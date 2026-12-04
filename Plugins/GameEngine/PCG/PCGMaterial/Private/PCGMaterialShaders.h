@@ -1,7 +1,8 @@
 /// @file
 /// @brief The GLSL `#version 450` COMPUTE kernels `PCGMaterial.dll` bakes with: the public noise library
-///        (`pcg3`, `h3`, `gn`, `fbm`, `vor`, `scr`, `rustMask`, `chipsF`, `paintDmg`, `emit`), the 27
-///        procedural surface kernels, and the periodic Sobel normal pass.
+///        (`pcg3`, `h3`, `gn`, `fbm`, `vor`, `scr`, `rustMask`, `chipsF`, `paintDmg`, `emit`), the 35
+///        procedural surface kernels (27 hard-surface + the 8 M4-A fantasy natural / ancient ones), and
+///        the periodic Sobel normal pass.
 ///
 /// Porting rules this file obeys (they are what make the result identical to the reference, not merely
 /// similar):
@@ -1005,6 +1006,250 @@ void surf(vec2 uv)
 }
 )GLSL";
 
+// ── The eight M4-A fantasy natural / ancient-architecture kernels ───────────────────────────
+//
+// Every frequency below is an INTEGER multiple of the tile, because that is the only thing that makes a
+// procedural texture SEAMLESS: `gn`/`fbm` hash lattice cells modulo their own period `per`, and `vor` /
+// `scr` wrap their 3x3 neighbourhood the same way. A non-integer frequency would make the left edge of
+// the tile disagree with its right edge no matter how good the height field is.
+
+inline constexpr std::string_view KSurfLushGrass = R"GLSL(
+void surf(vec2 uv)
+{
+  // Three blade layers. `scr` scatters thin STROKES, so three different scales and lean angles give a
+  // hand-painted meadow instead of the isotropic "green noise" a plain fbm would produce.
+  float b1 = scr(uv, 64.0, 1.0, 0.060, 1.50, 0.55, 0.92);
+  float b2 = scr(uv, 96.0, 2.0, 0.048, 1.62, 0.80, 0.76);
+  float b3 = scr(uv, 150.0, 3.0, 0.034, 1.42, 1.10, 0.60);
+  float blade = sat(max(b1, max(b2 * 0.85, b3 * 0.62)));
+
+  // The thatch / soil bed the blades grow out of, plus a dry warm clump breaking up the green.
+  // (`patch` is a RESERVED GLSL keyword -- the tessellation qualifier -- so the clump is `clump`.)
+  float bed   = fbm(uv, vec2(7.0), 4, 4.0);
+  float clump = fbm(uv, vec2(2.0), 3, 5.0);
+  float dry   = smoothstep(0.50, 0.76, fbm(uv, vec2(3.0), 4, 6.0));
+  float fine  = fbm(uv, vec2(240.0), 2, 7.0);
+  float shade = fbm(uv, vec2(11.0), 3, 8.0);
+
+  vec3 soil  = L(0.07, 0.10, 0.045) * (0.70 + 0.55 * bed);
+  vec3 grass = mix(L(0.13, 0.30, 0.07), L(0.34, 0.52, 0.14), clump);
+  grass = mix(grass, L(0.52, 0.50, 0.16), dry * 0.55);
+  grass *= 0.80 + 0.40 * fine;
+
+  vec3 col = mix(soil, grass, sat(bed * 0.45 + 0.58));
+  col = mix(col, col * 1.30, blade * 0.60);          // the lit tip of every blade
+  col = mix(col, soil * 1.15, shade * 0.14);         // soil crevices showing through
+
+  float h  = 0.30 + bed * 0.14 + blade * 0.52 + (fine - 0.5) * 0.06;
+  float ao = mix(0.52, 1.0, sat(blade * 0.65 + bed * 0.55));
+  float r  = 0.92 - blade * 0.14 + (bed - 0.5) * 0.10;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfMossyRock = R"GLSL(
+void surf(vec2 uv)
+{
+  // Two Voronoi scales: the big one is the joint pattern of the outcrop, the fine one the fissures.
+  vec4 cell = vor(uv * 5.0, vec2(5.0), 1.0);
+  vec4 fine = vor(uv * 17.0, vec2(17.0), 2.0);
+  float crack   = smoothstep(0.060, 0.0, cell.y - cell.x);
+  float fissure = smoothstep(0.035, 0.0, fine.y - fine.x) * 0.65;
+
+  float big   = fbm(uv, vec2(3.0), 4, 3.0);
+  float mid   = fbm(uv, vec2(14.0), 4, 4.0);
+  float grain = fbm(uv, vec2(180.0), 3, 5.0);
+
+  // Moss follows the broad shading, and the creases stay bare: a crack is where the water runs off.
+  float mossN = fbm(uv, vec2(4.0), 5, 6.0);
+  float moss  = smoothstep(0.44, 0.62, mossN + (mid - 0.5) * 0.18 - crack * 0.55 - fissure * 0.45);
+
+  vec3 stone = mix(L(0.24, 0.24, 0.23), L(0.42, 0.41, 0.38), cell.w);
+  stone *= 0.75 + 0.50 * big;
+  stone = mix(stone, L(0.17, 0.16, 0.15), crack * 0.75 + fissure * 0.55);
+
+  vec3 mossCol = mix(L(0.10, 0.22, 0.06), L(0.24, 0.38, 0.10), mid);
+  vec3 col = mix(stone, mossCol, moss);
+  col *= 0.88 + 0.24 * grain;
+
+  float h  = 0.55 + (big - 0.5) * 0.30 + (mid - 0.5) * 0.15 + (grain - 0.5) * 0.06
+           + moss * 0.12 - max(crack, fissure) * 0.34;
+  float ao = 1.0 - crack * 0.60 - fissure * 0.35 - moss * 0.10;
+  // Wet moss is the LOW roughness part: that is the whole "mossy rock" read.
+  float r  = mix(0.84, 0.40, moss) + (mid - 0.5) * 0.12;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfCliffStone = R"GLSL(
+void surf(vec2 uv)
+{
+  // Horizontal sediment layers: the band index itself is hashed, so each stratum gets its own tint.
+  float warp  = fbm(uv, vec2(3.0), 4, 1.0) - 0.5;
+  float bands = uv.y * 9.0 + warp * 1.10;
+  float fy    = fract(bands);
+  float id    = mod(floor(bands), 9.0);
+  vec3  tint  = h3(vec2(id, 3.0), vec2(64.0), 2.0);
+  float seam  = smoothstep(0.070, 0.0, min(fy, 1.0 - fy));
+
+  float layer = fbm(vec2(uv.x * 6.0, uv.y * 30.0), vec2(6.0, 30.0), 3, 3.0);
+  float grain = fbm(uv, vec2(200.0), 3, 4.0);
+
+  // Vertical weathering cracks: cells stretched along Y, so a joint reads as a tall fissure.
+  vec4 vc = vor(vec2(uv.x * 12.0, uv.y * 3.0), vec2(12.0, 3.0), 5.0);
+  float crack = smoothstep(0.045, 0.0, vc.y - vc.x)
+              * smoothstep(0.35, 0.65, fbm(uv, vec2(4.0), 3, 6.0));
+
+  vec3 col = mix(L(0.36, 0.35, 0.32), L(0.56, 0.54, 0.49), tint.x);
+  col = mix(col, L(0.30, 0.31, 0.33), tint.y * 0.50);
+  col *= 0.80 + 0.35 * layer + 0.10 * (grain - 0.5);
+  col = mix(col, L(0.16, 0.15, 0.14), seam * 0.75);
+  col *= 1.0 - crack * 0.55;
+
+  float h  = 0.55 + (layer - 0.5) * 0.32 + (tint.x - 0.5) * 0.10
+           - seam * 0.45 - crack * 0.30 + (grain - 0.5) * 0.05;
+  float ao = 1.0 - seam * 0.55 - crack * 0.45;
+  float r  = 0.80 + (layer - 0.5) * 0.14 - seam * 0.10;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfAncientBark = R"GLSL(
+void surf(vec2 uv)
+{
+  // Anisotropic grooves: high frequency across U, low across V, warped so the ridges are not straight.
+  float warp = fbm(vec2(uv.x * 5.0, uv.y * 2.0), vec2(5.0, 2.0), 3, 1.0) - 0.5;
+  float g1 = fbm(vec2(uv.x * 30.0 + warp * 1.20, uv.y * 3.0), vec2(30.0, 3.0), 4, 2.0);
+  float g2 = fbm(vec2(uv.x * 66.0 + warp * 0.90, uv.y * 5.0), vec2(66.0, 5.0), 3, 3.0);
+  float groove = sat(smoothstep(0.42, 0.14, g1) * 0.85 + smoothstep(0.36, 0.12, g2) * 0.45);
+  float fine   = fbm(uv, vec2(230.0), 2, 4.0);
+
+  // Knots: rare Voronoi cells whose centre ring is raised, the way a branch scar sits on a trunk.
+  vec4 knotCell = vor(uv * 5.0, vec2(5.0), 5.0);
+  float knots = step(knotCell.z, 0.14) * smoothstep(0.30, 0.06, abs(knotCell.x - 0.17));
+  float lichen = smoothstep(0.60, 0.82, fbm(uv, vec2(8.0), 4, 6.0));
+
+  vec3 col = mix(L(0.20, 0.15, 0.10), L(0.34, 0.26, 0.17), g1);
+  col = mix(col, L(0.12, 0.09, 0.06), groove * 0.80);
+  col = mix(col, L(0.26, 0.21, 0.14), knots * 0.60);
+  col = mix(col, L(0.30, 0.35, 0.22), lichen * 0.35 * (1.0 - groove));
+  col *= 0.82 + 0.36 * fine;
+
+  float h  = 0.62 - groove * 0.48 + (g1 - 0.5) * 0.14 + knots * 0.16 + (fine - 0.5) * 0.05;
+  float ao = 1.0 - groove * 0.60 - lichen * 0.05;
+  float r  = 0.88 + (fine - 0.5) * 0.10 - lichen * 0.10;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfCobbleStone = R"GLSL(
+void surf(vec2 uv)
+{
+  // Rounded cobbles: the cell distance gives the dome, `F2 - F1` gives the mortar joint between them.
+  vec4 cell = vor(uv * 6.0, vec2(6.0), 1.0);
+  vec4 fine = vor(uv * 18.0, vec2(18.0), 2.0);
+  float gap  = smoothstep(0.115, 0.030, cell.y - cell.x);
+  float gap2 = smoothstep(0.070, 0.020, fine.y - fine.x) * 0.50;
+  float dome = sqrt(sat(1.0 - cell.x * 1.70));
+  float grain = fbm(uv, vec2(190.0), 3, 3.0);
+  float mid   = fbm(uv, vec2(13.0), 4, 4.0);
+
+  vec3 stone = mix(L(0.30, 0.29, 0.27), L(0.55, 0.53, 0.49), cell.w);
+  stone = mix(stone, L(0.42, 0.36, 0.30), step(0.82, cell.z) * 0.50);
+  stone *= 0.78 + 0.42 * mid;
+  vec3 mortar = L(0.14, 0.13, 0.12) * (0.75 + 0.50 * grain);
+
+  vec3 col = mix(stone, mortar, gap);
+  col *= 1.0 - gap2 * 0.35;
+
+  float h  = 0.30 + dome * 0.45 + (mid - 0.5) * 0.08 + (grain - 0.5) * 0.04 - gap * 0.28;
+  float ao = mix(1.0, 0.30, gap) * (1.0 - gap2 * 0.25);
+  float r  = mix(0.66 + (mid - 0.5) * 0.14, 0.94, max(gap, gap2 * 0.5));
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfRoofShingle = R"GLSL(
+void surf(vec2 uv)
+{
+  // Staggered courses: the odd rows are shifted by half a tile, and the course above laps over this one.
+  const float Rows = 9.0;
+  const float Cols = 6.0;
+  float y   = uv.y * Rows;
+  float row = floor(y);
+  float fy  = fract(y);
+  float x   = uv.x * Cols + 0.5 * mod(row, 2.0);
+  float fx  = fract(x);
+
+  float cellRand = h3(vec2(floor(x), row), vec2(Cols, Rows), 1.0).x;
+  float lap  = smoothstep(0.16, 0.0, fy);                        // the overhanging course above
+  float side = min(fx, 1.0 - fx);
+  float seam = smoothstep(0.035, 0.0, side);                     // the joint between two tiles
+  float bulge = sqrt(sat(1.0 - pow((fy - 0.55) * 1.70, 2.0)));   // the tile's crowned face
+
+  float grain   = fbm(uv, vec2(210.0), 3, 2.0);
+  float weather = fbm(uv, vec2(5.0), 4, 3.0);
+  float worn    = smoothstep(0.62, 0.86, fbm(uv, vec2(3.0), 4, 4.0)) * (1.0 - lap);
+
+  vec3 wood = mix(L(0.22, 0.16, 0.11), L(0.40, 0.29, 0.18), cellRand);
+  wood *= 0.82 + 0.36 * grain;
+  wood = mix(wood, L(0.34, 0.31, 0.27), weather * 0.30);
+  wood = mix(wood, L(0.52, 0.48, 0.42), worn * 0.35);            // bleached, weathered edges
+  wood = mix(wood, L(0.09, 0.07, 0.05), max(lap, seam) * 0.75);
+
+  float h  = 0.25 + bulge * 0.42 + (grain - 0.5) * 0.05 - lap * 0.22 - seam * 0.16;
+  float ao = 1.0 - lap * 0.55 - seam * 0.35;
+  float r  = 0.80 + (grain - 0.5) * 0.12 - worn * 0.12 + lap * 0.10;
+  emit(wood, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfFantasySand = R"GLSL(
+void surf(vec2 uv)
+{
+  // Wind ripples: a warped, low-frequency wave (integer harmonics, so the tile still wraps exactly).
+  float warp = fbm(uv, vec2(4.0), 4, 1.0);
+  float wave = sin((uv.y * 26.0 + warp * 2.20 + uv.x * 5.0) * TAU) * 0.5 + 0.5;
+  float crest = pow(wave, 2.20);
+  float fine  = fbm(uv, vec2(320.0), 2, 2.0);
+  float wet   = smoothstep(0.55, 0.85, fbm(uv, vec2(2.0), 4, 3.0));
+
+  vec3 col = mix(L(0.62, 0.53, 0.34), L(0.80, 0.70, 0.48), crest);
+  col *= 0.88 + 0.24 * fine;
+  col = mix(col, L(0.40, 0.33, 0.21), wet * 0.45);               // the dark, still-wet shoreline
+
+  float h  = 0.48 + crest * 0.22 + (fine - 0.5) * 0.05;
+  float ao = 0.86 + 0.14 * crest;
+  float r  = 0.68 + 0.16 * (1.0 - crest) - wet * 0.30;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
+inline constexpr std::string_view KSurfSnowDrift = R"GLSL(
+void surf(vec2 uv)
+{
+  // Soft wind-packed ridges plus a micro-crystalline sparkle that drops the roughness locally.
+  float big   = fbm(uv, vec2(3.0, 2.0), 5, 1.0);
+  float drift = fbm(uv, vec2(7.0, 4.0), 4, 2.0);
+  float ridge = sin((uv.x * 3.0 + big * 1.40) * TAU) * 0.5 + 0.5;
+  float crest = pow(ridge, 1.60);
+
+  float sparkle = step(0.88, fbm(uv, vec2(380.0), 2, 3.0))
+                * step(0.55, fbm(uv, vec2(40.0), 2, 4.0));
+  float dirt = smoothstep(0.72, 0.92, fbm(uv, vec2(6.0), 4, 5.0));
+
+  vec3 col = mix(L(0.72, 0.78, 0.86), L(0.94, 0.97, 1.00), crest);
+  col *= 0.94 + 0.10 * drift;
+  col = mix(col, L(0.55, 0.56, 0.58), dirt * 0.35);              // wind-blown grit on the lee side
+  col += sparkle * 0.30;
+
+  float h  = 0.55 + crest * 0.30 + (drift - 0.5) * 0.16;
+  float ao = 0.90 + 0.10 * crest;
+  float r  = 0.62 - crest * 0.10 + (drift - 0.5) * 0.10 - sparkle * 0.26;
+  emit(col, 1.0, h, ao, r, 0.0);
+}
+)GLSL";
+
 // ── The compute entry point + the periodic Sobel normal pass ────────────────────────────────
 
 inline constexpr std::string_view KShaderEntry = R"GLSL(
@@ -1136,6 +1381,14 @@ inline constexpr std::string_view KOverlayMacro = R"GLSL(
 	case EPCGSurfType::Tire:       return KSurfTire;
 	case EPCGSurfType::Glass:      return KSurfGlass;
 	case EPCGSurfType::Water:      return KSurfWater;
+	case EPCGSurfType::LushGrass:  return KSurfLushGrass;
+	case EPCGSurfType::MossyRock:  return KSurfMossyRock;
+	case EPCGSurfType::CliffStone: return KSurfCliffStone;
+	case EPCGSurfType::AncientBark: return KSurfAncientBark;
+	case EPCGSurfType::CobbleStone: return KSurfCobbleStone;
+	case EPCGSurfType::RoofShingle: return KSurfRoofShingle;
+	case EPCGSurfType::FantasySand: return KSurfFantasySand;
+	case EPCGSurfType::SnowDrift:  return KSurfSnowDrift;
 	}
 	return {};
 }
