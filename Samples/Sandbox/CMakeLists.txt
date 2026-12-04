@@ -89,10 +89,19 @@ maho_group_sources(MahoSandbox)
 # both boundaries, the 64-bin log histogram's percentile reduction ignoring 10,000-nit outliers, the
 # manual EV100 lock and the luminance-preserving white balance -- through `Maho::GetPostProcess()`, so
 # `PostProcess.lib` is never linked.
+#
+# `Water` (M2-B) is the same kind of entry: `TestWaterPlugin` installs the water-optics plugin ALONE (no
+# Log, no Platform, no RHI, no Render, no Terrain) and grades the whole CPU half -- the automatic
+# `sum(Steepness) <= 0.95` anti-knot clamp (an 8 x 0.30 stack really is rescaled onto the ceiling), the
+# Gerstner tangent / bitangent / normal frame and its strictly positive horizontal Jacobian over 35 s of
+# animation, the Beer-Lambert decay order (T(0) == 1 exactly, then R < G < B at 1 / 5 / 12 m), Schlick's
+# `F0 = 0.02` / `F(90) == 1` boundaries, the Vlachos dual-phase weights (sum == 1, continuous across the
+# phase wrap) and the Reverse-Z inverse-projection round trip -- through `Maho::GetWater()`, so
+# `Water.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
 	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel VoxelSDF
-	SurfaceCache Atmosphere PostProcess)
+	SurfaceCache Atmosphere PostProcess Terrain Water Foliage)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -129,6 +138,18 @@ target_link_libraries(MahoSandbox PRIVATE
 	SurfaceCache.Interfaces
 	Atmosphere.Interfaces
 	PostProcess.Interfaces
+	# `Terrain/ITerrain.h` (M2-A grades the height field, the CDLOD cut, the continuous morph, the
+	# Height-Lerp boundary and the triplanar weights) is header-only too: include paths only, zero `.lib`.
+	# Its own `VirtualTexture.Interfaces` dependency arrives transitively and is still only headers.
+	Terrain.Interfaces
+	# `Water/IWater.h` (M2-B grades the Gerstner clamp / frame / Jacobian, the Beer-Lambert decay order,
+	# the Schlick boundaries, the Vlachos flow weights and the Reverse-Z reverse projection) is header-only
+	# too: include paths only, zero `.lib`.
+	Water.Interfaces
+	# `Foliage/IFoliage.h` (M2-C grades the density-layer plan, the deterministic placement kernel and every
+	# one of its filters, the `bend * h*h` wind, the 32-byte blade packing and the interaction field's radial
+	# push / whole-texel re-projection / elastic recovery) is header-only too: include paths only, zero `.lib`.
+	Foliage.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

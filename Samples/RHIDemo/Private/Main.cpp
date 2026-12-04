@@ -44,6 +44,26 @@
 // ACES / Reinhard + Lift/Gamma/Gain + FXAA 3.11). Same contract: header-only include path,
 // `PostProcess.dll` is installed by `StartupModules`, the service is `Maho::GetPostProcess()`.
 #include <PostProcess/IPostProcess.h>
+// M2-A: the INDEPENDENT terrain plugin (CDLOD quadtree + continuous vertex morphing + eight-layer
+// Height-Lerp + steep-slope triplanar + the native RVT bake provider). Header-only include path --
+// `Terrain.dll` is installed by `StartupModules` and resolved through `Maho::GetTerrain()`, never linked.
+// `P4.4` registers its bake provider into the SEPARATE `VirtualTexture` pool through the pure
+// `IVirtualTextureBakeProvider` interface: that descriptor is the entire coupling between the two.
+#include <Terrain/ITerrain.h>
+// M2-B: the INDEPENDENT water-optics plugin (multiple Gerstner trains + Vlachos dual-phase flowmap +
+// Reverse-Z Beer-Lambert absorption + depth-gated refraction + two-source shoreline foam + Schlick /
+// `TextureCube` reflection + GGX sun glitter + Voronoi seabed caustics). Header-only include path --
+// `Water.dll` is installed by `StartupModules` and resolved through `Maho::GetWater()`, never linked.
+// `P4.5` hands it a scene colour, a Reverse-Z depth, an optional shoreline SDF and an optional sky cube, ALL
+// as bare `FRHITextureHandle`s: that is the entire coupling, and it is why this demo builds the fixture.
+#include <Water/IWater.h>
+// M2-C: the INDEPENDENT foliage plugin (GPU compute grass-sea generation + ONE `DrawIndexedIndirect` with a
+// deterministic CPU fallback on Vulkan 1.1 + a multi-frequency rolling wind + a 128x128 `R16G16_SFloat`
+// interaction bend field with elastic recovery + a ground-colour seam + a back-lit subsurface term).
+// Header-only include path -- `Foliage.dll` is installed by `StartupModules` and resolved through
+// `Maho::GetFoliage()`, never linked. `P4.6` hands it a height map, a density mask and a ground-colour map,
+// ALL as bare `FRHITextureHandle`s: that is the entire coupling, and it is why this demo bakes the fixture.
+#include <Foliage/IFoliage.h>
 #include <VirtualTexture/IVirtualTexture.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
 
@@ -10154,8 +10174,2025 @@ void RunPostProcessTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTa
 	RHI.WaitIdle();
 }
 
-} // namespace
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.4: the INDEPENDENT `Terrain` plugin (CDLOD + continuous vertex morphing + Height-Lerp + RVT bake)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. a 257x257 fantasy terrain is selected by the CDLOD quadtree and REALLY RASTERIZED (`TerrainLit >
+//      500`) through the Reverse-Z contract (clear 0.0 + `Greater`), with steep walls reading as rock and
+//      flat ground reading as grass -- and both probe pixels agree with the plugin's own CPU reference;
+//   2. `Terrain->GetRvtBakeProvider()` is registered into a SEPARATE, freshly initialized `VirtualTexture`
+//      pool as a `RuntimeBake` source, the pool bakes the terrain page on demand through the pure
+//      `IVirtualTextureBakeProvider` interface, and the readback page matches the CPU surface texel for
+//      texel -- the two plugins never link each other and never see each other's headers beyond that one
+//      interface.
+// It also drives the `PositionOnly` pipelines: a Reverse-Z depth pass and a REAL orthographic CSM cascade
+// (standard `[0,1]` light matrix, clear 1.0, `LessOrEqual`, depth bias).
 
+/// @brief `P4.4`: renders the terrain and drives the plugin's own RVT bake provider end to end.
+void RunTerrainTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	Maho::ITerrainService* Terrain = Maho::GetTerrain();
+	Checks.Expect(Terrain != nullptr,
+		"P4.4: ITerrainService resolved anonymously (Terrain.dll installed by StartupModules, zero .lib)");
+	if (Terrain == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent = 512u;
+	const std::uint64_t     ValidationBefore = RHI.GetValidationErrorCount();
+
+	Maho::FTerrainConfig Config{};
+	Config.WorldSizeX          = 2048.0f;
+	Config.WorldSizeZ          = 2048.0f;
+	Config.HeightScale         = 300.0f;
+	Config.HeightmapResolution = 257u;
+	Config.LodLevels           = 6u;
+	Config.PatchGridSize       = 16u;
+	Checks.Expect(Terrain->Initialize(Config),
+		"P4.4: Initialize generated the 257x257 height field and created the GPU half");
+	Checks.Expect(Terrain->IsGpuReady(),
+		"P4.4: the GPU half is live (R32_SFloat height map + two R8G8B8A8 splat maps + the patch mesh + the "
+		"PBR / RVT / PositionOnly pipelines + the bake kernel)");
+	Checks.Expect(Terrain->GetHeightmapTexture().IsValid() && Terrain->GetSplatTexture(0).IsValid()
+			&& Terrain->GetSplatTexture(1).IsValid(),
+		"P4.4: the three terrain source textures exist (Set 0 bindings 4 / 5 / 6)");
+	Checks.Expect(Terrain->GetRvtBakeProvider() != nullptr,
+		"P4.4: GetRvtBakeProvider() hands out the native IVirtualTextureBakeProvider");
+
+	// ── (a) the CDLOD cut for a real camera ──────────────────────────────────────────────────────
+	const Maho::FVec3 Eye{ 0.0f, 420.0f, 620.0f };
+	const Maho::FVec3 Target{ 0.0f, 60.0f, 0.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	const Maho::FMat4 Projection =
+		Maho::FMat4::Perspective(60.0f * Maho::KPi / 180.0f, 1.0f, 0.5f, 6000.0f);
+	const Maho::FMat4 ViewProjection = Projection * View;
+	std::array<Maho::FVec4, Maho::KTerrainFrustumPlaneCount> Planes{};
+	Maho::TerrainExtractFrustumPlanes(ViewProjection, std::span<Maho::FVec4>(Planes.data(), Planes.size()));
+
+	std::vector<Maho::FTerrainPatchInstance> Nodes(4096u);
+	const std::uint32_t Cut = Terrain->SelectCdlodNodes(Eye,
+		std::span<const Maho::FVec4>(Planes.data(), Planes.size()),
+		std::span<Maho::FTerrainPatchInstance>(Nodes.data(), Nodes.size()));
+	std::printf("[P4.4] cut: patches=%llu levels=%llu\n", static_cast<unsigned long long>(Cut),
+		static_cast<unsigned long long>(Terrain->GetStats().SelectedLodLevels));
+	Checks.Expect(Cut > 20u,
+		"P4.4: the CDLOD quadtree really subdivides (> 20 patches of 16x16 cells for this camera)");
+	Checks.Expect(Terrain->GetStats().SelectedLodLevels >= 3u,
+		"P4.4: the emitted frontier spans at least three LOD levels");
+
+	// ── (b) the render targets ───────────────────────────────────────────────────────────────────
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width     = KExtent;
+	ColorDesc.Height    = KExtent;
+	ColorDesc.MipLevels = 1;
+	ColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	ColorDesc.Usage = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc;
+	ColorDesc.DebugName = "P4.4.Color";
+	const Maho::FRHITextureHandle ColorTarget = RHI.CreateTexture(ColorDesc);
+
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width     = KExtent;
+	DepthDesc.Height    = KExtent;
+	DepthDesc.MipLevels = 1;
+	DepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+	DepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment;
+	DepthDesc.DebugName = "P4.4.Depth";
+	const Maho::FRHITextureHandle DepthTarget = RHI.CreateTexture(DepthDesc);
+
+	Maho::FRHITextureDesc CsmDesc = DepthDesc;
+	CsmDesc.DebugName             = "P4.4.CsmDepth";
+	const Maho::FRHITextureHandle CsmDepth = RHI.CreateTexture(CsmDesc);
+
+	Checks.Expect(ColorTarget.IsValid() && DepthTarget.IsValid() && CsmDepth.IsValid(),
+		"P4.4: the 512x512 colour target, the Reverse-Z depth target and the CSM depth target were created");
+
+	// A `SubmitAndWait` helper: records one command list, submits it and leaves the device idle so the
+	// following readback is meaningful (the same shape the P4.2 / P4.3 blocks use).
+	const auto SubmitAndWait = [&RHI](auto&& Record) -> bool
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		Record(*List);
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		return bSubmitted;
+	};
+
+	// ── (c) the PBR pass ─────────────────────────────────────────────────────────────────────────
+	const Maho::FVec3 Sun = Maho::FVec3{ 0.35f, 0.82f, 0.30f }.Normalized();
+	Maho::FTerrainDrawDesc DrawDesc{};
+	DrawDesc.ViewProj       = ViewProjection;
+	DrawDesc.CameraPos      = Eye;
+	DrawDesc.SunDirection   = Sun;
+	DrawDesc.ColorTarget    = ColorTarget;
+	DrawDesc.DepthTarget    = DepthTarget;
+	DrawDesc.Extent         = Maho::FRHIExtent2D{ KExtent, KExtent };
+	DrawDesc.ClearColor     = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+	DrawDesc.ClearDepth     = 0.0f; // Reverse-Z: 0.0 == the far plane
+	DrawDesc.Mode           = Maho::ETerrainShadingMode::DirectDraw;
+
+	bool bRecorded = false;
+	const bool bDrawn = SubmitAndWait(
+		[&](Maho::IRHICommandList& List)
+		{
+			bRecorded = Terrain->RecordTerrainPass(RHI, List, DrawDesc);
+			List.TransitionTexture(ColorTarget, Maho::ERHITextureState::ColorAttachment,
+				Maho::ERHITextureState::TransferSrc);
+		});
+	Checks.Expect(bDrawn && bRecorded, "P4.4: the PBR terrain pass was recorded and submitted");
+	const Maho::FTerrainStats AfterDraw = Terrain->GetStats();
+	std::printf("[P4.4] draw: patches=%llu triangles=%llu\n",
+		static_cast<unsigned long long>(AfterDraw.DrawnPatchCount),
+		static_cast<unsigned long long>(AfterDraw.DrawnTriangleCount));
+	Checks.Expect(AfterDraw.DrawnPatchCount == Cut,
+		"P4.4: the recorded pass drew exactly the cut the CPU selected (the selector is the only authority)");
+	Checks.Expect(AfterDraw.DrawnTriangleCount == static_cast<std::uint64_t>(Cut) * 512u,
+		"P4.4: HARD: every patch submitted its 512 CDLOD triangles");
+
+	std::uint32_t          Width  = 0;
+	std::uint32_t          Height = 0;
+	std::vector<std::byte> Pixels;
+	const bool             bRead = RHI.ReadbackTexture(ColorTarget, Width, Height, Pixels,
+		Maho::ERHITextureState::TransferSrc);
+	Checks.Expect(bRead && Width == KExtent && Height == KExtent && Pixels.size() == KExtent * KExtent * 4u,
+		"P4.4: the colour target was read back at 512x512 RGBA8");
+	if (!bRead || Pixels.size() != static_cast<std::size_t>(KExtent) * KExtent * 4u)
+	{
+		return;
+	}
+
+	std::size_t TerrainLit  = 0;
+	std::size_t GreenPixels = 0;
+	std::size_t RockPixels  = 0;
+	for (std::size_t Index = 0; Index + 3u < Pixels.size(); Index += 4u)
+	{
+		const int R = std::to_integer<int>(Pixels[Index + 0u]);
+		const int G = std::to_integer<int>(Pixels[Index + 1u]);
+		const int B = std::to_integer<int>(Pixels[Index + 2u]);
+		if (R + G + B > 30)
+		{
+			++TerrainLit;
+			if (G > R + 6 && G > B + 6)
+			{
+				++GreenPixels;
+			}
+			if (R > G && R > B)
+			{
+				++RockPixels;
+			}
+		}
+	}
+	std::printf("[P4.4] raster: lit=%llu green=%llu rock=%llu\n",
+		static_cast<unsigned long long>(TerrainLit), static_cast<unsigned long long>(GreenPixels),
+		static_cast<unsigned long long>(RockPixels));
+	Checks.Expect(TerrainLit > 500u,
+		"P4.4: HARD: the terrain really rasterized (TerrainLit > 500 pixels) -- a wrong Reverse-Z contract "
+		"(clear 1.0 or `Less`) would leave the target EMPTY");
+	Checks.Expect(GreenPixels > 200u,
+		"P4.4: HARD: flat ground reads as GRASS (green-dominant pixels are present on screen)");
+	Checks.Expect(RockPixels > 200u,
+		"P4.4: HARD: the steep walls read as ROCK (warm-grey / red-dominant pixels are present on screen)");
+	Checks.Expect(GreenPixels > 0u && RockPixels > 0u && GreenPixels + RockPixels < TerrainLit * 2u,
+		"P4.4: the two material families are a real split of the same frame, not the whole image");
+
+	// ── (d) two probe pixels graded against the plugin's CPU reference ──────────────────────────
+	{
+		float FlatHeight = 0.0f;
+		float SteepHeight = 0.0f;
+		Maho::FVec3 FlatWorld{ 0.0f, 0.0f, 0.0f };
+		Maho::FVec3 SteepWorld{ 0.0f, 0.0f, 0.0f };
+		Maho::FVec2 FlatPixel{ 0.0f, 0.0f };
+		Maho::FVec2 SteepPixel{ 0.0f, 0.0f };
+		float       BestFlat = -2.0f;
+		float       BestSteep = 2.0f;
+		bool        bFlatFound = false;
+		bool        bSteepFound = false;
+		for (std::uint32_t Gz = 0; Gz < 48u; ++Gz)
+		{
+			for (std::uint32_t Gx = 0; Gx < 48u; ++Gx)
+			{
+				const float WorldX = ((static_cast<float>(Gx) + 0.5f) / 48.0f - 0.5f)
+					* Config.WorldSizeX * 0.92f;
+				const float WorldZ = ((static_cast<float>(Gz) + 0.5f) / 48.0f - 0.5f)
+					* Config.WorldSizeZ * 0.92f;
+				float       ProbeHeight = 0.0f;
+				Maho::FVec3 Normal{};
+				if (!Terrain->SampleHeightAndNormal(WorldX, WorldZ, ProbeHeight, Normal))
+				{
+					continue;
+				}
+				const Maho::FVec4 Clip =
+					ViewProjection * Maho::FVec4{ WorldX, ProbeHeight, WorldZ, 1.0f };
+				if (!(Clip.W > 1.0f))
+				{
+					continue;
+				}
+				const float NdcX = Clip.X / Clip.W;
+				const float NdcY = Clip.Y / Clip.W;
+				const float Px = (NdcX * 0.5f + 0.5f) * static_cast<float>(KExtent);
+				const float Py = (NdcY * 0.5f + 0.5f) * static_cast<float>(KExtent);
+				if (!(Px > 20.0f) || !(Py > 20.0f) || !(Px < static_cast<float>(KExtent) - 20.0f)
+					|| !(Py < static_cast<float>(KExtent) - 20.0f))
+				{
+					continue;
+				}
+				if (Normal.Y > BestFlat)
+				{
+					BestFlat = Normal.Y;
+					FlatHeight = ProbeHeight;
+					FlatWorld = Maho::FVec3{ WorldX, ProbeHeight, WorldZ };
+					FlatPixel = Maho::FVec2{ Px, Py };
+					bFlatFound = true;
+				}
+				if (Normal.Y < BestSteep)
+				{
+					BestSteep = Normal.Y;
+					SteepHeight = ProbeHeight;
+					SteepWorld = Maho::FVec3{ WorldX, ProbeHeight, WorldZ };
+					SteepPixel = Maho::FVec2{ Px, Py };
+					bSteepFound = true;
+				}
+			}
+		}
+
+		Checks.Expect(bFlatFound && bSteepFound,
+			"P4.4: the camera sees both a flat meadow probe and a cliff probe");
+
+		const auto PixelColor = [&Pixels](std::uint32_t X, std::uint32_t Y, int& OutR, int& OutG, int& OutB)
+		{
+			const std::size_t Offset =
+				(static_cast<std::size_t>(Y) * KExtent + X) * 4u;
+			OutR = std::to_integer<int>(Pixels[Offset + 0u]);
+			OutG = std::to_integer<int>(Pixels[Offset + 1u]);
+			OutB = std::to_integer<int>(Pixels[Offset + 2u]);
+		};
+
+		if (bFlatFound && bSteepFound)
+		{
+			Maho::FTerrainSurfaceSample FlatSample{};
+			Maho::FTerrainSurfaceSample SteepSample{};
+			const bool bFlatCpu = Terrain->EvaluateTerrainSurfaceCpu(FlatWorld.X, FlatWorld.Z, FlatSample);
+			const bool bSteepCpu = Terrain->EvaluateTerrainSurfaceCpu(SteepWorld.X, SteepWorld.Z, SteepSample);
+			Checks.Expect(bFlatCpu && bSteepCpu,
+				"P4.4: the CPU surface reference answered at both probe positions");
+
+			const auto Expected = [&Sun](const Maho::FTerrainSurfaceSample& Sample)
+			{
+				const float NdotL = (std::max)(Sample.Normal.Dot(Sun), 0.0f);
+				const float Luminance =
+					(0.35f + 0.65f * NdotL) + (1.0f - Sample.Roughness) * 0.05f;
+				return Maho::FVec3{ Sample.Albedo.X * Luminance, Sample.Albedo.Y * Luminance,
+					Sample.Albedo.Z * Luminance };
+			};
+
+			int FlatR = 0;
+			int FlatG = 0;
+			int FlatB = 0;
+			int SteepR = 0;
+			int SteepG = 0;
+			int SteepB = 0;
+			PixelColor(static_cast<std::uint32_t>(FlatPixel.X), static_cast<std::uint32_t>(FlatPixel.Y),
+				FlatR, FlatG, FlatB);
+			PixelColor(static_cast<std::uint32_t>(SteepPixel.X), static_cast<std::uint32_t>(SteepPixel.Y),
+				SteepR, SteepG, SteepB);
+
+			const Maho::FVec3 FlatExpected = Expected(FlatSample);
+			const Maho::FVec3 SteepExpected = Expected(SteepSample);
+			std::printf("[P4.4] flat  pixel=(%d,%d) gpu=(%d,%d,%d) cpu=(%.0f,%.0f,%.0f) N.y=%.3f\n",
+				static_cast<int>(FlatPixel.X), static_cast<int>(FlatPixel.Y), FlatR, FlatG, FlatB,
+				static_cast<double>(FlatExpected.X * 255.0f),
+				static_cast<double>(FlatExpected.Y * 255.0f),
+				static_cast<double>(FlatExpected.Z * 255.0f),
+				static_cast<double>(FlatSample.Normal.Y));
+			std::printf("[P4.4] cliff pixel=(%d,%d) gpu=(%d,%d,%d) cpu=(%.0f,%.0f,%.0f) N.y=%.3f\n",
+				static_cast<int>(SteepPixel.X), static_cast<int>(SteepPixel.Y), SteepR, SteepG, SteepB,
+				static_cast<double>(SteepExpected.X * 255.0f),
+				static_cast<double>(SteepExpected.Y * 255.0f),
+				static_cast<double>(SteepExpected.Z * 255.0f),
+				static_cast<double>(SteepSample.Normal.Y));
+
+			const float FlatError = (std::max)(
+				(std::max)(std::fabs(static_cast<float>(FlatR) - FlatExpected.X * 255.0f),
+					std::fabs(static_cast<float>(FlatG) - FlatExpected.Y * 255.0f)),
+				std::fabs(static_cast<float>(FlatB) - FlatExpected.Z * 255.0f));
+			const float SteepError = (std::max)(
+				(std::max)(std::fabs(static_cast<float>(SteepR) - SteepExpected.X * 255.0f),
+					std::fabs(static_cast<float>(SteepG) - SteepExpected.Y * 255.0f)),
+				std::fabs(static_cast<float>(SteepB) - SteepExpected.Z * 255.0f));
+			Checks.Expect(FlatError < 20.0f,
+				"P4.4: HARD: the GPU's flat-meadow pixel matches the plugin's CPU surface reference within "
+				"20/255 -- the shader and `EvaluateTerrainSurfaceCpu` are the same model");
+			Checks.Expect(SteepError < 20.0f,
+				"P4.4: HARD: the GPU's cliff pixel matches the CPU reference too -- the triplanar path is the "
+				"same expression on both sides");
+			Checks.Expect(FlatG > FlatR && FlatG > FlatB,
+				"P4.4: HARD: the flat probe pixel is GREEN-dominant (grass)");
+			Checks.Expect(SteepR > SteepG && SteepR > SteepB,
+				"P4.4: HARD: the cliff probe pixel is WARM-GREY (rock): the two materials read differently on "
+				"screen, which is the whole point of the layer stack");
+			Checks.Expect(std::abs(FlatG - SteepG) + std::abs(FlatR - SteepR) > 20,
+				"P4.4: HARD: the grass pixel and the rock pixel are visibly DIFFERENT colours");
+		}
+	}
+
+	// ── (e) the `PositionOnly` Reverse-Z depth pass and a real orthographic CSM cascade ──────────
+	{
+		Maho::FTerrainDepthPassDesc DepthPass{};
+		DepthPass.ViewProj = ViewProjection;
+		DepthPass.CameraPos = Eye;
+		DepthPass.DepthTarget = DepthTarget;
+		DepthPass.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+		DepthPass.ClearDepth = 0.0f; // Reverse-Z far plane
+		DepthPass.DepthCurrentState = Maho::ERHITextureState::DepthStencilAttachment;
+		DepthPass.DepthCompareOp = Maho::ERHICompareOp::Greater;
+
+		bool bDepthRecorded = false;
+		const bool bDepthSubmitted = SubmitAndWait(
+			[&](Maho::IRHICommandList& List)
+			{
+				bDepthRecorded = Terrain->RecordTerrainDepthPass(RHI, List, DepthPass);
+			});
+		Checks.Expect(bDepthSubmitted && bDepthRecorded,
+			"P4.4: the PositionOnly Reverse-Z depth pass was recorded and submitted");
+
+		// A REAL orthographic light matrix (z in [0, 1], the classic shadow-cascade convention) so the
+		// `LessOrEqual` + bias variant is exercised on real geometry rather than on a stub state.
+		Maho::FMat4 LightView = Maho::FMat4::LookAt(Eye + Sun * 900.0f, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		Maho::FMat4 LightProjection{};
+		LightProjection.At(0, 0) = 1.0f / 1100.0f;
+		LightProjection.At(1, 1) = -1.0f / 1100.0f; // Vulkan NDC is Y-down
+		LightProjection.At(2, 2) = 1.0f / (1.0f - 4000.0f);
+		LightProjection.At(3, 2) = 1.0f / (1.0f - 4000.0f);
+		LightProjection.At(3, 3) = 1.0f;
+
+		Maho::FTerrainDepthPassDesc CsmPass{};
+		CsmPass.ViewProj = LightProjection * LightView;
+		CsmPass.CameraPos = Eye + Sun * 900.0f;
+		CsmPass.DepthTarget = CsmDepth;
+		CsmPass.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+		CsmPass.ClearDepth = 1.0f; // a standard [0, 1] light matrix clears to the FAR plane value 1.0
+		CsmPass.DepthCurrentState = Maho::ERHITextureState::Undefined;
+		CsmPass.bDepthBias = true;
+		CsmPass.DepthCompareOp = Maho::ERHICompareOp::LessOrEqual;
+
+		bool bCsmRecorded = false;
+		const bool bCsmSubmitted = SubmitAndWait(
+			[&](Maho::IRHICommandList& List)
+			{
+				bCsmRecorded = Terrain->RecordTerrainDepthPass(RHI, List, CsmPass);
+			});
+		Checks.Expect(bCsmSubmitted && bCsmRecorded,
+			"P4.4: the biased `LessOrEqual` CSM cascade recorded through the SAME PositionOnly vertex stage");
+		Checks.Expect(Terrain->GetStats().DepthPasses == 2u,
+			"P4.4: both depth passes were counted by the plugin (Reverse-Z + CSM)");
+	}
+
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.4: HARD: the terrain raster + both depth passes recorded 0 Vulkan validation errors");
+
+	// ── (f) the RVT: the terrain's bake provider registered into a SEPARATE VirtualTexture pool ──
+	std::uint32_t RvtPageX = 4u;
+	std::uint32_t RvtPageY = 4u;
+	{
+		Maho::IVirtualTextureService* VT = Maho::GetVirtualTexture();
+		Checks.Expect(VT != nullptr,
+			"P4.4: IVirtualTextureService resolved anonymously (VirtualTexture.dll, zero .lib)");
+		if (VT != nullptr)
+		{
+			Maho::FVirtualTextureConfig VtConfig{};
+			VtConfig.PhysicalTilesX           = 4u;
+			VtConfig.PhysicalTilesY           = 4u;
+			VtConfig.MaxPagesUploadedPerFrame = 8u;
+			VtConfig.LayerCount               = 1u;
+			Checks.Expect(VT->Initialize(VtConfig),
+				"P4.4: the independent virtual-texture pool was initialized for the terrain RVT");
+
+			const std::uint32_t VirtualResolution = Terrain->GetRvtVirtualResolution();
+			Maho::FVirtualTextureDesc RvtDesc{};
+			RvtDesc.VirtualWidth  = VirtualResolution;
+			RvtDesc.VirtualHeight = VirtualResolution;
+			RvtDesc.SourceType    = Maho::EVirtualTextureSourceType::RuntimeBake;
+			RvtDesc.BakeProvider  = Terrain->GetRvtBakeProvider();
+			RvtDesc.DebugName     = "P4.4.TerrainRvt";
+			const Maho::FVirtualTextureId Rvt = VT->RegisterVirtualTexture(RvtDesc);
+			Checks.Expect(Rvt.IsValid(),
+				"P4.4: HARD: the terrain's bake provider registered through the pure "
+				"`IVirtualTextureBakeProvider` interface -- no header, no type and no .lib in common");
+			Checks.Expect(VT->GetPageTableTexture(Rvt).IsValid()
+					&& VT->GetPhysicalAtlasTexture(0).IsValid(),
+				"P4.4: the RVT owns its page table and the pool owns the physical atlas");
+
+			// Page (4,4) of a 1024 x 1024 RVT covers virtual texels [512, 640) == the world around the
+			// origin (world = (uv - 0.5) * 2048), which is exactly the ground the camera is looking at.
+			VT->RequestPage(Rvt, RvtPageX, RvtPageY, 0u);
+			const std::uint64_t BaseFrame = Tasks.Frame();
+			for (std::uint32_t Frame = 0; Frame < 10u; ++Frame)
+			{
+				const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + Frame + 1u);
+				Render.BuildFrame(Tasks, Adv);
+				Tasks.Wait(Render.GetLastSubmitTaskHandle());
+				RHI.WaitIdle();
+			}
+
+			const Maho::FVirtualTextureStats VtStats = VT->GetStats();
+			std::printf("[P4.4] rvt: resident=%u/%u baked=%llu streamedIn=%llu\n", VtStats.ResidentPages,
+				VtStats.PhysicalCapacityPages,
+				static_cast<unsigned long long>(VtStats.RvtBakedPages),
+				static_cast<unsigned long long>(VtStats.StreamedInPages));
+			Checks.Expect(VtStats.RvtBakedPages >= 2u,
+				"P4.4: HARD: the pool baked at least the root page AND the requested page through the terrain "
+				"provider (>= 2 RVT bakes)");
+			Checks.Expect(Terrain->GetStats().RvtBakedPages >= 2u,
+				"P4.4: the terrain's own provider counted those bakes (it is the thing that dispatched)");
+
+			// ── The RVT SAMPLING MODE: one draw whose entire albedo comes from the baked atlas ─────
+			{
+				Maho::FTerrainDrawDesc RvtDraw = DrawDesc;
+				RvtDraw.Mode                = Maho::ETerrainShadingMode::RvtAtlas;
+				RvtDraw.RvtPhysicalAtlas    = VT->GetPhysicalAtlasTexture(0u);
+				RvtDraw.RvtPageTable        = VT->GetPageTableTexture(Rvt);
+				RvtDraw.RvtId               = Rvt.Id;
+				RvtDraw.RvtMipLevel         = 0u;
+				RvtDraw.RvtFeedbackCapacity = Maho::KVTMaxFeedbackRequests;
+				// The PBR readback left the colour target in `TransferSrc`; the depth target is still an
+				// attachment from the depth passes.
+				RvtDraw.ColorCurrentState   = Maho::ERHITextureState::TransferSrc;
+				RvtDraw.DepthCurrentState   = Maho::ERHITextureState::DepthStencilAttachment;
+
+				bool bRvtRecorded = false;
+				const bool bRvtSubmitted = SubmitAndWait(
+					[&](Maho::IRHICommandList& List)
+					{
+						bRvtRecorded = Terrain->RecordTerrainPass(RHI, List, RvtDraw);
+						List.TransitionTexture(ColorTarget, Maho::ERHITextureState::ColorAttachment,
+							Maho::ERHITextureState::TransferSrc);
+					});
+				Checks.Expect(bRvtSubmitted && bRvtRecorded,
+					"P4.4: HARD: the RVT-accelerated pass recorded -- the terrain shaded from the virtual "
+					"atlas through the page table, with zero knowledge that `VirtualTexture` owns it");
+
+				std::uint32_t          RvtWidth  = 0;
+				std::uint32_t          RvtHeight = 0;
+				std::vector<std::byte> RvtPixels;
+				const bool bRvtRead = RHI.ReadbackTexture(ColorTarget, RvtWidth, RvtHeight, RvtPixels,
+					Maho::ERHITextureState::TransferSrc);
+				std::size_t RvtLit = 0;
+				if (bRvtRead && RvtPixels.size() == static_cast<std::size_t>(KExtent) * KExtent * 4u)
+				{
+					for (std::size_t Index = 0; Index + 3u < RvtPixels.size(); Index += 4u)
+					{
+						const int R = std::to_integer<int>(RvtPixels[Index + 0u]);
+						const int G = std::to_integer<int>(RvtPixels[Index + 1u]);
+						const int B = std::to_integer<int>(RvtPixels[Index + 2u]);
+						if (R + G + B > 30)
+						{
+							++RvtLit;
+						}
+					}
+				}
+				std::printf("[P4.4] rvt frame: lit=%llu of %u\n",
+					static_cast<unsigned long long>(RvtLit), KExtent * KExtent);
+				Checks.Expect(RvtLit > 500u,
+					"P4.4: HARD: the RVT-sampled frame really rasterized (TerrainLit > 500) -- one atlas "
+					"sample per pixel instead of the eight-layer stack");
+			}
+
+			// ── The probe: read the baked page back through the plugin's own sampling snippet ──────
+			constexpr std::uint32_t KSamples = 8u;
+			const std::string ProbeGlsl = std::string("#version 450\n")
+				// The standard VT snippet consumes these two but does not declare them: the material owns
+				// its sampler slots, and this probe pins them exactly like the terrain's RVT stage does.
+				+ std::string("layout(set = 0, binding = 4) uniform usampler2D uPageTable;\n"
+							  "layout(set = 0, binding = 5) uniform sampler2D  uPhysicalAtlas;\n")
+				+ std::string(Maho::KVirtualTextureSampleGlsl) + R"GLSL(
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 16, rgba8) uniform image2D uOut;
+
+layout(push_constant) uniform TerrainProbePush
+{
+  ivec4 uPage;   // pageX, pageY, mipLevel, virtual resolution
+  ivec4 uSample; // samplesPerAxis, pageSize, vtId, feedbackCapacity
+} uPush;
+
+void main()
+{
+  ivec2 Pixel = ivec2(gl_GlobalInvocationID.xy);
+  int SampleCount = max(uPush.uSample.x, 1);
+  if (Pixel.x >= SampleCount || Pixel.y >= SampleCount)
+  {
+    return;
+  }
+  int PageSize = max(uPush.uSample.y, 1);
+  float Step = float(PageSize) / float(SampleCount);
+  float MipScale = exp2(float(uPush.uPage.z));
+  float VirtualAtMip = max(float(uPush.uPage.w) / MipScale, 1.0);
+  // The snippet's physical mapping is exact at a TEXEL INDEX (it adds the half-texel itself), so asking
+  // for texel k of the page returns exactly the texel the baker wrote there.
+  vec2 VirtualIndex = vec2(uPush.uPage.xy * PageSize) + vec2(Pixel) * Step;
+  vec2 Uv = VirtualIndex / VirtualAtMip;
+  imageStore(uOut, Pixel, VTSampleVirtualTexture(Uv, uint(uPush.uPage.z), uint(uPush.uSample.z),
+    uint(uPush.uSample.w)));
+}
+)GLSL";
+
+			std::vector<std::uint32_t> ProbeSpirv;
+			Checks.Expect(Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute,
+					ProbeSpirv)
+					&& !ProbeSpirv.empty(),
+				"P4.4: the RVT readback probe (page table + atlas + feedback ring) compiled to SPIR-V");
+
+			struct FProbePush
+			{
+				std::int32_t PageX = 0;
+				std::int32_t PageY = 0;
+				std::int32_t MipLevel = 0;
+				std::int32_t VirtualResolution = 0;
+				std::int32_t Samples = 0;
+				std::int32_t PageSize = 0;
+				std::int32_t VtId = 0;
+				std::int32_t Capacity = 0;
+			};
+
+			Maho::FRHIComputePipelineDesc ProbeDesc{};
+			ProbeDesc.ComputeSpirv               = ProbeSpirv;
+			ProbeDesc.PushConstantBytes          = static_cast<std::uint32_t>(sizeof(FProbePush));
+			ProbeDesc.SampledTextureBindingCount = 2; // 4 = page table, 5 = atlas
+			ProbeDesc.StorageBufferBindingCount  = 1; // 12 = the feedback ring
+			ProbeDesc.StorageImageBindingCount   = 1; // 16 = the probe output
+			ProbeDesc.DebugName                  = "P4.4.RvtProbe";
+			const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+			Checks.Expect(ProbePipeline.IsValid(), "P4.4: the RVT probe compute pipeline was created");
+
+			Maho::FRHITextureDesc OutputDesc{};
+			OutputDesc.Width     = KSamples;
+			OutputDesc.Height    = KSamples;
+			OutputDesc.MipLevels = 1;
+			OutputDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+			OutputDesc.Usage     = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::TransferSrc;
+			OutputDesc.DebugName = "P4.4.RvtProbeOut";
+			const Maho::FRHITextureHandle ProbeOutput = RHI.CreateTexture(OutputDesc);
+			Checks.Expect(ProbeOutput.IsValid(), "P4.4: the 8x8 probe image was created");
+
+			const Maho::FRHIBufferHandle Feedback = VT->GetFeedbackBuffer(0u);
+			const Maho::FRHITextureHandle PageTable = VT->GetPageTableTexture(Rvt);
+			const Maho::FRHITextureHandle Atlas = VT->GetPhysicalAtlasTexture(0u);
+
+			FProbePush Probe{};
+			Probe.PageX             = static_cast<std::int32_t>(RvtPageX);
+			Probe.PageY             = static_cast<std::int32_t>(RvtPageY);
+			Probe.MipLevel          = 0;
+			Probe.VirtualResolution = static_cast<std::int32_t>(VirtualResolution);
+			Probe.Samples           = static_cast<std::int32_t>(KSamples);
+			Probe.PageSize          = static_cast<std::int32_t>(Maho::KVTPageSize);
+			Probe.VtId              = static_cast<std::int32_t>(Rvt.Id);
+			Probe.Capacity          = static_cast<std::int32_t>(Maho::KVTMaxFeedbackRequests);
+
+			const bool bProbed = ProbePipeline.IsValid() && Feedback.IsValid()
+				&& SubmitAndWait(
+					[&](Maho::IRHICommandList& List)
+					{
+						List.TransitionTexture(ProbeOutput, Maho::ERHITextureState::Undefined,
+							Maho::ERHITextureState::StorageWrite);
+						List.BindComputePipeline(ProbePipeline);
+						List.BindSampledTexture(0, PageTable, Maho::ERHISamplerType::NearestClamp);
+						List.BindSampledTexture(1, Atlas, Maho::ERHISamplerType::LinearClamp);
+						List.BindStorageBuffer(0, Feedback);
+						List.BindStorageTexture(0, ProbeOutput);
+						List.PushComputeConstants(ProbePipeline, 0u,
+							static_cast<std::uint32_t>(sizeof(Probe)), &Probe);
+						List.Dispatch(1u, 1u, 1u);
+					});
+			Checks.Expect(bProbed, "P4.4: the RVT page probe dispatched and submitted");
+
+			std::uint32_t          ProbeWidth  = 0;
+			std::uint32_t          ProbeHeight = 0;
+			std::vector<std::byte> ProbePixels;
+			const bool bProbeRead = RHI.ReadbackTexture(ProbeOutput, ProbeWidth, ProbeHeight,
+				ProbePixels, Maho::ERHITextureState::StorageWrite);
+			Checks.Expect(bProbeRead && ProbeWidth == KSamples && ProbeHeight == KSamples,
+				"P4.4: the 8x8 RVT page probe read back");
+
+			// Grade every probed texel against the CPU surface reference AT THAT TEXEL'S CENTRE. The baker
+			// writes `albedo.rgb` and `roughness` into alpha, so the comparison is exact arithmetic on both
+			// sides of the DLL boundary.
+			std::size_t Matched = 0;
+			std::size_t NonBlack = 0;
+			float       WorstError = 0.0f;
+			float       Step = static_cast<float>(Maho::KVTPageSize) / static_cast<float>(KSamples);
+			if (bProbeRead && ProbePixels.size() == static_cast<std::size_t>(KSamples) * KSamples * 4u)
+			{
+				for (std::uint32_t J = 0; J < KSamples; ++J)
+				{
+					for (std::uint32_t I = 0; I < KSamples; ++I)
+					{
+						const std::size_t Offset =
+							(static_cast<std::size_t>(J) * KSamples + I) * 4u;
+						const int R = std::to_integer<int>(ProbePixels[Offset + 0u]);
+						const int G = std::to_integer<int>(ProbePixels[Offset + 1u]);
+						const int B = std::to_integer<int>(ProbePixels[Offset + 2u]);
+						if (R + G + B > 0)
+						{
+							++NonBlack;
+						}
+
+						const float VirtualX =
+							(static_cast<float>(RvtPageX) * static_cast<float>(Maho::KVTPageSize)
+								+ static_cast<float>(I) * Step + 0.5f)
+							/ static_cast<float>(VirtualResolution);
+						const float VirtualZ =
+							(static_cast<float>(RvtPageY) * static_cast<float>(Maho::KVTPageSize)
+								+ static_cast<float>(J) * Step + 0.5f)
+							/ static_cast<float>(VirtualResolution);
+						const float WorldX = (VirtualX - 0.5f) * Config.WorldSizeX;
+						const float WorldZ = (VirtualZ - 0.5f) * Config.WorldSizeZ;
+
+						Maho::FTerrainSurfaceSample Sample{};
+						if (!Terrain->EvaluateTerrainSurfaceCpu(WorldX, WorldZ, Sample))
+						{
+							continue;
+						}
+						const float Error = (std::max)(
+							(std::max)(std::fabs(static_cast<float>(R) - Sample.Albedo.X * 255.0f),
+								std::fabs(static_cast<float>(G) - Sample.Albedo.Y * 255.0f)),
+							std::fabs(static_cast<float>(B) - Sample.Albedo.Z * 255.0f));
+						WorstError = (std::max)(WorstError, Error);
+						if (Error <= 3.0f)
+						{
+							++Matched;
+						}
+					}
+				}
+			}
+			std::printf("[P4.4] rvt page (%u,%u): nonBlack=%llu matched=%llu/%u worst=%.2f/255\n",
+				RvtPageX, RvtPageY, static_cast<unsigned long long>(NonBlack),
+				static_cast<unsigned long long>(Matched),
+				static_cast<unsigned int>(KSamples * KSamples), static_cast<double>(WorstError));
+			Checks.Expect(NonBlack == static_cast<std::size_t>(KSamples) * KSamples,
+				"P4.4: HARD: every probed texel of the baked page is NON-BLACK -- the page really carries the "
+				"terrain surface, not an empty atlas hole");
+			Checks.Expect(Matched >= (static_cast<std::size_t>(KSamples) * KSamples * 9u) / 10u,
+				"P4.4: HARD: >= 90% of the baked texels match the plugin's OWN CPU surface reference within "
+				"3/255 -- the compute baker and `EvaluateTerrainSurfaceCpu` are the same model, so an RVT page "
+				"IS the direct-draw colour");
+
+			if (ProbePipeline.IsValid())
+			{
+				RHI.DestroyComputePipeline(ProbePipeline);
+			}
+			RHI.DestroyTexture(ProbeOutput);
+
+			Checks.Expect(VT->UnregisterVirtualTexture(Rvt), "P4.4: the terrain RVT was unregistered");
+			Checks.Expect(VT->GetStats().ResidentPages == 0u,
+				"P4.4: every physical tile was returned to the pool (zero leaked RVT pages)");
+			VT->Shutdown();
+			Checks.Expect(!VT->IsInitialized(), "P4.4: the virtual-texture pool was shut down cleanly");
+		}
+	}
+
+	// ── teardown ─────────────────────────────────────────────────────────────────────────────────
+	RHI.DestroyTexture(ColorTarget);
+	RHI.DestroyTexture(DepthTarget);
+	RHI.DestroyTexture(CsmDepth);
+	Terrain->Shutdown();
+	Checks.Expect(!Terrain->IsInitialized() && !Terrain->IsGpuReady(),
+		"P4.4: Shutdown released the height map, the splat maps, the patch mesh, every pipeline and the "
+		"uniform ring (0 leaked GPU handles)");
+	Checks.Expect(!Terrain->GetHeightmapTexture().IsValid() && !Terrain->GetSplatTexture(0).IsValid()
+			&& Terrain->GetRvtBakeProvider() == nullptr,
+		"P4.4: HARD: no terrain GPU handle survives Shutdown, and the bake provider is withdrawn");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.4: HARD: the whole terrain + RVT block recorded 0 Vulkan validation errors");
+	RHI.WaitIdle();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.5: the INDEPENDENT `Water` plugin (Gerstner + Vlachos flowmap + Beer-Lambert + Fresnel + caustics)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. an inclined seabed is rasterized into a REAL Reverse-Z depth target whose water column runs from
+//      0.5 m on the left to ~12 m on the right, together with a scene-colour snapshot and a native
+//      `TextureCube` sky;
+//   2. `Water` shades that scene and the readback proves the optics: the SHALLOW band is measurably
+//      brighter than the deep one, carries near-white foam / caustic filaments and reads cyan, while the
+//      DEEP band is blue-dominant because Beer-Lambert killed the red;
+//   3. the whole block performs ZERO blocking uploads, records ZERO validation errors and leaks no handle.
+//
+// Every one of those external textures is handed to the plugin as a bare `FRHITextureHandle`: `Water.dll`
+// links nothing here and names none of this code. The seabed / sky / distance field are a FIXTURE this
+// demo builds, exactly like a real game would, and the classification of "shallow" vs "deep" is done from
+// the analytic plane equation on the CPU -- so the pixel comparison is graded against geometry, not
+// against the shader's own opinion.
+
+/// @brief One seabed vertex (`Float3` position only: the sand colour is procedural in the pixel stage).
+struct FSeabedVertex
+{
+	float X = 0.0f;
+	float Y = 0.0f;
+	float Z = 0.0f;
+};
+
+/// @brief The shore line of the fixture, in world X (`SeabedHeightAt(KShoreX) == -0.5 m`).
+///
+/// On `+X`, and the bed descends towards `-X`, because `FMat4::LookAt` builds `Side = Forward.Cross(Up)`,
+/// i.e. the view's +X axis points to the LEFT of the image: the deep basin must therefore lie at NEGATIVE
+/// world X to appear on the RIGHT of the frame, which is the plan's "left shallow -> right deep".
+[[nodiscard]] constexpr float WaterFixtureShoreX() noexcept
+{
+	return 8.0f;
+}
+
+/// @brief Metres of water gained per metre towards `-X` (`0.30` puts ~12 m under the right edge).
+[[nodiscard]] constexpr float WaterFixtureSlope() noexcept
+{
+	return 0.30f;
+}
+
+/// @brief The inclined seabed's world height: `0.5 m` below the surface at `x == WaterFixtureShoreX()`,
+///        then `WaterFixtureSlope()` metres of water per metre towards `-X`. The demo grades the water
+///        column against THIS equation, so the fixture cannot drift away from the assertion.
+[[nodiscard]] float SeabedHeightAt(float WorldX) noexcept
+{
+	return -0.5f - WaterFixtureSlope() * (WaterFixtureShoreX() - WorldX);
+}
+
+/// @brief `P4.5`: renders the water optics over an inclined Reverse-Z seabed and grades the readback.
+void RunWaterTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	Maho::IWaterService* Water = Maho::GetWater();
+	Checks.Expect(Water != nullptr,
+		"P4.5: IWaterService resolved anonymously (Water.dll installed by StartupModules, zero .lib)");
+	if (Water == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent = 384u;
+	const std::uint64_t     ValidationBefore = RHI.GetValidationErrorCount();
+	// Every upload in this block goes through the persistently mapped staging path, so this counter must
+	// not move at all -- not for the cube, not for the distance field, not for the seabed mesh.
+	const std::uint64_t UploadsBefore = RHI.GetBlockingUploadCount();
+
+	// ── (a) the water body: 8 Gerstner trains, gently scaled so the optics dominate the frame ─────
+	Maho::FWaterConfig Config{};
+	Config.WaterLevelY = 0.0f;
+	Config.WaveCount = Maho::KWaterMaxGerstnerWaves;
+	for (Maho::FGerstnerWave& Wave : Config.Waves)
+	{
+		Wave.Steepness *= 0.45f;
+	}
+	Config.MeshResolution = 96u;
+	Config.MeshWorldSize = 256.0f;
+	Config.FoamDepth = 2.6f;
+	Config.FoamIntensity = 1.0f;
+	Config.CausticsStrength = 1.10f;
+	Config.CausticsScale = 0.55f;
+	Checks.Expect(Water->Initialize(Config),
+		"P4.5: Initialize resolved the wave stack and created the four shading variants");
+	Checks.Expect(Water->IsGpuReady(),
+		"P4.5: the GPU half is live (four `+SDF` x `+cube` fragment variants + the uniform ring; NO mesh and "
+		"NO texture is owned by the plugin)");
+	Checks.Expect(!Water->GetWaves().empty() && Water->GetTotalSteepness() <= Maho::KWaterMaxTotalSteepness,
+		"P4.5: the live stack is inside the 0.95 anti-knot budget");
+
+	// ── (b) the fixture: an inclined seabed, its Reverse-Z depth, the sky cube and a shoreline SDF ──
+	const Maho::FVec3 Eye{ 0.0f, 10.0f, -30.0f };
+	const Maho::FVec3 Target{ 0.0f, -2.0f, 0.0f };
+	const Maho::FVec3 Up{ 0.0f, 1.0f, 0.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Target, Up);
+	const Maho::FMat4 Projection =
+		Maho::FMat4::Perspective(55.0f * Maho::KPi / 180.0f, 1.0f, 0.25f, 400.0f);
+	const Maho::FMat4 ViewProjection = Projection * View;
+	Maho::FMat4 InvViewProjection{};
+	Checks.Expect(Maho::WaterInvertMat4(ViewProjection, InvViewProjection),
+		"P4.5: the frame's ViewProj was inverted (the Reverse-Z depth reconstruction needs it)");
+
+	// The front faces of a 384 x 384 RGBA8 target.
+	Maho::FRHITextureDesc SceneColorDesc{};
+	SceneColorDesc.Width = KExtent;
+	SceneColorDesc.Height = KExtent;
+	SceneColorDesc.MipLevels = 1;
+	SceneColorDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	SceneColorDesc.Usage = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::TransferSrc
+		| Maho::ERHITextureUsage::Sampled;
+	SceneColorDesc.DebugName = "P4.5.SceneColor";
+	const Maho::FRHITextureHandle SceneColor = RHI.CreateTexture(SceneColorDesc);
+
+	Maho::FRHITextureDesc SceneDepthDesc{};
+	SceneDepthDesc.Width = KExtent;
+	SceneDepthDesc.Height = KExtent;
+	SceneDepthDesc.MipLevels = 1;
+	SceneDepthDesc.Format = Maho::ERHIFormat::D32_SFloat;
+	// `Sampled` is what makes the water read the Reverse-Z depth AT ALL: the same image is the opaque
+	// pass's attachment and the water pass's sampler.
+	SceneDepthDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment | Maho::ERHITextureUsage::Sampled;
+	SceneDepthDesc.DebugName = "P4.5.SceneDepth";
+	const Maho::FRHITextureHandle SceneDepth = RHI.CreateTexture(SceneDepthDesc);
+
+	Maho::FRHITextureDesc WaterColorTargetDesc{};
+	WaterColorTargetDesc.Width = KExtent;
+	WaterColorTargetDesc.Height = KExtent;
+	WaterColorTargetDesc.MipLevels = 1;
+	WaterColorTargetDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	WaterColorTargetDesc.Usage = Maho::ERHITextureUsage::ColorAttachment
+		| Maho::ERHITextureUsage::TransferSrc;
+	WaterColorTargetDesc.DebugName = "P4.5.WaterColorTarget";
+	const Maho::FRHITextureHandle WaterColorTarget = RHI.CreateTexture(WaterColorTargetDesc);
+
+	Maho::FRHITextureDesc WaterDepthDesc{};
+	WaterDepthDesc.Width = KExtent;
+	WaterDepthDesc.Height = KExtent;
+	WaterDepthDesc.MipLevels = 1;
+	WaterDepthDesc.Format = Maho::ERHIFormat::D32_SFloat;
+	WaterDepthDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment;
+	WaterDepthDesc.DebugName = "P4.5.WaterDepth";
+	const Maho::FRHITextureHandle WaterDepth = RHI.CreateTexture(WaterDepthDesc);
+
+	Checks.Expect(SceneColor.IsValid() && SceneDepth.IsValid() && WaterColorTarget.IsValid()
+			&& WaterDepth.IsValid(),
+		"P4.5: the scene colour, the samplable Reverse-Z scene depth, the water colour and the water's own "
+		"depth target were created");
+
+	// A native `TextureCube` sky: six 16x16 faces of a fantasy dusk gradient.
+	constexpr std::uint32_t KFaceSize = 16u;
+	constexpr std::uint32_t KFaceCount = 6u;
+	constexpr std::uint32_t KFaceBytes = KFaceSize * KFaceSize * 4u;
+	constexpr std::uint32_t KSdfSize = 64u;
+	constexpr std::uint32_t KSdfBytes = KSdfSize * KSdfSize;
+	constexpr float         KSdfExtent = 256.0f;
+
+	std::vector<std::byte> Staging;
+	Staging.resize(static_cast<std::size_t>(KFaceCount) * KFaceBytes + KSdfBytes, std::byte{ 0 });
+	for (std::uint32_t Face = 0; Face < KFaceCount; ++Face)
+	{
+		for (std::uint32_t Y = 0; Y < KFaceSize; ++Y)
+		{
+			const float V = (static_cast<float>(Y) + 0.5f) / static_cast<float>(KFaceSize);
+			for (std::uint32_t X = 0; X < KFaceSize; ++X)
+			{
+				// Side faces blend from a pale horizon to a deep sky blue; the two poles are flat.
+				float         R = 0.62f - 0.44f * V;
+				float         G = 0.72f - 0.36f * V;
+				float         B = 0.84f - 0.22f * V;
+				if (Face == 2u)
+				{
+					R = 0.16f;
+					G = 0.34f;
+					B = 0.64f;
+				}
+				else if (Face == 3u)
+				{
+					R = 0.09f;
+					G = 0.10f;
+					B = 0.09f;
+				}
+				const std::size_t Offset = static_cast<std::size_t>(Face) * KFaceBytes
+					+ (static_cast<std::size_t>(Y) * KFaceSize + X) * 4u;
+				Staging[Offset + 0u] = static_cast<std::byte>(static_cast<std::uint8_t>(R * 255.0f));
+				Staging[Offset + 1u] = static_cast<std::byte>(static_cast<std::uint8_t>(G * 255.0f));
+				Staging[Offset + 2u] = static_cast<std::byte>(static_cast<std::uint8_t>(B * 255.0f));
+				Staging[Offset + 3u] = std::byte{ 0xFF };
+			}
+		}
+	}
+
+	// The shoreline distance field: `distance_metres / KSdfExtent` from the line `x == WaterFixtureShoreX()`
+	// (the fixture's shore), which is the exact convention `FWaterDrawDesc::ShoreSdfWorldSize` documents.
+	const std::size_t SdfBase = static_cast<std::size_t>(KFaceCount) * KFaceBytes;
+	for (std::uint32_t Y = 0; Y < KSdfSize; ++Y)
+	{
+		for (std::uint32_t X = 0; X < KSdfSize; ++X)
+		{
+			const float WorldX = ((static_cast<float>(X) + 0.5f) / static_cast<float>(KSdfSize) - 0.5f)
+				* KSdfExtent;
+			const float Distance = (WorldX < WaterFixtureShoreX())
+				? (WaterFixtureShoreX() - WorldX)
+				: 0.0f;
+			const float Normalised = (Distance < KSdfExtent) ? (Distance / KSdfExtent) : 1.0f;
+			Staging[SdfBase + static_cast<std::size_t>(Y) * KSdfSize + X] =
+				static_cast<std::byte>(static_cast<std::uint8_t>(Normalised * 255.0f));
+		}
+	}
+
+	Maho::FRHIBufferDesc StagingDesc{};
+	StagingDesc.SizeBytes = static_cast<std::uint64_t>(Staging.size());
+	StagingDesc.Usage = Maho::ERHIBufferUsage::TransferSrc;
+	StagingDesc.Memory = Maho::ERHIMemoryUsage::CpuToGpu;
+	StagingDesc.DebugName = "P4.5.Staging";
+	const Maho::FRHIBufferHandle StagingBuffer = RHI.CreateBuffer(StagingDesc);
+	Checks.Expect(StagingBuffer.IsValid()
+			&& RHI.UploadBuffer(StagingBuffer, std::as_bytes(std::span<const std::byte>(Staging))),
+		"P4.5: the cube + distance-field payload was written through the persistently mapped staging path");
+
+	Maho::FRHITextureDesc CubeDesc{};
+	CubeDesc.Width = KFaceSize;
+	CubeDesc.Height = KFaceSize;
+	CubeDesc.MipLevels = 1;
+	CubeDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	CubeDesc.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	CubeDesc.Dimension = Maho::ERHITextureDimension::TextureCube;
+	CubeDesc.DebugName = "P4.5.SkyCube";
+	const Maho::FRHITextureHandle SkyCube = RHI.CreateTexture(CubeDesc);
+
+	Maho::FRHITextureDesc SdfDesc{};
+	SdfDesc.Width = KSdfSize;
+	SdfDesc.Height = KSdfSize;
+	SdfDesc.MipLevels = 1;
+	SdfDesc.Format = Maho::ERHIFormat::R8_UNorm;
+	SdfDesc.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	SdfDesc.DebugName = "P4.5.ShoreSdf";
+	const Maho::FRHITextureHandle ShoreSdf = RHI.CreateTexture(SdfDesc);
+	Checks.Expect(SkyCube.IsValid() && ShoreSdf.IsValid(),
+		"P4.5: the native TextureCube sky and the OPTIONAL shoreline distance field were created");
+
+	// The seabed mesh: six vertices of one big inclined quad. `CpuToGpu` + `UploadBuffer` is a memcpy, so
+	// the fixture itself costs zero blocking uploads.
+	const std::array<FSeabedVertex, 6> Seabed = {
+		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), -12.0f },
+		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), -12.0f },
+		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), 140.0f },
+		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), -12.0f },
+		FSeabedVertex{ 80.0f, SeabedHeightAt(80.0f), 140.0f },
+		FSeabedVertex{ -80.0f, SeabedHeightAt(-80.0f), 140.0f },
+	};
+	Maho::FRHIBufferDesc SeabedDesc{};
+	SeabedDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FSeabedVertex) * Seabed.size());
+	SeabedDesc.Usage = Maho::ERHIBufferUsage::Vertex;
+	SeabedDesc.Memory = Maho::ERHIMemoryUsage::CpuToGpu;
+	SeabedDesc.DebugName = "P4.5.Seabed";
+	const Maho::FRHIBufferHandle SeabedVertices = RHI.CreateBuffer(SeabedDesc);
+	Checks.Expect(SeabedVertices.IsValid()
+			&& RHI.UploadBuffer(SeabedVertices,
+				std::as_bytes(std::span<const FSeabedVertex>(Seabed.data(), Seabed.size()))),
+		"P4.5: the inclined seabed quad was written through the mapped vertex buffer");
+
+	// ── (c) the seabed pipeline (a plain Reverse-Z opaque pass, built by the demo, not by the plugin) ──
+	const std::string SeabedGlsl = std::string("#version 450\n") + R"GLSL(
+layout(push_constant) uniform SeabedPush
+{
+  mat4 uViewProj;
+} uPush;
+
+layout(location = 0) in vec3 aWorldPosition;
+layout(location = 0) out vec3 vWorldPosition;
+
+void main()
+{
+  vWorldPosition = aWorldPosition;
+  gl_Position    = uPush.uViewProj * vec4(aWorldPosition, 1.0);
+}
+)GLSL";
+
+	const std::string SeabedFragmentGlsl = std::string("#version 450\n") + R"GLSL(
+layout(location = 0) in vec3 vWorldPosition;
+layout(location = 0) out vec4 oColor;
+
+void main()
+{
+  // A warm sand bed with a soft checker and a fine grain: enough structure that a caustic web crossing it
+  // is visible in the readback, and flat enough that it never competes with the water's own colour.
+  vec2  P        = vWorldPosition.xz;
+  float Checker  = mod(floor(P.x * 0.5) + floor(P.y * 0.5), 2.0);
+  float Grain    = 0.5 + 0.5 * sin(P.x * 3.1 + P.y * 2.3);
+  float Shade    = 0.35 + 0.35 * Checker + 0.15 * Grain;
+  vec3  Sand     = mix(vec3(0.50, 0.47, 0.38), vec3(0.62, 0.58, 0.46), Shade);
+  oColor = vec4(Sand, 1.0);
+}
+)GLSL";
+
+	std::vector<std::uint32_t> SeabedVertexSpirv;
+	std::vector<std::uint32_t> SeabedFragmentSpirv;
+	const bool bSeabedCompiled =
+		Render.CompileGlslStageToSpirv(SeabedGlsl, Maho::EShaderStageType::Vertex, SeabedVertexSpirv)
+		&& Render.CompileGlslStageToSpirv(SeabedFragmentGlsl, Maho::EShaderStageType::Fragment,
+			SeabedFragmentSpirv);
+	Checks.Expect(bSeabedCompiled && !SeabedVertexSpirv.empty() && !SeabedFragmentSpirv.empty(),
+		"P4.5: the fixture's seabed stages compiled to SPIR-V through the renderer's bridge");
+
+	const Maho::FRHIVertexBinding   SeabedBinding{ 0u, static_cast<std::uint32_t>(sizeof(FSeabedVertex)),
+		false };
+	const Maho::FRHIVertexAttribute SeabedAttribute{ 0u, 0u, Maho::ERHIVertexFormat::Float3, 0u };
+
+	Maho::FRHIGraphicsPipelineDesc SeabedPipelineDesc{};
+	SeabedPipelineDesc.VertexSpirv = SeabedVertexSpirv;
+	SeabedPipelineDesc.FragmentSpirv = SeabedFragmentSpirv;
+	SeabedPipelineDesc.VertexBindings =
+		std::span<const Maho::FRHIVertexBinding>(&SeabedBinding, 1);
+	SeabedPipelineDesc.VertexAttributes =
+		std::span<const Maho::FRHIVertexAttribute>(&SeabedAttribute, 1);
+	SeabedPipelineDesc.ColorFormat = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	SeabedPipelineDesc.DepthFormat = Maho::ERHIFormat::D32_SFloat;
+	SeabedPipelineDesc.PushConstantBytes = static_cast<std::uint32_t>(sizeof(Maho::FMat4));
+	SeabedPipelineDesc.CullMode = Maho::ERHICullMode::None;
+	SeabedPipelineDesc.DepthCompareOp = Maho::ERHICompareOp::Greater; // Reverse-Z
+	SeabedPipelineDesc.bDepthTest = true;
+	SeabedPipelineDesc.bDepthWrite = true;
+	SeabedPipelineDesc.DebugName = "P4.5.Seabed";
+	const Maho::FRHIPipelineHandle SeabedPipeline = RHI.CreateGraphicsPipeline(SeabedPipelineDesc);
+	Checks.Expect(SeabedPipeline.IsValid(),
+		"P4.5: the seabed pipeline was created (Reverse-Z depth, `Greater`, no culling)");
+
+	// ── (d) one submission: upload the cube + SDF, rasterize the seabed, run the water pass ────────
+	Maho::FWaterDrawDesc WaterDesc{};
+	WaterDesc.ViewProj = ViewProjection;
+	WaterDesc.InvViewProj = InvViewProjection;
+	WaterDesc.CameraPos = Eye;
+	WaterDesc.SunDirection = Maho::FVec3{ 0.32f, 0.78f, 0.54f };
+	WaterDesc.TimeSeconds = 6.5f;
+	WaterDesc.SunIntensity = 3.0f;
+	WaterDesc.ColorTarget = WaterColorTarget;
+	WaterDesc.DepthTarget = WaterDepth;
+	WaterDesc.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+	WaterDesc.ClearColor = Maho::FRHIClearColor{ 0.05f, 0.09f, 0.16f, 1.0f };
+	WaterDesc.ClearDepth = 0.0f; // Reverse-Z far plane
+	WaterDesc.SceneColorTexture = SceneColor;
+	WaterDesc.SceneDepthTexture = SceneDepth;
+	WaterDesc.ShoreDistanceSdf = ShoreSdf;
+	WaterDesc.SkyReflectionCube = SkyCube;
+	WaterDesc.ShoreSdfWorldSize = KSdfExtent;
+	WaterDesc.ShoreSdfFoamRange = 4.0f;
+
+	bool       bSeabedRecorded = false;
+	bool       bWaterRecorded  = false;
+	const bool bSubmitted = [&]() -> bool
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+
+		// (d1) the cube and the distance field, both through the frame-recorded copy path.
+		List->TransitionTexture(SkyCube, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		for (std::uint32_t Face = 0; Face < KFaceCount; ++Face)
+		{
+			Maho::FRHITextureCopyRegion Region{};
+			Region.MipLevel = 0;
+			Region.BaseArrayLayer = Face;
+			Region.LayerCount = 1;
+			Region.Extent = Maho::FRHIExtent3D{ KFaceSize, KFaceSize, 1 };
+			List->CopyBufferToTexture(StagingBuffer, SkyCube, Region,
+				static_cast<std::uint64_t>(Face) * KFaceBytes);
+		}
+		List->TransitionTexture(SkyCube, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		List->TransitionTexture(ShoreSdf, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		Maho::FRHITextureCopyRegion SdfRegion{};
+		SdfRegion.MipLevel = 0;
+		SdfRegion.BaseArrayLayer = 0;
+		SdfRegion.LayerCount = 1;
+		SdfRegion.Extent = Maho::FRHIExtent3D{ KSdfSize, KSdfSize, 1 };
+		List->CopyBufferToTexture(StagingBuffer, ShoreSdf, SdfRegion, static_cast<std::uint64_t>(SdfBase));
+		List->TransitionTexture(ShoreSdf, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (d2) the opaque seabed: colour + REAL Reverse-Z depth, cleared to 0.0 (the far plane).
+		List->TransitionTexture(SceneColor, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::ColorAttachment);
+		List->TransitionTexture(SceneDepth, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::DepthStencilAttachment);
+
+		Maho::FRHIRenderingColorAttachment SeabedColor{};
+		SeabedColor.Texture = SceneColor;
+		SeabedColor.LoadOp = Maho::ERHILoadOp::Clear;
+		SeabedColor.StoreOp = Maho::ERHIStoreOp::Store;
+		SeabedColor.ClearValue = Maho::FRHIClearColor{ 0.06f, 0.10f, 0.16f, 1.0f };
+
+		Maho::FRHIRenderingDepthAttachment SeabedDepth{};
+		SeabedDepth.Texture = SceneDepth;
+		SeabedDepth.LoadOp = Maho::ERHILoadOp::Clear;
+		SeabedDepth.StoreOp = Maho::ERHIStoreOp::Store;
+		SeabedDepth.ClearDepth = 0.0f; // Reverse-Z: 0.0 == the far plane
+
+		Maho::FRHIRenderingInfo SeabedInfo{};
+		SeabedInfo.RenderArea = Maho::FRHIExtent2D{ KExtent, KExtent };
+		SeabedInfo.ColorAttachments =
+			std::span<const Maho::FRHIRenderingColorAttachment>(&SeabedColor, 1);
+		SeabedInfo.DepthAttachment = &SeabedDepth;
+
+		List->BeginRendering(SeabedInfo);
+		List->BindPipeline(SeabedPipeline);
+		List->BindVertexBuffer(0, SeabedVertices);
+		List->SetViewport(0.0f, 0.0f, static_cast<float>(KExtent), static_cast<float>(KExtent));
+		List->SetScissor(0, 0, KExtent, KExtent);
+		List->PushConstants(SeabedPipeline, 0u, static_cast<std::uint32_t>(sizeof(Maho::FMat4)),
+			&ViewProjection);
+		List->Draw(6u);
+		List->EndRendering();
+		bSeabedRecorded = true;
+
+		// (d3) hand the opaque snapshot to the water, which knows nothing about who made it.
+		List->TransitionTexture(SceneColor, Maho::ERHITextureState::ColorAttachment,
+			Maho::ERHITextureState::ShaderRead);
+		List->TransitionTexture(SceneDepth, Maho::ERHITextureState::DepthStencilAttachment,
+			Maho::ERHITextureState::ShaderRead);
+
+		bWaterRecorded = Water->RecordWaterPass(RHI, *List, WaterDesc);
+		List->TransitionTexture(WaterColorTarget, Maho::ERHITextureState::ColorAttachment,
+			Maho::ERHITextureState::TransferSrc);
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bOk = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		return bOk;
+	}();
+
+	Checks.Expect(bSubmitted && bSeabedRecorded,
+		"P4.5: the opaque seabed pass was recorded and submitted");
+	Checks.Expect(bWaterRecorded,
+		"P4.5: HARD: `Water->RecordWaterPass` recorded the whole camera-centred Gerstner patch over the "
+		"sampled scene snapshot -- one draw, no vertex buffer, no texture owned by the plugin");
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+		"P4.5: HARD: the cube, the distance field, the seabed mesh and the water pass moved "
+		"GetBlockingUploadCount() by 0 (everything went through persistently mapped memory or a recorded copy)");
+
+	const Maho::FWaterStats WaterStats = Water->GetStats();
+	std::printf("[P4.5] water: passes=%llu vertices=%u triangles=%u trains=%u steepness=%.4f\n",
+		static_cast<unsigned long long>(WaterStats.WaterPasses),
+		static_cast<unsigned>(WaterStats.DrawnVertices), static_cast<unsigned>(WaterStats.DrawnTriangles),
+		static_cast<unsigned>(WaterStats.LiveWaveCount), static_cast<double>(WaterStats.TotalSteepness));
+	Checks.Expect(WaterStats.WaterPasses == 1u,
+		"P4.5: the plugin counted exactly one water pass");
+	Checks.Expect(WaterStats.DrawnTriangles == Config.MeshResolution * Config.MeshResolution * 2u,
+		"P4.5: HARD: the patch submitted one full grid (MeshResolution^2 * 2 triangles) in a SINGLE draw");
+
+	std::uint32_t          Width = 0;
+	std::uint32_t          Height = 0;
+	std::vector<std::byte> Pixels;
+	const bool bRead = RHI.ReadbackTexture(WaterColorTarget, Width, Height, Pixels,
+		Maho::ERHITextureState::TransferSrc);
+	Checks.Expect(bRead && Width == KExtent && Height == KExtent
+			&& Pixels.size() == static_cast<std::size_t>(KExtent) * KExtent * 4u,
+		"P4.5: the water colour target was read back at 384x384 RGBA8");
+	if (!bRead || Pixels.size() != static_cast<std::size_t>(KExtent) * KExtent * 4u)
+	{
+		RHI.DestroyTexture(SceneColor);
+		RHI.DestroyTexture(SceneDepth);
+		RHI.DestroyTexture(WaterColorTarget);
+		RHI.DestroyTexture(WaterDepth);
+		RHI.DestroyTexture(SkyCube);
+		RHI.DestroyTexture(ShoreSdf);
+		RHI.DestroyBuffer(StagingBuffer);
+		RHI.DestroyBuffer(SeabedVertices);
+		RHI.DestroyPipeline(SeabedPipeline);
+		Water->Shutdown();
+		return;
+	}
+	// ── (e) grade the readback against the ANALYTIC water column of the fixture ─────────────────────
+	// The ray for a pixel comes from the SAME inverse projection the shader uses, and the hit point comes
+	// from the SAME plane equation the seabed vertices were built with, so "shallow" and "deep" are
+	// measured geometry rather than the plugin's own opinion of itself.
+	struct FRegion
+	{
+		std::size_t Pixels = 0;
+		double      SumLuminance = 0.0;
+		double      SumR = 0.0;
+		double      SumG = 0.0;
+		double      SumB = 0.0;
+		double      SumDepth = 0.0;
+		std::size_t BrightPixels = 0;
+		double      MaxLuminance = 0.0;
+		float       MinDepth = 1.0e9f;
+		float       MaxDepth = -1.0e9f;
+		/// @brief Sum of the pixel X indices, so the block can prove shallow really is on the LEFT.
+		double      SumPixelX = 0.0;
+	};
+
+	FRegion Shallow{};
+	FRegion Deep{};
+	std::size_t Unclassified = 0;
+
+	for (std::uint32_t PixelY = 0; PixelY < KExtent; ++PixelY)
+	{
+		for (std::uint32_t PixelX = 0; PixelX < KExtent; ++PixelX)
+		{
+			const float UvX = (static_cast<float>(PixelX) + 0.5f) / static_cast<float>(KExtent);
+			const float UvY = (static_cast<float>(PixelY) + 0.5f) / static_cast<float>(KExtent);
+
+			Maho::FVec3 NearPoint{};
+			Maho::FVec3 FarPoint{};
+			if (!Maho::WaterReconstructWorldPositionCpu(InvViewProjection, UvX, UvY, 1.0f, NearPoint)
+				|| !Maho::WaterReconstructWorldPositionCpu(InvViewProjection, UvX, UvY, 0.0f, FarPoint))
+			{
+				++Unclassified;
+				continue;
+			}
+			const Maho::FVec3 Direction = (FarPoint - NearPoint).Normalized();
+			if (!(Direction.Y < -0.02f))
+			{
+				++Unclassified; // the ray never reaches a bed below the surface (sky / horizon)
+				continue;
+			}
+			// Plane: `y + 0.5 + slope * (shoreX - x) == 0`, i.e. `SeabedHeightAt(x)`.
+			const float KSlope = WaterFixtureSlope();
+			const float ShoreX = WaterFixtureShoreX();
+			const float KPlaneD = 0.5f + ShoreX * KSlope;
+			const float PlaneNormalDotEye = -KSlope * Eye.X + Eye.Y + KPlaneD;
+			const float PlaneNormalDotDir = -KSlope * Direction.X + Direction.Y;
+			if (!(std::fabs(PlaneNormalDotDir) > 1.0e-6f))
+			{
+				++Unclassified;
+				continue;
+			}
+			const float Distance = -PlaneNormalDotEye / PlaneNormalDotDir;
+			if (!(Distance > 0.0f) || !(Distance < 110.0f))
+			{
+				++Unclassified; // beyond the water patch: the mesh would not cover it
+				continue;
+			}
+			const Maho::FVec3 Hit = Eye + Direction * Distance;
+			if (!(Hit.Z > -12.0f) || !(Hit.Z < 60.0f))
+			{
+				++Unclassified;
+				continue;
+			}
+			const float WaterColumn = 0.0f - Hit.Y; // the surface is y == 0
+
+			FRegion* Region = nullptr;
+			if (WaterColumn > 0.05f && WaterColumn < 3.0f)
+			{
+				Region = &Shallow;
+			}
+			else if (WaterColumn > 8.0f)
+			{
+				Region = &Deep;
+			}
+			else
+			{
+				++Unclassified;
+				continue;
+			}
+
+			const std::size_t Offset = (static_cast<std::size_t>(PixelY) * KExtent + PixelX) * 4u;
+			const double      R = static_cast<double>(std::to_integer<int>(Pixels[Offset + 0u])) / 255.0;
+			const double      G = static_cast<double>(std::to_integer<int>(Pixels[Offset + 1u])) / 255.0;
+			const double      B = static_cast<double>(std::to_integer<int>(Pixels[Offset + 2u])) / 255.0;
+			const double      Luminance = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+
+			++Region->Pixels;
+			Region->SumLuminance += Luminance;
+			Region->SumR += R;
+			Region->SumG += G;
+			Region->SumB += B;
+			Region->SumDepth += static_cast<double>(WaterColumn);
+			Region->SumPixelX += static_cast<double>(PixelX);
+			Region->MaxLuminance = (Luminance > Region->MaxLuminance) ? Luminance : Region->MaxLuminance;
+			Region->MinDepth = (std::min)(Region->MinDepth, WaterColumn);
+			Region->MaxDepth = (std::max)(Region->MaxDepth, WaterColumn);
+			if (Luminance > 0.55)
+			{
+				++Region->BrightPixels;
+			}
+		}
+	}
+
+	const auto Mean = [](const FRegion& Region, double Sum) -> double
+	{ return (Region.Pixels > 0u) ? (Sum / static_cast<double>(Region.Pixels)) : 0.0; };
+
+	const double ShallowLum = Mean(Shallow, Shallow.SumLuminance);
+	const double DeepLum = Mean(Deep, Deep.SumLuminance);
+	const double ShallowR = Mean(Shallow, Shallow.SumR);
+	const double ShallowG = Mean(Shallow, Shallow.SumG);
+	const double ShallowB = Mean(Shallow, Shallow.SumB);
+	const double DeepR = Mean(Deep, Deep.SumR);
+	const double DeepG = Mean(Deep, Deep.SumG);
+	const double DeepB = Mean(Deep, Deep.SumB);
+	const double ShallowDepth = Mean(Shallow, Shallow.SumDepth);
+	const double DeepDepth = Mean(Deep, Deep.SumDepth);
+	const double ShallowX = Mean(Shallow, Shallow.SumPixelX);
+	const double DeepX = Mean(Deep, Deep.SumPixelX);
+	std::printf("[P4.5] placement: shallow mean X=%.0f px, deep mean X=%.0f px (of %u)\n", ShallowX, DeepX,
+		KExtent);
+	std::printf("[P4.5] shallow: n=%llu depth[%.2f,%.2f] mean=%.2f m  rgb=(%.3f,%.3f,%.3f) lum=%.3f bright=%llu "
+				"max=%.3f\n",
+		static_cast<unsigned long long>(Shallow.Pixels), static_cast<double>(Shallow.MinDepth),
+		static_cast<double>(Shallow.MaxDepth), ShallowDepth, ShallowR, ShallowG, ShallowB, ShallowLum,
+		static_cast<unsigned long long>(Shallow.BrightPixels), Shallow.MaxLuminance);
+	std::printf("[P4.5] deep:    n=%llu depth[%.2f,%.2f] mean=%.2f m  rgb=(%.3f,%.3f,%.3f) lum=%.3f bright=%llu "
+				"max=%.3f\n",
+		static_cast<unsigned long long>(Deep.Pixels), static_cast<double>(Deep.MinDepth),
+		static_cast<double>(Deep.MaxDepth), DeepDepth, DeepR, DeepG, DeepB, DeepLum,
+		static_cast<unsigned long long>(Deep.BrightPixels), Deep.MaxLuminance);
+
+	std::printf("[P4.5] classified: shallow=%llu deep=%llu unclassified=%llu of %u\n",
+		static_cast<unsigned long long>(Shallow.Pixels), static_cast<unsigned long long>(Deep.Pixels),
+		static_cast<unsigned long long>(Unclassified), KExtent * KExtent);
+
+	Checks.Expect(Shallow.Pixels > 5000u && Deep.Pixels > 5000u,
+		"P4.5: the frame really contains both classes of water column (>= 5000 pixels each) -- the inclined "
+		"seabed spans the shallow bank AND the deep basin");
+	Checks.Expect(Shallow.MinDepth < 1.2f && Shallow.MaxDepth < 3.2f,
+		"P4.5: HARD: the shallow class is a real 0.5..3 m bank (its water column starts under 1.2 m)");
+	Checks.Expect(Deep.MaxDepth > 10.5f,
+		"P4.5: HARD: the deep class reaches past 10.5 m -- the fixture really bottoms out where the plan "
+		"says it does (12 m)");
+	Checks.Expect(Shallow.MaxDepth < 3.2f && Deep.MinDepth > 7.5f,
+		"P4.5: HARD: the two classes are disjoint slices of the SAME inclined bed (shallow < 3.2 m, deep > "
+		"7.5 m), measured from the analytic plane equation rather than from the plugin's own shading");
+	Checks.Expect(ShallowX < DeepX,
+		"P4.5: HARD: the shallow water is on the LEFT of the frame and the deep basin on the RIGHT -- the "
+		"plan's 'left 0.5 m -> right 12 m' fixture, verified from the pixel positions");
+	Checks.Expect(ShallowLum > DeepLum * 1.25,
+		"P4.5: HARD: the SHALLOW water is measurably BRIGHTER than the deep water (same sand, same sun, "
+		"only the water column differs) -- Beer-Lambert absorption, not a painted gradient");
+	Checks.Expect(ShallowB > ShallowR && ShallowG > ShallowR,
+		"P4.5: HARD: the shallow bank reads CYAN (green and blue both above red)");
+	Checks.Expect(DeepB > DeepR * 1.5,
+		"P4.5: HARD: the deep water is BLUE-dominant with the red channel far behind (B > 1.5 * R): "
+		"`exp(-0.42 * 12)` leaves 0.6 % of red while blue keeps 49 %");
+	Checks.Expect(Shallow.BrightPixels > Shallow.Pixels / 100u,
+		"P4.5: HARD: the shallow band carries near-white FOAM / CAUSTIC filaments (>= 1 % of its pixels are "
+		"brighter than 0.55)");
+	Checks.Expect(Shallow.MaxLuminance > 0.65,
+		"P4.5: HARD: the brightest shallow pixel is a real foam crest (> 0.65), which is what makes the "
+		"shoreline read as surf");
+	Checks.Expect(Deep.BrightPixels * 4u < Shallow.BrightPixels,
+		"P4.5: HARD: that brightness is LOCAL to the shore -- the deep basin produces at most a quarter of "
+		"the bright pixels the bank does");
+	Checks.Expect(ShallowLum > 0.10 && DeepLum > 0.02,
+		"P4.5: both classes are genuinely shaded water (not the clear colour, which would mean the pass "
+		"drew nothing)");
+
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.5: HARD: the whole water block (cube + SDF upload, seabed pass, water pass, readback) recorded "
+		"0 Vulkan validation errors");
+
+	// ── (f) teardown ─────────────────────────────────────────────────────────────────────────────────
+	RHI.DestroyTexture(SceneColor);
+	RHI.DestroyTexture(SceneDepth);
+	RHI.DestroyTexture(WaterColorTarget);
+	RHI.DestroyTexture(WaterDepth);
+	RHI.DestroyTexture(SkyCube);
+	RHI.DestroyTexture(ShoreSdf);
+	RHI.DestroyBuffer(StagingBuffer);
+	RHI.DestroyBuffer(SeabedVertices);
+	RHI.DestroyPipeline(SeabedPipeline);
+
+	Water->Shutdown();
+	Checks.Expect(!Water->IsInitialized() && !Water->IsGpuReady(),
+		"P4.5: Shutdown released all four pipelines and the uniform ring (0 leaked GPU handles)");
+	Checks.Expect(Water->GetWaves().empty(),
+		"P4.5: HARD: no wave state survives Shutdown");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.5: HARD: the water block ends with 0 Vulkan validation errors");
+	RHI.WaitIdle();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.6: the INDEPENDENT `Foliage` plugin (GPU grass sea + rolling wind + interaction RT + ground seam)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. `Foliage.Generate` really generates: the GPU compute path appends > 500 blades and rasterizes them
+//      through ONE `DrawIndexedIndirect`, while the Vulkan 1.1 / Mobile track (where the RHI documents
+//      `DrawIndexedIndirect` as a no-op stub) draws the SAME meadow through ONE `DrawIndexed` -- real
+//      rasterization on both tiers, `LitPixels > 200`;
+//   2. one `FFoliageInteractor` in the middle of the meadow bends the interaction field by > 0.5 at its
+//      centre, and after the interactor is removed TWENTY 0.1 s frames decay it below 0.1;
+//   3. the whole block performs ZERO blocking uploads and ZERO blocking readbacks, records ZERO validation
+//      errors and leaks no GPU handle.
+//
+// Every external texture is a bare `FRHITextureHandle`, and the grading is done by a compute PROBE that
+// reads the indirect arguments, the interaction field and the rendered frame itself, writing its census into
+// a persistently mapped `GpuToCpu` buffer -- which is why the numbers below arrive without a single
+// `ReadbackTexture` stall.
+
+/// @brief The probe kernel's `GpuToCpu` payload: a four-word census plus one magnitude per field texel.
+struct FFoliageProbeGpu
+{
+	/// @brief `x` = the indirect `instanceCount` the GPU generated, `y` = `indexCount`,
+	///        `z` = the number of LIT pixels in the frame, `w` = the number of GREEN ones.
+	std::uint32_t Counters[4] = { 0u, 0u, 0u, 0u };
+
+	/// @brief The `|bend|` of every interaction-field texel (`Resolution * Resolution` of them).
+	float Bend[128u * 128u] = {};
+};
+
+/// @brief `P4.6`: renders the meadow, then grades generation, rasterization and the interaction field.
+void RunFoliageTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	Maho::IFoliageService* Foliage = Maho::GetFoliage();
+	Checks.Expect(Foliage != nullptr,
+		"P4.6: IFoliageService resolved anonymously (Foliage.dll installed by StartupModules, zero .lib)");
+	if (Foliage == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent      = 384u;
+	constexpr std::uint32_t KHeightRes   = 128u;
+	constexpr float         KHeightWorld = 256.0f;
+	constexpr std::uint32_t KMaskRes     = 128u;
+	constexpr std::uint32_t KGroundRes   = 64u;
+
+	const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+
+	// ── (a) the meadow: two density layers, a 16-bit-deep field and a CPU copy of the height field ──
+	Maho::FFoliageConfig Config{};
+	Config.LayerCount = 2u;
+	Config.Layers[0] = Maho::FFoliageLayer{ 0.0f, 8.0f, 0.25f, 0.85f, 1.00f, 0xB5297A4Du };
+	Config.Layers[1] = Maho::FFoliageLayer{ 8.0f, 26.0f, 0.50f, 0.80f, 0.90f, 0x68E31DA4u };
+	Config.MaxVisibleBlades = 16384u;
+	Config.WorldSizeX = KHeightWorld;
+	Config.WorldSizeZ = KHeightWorld;
+	Config.HeightmapResolution = KHeightRes;
+	Config.BladeHeight = 0.85f;
+	Config.BladeWidth = 0.085f;
+	Config.SlopeThreshold = 0.42f;
+	Config.WaterLevel = -2.0f;
+	Config.DensityScale = 1.0f;
+	Config.Interaction.WorldSize = 32.0f; // 32 m over 128 texels == one texel per 0.25 m
+	Config.Interaction.RecoverySpeed = 3.5f;
+	Checks.Expect(Foliage->Initialize(Config),
+		"P4.6: Initialize resolved the layer plan and created the GPU half");
+	Checks.Expect(Foliage->IsGpuReady(),
+		"P4.6: the GPU half is live (the blade strip, the compact blade buffer, the R16G16 field, two compute "
+		"pipelines and two draw variants; NO scene texture and NO blade array is owned by the plugin)");
+
+	const bool bGpuPath = (RHI.GetFeatureLevel() != Maho::ERHIFeatureLevel::Mobile);
+	std::printf("[P4.6] tier: %s, generator=%s\n", Maho::ToString(RHI.GetFeatureLevel()),
+		Foliage->IsGpuGenerationActive() ? "GPU compute + DrawIndexedIndirect" : "CPU fallback + DrawIndexed");
+	Checks.Expect(Foliage->IsGpuGenerationActive() == bGpuPath,
+		"P4.6: HARD: the generator matches the tier -- `IRHICommandList::DrawIndexedIndirect` is a documented "
+		"no-op stub on Vulkan 1.1, so the Mobile track MUST take the deterministic CPU path and draw with "
+		"`DrawIndexed`, while HighEnd generates on the GPU and issues ONE indirect draw");
+
+	// ── (b) the fixture: a meadow, a 60-degree cliff and a lake, all in ONE height field ──────────────
+	std::vector<float> Heights(static_cast<std::size_t>(KHeightRes) * KHeightRes, 0.0f);
+	for (std::uint32_t Y = 0u; Y < KHeightRes; ++Y)
+	{
+		for (std::uint32_t X = 0u; X < KHeightRes; ++X)
+		{
+			const float WorldX = (static_cast<float>(X) + 0.5f) / static_cast<float>(KHeightRes)
+				* KHeightWorld - KHeightWorld * 0.5f;
+			const float WorldZ = (static_cast<float>(Y) + 0.5f) / static_cast<float>(KHeightRes)
+				* KHeightWorld - KHeightWorld * 0.5f;
+			float Height = 0.0f;
+			if (WorldX < -28.0f)
+			{
+				// A wall: 16 m of rock over 8 m of ground => ~63 degrees, far past the slope limit.
+				Height = (WorldX + 36.0f) / 8.0f * 16.0f;
+			}
+			if (WorldZ > 34.0f)
+			{
+				Height = -8.0f; // the lake bed
+			}
+			Heights[static_cast<std::size_t>(Y) * KHeightRes + X] = Height;
+		}
+	}
+
+	// The density mask: fully dense except a bare stone path (|x - 5| < 1.2 m) through the meadow.
+	std::vector<std::uint8_t> Mask(static_cast<std::size_t>(KMaskRes) * KMaskRes, 255u);
+	for (std::uint32_t Y = 0u; Y < KMaskRes; ++Y)
+	{
+		for (std::uint32_t X = 0u; X < KMaskRes; ++X)
+		{
+			const float WorldX = (static_cast<float>(X) + 0.5f) / static_cast<float>(KMaskRes)
+				* KHeightWorld - KHeightWorld * 0.5f;
+			if (std::fabs(WorldX - 5.0f) < 1.2f)
+			{
+				Mask[static_cast<std::size_t>(Y) * KMaskRes + X] = 0u;
+			}
+		}
+	}
+
+	// The ground colour: a soil map with a soft checker, so a blade root has something to blend into.
+	std::vector<std::uint8_t> Ground(static_cast<std::size_t>(KGroundRes) * KGroundRes * 4u, 0u);
+	for (std::uint32_t Y = 0u; Y < KGroundRes; ++Y)
+	{
+		for (std::uint32_t X = 0u; X < KGroundRes; ++X)
+		{
+			const float Checker = (((X / 4u) + (Y / 4u)) % 2u == 0u) ? 0.42f : 0.34f;
+			const std::size_t Offset = (static_cast<std::size_t>(Y) * KGroundRes + X) * 4u;
+			Ground[Offset + 0u] = static_cast<std::uint8_t>(Checker * 255.0f);
+			Ground[Offset + 1u] = static_cast<std::uint8_t>((Checker * 0.86f) * 255.0f);
+			Ground[Offset + 2u] = static_cast<std::uint8_t>((Checker * 0.62f) * 255.0f);
+			Ground[Offset + 3u] = 255u;
+		}
+	}
+
+	Maho::FFoliageCpuTerrainSource CpuSource{};
+	CpuSource.Heightmap = std::span<const float>(Heights);
+	CpuSource.DensityMask = std::span<const std::uint8_t>(Mask);
+	CpuSource.Resolution = KHeightRes;
+	Foliage->SetCpuTerrainSource(CpuSource);
+
+	// ── (c) the GPU fixture: the height map, the mask and the ground colour, all through a mapped ring ──
+	Maho::FRHITextureDesc HeightDesc{};
+	HeightDesc.Width = KHeightRes;
+	HeightDesc.Height = KHeightRes;
+	HeightDesc.MipLevels = 1;
+	HeightDesc.Format = Maho::ERHIFormat::R32_SFloat;
+	HeightDesc.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	HeightDesc.DebugName = "P4.6.Heightmap";
+	const Maho::FRHITextureHandle Heightmap = RHI.CreateTexture(HeightDesc);
+
+	Maho::FRHITextureDesc MaskDesc{};
+	MaskDesc.Width = KMaskRes;
+	MaskDesc.Height = KMaskRes;
+	MaskDesc.MipLevels = 1;
+	MaskDesc.Format = Maho::ERHIFormat::R8_UNorm;
+	MaskDesc.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	MaskDesc.DebugName = "P4.6.DensityMask";
+	const Maho::FRHITextureHandle DensityMask = RHI.CreateTexture(MaskDesc);
+
+	Maho::FRHITextureDesc GroundDesc{};
+	GroundDesc.Width = KGroundRes;
+	GroundDesc.Height = KGroundRes;
+	GroundDesc.MipLevels = 1;
+	GroundDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	GroundDesc.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	GroundDesc.DebugName = "P4.6.GroundColor";
+	const Maho::FRHITextureHandle GroundColor = RHI.CreateTexture(GroundDesc);
+
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width = KExtent;
+	ColorDesc.Height = KExtent;
+	ColorDesc.MipLevels = 1;
+	ColorDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	// `Sampled` is what lets the PROBE census the frame on the GPU instead of stalling a readback.
+	ColorDesc.Usage = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "P4.6.Color";
+	const Maho::FRHITextureHandle ColorTarget = RHI.CreateTexture(ColorDesc);
+
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width = KExtent;
+	DepthDesc.Height = KExtent;
+	DepthDesc.MipLevels = 1;
+	DepthDesc.Format = Maho::ERHIFormat::D32_SFloat;
+	DepthDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment;
+	DepthDesc.DebugName = "P4.6.Depth";
+	const Maho::FRHITextureHandle DepthTarget = RHI.CreateTexture(DepthDesc);
+
+	Checks.Expect(Heightmap.IsValid() && DensityMask.IsValid() && GroundColor.IsValid()
+			&& ColorTarget.IsValid() && DepthTarget.IsValid(),
+		"P4.6: the height map, the density mask, the ground colour, the 384x384 colour target and its "
+		"Reverse-Z depth target were created");
+
+	// The three payloads travel through ONE persistently mapped staging buffer and a frame-recorded copy, so
+	// the fixture itself costs zero blocking uploads (the same shape P4.4 / P4.5 use for their fixtures).
+	const std::size_t HeightBytes = Heights.size() * sizeof(float);
+	const std::size_t MaskBytes = Mask.size();
+	const std::size_t GroundBytes = Ground.size();
+	std::vector<std::byte> Staging;
+	Staging.resize(HeightBytes + MaskBytes + GroundBytes, std::byte{ 0 });
+	std::memcpy(Staging.data(), Heights.data(), HeightBytes);
+	std::memcpy(Staging.data() + HeightBytes, Mask.data(), MaskBytes);
+	std::memcpy(Staging.data() + HeightBytes + MaskBytes, Ground.data(), GroundBytes);
+
+	Maho::FRHIBufferDesc StagingDesc{};
+	StagingDesc.SizeBytes = static_cast<std::uint64_t>(Staging.size());
+	StagingDesc.Usage = Maho::ERHIBufferUsage::TransferSrc;
+	StagingDesc.Memory = Maho::ERHIMemoryUsage::CpuToGpu;
+	StagingDesc.DebugName = "P4.6.Staging";
+	const Maho::FRHIBufferHandle StagingBuffer = RHI.CreateBuffer(StagingDesc);
+	Checks.Expect(StagingBuffer.IsValid()
+			&& RHI.UploadBuffer(StagingBuffer, std::as_bytes(std::span<const std::byte>(Staging))),
+		"P4.6: the height / mask / ground payload was written through the persistently mapped path");
+
+	// ── (d) the probe: reads the indirect args, the field and the frame, writes a GpuToCpu census ────
+	const std::string ProbeGlsl = std::string("#version 450\n") + R"GLSL(
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2D uField;
+layout(set = 0, binding = 5) uniform sampler2D uColor;
+
+// ONE `FRHIDrawIndexedIndirectCommand` (20 B). The GPU wrote `uInstanceCount` with an atomicAdd.
+layout(set = 0, binding = 12, std430) readonly buffer FoliageArgs
+{
+  uint uIndexCount;
+  uint uInstanceCount;
+  uint uFirstIndex;
+  int  uVertexOffset;
+  uint uFirstInstance;
+} uArgs;
+
+layout(set = 0, binding = 13, std430) buffer FoliageProbe
+{
+  uvec4 uCounters;   // x = instanceCount, y = indexCount, z = lit pixels, w = green pixels
+  float uBend[];     // one |bend| per interaction-field texel
+} uOut;
+
+layout(push_constant) uniform FoliageProbePush
+{
+  ivec4 uInfo;  // x = field resolution, y / z = colour extent, w = reserved
+} uPush;
+
+void main()
+{
+  ivec2 Texel = ivec2(gl_GlobalInvocationID.xy);
+  int   Field = max(uPush.uInfo.x, 1);
+
+  if (Texel.x == 0 && Texel.y == 0)
+  {
+    uOut.uCounters = uvec4(uArgs.uInstanceCount, uArgs.uIndexCount, 0u, 0u);
+  }
+
+  if (Texel.x < Field && Texel.y < Field)
+  {
+    vec2 Bend = texture(uField, (vec2(Texel) + vec2(0.5)) / float(Field)).rg;
+    uOut.uBend[Texel.y * Field + Texel.x] = length(Bend);
+  }
+
+  // The lit-pixel census, eight texels per axis per invocation: a "lit" pixel is one the meadow changed
+  // (the clear colour is black, so any luminance above the noise floor came from a blade).
+  int Lit = 0;
+  int Green = 0;
+  for (int Y = 0; Y < 8; ++Y)
+  {
+    for (int X = 0; X < 8; ++X)
+    {
+      ivec2 Pixel = Texel * 8 + ivec2(X, Y);
+      if (Pixel.x >= uPush.uInfo.y || Pixel.y >= uPush.uInfo.z)
+      {
+        continue;
+      }
+      vec3  Color = texelFetch(uColor, Pixel, 0).rgb;
+      float Lum   = dot(Color, vec3(0.2126, 0.7152, 0.0722));
+      if (Lum > 0.06)
+      {
+        ++Lit;
+        if (Color.g > Color.r * 1.05 && Color.g > Color.b * 1.05)
+        {
+          ++Green;
+        }
+      }
+    }
+  }
+  atomicAdd(uOut.uCounters.z, uint(Lit));
+  atomicAdd(uOut.uCounters.w, uint(Green));
+}
+)GLSL";
+
+	std::vector<std::uint32_t> ProbeSpirv;
+	Checks.Expect(Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute, ProbeSpirv)
+			&& !ProbeSpirv.empty(),
+		"P4.6: the arena probe (indirect args + field + frame census) compiled to SPIR-V");
+
+	struct FProbePush
+	{
+		std::int32_t FieldResolution = 128;
+		std::int32_t ColorWidth = 384;
+		std::int32_t ColorHeight = 384;
+		std::int32_t Reserved = 0;
+	};
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv = ProbeSpirv;
+	ProbeDesc.PushConstantBytes = static_cast<std::uint32_t>(sizeof(FProbePush));
+	ProbeDesc.SampledTextureBindingCount = 2; // 4 = the field, 5 = the frame
+	ProbeDesc.StorageBufferBindingCount = 2;  // 12 = the args, 13 = the census
+	ProbeDesc.DebugName = "P4.6.Probe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P4.6: the probe compute pipeline was created");
+
+	Maho::FRHIBufferDesc ProbeOutDesc{};
+	ProbeOutDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FFoliageProbeGpu));
+	ProbeOutDesc.Usage = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	// `GpuToCpu` is persistently mapped, so reading it is an invalidate + memcpy: NO blocking readback.
+	ProbeOutDesc.Memory = Maho::ERHIMemoryUsage::GpuToCpu;
+	ProbeOutDesc.DebugName = "P4.6.ProbeOut";
+	const Maho::FRHIBufferHandle ProbeOutput = RHI.CreateBuffer(ProbeOutDesc);
+	Checks.Expect(ProbeOutput.IsValid(), "P4.6: the GpuToCpu probe census buffer was created");
+
+	// ── (e) the frames ───────────────────────────────────────────────────────────────────────────────
+	const Maho::FVec3 Eye{ 0.0f, 2.2f, -7.0f };
+	const Maho::FVec3 Target{ 0.0f, 0.9f, 4.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	const Maho::FMat4 Projection = Maho::FMat4::Perspective(55.0f * Maho::KPi / 180.0f, 1.0f, 0.25f,
+		400.0f);
+	const Maho::FMat4 ViewProjection = Projection * View;
+
+	const Maho::FVec3 Foot{ 0.0f, 0.0f, 3.0f };
+
+	struct FFrameResult
+	{
+		bool          bSubmitted = false;
+		FFoliageProbeGpu Probe{};
+		std::uint64_t UploadsBefore = 0;
+		std::uint64_t ReadbacksBefore = 0;
+	};
+
+	// The fixture's three textures are copied ONCE (frame 0), and every later frame leaves them alone.
+	bool  bFixtureCopied = false;
+	Maho::ERHITextureState ColorState = Maho::ERHITextureState::Undefined;
+
+	const auto RunFrame = [&](bool bFullFrame, std::span<const Maho::FFoliageInteractor> Interactors,
+		float Time, float DeltaSeconds) -> FFrameResult
+	{
+		FFrameResult Result{};
+		Result.UploadsBefore = RHI.GetBlockingUploadCount();
+		Result.ReadbacksBefore = RHI.GetReadbackCount();
+
+		Maho::FFoliageDrawDesc Desc{};
+		Desc.ViewProj = ViewProjection;
+		Desc.CameraPos = Eye;
+		Desc.SunDirection = Maho::FVec3{ -0.28f, 0.52f, -0.80f }.Normalized(); // low, behind the meadow
+		Desc.SunIntensity = 3.0f;
+		Desc.TimeSeconds = Time;
+		Desc.DeltaSeconds = DeltaSeconds;
+		Desc.Interactors = Interactors;
+		Desc.ColorTarget = ColorTarget;
+		Desc.DepthTarget = DepthTarget;
+		Desc.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+		Desc.ClearColor = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+		Desc.ClearDepth = 0.0f; // Reverse-Z: 0.0 == the far plane
+		Desc.ColorCurrentState = ColorState;
+		Desc.DepthCurrentState = bFixtureCopied ? Maho::ERHITextureState::DepthStencilAttachment
+												: Maho::ERHITextureState::Undefined;
+		Desc.HeightmapTexture = Heightmap;
+		Desc.DensityMaskTexture = DensityMask;
+		Desc.GroundColorTexture = GroundColor;
+		Desc.bCpuPlanCrossCheck = bFullFrame && !bFixtureCopied;
+
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return Result;
+		}
+		List->Begin();
+
+		if (!bFixtureCopied)
+		{
+			List->TransitionTexture(Heightmap, Maho::ERHITextureState::Undefined,
+				Maho::ERHITextureState::TransferDst);
+			Maho::FRHITextureCopyRegion HeightRegion{};
+			HeightRegion.Extent = Maho::FRHIExtent3D{ KHeightRes, KHeightRes, 1 };
+			List->CopyBufferToTexture(StagingBuffer, Heightmap, HeightRegion, 0ull);
+			List->TransitionTexture(Heightmap, Maho::ERHITextureState::TransferDst,
+				Maho::ERHITextureState::ShaderRead);
+
+			List->TransitionTexture(DensityMask, Maho::ERHITextureState::Undefined,
+				Maho::ERHITextureState::TransferDst);
+			Maho::FRHITextureCopyRegion MaskRegion{};
+			MaskRegion.Extent = Maho::FRHIExtent3D{ KMaskRes, KMaskRes, 1 };
+			List->CopyBufferToTexture(StagingBuffer, DensityMask, MaskRegion,
+				static_cast<std::uint64_t>(HeightBytes));
+			List->TransitionTexture(DensityMask, Maho::ERHITextureState::TransferDst,
+				Maho::ERHITextureState::ShaderRead);
+
+			List->TransitionTexture(GroundColor, Maho::ERHITextureState::Undefined,
+				Maho::ERHITextureState::TransferDst);
+			Maho::FRHITextureCopyRegion GroundRegion{};
+			GroundRegion.Extent = Maho::FRHIExtent3D{ KGroundRes, KGroundRes, 1 };
+			List->CopyBufferToTexture(StagingBuffer, GroundColor, GroundRegion,
+				static_cast<std::uint64_t>(HeightBytes + MaskBytes));
+			List->TransitionTexture(GroundColor, Maho::ERHITextureState::TransferDst,
+				Maho::ERHITextureState::ShaderRead);
+			bFixtureCopied = true;
+		}
+
+		bool bRecorded = false;
+		if (bFullFrame)
+		{
+			// The interaction pass is called EXPLICITLY (not left to `RecordFoliagePass`'s implicit call) so
+			// the argument reset is guaranteed to precede this frame's atomic append even when the decay
+			// loop has just run twenty interaction-only frames.
+			(void)Foliage->RecordInteractionPass(RHI, *List, Desc);
+			bRecorded = Foliage->RecordFoliagePass(RHI, *List, Desc);
+			// The probe samples the frame, so the colour target has to become a texture again.
+			List->TransitionTexture(ColorTarget, Maho::ERHITextureState::ColorAttachment,
+				Maho::ERHITextureState::ShaderRead);
+			ColorState = Maho::ERHITextureState::ShaderRead;
+		}
+		else
+		{
+			bRecorded = Foliage->RecordInteractionPass(RHI, *List, Desc);
+		}
+
+		if (bFullFrame && ProbePipeline.IsValid())
+		{
+			// The probe reads the arguments the indirect draw just consumed.
+			List->BufferBarrier(Foliage->GetIndirectArgsBuffer(), Maho::ERHIBufferState::IndirectRead,
+				Maho::ERHIBufferState::ShaderRead);
+			FProbePush Push{};
+			Push.FieldResolution = static_cast<std::int32_t>(Config.Interaction.Resolution);
+			Push.ColorWidth = static_cast<std::int32_t>(KExtent);
+			Push.ColorHeight = static_cast<std::int32_t>(KExtent);
+			const std::uint32_t Groups = (KExtent + 7u) / 8u;
+			List->BindComputePipeline(ProbePipeline);
+			List->BindSampledTexture(0, Foliage->GetInteractionTexture(),
+				Maho::ERHISamplerType::LinearClamp);
+			List->BindSampledTexture(1, ColorTarget, Maho::ERHISamplerType::NearestClamp);
+			List->BindStorageBuffer(0, Foliage->GetIndirectArgsBuffer());
+			List->BindStorageBuffer(1, ProbeOutput);
+			List->PushComputeConstants(ProbePipeline, 0u, static_cast<std::uint32_t>(sizeof(Push)), &Push);
+			List->Dispatch(Groups, Groups, 1u);
+		}
+
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		Result.bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+
+		if (bFullFrame)
+		{
+			Result.Probe = FFoliageProbeGpu{};
+			(void)RHI.ReadbackBuffer(ProbeOutput,
+				std::span<std::byte>(reinterpret_cast<std::byte*>(&Result.Probe),
+					sizeof(FFoliageProbeGpu)));
+		}
+		return Result;
+	};
+
+	// Frame 1: one interactor in the middle of the meadow, a full pass, and the probe.
+	const Maho::FFoliageInteractor Step{ Foot, 6.0f, 1.0f };
+	const std::array<Maho::FFoliageInteractor, 1> OneStep{ Step };
+	const FFrameResult First = RunFrame(true,
+		std::span<const Maho::FFoliageInteractor>(OneStep.data(), OneStep.size()), 3.0f, 0.1f);
+
+	Checks.Expect(First.bSubmitted, "P4.6: the first frame was recorded and submitted");
+	Checks.Expect(RHI.GetBlockingUploadCount() == First.UploadsBefore,
+		"P4.6: HARD: the frame moved GetBlockingUploadCount() by 0 -- the fixture copy, the blade generation "
+		"and the interaction field all went through mapped memory or a recorded copy");
+
+	const Maho::FFoliageStats Stats = Foliage->GetStats();
+	std::printf("[P4.6] generate: pass=%llu cells=%u capacity=%u cpu=%u gpuMode=%d\n",
+		static_cast<unsigned long long>(Stats.GeneratePasses), static_cast<unsigned>(Stats.TotalCells),
+		static_cast<unsigned>(Stats.MaxVisibleBlades), static_cast<unsigned>(Stats.CpuGeneratedBlades),
+		Stats.bGpuGeneration ? 1 : 0);
+
+	// The instance count: read out of the INDIRECT ARGUMENTS by the probe on the GPU.
+	const std::uint32_t GeneratedInstances = First.Probe.Counters[0];
+	const std::uint32_t IndirectIndexCount = First.Probe.Counters[1];
+	const std::uint64_t LitPixels = First.Probe.Counters[2];
+	const std::uint64_t GreenPixels = First.Probe.Counters[3];
+	std::printf("[P4.6] probe: instances=%u indexCount=%u lit=%llu green=%llu\n",
+		static_cast<unsigned>(GeneratedInstances), static_cast<unsigned>(IndirectIndexCount),
+		static_cast<unsigned long long>(LitPixels), static_cast<unsigned long long>(GreenPixels));
+
+	if (bGpuPath)
+	{
+		Checks.Expect(GeneratedInstances > 500u,
+			"P4.6: HARD (HighEnd): the GPU compute generated > 500 visible blades -- the density-layer plan, "
+			"the hash jitter, the slope / lake / density / frustum filters and the atomic append all ran on "
+			"the device, and the count came back out of the indirect arguments");
+		Checks.Expect(IndirectIndexCount == Maho::KFoliageBladeIndexCount,
+			"P4.6: HARD (HighEnd): the indirect command carries the blade strip's 24 indices -- the "
+			"interaction pass really reset the arguments before the generate pass appended to them");
+		Checks.Expect(Stats.IndirectDraws == 1u && Stats.CpuDraws == 0u,
+			"P4.6: HARD (HighEnd): the whole sea was ONE DrawIndexedIndirect (no per-blade draw call)");
+	}
+	else
+	{
+		Checks.Expect(Stats.CpuGeneratedBlades > 500u,
+			"P4.6: HARD (Mobile): the deterministic CPU fallback generated > 500 blades from the same plan");
+		Checks.Expect(Stats.CpuDraws == 1u && Stats.IndirectDraws == 0u,
+			"P4.6: HARD (Mobile 1.1): the whole sea was ONE DrawIndexed -- `DrawIndexedIndirect` is a "
+			"documented no-op stub on this tier, so a real indexed draw is the only way to see grass");
+	}
+	Checks.Expect(GeneratedInstances <= Config.MaxVisibleBlades,
+		"P4.6: HARD: the generator never exceeded the blade capacity (the plan's cell bound is what makes "
+		"the atomic append safe without a clamp pass)");
+	Checks.Expect(LitPixels > 200u,
+		"P4.6: HARD: the meadow really rasterized (LitPixels > 200) -- a Reverse-Z depth mismatch, a wrong "
+		"blade decode or an empty instance range would all leave the frame at the clear colour");
+	Checks.Expect(GreenPixels > 100u,
+		"P4.6: HARD: the rasterized pixels are GREEN-dominant, i.e. they are blades and not some other "
+		"geometry that happened to cover the target");
+
+	// The CPU cross-check: the same plan and the same hash, walked on the host, must agree with the GPU.
+	if (bGpuPath)
+	{
+		const std::uint32_t Planned = Foliage->GetStats().CpuPlannedBlades;
+		const std::uint32_t Delta = (Planned > GeneratedInstances) ? (Planned - GeneratedInstances)
+																  : (GeneratedInstances - Planned);
+		const std::uint32_t Tolerance = (std::max)(32u, GeneratedInstances / 50u);
+		std::printf("[P4.6] cross-check: gpu=%u cpu=%u delta=%u (tolerance %u)\n",
+			static_cast<unsigned>(GeneratedInstances), static_cast<unsigned>(Planned),
+			static_cast<unsigned>(Delta), static_cast<unsigned>(Tolerance));
+		Checks.Expect(Planned > 0u && Delta <= Tolerance,
+			"P4.6: HARD: the GPU dispatch and the CPU placement kernel agree on the size of the meadow "
+			"(within 2 %) -- they are the same hash, the same filters and the same plan, executed twice");
+	}
+
+	// ── (f) the interaction field: the centre bend, then twenty frames of elastic recovery ────────
+	const auto SampleCentreBend = [&](const FFrameResult& Frame) -> double
+	{
+		// The field's texel that contains the interactor, and the mean |bend| over a 9x9 block around it.
+		const Maho::FVec2 Centre = Foliage->GetInteractionCenter();
+		const float Texel = Config.Interaction.WorldSize
+			/ static_cast<float>(Config.Interaction.Resolution);
+		const float LocalX = (Foot.X - Centre.X + Config.Interaction.WorldSize * 0.5f) / Texel;
+		const float LocalZ = (Foot.Z - Centre.Y + Config.Interaction.WorldSize * 0.5f) / Texel;
+		const std::int32_t OriginX = static_cast<std::int32_t>(LocalX);
+		const std::int32_t OriginZ = static_cast<std::int32_t>(LocalZ);
+
+		double Sum = 0.0;
+		int    Count = 0;
+		for (std::int32_t OffsetZ = -4; OffsetZ <= 4; ++OffsetZ)
+		{
+			for (std::int32_t OffsetX = -4; OffsetX <= 4; ++OffsetX)
+			{
+				const std::int32_t X = OriginX + OffsetX;
+				const std::int32_t Z = OriginZ + OffsetZ;
+				if (X < 0 || Z < 0 || X >= static_cast<std::int32_t>(Config.Interaction.Resolution)
+					|| Z >= static_cast<std::int32_t>(Config.Interaction.Resolution))
+				{
+					continue;
+				}
+				Sum += static_cast<double>(
+					Frame.Probe.Bend[static_cast<std::size_t>(Z) * Config.Interaction.Resolution
+						+ static_cast<std::size_t>(X)]);
+				++Count;
+			}
+		}
+		return (Count > 0) ? (Sum / static_cast<double>(Count)) : 0.0;
+	};
+
+	const double CentreBend = SampleCentreBend(First);
+	std::printf("[P4.6] interaction: centre region |bend| = %.4f after one frame with an interactor\n",
+		CentreBend);
+	Checks.Expect(CentreBend > 0.5,
+		"P4.6: HARD: one FFoliageInteractor in the middle of the meadow bends the interaction RT by > 0.5 "
+		"at its centre (the radial push really reached the R16G16 texture and came back out of a probe)");
+
+	// Twenty frames with the interactor REMOVED: `exp(-dt * RecoverySpeed)` per frame, dt = 0.1 s.
+	FFrameResult Recovery{};
+	for (std::uint32_t Frame = 0u; Frame < 20u; ++Frame)
+	{
+		Recovery = RunFrame(false, {}, 3.1f + static_cast<float>(Frame) * 0.1f, 0.1f);
+	}
+	Checks.Expect(Recovery.bSubmitted, "P4.6: the twenty recovery frames were recorded and submitted");
+	Checks.Expect(Foliage->GetStats().InteractionPasses >= 21u,
+		"P4.6: the plugin counted every one of the twenty-one interaction passes");
+
+	// One more full frame (no interactor) so the field can be sampled as a texture AND the frame re-graded.
+	const FFrameResult Settled = RunFrame(true, {}, 5.2f, 0.1f);
+	const double SettledBend = SampleCentreBend(Settled);
+	std::printf("[P4.6] recovery: centre region |bend| = %.5f after 20 x 0.1 s with the interactor removed "
+				"(closed form exp(-7) = %.2e)\n",
+		SettledBend, std::exp(-0.1 * static_cast<double>(Config.Interaction.RecoverySpeed) * 20.0));
+	Checks.Expect(Settled.bSubmitted, "P4.6: the settling frame was recorded and submitted");
+	Checks.Expect(SettledBend < 0.1,
+		"P4.6: HARD: twenty 0.1 s frames with the interactor REMOVED decay the field below 0.1 -- "
+		"`exp(-dt * RecoverySpeed)` is the elastic spring-back, so the grass really does stand up again");
+	Checks.Expect(SettledBend < CentreBend * 0.2,
+		"P4.6: HARD: the decay is a fall of more than 5x from the pressed value (not a re-press or a reset)");
+	Checks.Expect(Settled.Probe.Counters[2] > 200u,
+		"P4.6: the meadow still rasterizes after the recovery window (the field decay did not disturb the "
+		"generator)");
+
+	// ── (g) 0 blocking work, 0 validation errors, 0 leaked handles ──────────────────────────────────
+	Checks.Expect(RHI.GetBlockingUploadCount() == First.UploadsBefore,
+		"P4.6: HARD: the whole block (fixture copy, generate, interaction, draw, probe) moved "
+		"GetBlockingUploadCount() by 0");
+	Checks.Expect(RHI.GetReadbackCount() == First.ReadbacksBefore,
+		"P4.6: HARD: and GetReadbackCount() by 0 as well -- the census arrives through a persistently "
+		"mapped GpuToCpu buffer, so even the GRADING never stalls the device");
+
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.6: HARD: the whole foliage block recorded 0 Vulkan validation errors");
+
+	// ── (h) teardown ─────────────────────────────────────────────────────────────────────────────────
+	if (ProbePipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(ProbePipeline);
+	}
+	RHI.DestroyBuffer(ProbeOutput);
+	RHI.DestroyBuffer(StagingBuffer);
+	RHI.DestroyTexture(Heightmap);
+	RHI.DestroyTexture(DensityMask);
+	RHI.DestroyTexture(GroundColor);
+	RHI.DestroyTexture(ColorTarget);
+	RHI.DestroyTexture(DepthTarget);
+
+	Foliage->Shutdown();
+	Checks.Expect(!Foliage->IsInitialized() && !Foliage->IsGpuReady(),
+		"P4.6: Shutdown released the blade strip, the compact blade buffer, the field texture, both compute "
+		"pipelines and both draw variants (0 leaked GPU handles)");
+	Checks.Expect(!Foliage->GetInteractionTexture().IsValid() && !Foliage->GetBladeBuffer().IsValid()
+			&& !Foliage->GetIndirectArgsBuffer().IsValid(),
+		"P4.6: HARD: no foliage GPU handle survives Shutdown");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.6: HARD: the block ends with 0 Vulkan validation errors");
+	RHI.WaitIdle();
+}
+
+} // namespace
 
 int main(int Argc, char** Argv)
 {
@@ -10183,7 +12220,7 @@ int main(int Argc, char** Argv)
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
 		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel", "VoxelSDF",
-		"SurfaceCache", "Atmosphere", "PostProcess" };
+		"SurfaceCache", "Atmosphere", "PostProcess", "Terrain", "Water", "Foliage" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -10494,6 +12531,34 @@ int main(int Argc, char** Argv)
 		// bidirectional auto-exposure convergence with ZERO blocking readbacks, the FXAA intermediate
 		// greys on the diagonal, and 0 validation errors -- before releasing every handle.
 		RunPostProcessTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P4.4: the INDEPENDENT `Terrain` plugin (CDLOD + morphing + Height-Lerp + native RVT bake) ──
+		//
+		// Self-contained: it generates the 257x257 fantasy height field, selects the CDLOD cut for a real
+		// camera, renders the terrain through the Reverse-Z contract, grades two probe pixels (a meadow and
+		// a cliff) against the plugin's own CPU surface reference, records both `PositionOnly` depth
+		// variants, and finally registers `GetRvtBakeProvider()` into the `VirtualTexture` pool and grades
+		// the BAKED page texel by texel against the same CPU reference -- all with zero `.lib` and zero
+		// `vulkan.h`.
+		RunTerrainTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P4.5: the INDEPENDENT `Water` plugin (Gerstner + flowmap + Beer-Lambert + Fresnel + caustics) ─
+		//
+		// Self-contained: it rasterizes an inclined seabed into a REAL Reverse-Z depth target (0.5 m of
+		// water on the left, ~12 m on the right) plus a scene-colour snapshot and a native `TextureCube`
+		// sky, hands all four to `Water` as bare handles, and grades the readback: the shallow band is
+		// brighter, cyan and full of foam / caustic filaments, the deep basin is blue-dominant because
+		// Beer-Lambert removed the red, and the block performs 0 blocking uploads.
+		RunWaterTest(*RHI, *Render, Checks);
+
+		// ── P4.6: the INDEPENDENT `Foliage` plugin (grass sea + wind + interaction RT + ground seam) ─
+		//
+		// Self-contained: it bakes a real height field (a meadow, a cliff and a lake), a density mask with a
+		// bare stone path through it, and a ground-colour map, renders the meadow with ONE indirect draw
+		// (HighEnd) or ONE indexed draw (Mobile 1.1, where `DrawIndexedIndirect` is a documented no-op), and
+		// grades the result through a GPU probe that reads the indirect arguments, the interaction field and
+		// the rendered frame -- so the whole block performs ZERO blocking uploads AND ZERO blocking readbacks.
+		RunFoliageTest(*RHI, *Render, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{

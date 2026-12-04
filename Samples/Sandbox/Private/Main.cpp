@@ -34,6 +34,25 @@
 // M1-B: the INDEPENDENT HDR post-processing plugin (Bloom + histogram auto exposure + tone maps +
 // grading + FXAA). Same contract: header-only include path, resolved through `Maho::GetPostProcess()`.
 #include <PostProcess/IPostProcess.h>
+// M2-A: the INDEPENDENT terrain plugin (CDLOD quadtree + continuous vertex morphing + eight-layer
+// Height-Lerp + steep-slope triplanar + the native RVT bake provider). Header-only include path --
+// `Terrain.dll` is installed by the anonymous module manager and resolved through `Maho::GetTerrain()`,
+// never linked. `VirtualTexture.Interfaces` arrives transitively and stays INCLUDE PATHS ONLY.
+#include <Terrain/ITerrain.h>
+// M2-B: the INDEPENDENT water plugin (multiple Gerstner trains + Vlachos dual-phase flowmap + Beer-Lambert
+// depth absorption + depth-gated refraction + two-source shoreline foam + Schlick/TextureCube reflection +
+// GGX sun lobe + Voronoi seabed caustics). Header-only include path -- `Water.dll` is installed by the
+// anonymous module manager and resolved through `Maho::GetWater()`, never linked. Every external texture it
+// consumes in a pass is a bare `FRHITextureHandle`, so no sibling plugin is named here either.
+#include <Water/IWater.h>
+// M2-C: the INDEPENDENT foliage plugin (GPU compute grass-sea generation + one `DrawIndexedIndirect` with a
+// deterministic CPU fallback on Vulkan 1.1 + a multi-frequency rolling wind + a 128x128 `R16G16_SFloat`
+// interaction bend field with elastic recovery + a ground-colour seam + a back-lit subsurface term).
+// Header-only include path -- `Foliage.dll` is installed by the anonymous module manager and resolved
+// through `Maho::GetFoliage()`, never linked. Every external texture it consumes in a pass (the height map,
+// the density mask, the optional ground colour) is a bare `FRHITextureHandle`, so no sibling plugin is
+// named here either.
+#include <Foliage/IFoliage.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -14115,6 +14134,2105 @@ void TestPostProcessPlugin()
 		"PostProcess: UninstallAll unloaded PostProcess.dll and withdrew the IPostProcessService");
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M2-A: the INDEPENDENT `Terrain` plugin (CDLOD + continuous vertex morphing + Height-Lerp + triplanar)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// This block installs `Terrain.dll` ALONE -- no `Platform`, no `RHI`, no `Render`, no `VirtualTexture` --
+// and grades the whole CPU contract the GPU half is a thin recording layer over:
+//   1. the deterministic height field (generate twice, compare bit for bit) and the 257x257x8 splat map;
+//   2. `SampleHeightAndNormal`'s mapping (a texel CENTRE must return that texel's stored height) and the
+//      central-difference normal;
+//   3. the CDLOD cut: multi-level, near-finer / far-coarser, the `distance >= split radius` invariant that
+//      makes the hand-over crack-free, and a camera facing away culling everything;
+//   4. the CONTINUOUS MORPH: at `t == 1` a fine patch's vertex lands exactly on its parent's lattice point
+//      (and therefore at the same world position and the same height), while at `t == 0` it does not --
+//      the differential is what proves the morph is real rather than a constant;
+//   5. the Height-Lerp's SHARPNESS against a plain linear blend (the winner is amplified, a layer below
+//      `max - BlendDepth` contributes EXACTLY zero) and the triplanar weights' normalisation;
+//   6. the CPU surface reference: flat ground is grass-dominant with no triplanar, a cliff is rock-dominant
+//      with a triplanar blend that follows the dominant normal axis.
+void TestTerrainPlugin()
+{
+	// The GPU-facing records are frozen ABI: a wrong size silently misreads a shader field.
+	static_assert(sizeof(Maho::FTerrainPatchInstance) == 64,
+		"a CDLOD patch record is exactly 64 bytes (one push-constant block)");
+	static_assert(sizeof(Maho::FTerrainGpuLayer) == 48, "a std140 layer row is three vec4");
+	static_assert(sizeof(Maho::FTerrainGpuFrame) == 544, "the terrain frame block is 544 bytes");
+	static_assert(Maho::KTerrainMaxMaterialLayers == 8u, "the plan's eight-layer surface");
+	static_assert(Maho::KTerrainFrustumPlaneCount == 6u, "six frustum planes");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetTerrain() == nullptr,
+		"Terrain: no ITerrainService exists before Terrain.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "Terrain" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("Terrain"),
+		"Terrain: InstallBatch installed Terrain.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr,
+		"Terrain: zero window / GPU / render / asset dependency (a cook process can generate and query "
+		"terrain)");
+	Expect(Maho::GetVirtualTexture() == nullptr,
+		"Terrain: VirtualTexture.dll is NOT installed -- the RVT is an OPTIONAL accelerator and the terrain "
+		"installs and runs without it");
+
+	Maho::ITerrainService* Terrain = Maho::GetTerrain();
+	Expect(Terrain != nullptr, "Terrain: GetTerrain() resolved across the DLL boundary without RTTI");
+	if (Terrain == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	Maho::FTerrainConfig Config{};
+	Config.WorldSizeX          = 2048.0f;
+	Config.WorldSizeZ          = 2048.0f;
+	Config.HeightScale         = 300.0f;
+	Config.HeightmapResolution = 257u;
+	Config.LodLevels           = 6u;
+	Config.PatchGridSize       = 16u;
+	Expect(Config.PatchGridSize * Config.PatchGridSize * 2u == 512u,
+		"Terrain: a 16x16-cell CDLOD patch is exactly 512 triangles");
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) Deterministic height field + the eight-channel ecology splat map
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Expect(Terrain->Initialize(Config),
+		"Terrain: Initialize generated the height field with no device present");
+	Expect(Terrain->IsInitialized(), "Terrain: the service reports initialized");
+	Expect(!Terrain->IsGpuReady(),
+		"Terrain: with no RHI / Render installed the GPU half is absent (a CPU-only install)");
+	const Maho::FTerrainConfig Clamped = Terrain->GetConfig();
+	Expect(Clamped.HeightmapResolution == 257u && Clamped.LodLevels == 6u
+			&& Clamped.PatchGridSize == 16u && Clamped.RvtVirtualResolution % Maho::KVTPageSize == 0u,
+		"Terrain: GetConfig() round-trips the clamped configuration and the RVT resolution is page aligned");
+
+	const std::span<const float>          HeightsSpan = Terrain->GetHeightmap();
+	const std::span<const std::uint8_t>   SplatSpan   = Terrain->GetSplatWeights();
+	Expect(HeightsSpan.size() == 257u * 257u, "Terrain: the height field is 257x257 texels");
+	Expect(SplatSpan.size() == 257u * 257u * 8u, "Terrain: eight ecology splat channels per texel");
+	if (HeightsSpan.size() != 257u * 257u || SplatSpan.size() != 257u * 257u * 8u)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	std::vector<float>        FirstHeights(HeightsSpan.begin(), HeightsSpan.end());
+	std::vector<std::uint8_t> FirstSplat(SplatSpan.begin(), SplatSpan.end());
+
+	float  MinHeight = FirstHeights[0];
+	float  MaxHeight = FirstHeights[0];
+	double Sum       = 0.0;
+	double SumSquare = 0.0;
+	for (const float Height : FirstHeights)
+	{
+		MinHeight = (std::min)(MinHeight, Height);
+		MaxHeight = (std::max)(MaxHeight, Height);
+		Sum += static_cast<double>(Height);
+		SumSquare += static_cast<double>(Height) * static_cast<double>(Height);
+	}
+	const double HeightCount = static_cast<double>(FirstHeights.size());
+	const double Mean     = Sum / HeightCount;
+	const double Variance = (SumSquare / HeightCount) - Mean * Mean;
+	const double StdDev   = (Variance > 0.0) ? std::sqrt(Variance) : 0.0;
+	std::printf("[Terrain] height field: [%.2f, %.2f] m over 2048 m (mean %.2f, stddev %.2f)\n",
+		static_cast<double>(MinHeight), static_cast<double>(MaxHeight), Mean, StdDev);
+	Expect(MinHeight >= -1.0e-3f && MaxHeight <= Config.HeightScale + 1.0e-3f,
+		"Terrain: HARD: every generated height is inside [0, HeightScale]");
+	Expect(MaxHeight - MinHeight > 0.55f * Config.HeightScale,
+		"Terrain: HARD: the ridged multifractal really builds mountains (> 55% of HeightScale peak to "
+		"valley)");
+	Expect(StdDev > 20.0,
+		"Terrain: the height field has real relief (a constant would have stddev 0)");
+
+	// The ecology weights are a distribution: every texel's byte weights must sum to ~255 and every one of
+	// the eight layers must own at least SOME texels (otherwise a layer is dead weight).
+	{
+		std::array<std::uint64_t, 8> Totals{};
+		std::uint64_t                SumMismatches = 0;
+		for (std::size_t Texel = 0; Texel < FirstHeights.size(); ++Texel)
+		{
+			std::uint32_t RowSum = 0;
+			for (std::size_t Layer = 0; Layer < 8u; ++Layer)
+			{
+				const std::uint8_t Value = FirstSplat[Texel * 8u + Layer];
+				Totals[Layer] += Value;
+				RowSum += Value;
+			}
+			if (RowSum < 250u || RowSum > 260u)
+			{
+				++SumMismatches;
+			}
+		}
+		std::printf("[Terrain] splat totals: grass=%llu moss=%llu rock=%llu flowers=%llu sand=%llu snow=%llu "
+					"dirt=%llu gravel=%llu (row mismatches %llu)\n",
+			static_cast<unsigned long long>(Totals[0]), static_cast<unsigned long long>(Totals[1]),
+			static_cast<unsigned long long>(Totals[2]), static_cast<unsigned long long>(Totals[3]),
+			static_cast<unsigned long long>(Totals[4]), static_cast<unsigned long long>(Totals[5]),
+			static_cast<unsigned long long>(Totals[6]), static_cast<unsigned long long>(Totals[7]),
+			static_cast<unsigned long long>(SumMismatches));
+		Expect(SumMismatches == 0u,
+			"Terrain: HARD: every texel's eight ecology weights sum to 255 (+-5) -- the splat map is a "
+			"normalised distribution, not eight independent masks");
+		bool bAllLayersLive = true;
+		for (const std::uint64_t Total : Totals)
+		{
+			if (Total == 0u)
+			{
+				bAllLayersLive = false;
+			}
+		}
+		Expect(bAllLayersLive,
+			"Terrain: all eight ecology layers (grass / moss / rock / flowers / sand / snow / dirt / gravel) "
+			"own real terrain");
+		Expect(Totals[0] > Totals[2] && Totals[2] > 0u,
+			"Terrain: grass owns more of this landscape than rock, but rock is genuinely present");
+	}
+
+	// Determinism: the SAME configuration must produce a bit-identical field (no global PRNG state).
+	Expect(Terrain->GenerateFantasyHeightmap(Config),
+		"Terrain: GenerateFantasyHeightmap re-generated the CPU field with no GPU work");
+	{
+		bool bIdentical = Terrain->GetHeightmap().size() == FirstHeights.size()
+			&& Terrain->GetSplatWeights().size() == FirstSplat.size();
+		if (bIdentical)
+		{
+			for (std::size_t Index = 0; Index < FirstHeights.size(); ++Index)
+			{
+				if (Terrain->GetHeightmap()[Index] != FirstHeights[Index])
+				{
+					bIdentical = false;
+					break;
+				}
+			}
+		}
+		if (bIdentical)
+		{
+			for (std::size_t Index = 0; Index < FirstSplat.size(); ++Index)
+			{
+				if (Terrain->GetSplatWeights()[Index] != FirstSplat[Index])
+				{
+					bIdentical = false;
+					break;
+				}
+			}
+		}
+		Expect(bIdentical,
+			"Terrain: HARD: the generator is DETERMINISTIC -- two runs of the same config are bit-identical "
+			"(no std::rand, no time seed)");
+
+		// The differential: a different seed must produce a different mountain range.
+		Maho::FTerrainConfig Other = Config;
+		Other.RngSeed              = Config.RngSeed + 977u;
+		Expect(Terrain->GenerateFantasyHeightmap(Other), "Terrain: a different seed was accepted");
+		bool bDifferent = false;
+		for (std::size_t Index = 0; Index < FirstHeights.size(); ++Index)
+		{
+			if (std::fabs(Terrain->GetHeightmap()[Index] - FirstHeights[Index]) > 1.0e-3f)
+			{
+				bDifferent = true;
+				break;
+			}
+		}
+		Expect(bDifferent,
+			"Terrain: the seed really selects a different height field (the determinism above is not a "
+			"constant-output bug)");
+		Expect(Terrain->GenerateFantasyHeightmap(Config),
+			"Terrain: the canonical configuration was restored");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) SampleHeightAndNormal: the exact texel-centre mapping and the central-difference normal
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		constexpr std::uint32_t KResolution = 257u;
+		bool                    bTexelExact = true;
+		float                   WorstTexelError = 0.0f;
+		for (std::uint32_t Index = 0; Index < 128u; ++Index)
+		{
+			const std::uint32_t I = (Index * 37u + 11u) % KResolution;
+			const std::uint32_t J = (Index * 89u + 53u) % KResolution;
+			const float WorldX = ((static_cast<float>(I) + 0.5f) / static_cast<float>(KResolution) - 0.5f)
+				* Config.WorldSizeX;
+			const float WorldZ = ((static_cast<float>(J) + 0.5f) / static_cast<float>(KResolution) - 0.5f)
+				* Config.WorldSizeZ;
+			const float Sampled = Terrain->SampleHeight(WorldX, WorldZ);
+			const float Stored = FirstHeights[static_cast<std::size_t>(J) * KResolution + I];
+			WorstTexelError = (std::max)(WorstTexelError, std::fabs(Sampled - Stored));
+			if (std::fabs(Sampled - Stored) > 0.05f)
+			{
+				bTexelExact = false;
+			}
+		}
+		std::printf("[Terrain] texel-centre sample error: worst %.6f m\n",
+			static_cast<double>(WorstTexelError));
+		Expect(bTexelExact,
+			"Terrain: HARD: SampleHeight at a texel CENTRE returns that texel's stored height (the world -> "
+			"UV -> texel mapping is exact; a flipped V or a half-texel offset would miss by metres)");
+
+		bool bNormalsValid = true;
+		bool bHeightsBounded = true;
+		float WorstNormalLength = 0.0f;
+		for (std::uint32_t Index = 0; Index < 200u; ++Index)
+		{
+			const float U = static_cast<float>(Index) * 0.0317f - 3.0f;
+			const float V = static_cast<float>(Index) * 0.0219f - 2.0f;
+			const float WorldX = U * 320.0f;
+			const float WorldZ = V * 320.0f;
+			float       Height = 0.0f;
+			Maho::FVec3 Normal{};
+			if (!Terrain->SampleHeightAndNormal(WorldX, WorldZ, Height, Normal))
+			{
+				bNormalsValid = false;
+				continue;
+			}
+			const float Length = Normal.Length();
+			WorstNormalLength = (std::max)(WorstNormalLength, std::fabs(Length - 1.0f));
+			if (std::fabs(Length - 1.0f) > 1.0e-3f || !(Normal.Y > 0.0f))
+			{
+				bNormalsValid = false;
+			}
+			if (Height < MinHeight - 1.0f || Height > MaxHeight + 1.0f)
+			{
+				bHeightsBounded = false;
+			}
+		}
+		std::printf("[Terrain] normal length deviation: %.6f\n", static_cast<double>(WorstNormalLength));
+		Expect(bNormalsValid,
+			"Terrain: HARD: every sampled normal is unit length with a POSITIVE Y (the height-field stencil "
+			"never inverts)");
+		Expect(bHeightsBounded,
+			"Terrain: every sampled height stays inside the generated range (the bilinear fetch cannot "
+			"extrapolate)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) The CDLOD cut: multi-level, near-finer / far-coarser, the split-radius invariant, culling
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// The level ladder: MorphEnd halves per level and a level's split radius IS the next level's MorphEnd.
+	// Those two equalities are the entire crack-free proof, so they are asserted directly.
+	{
+		bool bLadder = true;
+		for (std::uint32_t Level = 0; Level + 1u < Clamped.LodLevels; ++Level)
+		{
+			const float End = Maho::TerrainLevelMorphEnd(Clamped, Level);
+			const float NextEnd = Maho::TerrainLevelMorphEnd(Clamped, Level + 1u);
+			const float Split = Maho::TerrainLevelSplitRadius(Clamped, Level);
+			const float Start = Maho::TerrainLevelMorphStart(Clamped, Level);
+			if (std::fabs(End - 2.0f * NextEnd) > 1.0e-2f || std::fabs(Split - NextEnd) > 1.0e-3f)
+			{
+				bLadder = false;
+			}
+			if (!(Start < End) || Start < 0.0f)
+			{
+				bLadder = false;
+			}
+		}
+		Expect(bLadder,
+			"Terrain: HARD: MorphEnd halves per level AND a level's split radius IS the next level's "
+			"MorphEnd -- the hand-over is crack-free in both directions by construction, not by a stitch "
+			"pass");
+	}
+
+	const Maho::FVec3 Eye{ 0.0f, 260.0f, 420.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Maho::FVec3{ 0.0f, 60.0f, 0.0f },
+		Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	const Maho::FMat4 Projection =
+		Maho::FMat4::Perspective(60.0f * Maho::KPi / 180.0f, 1.6f, 0.5f, 6000.0f);
+	const Maho::FMat4 ViewProjection = Projection * View;
+	std::array<Maho::FVec4, Maho::KTerrainFrustumPlaneCount> Planes{};
+	Maho::TerrainExtractFrustumPlanes(ViewProjection, std::span<Maho::FVec4>(Planes.data(), Planes.size()));
+
+	std::vector<Maho::FTerrainPatchInstance> Nodes(4096u);
+	const std::uint32_t Count = Terrain->SelectCdlodNodes(Eye,
+		std::span<const Maho::FVec4>(Planes.data(), Planes.size()),
+		std::span<Maho::FTerrainPatchInstance>(Nodes.data(), Nodes.size()));
+	std::printf("[Terrain] CDLOD cut: %llu patches, %llu levels\n",
+		static_cast<unsigned long long>(Count),
+		static_cast<unsigned long long>(Terrain->GetStats().SelectedLodLevels));
+	Expect(Count >= 8u && Count < Nodes.size(),
+		"Terrain: the CDLOD cut is a real, bounded frontier (>= 8 patches, far below the leaf count)");
+
+	{
+		std::uint32_t MaxLevel = 0;
+		std::uint32_t NearestLevel = 0;
+		std::uint32_t FarthestLevel = 0;
+		float         NearestDistance = 1.0e30f;
+		float         FarthestDistance = -1.0f;
+		bool          bRectsValid = true;
+		bool          bLayering = true;
+		std::array<bool, 16> UsedLevels{};
+		for (std::uint32_t Index = 0; Index < Count; ++Index)
+		{
+			const Maho::FTerrainPatchInstance& Node = Nodes[Index];
+			if (Node.LodLevel >= UsedLevels.size())
+			{
+				bRectsValid = false;
+				continue;
+			}
+			UsedLevels[Node.LodLevel] = true;
+			MaxLevel = (std::max)(MaxLevel, Node.LodLevel);
+
+			const float MinX = Node.WorldOffset.X;
+			const float MinZ = Node.WorldOffset.Y;
+			const float MaxX = MinX + Node.ScaleXZ;
+			const float MaxZ = MinZ + Node.ScaleXZ;
+			const float DeltaX = (Eye.X < MinX) ? (MinX - Eye.X) : ((Eye.X > MaxX) ? (Eye.X - MaxX) : 0.0f);
+			const float DeltaZ = (Eye.Z < MinZ) ? (MinZ - Eye.Z) : ((Eye.Z > MaxZ) ? (Eye.Z - MaxZ) : 0.0f);
+			const float Distance = std::sqrt(DeltaX * DeltaX + DeltaZ * DeltaZ);
+
+			if (Distance < NearestDistance)
+			{
+				NearestDistance = Distance;
+				NearestLevel = Node.LodLevel;
+			}
+			if (Distance > FarthestDistance)
+			{
+				FarthestDistance = Distance;
+				FarthestLevel = Node.LodLevel;
+			}
+
+			if (!(Node.ScaleXZ > 0.0f) || !(Node.MorphEnd > Node.MorphStart)
+				|| Node.UvRect.X < -1.0e-4f || Node.UvRect.Y < -1.0e-4f || Node.UvRect.Z > 1.0001f
+				|| Node.UvRect.W > 1.0001f || !(Node.MaxHeight >= Node.MinHeight))
+			{
+				bRectsValid = false;
+			}
+			// A non-leaf patch is only emitted once it is OUTSIDE its own split radius: that is the
+			// distance at which its children stop being used.
+			if (Node.LodLevel + 1u < Clamped.LodLevels
+				&& Distance < Maho::TerrainLevelSplitRadius(Clamped, Node.LodLevel) - 1.0e-2f)
+			{
+				bLayering = false;
+			}
+		}
+
+		std::uint32_t DistinctLevels = 0;
+		for (const bool Used : UsedLevels)
+		{
+			DistinctLevels += Used ? 1u : 0u;
+		}
+		std::printf("[Terrain] cut levels: distinct=%llu max=%llu nearest(d=%.1f,L=%llu) farthest(d=%.1f,L=%llu)\n",
+			static_cast<unsigned long long>(DistinctLevels), static_cast<unsigned long long>(MaxLevel),
+			static_cast<double>(NearestDistance), static_cast<unsigned long long>(NearestLevel),
+			static_cast<double>(FarthestDistance), static_cast<unsigned long long>(FarthestLevel));
+
+		Expect(bRectsValid,
+			"Terrain: HARD: every emitted patch has a positive extent, an ordered morph window and a UV "
+			"rect inside the height field");
+		Expect(DistinctLevels >= 3u,
+			"Terrain: the cut uses at least three distinct LOD levels (the quadtree really subdivides)");
+		Expect(MaxLevel == Clamped.LodLevels - 1u,
+			"Terrain: HARD: the patch nearest the camera reaches the FINEST level (near ground is full "
+			"detail)");
+		Expect(NearestLevel > FarthestLevel && NearestLevel >= FarthestLevel + 2u,
+			"Terrain: HARD: the near cut is finer than the far cut by at least two levels (that is what a "
+			"distance-based CDLOD selector is FOR)");
+		Expect(bLayering,
+			"Terrain: HARD: every non-leaf patch sits outside its own split radius -- the 'distance >= next "
+			"level's MorphEnd' invariant the crack-free hand-over depends on");
+	}
+
+	// Facing away from the terrain: the six-plane test must cull the WHOLE quadtree.
+	{
+		const Maho::FVec3 AwayEye{ 0.0f, 3000.0f, 0.0f };
+		const Maho::FMat4 AwayView = Maho::FMat4::LookAt(AwayEye, Maho::FVec3{ 0.0f, 3200.0f, 0.0f },
+			Maho::FVec3{ 0.0f, 0.0f, 1.0f });
+		const Maho::FMat4 AwayProjection =
+			Maho::FMat4::Perspective(60.0f * Maho::KPi / 180.0f, 1.0f, 0.5f, 6000.0f);
+		std::array<Maho::FVec4, Maho::KTerrainFrustumPlaneCount> AwayPlanes{};
+		Maho::TerrainExtractFrustumPlanes(AwayProjection * AwayView,
+			std::span<Maho::FVec4>(AwayPlanes.data(), AwayPlanes.size()));
+		const std::uint32_t AwayCount = Terrain->SelectCdlodNodes(AwayEye,
+			std::span<const Maho::FVec4>(AwayPlanes.data(), AwayPlanes.size()),
+			std::span<Maho::FTerrainPatchInstance>(Nodes.data(), Nodes.size()));
+		Expect(AwayCount == 0u,
+			"Terrain: HARD: a camera looking straight up culls EVERY patch -- the six-plane AABB test is a "
+			"real frustum cull, not a distance sort");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) The CONTINUOUS MORPH: parent-lattice coincidence at t == 1, and the differential at t == 0
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		// The snapped lattice coordinate is always an EVEN grid point, and it is the nearest one.
+		bool bSnapped = true;
+		for (std::uint32_t Index = 1; Index < 33u; ++Index)
+		{
+			const float Grid = static_cast<float>(Index);
+			const float Snapped = Maho::TerrainMorphLocalCoordinate(Grid, 1.0f);
+			const float NearestEven = std::floor(Grid * 0.5f + 0.5f) * 2.0f;
+			if (std::fabs(Snapped - NearestEven) > 1.0e-5f || std::fabs(std::fmod(Snapped, 2.0f)) > 1.0e-5f)
+			{
+				bSnapped = false;
+			}
+		}
+		Expect(bSnapped,
+			"Terrain: HARD: at morph factor 1 EVERY vertex sits on an even grid point -- exactly where the "
+			"parent level's vertices are");
+		Expect(Maho::TerrainMorphFactor(0.0f, 10.0f, 20.0f) == 0.0f
+				&& Maho::TerrainMorphFactor(100.0f, 10.0f, 20.0f) == 1.0f
+				&& std::fabs(Maho::TerrainMorphFactor(15.0f, 10.0f, 20.0f) - 0.5f) < 1.0e-6f,
+			"Terrain: HARD: the morph factor is 0 before the window, 1 after it and linear inside it");
+
+		// A fine patch (level 1) inside the root, and a camera placed so the fine patch's vertices are at
+		// factor 1 (far away) or factor 0 (right next to it).
+		const float RootSize = (Clamped.WorldSizeX > Clamped.WorldSizeZ) ? Clamped.WorldSizeX
+																	   : Clamped.WorldSizeZ;
+		Maho::FTerrainPatchInstance Coarse{};
+		Coarse.WorldOffset = Maho::FVec2{ -0.5f * RootSize, -0.5f * RootSize };
+		Coarse.ScaleXZ     = RootSize;
+		Coarse.MorphStart  = Maho::TerrainLevelMorphStart(Clamped, 0u);
+		Coarse.MorphEnd    = Maho::TerrainLevelMorphEnd(Clamped, 0u);
+
+		Maho::FTerrainPatchInstance Fine = Coarse;
+		Fine.ScaleXZ    = RootSize * 0.5f;
+		Fine.LodLevel   = 1u;
+		Fine.MorphStart = Maho::TerrainLevelMorphStart(Clamped, 1u);
+		Fine.MorphEnd   = Maho::TerrainLevelMorphEnd(Clamped, 1u);
+
+		// The fine vertex at grid 7 of 16 and the coarse vertex at grid 4 of 16 name the SAME world point
+		// after the morph: `FineLocal 8/16 * FineScale == CoarseLocal 4/16 * CoarseScale`.
+		const float FineLocal = 7.0f / 16.0f;
+		const float CoarseLocal = 4.0f / 16.0f;
+
+		// The fine vertex at grid 7/16 and the coarse vertex at grid 4/16 name the SAME world point once the
+		// fine one is fully morphed onto the parent lattice: `8/16 * (Root/2) == 4/16 * Root`.
+
+		const Maho::FVec3 FarEye{ 1.0e6f, 100.0f, 1.0e6f };
+		const Maho::FVec3 NearEye{ Coarse.WorldOffset.X + FineLocal * Fine.ScaleXZ, 100.0f,
+			Coarse.WorldOffset.Y + FineLocal * Fine.ScaleXZ };
+
+		Maho::FVec3 FineFar{};
+		Maho::FVec3 FineNear{};
+		Maho::FVec3 CoarsePoint{};
+		const bool bMorphed = Terrain->EvaluatePatchVertexCpu(Fine, FineLocal, FineLocal, FarEye, FineFar)
+			&& Terrain->EvaluatePatchVertexCpu(Fine, FineLocal, FineLocal, NearEye, FineNear)
+			&& Terrain->EvaluatePatchVertexCpu(Coarse, CoarseLocal, CoarseLocal, FarEye, CoarsePoint);
+		Expect(bMorphed, "Terrain: EvaluatePatchVertexCpu answered for both patches");
+
+		const float UnmorphedX = Fine.WorldOffset.X + FineLocal * Fine.ScaleXZ;
+		const float UnmorphedZ = Fine.WorldOffset.Y + FineLocal * Fine.ScaleXZ;
+		const float CoarseX    = Coarse.WorldOffset.X + CoarseLocal * Coarse.ScaleXZ;
+		const float CoarseZ    = Coarse.WorldOffset.Y + CoarseLocal * Coarse.ScaleXZ;
+		std::printf("[Terrain] morph: fine(far)=(%.2f,%.2f) fine(near)=(%.2f,%.2f) coarse=(%.2f,%.2f)\n",
+			static_cast<double>(FineFar.X), static_cast<double>(FineFar.Z),
+			static_cast<double>(FineNear.X), static_cast<double>(FineNear.Z),
+			static_cast<double>(CoarseX), static_cast<double>(CoarseZ));
+		Expect(std::fabs(FineNear.X - UnmorphedX) < 1.0e-2f
+				&& std::fabs(FineNear.Z - UnmorphedZ) < 1.0e-2f,
+			"Terrain: with the camera ON the vertex the morph factor is 0 and the vertex stays on its own "
+			"lattice");
+		Expect(std::fabs(FineFar.X - CoarseX) < 1.0e-2f && std::fabs(FineFar.Z - CoarseZ) < 1.0e-2f,
+			"Terrain: HARD: fully morphed, the fine patch's vertex lands EXACTLY on the parent's lattice "
+			"point -- the shared seam vertex of two levels is one world position, not two");
+		Expect(std::fabs(FineFar.Y - CoarsePoint.Y) < 1.0e-3f,
+			"Terrain: HARD: both levels sample the SAME height at that shared position -- no vertical gap, "
+			"i.e. no T-junction crack");
+		Expect(std::fabs(FineFar.X - FineNear.X) > 1.0f,
+			"Terrain: the morph really MOVES the vertex (the coincidence above is not a constant)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) Height-Lerp: the winner is amplified, a layer below the band is EXACTLY zero, a tie is a tie
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const std::array<Maho::FTerrainMaterialLayer, Maho::KTerrainMaxMaterialLayers> Layers =
+			Maho::MakeDefaultTerrainLayers();
+		std::array<float, Maho::KTerrainMaxMaterialLayers> Raw{ 0.70f, 0.16f, 0.08f, 0.03f, 0.02f, 0.005f,
+			0.003f, 0.002f };
+		std::array<float, Maho::KTerrainMaxMaterialLayers> Effective{};
+		Expect(Maho::TerrainHeightLerpWeights(Layers, Raw, Config.BlendDepth, Effective),
+			"Terrain: the Height-Lerp weights answered for a full eight-layer stack");
+
+		float EffectiveMax = 0.0f;
+		float EffectiveSum = 0.0f;
+		for (const float Weight : Effective)
+		{
+			EffectiveMax = (std::max)(EffectiveMax, Weight);
+			EffectiveSum += Weight;
+		}
+		std::printf("[Terrain] height-lerp: rawMax=%.4f lerpMax=%.4f weak(raw %.4f -> %.4f) sum=%.6f\n",
+			static_cast<double>(Raw[0]), static_cast<double>(EffectiveMax),
+			static_cast<double>(Raw[7]), static_cast<double>(Effective[7]),
+			static_cast<double>(EffectiveSum));
+		Expect(std::fabs(EffectiveSum - 1.0f) < 1.0e-5f,
+			"Terrain: HARD: the Height-Lerp output is normalised to 1");
+		Expect(EffectiveMax > Raw[0] + 0.10f,
+			"Terrain: HARD: the winning layer is AMPLIFIED well beyond its linear share (0.70 -> > 0.80): "
+			"the blend sharpens a boundary instead of smearing it");
+		Expect(Effective[7] == 0.0f && Effective[1] == 0.0f,
+			"Terrain: HARD: a layer whose biased weight is below `max - BlendDepth` contributes EXACTLY "
+			"zero -- a linear blend would still paint 16% moss and 0.2% gravel into the grass");
+
+		// The differential: widen the band and a layer that was EXACTLY zero above starts to participate.
+		// That proves the zeros are the band's doing, not a broken weight pipeline.
+		std::array<float, Maho::KTerrainMaxMaterialLayers> Wide{};
+		Expect(Maho::TerrainHeightLerpWeights(Layers, Raw, 0.60f, Wide),
+			"Terrain: Height-Lerp accepted a 0.60 blend depth");
+		std::printf("[Terrain] height-lerp wide: moss=%.4f rock=%.4f dirt=%.4f\n",
+			static_cast<double>(Wide[1]), static_cast<double>(Wide[2]), static_cast<double>(Wide[6]));
+		Expect(Wide[1] > 0.0f && Wide[1] > Effective[1],
+			"Terrain: HARD: with a 0.60 band the moss layer -- exactly zero at 0.15 -- DOES contribute: "
+			"BlendDepth is the boundary width, exactly as documented");
+		Expect(Wide[7] == 0.0f,
+			"Terrain: even at a 0.60 band the weakest layer (0.2% gravel) stays outside: the band is a "
+			"width, not a global switch");
+
+		// A 50/50 tie with zero biases must stay 50/50: Height-Lerp is a sharpener, never a bias.
+		std::array<Maho::FTerrainMaterialLayer, Maho::KTerrainMaxMaterialLayers> FlatLayers = Layers;
+		for (Maho::FTerrainMaterialLayer& Layer : FlatLayers)
+		{
+			Layer.HeightBias = 0.0f;
+		}
+		std::array<float, Maho::KTerrainMaxMaterialLayers> TieRaw{ 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+			0.0f };
+		std::array<float, Maho::KTerrainMaxMaterialLayers> Tie{};
+		Expect(Maho::TerrainHeightLerpWeights(FlatLayers, TieRaw, Config.BlendDepth, Tie),
+			"Terrain: Height-Lerp accepted an exact 50/50 split");
+		Expect(std::fabs(Tie[0] - 0.5f) < 1.0e-5f && std::fabs(Tie[1] - 0.5f) < 1.0e-5f,
+			"Terrain: HARD: an exact 50/50 tie with zero biases stays 50/50 -- the sharpening above comes "
+			"from the band, not from a hidden preference");
+
+		// Degenerate stack: an all-zero splat with zero biases must still answer a unit weight, not 0/0.
+		std::array<float, Maho::KTerrainMaxMaterialLayers> ZeroRaw{};
+		std::array<float, Maho::KTerrainMaxMaterialLayers> Degenerate{};
+		Expect(Maho::TerrainHeightLerpWeights(FlatLayers, ZeroRaw, 0.0f, Degenerate),
+			"Terrain: Height-Lerp survived an all-zero stack with a zero band");
+		Expect(Degenerate[0] == 1.0f,
+			"Terrain: HARD: a degenerate stack falls back to the dominant layer instead of dividing by "
+			"zero (a NaN here would paint the terrain black)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 6) Triplanar weights + the CPU surface reference (flat == grass, cliff == rock)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FVec3 Up = Maho::TerrainTriplanarWeights(Maho::FVec3{ 0.0f, 1.0f, 0.0f },
+			Config.TriplanarSharpness);
+		Expect(Up.Y > 0.999f && Up.X < 1.0e-5f && Up.Z < 1.0e-5f,
+			"Terrain: HARD: a flat normal gives the triplanar weights (0, 1, 0) -- the planar XZ mapping is "
+			"the flat case of the same formula");
+
+		const float InvSqrt2 = 1.0f / std::sqrt(2.0f);
+		const Maho::FVec3 Diagonal = Maho::TerrainTriplanarWeights(
+			Maho::FVec3{ InvSqrt2, InvSqrt2, 0.0f }, Config.TriplanarSharpness);
+		Expect(std::fabs(Diagonal.X + Diagonal.Y + Diagonal.Z - 1.0f) < 1.0e-5f
+				&& std::fabs(Diagonal.X - Diagonal.Y) < 1.0e-4f && Diagonal.Z < 1.0e-5f,
+			"Terrain: HARD: a 45-degree slope splits its weight evenly between the two projections it faces "
+			"and gives the third EXACTLY nothing");
+
+		bool bNormalised = true;
+		bool bDominantAxis = true;
+		for (std::uint32_t Index = 0; Index < 64u; ++Index)
+		{
+			const float Theta = static_cast<float>(Index) * 0.0982f;
+			const float Phi = static_cast<float>(Index) * 0.2443f;
+			const Maho::FVec3 Normal{ std::sin(Theta) * std::cos(Phi), std::cos(Theta),
+				std::sin(Theta) * std::sin(Phi) };
+			const Maho::FVec3 Weights = Maho::TerrainTriplanarWeights(Normal, Config.TriplanarSharpness);
+			const float       WeightTotal = Weights.X + Weights.Y + Weights.Z;
+			if (std::fabs(WeightTotal - 1.0f) > 1.0e-4f)
+			{
+				bNormalised = false;
+			}
+			const float AxisX = std::fabs(Normal.X);
+			const float AxisY = std::fabs(Normal.Y);
+			const float AxisZ = std::fabs(Normal.Z);
+			const float Dominant = (std::max)((std::max)(Weights.X, Weights.Y), Weights.Z);
+			const bool bX = Dominant == Weights.X && AxisX >= AxisY && AxisX >= AxisZ;
+			const bool bY = Dominant == Weights.Y && AxisY >= AxisX && AxisY >= AxisZ;
+			const bool bZ = Dominant == Weights.Z && AxisZ >= AxisX && AxisZ >= AxisY;
+			if (!bX && !bY && !bZ)
+			{
+				bDominantAxis = false;
+			}
+		}
+		Expect(bNormalised,
+			"Terrain: HARD: every triplanar weight triple is normalised over 64 directions");
+		Expect(bDominantAxis,
+			"Terrain: HARD: the heaviest projection is always the one the normal points along -- the blend "
+			"follows the surface, it is not a fixed split");
+
+		Expect(Maho::TerrainSlopeBlend(Maho::FVec3{ 0.0f, 1.0f, 0.0f }, Config.SlopeThreshold) == 0.0f,
+			"Terrain: HARD: a flat surface is EXACTLY outside the triplanar band (SlopeBlend == 0)");
+		Expect(Maho::TerrainSlopeBlend(Maho::FVec3{ 1.0f, 0.0f, 0.0f }, Config.SlopeThreshold) > 0.999f,
+			"Terrain: HARD: a vertical wall is fully triplanar (SlopeBlend == 1) -- a cliff has no planar "
+			"UV that does not streak");
+	}
+
+	// The reference surface at the flattest and the steepest texel of the generated field.
+	{
+		constexpr std::uint32_t KResolution = 257u;
+		float FlatX = 0.0f;
+		float FlatZ = 0.0f;
+		float SteepX = 0.0f;
+		float SteepZ = 0.0f;
+		float BestFlat = -1.0f;
+		float BestSteep = 2.0f;
+		for (std::uint32_t J = 1; J + 1u < KResolution; J += 2u)
+		{
+			for (std::uint32_t I = 1; I + 1u < KResolution; I += 2u)
+			{
+				const float WorldX = ((static_cast<float>(I) + 0.5f) / static_cast<float>(KResolution)
+										 - 0.5f) * Config.WorldSizeX;
+				const float WorldZ = ((static_cast<float>(J) + 0.5f) / static_cast<float>(KResolution)
+										 - 0.5f) * Config.WorldSizeZ;
+				float       Height = 0.0f;
+				Maho::FVec3 Normal{};
+				if (!Terrain->SampleHeightAndNormal(WorldX, WorldZ, Height, Normal))
+				{
+					continue;
+				}
+				if (Normal.Y > BestFlat)
+				{
+					BestFlat = Normal.Y;
+					FlatX = WorldX;
+					FlatZ = WorldZ;
+				}
+				if (Normal.Y < BestSteep)
+				{
+					BestSteep = Normal.Y;
+					SteepX = WorldX;
+					SteepZ = WorldZ;
+				}
+			}
+		}
+
+		Maho::FTerrainSurfaceSample FlatSample{};
+		Maho::FTerrainSurfaceSample SteepSample{};
+		const bool bFlat = Terrain->EvaluateTerrainSurfaceCpu(FlatX, FlatZ, FlatSample);
+		const bool bSteep = Terrain->EvaluateTerrainSurfaceCpu(SteepX, SteepZ, SteepSample);
+		std::printf("[Terrain] flattest: N.y=%.4f albedo=(%.3f,%.3f,%.3f) grass=%.4f rock=%.4f\n",
+			static_cast<double>(FlatSample.Normal.Y), static_cast<double>(FlatSample.Albedo.X),
+			static_cast<double>(FlatSample.Albedo.Y), static_cast<double>(FlatSample.Albedo.Z),
+			static_cast<double>(FlatSample.EffectiveWeights[0]),
+			static_cast<double>(FlatSample.EffectiveWeights[2]));
+		std::printf("[Terrain] steepest: N.y=%.4f albedo=(%.3f,%.3f,%.3f) grass=%.4f rock=%.4f "
+					"slopeBlend=%.4f tri=(%.3f,%.3f,%.3f)\n",
+			static_cast<double>(SteepSample.Normal.Y), static_cast<double>(SteepSample.Albedo.X),
+			static_cast<double>(SteepSample.Albedo.Y), static_cast<double>(SteepSample.Albedo.Z),
+			static_cast<double>(SteepSample.EffectiveWeights[0]),
+			static_cast<double>(SteepSample.EffectiveWeights[2]),
+			static_cast<double>(SteepSample.SlopeBlend),
+			static_cast<double>(SteepSample.TriplanarWeights.X),
+			static_cast<double>(SteepSample.TriplanarWeights.Y),
+			static_cast<double>(SteepSample.TriplanarWeights.Z));
+		Expect(bFlat && bSteep, "Terrain: the CPU surface reference answered at both probe points");
+		Expect(BestFlat > 0.995f,
+			"Terrain: the generated landscape contains genuinely flat meadow (N.y > 0.995)");
+		Expect(BestSteep < 0.62f,
+			"Terrain: HARD: the generated landscape contains REAL cliffs (N.y < 0.62, i.e. steeper than 52 "
+			"degrees) -- without them the triplanar path would never be exercised");
+
+		float FlatWeightSum = 0.0f;
+		float SteepWeightSum = 0.0f;
+		for (std::size_t Layer = 0; Layer < Maho::KTerrainMaxMaterialLayers; ++Layer)
+		{
+			FlatWeightSum += FlatSample.EffectiveWeights[Layer];
+			SteepWeightSum += SteepSample.EffectiveWeights[Layer];
+		}
+		Expect(std::fabs(FlatWeightSum - 1.0f) < 1.0e-4f && std::fabs(SteepWeightSum - 1.0f) < 1.0e-4f,
+			"Terrain: HARD: the surface reference's EffectiveWeights are a normalised distribution at both "
+			"probes");
+
+		Expect(FlatSample.EffectiveWeights[0] > FlatSample.EffectiveWeights[2]
+				&& FlatSample.EffectiveWeights[0] > 0.4f,
+			"Terrain: HARD: flat meadow is GRASS-dominant (the Height-Lerp does not let rock win on flat "
+			"ground)");
+		Expect(FlatSample.SlopeBlend == 0.0f && !FlatSample.bTriplanar,
+			"Terrain: HARD: flat meadow is entirely on the planar path (no triplanar, no UV streaking)");
+		Expect(SteepSample.EffectiveWeights[2] > SteepSample.EffectiveWeights[0],
+			"Terrain: HARD: a cliff is ROCK-dominant -- the slope splat plus the Height-Lerp bias is what "
+			"keeps a wall from being painted with grass");
+		Expect(SteepSample.SlopeBlend > 0.0f && SteepSample.bTriplanar,
+			"Terrain: HARD: the cliff is on the triplanar path (1 - N.y > SlopeThreshold)");
+
+		Expect(FlatSample.Albedo.Y > FlatSample.Albedo.X && FlatSample.Albedo.Y > FlatSample.Albedo.Z,
+			"Terrain: HARD: the flat surface's blended albedo is GREEN-dominant");
+		Expect(SteepSample.Albedo.X > SteepSample.Albedo.Y
+				&& SteepSample.Albedo.X > SteepSample.Albedo.Z,
+			"Terrain: HARD: the cliff's blended albedo is WARM-GREY (R > G > B, the rock layer), which is "
+			"exactly the visual the demo's pixel check looks for");
+		Expect(SteepSample.Roughness > 0.0f && SteepSample.Roughness < 1.0f
+				&& FlatSample.Roughness > 0.0f && FlatSample.Roughness < 1.0f,
+			"Terrain: both probes answer a physically sane roughness inside (0, 1)");
+	}
+
+	Terrain->Shutdown();
+	Expect(!Terrain->IsInitialized(), "Terrain: Shutdown cleared the height field");
+	Modules.UninstallAll();
+	Expect(Maho::GetTerrain() == nullptr && Modules.InstalledCount() == 0,
+		"Terrain: UninstallAll unloaded Terrain.dll and withdrew the ITerrainService");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M2-B: the INDEPENDENT `Water` plugin -- the CPU half of the Gerstner + flowmap + Beer-Lambert optics
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The four claims the plan asks this test to earn, and the one extra the geometry needs:
+//   1. the total steepness is AUTO-CLAMPED so that no crest can knot, and the clamp rescales the stack
+//      instead of truncating it (a truncated stack would change the shape of the sea);
+//   2. the Gerstner tangent / bitangent / normal are a real frame: `N` unit length, orthogonal to `T` and
+//      `B`, and the horizontal Jacobian strictly positive at EVERY time -- which is the fold-free proof;
+//   3. Beer-Lambert is monotone in depth, exactly 1 at the surface, and R decays faster than G faster
+//      than B, so a shallow bank is cyan and deep water is blue;
+//   4. Schlick's Fresnel hits `F0 = 0.02` exactly at normal incidence and `1.0` exactly at grazing;
+//   5. the Vlachos dual-phase weights sum to 1, and the layer that is about to WRAP is the one whose
+//      weight has already reached zero -- the whole reason the flow does not pop.
+void TestWaterPlugin()
+{
+	// The ABI every consumer's uniform block mirrors is a hard contract: a wrong size silently reads the
+	// wrong field in every shader that includes `KWaterGlsl`.
+	static_assert(sizeof(Maho::FWaterGpuFrame) == 544,
+		"the water frame block is 2 mat4 + 10 vec4 + 2 * 8 vec4 = 544 bytes");
+	static_assert(sizeof(Maho::FWaterPassPush) == 16u, "the water push block is one vec4 row");
+	static_assert(Maho::KWaterMaxGerstnerWaves == 8u, "the plan's 4..8 Gerstner trains, capped at 8");
+	static_assert(Maho::KWaterMaxTotalSteepness < 1.0f,
+		"the anti-knot budget must stay strictly below the Gerstner loop-closing limit of 1.0");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetWater() == nullptr,
+		"Water: no IWaterService exists before Water.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "Water" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("Water"),
+		"Water: InstallBatch installed Water.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr
+			&& Maho::GetTerrain() == nullptr,
+		"Water: zero window / GPU / render / asset / TERRAIN dependency -- every external texture is a bare "
+		"FRHITextureHandle, so a cook process can drive the whole optics reference with no device");
+
+	Maho::IWaterService* Water = Maho::GetWater();
+	Expect(Water != nullptr, "Water: GetWater() resolved across the DLL boundary without RTTI");
+	if (Water == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) The anti-knot clamp: an over-steep stack is RESCALED to the budget, not truncated
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Maho::FWaterConfig Config{};
+	Config.WaveCount = Maho::KWaterMaxGerstnerWaves;
+	// Deliberately over budget: 8 x 0.30 == 2.40, more than twice the 0.95 ceiling.
+	for (Maho::FGerstnerWave& Wave : Config.Waves)
+	{
+		Wave.Steepness = 0.30f;
+	}
+	Expect(Water->Initialize(Config),
+		"Water: Initialize resolved the wave stack with no device present");
+	Expect(Water->IsInitialized(), "Water: the service reports initialized");
+	Expect(!Water->IsGpuReady(),
+		"Water: with no RHI / Render installed the GPU half is absent (a CPU-only install)");
+
+	const std::span<const Maho::FGerstnerWave> LiveWaves = Water->GetWaves();
+	Expect(LiveWaves.size() == Maho::KWaterMaxGerstnerWaves,
+		"Water: all eight trains stay live after the clamp (the stack is rescaled, never truncated)");
+
+	float TotalSteepness = 0.0f;
+	float AmplitudeSum = 0.0f;
+	bool  bDirectionsUnit = true;
+	bool  bWavelengthsLive = true;
+	for (const Maho::FGerstnerWave& Wave : LiveWaves)
+	{
+		TotalSteepness += Wave.Steepness;
+		AmplitudeSum += Maho::WaterWaveAmplitude(Wave.Steepness, Wave.Wavelength);
+		const float LengthSq = Wave.Direction.X * Wave.Direction.X + Wave.Direction.Y * Wave.Direction.Y;
+		if (std::fabs(LengthSq - 1.0f) > 1.0e-4f)
+		{
+			bDirectionsUnit = false;
+		}
+		if (!(Wave.Wavelength > 0.0f) || !(Wave.Speed > 0.0f))
+		{
+			bWavelengthsLive = false;
+		}
+	}
+	std::printf("[Water] clamp: raw steepness %.4f -> %.6f (budget %.4f), amplitude sum %.4f m\n",
+		2.40, static_cast<double>(TotalSteepness),
+		static_cast<double>(Maho::KWaterMaxTotalSteepness), static_cast<double>(AmplitudeSum));
+	Expect(TotalSteepness <= Maho::KWaterMaxTotalSteepness + 1.0e-5f,
+		"Water: HARD: sum(Steepness) never exceeds the 0.95 anti-knot budget (8 x 0.30 == 2.40 was "
+		"requested)");
+	Expect(TotalSteepness > Maho::KWaterMaxTotalSteepness - 1.0e-3f,
+		"Water: HARD: the clamp SCALES the stack exactly onto the ceiling (0.95) instead of dropping trains "
+		"-- a truncated stack would change the shape of the sea");
+	Expect(std::fabs(Water->GetTotalSteepness() - TotalSteepness) < 1.0e-6f,
+		"Water: GetTotalSteepness() reports the clamped budget the stack actually carries");
+	Expect(bDirectionsUnit,
+		"Water: HARD: every train's Direction is normalised (a non-unit direction would silently change the "
+		"wavelength along that axis)");
+	Expect(bWavelengthsLive, "Water: every train keeps a positive wavelength and speed");
+
+	// The default fantasy stack is under budget by construction: it must NOT be touched.
+	{
+		Maho::FWaterConfig Defaults{};
+		float DefaultTotal = 0.0f;
+		for (std::uint32_t Index = 0; Index < Defaults.WaveCount; ++Index)
+		{
+			DefaultTotal += Defaults.Waves[Index].Steepness;
+		}
+		std::printf("[Water] default stack: %llu trains, total steepness %.4f\n",
+			static_cast<unsigned long long>(Defaults.WaveCount), static_cast<double>(DefaultTotal));
+		Expect(Defaults.WaveCount >= 4u && Defaults.WaveCount <= 8u,
+			"Water: the shipped stack is inside the plan's 4..8 train range");
+		Expect(DefaultTotal <= Maho::KWaterMaxTotalSteepness,
+			"Water: HARD: the shipped eight-train stack already respects the budget (no hidden clamp)");
+		Expect(DefaultTotal > 0.70f,
+			"Water: the shipped stack is a real sea (total steepness > 0.70), not three ripples");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) The Gerstner frame: unit normal, orthogonal T / B, and a POSITIVE Jacobian at every time
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		bool  bUnitNormal = true;
+		bool  bOrthogonal = true;
+		bool  bUpwardNormal = true;
+		bool  bPositionExact = true;
+		bool  bDisplacementBounded = true;
+		float WorstNormalLength = 0.0f;
+		float WorstOrthogonal = 0.0f;
+		float MinJacobian = 1.0e30f;
+
+		for (std::uint32_t SampleIndex = 0; SampleIndex < 256u; ++SampleIndex)
+		{
+			const float WorldX = static_cast<float>(SampleIndex) * 3.017f - 380.0f;
+			const float WorldZ = static_cast<float>(SampleIndex) * 1.733f - 210.0f;
+			const float Time = static_cast<float>(SampleIndex) * 0.037f;
+
+			Maho::FWaterSurfaceSample Sample{};
+			if (!Water->EvaluateGerstnerCpu(WorldX, WorldZ, Time, Sample))
+			{
+				bUnitNormal = false;
+				continue;
+			}
+			const float NormalLength = Sample.Normal.Length();
+			WorstNormalLength = (std::max)(WorstNormalLength, std::fabs(NormalLength - 1.0f));
+			if (std::fabs(NormalLength - 1.0f) > 1.0e-4f)
+			{
+				bUnitNormal = false;
+			}
+			if (!(Sample.Normal.Y > 0.55f))
+			{
+				bUpwardNormal = false;
+			}
+			WorstOrthogonal = (std::max)(WorstOrthogonal,
+				(std::max)(std::fabs(Sample.Normal.Dot(Sample.Tangent)),
+					std::fabs(Sample.Normal.Dot(Sample.Bitangent))));
+			if (std::fabs(Sample.Normal.Dot(Sample.Tangent)) > 1.0e-4f
+				|| std::fabs(Sample.Normal.Dot(Sample.Bitangent)) > 1.0e-4f)
+			{
+				bOrthogonal = false;
+			}
+			// `N = normalize(cross(B, T))` really is the cross product (and therefore the tangent frame's
+			// handedness is the one the shader uses, not merely "a" perpendicular vector).
+			const Maho::FVec3 Cross = Sample.Bitangent.Cross(Sample.Tangent).Normalized();
+			if (Cross.Dot(Sample.Normal) < 0.9999f)
+			{
+				bOrthogonal = false;
+			}
+			if (std::fabs(Sample.Position.X - (WorldX + Sample.Displacement.X)) > 1.0e-3f
+				|| std::fabs(Sample.Position.Z - (WorldZ + Sample.Displacement.Z)) > 1.0e-3f
+				|| std::fabs(Sample.Position.Y - (Config.WaterLevelY + Sample.Displacement.Y)) > 1.0e-3f)
+			{
+				bPositionExact = false;
+			}
+			if (std::fabs(Sample.Displacement.Y) > AmplitudeSum + 1.0e-3f
+				|| std::fabs(Sample.Displacement.X) > AmplitudeSum + 1.0e-3f)
+			{
+				bDisplacementBounded = false;
+			}
+			MinJacobian = (std::min)(MinJacobian, Sample.Jacobian);
+		}
+
+		std::printf("[Water] gerstner: |N|-1 worst %.3e, |N.T| worst %.3e, min Jacobian %.4f\n",
+			static_cast<double>(WorstNormalLength), static_cast<double>(WorstOrthogonal),
+			static_cast<double>(MinJacobian));
+		Expect(bUnitNormal, "Water: HARD: every Gerstner normal is unit length");
+		Expect(bUpwardNormal,
+			"Water: HARD: every normal points UP (N.y > 0.55): the anti-knot clamp means the surface can "
+			"never fold through itself");
+		Expect(bOrthogonal,
+			"Water: HARD: N is orthogonal to BOTH the tangent and the bitangent, and equals "
+			"normalize(cross(B, T)) -- the frame the shader shades with, not an approximation of it");
+		Expect(bPositionExact,
+			"Water: HARD: Position == (x + D.x, WaterLevel + D.y, z + D.z) -- the displacement is the "
+			"surface a buoyancy probe rides");
+		Expect(bDisplacementBounded,
+			"Water: the displacement never exceeds the stack's amplitude sum (no runaway wave)");
+		Expect(MinJacobian > 1.0e-3f,
+			"Water: HARD: the horizontal Jacobian stays POSITIVE at every sample -- that is exactly the "
+			"no-fold / no-knot condition the 0.95 clamp exists to guarantee");
+	}
+
+	// The same probe swept over TIME at a fixed point: the Jacobian must never cross zero (a crest that
+	// passes the point is where a knot would show up first).
+	{
+		float MinJacobian = 1.0e30f;
+		float MaxJacobian = -1.0e30f;
+		for (std::uint32_t Index = 0; Index < 2048u; ++Index)
+		{
+			const float Time = static_cast<float>(Index) * 0.017f;
+			Maho::FWaterSurfaceSample Sample{};
+			if (!Water->EvaluateGerstnerCpu(37.0f, -19.5f, Time, Sample))
+			{
+				continue;
+			}
+			MinJacobian = (std::min)(MinJacobian, Sample.Jacobian);
+			MaxJacobian = (std::max)(MaxJacobian, Sample.Jacobian);
+		}
+		std::printf("[Water] jacobian over 35 s: [%.4f, %.4f]\n", static_cast<double>(MinJacobian),
+			static_cast<double>(MaxJacobian));
+		Expect(MinJacobian > 0.0f,
+			"Water: HARD: over 35 seconds of animation the Jacobian never reaches zero -- no crest knots "
+			"into a loop, which is the whole point of clamping sum(Steepness) below 1");
+		Expect(MaxJacobian - MinJacobian > 0.05f,
+			"Water: the surface really moves (a constant Jacobian would mean a dead wave stack)");
+	}
+
+	// Determinism: the SAME input must be bit-identical (no global PRNG, no time seed).
+	{
+		Maho::FWaterSurfaceSample First{};
+		Maho::FWaterSurfaceSample Second{};
+		const bool bBoth = Water->EvaluateGerstnerCpu(12.5f, -7.25f, 3.5f, First)
+			&& Water->EvaluateGerstnerCpu(12.5f, -7.25f, 3.5f, Second);
+		Expect(bBoth && First.Displacement.X == Second.Displacement.X
+				&& First.Displacement.Y == Second.Displacement.Y
+				&& First.Normal.Y == Second.Normal.Y && First.Jacobian == Second.Jacobian,
+			"Water: HARD: EvaluateGerstnerCpu is DETERMINISTIC -- the same (x, z, time) is bit-identical, so "
+			"a gameplay probe and a render can never disagree");
+		Expect(Water->EvaluateGerstnerCpu(12.5f, -7.25f, 3.6f, Second)
+				&& Second.Displacement.Y != First.Displacement.Y,
+			"Water: the time argument really drives the surface (the determinism above is not a frozen "
+			"constant)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) Beer-Lambert: T(0) == 1 exactly, monotone in depth, and R decays faster than G faster than B
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FVec3 Absorption = Config.AbsorptionRGB;
+		const Maho::FVec3 Surface = Maho::WaterBeerLambert(Absorption, 0.0f);
+		Expect(Surface.X == 1.0f && Surface.Y == 1.0f && Surface.Z == 1.0f,
+			"Water: HARD: the transmittance at zero depth is EXACTLY 1 in every channel -- a shoreline is "
+			"not tinted by an invented constant");
+
+		bool  bMonotone = true;
+		float PreviousR = 2.0f;
+		float PreviousG = 2.0f;
+		float PreviousB = 2.0f;
+		for (std::uint32_t Index = 1; Index <= 64u; ++Index)
+		{
+			const float Depth = static_cast<float>(Index) * 0.5f;
+			const Maho::FVec3 T = Maho::WaterBeerLambert(Absorption, Depth);
+			if (!(T.X < PreviousR) || !(T.Y < PreviousG) || !(T.Z < PreviousB))
+			{
+				bMonotone = false;
+			}
+			PreviousR = T.X;
+			PreviousG = T.Y;
+			PreviousB = T.Z;
+			if (!(T.Y <= 1.0f) || !(T.Z <= 1.0f) || !(T.X >= 0.0f))
+			{
+				bMonotone = false;
+			}
+		}
+		Expect(bMonotone,
+			"Water: HARD: the transmittance is strictly decreasing and inside [0, 1] across 32 m of depth");
+
+		const Maho::FVec3 Shallow = Maho::WaterBeerLambert(Absorption, 1.0f);
+		const Maho::FVec3 Mid = Maho::WaterBeerLambert(Absorption, 5.0f);
+		const Maho::FVec3 Deep = Maho::WaterBeerLambert(Absorption, 12.0f);
+		std::printf("[Water] transmittance: 1 m=(%.4f,%.4f,%.4f) 5 m=(%.4f,%.4f,%.4f) 12 m=(%.4f,%.4f,%.4f)\n",
+			static_cast<double>(Shallow.X), static_cast<double>(Shallow.Y),
+			static_cast<double>(Shallow.Z), static_cast<double>(Mid.X), static_cast<double>(Mid.Y),
+			static_cast<double>(Mid.Z), static_cast<double>(Deep.X), static_cast<double>(Deep.Y),
+			static_cast<double>(Deep.Z));
+		Expect(Shallow.X < Shallow.Y && Shallow.Y < Shallow.Z,
+			"Water: HARD: at 1 m the RED channel is already attenuated most, then green, then blue -- the "
+			"plan's {0.42, 0.14, 0.06} ordering, which is what makes a shallow bank read cyan");
+		Expect(Mid.X < Mid.Y && Mid.Y < Mid.Z && Deep.X < Deep.Y && Deep.Y < Deep.Z,
+			"Water: HARD: the R < G < B decay ORDER holds at 5 m and 12 m too, not just at one depth");
+		Expect(Deep.X < 0.02f && Deep.Z > 0.40f,
+			"Water: HARD: at 12 m red is annihilated (< 0.02) while more than 40 % of blue survives -- the "
+			"physical reason deep water is a gem blue, not a dark grey");
+
+		// The coloured result the pixel stage produces at those depths.
+		const Maho::FVec3 Bottom{ 0.55f, 0.52f, 0.45f };
+		const Maho::FVec3 Scatter = Config.ScatterColor;
+		const Maho::FVec3 ShallowColor = Maho::WaterApplyAbsorption(Bottom, Scatter, Absorption, 1.0f);
+		const Maho::FVec3 DeepColor = Maho::WaterApplyAbsorption(Bottom, Scatter, Absorption, 12.0f);
+		std::printf("[Water] colour: 1 m=(%.3f,%.3f,%.3f) sum=%.3f  12 m=(%.3f,%.3f,%.3f) sum=%.3f\n",
+			static_cast<double>(ShallowColor.X), static_cast<double>(ShallowColor.Y),
+			static_cast<double>(ShallowColor.Z),
+			static_cast<double>(ShallowColor.X + ShallowColor.Y + ShallowColor.Z),
+			static_cast<double>(DeepColor.X), static_cast<double>(DeepColor.Y),
+			static_cast<double>(DeepColor.Z),
+			static_cast<double>(DeepColor.X + DeepColor.Y + DeepColor.Z));
+		Expect(ShallowColor.Y > ShallowColor.X && ShallowColor.Z > ShallowColor.X,
+			"Water: HARD: 1 m of water over a sand bottom is CYAN (green and blue above red)");
+		Expect(DeepColor.Z > DeepColor.X,
+			"Water: HARD: 12 m of the same water over the same sand is BLUE-dominant (B > R) -- the "
+			"absorption, not a hand-painted gradient, produced it");
+		Expect(ShallowColor.X + ShallowColor.Y + ShallowColor.Z
+				> (DeepColor.X + DeepColor.Y + DeepColor.Z) * 1.2f,
+			"Water: HARD: the shallow water is measurably BRIGHTER than the deep water (the same bottom, "
+			"only the water column differs)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) Schlick Fresnel: F(0 deg) == F0 exactly, F(90 deg) == 1 exactly, monotone in between
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const float F0 = Maho::KWaterFresnelF0;
+		Expect(F0 == 0.02f, "Water: the physical water / air F0 is 0.02");
+		const float NormalIncidence = Maho::WaterSchlickFresnel(1.0f, F0);
+		const float Grazing = Maho::WaterSchlickFresnel(0.0f, F0);
+		const float Degree60 = Maho::WaterSchlickFresnel(0.5f, F0);
+		std::printf("[Water] fresnel: F(0deg)=%.6f F(60deg)=%.6f F(90deg)=%.6f\n",
+			static_cast<double>(NormalIncidence), static_cast<double>(Degree60),
+			static_cast<double>(Grazing));
+		Expect(std::fabs(NormalIncidence - F0) < 1.0e-6f,
+			"Water: HARD: F at normal incidence is exactly F0 == 0.02 (Schlick's boundary condition)");
+		Expect(std::fabs(Grazing - 1.0f) < 1.0e-6f,
+			"Water: HARD: F at 90 degrees is exactly 1.0 -- total reflection at grazing incidence, which is "
+			"why a lake mirrors the sky towards the far shore");
+		Expect(Degree60 > 0.02f && Degree60 < 0.10f,
+			"Water: at 60 degrees the reflectance is a few percent, the physically sane middle of the curve");
+
+		bool bMonotone = true;
+		float Previous = -1.0f;
+		for (std::uint32_t Index = 0; Index <= 64u; ++Index)
+		{
+			const float Cos = 1.0f - static_cast<float>(Index) / 64.0f;
+			const float Value = Maho::WaterSchlickFresnel(Cos, F0);
+			// A tolerance rather than a strict `>`: the first few degrees of the curve differ by less than
+			// one float ULP above `F0`, which is what a `(1 - cos)^5` falloff looks like in 32-bit.
+			if (Value < Previous - 1.0e-7f || !(Value >= F0 - 1.0e-6f) || !(Value <= 1.0f + 1.0e-6f))
+			{
+				bMonotone = false;
+			}
+			Previous = Value;
+		}
+		Expect(bMonotone,
+			"Water: HARD: the Fresnel curve rises monotonically from F0 to 1 and never leaves [0, 1]");
+		Expect(Maho::WaterSchlickFresnel(0.75f, F0) > Maho::WaterSchlickFresnel(0.90f, F0)
+				&& Maho::WaterSchlickFresnel(0.50f, F0) > Maho::WaterSchlickFresnel(0.75f, F0),
+			"Water: HARD: the curve is STRICTLY increasing as the view grazes (60 deg of incidence > 41 deg > "
+			"26 deg) -- the monotonicity above is not a plateau");
+		Expect(Maho::WaterSchlickFresnel(1.0f, 0.0f) == 0.0f && Maho::WaterSchlickFresnel(1.0f, 1.0f) == 1.0f,
+			"Water: the F0 argument is honoured at both ends (a debug F0 is a real knob)");
+
+		// The GGX lobe the sun glitter rides on: the CPU mirror is graded too, so the shader's `D * G * F`
+		// is demonstrably the same model and not merely a plausible-looking formula.
+		const float Peak = Maho::WaterGgxDistribution(1.0f, 0.08f);
+		const float OffPeak = Maho::WaterGgxDistribution(0.7f, 0.08f);
+		const float RoughPeak = Maho::WaterGgxDistribution(1.0f, 0.5f);
+		std::printf("[Water] ggx: D(1,0.08)=%.2f D(0.7,0.08)=%.5f D(1,0.5)=%.4f\n",
+			static_cast<double>(Peak), static_cast<double>(OffPeak), static_cast<double>(RoughPeak));
+		Expect(Peak > OffPeak * 10.0f,
+			"Water: HARD: the GGX lobe peaks sharply at the mirror direction -- the sun glitter is a LOBE, "
+			"not a flat wash");
+		Expect(Peak > RoughPeak * 10.0f,
+			"Water: HARD: a smoother surface concentrates the lobe (D_peak rises as roughness falls), which is "
+			"why the water glints instead of glowing");
+		Expect(Maho::WaterGgxGeometry(0.0f, 1.0f, 0.08f) < 1.0e-3f,
+			"Water: HARD: the Smith-Schlick masking term vanishes when the view grazes the surface");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) The Vlachos dual-phase flowmap: weights sum to 1 and the WRAPPING layer is already at zero
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const float FlowSpeed = 0.25f; // a full cycle every 4 s, so the wrap is easy to hit exactly
+		bool  bPhasesValid = true;
+		bool  bWeightsValid = true;
+		bool  bPhaseHalfCycle = true;
+		float WorstWrapJump = 0.0f;
+
+		for (std::uint32_t Index = 0; Index < 512u; ++Index)
+		{
+			const float Time = static_cast<float>(Index) * 0.0313f;
+			const Maho::FWaterFlowPhases Phases = Maho::WaterFlowPhasesCpu(Time, FlowSpeed);
+			const Maho::FVec2 Weights = Maho::WaterFlowWeights(Phases);
+			if (!(Phases.Phase0 >= 0.0f) || !(Phases.Phase0 < 1.0f) || !(Phases.Phase1 >= 0.0f)
+				|| !(Phases.Phase1 < 1.0f))
+			{
+				bPhasesValid = false;
+			}
+			if (std::fabs((Phases.Phase0 + 0.5f) - Phases.Phase1) > 1.0e-6f
+				&& std::fabs((Phases.Phase0 - 0.5f) - Phases.Phase1) > 1.0e-6f)
+			{
+				bPhaseHalfCycle = false;
+			}
+			if (std::fabs(std::fabs(2.0f * Phases.Phase0 - 1.0f) - Phases.Blend) > 1.0e-6f)
+			{
+				bPhasesValid = false;
+			}
+			if (std::fabs(Weights.X + Weights.Y - 1.0f) > 1.0e-6f || Weights.X < -1.0e-6f
+				|| Weights.Y < -1.0e-6f || Weights.X > 1.0f + 1.0e-6f || Weights.Y > 1.0f + 1.0e-6f)
+			{
+				bWeightsValid = false;
+			}
+		}
+		Expect(bPhasesValid,
+			"Water: HARD: both flow phases live in [0, 1) and Blend is exactly |2 * Phase0 - 1| -- the "
+			"Vlachos triangle wave, not a re-derived guess");
+		Expect(bPhaseHalfCycle,
+			"Water: HARD: the second phase is EXACTLY half a cycle behind the first, which is what makes the "
+			"two layers alternate instead of overlapping");
+		Expect(bWeightsValid,
+			"Water: HARD: the two layer weights always sum to exactly 1 and stay inside [0, 1] -- the detail "
+			"never brightens or darkens as it streams");
+		Expect(Maho::WaterFlowWeights(Maho::WaterFlowPhasesCpu(0.0f, FlowSpeed)).X == 0.0f,
+			"Water: HARD: at the exact wrap (Phase0 == 0) layer 0 carries ZERO weight -- the layer whose "
+			"offset has just jumped back to the start is invisible, which is the whole anti-pop argument");
+
+		// Continuity ACROSS the wrap: one microsecond either side of the reset, the visible detail must be
+		// continuous (this is the differential that a naive single-phase flowmap fails).
+		for (std::uint32_t Cycle = 1; Cycle <= 4u; ++Cycle)
+		{
+			const float WrapTime = 4.0f * static_cast<float>(Cycle);
+			const Maho::FVec2 Before =
+				Maho::WaterFlowWeights(Maho::WaterFlowPhasesCpu(WrapTime - 1.0e-4f, FlowSpeed));
+			const Maho::FVec2 After = Maho::WaterFlowWeights(Maho::WaterFlowPhasesCpu(WrapTime, FlowSpeed));
+			const float Jump = (std::max)(std::fabs(Before.X - After.X), std::fabs(Before.Y - After.Y));
+			WorstWrapJump = (std::max)(WorstWrapJump, Jump);
+		}
+		std::printf("[Water] flowmap: worst weight jump across the wrap %.6f\n",
+			static_cast<double>(WorstWrapJump));
+		Expect(WorstWrapJump < 1.0e-3f,
+			"Water: HARD: the weights are CONTINUOUS across the phase wrap (jump < 1e-3) -- a single-phase "
+			"flowmap would jump by 1.0 here and the detail would visibly pop");
+		Expect(Maho::WaterFlowWeights(Maho::WaterFlowPhasesCpu(2.0f, FlowSpeed)).X > 0.999f,
+			"Water: at mid-cycle phase 0 carries essentially ALL the weight (the layers alternate, they do "
+			"not average into a blur)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 6) The caustic web + the Reverse-Z inverse projection the depth reconstruction depends on
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		bool  bBounded = true;
+		float MinCaustic = 1.0e30f;
+		float MaxCaustic = -1.0e30f;
+		for (std::uint32_t Index = 0; Index < 200u; ++Index)
+		{
+			const float X = static_cast<float>(Index) * 0.731f - 60.0f;
+			const float Z = static_cast<float>(Index) * 0.417f - 40.0f;
+			const float Caustic = Maho::WaterVoronoiCaustics(Maho::FVec2{ X, Z }, 2.5f, 0.65f);
+			if (!(Caustic >= 0.0f) || !(Caustic <= 1.0f))
+			{
+				bBounded = false;
+			}
+			MinCaustic = (std::min)(MinCaustic, Caustic);
+			MaxCaustic = (std::max)(MaxCaustic, Caustic);
+		}
+		std::printf("[Water] caustics: range [%.4f, %.4f]\n", static_cast<double>(MinCaustic),
+			static_cast<double>(MaxCaustic));
+		Expect(bBounded, "Water: HARD: the caustic web is bounded in [0, 1]");
+		Expect(MaxCaustic > 0.5f && MinCaustic < 0.2f,
+			"Water: the caustic field is a real WEB -- bright filaments and quiet cells, not a flat wash");
+		Expect(Maho::WaterVoronoiCaustics(Maho::FVec2{ 3.5f, -1.25f }, 1.0f, 0.65f)
+				== Maho::WaterVoronoiCaustics(Maho::FVec2{ 3.5f, -1.25f }, 1.0f, 0.65f),
+			"Water: HARD: the caustic field is deterministic (a hash, not a random tap)");
+		Expect(Maho::WaterVoronoiCaustics(Maho::FVec2{ 3.5f, -1.25f }, 1.0f, 0.65f)
+				!= Maho::WaterVoronoiCaustics(Maho::FVec2{ 3.5f, -1.25f }, 4.0f, 0.65f),
+			"Water: the caustic web really ANIMATES with time (the two counter-flowing layers interfere)");
+	}
+
+	{
+		// A real Reverse-Z projection, inverted, then used to reconstruct a known world point from the
+		// pixel + depth the vertex stage would have produced. This is the exact operation the fragment
+		// stage performs, so the round trip is the depth contract in arithmetic form.
+		const Maho::FVec3 Eye{ 4.0f, 9.0f, -21.0f };
+		const Maho::FVec3 Target{ -1.0f, -2.5f, 6.0f };
+		const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		const Maho::FMat4 Projection =
+			Maho::FMat4::Perspective(55.0f * Maho::KPi / 180.0f, 1.0f, 0.25f, 300.0f);
+		const Maho::FMat4 ViewProj = Projection * View;
+
+		Maho::FMat4 Inverse{};
+		const bool bInverted = Maho::WaterInvertMat4(ViewProj, Inverse);
+		Expect(bInverted, "Water: WaterInvertMat4 inverted a real Reverse-Z ViewProj");
+
+		const std::array<Maho::FVec3, 4> Probes{
+			Maho::FVec3{ 0.0f, -0.5f, 12.0f },
+			Maho::FVec3{ -9.5f, -3.25f, 4.5f },
+			Maho::FVec3{ 7.75f, -11.0f, 26.0f },
+			Maho::FVec3{ -2.0f, 1.5f, 40.0f } };
+
+		float WorstReconstruction = 0.0f;
+		bool  bReconstructed = true;
+		for (const Maho::FVec3& Probe : Probes)
+		{
+			const Maho::FVec4 Clip = ViewProj * Maho::FVec4{ Probe.X, Probe.Y, Probe.Z, 1.0f };
+			if (!(Clip.W > 1.0e-4f))
+			{
+				bReconstructed = false;
+				continue;
+			}
+			const float Depth = Clip.Z / Clip.W;
+			const float UvX = Clip.X / Clip.W * 0.5f + 0.5f;
+			const float UvY = Clip.Y / Clip.W * 0.5f + 0.5f;
+			Maho::FVec3 Reconstructed{};
+			if (!Maho::WaterReconstructWorldPositionCpu(Inverse, UvX, UvY, Depth, Reconstructed))
+			{
+				bReconstructed = false;
+				continue;
+			}
+			const float Error = (std::max)((std::max)(std::fabs(Reconstructed.X - Probe.X),
+										  std::fabs(Reconstructed.Y - Probe.Y)),
+				std::fabs(Reconstructed.Z - Probe.Z));
+			WorstReconstruction = (std::max)(WorstReconstruction, Error);
+			if (Error > 1.0e-2f)
+			{
+				bReconstructed = false;
+			}
+		}
+		std::printf("[Water] reverse-z round trip: worst error %.6f m\n",
+			static_cast<double>(WorstReconstruction));
+		Expect(bReconstructed,
+			"Water: HARD: pixel + stored depth -> world position round-trips within 1 cm through "
+			"inverse(ViewProj) -- the seabed reconstruction the water depth depends on is exact");
+
+		// The Reverse-Z CONTRACT itself: near == 1.0, far == 0.0.
+		const Maho::FVec3 Forward = (Target - Eye).Normalized();
+		const Maho::FVec4 NearClip = ViewProj * Maho::FVec4(
+			Eye + Forward * 0.25f, 1.0f);
+		const Maho::FVec4 FarClip = ViewProj * Maho::FVec4(Eye + Forward * 300.0f, 1.0f);
+		const float NearDepth = NearClip.Z / NearClip.W;
+		const float FarDepth = FarClip.Z / FarClip.W;
+		std::printf("[Water] reverse-z: near depth %.6f, far depth %.6f\n",
+			static_cast<double>(NearDepth), static_cast<double>(FarDepth));
+		Expect(std::fabs(NearDepth - 1.0f) < 1.0e-3f,
+			"Water: HARD: the NEAR plane maps to depth 1.0 (Vulkan's Reverse-Z: a nearer fragment wins a "
+			"`Greater` test)");
+		Expect(std::fabs(FarDepth - 0.0f) < 1.0e-3f,
+			"Water: HARD: the FAR plane maps to depth 0.0 -- which is why the pass clears to 0.0");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 7) The frame block the shaders read: every field is a function of the configuration
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FWaterFlowPhases Phases = Maho::WaterFlowPhasesCpu(7.25f, Config.FlowSpeed);
+		Maho::FWaterDrawDesc Desc{};
+		Desc.Extent = Maho::FRHIExtent2D{ 512u, 256u };
+		Desc.TimeSeconds = 7.25f;
+		Desc.SunDirection = Maho::FVec3{ 0.35f, 0.80f, 0.25f };
+		Desc.SunIntensity = 3.0f;
+		Desc.ShoreSdfWorldSize = 320.0f;
+		Desc.ShoreSdfFoamRange = 4.5f;
+		Maho::FWaterGpuFrame Frame{};
+		Expect(Water->BuildGpuFrame(Desc, Frame),
+			"Water: BuildGpuFrame filled the std140 block the shaders read");
+
+		Expect(Frame.SurfaceParams.Y == static_cast<float>(LiveWaves.size())
+				&& std::fabs(Frame.SurfaceParams.Z - TotalSteepness) < 1.0e-6f
+				&& Frame.SurfaceParams.X == Config.WaterLevelY,
+			"Water: the block carries the live train count, the clamped budget and the water level");
+		Expect(Frame.Absorption.X == Config.AbsorptionRGB.X && Frame.Absorption.Y == Config.AbsorptionRGB.Y
+				&& Frame.Absorption.Z == Config.AbsorptionRGB.Z,
+			"Water: the absorption triple travels to the GPU unchanged");
+		Expect(std::fabs(Frame.Optics.X - Config.F0) < 1.0e-6f,
+			"Water: F0 travels to the GPU (the shader's Schlick uses the configured value)");
+		Expect(Frame.Flow.Z == Phases.Phase0 && Frame.Flow.W == Phases.Phase1,
+			"Water: HARD: the block ships the SAME two flow phases `WaterFlowPhasesCpu` reports -- the CPU "
+			"and the shader cannot disagree about where the flow is");
+		Expect(std::fabs(Frame.Extent.Z - (1.0f / 512.0f)) < 1.0e-7f
+				&& std::fabs(Frame.Extent.W - (1.0f / 256.0f)) < 1.0e-7f,
+			"Water: the block carries the pixel -> uv reciprocals the fragment stage uses");
+		Expect(Frame.Foam.W == 320.0f && Frame.Foam.Z == 4.5f,
+			"Water: the optional shoreline SDF's extent and foam range travel in the block");
+
+		bool bWaveRows = true;
+		for (std::size_t Index = 0; Index < LiveWaves.size(); ++Index)
+		{
+			const Maho::FWaterWaveConstants Expected = Maho::WaterResolveWave(LiveWaves[Index]);
+			if (std::fabs(Frame.Waves[Index].X - Expected.Direction.X) > 1.0e-6f
+				|| std::fabs(Frame.Waves[Index].Y - Expected.Direction.Y) > 1.0e-6f
+				|| std::fabs(Frame.Waves[Index].Z - Expected.Steepness) > 1.0e-6f
+				|| std::fabs(Frame.Waves[Index].W - Expected.WaveNumber) > 1.0e-5f
+				|| std::fabs(Frame.WavePhase[Index].X - Expected.Omega) > 1.0e-5f
+				|| std::fabs(Frame.WavePhase[Index].Y - Expected.Amplitude) > 1.0e-6f)
+			{
+				bWaveRows = false;
+			}
+		}
+		Expect(bWaveRows,
+			"Water: HARD: every wave row is (direction, steepness, wavenumber) / (omega, amplitude, "
+			"wavelength) as documented -- the shader's loop reads exactly these numbers");
+
+		const Maho::FWaterStats Stats = Water->GetStats();
+		Expect(Stats.LiveWaveCount == LiveWaves.size(),
+			"Water: the stats report the live train count");
+		Expect(std::fabs(Stats.TotalSteepness - TotalSteepness) < 1.0e-6f,
+			"Water: the stats report the clamped steepness budget");
+		Expect(Stats.WaterPasses == 0u,
+			"Water: no pass was recorded (there is no device), so the counter is honestly zero");
+	}
+
+	Water->Shutdown();
+	Expect(!Water->IsInitialized(),
+		"Water: Shutdown cleared the resolved wave stack");
+	Expect(Water->GetWaves().empty(),
+		"Water: HARD: the live stack is empty after Shutdown (no dangling span into freed state)");
+	Modules.UninstallAll();
+	Expect(Maho::GetWater() == nullptr && Modules.InstalledCount() == 0,
+		"Water: UninstallAll unloaded Water.dll and withdrew the IWaterService");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M2-C: the INDEPENDENT `Foliage` plugin (GPU grass-sea generation + wind + interaction bend field)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. the density-layer PLAN is a ladder (a 0.25 m cell at the player's feet, a 2 m cell at the horizon)
+//      and its total cell count never exceeds the blade capacity -- which is exactly what makes the GPU's
+//      `atomicAdd` append safe without a second clamping pass;
+//   2. the placement kernel is DETERMINISTIC (the same cell produces the same bits every call) and it
+//      really FILTERS: a cliff face, a lake bed, a zero-density cell, the annulus' outside and an empty
+//      frustum each reject with their own reason;
+//   3. the wind is `bend * h*h`: the root is EXACTLY zero and `h == 0.5` is a QUARTER of `h == 1` (a
+//      linear model would give a half, which is the differential that proves the quadratic);
+//   4. the interaction field pushes RADIALLY away from an interactor, keeps its magnitude inside the clamp,
+//      still points at the same WORLD spot after the camera has scrolled the field a whole texel, and then
+//      decays elastically to essentially nothing in twenty 0.1 s steps;
+//   5. the CPU fallback generator (the Vulkan 1.1 path) grows a meadow over a synthetic hill while
+//      refusing that hill's steep side and its lake -- the same filters, on the same data, twice identical.
+void TestFoliagePlugin()
+{
+	// The GPU-facing records are frozen ABI: a wrong size silently misreads a shader field.
+	static_assert(sizeof(Maho::FFoliageBladeGpu) == 32,
+		"a blade record is exactly 32 bytes (two std430 vec4 rows)");
+	static_assert(sizeof(Maho::FFoliageGpuFrame) == 1408, "the foliage frame block is 1408 bytes");
+	static_assert(sizeof(Maho::FFoliageGeneratePush) == 80, "the generate push block is 80 bytes");
+	static_assert(sizeof(Maho::FFoliageInteractionPush) == 64, "the interaction push block is 64 bytes");
+	static_assert(sizeof(Maho::FFoliageInteractor) == 20, "an interactor is position + radius + strength");
+	static_assert(Maho::KFoliageMaxInteractors == 32u, "the plan's 32 dynamic interactors");
+	static_assert(Maho::KFoliageInteractionResolution == 128u, "the plan's 128x128 R16G16 field");
+	static_assert(Maho::KFoliageBladeIndexCount == 24u && Maho::KFoliageBladeVertexCount == 10u,
+		"the blade strip is 10 vertices / 24 indices (four segments)");
+	static_assert(Maho::KFoliageMaxLayers == 3u, "three density layers");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetFoliage() == nullptr,
+		"Foliage: no IFoliageService exists before Foliage.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "Foliage" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("Foliage"),
+		"Foliage: InstallBatch installed Foliage.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr
+			&& Maho::GetTerrain() == nullptr && Maho::GetWater() == nullptr,
+		"Foliage: zero window / GPU / render / asset / TERRAIN / WATER dependency -- the height map, the "
+		"density mask and the ground colour are bare FRHITextureHandle, so a cook process can drive the "
+		"whole placement reference with no device");
+
+	Maho::IFoliageService* Foliage = Maho::GetFoliage();
+	Expect(Foliage != nullptr, "Foliage: GetFoliage() resolved across the DLL boundary without RTTI");
+	if (Foliage == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) The density-layer plan: a real ladder, and a cell budget that fits the blade capacity
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Maho::FFoliageConfig Config{};
+	Expect(Foliage->Initialize(Config), "Foliage: Initialize resolved the layer plan with no device");
+	Expect(Foliage->IsInitialized(), "Foliage: the service reports initialized");
+	Expect(!Foliage->IsGpuReady(),
+		"Foliage: with no RHI / Render installed the GPU half is absent (a CPU-only install)");
+	Expect(!Foliage->IsGpuGenerationActive(),
+		"Foliage: without a device the CPU generator is the only authority (0 == CPU fallback)");
+
+	std::array<Maho::FFoliageLayerPlan, Maho::KFoliageMaxLayers> Plans{};
+	const std::uint32_t PlanCount = Foliage->PlanLayers(Maho::FVec3{ 0.0f, 0.0f, 0.0f },
+		std::span<Maho::FFoliageLayerPlan>(Plans.data(), Plans.size()));
+	Expect(PlanCount == Maho::KFoliageMaxLayers,
+		"Foliage: the plan resolved all three density layers");
+	Expect(Plans[0].Spacing < Plans[1].Spacing && Plans[1].Spacing < Plans[2].Spacing,
+		"Foliage: HARD: the spacing LADDER really climbs (near < mid < far) -- one cell size for a 110 m "
+		"horizon and a 15 m foreground is either 100x too dense up close or 10x too sparse far away");
+	Expect(Plans[0].OuterRadius < Plans[1].OuterRadius && Plans[1].OuterRadius < Plans[2].OuterRadius,
+		"Foliage: the three annuli nest without overlapping");
+	Expect(Plans[0].InnerRadius == 0.0f && Plans[1].InnerRadius == Plans[0].OuterRadius,
+		"Foliage: the rings are contiguous (no gap between the near and the mid layer)");
+
+	const std::uint32_t TotalCells = Maho::FoliageTotalCells(
+		std::span<const Maho::FFoliageLayerPlan>(Plans.data(), PlanCount));
+	std::printf("[Foliage] plan: layers=%u cells=%u (%.0f/%.0f/%.0f m, %.2f/%.2f/%.2f m spacing)\n",
+		static_cast<unsigned>(PlanCount), static_cast<unsigned>(TotalCells),
+		static_cast<double>(Plans[0].OuterRadius), static_cast<double>(Plans[1].OuterRadius),
+		static_cast<double>(Plans[2].OuterRadius), static_cast<double>(Plans[0].Spacing),
+		static_cast<double>(Plans[1].Spacing), static_cast<double>(Plans[2].Spacing));
+	Expect(TotalCells <= Config.MaxVisibleBlades,
+		"Foliage: HARD: the plan's total cell count fits the blade capacity -- the dispatch itself can "
+		"never emit more survivors than the buffer holds, which is what makes the atomic append safe");
+	Expect(TotalCells > Config.MaxVisibleBlades / 4u,
+		"Foliage: the default plan is a real meadow (it uses a meaningful share of the budget)");
+
+	// A TIGHT capacity has to be honoured by the PLAN, not by a clamp in the shader.
+	{
+		Maho::FFoliageConfig Tight = Config;
+		Tight.MaxVisibleBlades = 4096u;
+		Expect(Foliage->Initialize(Tight),
+			"Foliage: a 4096-blade configuration was accepted");
+		std::array<Maho::FFoliageLayerPlan, Maho::KFoliageMaxLayers> TightPlans{};
+		const std::uint32_t TightCount = Foliage->PlanLayers(Maho::FVec3{ 0.0f, 0.0f, 0.0f },
+			std::span<Maho::FFoliageLayerPlan>(TightPlans.data(), TightPlans.size()));
+		const std::uint32_t TightCells = Maho::FoliageTotalCells(
+			std::span<const Maho::FFoliageLayerPlan>(TightPlans.data(), TightCount));
+		std::printf("[Foliage] tight plan: cells=%u of a 4096 budget\n",
+			static_cast<unsigned>(TightCells));
+		Expect(TightCells <= 4096u,
+			"Foliage: HARD: a 4096-blade capacity shrinks the PLAN (the largest layer gives way first)");
+		Expect(TightCells > 0u, "Foliage: the shrunk plan still covers the ground");
+		Expect(Foliage->Initialize(Config), "Foliage: the original configuration was restored");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) The placement kernel: determinism, the ring, and each filter's own rejection reason
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Maho::FFoliageLayerPlan Probe{};
+	Probe.Layer = 0u;
+	Probe.CenterX = 0.0f;
+	Probe.CenterZ = 0.0f;
+	Probe.Spacing = 0.5f;
+	Probe.CountX = 64u;
+	Probe.CountZ = 64u;
+	Probe.InnerRadius = 0.0f;
+	Probe.OuterRadius = 16.0f;
+	Probe.FadeStart = 16.0f;
+	Probe.FadeEnd = 16.0f;
+	Probe.DensityScale = 1.0f;
+	Probe.Seed = 0x9E3779B9u;
+
+	Maho::FFoliagePlacementInput Input{};
+	Input.Height = 0.0f;
+	Input.Normal = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+	Input.Density = 1.0f;
+
+	const std::span<const Maho::FVec4> NoFrustum{};
+	const Maho::FVec2 CameraXZ{ 0.0f, 0.0f };
+
+	const Maho::FFoliageBladeCpu First = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u, 32u,
+		Input, NoFrustum, CameraXZ);
+	const Maho::FFoliageBladeCpu Second = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u, 32u,
+		Input, NoFrustum, CameraXZ);
+	const Maho::FFoliageBladeCpu Neighbour = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 33u, 32u,
+		Input, NoFrustum, CameraXZ);
+	Expect(First.bValid, "Foliage: a flat, dry, fully dense cell grows a blade");
+	Expect(Second.bValid && First.Blade.WorldPos.X == Second.Blade.WorldPos.X
+			&& First.Blade.WorldPos.Y == Second.Blade.WorldPos.Y
+			&& First.Blade.WorldPos.Z == Second.Blade.WorldPos.Z
+			&& First.Blade.PackedYawScale == Second.Blade.PackedYawScale
+			&& First.Blade.BendFactor == Second.Blade.BendFactor,
+		"Foliage: HARD: the placement kernel is DETERMINISTIC -- the same cell is bit-identical on every "
+		"call (a sin-based hash would not survive a vendor change)");
+	Expect(Neighbour.bValid && Neighbour.Blade.WorldPos.X != First.Blade.WorldPos.X,
+		"Foliage: neighbouring cells land at different world X (the hash really jitters instead of "
+		"degenerating into a second lattice)");
+
+	// The lattice is CENTRED on the camera and bounded by the ring.
+	Expect(Maho::FoliageCellCenter(Maho::FVec2{ 0.0f, 0.0f }, 0u, 0u, 64u, 64u, 0.5f).X
+			< -15.0f
+			&& Maho::FoliageCellCenter(Maho::FVec2{ 0.0f, 0.0f }, 63u, 63u, 64u, 64u, 0.5f).X > 15.0f,
+		"Foliage: the cell grid is centred on the camera (cell 0 is the far corner, cell N-1 the other)");
+
+	// The jitter stays inside its own cell (a jitter bigger than the spacing would double the density).
+	{
+		bool  bInsideCell = true;
+		float MaxOffset = 0.0f;
+		for (std::uint32_t CellZ = 20u; CellZ < 44u; ++CellZ)
+		{
+			for (std::uint32_t CellX = 20u; CellX < 44u; ++CellX)
+			{
+				const Maho::FFoliageBladeCpu Placed = Maho::FoliageEvaluateBladePlacementCpu(Config,
+					Probe, CellX, CellZ, Input, NoFrustum, CameraXZ);
+				if (!Placed.bValid)
+				{
+					continue;
+				}
+				const Maho::FVec2 Lattice = Maho::FoliageCellCenter(Maho::FVec2{ 0.0f, 0.0f }, CellX,
+					CellZ, Probe.CountX, Probe.CountZ, Probe.Spacing);
+				const float OffsetX = std::fabs(Placed.Blade.WorldPos.X - Lattice.X);
+				const float OffsetZ = std::fabs(Placed.Blade.WorldPos.Z - Lattice.Y);
+				MaxOffset = (std::max)(MaxOffset, (std::max)(OffsetX, OffsetZ));
+				if (OffsetX > Probe.Spacing * 0.5f + 1.0e-4f || OffsetZ > Probe.Spacing * 0.5f + 1.0e-4f)
+				{
+					bInsideCell = false;
+				}
+			}
+		}
+		std::printf("[Foliage] jitter: worst offset %.4f m of a %.2f m cell\n",
+			static_cast<double>(MaxOffset), static_cast<double>(Probe.Spacing));
+		Expect(bInsideCell,
+			"Foliage: HARD: every jittered blade stays inside its OWN cell (<= half a spacing) -- a wider "
+			"jitter would double the density where two cells overlap");
+		Expect(MaxOffset > Probe.Spacing * 0.25f,
+			"Foliage: the jitter is actually applied (a zero offset would be a rigid lattice)");
+	}
+
+	// Each filter, with its own reason.
+	{
+		Maho::FFoliagePlacementInput Steep = Input;
+		Steep.Normal = Maho::FVec3{ 0.92f, 0.39f, 0.0f }.Normalized();
+		const Maho::FFoliageBladeCpu Cliff = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u,
+			32u, Steep, NoFrustum, CameraXZ);
+		std::printf("[Foliage] filters: slope=%.3f threshold=%.3f -> %s\n",
+			static_cast<double>(Maho::FoliageSlopeFromNormal(Steep.Normal)),
+			static_cast<double>(Config.SlopeThreshold), Maho::ToString(Cliff.Reject));
+		Expect(!Cliff.bValid && Cliff.Reject == Maho::EFoliageReject::SteepSlope,
+			"Foliage: HARD: a 67-degree cliff face grows NO grass (1 - N.y above the slope threshold)");
+
+		Maho::FFoliagePlacementInput Wet = Input;
+		Wet.Height = Config.WaterLevel - 1.0f;
+		const Maho::FFoliageBladeCpu Lake = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u, 32u,
+			Wet, NoFrustum, CameraXZ);
+		Expect(!Lake.bValid && Lake.Reject == Maho::EFoliageReject::Underwater,
+			"Foliage: HARD: a lake bed grows NO grass (the height is below WaterLevel + clearance)");
+
+		Maho::FFoliagePlacementInput Bare = Input;
+		Bare.Density = 0.0f;
+		const Maho::FFoliageBladeCpu Masked = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u,
+			32u, Bare, NoFrustum, CameraXZ);
+		Expect(!Masked.bValid && Masked.Reject == Maho::EFoliageReject::DensityMask,
+			"Foliage: HARD: a zero-density cell grows nothing (the external mask is the authority)");
+
+		const Maho::FFoliageBladeCpu A = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u, 32u,
+			Bare, NoFrustum, CameraXZ);
+		const Maho::FFoliageBladeCpu B = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u, 32u,
+			Bare, NoFrustum, CameraXZ);
+		Expect(A.Reject == B.Reject && A.Reject == Maho::EFoliageReject::DensityMask,
+			"Foliage: the mask rejection is deterministic too (no per-call randomness)");
+
+		// The density mask thins GRADUALLY: half density keeps roughly half the cells.
+		std::uint32_t Kept = 0u;
+		std::uint32_t Total = 0u;
+		Maho::FFoliagePlacementInput Half = Input;
+		Half.Density = 0.5f;
+		for (std::uint32_t CellZ = 0u; CellZ < Probe.CountZ; ++CellZ)
+		{
+			for (std::uint32_t CellX = 0u; CellX < Probe.CountX; ++CellX)
+			{
+				++Total;
+				if (Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, CellX, CellZ, Half, NoFrustum,
+						CameraXZ).bValid)
+				{
+					++Kept;
+				}
+			}
+		}
+		const double KeptRatio = static_cast<double>(Kept) / static_cast<double>(Total);
+		std::printf("[Foliage] density: %.1f %% of the cells survived a 0.5 mask (of %u cells)\n",
+			KeptRatio * 100.0, static_cast<unsigned>(Total));
+		Expect(KeptRatio > 0.35 && KeptRatio < 0.65,
+			"Foliage: HARD: a 0.5 density mask keeps a half of the cells (the mask modulates DENSITY, it "
+			"does not switch the layer on and off)");
+
+		Maho::FFoliageLayerPlan Annulus = Probe;
+		Annulus.OuterRadius = 4.0f;
+		Annulus.FadeStart = 4.0f;
+		Annulus.FadeEnd = 4.0f;
+		// Cell (0, 0) is the grid's far corner (~-15.75 m), i.e. well outside a 4 m ring; the CENTRE cell
+		// (32, 32) is at ~0.25 m and must survive.
+		const Maho::FFoliageBladeCpu Outside = Maho::FoliageEvaluateBladePlacementCpu(Config, Annulus, 0u,
+			0u, Input, NoFrustum, CameraXZ);
+		const Maho::FFoliageBladeCpu Inside = Maho::FoliageEvaluateBladePlacementCpu(Config, Annulus, 32u,
+			32u, Input, NoFrustum, CameraXZ);
+		Expect(!Outside.bValid && Outside.Reject == Maho::EFoliageReject::OutsideRing,
+			"Foliage: HARD: a cell outside the layer's annulus is rejected (the square grid's corners are "
+			"thrown away, which is what keeps the density radial)");
+		Expect(Inside.bValid,
+			"Foliage: HARD: the ring is an ANNULUS, not a hole -- the cells under the camera still grow");
+
+		const std::array<Maho::FVec4, Maho::KFoliageFrustumPlaneCount> EmptyFrustum{
+			Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f }, Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f },
+			Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f }, Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f },
+			Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f }, Maho::FVec4{ 0.0f, 1.0f, 0.0f, -1000.0f } };
+		const Maho::FFoliageBladeCpu Culled = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe, 32u,
+			32u, Input, std::span<const Maho::FVec4>(EmptyFrustum.data(), EmptyFrustum.size()), CameraXZ);
+		Expect(!Culled.bValid && Culled.Reject == Maho::EFoliageReject::Frustum,
+			"Foliage: HARD: a blade whose bounding sphere is outside one of the six planes is culled");
+
+		// A real frustum keeps the blades in front of the camera and drops the ones behind / outside it.
+		const Maho::FMat4 View = Maho::FMat4::LookAt(Maho::FVec3{ 0.0f, 2.0f, -10.0f },
+			Maho::FVec3{ 0.0f, 1.0f, 0.0f }, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		// A deliberately NARROW lens: with 60 degrees the cone would cover most of the test disc and the
+		// cull would be impossible to tell apart from "everything survived".
+		const Maho::FMat4 Projection = Maho::FMat4::Perspective(35.0f * Maho::KPi / 180.0f, 1.0f, 0.25f,
+			300.0f);
+		std::array<Maho::FVec4, Maho::KFoliageFrustumPlaneCount> Planes{};
+		Maho::FoliageExtractFrustumPlanes(Projection * View,
+			std::span<Maho::FVec4>(Planes.data(), Planes.size()));
+		std::uint32_t Visible = 0u;
+		std::uint32_t Hidden = 0u;
+		for (std::uint32_t CellZ = 0u; CellZ < Probe.CountZ; ++CellZ)
+		{
+			for (std::uint32_t CellX = 0u; CellX < Probe.CountX; ++CellX)
+			{
+				const Maho::FFoliageBladeCpu Placed = Maho::FoliageEvaluateBladePlacementCpu(Config, Probe,
+					CellX, CellZ, Input, std::span<const Maho::FVec4>(Planes.data(), Planes.size()),
+					CameraXZ);
+				if (Placed.bValid)
+				{
+					++Visible;
+				}
+				else if (Placed.Reject == Maho::EFoliageReject::Frustum)
+				{
+					++Hidden;
+				}
+			}
+		}
+		std::printf("[Foliage] frustum: visible=%u culled=%u of %u cells\n",
+			static_cast<unsigned>(Visible), static_cast<unsigned>(Hidden),
+			static_cast<unsigned>(Probe.CountX * Probe.CountZ));
+		Expect(Visible > 100u,
+			"Foliage: a real camera still sees a meadow (the frustum is not culling everything)");
+		Expect(Hidden > 100u,
+			"Foliage: HARD: the six-plane test really rejects blades (the ones behind the camera and "
+			"outside the narrow cone) -- a cull that rejects nothing would mean the planes were never used");
+		Expect(Visible + Hidden <= Probe.CountX * Probe.CountZ,
+			"Foliage: every cell is counted once (visible + culled never exceeds the grid)");
+	}
+
+	// The yaw/scale packing round-trips.
+	{
+		bool  bPacking = true;
+		float WorstYaw = 0.0f;
+		float WorstScale = 0.0f;
+		for (std::uint32_t Index = 0u; Index < 512u; ++Index)
+		{
+			const float Yaw = static_cast<float>(Index) * 0.01227f;
+			const float Scale = 0.80f + static_cast<float>(Index) * 0.0009f;
+			const std::uint32_t Packed = Maho::FoliagePackYawScale(Yaw, Scale);
+			const float UnpackedYaw = Maho::FoliageUnpackYaw(Packed);
+			const float UnpackedScale = Maho::FoliageUnpackScale(Packed);
+			const float YawError = std::fabs(UnpackedYaw - Yaw);
+			WorstYaw = (std::max)(WorstYaw, YawError);
+			WorstScale = (std::max)(WorstScale, std::fabs(UnpackedScale - Scale));
+			if (YawError > 0.001f || std::fabs(UnpackedScale - Scale) > 0.001f)
+			{
+				bPacking = false;
+			}
+		}
+		std::printf("[Foliage] packing: worst yaw %.2e rad, worst scale %.2e m\n",
+			static_cast<double>(WorstYaw), static_cast<double>(WorstScale));
+		Expect(bPacking,
+			"Foliage: HARD: the 16-bit yaw / 16-bit scale packing round-trips inside a milli-radian and a "
+			"millimetre -- the 32-byte blade budget costs nothing a pixel could see");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) The wind: the root is EXACTLY pinned and the height falloff is exactly quadratic
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FFoliageWind Wind{};
+		bool  bRootPinned = true;
+		bool  bQuadratic = true;
+		bool  bNotLinear = true;
+		float WorstRoot = 0.0f;
+		float WorstQuadratic = 0.0f;
+		float MinLinearGap = 1.0e30f;
+		float MaxAmplitude = 0.0f;
+
+		for (std::uint32_t Index = 0u; Index < 256u; ++Index)
+		{
+			const float WorldX = static_cast<float>(Index) * 1.731f - 220.0f;
+			const float WorldZ = static_cast<float>(Index) * 0.917f - 120.0f;
+			const float Time = static_cast<float>(Index) * 0.043f;
+
+			const Maho::FVec3 Root = Maho::FoliageWindBendCpu(Maho::FVec2{ WorldX, WorldZ }, 0.0f, Time,
+				Wind);
+			const float RootError = (std::max)((std::max)(std::fabs(Root.X), std::fabs(Root.Y)),
+				std::fabs(Root.Z));
+			WorstRoot = (std::max)(WorstRoot, RootError);
+			if (!(RootError == 0.0f))
+			{
+				bRootPinned = false;
+			}
+
+			const Maho::FVec3 Half = Maho::FoliageWindBendCpu(Maho::FVec2{ WorldX, WorldZ }, 0.5f, Time,
+				Wind);
+			const Maho::FVec3 Full = Maho::FoliageWindBendCpu(Maho::FVec2{ WorldX, WorldZ }, 1.0f, Time,
+				Wind);
+			const float QuadError = (std::max)((std::max)(std::fabs(Half.X - Full.X * 0.25f),
+										   std::fabs(Half.Y - Full.Y * 0.25f)),
+				std::fabs(Half.Z - Full.Z * 0.25f));
+			WorstQuadratic = (std::max)(WorstQuadratic, QuadError);
+			if (QuadError > 1.0e-6f)
+			{
+				bQuadratic = false;
+			}
+
+			const float LinearGap = (std::max)((std::max)(std::fabs(Half.X - Full.X * 0.5f),
+											 std::fabs(Half.Y - Full.Y * 0.5f)),
+				std::fabs(Half.Z - Full.Z * 0.5f));
+			MinLinearGap = (std::min)(MinLinearGap, LinearGap);
+			MaxAmplitude = (std::max)(MaxAmplitude, std::fabs(Full.X) + std::fabs(Full.Z));
+		}
+
+		std::printf("[Foliage] wind: root worst %.1e m, quadratic worst %.1e m, linear gap >= %.4f m, "
+					"peak lateral %.3f m\n",
+			static_cast<double>(WorstRoot), static_cast<double>(WorstQuadratic),
+			static_cast<double>(MinLinearGap), static_cast<double>(MaxAmplitude));
+		Expect(bRootPinned,
+			"Foliage: HARD: at h == 0 the wind displacement is EXACTLY (0, 0, 0) -- the blade root is "
+			"pinned to the ground to the last bit, which is why a meadow does not slide down a hill");
+		Expect(bQuadratic,
+			"Foliage: HARD: h == 0.5 is EXACTLY a quarter of h == 1 -- the `bend * h*h` curve, evaluated "
+			"identically on both sides of the DLL boundary");
+		Expect(bNotLinear && MinLinearGap > 1.0e-4f,
+			"Foliage: HARD: the falloff is NOT linear (a half-height bend would be at least 1e-4 m away "
+			"from where it is) -- the quadratic is real, not a scaled copy");
+		Expect(MaxAmplitude > 0.05f && MaxAmplitude < 4.0f,
+			"Foliage: the wind is a real displacement (metres, bounded), not a rounding error");
+
+		// The gust TRAVELS: the same point is displaced differently a moment later, and two points a
+		// wavelength apart are NOT in phase.
+		const Maho::FVec3 Now = Maho::FoliageWindBendCpu(Maho::FVec2{ 3.0f, -2.0f }, 1.0f, 4.0f, Wind);
+		const Maho::FVec3 Later = Maho::FoliageWindBendCpu(Maho::FVec2{ 3.0f, -2.0f }, 1.0f, 4.7f, Wind);
+		const Maho::FVec3 Far = Maho::FoliageWindBendCpu(Maho::FVec2{ 33.0f, -2.0f }, 1.0f, 4.0f, Wind);
+		Expect(Now.X != Later.X,
+			"Foliage: HARD: the wind ANIMATES (the gust wave travels with time)");
+		Expect(Now.X != Far.X,
+			"Foliage: HARD: the wind is a spatial WAVE -- two points 30 m apart are not in the same phase, "
+			"which is what makes a gust roll across a hillside instead of breathing everywhere at once");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) The interaction field: a radial push, the clamp, the whole-texel re-projection and the decay
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FFoliageInteractionConfig Interaction{};
+		std::vector<Maho::FVec2> Field(static_cast<std::size_t>(Maho::KFoliageInteractionResolution)
+				* Maho::KFoliageInteractionResolution,
+			Maho::FVec2{ 0.0f, 0.0f });
+		Maho::FoliageResetInteractionField(std::span<Maho::FVec2>(Field));
+
+		Maho::FFoliageInteractionState State = Maho::FoliageSnapInteractionState(Maho::FVec2{ 0.0f, 0.0f },
+			Interaction.WorldSize, Maho::KFoliageInteractionResolution);
+		Expect(std::fabs(State.Center.X) <= Interaction.WorldSize
+					/ static_cast<float>(Maho::KFoliageInteractionResolution) * 0.5f + 1.0e-4f,
+			"Foliage: the field centre snaps onto the whole-texel lattice (it never wanders off it)");
+
+		Maho::FFoliageInteractor Foot{};
+		Foot.WorldPos = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Foot.Radius = 8.0f;
+		Foot.Strength = 1.0f;
+
+		Expect(Maho::FoliageStepInteractionFieldCpu(std::span<Maho::FVec2>(Field), State,
+				   Maho::FVec2{ 0.0f, 0.0f }, 0.1f, Interaction,
+				   std::span<const Maho::FFoliageInteractor>(&Foot, 1)),
+			"Foliage: one interaction step ran");
+
+		const Maho::FVec2 Centre = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 0.0f, 0.0f });
+		const Maho::FVec2 Right = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 2.0f, 0.0f });
+		const Maho::FVec2 Left = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ -2.0f, 0.0f });
+
+		// The centre REGION, not the single centre texel: a radial vector field reverses direction across
+		// its source, so a bilinear tap exactly on the singularity cancels to zero by construction. What a
+		// footprint actually flattens is the ring of texels AROUND the foot, which is what this averages.
+		const float Texel = State.WorldSize / static_cast<float>(State.Resolution);
+		float       SumBend = 0.0f;
+		std::uint32_t Samples = 0u;
+		for (std::int32_t OffsetZ = -4; OffsetZ <= 4; ++OffsetZ)
+		{
+			for (std::int32_t OffsetX = -4; OffsetX <= 4; ++OffsetX)
+			{
+				const Maho::FVec2 Sample = Maho::FoliageSampleBendFieldCpu(
+					std::span<const Maho::FVec2>(Field), State,
+					Maho::FVec2{ State.Center.X + static_cast<float>(OffsetX) * Texel,
+						State.Center.Y + static_cast<float>(OffsetZ) * Texel });
+				SumBend += std::sqrt(Sample.X * Sample.X + Sample.Y * Sample.Y);
+				++Samples;
+			}
+		}
+		const float CentreRegion = (Samples > 0u) ? (SumBend / static_cast<float>(Samples)) : 0.0f;
+		const float CentreLength = std::sqrt(Centre.X * Centre.X + Centre.Y * Centre.Y);
+		std::printf("[Foliage] field: centre texel=%.4f centre REGION=%.4f right=(%.3f,%.3f) "
+					"left=(%.3f,%.3f)\n",
+			static_cast<double>(CentreLength), static_cast<double>(CentreRegion),
+			static_cast<double>(Right.X), static_cast<double>(Right.Y), static_cast<double>(Left.X),
+			static_cast<double>(Left.Y));
+		Expect(CentreRegion > 0.5f,
+			"Foliage: HARD: an interactor of strength 1 flattens the central region of the field "
+			"(mean |bend| > 0.5) -- that is the number the demo reads back out of the R16G16 texture");
+		Expect(Right.X > 0.2f && Left.X < -0.2f,
+			"Foliage: HARD: the push is RADIAL -- the texels on the +X side are pushed towards +X and the "
+			"ones on the -X side towards -X, so a footprint opens outwards instead of shearing sideways");
+		Expect(std::fabs(Right.Y) < 0.2f && std::fabs(Left.Y) < 0.2f,
+			"Foliage: the lateral component of that push is ~0 on the axis (the field is a radial one)");
+		Expect(std::fabs(CentreLength) < 0.05f,
+			"Foliage: the exact centre of a perfectly radial push cancels under bilinear filtering (the "
+			"direction reverses across the source) -- which is why the magnitude is graded over the REGION");
+
+		// The re-projection: the camera walks 1.6 m (three 0.5 m texels) and the footprint must stay at
+		// the same WORLD position instead of being dragged along with the square.
+		const Maho::FVec2 BeforeScroll = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 2.0f, 0.0f });
+		Expect(Maho::FoliageStepInteractionFieldCpu(std::span<Maho::FVec2>(Field), State,
+				   Maho::FVec2{ 1.6f, 0.0f }, 0.0f, Interaction, {}),
+			"Foliage: the field scrolled with no decay (dt == 0)");
+		const Maho::FVec2 AfterScroll = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 2.0f, 0.0f });
+		const Maho::FVec2 Dragged = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 3.6f, 0.0f });
+		std::printf("[Foliage] scroll: before=(%.3f) after=(%.3f) dragged=(%.3f)\n",
+			static_cast<double>(BeforeScroll.X), static_cast<double>(AfterScroll.X),
+			static_cast<double>(Dragged.X));
+		Expect(std::fabs(AfterScroll.X - BeforeScroll.X) < 0.05f,
+			"Foliage: HARD: the footprint stays at the SAME world X after a 1.6 m camera move -- the "
+			"field is re-projected by whole texels, so a trail does not crawl");
+		Expect(Dragged.X < std::fabs(AfterScroll.X) * 0.7f,
+			"Foliage: HARD: it did NOT teleport with the camera (the point 1.6 m further on is much "
+			"weaker, which is what proves the offset went the right way)");
+
+		// The elastic recovery: twenty 0.1 s steps with no interactors.
+		for (std::uint32_t Frame = 0u; Frame < 20u; ++Frame)
+		{
+			(void)Maho::FoliageStepInteractionFieldCpu(std::span<Maho::FVec2>(Field), State,
+				Maho::FVec2{ 1.6f, 0.0f }, 0.1f, Interaction, {});
+		}
+		const Maho::FVec2 Settled = Maho::FoliageSampleBendFieldCpu(std::span<const Maho::FVec2>(Field),
+			State, Maho::FVec2{ 2.0f, 0.0f });
+		const float SettledLength = std::sqrt(Settled.X * Settled.X + Settled.Y * Settled.Y);
+		const double Expected = std::exp(-0.1 * static_cast<double>(Interaction.RecoverySpeed) * 20.0);
+		std::printf("[Foliage] recovery: |bend| %.4f after 20 x 0.1 s (closed form exp(-7) = %.2e)\n",
+			static_cast<double>(SettledLength), Expected);
+		Expect(SettledLength < 0.1f,
+			"Foliage: HARD: twenty 0.1 s frames with the interactor REMOVED decay the footprint below "
+			"0.1 -- `exp(-dt * RecoverySpeed)` is the elastic spring-back, and the grass really does "
+			"stand up again");
+		Expect(SettledLength > 0.0f,
+			"Foliage: the decay is asymptotic, not a hard reset (there is still a trace of the print)");
+
+		// The re-projection is a stable identity: stepping with the SAME centre never moves the field.
+		{
+			std::vector<Maho::FVec2> Copy(Field);
+			Maho::FFoliageInteractionState SameState = State;
+			Expect(Maho::FoliageStepInteractionFieldCpu(std::span<Maho::FVec2>(Copy), SameState,
+					   Maho::FVec2{ 1.6f, 0.0f }, 0.0f, Interaction, {}),
+				"Foliage: a zero-dt step at the same centre ran");
+			bool bIdentical = true;
+			for (std::size_t Index = 0; Index < Copy.size(); ++Index)
+			{
+				if (Copy[Index].X != Field[Index].X || Copy[Index].Y != Field[Index].Y)
+				{
+					bIdentical = false;
+					break;
+				}
+			}
+			Expect(bIdentical,
+				"Foliage: HARD: a zero-dt step at the same centre is a bit-identical no-op -- the "
+				"re-projection cannot drift the field when the camera has not moved a texel");
+		}
+
+		// A stack of interactors still respects the clamp.
+		{
+			std::vector<Maho::FVec2> Stack(static_cast<std::size_t>(Maho::KFoliageInteractionResolution)
+					* Maho::KFoliageInteractionResolution,
+				Maho::FVec2{ 0.0f, 0.0f });
+			Maho::FoliageResetInteractionField(std::span<Maho::FVec2>(Stack));
+			Maho::FFoliageInteractionState StackState = Maho::FoliageSnapInteractionState(
+				Maho::FVec2{ 0.0f, 0.0f }, Interaction.WorldSize, Maho::KFoliageInteractionResolution);
+			std::array<Maho::FFoliageInteractor, 4> Crowd{};
+			for (Maho::FFoliageInteractor& One : Crowd)
+			{
+				One.WorldPos = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+				One.Radius = 8.0f;
+				One.Strength = 1.0f;
+			}
+			(void)Maho::FoliageStepInteractionFieldCpu(std::span<Maho::FVec2>(Stack), StackState,
+				Maho::FVec2{ 0.0f, 0.0f }, 0.1f, Interaction,
+				std::span<const Maho::FFoliageInteractor>(Crowd.data(), Crowd.size()));
+			const Maho::FVec2 Crowded = Maho::FoliageSampleBendFieldCpu(
+				std::span<const Maho::FVec2>(Stack), StackState, Maho::FVec2{ 2.0f, 0.0f });
+			const float CrowdedLength = std::sqrt(Crowded.X * Crowded.X + Crowded.Y * Crowded.Y);
+			std::printf("[Foliage] clamp: four stacked interactors -> |bend|=%.4f (max %.2f)\n",
+				static_cast<double>(CrowdedLength), static_cast<double>(Interaction.MaxBend));
+			Expect(CrowdedLength <= Interaction.MaxBend + 1.0e-4f,
+				"Foliage: HARD: four overlapping interactors saturate at MaxBend, they do not sum past it");
+		}
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) The CPU fallback generator (the Vulkan 1.1 path): a synthetic hill, its cliff and its lake
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		// A 128x128 height field: a flat meadow on the +X side, a 60-degree cliff in the middle and a lake
+		// on the -X side. The generator must grow grass only on the meadow.
+		constexpr std::uint32_t KResolution = 128u;
+		constexpr float         KExtent = 128.0f;
+		std::vector<float>      Heights(static_cast<std::size_t>(KResolution) * KResolution, 0.0f);
+		std::vector<std::uint8_t> Mask(static_cast<std::size_t>(KResolution) * KResolution, 255u);
+		for (std::uint32_t Y = 0u; Y < KResolution; ++Y)
+		{
+			for (std::uint32_t X = 0u; X < KResolution; ++X)
+			{
+				const float WorldX = (static_cast<float>(X) + 0.5f) / static_cast<float>(KResolution)
+					* KExtent - KExtent * 0.5f;
+				float Height = 0.0f;
+				if (WorldX < -20.0f)
+				{
+					Height = -6.0f; // the lake bed
+				}
+				else if (WorldX < -8.0f)
+				{
+					// A wall: 8 m wide, 14 m tall => a slope that no blade should survive.
+					Height = (WorldX + 20.0f) / 12.0f * 14.0f;
+				}
+				else
+				{
+					Height = 14.0f + (WorldX + 8.0f) * 0.02f; // the meadow, gently rising
+				}
+				Heights[static_cast<std::size_t>(Y) * KResolution + X] = Height;
+				Mask[static_cast<std::size_t>(Y) * KResolution + X] = 255u;
+			}
+		}
+
+		Maho::FFoliageConfig Hill = Config;
+		Hill.WorldSizeX = KExtent;
+		Hill.WorldSizeZ = KExtent;
+		Hill.HeightmapResolution = KResolution;
+		Hill.WaterLevel = -2.0f; // everything below the meadow's foot is a lake
+		Hill.SlopeThreshold = 0.30f;
+		Hill.MaxVisibleBlades = 8192u;
+		Hill.Layers[0] = Maho::FFoliageLayer{ 0.0f, 20.0f, 0.5f, 0.85f, 1.0f, 0x1234567u };
+		Hill.LayerCount = 1u;
+		Expect(Foliage->Initialize(Hill), "Foliage: the hill configuration was accepted");
+
+		Maho::FFoliageCpuTerrainSource Source{};
+		Source.Heightmap = std::span<const float>(Heights);
+		Source.DensityMask = std::span<const std::uint8_t>(Mask);
+		Source.Resolution = KResolution;
+		Foliage->SetCpuTerrainSource(Source);
+
+		Maho::FFoliageDrawDesc Desc{};
+		Desc.CameraPos = Maho::FVec3{ 20.0f, 14.0f, 0.0f }; // standing on the meadow
+		Desc.ViewProj = Maho::FMat4::Perspective(70.0f * Maho::KPi / 180.0f, 1.0f, 0.25f, 400.0f)
+			* Maho::FMat4::LookAt(Desc.CameraPos, Maho::FVec3{ 0.0f, 10.0f, 0.0f },
+				Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+
+		std::vector<Maho::FFoliageBladeGpu> Blades(4096);
+		const std::uint32_t FirstCount = Foliage->PlaceBladesCpu(Desc,
+			std::span<Maho::FFoliageBladeGpu>(Blades.data(), Blades.size()));
+		std::printf("[Foliage] fallback: %u blades placed over the synthetic hill\n",
+			static_cast<unsigned>(FirstCount));
+		Expect(FirstCount > 100u,
+			"Foliage: HARD: the CPU fallback generator really placed a meadow (the Vulkan 1.1 path draws "
+			"the SAME blades the GPU would have generated)");
+
+		// Every blade stands on the meadow: above the water line, on the flat side, and at the height the
+		// height field says (which is the proof it sampled the caller's own data). The bilinear oracle
+		// below is the TEST's own, written here so the assertion cannot inherit the plugin's rounding.
+		const auto SampleHeight = [&Heights](float WorldX, float WorldZ) -> float
+		{
+			const float U = std::fmin(std::fmax(WorldX / KExtent + 0.5f, 0.0f), 1.0f);
+			const float V = std::fmin(std::fmax(WorldZ / KExtent + 0.5f, 0.0f), 1.0f);
+			const float Resf = static_cast<float>(KResolution);
+			const float X = std::fmin(std::fmax(U * Resf - 0.5f, 0.0f), Resf - 1.0f);
+			const float Y = std::fmin(std::fmax(V * Resf - 0.5f, 0.0f), Resf - 1.0f);
+			const std::uint32_t X0 = static_cast<std::uint32_t>(X);
+			const std::uint32_t Y0 = static_cast<std::uint32_t>(Y);
+			const std::uint32_t X1 = (X0 + 1u < KResolution) ? (X0 + 1u) : X0;
+			const std::uint32_t Y1 = (Y0 + 1u < KResolution) ? (Y0 + 1u) : Y0;
+			const float Fx = X - static_cast<float>(X0);
+			const float Fy = Y - static_cast<float>(Y0);
+			const auto At = [&Heights](std::uint32_t Ix, std::uint32_t Iy) -> float
+			{ return Heights[static_cast<std::size_t>(Iy) * KResolution + Ix]; };
+			const float Top = At(X0, Y0) + (At(X1, Y0) - At(X0, Y0)) * Fx;
+			const float Bottom = At(X0, Y1) + (At(X1, Y1) - At(X0, Y1)) * Fx;
+			return Top + (Bottom - Top) * Fy;
+		};
+
+		bool  bAboveWater = true;
+		bool  bOnMeadow = true;
+		bool  bOnGround = true;
+		float WorstHeightError = 0.0f;
+		for (std::uint32_t Index = 0u; Index < FirstCount; ++Index)
+		{
+			const Maho::FFoliageBladeGpu& Blade = Blades[Index];
+			if (!(Blade.WorldPos.Y > Hill.WaterLevel + Hill.WaterClearance))
+			{
+				bAboveWater = false;
+			}
+			if (!(Blade.WorldPos.X > -9.0f))
+			{
+				bOnMeadow = false; // the cliff and the lake sit below -8 m
+			}
+			const float Sampled = SampleHeight(Blade.WorldPos.X, Blade.WorldPos.Z);
+			const float Error = std::fabs(Sampled - Blade.WorldPos.Y);
+			WorstHeightError = (std::max)(WorstHeightError, Error);
+			if (Error > 0.02f)
+			{
+				bOnGround = false;
+			}
+		}
+		std::printf("[Foliage] fallback: worst root height error %.5f m\n",
+			static_cast<double>(WorstHeightError));
+		Expect(bAboveWater,
+			"Foliage: HARD: no blade stands in the lake (the height filter used the caller's height map)");
+		Expect(bOnMeadow,
+			"Foliage: HARD: no blade grew on the cliff (every root is past the wall's foot)");
+		Expect(bOnGround,
+			"Foliage: HARD: every root sits ON the sampled ground (< 2 cm) -- the fallback samples the "
+			"same height field the terrain would draw");
+
+		// Determinism: the same call twice is bit-identical.
+		std::vector<Maho::FFoliageBladeGpu> Again(4096);
+		const std::uint32_t SecondCount = Foliage->PlaceBladesCpu(Desc,
+			std::span<Maho::FFoliageBladeGpu>(Again.data(), Again.size()));
+		bool bIdentical = (FirstCount == SecondCount);
+		for (std::uint32_t Index = 0u; bIdentical && Index < FirstCount; ++Index)
+		{
+			if (Again[Index].WorldPos.X != Blades[Index].WorldPos.X
+				|| Again[Index].WorldPos.Z != Blades[Index].WorldPos.Z
+				|| Again[Index].PackedYawScale != Blades[Index].PackedYawScale)
+			{
+				bIdentical = false;
+			}
+		}
+		Expect(bIdentical,
+			"Foliage: HARD: the fallback generator is BIT-IDENTICAL across calls -- a frame with no camera "
+			"movement produces exactly the same meadow, so the Mobile track never flickers");
+
+		// A camera that walks 2 m sees a different meadow (the plan is camera-centred, not baked).
+		Maho::FFoliageDrawDesc Walked = Desc;
+		Walked.CameraPos = Maho::FVec3{ 22.0f, 14.0f, 0.0f };
+		const std::uint32_t WalkedCount = Foliage->PlaceBladesCpu(Walked,
+			std::span<Maho::FFoliageBladeGpu>(Again.data(), Again.size()));
+		Expect(WalkedCount > 0u && Again[0].WorldPos.X != Blades[0].WorldPos.X,
+			"Foliage: the meadow follows the camera (its cells are re-centred, not a fixed baked list)");
+
+		Foliage->Shutdown();
+		Expect(!Foliage->IsInitialized(), "Foliage: Shutdown cleared the configuration");
+		Expect(Foliage->GetLayerPlan().empty(),
+			"Foliage: HARD: no layer plan survives Shutdown (no dangling span into freed state)");
+	}
+
+	Modules.UninstallAll();
+	Expect(Maho::GetFoliage() == nullptr && Modules.InstalledCount() == 0,
+		"Foliage: UninstallAll unloaded Foliage.dll and withdrew the IFoliageService");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -14148,6 +16266,9 @@ int main()
 	TestSurfaceCachePlugin();
 	TestAtmospherePlugin();
 	TestPostProcessPlugin();
+	TestTerrainPlugin();
+	TestWaterPlugin();
+	TestFoliagePlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();

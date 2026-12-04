@@ -24,3 +24,32 @@
 #     each other.
 add_subdirectory(Atmosphere)
 add_subdirectory(PostProcess)
+# `Terrain` is the third sibling (M2-A): a GPU CDLOD quadtree with continuous vertex morphing, an
+# eight-layer Height-Lerp + steep-slope triplanar surface and a native `IVirtualTextureBakeProvider`.
+# Its ONLY cross-plugin interface dependency is the header-only `VirtualTexture.Interfaces` -- the RVT is
+# an optional accelerator, and with no `VirtualTexture.dll` installed the terrain renders through its own
+# direct-draw path. `Water` / `Foliage` (M2-B / M2-C) are separate siblings that never name it.
+add_subdirectory(Terrain)
+
+# `Water` is the fourth sibling (M2-B): multiple Gerstner trains with an automatic `sum(Steepness) <= 0.95`
+# anti-knot clamp, the Vlachos dual-phase flowmap, Reverse-Z Beer-Lambert depth absorption, depth-gated
+# screen refraction, two-source shoreline foam, Schlick Fresnel + `TextureCube` reflection, a GGX sun lobe
+# and double-layer counter-flowing Voronoi seabed caustics.
+# Its dependency set is Math + RHI.Interfaces / Render.Interfaces / Log.Interfaces and NOTHING else: the
+# scene colour, the Reverse-Z depth, the optional shoreline distance field and the optional sky cube all
+# arrive as bare `FRHITextureHandle`s, so this DLL never names `Terrain`, `Foliage`, `Atmosphere`,
+# `PostProcess`, `VoxelSDF` or `Projects/*`.
+add_subdirectory(Water)
+
+# `Foliage` is the fifth sibling (M2-C): a GPU compute grass-sea generator (multi-layer density grids +
+# deterministic hash jitter + height-map slope / lake-bed / density / six-plane frustum filters + an atomic
+# compact append), ONE `DrawIndexedIndirect` on HighEnd and a deterministic CPU placement + `DrawIndexed` on
+# the Vulkan 1.1 / Mobile track (where the RHI documents `DrawIndexedIndirect` as a no-op stub), a
+# multi-frequency rolling wind applied as `bend * h*h`, a 128x128 `R16G16_SFloat` interaction bend field that
+# recovers elastically by `exp(-dt * RecoverySpeed)` and re-projects by whole texels, a ground-colour seam and
+# a back-lit subsurface term.
+# Its dependency set is Math + RHI.Interfaces / Render.Interfaces / Log.Interfaces and NOTHING else: the
+# height map, the density mask and the optional ground colour all arrive as bare `FRHITextureHandle`s, so
+# this DLL never names `Terrain`, `Water`, `Atmosphere`, `PostProcess`, `VirtualTexture`, `NanoMesh`,
+# `GPUDriven` or `Projects/*`.
+add_subdirectory(Foliage)

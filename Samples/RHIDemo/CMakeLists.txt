@@ -45,8 +45,15 @@ maho_group_sources(MahoRHIDemo)
 # target. `P4.3` builds a 128x128 HDR fixture, runs the 9-dispatch Bloom pyramid + the 64-bin histogram
 # auto exposure + AgX/ACES + Lift/Gamma/Gain + FXAA 3.11 into an LDR target, and grades the readback --
 # zero `.lib`, zero `vulkan.h`.
+#
+# `Water` (M2-B) is the same kind of entry: `Water.dll` is installed by `StartupModules` and resolved
+# through `Maho::GetWater()`, so this target names only its header-only `.Interfaces` target. `P4.5`
+# rasterizes an inclined seabed into a real Reverse-Z depth target, bakes a native `TextureCube` sky and a
+# shoreline distance field, hands all four textures to the plugin as bare `FRHITextureHandle`s, and grades
+# the water readback (shallow bank brighter / cyan / foamy, deep basin B > R) -- zero `.lib`, zero
+# `vulkan.h`.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
-	VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess)
+	VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -83,6 +90,17 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# `PostProcess/IPostProcess.h` (P4.3 builds an HDR fixture, runs the Bloom pyramid + histogram auto
 	# exposure + AgX/ACES + FXAA chain and imports `KPostProcessGlsl`) is header-only too.
 	PostProcess.Interfaces
+	# `Terrain/ITerrain.h` (P4.4 renders the CDLOD terrain and registers the plugin's own
+	# `IVirtualTextureBakeProvider` into the `VirtualTexture` pool) is header-only too: include paths only,
+	# zero `.lib`, and its `VirtualTexture.Interfaces` dependency is the same header the demo already names.
+	Terrain.Interfaces
+	# `Water/IWater.h` (P4.5 renders the Gerstner water over an inclined Reverse-Z seabed and imports the
+	# public `KWaterGlsl` snippet for its own fixture) is header-only too: include paths only, zero `.lib`.
+	Water.Interfaces
+	# `Foliage/IFoliage.h` (P4.6 renders the GPU-generated meadow through ONE indirect draw and grades the
+	# interaction field, the generated instance count and the rasterized frame through its own compute probe)
+	# is header-only too: include paths only, zero `.lib`.
+	Foliage.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 
