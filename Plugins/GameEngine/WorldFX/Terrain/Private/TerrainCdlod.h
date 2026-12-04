@@ -611,11 +611,19 @@ inline void NodeHeightRange(const FGeneratedHeightfield& Field, const FTerrainCo
 /// a node at level `L` splits while `XZ distance < TerrainLevelSplitRadius(Config, L)`, which is exactly
 /// `MorphEnd[L + 1]`. A child therefore reaches `t == 1` (parent lattice) at the same distance its parent
 /// becomes active, and its parent is still at `t == 0` (its own natural lattice) there.
+/// @param OutDropped When non-null, receives how many frontier nodes the capacity could not hold (`0` in
+///        every normal frame). It exists because a silently truncated frontier is the ONE way this
+///        function can produce a HOLE in the terrain -- the exact symptom "the ground stopped existing
+///        out there" -- so the caller must be able to observe it instead of guessing.
 /// @return How many patches were written (`<= OutNodes.size()`).
 [[nodiscard]] inline std::uint32_t SelectCdlodNodes(const FTerrainConfig& Config,
 	const FGeneratedHeightfield& Field, FVec3 CameraPos, std::span<const FVec4> FrustumPlanes,
-	std::span<FTerrainPatchInstance> OutNodes) noexcept
+	std::span<FTerrainPatchInstance> OutNodes, std::uint32_t* OutDropped = nullptr) noexcept
 {
+	if (OutDropped != nullptr)
+	{
+		*OutDropped = 0u;
+	}
 	if (OutNodes.empty())
 	{
 		return 0u;
@@ -713,6 +721,13 @@ inline void NodeHeightRange(const FGeneratedHeightfield& Field, const FTerrainCo
 		++Count;
 	}
 
+	// The capacity ran out before the frontier did: report the nodes that were never emitted, so a caller
+	// sees "the cut was truncated" instead of a hole it cannot explain. Every normal frame reports 0 (the
+	// frontier of a bounded quadtree is a few dozen patches).
+	if (OutDropped != nullptr && !Stack.empty())
+	{
+		*OutDropped = static_cast<std::uint32_t>(Stack.size());
+	}
 	return static_cast<std::uint32_t>(Count);
 }
 

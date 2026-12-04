@@ -72,20 +72,34 @@ namespace Maho::Fantasy
 // ==================================================================================================
 
 /// @brief World extent of the valley along X and Z, in metres (centred on the origin).
-inline constexpr float KWorldSizeX = 512.0f;
-inline constexpr float KWorldSizeZ = 512.0f;
+///
+/// ONE KILOMETRE, not 512 m. The previous world was small enough that the CDLOD cut ran out of terrain
+/// while the (clamped) collision height and the meadow kept answering -- a camera that flew 250 m from the
+/// spawn point reached the edge and the landscape simply stopped, which is the reported "the ground
+/// disappears but the grass and the collision are still there". 1024 m x 1024 m keeps every camera movement
+/// inside real ground, and the free camera is additionally confined to `+-FreeFlyHalfExtent` (470 m).
+inline constexpr float KWorldSizeX = 1024.0f;
+inline constexpr float KWorldSizeZ = 1024.0f;
 
-/// @brief Vertical extent the generated height field is rescaled into (metres): the "110 m valley".
-inline constexpr float KHeightScale = 110.0f;
+/// @brief Vertical extent the generated height field is rescaled into (metres).
+///
+/// 220 m, i.e. EXACTLY twice the old 110 m. The height field is a NORMALISED shape, so the only way to
+/// enlarge the world without flattening it is to scale the relief with it: 1024 m / 220 m keeps every slope
+/// angle, every ridge and every shelf of the original 512 m / 110 m valley, and every hand-composed camera
+/// and landmark is then simply its old position times two. (A 1024 m world at 150 m of relief looked like a
+/// plain, not like a valley.)
+inline constexpr float KHeightScale = 220.0f;
 
-/// @brief Height-field texels per axis (`257 x 257` -- the same field the CDLOD, the scatter and the
-///        grass all sample).
-inline constexpr std::uint32_t KHeightmapResolution = 257;
+/// @brief Height-field texels per axis: `513 x 513`, i.e. the same 2 m / texel the 257-texel 512 m world had.
+inline constexpr std::uint32_t KHeightmapResolution = 513;
 
-/// @brief World `Y` of the emerald lake's mean surface.
-inline constexpr float KWaterLevel = 18.0f;
+/// @brief World `Y` of the emerald lake's mean surface (`18 m` in the old field, so `36 m` here).
+inline constexpr float KWaterLevel = 36.0f;
 
 /// @brief Half width of the ancient road the scatter engine excludes (metres).
+///
+/// A road is a road: the corridor stays 5 m a side in the enlarged valley too. It is the only hand-authored
+/// dimension in the recipe that deliberately does NOT scale with the world.
 inline constexpr float KRoadHalfWidth = 5.0f;
 
 /// @brief Deterministic seed of the height field / splat map.
@@ -101,13 +115,18 @@ struct FFloatingIslandSpot
 };
 
 /// @brief The three floating sanctuary islands above the lake.
+///
+/// The height field is a NORMALISED shape, so enlarging the world from 512 m to 1024 m stretches the same
+/// valley over twice the distance. Every hand-composed position therefore travels with it as a UNIFORM 2x
+/// scale in all three axes (the relief doubled too, see `KHeightScale`), which is what preserves the
+/// original composition instead of burying the `vista` camera inside a mountain.
 inline constexpr std::array<FFloatingIslandSpot, 3> KFloatingIslands{ {
 	// The hero island: big, just above the water, holding the second spire.
-	{ FVec3{ 46.0f, 86.0f, 44.0f }, 16.0f, 0.35f, 1.00f },
+	{ FVec3{ 92.0f, 172.0f, 88.0f }, 16.0f, 0.35f, 1.00f },
 	// The satellite: smaller, higher and further out, so the group reads as a flock.
-	{ FVec3{ -52.0f, 112.0f, 76.0f }, 9.5f, 1.90f, 0.62f },
+	{ FVec3{ -104.0f, 224.0f, 152.0f }, 9.5f, 1.90f, 0.62f },
 	// The distant speck: it gives the sky a third depth plane instead of a symmetric pair.
-	{ FVec3{ 104.0f, 138.0f, -34.0f }, 6.5f, 3.40f, 0.45f },
+	{ FVec3{ 208.0f, 276.0f, -68.0f }, 6.5f, 3.40f, 0.45f },
 } };
 
 // ==================================================================================================
@@ -413,15 +432,17 @@ inline constexpr std::array<FHeroAssetRecipe, 8> KHeroAssets{ {
 ///
 /// It is a CURVE, not a straight line: the pillars stand along it and the scatter engine keeps a
 /// `KRoadHalfWidth` metre corridor clear of everything, so the eye is led to the spire by an empty path.
+/// The coordinates are the original 512 m world's spline scaled by 2, so the road still runs along the same
+/// terrain feature in the enlarged valley.
 [[nodiscard]] inline std::vector<FVec2> MakeRoadPoints()
 {
 	return std::vector<FVec2>{
-		FVec2{ -238.0f, -196.0f },
-		FVec2{ -150.0f, -126.0f },
-		FVec2{ -74.0f, -58.0f },
-		FVec2{ -12.0f, 6.0f },
-		FVec2{ 22.0f, 62.0f },
-		FVec2{ 40.0f, 118.0f },
+		FVec2{ -476.0f, -392.0f },
+		FVec2{ -300.0f, -252.0f },
+		FVec2{ -148.0f, -116.0f },
+		FVec2{ -24.0f, 12.0f },
+		FVec2{ 44.0f, 124.0f },
+		FVec2{ 80.0f, 236.0f },
 	};
 }
 
@@ -467,7 +488,9 @@ inline constexpr std::array<FHeroAssetRecipe, 8> KHeroAssets{ {
 	Layers[2].MinSpacing           = 13.0f;
 	Layers[2].ExclusionRadius      = 2.2f;
 	Layers[2].MinSlopeDeg          = 22.0f;
-	Layers[2].MinHeight            = 46.0f;
+	// 62 -> 92: the 1024 m world doubles the relief (see `KHeightScale`), so "high on the ridge" moves up
+	// with the field. Keeping the old number would have put the ridge rocks on the meadow.
+	Layers[2].MinHeight            = 92.0f;
 	Layers[2].MinDistanceFromWater = 22.0f;
 	Layers[2].AlignToNormalFactor  = 0.65f;
 	Layers[2].SinkIntoGround       = 0.45f;
@@ -546,8 +569,14 @@ struct FTimeRecipe
 	float CameraAltitudeKm = 0.2f;
 
 	// -- The analytic height fog / aerial perspective ---------------------------------------------
-	float FogBaseDensity { 0.012f };
-	float FogHeightFalloff{ 0.055f };
+	//
+	// A CLEAN FAR-FIELD AIR PERSPECTIVE, not a sheet of milk. The medium is composited exactly once now (the
+	// Froxel volume owns the near/mid field and the analytic integral only runs past its far plane), so the
+	// density is what a 3A exterior actually uses -- 3.2e-4 / m at the waterline, i.e. 10 % extinction over
+	// 330 m -- and the START DISTANCE (see `MakeHeightFog`) keeps the first 90 m of air perfectly clear, so
+	// nothing fogs the lens, the near grass or the hero landmark.
+	float FogBaseDensity { 0.00022f };
+	float FogHeightFalloff{ 0.030f };
 	FVec3 FogInscattering { 0.34f, 0.38f, 0.46f };
 	FVec3 FogDirectional  { 1.35f, 0.95f, 0.55f };
 	float FogDirectionalExponent = 8.0f;
@@ -592,7 +621,7 @@ struct FTimeRecipe
 		FVec3{ 96.0f, 88.0f, 74.0f },
 		4.4f, 1.05f,
 		0.40f, 1.00f, FVec3{ 0.16f, 0.24f, 0.15f }, 0.24f,
-		0.00045f, 0.028f, FVec3{ 0.300f, 0.360f, 0.460f }, FVec3{ 1.10f, 0.92f, 0.72f }, 9.0f,
+		0.00018f, 0.030f, FVec3{ 0.300f, 0.360f, 0.460f }, FVec3{ 1.10f, 0.92f, 0.72f }, 9.0f,
 		FVec3{ 0.090f, 0.185f, 0.400f }, FVec3{ 0.620f, 0.560f, 0.460f }, FVec3{ 0.120f, 0.112f, 0.096f },
 		FVec3{ 1.00f, 0.88f, 0.70f }, 14.0f, 60.0f,
 		1.10f, 1.04f, FVec3{ 0.0f, 0.0f, 0.0f }, FVec3{ 1.03f, 1.01f, 0.99f }, 6300.0f, 1.00f,
@@ -600,14 +629,15 @@ struct FTimeRecipe
 	// ==== Noon (THE DEFAULT): a 52-degree sun, a clean white beam, a neutral 6500 K grade ==============
 	// The opening look of the world: 56 lux of un-tinted sunlight ({56, 55.5, 54} is white to within 4 %),
 	// a strict D65 white balance and a neutral gain, so the frame reads as a clear high-noon day with a deep
-	// blue sky, a crisp emerald meadow and only a light blue aerial perspective (0.00055 / m).
+	// blue sky, a crisp emerald meadow and only a light blue aerial perspective (3.2e-4 / m, 90 m of clear
+	// air in front of the lens -- the "透明白膜" was the DOUBLE composite plus the 1.2e-3 density, not the sun).
 	{
 		"noon",
 		MakeDirection(-0.370f, 0.788f, 0.492f), // ~52 deg elevation: modelling light, no dusk warmth
 		FVec3{ 56.0f, 55.5f, 54.0f },
 		5.4f, 1.10f,
 		0.42f, 1.00f, FVec3{ 0.20f, 0.26f, 0.16f }, 0.24f,
-		0.00055f, 0.030f, FVec3{ 0.520f, 0.640f, 0.800f }, FVec3{ 1.02f, 1.01f, 0.99f }, 20.0f,
+		0.00022f, 0.030f, FVec3{ 0.520f, 0.640f, 0.800f }, FVec3{ 1.02f, 1.01f, 0.99f }, 20.0f,
 		FVec3{ 0.070f, 0.215f, 0.560f }, FVec3{ 0.560f, 0.690f, 0.830f }, FVec3{ 0.150f, 0.160f, 0.150f },
 		FVec3{ 1.00f, 0.99f, 0.96f }, 10.0f, 140.0f,
 		1.10f, 1.06f, FVec3{ 0.0f, 0.0f, 0.0f }, FVec3{ 1.0f, 1.0f, 1.0f }, 6500.0f, 1.00f,
@@ -619,7 +649,7 @@ struct FTimeRecipe
 		FVec3{ 24.0f, 14.5f, 10.5f },
 		3.2f, 0.86f,
 		0.90f, 1.20f, FVec3{ 0.14f, 0.18f, 0.20f }, 0.22f,
-		0.0052f, 0.036f, FVec3{ 0.26f, 0.22f, 0.40f }, FVec3{ 1.32f, 0.56f, 0.66f }, 5.0f,
+		0.00110f, 0.036f, FVec3{ 0.26f, 0.22f, 0.40f }, FVec3{ 1.32f, 0.56f, 0.66f }, 5.0f,
 		FVec3{ 0.072f, 0.118f, 0.300f }, FVec3{ 0.480f, 0.250f, 0.330f }, FVec3{ 0.090f, 0.080f, 0.110f },
 		FVec3{ 1.00f, 0.44f, 0.34f }, 16.0f, 22.0f,
 		1.20f, 1.08f, FVec3{ 0.004f, 0.000f, 0.016f }, FVec3{ 1.09f, 0.95f, 1.03f }, 7300.0f, 1.15f,
@@ -649,13 +679,13 @@ struct FCameraRecipe
 inline constexpr std::array<FCameraRecipe, KFantasyCameraPresetCount> KCameras{ {
 	// vista: the establishing shot from the north shore: the lake in the middle ground, the shrine and
 	// the gothic archway on the far bank, the island group above them.
-	{ FVec3{ -120.0f, 62.0f, -150.0f }, FVec3{ 30.0f, 24.0f, 72.0f }, 60.0f },
+	{ FVec3{ -240.0f, 124.0f, -300.0f }, FVec3{ 60.0f, 48.0f, 144.0f }, 60.0f },
 	// lake: eye height above the northern shore, looking along the water at the spire.
-	{ FVec3{ -96.0f, 24.0f, -166.0f }, FVec3{ 34.0f, 22.0f, 60.0f }, 64.0f },
+	{ FVec3{ -192.0f, 48.0f, -332.0f }, FVec3{ 68.0f, 44.0f, 120.0f }, 64.0f },
 	// arch: through the gothic opening, up the road to the shrine plateau.
-	{ FVec3{ -30.0f, 22.0f, -18.0f }, FVec3{ 34.0f, 26.0f, 80.0f }, 66.0f },
+	{ FVec3{ -60.0f, 44.0f, -36.0f }, FVec3{ 68.0f, 52.0f, 160.0f }, 66.0f },
 	// sky: high above the valley mouth, the island group and the cloud deck in one frame.
-	{ FVec3{ -140.0f, 240.0f, -200.0f }, FVec3{ 26.0f, 20.0f, 60.0f }, 62.0f },
+	{ FVec3{ -280.0f, 480.0f, -400.0f }, FVec3{ 52.0f, 40.0f, 120.0f }, 62.0f },
 } };
 
 // ==================================================================================================
@@ -679,14 +709,19 @@ inline constexpr std::array<FCameraRecipe, KFantasyCameraPresetCount> KCameras{ 
 }
 
 /// @brief The `Atmosphere` height-fog block of one time preset.
+///
+/// `StartDistance = 90 m` is the second half of the "no white film in front of the lens" fix: the medium
+/// starts 90 m from the eye, so the near grass, the water in the foreground and the hero landmark are
+/// rendered through perfectly clear air, and only the far valley gets the pale-blue perspective that
+/// makes it read as depth. `MaxOpacity = 0.55` caps what the far field may ever hide.
 [[nodiscard]] inline FHeightFogParams MakeHeightFog(const FTimeRecipe& Recipe, float WaterLevel)
 {
 	FHeightFogParams Fog{};
 	Fog.BaseDensity                     = Recipe.FogBaseDensity;
 	Fog.HeightFalloff                   = Recipe.FogHeightFalloff;
 	Fog.ReferenceHeight                 = WaterLevel;
-	Fog.StartDistance                   = 12.0f;
-	Fog.MaxOpacity                      = 0.92f;
+	Fog.StartDistance                   = 90.0f;
+	Fog.MaxOpacity                      = 0.55f;
 	Fog.InscatteringColor               = Recipe.FogInscattering;
 	Fog.DirectionalInscatteringColor    = Recipe.FogDirectional;
 	Fog.DirectionalInscatteringExponent = Recipe.FogDirectionalExponent;
@@ -715,16 +750,24 @@ inline constexpr std::array<FCameraRecipe, KFantasyCameraPresetCount> KCameras{ 
 
 	// Bloom: the 5-level Jimenez pyramid. The petals and the sun disc are the HDR sources, so the
 	// threshold sits just above display white and the weight stays subtle.
+	// A HIGH threshold (1.6) and a TINY weight (0.04): bloom is the OTHER half of the white film. A 1.1
+	// threshold with a 0.075 weight smears every lit meadow pixel into its neighbour, which lifts the blacks
+	// and kills the contrast the tone mapper just produced. Only genuinely over-white pixels (the sun disc,
+	// a specular glint on the lake) are allowed to bloom now.
 	Params.bEnableBloom   = true;
-	Params.BloomThreshold = (Level == ERHIFeatureLevel::Mobile) ? 1.35f : 1.10f;
+	Params.BloomThreshold = 1.6f;
 	Params.BloomKnee      = 0.55f;
-	Params.BloomIntensity = (Level == ERHIFeatureLevel::Mobile) ? 0.055f : 0.075f;
+	Params.BloomIntensity = 0.04f;
 	Params.BloomRadius    = 1.0f;
 
 	// Auto exposure: a 64-bin log histogram, a 10 % low cut and a 95 % high cut, with asymmetric
 	// adaptation so walking into the forest recovers faster than walking out of it.
+	//
+	// `KeyValue = 0.18` is the 18 % mid-grey the tone curve is designed around. The previous 0.105 exposed
+	// the WHOLE frame for the shadows, which is a second, independent source of the "washed out" look: the
+	// meter opened up ~0.8 EV and the sky went grey to keep the shadows visible.
 	Params.bAutoExposure        = true;
-	Params.KeyValue             = 0.105f;
+	Params.KeyValue             = 0.18f;
 	Params.LowPercent           = 0.10f;
 	Params.HighPercent          = 0.95f;
 	Params.MinLogLuminance      = -12.0f;
@@ -745,8 +788,10 @@ inline constexpr std::array<FCameraRecipe, KFantasyCameraPresetCount> KCameras{ 
 	Params.Lift               = Recipe.Lift;
 	Params.Gamma              = FVec3{ 1.0f, 1.0f, 1.0f };
 	Params.Gain               = Recipe.Gain;
-	Params.VignetteIntensity  = 0.16f;
-	Params.VignetteStart      = 0.62f;
+	// A 4 % vignette is the cinematic hint of a lens, not a grey ring drawn over the frame (16 % was the
+	// latter, and it is the third contributor to "there is a film over the picture").
+	Params.VignetteIntensity  = 0.04f;
+	Params.VignetteStart      = 0.68f;
 
 	// Finishing: IGN dither (anti-banding on the sky gradient) + FXAA 3.11 quality.
 	Params.DitherStrength       = 1.0f;

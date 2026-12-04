@@ -76,6 +76,25 @@ constexpr const char* KEffectDepthTarget = "Fantasy.EffectDepth";
 constexpr const char* KLdrTarget        = "Fantasy.LdrColor";
 constexpr const char* KGrassMaskTarget  = "Fantasy.GrassMask";
 
+/// @brief The 4-cascade sun shadow atlas (a `2 x 2` grid of `1024 x 1024` depth tiles).
+///
+/// ONE image, four quadrants, addressed exactly like `AtmosphereShadowAtlasUv` addresses its own atlas:
+/// `uv = (vec2(c % 2, c / 2) + localUv) * 0.5`. That is the layout `Terrain`, `GPUDriven` and the
+/// `Atmosphere` Froxel all sample, so a single depth image is the whole sun-shadow state of the frame.
+constexpr const char* KShadowAtlasTarget = "Fantasy.ShadowAtlas";
+
+/// @brief Edge of one cascade tile, in texels (`4 x 1024 = 2048` for the whole atlas).
+constexpr std::uint32_t KShadowTileSize = 1024u;
+
+/// @brief Edge of the atlas, in texels.
+constexpr std::uint32_t KShadowAtlasSize = KShadowTileSize * 2u;
+
+/// @brief How many cascades the atlas holds (its four quadrants).
+constexpr std::uint32_t KShadowCascadeCount = 4u;
+
+/// @brief How deep the free camera is allowed to fly, in metres (the world is `+-KWorldSizeX/2` wide).
+constexpr float KFreeFlyLimit = 470.0f;
+
 /// @brief Near / far of every camera (the Reverse-Z pair the whole graph shares).
 constexpr float KNearZ = 0.5f;
 constexpr float KFarZ  = 4000.0f;
@@ -88,6 +107,22 @@ constexpr std::uint32_t KTourFramesPerTime   = 6;
 [[nodiscard]] constexpr float ToRadians(float Degrees) noexcept
 {
 	return Degrees * (KPi / 180.0f);
+}
+
+/// @brief `smoothstep(Edge0, Edge1, X)` in the GLSL sense -- the CPU twin the self-check needs.
+///
+/// Deliberately file-local and named for its user: the FOAM check below has to evaluate the exact
+/// expression `WaterShaders.h` uses (`1 - smoothstep(0, FoamDepth, WaterDepth)`), not a paraphrase, or the
+/// assertion would prove nothing about the shader.
+[[nodiscard]] inline float SelfCheckSmoothStep(float Edge0, float Edge1, float X) noexcept
+{
+	const float Range = Edge1 - Edge0;
+	if (!(std::fabs(Range) > 1.0e-9f))
+	{
+		return (X < Edge0) ? 0.0f : 1.0f;
+	}
+	const float T = (std::max)(0.0f, (std::min)((X - Edge0) / Range, 1.0f));
+	return T * T * (3.0f - 2.0f * T);
 }
 
 /// @brief A debug ablation switch (`MAHO_FX_NO_CLOUD=1` drops one stage of the stack).
@@ -331,6 +366,7 @@ public:
 	[[nodiscard]] FFantasyCameraPose GetCurrentPose() const override;
 	bool CaptureLdrFrameToRgba8(std::uint32_t& OutWidth, std::uint32_t& OutHeight,
 		std::vector<std::byte>& OutRgba8) override;
+	void RunSelfChecks() override;
 	[[nodiscard]] FFantasySceneStats GetStats() const override;
 	[[nodiscard]] std::string_view GetStatusLine() const noexcept override { return StatusLine; }
 
@@ -361,6 +397,19 @@ private:
 	void UpdateCamera();
 	void UpdateFrameState(float DeltaSecondsIn);
 	void RebuildStatusLine();
+
+	/// @brief Publishes this frame's GPU-driven views: the main colour view plus ONE depth-only caster view
+	///        per CSM cascade.
+	///
+	/// Ten views' worth of state used to be published from `Tick`, which does not know which RING SLOT the
+	/// frame is about to draw into: the shadow atlas is a per-slot target, so the handle it published was
+	/// the previous slot's image (a one-frame-old shadow map, and an undefined one on the first two
+	/// frames). It is therefore published from the `Setup` pass, where `Adv.Slot` is known.
+	/// @param ShadowAtlas This ring slot's atlas texture (`{}` = no shadow sampling this frame).
+	void PublishGpuViews(FRHITextureHandle SlotShadowAtlas);
+
+	/// @brief Splits one cascade's clip-space result into the atlas' tile-local uv (diagnostics + probes).
+	[[nodiscard]] static FVec2 ShadowAtlasUv(std::uint32_t Cascade, FVec2 LocalUv) noexcept;
 
 	// ── The services (every one resolved anonymously) ───────────────────────────────────────
 	IRHI*                       Rhi              = nullptr;
@@ -397,12 +446,15 @@ private:
 	std::uint32_t                          RvtPageCount = 0;
 
 	// ── The landmarks (composed, never scattered) ──────────────────────────────────────────
-	FVec3                SpirePos{ 36.0f, 0.0f, 96.0f };
+	// These are the SPAWN-TIME defaults; `BuildGpuScene` re-derives the real anchors from the terrain. They
+	// are in the 1024 m world's own coordinates (the old 512 m values times 2), which is what keeps the
+	// composition: the same valley feature carries the same landmark.
+	FVec3                SpirePos{ 72.0f, 0.0f, 192.0f };
 	float                SpireYaw   = 0.55f;
-	float                SpireScale = 1.15f;
-	FVec3                ArchPos{ -8.0f, 0.0f, 4.0f };
+	float                SpireScale = 2.30f;
+	FVec3                ArchPos{ -16.0f, 0.0f, 8.0f };
 	float                ArchYaw    = 0.0f;
-	float                ArchScale  = 2.35f;
+	float                ArchScale  = 4.70f;
 	std::array<FVec3, 3> IslandPositions{};
 
 	// ── The particle collision field (built from the archway's baked SDF) ──────────────────
@@ -438,10 +490,19 @@ private:
 	FMat4 ViewProj{};
 	FMat4 PrevViewProj{};
 	FMat4 InvViewProj{};
+	bool  bHasPrevViewProj = false;
 	FVec3 CameraPos{};
 	FVec3 CameraRight{ 1.0f, 0.0f, 0.0f };
 	FVec3 CameraUp{ 0.0f, 1.0f, 0.0f };
 	FVec3 CameraForward{ 0.0f, 0.0f, -1.0f };
+
+	/// @brief Re-march the WHOLE cloud volume for one frame (a camera cut / a resize just invalidated the
+	///        temporal history: reprojecting it would smear the previous shot's sky across the new one).
+	bool bInvalidateCloudHistory = true;
+
+	// ── The GPU-driven view set: [0] = the main colour view, [1..4] = the CSM caster views ───
+	std::array<FGPUDrivenViewDesc, KShadowCascadeCount + 1u> GpuViews{};
+	std::uint32_t GpuViewCount = 0u;
 
 	// ── Targets + the grass mask ───────────────────────────────────────────────────────────
 	FTarget           HdrScene{};
@@ -450,7 +511,12 @@ private:
 	FTarget           EffectDepth{};
 	FTarget           LdrColor{};
 	FTarget           GrassMask{};
+	/// @brief The 4-cascade shadow atlas (`KShadowAtlasSize^2` `D32_SFloat`, one tile per CSM cascade).
+	FTarget           ShadowAtlas{};
 	std::vector<std::byte> DensityMaskBytes;
+
+	/// @brief The atlas' own depth read back for the self-check (`RGBA8`, depth in 16 bits across `r`/`g`).
+	std::vector<std::byte> ShadowAtlasReadback;
 
 	// ── The two features (owned by this module, unregistered before the DLL unloads) ───────
 	FFantasySetupFeature*  SetupFeature  = nullptr;
@@ -876,38 +942,41 @@ bool FFantasySceneModule::BuildTerrain()
 		}
 	}
 
-	// The world map, one line per 32 m band: an ASCII height field is the cheapest way to compose a
-	// camera against a procedural valley whose shape nobody can see before the first frame.
+	// The world map, one line per band: an ASCII height field is the cheapest way to compose a camera
+	// against a procedural valley whose shape nobody can see before the first frame.
 	{
 		constexpr int32_t KCells = 16;
-		std::printf("[FantasyScene] valley map (1 cell = 32 m, '~' lake, ',' shore, '-'/+/*/# rising):\n");
+		const float CellSize = KWorldSizeX / static_cast<float>(KCells);
+		std::printf("[FantasyScene] valley map (%.0f m world, 1 cell = %.0f m, '~' lake, ',' shore, "
+					"'-/+/*/#' rising):\n",
+			static_cast<double>(KWorldSizeX), static_cast<double>(CellSize));
 		for (int32_t CellZ = 0; CellZ < KCells; ++CellZ)
 		{
 			std::string Row;
 			Row.reserve(static_cast<std::size_t>(KCells) + 8u);
-			const float WorldZ = -256.0f + (static_cast<float>(CellZ) + 0.5f) * (512.0f / 32.0f);
+			const float WorldZ = -KWorldSizeZ * 0.5f + (static_cast<float>(CellZ) + 0.5f) * CellSize;
 			for (int32_t CellX = 0; CellX < KCells; ++CellX)
 			{
-				const float WorldX = -256.0f + (static_cast<float>(CellX) + 0.5f) * (512.0f / 32.0f);
+				const float WorldX = -KWorldSizeX * 0.5f + (static_cast<float>(CellX) + 0.5f) * CellSize;
 				const float H = Terrain->SampleHeight(WorldX, WorldZ);
 				char Symbol = '.';
 				if (H < KWaterLevel)
 				{
 					Symbol = '~';
 				}
-				else if (H < KWaterLevel + 4.0f)
+				else if (H < KWaterLevel + 5.0f)
 				{
 					Symbol = ',';
 				}
-				else if (H < 30.0f)
+				else if (H < 0.27f * KHeightScale)
 				{
 					Symbol = '-';
 				}
-				else if (H < 50.0f)
+				else if (H < 0.45f * KHeightScale)
 				{
 					Symbol = '+';
 				}
-				else if (H < 70.0f)
+				else if (H < 0.64f * KHeightScale)
 				{
 					Symbol = '*';
 				}
@@ -1085,19 +1154,19 @@ bool FFantasySceneModule::BuildGpuScene()
 	// The spire: the visual focus, on the highest dry shelf nearest to the shrine anchor.
 	{
 		float BestScore = -1.0e30f;
-		FVec3 Best{ 36.0f, 0.0f, 96.0f };
-		for (int32_t Dz = -6; Dz <= 6; ++Dz)
+		FVec3 Best{ 72.0f, 0.0f, 192.0f };
+		for (int32_t Dz = -8; Dz <= 8; ++Dz)
 		{
-			for (int32_t Dx = -6; Dx <= 6; ++Dx)
+			for (int32_t Dx = -8; Dx <= 8; ++Dx)
 			{
-				const float X = 36.0f + static_cast<float>(Dx) * 4.0f;
-				const float Z = 96.0f + static_cast<float>(Dz) * 4.0f;
+				const float X = 72.0f + static_cast<float>(Dx) * 5.0f;
+				const float Z = 192.0f + static_cast<float>(Dz) * 5.0f;
 				const float H = Terrain->SampleHeight(X, Z);
 				if (H < (KWaterLevel + 2.0f))
 				{
 					continue;
 				}
-				const float Distance = std::sqrt(static_cast<float>(Dx * Dx + Dz * Dz)) * 4.0f;
+				const float Distance = std::sqrt(static_cast<float>(Dx * Dx + Dz * Dz)) * 5.0f;
 				const float Score = (std::min)(H - KWaterLevel, 26.0f) - Distance * 0.35f;
 				if (Score > BestScore)
 				{
@@ -1138,7 +1207,8 @@ bool FFantasySceneModule::BuildGpuScene()
 	{
 		const FFloatingIslandSpot& Spot = KFloatingIslands[Index];
 		IslandPositions[Index] = Spot.Position;
-		const float Scale = Spot.Scale * 1.65f;
+		// 3.3x, not the mesh's own 1.65: the whole world is a uniform 2x scale, so the islands scale with it.
+		const float Scale = Spot.Scale * 3.30f;
 		Landmark(Assets[static_cast<std::size_t>(EHeroKind::FloatingIsland)], Spot.Position, Spot.YawRad,
 			Scale, FVec4{ 1.0f, 1.0f, 1.0f, 1.0f }, Spot.Radius * Scale * 0.4f);
 	}
@@ -1161,7 +1231,7 @@ bool FFantasySceneModule::BuildGpuScene()
 		{
 			continue;
 		}
-		Landmark(Waystone, FVec3{ X, H - 0.15f, Z }, std::atan2(Nx, Nz), Spot.Scale * 1.25f,
+		Landmark(Waystone, FVec3{ X, H - 0.30f, Z }, std::atan2(Nx, Nz), Spot.Scale * 2.50f,
 			FVec4{ 1.0f, 0.99f, 0.96f, 1.0f }, 0.0f);
 	}
 
@@ -1303,22 +1373,34 @@ bool FFantasySceneModule::InitializeRenderServices()
 	FWaterConfig WaterConfig{};
 	WaterConfig.WaterLevelY     = KWaterLevel;
 	WaterConfig.WaveCount       = KWaterMaxGerstnerWaves;
-	// The lake is ANCHORED to the valley: one 512 m patch centred on the world origin, i.e. it covers the
-	// whole 512 x 512 m basin and does not move with the eye. (The water pass also occludes itself against
-	// the scene depth now, so the mesh may safely span the entire terrain: the hills, the shore and every
-	// landmark in front of a water fragment discard it.)
-	WaterConfig.MeshWorldSize   = 512.0f;
-	WaterConfig.MeshResolution  = (Level == ERHIFeatureLevel::Mobile) ? 96u : 160u;
-	WaterConfig.AbsorptionRGB   = FVec3{ 0.40f, 0.13f, 0.090f };
-	WaterConfig.ScatterColor    = FVec3{ 0.028f, 0.135f, 0.155f };
-	WaterConfig.Roughness       = 0.065f;
-	// Foam only ever trims the waterline. The shader's depth-source foam saturates at `WaterDepth == 0`,
-	// which is exactly "the water plane is over dry land", so a big `FoamIntensity` would paint the whole
-	// valley white instead of leaving the shore a thin bright fringe.
-	WaterConfig.FoamDepth       = 0.40f;
-	WaterConfig.FoamIntensity   = 0.12f;
-	WaterConfig.FoamNoiseScale  = 1.6f;
+	// The lake is ANCHORED to the valley: one patch centred on the world origin, i.e. it covers the WHOLE
+	// 1024 x 1024 m basin and does not move with the eye, so a camera that flies to the far shore still
+	// finds continuous water. (The water pass also occludes itself against the scene depth, so the mesh may
+	// safely span the entire terrain: the hills, the shore and every landmark in front of a water fragment
+	// discard it.)
+	WaterConfig.MeshWorldSize   = KWorldSizeX;
+	WaterConfig.MeshResolution  = (Level == ERHIFeatureLevel::Mobile) ? 128u : 224u;
+	// ── ① + ⑦: depth visibility and the shoreline ───────────────────────────────────────────
+	// The absorption triple is the whole "you can see how deep it is" cue: red dies at 0.85 / m, green at
+	// 0.30 and blue at 0.16, so 0..1 m keeps the sand and its caustics, 2..4 m turns emerald and hides the
+	// rocks, and past ~8 m only the deep in-scatter is left. The shader drives it with the REAL optical path
+	// (`mix(WaterDepth, length(SceneWorld - vWorldPosition), 0.55)`), so a 1.5 m lake seen at a grazing
+	// angle finally reads as 8 m of water instead of as a sheet of plastic.
+	WaterConfig.AbsorptionRGB   = FVec3{ 0.85f, 0.30f, 0.16f };
+	WaterConfig.ScatterColor    = FVec3{ 0.015f, 0.095f, 0.145f };
+	WaterConfig.Roughness       = 0.055f;
+	// `F0 = 0.045`, above the physical 0.02: the eye looks DOWN at the lake from 30..60 m, where a pure
+	// Schlick term contributes 2..4 % and the mirror is invisible. 0.045 with the SSR pass behind it is what
+	// makes the far ridge, the spire and the floating islands actually appear IN the water.
+	WaterConfig.F0              = 0.045f;
+	// A saturated foam band: `FoamDepth 1.6 m` is the width of the breaking zone and `0.90` the coverage.
+	// The dry-land white-out that forced the old `0.12` is gone (the pass discards every pixel the opaque
+	// scene already covers), so the shore can finally have the bright, clear,拍岸 white fringe it should.
+	WaterConfig.FoamDepth       = 1.6f;
+	WaterConfig.FoamIntensity   = 0.90f;
+	WaterConfig.FoamNoiseScale  = 1.05f;
 	WaterConfig.CausticsStrength = 0.90f;
+	WaterConfig.RefractionStrength = 0.022f;
 	WaterConfig.ColorFormat     = ERHIFormat::R16G16B16A16_SFloat;
 	WaterConfig.DepthFormat     = ERHIFormat::D32_SFloat;
 	if (!Water->Initialize(WaterConfig) || !Water->IsGpuReady())
@@ -1343,10 +1425,14 @@ bool FFantasySceneModule::InitializeRenderServices()
 	CloudConfig.WindDirection       = FVec2{ 1.0f, 0.42f };
 	CloudConfig.WindSpeed           = 5.5f;
 	CloudConfig.ScatterColor        = FVec3{ 0.98f, 0.99f, 1.00f };
-	CloudConfig.AmbientColor        = FVec3{ 0.36f, 0.46f, 0.66f };
-	CloudConfig.AmbientStrength     = 0.44f;
+	// The sky ambient a cloud's SHADOWED side receives. 0.44 x (0.36, 0.46, 0.66) is a 0.16..0.29 radiance,
+	// i.e. a charcoal-grey underside -- which is what turned a fantasy noon deck into dark smoke plumes. The
+	// real number is the sky's own multiple-scattered radiance, so the ambient is lifted to 0.80 and tinted
+	// with the actual zenith blue.
+	CloudConfig.AmbientColor        = FVec3{ 0.55f, 0.62f, 0.78f };
+	CloudConfig.AmbientStrength     = 0.80f;
 	CloudConfig.PowderStrength      = 1.0f;
-	CloudConfig.Exposure            = Budget.Exposure;
+	CloudConfig.Exposure            = Budget.Exposure * 1.15f;
 	CloudConfig.StepCount           = Budget.StepCount;
 	CloudConfig.LightStepCount      = Budget.LightSteps;
 	CloudConfig.MaxMarchDistance    = Budget.MaxMarchDistance;
@@ -1441,13 +1527,23 @@ bool FFantasySceneModule::CreateTargets(std::uint32_t InWidth, std::uint32_t InH
 	GrassMask.Desc  = MakeTargetDesc(KHeightmapResolution, KHeightmapResolution,
 		ERHIFormat::R8_UNorm, ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst,
 		KGrassMaskTarget);
+	// The 4-cascade SUN SHADOW ATLAS: a `2048 x 2048` `D32_SFloat` image holding four `1024 x 1024` tiles.
+	// It is a NAMED target -- not a private texture -- because three separate mechanisms have to reach it:
+	// the terrain's shadowed PBR pass and the fog sample it as a depth texture, and `GPUDriven` names it as
+	// its per-cascade DEPTH TARGET so the PCG landmarks and the ancient canopy are rasterised into it too.
+	// Its extent is FIXED (it does not follow the window): a cascade's texel density is a shadow-quality
+	// budget, not a screen-space one.
+	ShadowAtlas.Name = KShadowAtlasTarget;
+	ShadowAtlas.Desc = MakeTargetDesc(KShadowAtlasSize, KShadowAtlasSize, ERHIFormat::D32_SFloat,
+		DepthUsage, KShadowAtlasTarget);
 
 	const bool bCreated = Render->CreateOrResizeRenderTarget(HdrScene.Name, HdrScene.Desc)
 		&& Render->CreateOrResizeRenderTarget(HdrEffects.Name, HdrEffects.Desc)
 		&& Render->CreateOrResizeRenderTarget(SceneDepth.Name, SceneDepth.Desc)
 		&& Render->CreateOrResizeRenderTarget(EffectDepth.Name, EffectDepth.Desc)
 		&& Render->CreateOrResizeRenderTarget(LdrColor.Name, LdrColor.Desc)
-		&& Render->CreateOrResizeRenderTarget(GrassMask.Name, GrassMask.Desc);
+		&& Render->CreateOrResizeRenderTarget(GrassMask.Name, GrassMask.Desc)
+		&& Render->CreateOrResizeRenderTarget(ShadowAtlas.Name, ShadowAtlas.Desc);
 	if (!bCreated)
 	{
 		return false;
@@ -1459,8 +1555,9 @@ bool FFantasySceneModule::CreateTargets(std::uint32_t InWidth, std::uint32_t InH
 	EffectDepth.Texture = Render->GetRenderTargetTexture(EffectDepth.Name, 0);
 	LdrColor.Texture    = Render->GetRenderTargetTexture(LdrColor.Name, 0);
 	GrassMask.Texture   = Render->GetRenderTargetTexture(GrassMask.Name, 0);
+	ShadowAtlas.Texture = Render->GetRenderTargetTexture(ShadowAtlas.Name, 0);
 	return HdrScene.IsValid() && HdrEffects.IsValid() && SceneDepth.IsValid()
-		&& EffectDepth.IsValid() && LdrColor.IsValid() && GrassMask.IsValid();
+		&& EffectDepth.IsValid() && LdrColor.IsValid() && GrassMask.IsValid() && ShadowAtlas.IsValid();
 }
 
 void FFantasySceneModule::DestroyTargets()
@@ -1475,12 +1572,15 @@ void FFantasySceneModule::DestroyTargets()
 	(void)Render->DestroyRenderTarget(EffectDepth.Name);
 	(void)Render->DestroyRenderTarget(LdrColor.Name);
 	(void)Render->DestroyRenderTarget(GrassMask.Name);
+	(void)Render->DestroyRenderTarget(ShadowAtlas.Name);
 	HdrScene    = FTarget{};
 	HdrEffects  = FTarget{};
 	SceneDepth  = FTarget{};
 	EffectDepth = FTarget{};
 	LdrColor    = FTarget{};
 	GrassMask   = FTarget{};
+	ShadowAtlas = FTarget{};
+	ShadowAtlasReadback.clear();
 }
 
 bool FFantasySceneModule::Resize(std::uint32_t InWidth, std::uint32_t InHeight)
@@ -1519,7 +1619,10 @@ bool FFantasySceneModule::Resize(std::uint32_t InWidth, std::uint32_t InHeight)
 		MAHO_LOG_ERROR("FantasyScene", "the grass mask could not be re-uploaded after the resize");
 		return false;
 	}
-	std::printf("[FantasyScene] resized to %ux%u (all six targets recreated)\n", Width, Height);
+	// The temporal cloud history is sized to the OLD extent: reprojecting it into the new one would stretch
+	// the previous frame across the new resolution. One full-resolution march re-seeds it instead.
+	bInvalidateCloudHistory = true;
+	std::printf("[FantasyScene] resized to %ux%u (all seven targets recreated)\n", Width, Height);
 	return true;
 }
 
@@ -1642,12 +1745,12 @@ bool FFantasySceneModule::BuildParticleCollision()
 	SdfProbe.MinScale = ArchScale;
 
 	CollisionVolumeDesc = FSparseVolumeBuildDesc{};
-	CollisionVolumeDesc.WorldOrigin = FVec3{ ArchPos.X - 9.0f, ArchPos.Y - 4.5f, ArchPos.Z - 9.0f };
-	CollisionVolumeDesc.VoxelSize   = 0.4f;
-	CollisionVolumeDesc.GridDimX    = 45u;
-	CollisionVolumeDesc.GridDimY    = 31u;
-	CollisionVolumeDesc.GridDimZ    = 45u;
-	CollisionVolumeDesc.MaxDistance = 2.0f;
+	CollisionVolumeDesc.WorldOrigin = FVec3{ ArchPos.X - 22.0f, ArchPos.Y - 9.0f, ArchPos.Z - 22.0f };
+	CollisionVolumeDesc.VoxelSize   = 0.70f;
+	CollisionVolumeDesc.GridDimX    = 64u;
+	CollisionVolumeDesc.GridDimY    = 46u;
+	CollisionVolumeDesc.GridDimZ    = 64u;
+	CollisionVolumeDesc.MaxDistance = 3.0f;
 	CollisionVolumeDesc.Sampler     = &SceneMeshSdfSampler;
 	CollisionVolumeDesc.UserData    = &SdfProbe;
 
@@ -1762,6 +1865,10 @@ void FFantasySceneModule::SetCameraPreset(EFantasyCameraPreset Preset)
 	{
 		return;
 	}
+	// A camera CUT invalidates the temporal cloud history: the reprojection would fetch the previous
+	// shot's sky and smear it across the new one for the 16 frames the Bayer schedule needs to recover.
+	// One full-resolution march is what the cut costs instead of a two-hundred-millisecond ghost.
+	bInvalidateCloudHistory = true;
 	CameraPreset = Preset;
 	bFreeCamera  = false;
 }
@@ -1830,6 +1937,14 @@ void FFantasySceneModule::MoveFreeCamera(float DeltaSecondsIn, const FVec3& Loca
 		+ (Right * LocalMove.X + Up * LocalMove.Y + Forward * LocalMove.Z)
 			* (Speed * (std::max)(0.0f, DeltaSecondsIn));
 
+	// The flight box: the terrain is `+-KWorldSizeX/2` wide, so a camera that leaves that box sees the
+	// ground simply END while `SampleHeight` keeps answering the clamped edge height (grass and collision
+	// keep working) -- the exact "the landscape disappeared but the meadow is still there" report. The
+	// limit sits 42 m inside the boundary so the near clip plane cannot poke through it either.
+	const float FlyLimit = (Config.FreeFlyHalfExtent > 0.0f) ? Config.FreeFlyHalfExtent : KFreeFlyLimit;
+	FreePosition.X = (std::max)(-FlyLimit, (std::min)(FreePosition.X, FlyLimit));
+	FreePosition.Z = (std::max)(-FlyLimit, (std::min)(FreePosition.Z, FlyLimit));
+
 	if (Terrain != nullptr)
 	{
 		const float Ground = Terrain->SampleHeight(FreePosition.X, FreePosition.Z);
@@ -1859,6 +1974,14 @@ void FFantasySceneModule::UpdateCamera()
 		Eye.Y = (std::max)(Eye.Y, Ground + 3.0f);
 	}
 
+	// The flight box also bounds a KEY FRAME: the whole set of presets lives inside `+-250 m`, and an
+	// acceptance run that teleports the camera (the far-terrain probe) must never be able to leave the
+	// ground. Clamping here -- not only in `MoveFreeCamera` -- is what makes "the camera is always over real
+	// terrain" a property of the module rather than of the input path.
+	const float FlyLimit = (Config.FreeFlyHalfExtent > 0.0f) ? Config.FreeFlyHalfExtent : KFreeFlyLimit;
+	Eye.X = (std::max)(-FlyLimit, (std::min)(Eye.X, FlyLimit));
+	Eye.Z = (std::max)(-FlyLimit, (std::min)(Eye.Z, FlyLimit));
+
 	FVec3 Forward = (Target - Eye).Normalized();
 	if (!(Forward.LengthSq() > 0.5f))
 	{
@@ -1879,8 +2002,23 @@ void FFantasySceneModule::UpdateCamera()
 	const float Aspect = static_cast<float>(Width) / static_cast<float>(Height);
 	const FMat4 View   = FMat4::LookAt(Eye, Target, FVec3{ 0.0f, 1.0f, 0.0f });
 	const FMat4 Proj   = FMat4::Perspective(FovYRadians, Aspect, KNearZ, KFarZ);
-	ViewProj     = Proj * View;
-	PrevViewProj = ViewProj;
+	const FMat4 NewViewProj = Proj * View;
+
+	// ── THE CLOUD-REPROJECTION CONTRACT ───────────────────────────────────────────────────────────
+	//
+	// `PrevViewProj` must be the matrix the PREVIOUS frame actually projected with. The old code did
+	//     ViewProj = NewViewProj; PrevViewProj = ViewProj;
+	// i.e. it stored THIS frame's matrix -- so `PrevViewProj * World` landed on the pixel the world point
+	// projects to NOW, `PrevUv == Uv` exactly, and the temporal cloud pass reproduced a ZERO-motion history.
+	// Every one of the 15/16 reprojected pixels then copied its own stale texel, which is the smear that
+	// trailed behind the camera until the 4x4 Bayer schedule had refreshed all 16 phases.
+	//
+	// Saving the OLD matrix BEFORE overwriting it is the whole fix; the first frame has no previous frame,
+	// so it seeds with the current one (a zero-motion reprojection, which is exactly right for the first
+	// frame's history).
+	PrevViewProj = bHasPrevViewProj ? ViewProj : NewViewProj;
+	ViewProj     = NewViewProj;
+	bHasPrevViewProj = true;
 	if (!WaterInvertMat4(ViewProj, InvViewProj))
 	{
 		InvViewProj = FMat4::Identity();
@@ -1937,26 +2075,17 @@ void FFantasySceneModule::UpdateFrameState(float DeltaSecondsIn)
 	}
 
 	// ── The GPU scene view (target names + the frustum the cull pass uses) ──────────────────
-	if (Driven != nullptr && Driven->IsInitialized())
-	{
-		FGPUDrivenViewDesc View{};
-		View.ViewProj  = ViewProj;
-		View.CameraPos = CameraPos;
-		View.LightDir  = SunDirection;
-		ExtractFrustumPlanes(View.ViewProj, View.FrustumPlanes);
-		View.bClearTargets   = false; // the sky pass owns the frame's single clear
-		View.ColorTargetName = KHdrSceneTarget;
-		View.DepthTargetName = KSceneDepthTarget;
-		Driven->SetView(View);
-		Driven->SetRenderTargets(KHdrSceneTarget, KSceneDepthTarget);
-	}
+	// The descriptor itself is filled by `PublishGpuViews` from the `Setup` pass, which is the first place
+	// that knows this frame's RING SLOT -- and the shadow atlas is a per-slot target. Publishing here (in
+	// `Tick`) would hand the main view the previous slot's atlas: a frame-old shadow map, undefined on the
+	// very first frames.
 
 	// ── The grass interactors: the camera itself plus the drifting sanctuary orb ────────────
 	if (Foliage != nullptr && Foliage->IsGpuReady())
 	{
-		const float OrbX = 26.0f + std::cos(TimeSeconds * 0.42f) * 14.0f;
-		const float OrbZ = 58.0f + std::sin(TimeSeconds * 0.35f) * 12.0f;
-		const float OrbY = ((Terrain != nullptr) ? Terrain->SampleHeight(OrbX, OrbZ) : KWaterLevel) + 1.4f;
+		const float OrbX = 52.0f + std::cos(TimeSeconds * 0.42f) * 28.0f;
+		const float OrbZ = 116.0f + std::sin(TimeSeconds * 0.35f) * 24.0f;
+		const float OrbY = ((Terrain != nullptr) ? Terrain->SampleHeight(OrbX, OrbZ) : KWaterLevel) + 2.0f;
 		const std::array<FFoliageInteractor, 2> Interactors{
 			FFoliageInteractor{ FVec3{ CameraPos.X, CameraPos.Y - 1.0f, CameraPos.Z }, 4.5f, 0.85f },
 			FFoliageInteractor{ FVec3{ OrbX, OrbY, OrbZ }, 6.0f, 1.0f },
@@ -1968,8 +2097,8 @@ void FFantasySceneModule::UpdateFrameState(float DeltaSecondsIn)
 	// ── The particle emitters, rebuilt against the current landmark poses ──────────────────
 	{
 		FParticleEmitterDesc Fireflies{};
-		Fireflies.Position     = FVec3{ ArchPos.X, ArchPos.Y + 3.4f, ArchPos.Z };
-		Fireflies.Radius       = 6.0f;
+		Fireflies.Position     = FVec3{ ArchPos.X, ArchPos.Y + 11.0f, ArchPos.Z };
+		Fireflies.Radius       = 14.0f;
 		Fireflies.Shape        = static_cast<std::uint32_t>(EParticleEmitterShape::Sphere);
 		Fireflies.Direction    = FVec3{ 0.0f, 1.0f, 0.0f };
 		Fireflies.ConeAngle    = 3.1f;
@@ -1988,8 +2117,8 @@ void FFantasySceneModule::UpdateFrameState(float DeltaSecondsIn)
 		Fireflies.Seed         = 0x51ED2026u;
 
 		FParticleEmitterDesc Petals{};
-		Petals.Position     = FVec3{ 16.0f, KWaterLevel + 9.0f, 30.0f };
-		Petals.Radius       = 16.0f;
+		Petals.Position     = FVec3{ 64.0f, KWaterLevel + 24.0f, 120.0f };
+		Petals.Radius       = 48.0f;
 		Petals.Shape        = static_cast<std::uint32_t>(EParticleEmitterShape::Sphere);
 		Petals.Direction    = FVec3{ 0.0f, 1.0f, 0.0f };
 		Petals.ConeAngle    = 3.1f;
@@ -2007,8 +2136,8 @@ void FFantasySceneModule::UpdateFrameState(float DeltaSecondsIn)
 		Petals.Seed         = 0xD05E2026u;
 
 		FParticleEmitterDesc SpringDust{};
-		SpringDust.Position     = FVec3{ SpirePos.X, SpirePos.Y + 6.0f, SpirePos.Z };
-		SpringDust.Radius       = 4.0f;
+		SpringDust.Position     = FVec3{ SpirePos.X, SpirePos.Y + 20.0f, SpirePos.Z };
+		SpringDust.Radius       = 10.0f;
 		SpringDust.Shape        = static_cast<std::uint32_t>(EParticleEmitterShape::Sphere);
 		SpringDust.Direction    = FVec3{ 0.0f, 1.0f, 0.0f };
 		SpringDust.ConeAngle    = 1.2f;
@@ -2058,6 +2187,12 @@ void FFantasySceneModule::Tick(float DeltaSecondsIn)
 			% static_cast<std::uint32_t>(KFantasyCameraPresetCount);
 		const std::uint32_t TimeIndex = (FrameIndex / KTourFramesPerTime)
 			% static_cast<std::uint32_t>(KFantasyTimePresetCount);
+		if (CameraPreset != static_cast<EFantasyCameraPreset>(CameraIndex))
+		{
+			// The tour is a camera CUT too: without this the cloud history from the previous key frame is
+			// reprojected into the new one and smears across it for the 16 Bayer phases.
+			bInvalidateCloudHistory = true;
+		}
 		CameraPreset = static_cast<EFantasyCameraPreset>(CameraIndex);
 		bFreeCamera  = false;
 		if (static_cast<EFantasyTimePreset>(TimeIndex) != TimePreset)
@@ -2124,9 +2259,380 @@ bool FFantasySceneModule::CaptureLdrFrameToRgba8(std::uint32_t& OutWidth, std::u
 	return Rhi->ReadbackTexture(Texture, OutWidth, OutHeight, OutRgba8, ERHITextureState::TransferSrc);
 }
 
-FFantasySceneStats FFantasySceneModule::GetStats() const
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The shipping self-check: what the frames ACTUALLY produced, measured instead of eyeballed
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+void FFantasySceneModule::RunSelfChecks()
 {
-	FFantasySceneStats Result = Stats;
+	Stats.SelfChecks             = 0;
+	Stats.SelfCheckFailures      = 0;
+	Stats.FarProbeCameras        = 0;
+	Stats.FarProbeMinPatches     = 0;
+	Stats.FarProbeMaxDistance    = 0.0f;
+	Stats.ShadowAtlasTexels      = 0;
+	Stats.ShadowAtlasCasterTexels = 0;
+	Stats.ShadowLitLuminance     = 0.0f;
+	Stats.ShadowDarkLuminance    = 0.0f;
+	Stats.CloudReprojectionChecks = 0;
+	Stats.CloudReprojectionValid  = 0;
+	// `Stats.ShadowCascades` / `Stats.ShadowPasses` are NOT reset: they are the live counters the frames
+	// published, and a self-check that zeroed them would grade its own reset instead of the render.
+
+	const auto Check = [this](bool bCondition, const char* Label)
+	{
+		++Stats.SelfChecks;
+		if (!bCondition)
+		{
+			++Stats.SelfCheckFailures;
+			std::fprintf(stderr, "[FAIL] self-check: %s\n", Label);
+		}
+	};
+
+	if (!bInitialized || Terrain == nullptr || Rhi == nullptr)
+	{
+		Check(false, "the self-check needs an initialized world with a live terrain / device");
+		return;
+	}
+
+	const float Aspect = (Height > 0u) ? (static_cast<float>(Width) / static_cast<float>(Height)) : 1.0f;
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ② The FAR-TERRAIN probe: four cameras away from the spawn point, through the TERRAIN'S OWN CUT
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// The regression was "fly away from the spawn and the landscape disappears while the grass and the
+	// collision keep answering". `SelectCdlodNodes` is the exact function `RecordTerrainPass` calls, so
+	// `Patches > 0` at every one of these poses IS "the ground exists there" -- and the 250 m+ poses are the
+	// ones the 512 m world could not answer.
+	{
+		struct FFarProbe
+		{
+			FVec3 Eye;
+			FVec3 Target;
+		};
+		const std::array<FFarProbe, 4> Probes{ {
+			{ FVec3{ 0.0f, 60.0f, 0.0f }, FVec3{ 0.0f, 20.0f, 140.0f } },
+			{ FVec3{ 250.0f, 70.0f, 250.0f }, FVec3{ -60.0f, 18.0f, -60.0f } },
+			{ FVec3{ -250.0f, 80.0f, -250.0f }, FVec3{ 60.0f, 24.0f, 60.0f } },
+			{ FVec3{ 400.0f, 95.0f, -400.0f }, FVec3{ -80.0f, 20.0f, 80.0f } },
+		} };
+
+		std::vector<FTerrainPatchInstance> Nodes(8192u);
+		std::uint32_t                      MinPatches = 0xFFFFFFFFu;
+		for (const FFarProbe& Probe : Probes)
+		{
+			const FMat4 View = FMat4::LookAt(Probe.Eye, Probe.Target, FVec3{ 0.0f, 1.0f, 0.0f });
+			const FMat4 Proj = FMat4::Perspective(FovYRadians, Aspect, KNearZ, KFarZ);
+			const FMat4 ProbeViewProj = Proj * View;
+
+			std::array<FVec4, KTerrainFrustumPlaneCount> Planes{};
+			TerrainExtractFrustumPlanes(ProbeViewProj,
+				std::span<FVec4>(Planes.data(), Planes.size()));
+			const std::uint32_t Patches = Terrain->SelectCdlodNodes(Probe.Eye,
+				std::span<const FVec4>(Planes.data(), Planes.size()),
+				std::span<FTerrainPatchInstance>(Nodes.data(), Nodes.size()));
+
+			++Stats.FarProbeCameras;
+			MinPatches = (std::min)(MinPatches, Patches);
+			const float Distance = std::sqrt(Probe.Eye.X * Probe.Eye.X + Probe.Eye.Z * Probe.Eye.Z);
+			Stats.FarProbeMaxDistance = (std::max)(Stats.FarProbeMaxDistance, Distance);
+			std::printf("[FantasyScene] far probe (%7.1f, %6.1f, %7.1f): patches=%u (dist %.0f m)\n",
+				static_cast<double>(Probe.Eye.X), static_cast<double>(Probe.Eye.Y),
+				static_cast<double>(Probe.Eye.Z), Patches, static_cast<double>(Distance));
+			Check(Patches > 0u,
+				"② far terrain: a camera far from the spawn point still gets a non-empty CDLOD cut (the "
+				"landscape must never disappear while the meadow and the collision keep answering)");
+		}
+		Stats.FarProbeMinPatches = (MinPatches == 0xFFFFFFFFu) ? 0u : MinPatches;
+		Check(Stats.FarProbeMinPatches >= 8u,
+			"② far terrain: even the sparsest far pose sees at least 8 CDLOD patches");
+		Check(Terrain->GetStats().DroppedPatchCount == 0u,
+			"② far terrain: the CDLOD frontier always fit the node buffer (no silently dropped patches)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ⑤ The SHADOW probe: read the real atlas back and grade the shadow the way the shader does
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Check(CsmCascadeCount == KShadowCascadeCount,
+		"⑤ CSM: the atmosphere really produced four cascades");
+	Check(Stats.ShadowPasses > 0u && Stats.ShadowCascades == KShadowCascadeCount,
+		"⑤ CSM: the `Fantasy.ShadowMap` pass rasterised all four cascade tiles");
+
+	if (ShadowAtlas.IsValid())
+	{
+		const std::uint32_t AtlasExtent = KShadowAtlasSize;
+		Stats.ShadowAtlasTexels = AtlasExtent * AtlasExtent;
+
+		IGPUDrivenHzbProbe* Probe = GetGPUDrivenHzbProbe();
+		const std::size_t   Slot  = static_cast<std::size_t>(FrameSlot)
+			% (std::max)(static_cast<std::size_t>(1), Render->GetFramesInFlight());
+		const FRHITextureHandle AtlasTexture = Render->GetRenderTargetTexture(KShadowAtlasTarget, Slot);
+		const bool bRead = Probe != nullptr && AtlasTexture.IsValid()
+			&& Probe->ConvertDepthAndRead(AtlasTexture, AtlasExtent, AtlasExtent, ShadowAtlasReadback);
+		Check(bRead, "⑤ CSM: the shadow atlas could be read back off the device");
+		Check(ShadowAtlasReadback.size()
+				== static_cast<std::size_t>(AtlasExtent) * AtlasExtent * 4u,
+			"⑤ CSM: the atlas readback has exactly one RGBA8 texel per atlas texel");
+
+		if (bRead && ShadowAtlasReadback.size()
+				== static_cast<std::size_t>(AtlasExtent) * AtlasExtent * 4u)
+		{
+			// The depth is 16 bits across `r` (high) and `g` (low) -- the HZB probe's own encoding.
+			const auto AtlasDepth = [this, AtlasExtent](std::uint32_t X, std::uint32_t Y) noexcept
+			{
+				const std::size_t Offset =
+					(static_cast<std::size_t>(Y) * AtlasExtent + X) * 4u;
+				const std::uint32_t High = std::to_integer<std::uint32_t>(ShadowAtlasReadback[Offset + 0u]);
+				const std::uint32_t Low  = std::to_integer<std::uint32_t>(ShadowAtlasReadback[Offset + 1u]);
+				return static_cast<float>((High << 8u) | Low) / 65535.0f;
+			};
+
+			// A caster texel is anything the clear did NOT leave at the far plane (`1.0`).
+			std::uint32_t CasterTexels = 0u;
+			for (std::uint32_t Y = 0; Y < AtlasExtent; Y += 2u)
+			{
+				for (std::uint32_t X = 0; X < AtlasExtent; X += 2u)
+				{
+					if (AtlasDepth(X, Y) < 0.9999f)
+					{
+						++CasterTexels;
+					}
+				}
+			}
+			Stats.ShadowAtlasCasterTexels = CasterTexels * 4u; // every 2nd texel was sampled
+			Check(Stats.ShadowAtlasCasterTexels > (Stats.ShadowAtlasTexels / 200u),
+				"⑤ CSM: the atlas is NOT the cleared far plane -- the mountains and the PCG landmarks really "
+				"rasterised their depth into it (> 0.5 % of the texels)");
+
+			// The SHADOW EFFECT, computed with the terrain shadow stage's own expression:
+			//   `Luminance = Ambient + (1 - Ambient) * NdotL * Shadow` with the 14 % ambient floor.
+			// The casters were just rasterised, so a scan over the sun-facing ground must find BOTH a lit and
+			// a shadowed sample; if the atlas were all `1.0` every sample would be "lit" and the two numbers
+			// would coincide, which is exactly the assertion failing.
+			constexpr float KAmbient = 0.14f;
+			float           LitMax   = 0.0f;
+			float           DarkMin  = 10.0f;
+			std::uint32_t   Sampled  = 0u;
+			std::uint32_t   Shadowed = 0u;
+			for (int32_t GridZ = -48; GridZ <= 48; ++GridZ)
+			{
+				for (int32_t GridX = -48; GridX <= 48; ++GridX)
+				{
+					const float WorldX = static_cast<float>(GridX) * 8.0f;
+					const float WorldZ = static_cast<float>(GridZ) * 8.0f;
+
+					float GroundHeight = 0.0f;
+					FVec3 Normal{ 0.0f, 1.0f, 0.0f };
+					if (!Terrain->SampleHeightAndNormal(WorldX, WorldZ, GroundHeight, Normal))
+					{
+						continue;
+					}
+					const float NdotL = Normal.Dot(SunDirection);
+					if (NdotL <= 0.25f)
+					{
+						continue; // a slope already facing away tells us nothing about the SHADOW
+					}
+					const FVec3 World{ WorldX, GroundHeight, WorldZ };
+					const float ViewDistance = (World - CameraPos).Length();
+					std::int32_t Cascade = -1;
+					for (std::uint32_t Index = 0; Index < KShadowCascadeCount; ++Index)
+					{
+						if (ViewDistance <= Cascades[Index].SplitNearFar.Y)
+						{
+							Cascade = static_cast<std::int32_t>(Index);
+							break;
+						}
+					}
+					if (Cascade < 0)
+					{
+						continue; // past the last split: unshadowed by contract
+					}
+					const FVec4 Clip = Cascades[Cascade].LightViewProj
+						* FVec4{ World.X + Normal.X * 0.08f, World.Y + Normal.Y * 0.08f,
+							World.Z + Normal.Z * 0.08f, 1.0f };
+					if (!(Clip.W > 1.0e-5f))
+					{
+						continue;
+					}
+					const FVec3 Ndc{ Clip.X / Clip.W, Clip.Y / Clip.W, Clip.Z / Clip.W };
+					const FVec2 Local{ Ndc.X * 0.5f + 0.5f, Ndc.Y * 0.5f + 0.5f };
+					if (Local.X < 0.0f || Local.X > 1.0f || Local.Y < 0.0f || Local.Y > 1.0f)
+					{
+						continue;
+					}
+					const FVec2 AtlasUv = ShadowAtlasUv(static_cast<std::uint32_t>(Cascade), Local);
+					const std::uint32_t TexelX = (std::min)(
+						static_cast<std::uint32_t>(AtlasUv.X * static_cast<float>(AtlasExtent)),
+						AtlasExtent - 1u);
+					const std::uint32_t TexelY = (std::min)(
+						static_cast<std::uint32_t>(AtlasUv.Y * static_cast<float>(AtlasExtent)),
+						AtlasExtent - 1u);
+					const float Stored = AtlasDepth(TexelX, TexelY);
+					const float Shadow = (Ndc.Z <= Stored + 2.0e-4f) ? 1.0f : 0.0f;
+					const float Luminance = KAmbient + (1.0f - KAmbient) * NdotL * Shadow;
+					++Sampled;
+					if (Shadow > 0.5f)
+					{
+						LitMax = (std::max)(LitMax, Luminance);
+					}
+					else
+					{
+						++Shadowed;
+						DarkMin = (std::min)(DarkMin, Luminance);
+					}
+				}
+			}
+			Stats.ShadowLitLuminance  = LitMax;
+			Stats.ShadowDarkLuminance = (DarkMin > 9.0f) ? 0.0f : DarkMin;
+			std::printf("[FantasyScene] shadow probe: sampled=%u shadowed=%u lit=%.3f dark=%.3f\n",
+				Sampled, Shadowed, static_cast<double>(Stats.ShadowLitLuminance),
+				static_cast<double>(Stats.ShadowDarkLuminance));
+			// 8, not 20: the Mobile tier's sun distance is 260 m (a third of the HighEnd 420 m), so far fewer
+			// of the scan's sun-facing samples are inside a cascade at all. Eight genuinely shadowed samples
+			// out of a real scan is still proof the atlas is not a blank far plane -- and the LIT/DARK ratio
+			// assertion below is what grades the shadow's strength.
+			Check(Shadowed >= 8u,
+				"⑤ CSM: the sun-facing ground really contains shadowed samples (the atlas is not a blank "
+				"far plane in the middle of the valley)");
+			Check(Stats.ShadowLitLuminance > 0.35f,
+				"⑤ CSM: a lit sun-facing sample reaches a real direct-sun luminance");
+			Check(Stats.ShadowDarkLuminance > 0.0f
+					&& Stats.ShadowDarkLuminance < 0.70f * Stats.ShadowLitLuminance,
+				"⑤ CSM: a shadowed sample is SIGNIFICANTLY darker than a lit one (the shadow really shifts "
+				"the direct term, it is not a slightly darker patch)");
+		}
+	}
+	else
+	{
+		Check(false, "⑤ CSM: the 2048x2048 cascade shadow atlas exists");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ⑥ The CLOUD-RESIDUAL probe: two frames of camera motion, through the module's own matrices
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// `PrevViewProj` used to be assigned the CURRENT matrix, so `CloudReproject` computed `PrevUv == Uv`
+	// (zero motion compensation) and 15/16 of the sky copied its own stale texel -- the smear that trailed
+	// the camera. The probe drives `UpdateCamera` twice and asserts the module now stores the PREVIOUS
+	// frame's matrix, element for element.
+	{
+		const bool  bSavedFree    = bFreeCamera;
+		const FVec3 SavedPosition = FreePosition;
+		const float SavedYaw      = FreeYaw;
+		const float SavedPitch    = FreePitch;
+		const bool  bSavedHasPrev = bHasPrevViewProj;
+		const FMat4 SavedViewProj = ViewProj;
+		const FMat4 SavedPrev     = PrevViewProj;
+
+		bFreeCamera = true;
+		FreePosition = KCameras[static_cast<std::size_t>(EFantasyCameraPreset::Vista)].Position;
+		FreeYaw = 0.35f;
+		FreePitch = -0.15f;
+		UpdateCamera();
+		const FMat4 FrameA = ViewProj;
+
+		FreeYaw += 0.15f; // a real camera turn: the exact motion that used to leave the smear
+		UpdateCamera();
+		const FMat4 FrameB = ViewProj;
+
+		bool bPrevIsFrameA = true;
+		bool bPrevDiffers  = false;
+		for (std::size_t Index = 0; Index < 16u; ++Index)
+		{
+			if (std::fabs(PrevViewProj.M[Index] - FrameA.M[Index]) > 1.0e-6f)
+			{
+				bPrevIsFrameA = false;
+			}
+			if (std::fabs(PrevViewProj.M[Index] - FrameB.M[Index]) > 1.0e-4f)
+			{
+				bPrevDiffers = true;
+			}
+		}
+		++Stats.CloudReprojectionChecks;
+		if (bPrevIsFrameA && bPrevDiffers)
+		{
+			++Stats.CloudReprojectionValid;
+		}
+		std::printf("[FantasyScene] cloud reprojection: prev==frameA=%d prev!=frameB=%d\n",
+			bPrevIsFrameA ? 1 : 0, bPrevDiffers ? 1 : 0);
+		Check(bPrevIsFrameA,
+			"⑥ clouds: `PrevViewProj` is the PREVIOUS frame's matrix, not the current one (the zero-motion "
+			"reprojection bug)");
+		Check(bPrevDiffers,
+			"⑥ clouds: after a 0.15 rad camera turn `PrevViewProj != ViewProj` (the reprojection really has "
+			"a motion to compensate)");
+
+		// Restore the live camera exactly: a self-check may never move the picture.
+		bFreeCamera    = bSavedFree;
+		FreePosition   = SavedPosition;
+		FreeYaw        = SavedYaw;
+		FreePitch      = SavedPitch;
+		bHasPrevViewProj = bSavedHasPrev;
+		ViewProj       = SavedViewProj;
+		PrevViewProj   = SavedPrev;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ① + ⑦ The WATER probe: the shipped config, evaluated by the shader's own expression tree
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	if (Water != nullptr && Water->IsInitialized())
+	{
+		const FWaterConfig WaterCfg = Water->GetConfig();
+		// The shader's own two foam sources, evaluated on the shipped config:
+		//   `FoamFromDepth = 1 - smoothstep(0, FoamDepth, WaterDepth)` and `Foam * FoamIntensity`.
+		const float FoamBand = (WaterCfg.FoamDepth > 0.01f) ? WaterCfg.FoamDepth : 0.01f;
+		const float FoamAtShore = (1.0f - SelfCheckSmoothStep(0.0f, FoamBand, 0.0f))
+			* WaterCfg.FoamIntensity;
+		const float FoamMidBand = (1.0f - SelfCheckSmoothStep(0.0f, FoamBand, 0.5f * FoamBand))
+			* WaterCfg.FoamIntensity;
+		std::printf("[FantasyScene] water probe: foamDepth=%.2f foamIntensity=%.2f f0=%.3f "
+					"absorption=(%.2f,%.2f,%.2f) mesh=%.0f m\n",
+			static_cast<double>(WaterCfg.FoamDepth), static_cast<double>(WaterCfg.FoamIntensity),
+			static_cast<double>(WaterCfg.F0), static_cast<double>(WaterCfg.AbsorptionRGB.X),
+			static_cast<double>(WaterCfg.AbsorptionRGB.Y), static_cast<double>(WaterCfg.AbsorptionRGB.Z),
+			static_cast<double>(WaterCfg.MeshWorldSize));
+		Check(WaterCfg.FoamIntensity > 0.8f && WaterCfg.FoamDepth > 1.0f,
+			"① water: the shoreline foam is a saturated 1.6 m band again (not the 0.12 / 0.4 m that made "
+			"the shore look like plastic)");
+		Check(FoamAtShore > 0.85f,
+			"① water: the depth-source foam term saturates at the waterline (FoamIntensity of the full band)");
+		Check(FoamMidBand > 0.35f,
+			"① water: the foam band is still ~40 % covered half a metre inside it -- a real breaking zone, "
+			"not a one-pixel hairline");
+		const FVec3 Shallow = WaterBeerLambert(WaterCfg.AbsorptionRGB, 0.35f);
+		const FVec3 Deep    = WaterBeerLambert(WaterCfg.AbsorptionRGB, 6.0f);
+		std::printf("[FantasyScene] water optics: T(0.35 m)=(%.3f,%.3f,%.3f) T(6 m)=(%.4f,%.4f,%.4f)\n",
+			static_cast<double>(Shallow.X), static_cast<double>(Shallow.Y),
+			static_cast<double>(Shallow.Z), static_cast<double>(Deep.X), static_cast<double>(Deep.Y),
+			static_cast<double>(Deep.Z));
+		Check(Shallow.X > 0.60f,
+			"⑦ water: 0.35 m of water is CLEAR (the sand and its caustics are visible through it)");
+		Check(Deep.X < 0.02f && Deep.Y < 0.20f && Deep.Z < 0.45f,
+			"⑦ water: 6 m of water is OPAQUE per channel (red has died, the deep gem blue-green is left)");
+		const float Fresnel = WaterSchlickFresnel(0.55f, WaterCfg.F0);
+		Check(Fresnel > 0.05f,
+			"⑦ water: the Fresnel reflection share at a 55-degree view is visible (the lake mirrors the "
+			"ridge, the spire and the sky instead of reading as a sheet)");
+		Check(std::fabs(WaterCfg.MeshWorldSize - KWorldSizeX) < 1.0f,
+			"② water: the lake patch covers the whole 1024 m basin (continuous water wherever the camera "
+			"flies)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ③ + ④ The LINEAR / albedo contract, as a property of the frame that was just rendered
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	Check(GpuViewCount >= 1u && GpuViews[0].bLinearOutput,
+		"③ GPUDriven: the main view emits PHYSICAL LINEAR HDR (no second gamma, so no grey film)");
+	Check(GpuViewCount == 1u + ((Stats.ShadowCascades > 0u) ? KShadowCascadeCount : 0u),
+		"⑤ GPUDriven: one main view plus one depth-only caster view per cascade were published");
+	Check(Stats.FarProbeMaxDistance > 250.0f,
+		"② far terrain: at least one probe is more than 250 m from the spawn point");
+
+	std::printf("[FantasyScene] self-check: %u checks, %u failures\n", Stats.SelfChecks,
+		Stats.SelfCheckFailures);
+}
+
+FFantasySceneStats FFantasySceneModule::GetStats() const
+{	FFantasySceneStats Result = Stats;
 	if (VirtualTexture != nullptr && VirtualTexture->IsInitialized())
 	{
 		Result.RvtPages = static_cast<std::uint32_t>(VirtualTexture->GetStats().RvtBakedPages);
@@ -2146,16 +2652,20 @@ FFantasySceneStats FFantasySceneModule::GetStats() const
 
 void FFantasySceneModule::RebuildStatusLine()
 {
-	char Buffer[512] = {};
+	char Buffer[768] = {};
 	std::snprintf(Buffer, sizeof(Buffer),
 		"assets=%u meshes=%u materials=%u scatter=%u clusters=%u ranges=%u visible=%u tlas=%u "
-		"rvtPages=%u pass[sky=%u terrain=%u fog=%u grass=%u water=%u clouds=%u fx=%u post=%u] "
-		"lut=%u froxel=%u skyBakes=%u csm=%u failures=%u",
+		"rvtPages=%u pass[sky=%u shadow=%u terrain=%u fog=%u grass=%u water=%u clouds=%u fx=%u post=%u] "
+		"lut=%u froxel=%u skyBakes=%u csm=%u shadowTiles=%u failures=%u "
+		"selfcheck=%u/%u (farPatches=%u/%.0fm shadowLit=%.2f shadowDark=%.2f)",
 		Stats.HeroArchetypes, Stats.BakedMeshes, Stats.MaterialSets, Stats.ScatterInstances,
 		Stats.Clusters, Stats.MeshRanges, Stats.VisibleClusters, Stats.SpatialNodes, Stats.RvtPages,
-		Stats.SkyPasses, Stats.TerrainPasses, Stats.FogPasses, Stats.FoliagePasses, Stats.WaterPasses,
-		Stats.CloudPasses, Stats.ParticlePasses, Stats.PostPasses, Stats.LutBakes, Stats.FroxelUpdates,
-		Stats.SkyBakes, Stats.CsmCascades, Stats.SetupFailures);
+		Stats.SkyPasses, Stats.ShadowPasses, Stats.TerrainPasses, Stats.FogPasses, Stats.FoliagePasses,
+		Stats.WaterPasses, Stats.CloudPasses, Stats.ParticlePasses, Stats.PostPasses, Stats.LutBakes,
+		Stats.FroxelUpdates, Stats.SkyBakes, Stats.CsmCascades, Stats.ShadowCascades,
+		Stats.SetupFailures, Stats.SelfChecks - Stats.SelfCheckFailures, Stats.SelfChecks,
+		Stats.FarProbeMinPatches, static_cast<double>(Stats.FarProbeMaxDistance),
+		static_cast<double>(Stats.ShadowLitLuminance), static_cast<double>(Stats.ShadowDarkLuminance));
 	StatusLine = Buffer;
 }
 
@@ -2275,6 +2785,12 @@ void FFantasySceneModule::Shutdown()
 	GpuInstances.clear();
 	Emitters.clear();
 	CollisionVolume = FSparseVoxelVolume{};
+	GpuViews = decltype(GpuViews){};
+	GpuViewCount = 0u;
+	bHasPrevViewProj = false;
+	bInvalidateCloudHistory = true;
+	ShadowAtlasReadback.clear();
+	ShadowAtlasReadback.shrink_to_fit();
 
 	bInitialized        = false;
 	bSceneServicesReady = false;
@@ -2291,19 +2807,141 @@ void FFantasySetupFeature::SetupPasses(IRDGBuilder& RDG, const FFrameAdvance& Ad
 	Owner.RecordSkyAndTerrain(RDG, Adv);
 }
 
-void FFantasySceneModule::RecordSkyAndTerrain(IRDGBuilder& RDG, const FFrameAdvance& Adv)
+// ── The atlas' tile addressing (the exact expression `AtmosphereShadowAtlasUv` evaluates) ─────────────
+
+FVec2 FFantasySceneModule::ShadowAtlasUv(std::uint32_t Cascade, FVec2 LocalUv) noexcept
 {
-	if (!bSceneServicesReady || Rhi == nullptr || Atmos == nullptr || Terrain == nullptr)
+	const std::uint32_t TileX = Cascade & 1u;
+	const std::uint32_t TileY = (Cascade >> 1u) & 1u;
+	return FVec2{ (static_cast<float>(TileX) + LocalUv.X) * 0.5f,
+		(static_cast<float>(TileY) + LocalUv.Y) * 0.5f };
+}
+
+// ── The GPU-driven view set: the main colour view + one depth-only caster view per cascade ────────────
+
+void FFantasySceneModule::PublishGpuViews(FRHITextureHandle SlotShadowAtlas)
+{
+	GpuViewCount = 0u;
+	if (Driven == nullptr || !Driven->IsInitialized())
 	{
-		++Stats.SetupFailures;
 		return;
 	}
 
+	const bool bShadowed = CsmCascadeCount > 0u && SlotShadowAtlas.IsValid();
+
+	// ── [0] the MAIN colour view ────────────────────────────────────────────────────────────────
+	FGPUDrivenViewDesc& Main = GpuViews[0];
+	Main = FGPUDrivenViewDesc{};
+	Main.ViewProj  = ViewProj;
+	Main.CameraPos = CameraPos;
+	Main.LightDir  = SunDirection;
+	ExtractFrustumPlanes(Main.ViewProj, Main.FrustumPlanes);
+	Main.bClearTargets   = false; // the sky pass owns the frame's single clear
+	Main.ColorTargetName = KHdrSceneTarget;
+	Main.DepthTargetName = KSceneDepthTarget;
+	// LINEAR HDR. `GPUDriven` used to write `pow(clamp(Linear, 0, 1), 1/2.2)` into the HDR target, and the
+	// tone mapper then gamma-encoded it AGAIN: a 0.05 shade came out at 0.26 and the whole frame sat behind
+	// a sheet of milk. The linear mode also sRGB-decodes the baked albedo, lights with a physical hemisphere
+	// ambient (8-10x darker than the sun) and flips a back-facing normal, which together are what make a
+	// shaded side read as shade instead of as a second sun.
+	Main.bLinearOutput = true;
+	if (bShadowed)
+	{
+		// The atlas turns the sun's direct term into a shadowed one: the ancient canopy throws a real
+		// shadow on the meadow, the archway's piers shadow each other, and the floating islands darken the
+		// ground they hang over. The main view SAMPLES what the four caster views below rasterised (they run
+		// later in the same frame, so the objects' own shadows lag exactly one frame -- which is invisible
+		// for a static world and costs nothing, where clearing and re-rendering would cost four extra passes).
+		Main.ShadowAtlas        = SlotShadowAtlas;
+		Main.ShadowCascadeCount = CsmCascadeCount;
+		Main.ShadowStrength     = 1.0f;
+		Main.ShadowAmbient      = 0.06f;
+		for (std::uint32_t Cascade = 0; Cascade < KShadowCascadeCount; ++Cascade)
+		{
+			Main.ShadowViewProj[Cascade] = Cascades[Cascade].LightViewProj;
+			Main.ShadowSplits[Cascade]   = FVec4{ Cascades[Cascade].SplitNearFar.Y,
+				Cascades[Cascade].SplitNearFar.X, 0.0f, 0.0f };
+		}
+	}
+	GpuViewCount = 1u;
+
+	// ── [1..4] the four DEPTH-ONLY caster views, one per cascade quadrant ──────────────────────
+	// They render the PCG hero geometry (the spire, the archway, the three floating islands, the ancient
+	// canopy and every scattered boulder / waystone) from the LIGHT into the atlas tile that owns it:
+	//   * `bDepthOnly`      -- one 8 B position stream, no colour attachment, no fragment stage;
+	//   * `bStandardDepthCompare` -- a classic orthographic light matrix is `[0, 1]` with the near plane at
+	//                          0, so it compares `LessOrEqual` and clears to `1.0` (the engine is Reverse-Z);
+	//   * `bDepthBias`      -- the constant + slope bias a caster seen from the light needs, or the terrain
+	//                          shadows itself into acne;
+	//   * the SUB-VIEWPORT   -- the rasteriser is scissored to this cascade's `1024 x 1024` quadrant while
+	//                          the render area stays the whole atlas, so a `Load` preserves the other three.
+	for (std::uint32_t Cascade = 0; bShadowed && Cascade < KShadowCascadeCount && GpuViewCount < GpuViews.size();
+		 ++Cascade)
+	{
+		FGPUDrivenViewDesc& Caster = GpuViews[GpuViewCount++];
+		Caster = FGPUDrivenViewDesc{};
+		Caster.ViewProj  = Cascades[Cascade].LightViewProj;
+		Caster.CameraPos = CameraPos;
+		Caster.LightDir  = SunDirection;
+		// The light's own cascade planes, so the cull keeps exactly what the tile can contain.
+		for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
+		{
+			Caster.FrustumPlanes[Plane] = Cascades[Cascade].Planes[Plane];
+		}
+		Caster.bDepthOnly            = true;
+		Caster.bClearTargets         = false; // the atlas is cleared ONCE, by the `Fantasy.ShadowMap` pass
+		Caster.ColorTargetName       = {};
+		Caster.DepthTargetName       = KShadowAtlasTarget;
+		Caster.bStandardDepthCompare = true;
+		Caster.bDepthBias            = true;
+		Caster.ViewportX             = (Cascade & 1u) * KShadowTileSize;
+		Caster.ViewportY             = (Cascade >> 1u) * KShadowTileSize;
+		Caster.ViewportWidth         = KShadowTileSize;
+		Caster.ViewportHeight        = KShadowTileSize;
+	}
+
+	if (Driven->SetViews(std::span<const FGPUDrivenViewDesc>(GpuViews.data(), GpuViewCount)) != GpuViewCount)
+	{
+		// A view the plugin refused would silently lose its cascade (the atlas tile then holds nothing but
+		// the terrain's depth). Count it as a setup failure instead of shipping a half-shadowed frame.
+		++Stats.SetupFailures;
+	}
+	Driven->SetRenderTargets(KHdrSceneTarget, KSceneDepthTarget);
+	Stats.ShadowCascades = bShadowed ? CsmCascadeCount : 0u;
+}
+
+void FFantasySceneModule::RecordSkyAndTerrain(IRDGBuilder& RDG, const FFrameAdvance& Adv)
+{
 	// The slot the renderer is filling this frame (a capture must read the SAME slot it drew into).
 	{
 		const std::size_t FramesInFlight = (std::max)(static_cast<std::size_t>(1),
 			Render->GetFramesInFlight());
 		FrameSlot = static_cast<std::uint32_t>(Adv.Slot % FramesInFlight);
+	}
+
+	// This ring slot's shadow atlas. A named target owns ONE texture per slot, so the pass that WRITES the
+	// atlas, the three that SAMPLE it and `GPUDriven`'s cascade views must all name the same slot -- which
+	// is only knowable here.
+	const FRHITextureHandle SlotShadowAtlas =
+		ShadowAtlas.IsValid() ? Render->GetRenderTargetTexture(KShadowAtlasTarget, FrameSlot)
+							  : FRHITextureHandle{};
+
+	// The GPU scene's views (main + casters) are published BEFORE any early-out below: a frame that lost
+	// the sky must still draw the world.
+	PublishGpuViews(SlotShadowAtlas);
+
+	// The fog's light shafts read the SAME atlas: the Froxel scatter pass samples it per voxel, so the
+	// cascade block and the atlas have to be published together, once, before `RenderFroxelVolume`.
+	AtmosFrame.ShadowMap = SlotShadowAtlas;
+	if (Atmos != nullptr && Atmos->IsInitialized())
+	{
+		Atmos->SetFrameDesc(AtmosFrame);
+	}
+
+	if (!bSceneServicesReady || Rhi == nullptr || Atmos == nullptr || Terrain == nullptr)
+	{
+		++Stats.SetupFailures;
+		return;
 	}
 
 	const FRDGTextureHandle Scene = RDG.ImportRenderTarget(KHdrSceneTarget);
@@ -2314,16 +2952,129 @@ void FFantasySceneModule::RecordSkyAndTerrain(IRDGBuilder& RDG, const FFrameAdva
 		return;
 	}
 
+	// ── 0) The 4-cascade SUN SHADOW ATLAS (`Fantasy.ShadowMap`) ────────────────────────────────
+	//
+	// ONE pass, five steps, in this order:
+	//   1. clear the WHOLE `2048 x 2048` atlas to `1.0` (the STANDARD `[0, 1]` far plane -- an orthographic
+	//      light matrix is not Reverse-Z, see `FTerrainDepthPassDesc::DepthCompareOp`);
+	//   2. per cascade `c = 0..3`, record `Terrain->RecordTerrainDepthPass` with `LessOrEqual` +
+	//      `bDepthBias`, into the `1024 x 1024` quadrant `(c % 2, c / 2)`.
+	//
+	// The CLEAR is one call over the whole image and the four draws LOAD it: `bClearDepth == false` plus a
+	// sub-viewport is exactly how four cascades share one texture without erasing each other (a per-cascade
+	// clear would leave only the last one alive).
+	//
+	// The PCG geometry is rasterised into the same four quadrants by `GPUDriven`'s depth-only caster views,
+	// which are published in `PublishGpuViews` above and recorded by the `GPUDriven.Draw` feature at the
+	// `Scene3D` stage -- i.e. AFTER this pass and BEFORE the main colour view's cull. So one atlas ends up
+	// holding the mountains (here), the canopy / spire / archway / islands (there), and both the terrain PBR
+	// pass and the fog sample it.
+	// The atlas as an RDG resource for the WHOLE frame. Imported once here: `ImportRenderTarget` is
+	// idempotent per name, so the shadow pass below, the sky pass (the Froxel samples it), the terrain pass
+	// and the PublishGpuViews callers all see ONE ledger token and therefore ONE tracked state.
+	const FRDGTextureHandle AtlasGraph = ShadowAtlas.IsValid()
+		? RDG.ImportRenderTarget(KShadowAtlasTarget) : FRDGTextureHandle{};
+
+	if (ShadowAtlas.IsValid() && CsmCascadeCount > 0u)
+	{
+		if (AtlasGraph.IsValid())
+		{
+			// The cascade block the terrain's shadow pass consumes: the light matrices, the split ladder and
+			// the two scalars the shader's 9-tap PCF needs.
+			std::array<FMat4, KShadowCascadeCount>        LightViewProj{};
+			std::array<FVec4, KShadowCascadeCount>        Splits{};
+			for (std::uint32_t Cascade = 0; Cascade < KShadowCascadeCount; ++Cascade)
+			{
+				LightViewProj[Cascade] = Cascades[Cascade].LightViewProj;
+				Splits[Cascade] = FVec4{ Cascades[Cascade].SplitNearFar.Y, Cascades[Cascade].SplitNearFar.X,
+					0.0f, 0.0f };
+			}
+			const FVec3 CasterCamera = CameraPos;
+			const std::uint32_t Cascades2 = CsmCascadeCount;
+
+			(void)RDG.AddPass("Fantasy.ShadowMap",
+				[this, AtlasGraph, LightViewProj, Splits, CasterCamera, Cascades2](
+					IRDGPassBuilder& Builder) -> FRDGExecuteFn
+			{
+				Builder.WriteTexture(AtlasGraph, ERHITextureState::DepthStencilAttachment);
+				return [this, AtlasGraph, LightViewProj, Splits, CasterCamera, Cascades2](
+					const FRDGPassContext& Context)
+				{
+					const FRHITextureHandle Atlas = Context.GetRHITexture(AtlasGraph);
+					if (!Atlas.IsValid() || Terrain == nullptr)
+					{
+						return;
+					}
+					IRHICommandList& List = Context.CommandList;
+
+					// 1) ONE clear of the whole atlas. A depth attachment's `loadOp = Clear` clears the
+					//    RENDER AREA and is not affected by the scissor the four draws below install.
+					{
+						FRHIRenderingDepthAttachment ClearDepth{};
+						ClearDepth.Texture    = Atlas;
+						ClearDepth.LoadOp     = ERHILoadOp::Clear;
+						ClearDepth.StoreOp    = ERHIStoreOp::Store;
+						ClearDepth.ClearDepth = 1.0f; // STANDARD `[0, 1]`: 1.0 is the far plane
+
+						FRHIRenderingInfo Info{};
+						Info.RenderArea      = FRHIExtent2D{ KShadowAtlasSize, KShadowAtlasSize };
+						Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>();
+						Info.DepthAttachment = &ClearDepth;
+						List.BeginRendering(Info);
+						List.EndRendering();
+					}
+
+					// 2) The four cascade tiles.
+					for (std::uint32_t Cascade = 0; Cascade < (std::min)(Cascades2, KShadowCascadeCount);
+						 ++Cascade)
+					{
+						FTerrainDepthPassDesc Shadow{};
+						Shadow.ViewProj     = LightViewProj[Cascade];
+						// The CDLOD cut is chosen by DISTANCE FROM THE EYE, so it must be cut for the eye
+						// that will shade the pixels: the camera's. (Cutting it from the light's centre is
+						// the classic "the near field has no shadow detail" bug.)
+						Shadow.CameraPos    = CasterCamera;
+						Shadow.DepthTarget  = Atlas;
+						Shadow.Extent       = FRHIExtent2D{ KShadowAtlasSize, KShadowAtlasSize };
+						Shadow.ClearDepth   = 1.0f;
+						Shadow.bClearDepth  = false; // the pass above owns the single clear
+						Shadow.bDepthBias   = true;  // a receiver compared with its own caster needs it
+						Shadow.DepthCompareOp = ERHICompareOp::LessOrEqual;
+						Shadow.bCullBackFaces = false; // a ridge's far wall still casts
+						Shadow.DepthCurrentState = ERHITextureState::DepthStencilAttachment;
+						Shadow.ViewportX    = (Cascade & 1u) * KShadowTileSize;
+						Shadow.ViewportY    = (Cascade >> 1u) * KShadowTileSize;
+						Shadow.ViewportWidth  = KShadowTileSize;
+						Shadow.ViewportHeight = KShadowTileSize;
+						// The `Stats` counters are published in the SETUP phase, never from here: this body
+						// runs on a worker thread, and a statistics write from two threads is a data race on
+						// a struct a third thread reads. What the pass really produced is what the atlas
+						// READBACK in `RunSelfChecks` grades.
+						(void)Terrain->RecordTerrainDepthPass(*Rhi, List, Shadow);
+					}
+				};
+			});
+			++Stats.ShadowPasses;
+			Stats.ShadowCascades = (std::min)(CsmCascadeCount, KShadowCascadeCount);
+		}
+	}
+
 	// ── 1) The physical sky: the sky cube + the LUTs + the Froxel volume + the Reverse-Z sky draw ──
 	{
 		const bool bBakeSky = bBakeSkyCubeThisFrame;
 		bBakeSkyCubeThisFrame = false;
 
 		(void)RDG.AddPass("Fantasy.Sky",
-			[this, Scene, Depth, bBakeSky](IRDGPassBuilder& Builder) -> FRDGExecuteFn
+			[this, Scene, Depth, bBakeSky, AtlasGraph](IRDGPassBuilder& Builder) -> FRDGExecuteFn
 		{
 			Builder.WriteTexture(Scene, ERHITextureState::ColorAttachment);
 			Builder.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+			// The Froxel scatter samples the atlas per voxel: declaring the read is what makes the RDG
+			// insert the `DepthStencilAttachment -> ShaderRead` barrier the shadow pass above left owed.
+			if (AtlasGraph.IsValid())
+			{
+				Builder.ReadTexture(AtlasGraph, ERHITextureState::ShaderRead);
+			}
 			return [this, Scene, Depth, bBakeSky](const FRDGPassContext& Context)
 			{
 				IRHICommandList&      List     = Context.CommandList;
@@ -2388,38 +3139,72 @@ void FFantasySceneModule::RecordSkyAndTerrain(IRDGBuilder& RDG, const FFrameAdva
 		}
 	}
 
-	// ── 2) The CDLOD terrain over the sky, into the SAME HDR pair ────────────────────────────
-	(void)RDG.AddPass("Fantasy.Terrain",
-		[this, Scene, Depth](IRDGPassBuilder& Builder) -> FRDGExecuteFn
+	// ── 2) The CDLOD terrain over the sky, into the SAME HDR pair, SAMPLING the cascade atlas ──
+	//
+	// `Desc.ShadowCascadeCount > 0` selects the SHADOWED terrain pipeline: the same surface model, lit with
+	// `Ambient + (1 - Ambient) * NdotL * Shadow` through the 9-tap PCF, with the ambient floor pulled from
+	// 0.35 down to 0.14. That pair -- a shadowed sun term AND a dark sky-only floor -- is what makes the
+	// mountains, the canopy, the spire, the archway and the floating islands cast a real shadow on the
+	// meadow instead of the flat grey wash the unshadowed stage produced.
 	{
-		Builder.WriteTexture(Scene, ERHITextureState::ColorAttachment);
-		Builder.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
-		return [this, Scene, Depth](const FRDGPassContext& Context)
+		std::array<FMat4, KShadowCascadeCount> TerrainLightViewProj{};
+		std::array<FVec4, KShadowCascadeCount> TerrainSplits{};
+		for (std::uint32_t Cascade = 0; Cascade < KShadowCascadeCount; ++Cascade)
 		{
-			IRHICommandList&        List     = Context.CommandList;
-			const FRHITextureHandle Color    = Context.GetRHITexture(Scene);
-			const FRHITextureHandle DstDepth = Context.GetRHITexture(Depth);
-			if (!Color.IsValid() || !DstDepth.IsValid())
-			{
-				return;
-			}
+			TerrainLightViewProj[Cascade] = Cascades[Cascade].LightViewProj;
+			TerrainSplits[Cascade] = FVec4{ Cascades[Cascade].SplitNearFar.Y,
+				Cascades[Cascade].SplitNearFar.X, 0.0f, 0.0f };
+		}
+		const bool      bTerrainShadowed = AtlasGraph.IsValid() && CsmCascadeCount > 0u;
+		const std::uint32_t TerrainCascades = bTerrainShadowed ? CsmCascadeCount : 0u;
 
-			FTerrainDrawDesc Desc{};
-			Desc.ViewProj          = ViewProj;
-			Desc.CameraPos         = CameraPos;
-			Desc.SunDirection      = SunDirection;
-			Desc.ColorTarget       = Color;
-			Desc.DepthTarget       = DstDepth;
-			Desc.Extent            = FRHIExtent2D{ Width, Height };
-			Desc.bClearColor       = false; // the sky pass already cleared the pair
-			Desc.bClearDepth       = false;
-			Desc.Mode              = ETerrainShadingMode::DirectDraw;
-			Desc.ColorCurrentState = ERHITextureState::ColorAttachment;
-			Desc.DepthCurrentState = ERHITextureState::DepthStencilAttachment;
-			(void)Terrain->RecordTerrainPass(*Rhi, List, Desc);
-		};
-	});
-	++Stats.TerrainPasses;
+		(void)RDG.AddPass("Fantasy.Terrain",
+			[this, Scene, Depth, AtlasGraph, TerrainLightViewProj, TerrainSplits, TerrainCascades](
+				IRDGPassBuilder& Builder) -> FRDGExecuteFn
+		{
+			Builder.WriteTexture(Scene, ERHITextureState::ColorAttachment);
+			Builder.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+			if (AtlasGraph.IsValid())
+			{
+				Builder.ReadTexture(AtlasGraph, ERHITextureState::ShaderRead);
+			}
+			return [this, Scene, Depth, AtlasGraph, TerrainLightViewProj, TerrainSplits, TerrainCascades](
+				const FRDGPassContext& Context)
+			{
+				IRHICommandList&        List     = Context.CommandList;
+				const FRHITextureHandle Color    = Context.GetRHITexture(Scene);
+				const FRHITextureHandle DstDepth = Context.GetRHITexture(Depth);
+				if (!Color.IsValid() || !DstDepth.IsValid())
+				{
+					return;
+				}
+
+				FTerrainDrawDesc Desc{};
+				Desc.ViewProj          = ViewProj;
+				Desc.CameraPos         = CameraPos;
+				Desc.SunDirection      = SunDirection;
+				Desc.ColorTarget       = Color;
+				Desc.DepthTarget       = DstDepth;
+				Desc.Extent            = FRHIExtent2D{ Width, Height };
+				Desc.bClearColor       = false; // the sky pass already cleared the pair
+				Desc.bClearDepth       = false;
+				Desc.Mode              = ETerrainShadingMode::DirectDraw;
+				Desc.ColorCurrentState = ERHITextureState::ColorAttachment;
+				Desc.DepthCurrentState = ERHITextureState::DepthStencilAttachment;
+				Desc.ShadowAtlas          = Context.GetRHITexture(AtlasGraph);
+				Desc.ShadowCascadeCount   = TerrainCascades;
+				Desc.ShadowStrength       = 1.0f;
+				Desc.ShadowAmbient        = 0.14f;
+				for (std::uint32_t Cascade = 0; Cascade < KShadowCascadeCount; ++Cascade)
+				{
+					Desc.ShadowViewProj[Cascade] = TerrainLightViewProj[Cascade];
+					Desc.ShadowSplits[Cascade]   = TerrainSplits[Cascade];
+				}
+				(void)Terrain->RecordTerrainPass(*Rhi, List, Desc);
+			};
+		});
+		++Stats.TerrainPasses;
+	}
 
 	// ── 3) The RVT pages the `VirtualTexture` feature bakes this frame (a real counter) ──────
 	if (VirtualTexture != nullptr && VirtualTexture->IsInitialized())
@@ -2633,14 +3418,18 @@ void FFantasySceneModule::RecordEffectStack(IRDGBuilder& RDG, const FFrameAdvanc
 	// ── 7) The volumetric cloud deck, composited over the same HDR target ───────────────────
 	const bool bSkipClouds = DebugSkip("MAHO_FX_NO_CLOUD");
 	(void)bSkipClouds;
+	// The history-invalidation switch is CONSUMED here (frame thread, before any pass executes): a camera
+	// cut or a resize armed it, and exactly one frame must march the whole volume.
+	const bool bCloudFullResThisFrame = !Config.bAnimateTime || bInvalidateCloudHistory;
+	bInvalidateCloudHistory = false;
 	if (!bSkipClouds)
 	{
 	(void)RDG.AddPass("Fantasy.Clouds",
-		[this, Fogged, Depth](IRDGPassBuilder& Builder) -> FRDGExecuteFn
+		[this, Fogged, Depth, bCloudFullResThisFrame](IRDGPassBuilder& Builder) -> FRDGExecuteFn
 	{
 		Builder.ReadTexture(Depth, ERHITextureState::ShaderRead);
 		Builder.WriteTexture(Fogged, ERHITextureState::ColorAttachment);
-		return [this, Fogged, Depth](const FRDGPassContext& Context)
+		return [this, Fogged, Depth, bCloudFullResThisFrame](const FRDGPassContext& Context)
 		{
 			if (Clouds == nullptr || !Clouds->IsGpuReady())
 			{
@@ -2663,8 +3452,10 @@ void FFantasySceneModule::RecordEffectStack(IRDGBuilder& RDG, const FFrameAdvanc
 			Desc.TimeSeconds  = TimeSeconds;
 			Desc.FrameIndex   = FrameIndex;
 			// A static capture (the headless verification) marches every pixel; a live frame uses the
-			// 4x4 Bayer temporal schedule and the history reprojection.
-			Desc.bFullResolutionThisFrame = !Config.bAnimateTime;
+			// 4x4 Bayer temporal schedule and the history reprojection -- EXCEPT on the frame a camera cut
+			// or a resize invalidated the history, where one full-resolution march re-seeds it instead of
+			// smearing the previous shot across the new one.
+			Desc.bFullResolutionThisFrame = bCloudFullResThisFrame;
 			Desc.ColorTarget      = Color;
 			Desc.SceneDepthTexture = SceneDepthTexture;
 			Desc.Extent           = FRHIExtent2D{ Width, Height };

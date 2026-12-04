@@ -10,18 +10,22 @@
 ///
 /// ## The world the plugin builds (100 % procedural, zero imported model / texture)
 ///
-/// "Dawn Sanctuary Valley" — a 512 m x 512 m emerald lake valley with a hand-painted eight-layer
-/// height-lerp / triplanar surface, a `VirtualTexture` RVT bake, six PCG hero archetypes (spire, gothic
-/// archway, three floating sanctuary islands, two ancient canopy trees, two mossy boulders and the
-/// beveled waystone pillars) cooked into paged `NanoMesh` + `MeshSDF` `.masset` files, eight baked
-/// natural PBR material sets, a five-metre road exclusion spline and four blue-noise ecology layers.
+/// "Dawn Sanctuary Valley" — a 1024 m x 1024 m emerald lake valley (a 513 x 513 height field, 2 m / texel)
+/// with a hand-painted eight-layer height-lerp / triplanar surface, a `VirtualTexture` RVT bake, six PCG
+/// hero archetypes (spire, gothic archway, three floating sanctuary islands, two ancient canopy trees, two
+/// mossy boulders and the beveled waystone pillars) cooked into paged `NanoMesh` + `MeshSDF` `.masset`
+/// files, eight baked natural PBR material sets, a five-metre road exclusion spline and four blue-noise
+/// ecology layers. The free camera is confined to `+-470 m`, i.e. always over real terrain.
 ///
 /// ## The frame the plugin records (one RDG graph, HDR A -> HDR B -> LDR)
 ///
 /// `Atmosphere` (3 LUTs + 80x45x64 Froxel + 4 CSM) + `SurfaceCache` (native `TextureCube` sky + L2 SH)
-/// -> `Terrain` -> `GPUDriven` (PCG landmarks + scatter clusters) -> `Atmosphere` aerial perspective
-/// (HDR A -> HDR B) -> `Foliage` -> `Water` -> `VolumetricCloud` -> `GPUParticles` -> `PostProcess`
-/// (5-level Bloom + 64-bin auto exposure + AgX + colour grading + FXAA) -> LDR present.
+/// -> `Fantasy.ShadowMap` (a 2048 x 2048 `D32_SFloat` 2x2 cascade atlas: the terrain, then the PCG
+/// landmarks through `GPUDriven`'s four depth-only caster views) -> `Terrain` (shadowed PBR, 9-tap PCF)
+/// -> `GPUDriven` (PCG landmarks + scatter clusters, LINEAR HDR, sampling the same atlas) -> `Atmosphere`
+/// aerial perspective (HDR A -> HDR B) -> `Foliage` -> `Water` (Gerstner + Beer-Lambert + foam + SSR)
+/// -> `VolumetricCloud` -> `GPUParticles` -> `PostProcess` (5-level Bloom + 64-bin auto exposure + AgX +
+/// colour grading + FXAA) -> LDR present.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
@@ -190,6 +194,15 @@ struct FFantasySceneConfig
 	/// @brief The tour schedule (the plugin cycles all four camera presets and all three time presets).
 	bool bTour = false;
 
+	/// @brief Half extent (metres) of the box the FREE camera is confined to.
+	///
+	/// The valley is `2 * KWorldSizeX/2` wide and the CDLOD cut is `clamp`-safe outside it, so a free camera
+	/// that flies past the edge sees the terrain simply END while the (clamped) collision height and the
+	/// meadow keep answering -- the "the landscape vanished but the grass is still there" bug. The limit is
+	/// therefore 470 m against a 512 m half extent: inside the terrain with 42 m of margin so the near clip
+	/// plane never pokes past the boundary either.
+	float FreeFlyHalfExtent = 470.0f;
+
 	/// @brief Vertical field of view of every preset camera, in degrees.
 	float FieldOfViewDegrees = 58.0f;
 
@@ -227,6 +240,7 @@ struct FFantasySceneStats
 	// ── Per-frame pass counters (cumulative over the run) ────────────────────────────────────
 	std::uint32_t Frames             = 0;
 	std::uint32_t SkyPasses          = 0;
+	std::uint32_t ShadowPasses       = 0; ///< the `Fantasy.ShadowMap` cascade-atlas pass (one per frame)
 	std::uint32_t TerrainPasses      = 0;
 	std::uint32_t FogPasses          = 0;
 	std::uint32_t FoliagePasses      = 0;
@@ -247,6 +261,36 @@ struct FFantasySceneStats
 	EFantasyTimePreset      Time   = EFantasyTimePreset::Noon;
 	bool                    bTour  = false;
 	ERHIFeatureLevel        FeatureLevel = ERHIFeatureLevel::HighEnd;
+
+	// ── The Batch B self-check observables (every one is a number, none is an opinion) ───────
+	//
+	// The world grades ITSELF at the end of a run (`RunSelfChecks`) and publishes what it measured here, so
+	// the host asserts on real GPU state instead of on the log. The four groups are exactly the four
+	// regressions the visual pass fixed.
+	std::uint32_t SelfChecks           = 0; ///< how many assertions the self-check ran
+	std::uint32_t SelfCheckFailures    = 0; ///< how many of them failed (`0` == the world is healthy)
+
+	/// @brief The far-terrain probe: how many far cameras it walked and the SMALLEST CDLOD cut it got.
+	///
+	/// `FarProbeMinPatches == 0` is the "the landscape disappeared" bug reproduced as a number.
+	std::uint32_t FarProbeCameras      = 0;
+	std::uint32_t FarProbeMinPatches   = 0;
+	float         FarProbeMaxDistance  = 0.0f; ///< the furthest probe's distance from the world origin (m)
+
+	/// @brief The shadow atlas: total texels, and how many of them a CASTER really wrote.
+	///
+	/// `ShadowAtlasCasterTexels == 0` means the atlas is still the cleared far plane, i.e. no shadow at all.
+	std::uint32_t ShadowAtlasTexels       = 0;
+	std::uint32_t ShadowAtlasCasterTexels = 0;
+	std::uint32_t ShadowCascades          = 0;
+
+	/// @brief The luminance the shadowed / the lit ground really gets, from the atlas' own depths.
+	float ShadowLitLuminance  = 0.0f;
+	float ShadowDarkLuminance = 0.0f;
+
+	/// @brief The cloud reprojection probe: `Valid == Checks` proves `PrevViewProj != ViewProj` after motion.
+	std::uint32_t CloudReprojectionChecks = 0;
+	std::uint32_t CloudReprojectionValid  = 0;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -280,6 +324,18 @@ public:
 
 	/// @brief Advances the world by one frame: preset / tour / free camera, sun, and the frame counters.
 	virtual void Tick(float DeltaSeconds) = 0;
+
+	/// @brief Runs the shipping self-check against the state the frames ACTUALLY produced.
+	///
+	/// Call it at a frame boundary, after the last `Tick` (and after every `Render->BuildFrame` has been
+	/// waited on): it reads the cascade shadow atlas back off the device, walks four far cameras through the
+	/// terrain's own CDLOD cut, and reprojects two frames of camera motion through the cloud history matrices.
+	/// BLOCKING (one 2048x2048 depth readback plus four CPU cuts), which is exactly why it is a separate
+	/// call the host makes once and not something `Tick` does.
+	///
+	/// It leaves `FFantasySceneStats::SelfChecks` / `SelfCheckFailures` and the eight measured observables
+	/// filled in, so a reviewer asserts on numbers instead of looking at a picture.
+	virtual void RunSelfChecks() = 0;
 
 	/// @brief Moves the free camera (`LocalMove` = right / up / forward intent in `[-1, 1]`).
 	///

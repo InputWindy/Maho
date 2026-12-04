@@ -1002,17 +1002,39 @@ vec4 AtmosphereSampleFroxelIntegrated(sampler3D FroxelIntegrated, vec3 WorldPos)
   return texture(FroxelIntegrated, vec3(Uv, W));
 }
 
-// The full fogged surface: real geometry gets the volume FIRST (it is nearer to the eye) and then the
-// analytic aerial perspective over the result; a sky pixel (Reverse-Z depth == 0) gets nothing, because
-// the sky pass already carries its own aerial perspective.
+// The full fogged surface. THE MEDIUM IS APPLIED EXACTLY ONCE, which is the entire difference between
+// "clear air with depth" and "the whole frame behind a sheet of milk":
+//
+//   - INSIDE the Froxel volume every voxel already evaluates the SAME height-fog density the analytic
+//     integral uses (`AtmosphereFroxelScatter`: `Fog.x * exp(-Fog.y * (y - Fog.z))`, gated by the fog's
+//     start distance and by the CSM), and the integrate pass turns it into `rgb = in-scatter`,
+//     `a = transmittance` along the exact view ray. Compositing that and THEN running the analytic
+//     height-fog integral over the same metres counts one column of air TWICE: the transmittances multiply
+//     (`0.4 * 0.4 = 0.16`) and the two in-scatter terms add, so a scene that should be crisp 20 m away
+//     comes out bright, low-contrast and washed out -- the "透明白膜" symptom, and it gets worse the higher
+//     the sun's illuminance is because both terms are lit by it.
+//   - BEYOND the volume's far plane (or with the volume disabled) the analytic integral IS the medium.
+//
+// A sky pixel (Reverse-Z depth == 0) gets nothing: the sky pass already carries its own aerial perspective.
 vec3 AtmosphereCompositeFog(vec3 SceneColor, vec3 WorldPos, vec4 Froxel, float RawDepth)
 {
   if (!(RawDepth > 0.0))
   {
     return SceneColor;
   }
-  vec3 Volumetric = SceneColor * clamp(Froxel.a, 0.0, 1.0) + Froxel.rgb;
-  return AtmosphereApplyHeightFog(Volumetric, WorldPos);
+
+  const bool  bVolume   = uAtmosphere.uAtmosphereFroxelParams.w > 0.0;
+  const float VolumeFar = uAtmosphere.uAtmosphereFroxelParams.y;
+  const vec3  Volumetric = SceneColor * clamp(Froxel.a, 0.0, 1.0) + max(Froxel.rgb, vec3(0.0));
+
+  // The volume owns the pixels it covers -- one medium, one integration.
+  if (bVolume && length(WorldPos - uAtmosphere.uAtmosphereCameraPosition.xyz) <= VolumeFar)
+  {
+    return Volumetric;
+  }
+
+  // Past the volume (or without one): the analytic aerial perspective, and never a second copy of it.
+  return AtmosphereApplyHeightFog(bVolume && VolumeFar > 0.0 ? Volumetric : SceneColor, WorldPos);
 }
 )glsl";
 

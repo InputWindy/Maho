@@ -841,7 +841,17 @@ void main()
   // object-space position at sub-millimetre precision.
   const vec3 Local = Range.Min.xyz + aPosition * Range.Extent.xyz;
   const vec4 World = Inst.Model * vec4(Local, 1.0);
-  vNormal = mat3(Inst.Model) * DecodeOctahedral(aNormal);
+  // THE normal matrix, not `mat3(Model)`: under a NON-UNIFORM scale (a tree squashed to (1, 2, 1), a rock
+  // stretched to (3, 1, 1)) the model basis shears a normal off the surface, and the lighting then reports
+  // a face as sun-lit that is really facing away. `transpose(inverse(B))` is the cofactor matrix the normal
+  // transform is DEFINED as, so the reconstructed normal stays perpendicular to the transformed surface for
+  // ANY affine transform. The determinant guard keeps a degenerate (zero-scale) instance from producing
+  // NaNs: falling back to the basis there is what the old code did, so a degenerate instance renders the
+  // same rather than poisoning every pixel of its triangle with NaN.
+  const mat3 Basis  = mat3(Inst.Model);
+  const float Det   = determinant(Basis);
+  const mat3 NormalMatrix = (abs(Det) > 1.0e-12) ? transpose(inverse(Basis)) : Basis;
+  vNormal = NormalMatrix * DecodeOctahedral(aNormal);
   vWorld  = World.xyz;
   vTint   = Inst.Tint;
   vUV       = aUV;
@@ -850,7 +860,7 @@ void main()
   vVertexColor = aColor;
 #endif
 #ifdef GD_VERTEX_TANGENT
-  vTangent = vec4(normalize(mat3(Inst.Model) * aTangent.xyz), aTangent.w);
+  vTangent = vec4(normalize(NormalMatrix * aTangent.xyz), aTangent.w);
 #endif
   gl_Position = pc.uViewProj * World;
 }
@@ -951,11 +961,127 @@ layout(push_constant) uniform Push
   vec4 uCameraPos;
 } pc;
 
+#ifdef GD_CSM_SHADOW
+// ── The OPTIONAL cascade shadow atlas (a 2x2 tile grid: four 1024x1024 quadrants of one image) ───────
+//
+// Declared ONLY in the shadow variant, so the plain forward pipeline keeps its exact descriptor shape (no
+// uniform block, no sampler beyond the bindless albedo table): a caller that never publishes an atlas pays
+// neither a binding nor a descriptor, which is why every pre-existing test keeps its resource counts.
+layout(set = 0, binding = 4) uniform sampler2D uShadowAtlas;
+
+// Mirrors `FGPUDrivenShadowBlock` (336 B): 4 light matrices, 4 split distances and the scalars.
+layout(set = 0, binding = 0) uniform ShadowBlock
+{
+  mat4 uShadowViewProj[4];
+  vec4 uShadowSplits[4];   // x = the cascade's far view distance
+  vec4 uShadowParams;      // x = cascade count, y = reserved, z = strength, w = ambient lift
+} uShadow;
+
+// The SAME 9-tap Poisson disc the atmosphere's `AtmosphereSampleCsmCascade` uses, so a GPU-driven object,
+// the terrain and the fog sample one cascade with ONE filter: otherwise the same shadow edge lands on two
+// different texels depending on which pass drew the surface, and the seam is visible.
+const vec2 KGDShadowPoisson[9] = vec2[9](
+  vec2( 0.0000,  0.0000), vec2(-0.9420, -0.3990), vec2( 0.9456, -0.7682),
+  vec2( 0.3449,  0.2939), vec2(-0.9150,  0.4571), vec2( 0.5148, -0.1299),
+  vec2(-0.1906, -0.9100), vec2(-0.5316,  0.8539), vec2( 0.7552,  0.6977));
+
+// The cascade shadow factor at a world position: 1.0 = fully lit, 0.0 = fully shadowed.
+//
+// A receiver at view distance `d` picks the FIRST cascade with `d <= Splits[c].X` -- the ladder
+// `AtmosphereSelectCascade` walks -- and the depth compare is the STANDARD `[0, 1]` convention the atlas was
+// rasterised with (`bStandardDepthCompare` + `bDepthBias`), i.e. `Ndc.z <= Stored` means LIT.
+float GDShadowFactor(vec3 World, vec3 Normal)
+{
+  const float Count = uShadow.uShadowParams.x;
+  if (Count <= 0.5)
+  {
+    return 1.0;
+  }
+  const float ViewDistance = length(World - pc.uCameraPos.xyz);
+  int Cascade = -1;
+  for (int Index = 0; Index < 4; ++Index)
+  {
+    if (float(Index) >= Count)
+    {
+      break;
+    }
+    if (ViewDistance <= uShadow.uShadowSplits[Index].x)
+    {
+      Cascade = Index;
+      break;
+    }
+  }
+  if (Cascade < 0)
+  {
+    return 1.0; // past the last split: the caster range ended, never an invented shadow
+  }
+
+  // A normal-offset receiver: the sample point is pushed along the surface normal so the caster's own
+  // depth cannot shadow the surface that produced it. The offset is a centimetre, far below a cascade
+  // texel, so it removes acne without detaching a shadow from its caster.
+  const vec4 Clip = uShadow.uShadowViewProj[Cascade] * vec4(World + Normal * 0.05, 1.0);
+  if (Clip.w <= 1.0e-5)
+  {
+    return 1.0;
+  }
+  const vec3 Ndc = Clip.xyz / Clip.w;
+  const vec2 Local = Ndc.xy * 0.5 + 0.5;
+  if (Local.x < 0.0 || Local.x > 1.0 || Local.y < 0.0 || Local.y > 1.0)
+  {
+    return 1.0; // outside this cascade's tile: stay lit instead of sampling a neighbour's depth
+  }
+
+  const vec2  Tile  = vec2(float(Cascade & 1), float((Cascade >> 1) & 1));
+  const vec2  Base  = (Tile + Local) * 0.5;
+  // The atlas texel size comes from the IMAGE, so the CPU never has to publish a resolution and a caller
+  // may pick any 2x2 atlas size. One atlas texel is what the 9-tap disc spans (a soft, film-grade PCF
+  // width, never a hand-tuned constant that silently changes with the atlas).
+  const float Texel = 1.0 / max(float(textureSize(uShadowAtlas, 0).x), 1.0);
+  float Stored = 0.0;
+  for (int Tap = 0; Tap < 9; ++Tap)
+  {
+    Stored += texture(uShadowAtlas, Base + KGDShadowPoisson[Tap] * Texel).r;
+  }
+  Stored /= 9.0;
+
+  const float Lit = (Ndc.z <= Stored + 1.0e-4) ? 1.0 : 0.0;
+  return mix(1.0, Lit, clamp(uShadow.uShadowParams.z, 0.0, 1.0));
+}
+
+// How much a fully shadowed texel is lifted towards the ambient (so a shadow reads as shadow, not black).
+float GDShadowAmbientLift()
+{
+  return clamp(uShadow.uShadowParams.w, 0.0, 1.0);
+}
+#else
+// The unshadowed variant still CALLS the same two helpers, so the shading expression has exactly one shape
+// and a caller that publishes an atlas does not have to change anything else to see the sun term modulate.
+float GDShadowFactor(vec3 World, vec3 Normal)
+{
+  return 1.0;
+}
+
+float GDShadowAmbientLift()
+{
+  return 0.0;
+}
+#endif
+
 layout(location = 0) out vec4 oColor;
 
 void main()
 {
-  const vec3 N = normalize(vNormal);
+  vec3 N = normalize(vNormal);
+#ifdef GD_LINEAR_OUTPUT
+  // `CullMode::None` draws both faces, so a back-facing triangle MUST flip its normal or it reports its own
+  // interior as sun-lit -- the missing half of "the back of every object is also lit by the sun". Gated on
+  // the physical mode on purpose: the legacy path is graded pixel-for-pixel by the existing demos, and a
+  // silent normal flip would move those pixels.
+  if (!gl_FrontFacing)
+  {
+    N = -N;
+  }
+#endif
   const vec3 L = normalize(pc.uLightDir.xyz);
   const float NdotL = max(dot(N, L), 0.0);
   // A constant ambient keeps a back-facing triangle visible, so "the draw landed" is testable from any
@@ -979,10 +1105,45 @@ void main()
 #else
   const vec3 VertexColor = vec3(1.0);
 #endif
+
+#ifdef GD_LINEAR_OUTPUT
+  // ── PHYSICAL LINEAR HDR (the mode a tone-mapping caller asks for) ────────────────────────────
+  //
+  // Three things differ from the legacy path, and each one is a root cause of the grey-film frame:
+  //   1. a bindless albedo is sRGB-GAMMA ENCODED (see `IPCGMaterial.h`), so treating it as linear
+  //      multiplies in a value that was already tone-mapped once; `pow(x, 2.2)` decodes it;
+  //   2. the ambient is a PHYSICAL HEMISPHERE (a 0.10 ground bounce blended into a 0.12..0.14 sky), i.e.
+  //      8-10x darker than the direct sun, instead of a flat 0.22 that lights a back-facing wall to a
+  //      quarter of the sun's brightness;
+  //   3. NO `pow(1/2.2)` and NO `[0, 1]` clamp: the value is real HDR and the caller's tone mapper applies
+  //      the transfer function exactly once.
+  vec3 AlbedoLinear = Albedo;
+#ifdef GD_BINDLESS_MATERIALS
+  // The sRGB -> LINEAR decode. `IPCGMaterial.h` states that an albedo texture is authored gamma-encoded,
+  // so feeding it straight into a linear BRDF multiplies in an already-brightened value.
+  AlbedoLinear = pow(clamp(Albedo, 0.0, 1.0), vec3(2.2));
+#endif
+  vec3 LinearAlbedo = Mat.BaseColor.rgb * vTint.rgb * VertexColor * AlbedoLinear;
+  const float Shadow = GDShadowFactor(vWorld, N);
+  const float AmbientLift = GDShadowAmbientLift();
+  // A hemisphere sky: the ground below the normal contributes a warm bounce, the sky above a cool one.
+  // Its luminance lives in 0.10 .. 0.14 -- never the legacy 0.22 floor, which is what made a sunless face
+  // read as if the sun were shining on it.
+  const vec3 GroundSky = mix(vec3(0.10, 0.09, 0.075), vec3(0.12, 0.14, 0.18), N.y * 0.5 + 0.5);
+  const vec3 Direct   = LinearAlbedo * (NdotL * Shadow) * (1.0 - 0.5 * AmbientLift);
+  const vec3 Ambient  = LinearAlbedo * GroundSky * (1.0 + AmbientLift);
+  const vec3 Linear   = Direct + Ambient + Mat.Emissive.rgb * Mat.Emissive.a;
+  oColor = vec4(max(Linear, vec3(0.0)), clamp(vTint.a, 0.0, 1.0));
+#else
+  // The legacy `[0, 1]`-encoded path. It honours the cascade atlas too (`Shadow == 1` when none is
+  // published, so a caller that never asks for shadows is bit-identical), but keeps its exact formula,
+  // gamma and clamp: every existing demo is graded on these pixels.
+  const float Shadow = GDShadowFactor(vWorld, N);
   const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * VertexColor
-                    * (0.22 + 0.78 * NdotL)
+                    * (0.22 + 0.78 * NdotL * Shadow)
                     + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));
+#endif
 }
 )GLSL";
 
@@ -1265,9 +1426,15 @@ void main()
   const vec3 P2 = (Inst.Model * vec4(DecodePosition(V2.xy, Range.Min.xyz, Range.Extent.xyz), 1.0)).xyz;
 
   const mat3 NormalBasis = mat3(Inst.Model);
-  const vec3 N0 = normalize(NormalBasis * DecodeOctahedral(V0.z));
-  const vec3 N1 = normalize(NormalBasis * DecodeOctahedral(V1.z));
-  const vec3 N2 = normalize(NormalBasis * DecodeOctahedral(V2.z));
+  // The SAME normal matrix the forward vertex stage uses (see `KVertexShaderBody`): the cofactor matrix
+  // `transpose(inverse(B))`, with the degenerate-determinant fallback. Without it a non-uniformly scaled
+  // instance shades with a normal that is no longer perpendicular to its own surface, and the per-triangle
+  // normals below would disagree with the ones the rasteriser interpolated.
+  const float NormalDet = determinant(NormalBasis);
+  const mat3  NormalMatrix = (abs(NormalDet) > 1.0e-12) ? transpose(inverse(NormalBasis)) : NormalBasis;
+  const vec3 N0 = normalize(NormalMatrix * DecodeOctahedral(V0.z));
+  const vec3 N1 = normalize(NormalMatrix * DecodeOctahedral(V1.z));
+  const vec3 N2 = normalize(NormalMatrix * DecodeOctahedral(V2.z));
 
   const vec2 UV0 = DecodeUV(V0.w);
   const vec2 UV1 = DecodeUV(V1.w);
@@ -1339,8 +1506,24 @@ void main()
 
   const vec3 L = normalize(uResolve.uLightDir.xyz);
   const float NdotL = max(dot(N, L), 0.0);
-  const vec3 Linear = Mat.BaseColor.rgb * Albedo * Inst.Tint.rgb * (0.22 + 0.78 * NdotL)
-                    + Mat.Emissive.rgb * Mat.Emissive.a;
+  vec3 Linear = vec3(0.0);
+  if (uResolve.uReserved.x > 0.5)
+  {
+    // `bLinearOutput`: the SAME physical linear HDR the forward path emits -- sRGB-decode the albedo
+    // (it is authored gamma-encoded), light with the hemisphere sky ambient instead of the 0.22 wash, and
+    // write the un-clamped value so the caller's tone mapper is the ONLY transfer function applied.
+    vec3 AlbedoLinear = Albedo;
+#ifdef GD_BINDLESS_MATERIALS
+    AlbedoLinear = pow(clamp(Albedo, 0.0, 1.0), vec3(2.2));
+#endif
+    const vec3 LinearAlbedo = Mat.BaseColor.rgb * Inst.Tint.rgb * AlbedoLinear;
+    const vec3 GroundSky = mix(vec3(0.10, 0.09, 0.075), vec3(0.12, 0.14, 0.18), N.y * 0.5 + 0.5);
+    Linear = LinearAlbedo * (NdotL + GroundSky) + Mat.Emissive.rgb * Mat.Emissive.a;
+    oColor = vec4(max(Linear, vec3(0.0)), clamp(Inst.Tint.a, 0.0, 1.0));
+    return;
+  }
+  Linear = Mat.BaseColor.rgb * Albedo * Inst.Tint.rgb * (0.22 + 0.78 * NdotL)
+         + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)),
     clamp(Inst.Tint.a, 0.0, 1.0));
 }

@@ -687,6 +687,13 @@ int main(int Argc, char** Argv)
 		bCaptured = DoCapture("final");
 	}
 
+	// The four far-terrain probes are more than 250 m from the spawn point: the 512 m world could not
+	// answer them, which is exactly the reported "the landscape disappears when I fly away" bug.
+	//
+	// ── the world's OWN self-check (blocking: one 2048x2048 atlas readback) ──────────────────
+	// It runs here, after the last `Tasks->Wait` and before `GetStats()`, so it grades the frames that were
+	// really rendered and cannot perturb any of them.
+	Scene->RunSelfChecks();
 	const Maho::FFantasySceneStats FinalStats = Scene->GetStats();
 	Checks.Expect(FrameCount > 0u, "the frame loop presented at least one frame");
 	Checks.Expect(FinalStats.SkyPasses >= FinalStats.Frames, "the sky pass recorded in every frame");
@@ -698,6 +705,48 @@ int main(int Argc, char** Argv)
 	Checks.Expect(FinalStats.PostPasses >= FinalStats.Frames,
 		"the HDR -> LDR chain recorded in every frame");
 	Checks.Expect(FinalStats.SetupFailures == 0u, "no render pass hit a missing service or target");
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// BATCH B: the four visual regressions, graded as numbers the world measured itself
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// ② the far terrain: four cameras away from the spawn point, ALL of them with a non-empty CDLOD cut.
+	Checks.Expect(FinalStats.FarProbeCameras == 4u,
+		"② HARD: the self-check walked four far-terrain cameras");
+	Checks.Expect(FinalStats.FarProbeMinPatches > 0u,
+		"② HARD: every far camera got a NON-EMPTY CDLOD cut (the landscape never disappears while the "
+		"meadow and the collision keep answering)");
+	Checks.Expect(FinalStats.FarProbeMaxDistance > 250.0f,
+		"② HARD: at least one probe is more than 250 m from the spawn point (the 1024 m world)");
+
+	// ⑤ the shadow atlas: four cascades, rasterised casters, and a real lit/shadow luminance split.
+	Checks.Expect(FinalStats.CsmCascades == 4u,
+		"⑤ HARD: the sun CSM really produced four cascades");
+	Checks.Expect(FinalStats.ShadowCascades == 4u,
+		"⑤ HARD: all four cascade tiles of the shadow atlas were rasterised");
+	Checks.Expect(FinalStats.ShadowPasses >= FinalStats.Frames,
+		"⑤ HARD: the `Fantasy.ShadowMap` pass recorded in every frame");
+	Checks.Expect(FinalStats.ShadowAtlasTexels > 0u
+			&& FinalStats.ShadowAtlasCasterTexels > (FinalStats.ShadowAtlasTexels / 200u),
+		"⑤ HARD: the shadow atlas is NOT the cleared far plane (the mountains and the PCG landmarks really "
+		"wrote depth into it)");
+	Checks.Expect(FinalStats.ShadowLitLuminance > 0.35f,
+		"⑤ HARD: a sun-facing, unshadowed sample reaches a real direct-sun luminance");
+	Checks.Expect(FinalStats.ShadowDarkLuminance > 0.0f
+			&& FinalStats.ShadowDarkLuminance < 0.70f * FinalStats.ShadowLitLuminance,
+		"⑤ HARD: a shadowed sample is SIGNIFICANTLY darker than a lit one (the shadow shifts the direct "
+		"term instead of reading as a slightly darker patch)");
+
+	// ⑥ the cloud history: `PrevViewProj` is the PREVIOUS frame's matrix after real camera motion.
+	Checks.Expect(FinalStats.CloudReprojectionChecks > 0u
+			&& FinalStats.CloudReprojectionValid == FinalStats.CloudReprojectionChecks,
+		"⑥ HARD: after a 0.15 rad camera turn `PrevViewProj` is the previous frame's matrix and differs "
+		"from the current one (the zero-motion reprojection that smeared the clouds is gone)");
+
+	// The world's own self-check must be clean whatever it measured.
+	Checks.Expect(FinalStats.SelfChecks > 10u,
+		"B: the world ran its built-in self-check (> 10 assertions)");
+	Checks.Expect(FinalStats.SelfCheckFailures == 0u,
+		"B HARD: every one of the world's built-in self-checks passed");
 
 	// ══════════════════════════════════════════════════════════════════════════════════════════════
 	// The screen-space direction self-check (the "A / D are swapped, the mouse turns the wrong way" bug)
@@ -843,7 +892,8 @@ int main(int Argc, char** Argv)
 				"ranges=%u tlas=%u rvtPages=%u uniqueBuckets=%u litPct=%.1f skyMean=%.3f,%.3f,%.3f "
 				"groundMean=%.3f,%.3f,%.3f warmHighlights=%d meanLuma=%.3f ppmBytes=%zu "
 				"validationErrors=%llu validationWarnings=%llu checks=%d failures=%d capture=%s "
-				"tour=%d\n",
+				"tour=%d csm=%u shadowPasses=%u shadowCasters=%u shadowLit=%.3f shadowDark=%.3f "
+				"farPatches=%u selfCheck=%u/%u\n",
 		Maho::ToString(EffectiveLevel), bHeadless ? "Headless" : "Win32", CaptureWidth == 0u
 			? WindowDesc.Width : CaptureWidth, CaptureWidth == 0u ? WindowDesc.Height : CaptureHeight,
 		static_cast<unsigned long long>(FrameCount), PoseText.c_str(),
@@ -856,7 +906,10 @@ int main(int Argc, char** Argv)
 		CaptureStats.bWarmHighlights ? 1 : 0, CaptureStats.MeanLuma, PpmBytes,
 		static_cast<unsigned long long>(ValidationErrors),
 		static_cast<unsigned long long>(ValidationWarnings), Checks.Checks, Checks.Failures,
-		CaptureText.c_str(), FinalStats.bTour ? 1 : 0);
+		CaptureText.c_str(), FinalStats.bTour ? 1 : 0, FinalStats.CsmCascades, FinalStats.ShadowPasses,
+		FinalStats.ShadowAtlasCasterTexels, static_cast<double>(FinalStats.ShadowLitLuminance),
+		static_cast<double>(FinalStats.ShadowDarkLuminance), FinalStats.FarProbeMinPatches,
+		FinalStats.SelfChecks - FinalStats.SelfCheckFailures, FinalStats.SelfChecks);
 
 	std::printf("[FantasyWorld] %s\n", (Checks.Failures == 0) ? "SHIPPING BUILD OK" : "VERIFICATION FAILED");
 	return (Checks.Failures == 0) ? 0 : 1;

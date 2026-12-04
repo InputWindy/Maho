@@ -52,6 +52,32 @@ inline constexpr std::uint32_t KStreamMaskTangent = 1u;
 /// @brief `FDrawPipelineKey::StreamMask` bit 1: the pool's geometry carries a `Color` element.
 inline constexpr std::uint32_t KStreamMaskColor = 2u;
 
+// ── The SHADING / DEPTH variant bits of one draw pipeline ─────────────────────────────────────────
+//
+// They live in the PSO key (not in a uniform) because every one of them changes COMPILED state: the
+// fragment source (`#define GD_LINEAR_OUTPUT` / `GD_CSM_SHADOW`), the depth compare op or the depth bias.
+// A variant that is not in the key would silently share a pipeline with a different contract -- which is
+// exactly the class of bug that made `PositionOnly` rebind the opaque PSO before the key existed.
+
+/// @brief `FGPUDrivenViewDesc::bLinearOutput`: physical linear HDR + hemisphere sky ambient.
+inline constexpr std::uint32_t KDrawVariantLinearOutput = 1u;
+
+/// @brief The view samples a cascade shadow atlas (`ShadowCascadeCount > 0` and a valid atlas).
+inline constexpr std::uint32_t KDrawVariantCsmShadow = 2u;
+
+/// @brief `FGPUDrivenViewDesc::bStandardDepthCompare`: `LessOrEqual` + a `1.0` depth clear.
+inline constexpr std::uint32_t KDrawVariantStandardDepth = 4u;
+
+/// @brief `FGPUDrivenViewDesc::bDepthBias`: the CSM constant / slope depth bias.
+inline constexpr std::uint32_t KDrawVariantDepthBias = 8u;
+
+/// @brief The number of cascades a shadow atlas may hold (a `2 x 2` tile grid).
+inline constexpr std::uint32_t KGPUDrivenCsmCascades = 4u;
+
+/// @brief The depth bias a CSM caster uses (the same pair `Terrain` bakes, so the two agree to the bit).
+inline constexpr float KGPUDrivenDepthBiasConstant = 1.5f;
+inline constexpr float KGPUDrivenDepthBiasSlope    = 2.25f;
+
 /// @brief The bounds of the default (neutral) values the lazy extension streams are filled with.
 ///
 /// A tangent's `w` is the handedness (+1), never 0 (a 0 handedness makes a TBN frame degenerate); a vertex
@@ -75,11 +101,17 @@ struct FDrawPipelineKey
 	std::uint32_t          StreamMask  = 0;
 	const void*            FactoryTypeId = nullptr;
 
+	/// @brief `KDrawVariant*` bits: linear HDR output / CSM shadow sampling / standard depth / bias.
+	///
+	/// It is part of the key because every bit changes COMPILED state (the fragment source, the compare op
+	/// or the depth-bias state), never a runtime value.
+	std::uint32_t          VariantFlags = 0;
+
 	[[nodiscard]] bool operator==(const FDrawPipelineKey& Rhs) const noexcept
 	{
 		return ColorFormat == Rhs.ColorFormat && DepthFormat == Rhs.DepthFormat
 			&& PassType == Rhs.PassType && StreamMask == Rhs.StreamMask
-			&& FactoryTypeId == Rhs.FactoryTypeId;
+			&& FactoryTypeId == Rhs.FactoryTypeId && VariantFlags == Rhs.VariantFlags;
 	}
 };
 
@@ -606,7 +638,88 @@ struct FGPUDrivenViewState
 
 	/// @brief `true` when this view renders through the two-pass Visibility-Buffer pipeline (P3.5a).
 	bool        bUseVisibilityBuffer = false;
+
+	// ── APPENDED (see `FGPUDrivenViewDesc`): the shading / depth / shadow contract of this view ────
+
+	/// @brief Physical linear HDR output instead of the legacy `pow(1/2.2)` encoding.
+	bool        bLinearOutput = false;
+
+	/// @brief Standard `[0, 1]` depth compare (`LessOrEqual`) instead of the engine's Reverse-Z.
+	bool        bStandardDepthCompare = false;
+
+	/// @brief Bake the CSM constant / slope depth bias into the depth-only pipeline.
+	bool        bDepthBias = false;
+
+	/// @brief The OPTIONAL cascade shadow atlas this view samples (invalid = unshadowed).
+	FRHITextureHandle ShadowAtlas{};
+
+	/// @brief World -> light-clip matrix per cascade.
+	FMat4       ShadowViewProj[KGPUDrivenCsmCascades]{};
+
+	/// @brief `x` = the cascade's far view distance; `yzw` reserved.
+	FVec4       ShadowSplits[KGPUDrivenCsmCascades]{};
+
+	/// @brief How many cascades are live (`0` = the view is unshadowed).
+	std::uint32_t ShadowCascadeCount = 0u;
+
+	/// @brief `0..1` multiplier on the shadow term.
+	float       ShadowStrength = 1.0f;
+
+	/// @brief How much a fully shadowed texel is lifted (so it reads as shadow, not as black).
+	float       ShadowAmbient = 0.0f;
+
+	/// @brief Top-left of the sub-viewport inside the target (see `FGPUDrivenViewDesc`).
+	std::uint32_t ViewportX = 0u;
+	std::uint32_t ViewportY = 0u;
+
+	/// @brief Extent of the sub-viewport (`0` = the whole target).
+	std::uint32_t ViewportWidth = 0u;
+	std::uint32_t ViewportHeight = 0u;
+
+	/// @brief `true` when this view really samples a cascade atlas (a count AND a live handle).
+	[[nodiscard]] bool HasShadowAtlas() const noexcept
+	{
+		return ShadowCascadeCount > 0u && ShadowAtlas.IsValid();
+	}
 };
+
+/// @brief The per-view draw-pass options that are NOT part of the push constant / cull block.
+///
+/// `Viewport` is the SUB-RECTANGLE the rasteriser is scissored to (`Width == 0` == the whole target), and
+/// `bStandardDepthCompare` selects the depth clear (`1.0` for a standard `[0, 1]` CSM cascade, `0.0` for
+/// the engine's Reverse-Z). Both are recorded state, never a runtime uniform.
+struct FGPUDrivenPassOptions
+{
+	std::uint32_t ViewportX = 0u;
+	std::uint32_t ViewportY = 0u;
+	std::uint32_t ViewportWidth = 0u;
+	std::uint32_t ViewportHeight = 0u;
+	bool          bStandardDepthCompare = false;
+
+	[[nodiscard]] bool HasSubViewport() const noexcept
+	{
+		return ViewportWidth > 0u && ViewportHeight > 0u;
+	}
+};
+
+/// @brief The std140 block the CSM shadow-sampling fragment variant reads at `set 0, binding 0`.
+///
+/// 336 B (`4 * mat4 + 4 * vec4 + vec4`), uploaded once per view per frame into a `CpuToGpu` ring slot.
+/// The 2x2 tile grid is implicit in the SHADER (tile = `(c % 2, c / 2)`), matching
+/// `AtmosphereShadowAtlasUv`, so the CPU never has to publish a per-cascade uv transform.
+struct FGPUDrivenShadowBlock
+{
+	FMat4 ViewProj[KGPUDrivenCsmCascades]{};
+	FVec4 Splits[KGPUDrivenCsmCascades]{};
+	/// @brief `x` = cascade count, `y` = atlas resolution (px), `z` = strength, `w` = ambient lift.
+	FVec4 Params{};
+};
+
+inline constexpr std::uint32_t KShadowBlockBytes = 336;
+static_assert(sizeof(FGPUDrivenShadowBlock) == KShadowBlockBytes,
+	"FGPUDrivenShadowBlock must stay exactly 336 B (4 mat4 + 4 vec4 + vec4)");
+static_assert(std::is_trivially_copyable_v<FGPUDrivenShadowBlock>,
+	"the shadow block is one memcpy into a persistently mapped ring slot");
 
 // 鈹€鈹€ The built-in vertex factory (`IVertexFactory`) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
@@ -831,7 +944,8 @@ public:
 		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
 		const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent, bool bClear, std::string_view Name,
 		FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry, EVertexFactoryPassType PassType,
-		const IVertexFactory* Factory, bool bDepthOnly);
+		const IVertexFactory* Factory, bool bDepthOnly, const FGPUDrivenPassOptions& Options,
+		FRHITextureHandle ShadowAtlas = {}, FRHIBufferHandle ShadowBlock = {});
 
 	/// @brief The whole post-draw occlusion chain for view 0: depth->RGBA8, the HZB levels, the Phase-2
 	///        re-test of the deferred queue, and the second draw that appends what it recovers.
@@ -849,7 +963,9 @@ public:
 		const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock,
 		std::uint32_t ViewIndex, std::size_t Slot, std::size_t ChainParity, bool bChainReady,
 		std::string_view SecondDrawName, FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry,
-		EVertexFactoryPassType PassType, const IVertexFactory* Factory);
+		EVertexFactoryPassType PassType, const IVertexFactory* Factory,
+		const FGPUDrivenPassOptions& Options, FRHITextureHandle ShadowAtlas = {},
+		FRHIBufferHandle ShadowBlock = {});
 
 	/// @brief Calls the registered `IGPUDrivenStageHook::OnStageRecord` hooks of ONE stage, in the order
 	///        they were registered to it.
@@ -939,12 +1055,15 @@ private:
 	/// multi-stream pass against the SAME targets must never share a handle (their vertex layouts and
 	/// shader variants differ), and neither may a custom factory's layout. The PSO itself stays cached by
 	/// the renderer, so a repeated frame is a cache hit with no shader work.
+	/// @param VariantFlags `KDrawVariant*` bits (linear HDR / CSM shadow / standard depth / depth bias).
 	bool EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFormat ColorFormat,
-		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask);
+		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask,
+		std::uint32_t VariantFlags);
 
 	/// @brief The cached PSO for exactly this input contract, or an invalid handle.
 	[[nodiscard]] FRHIPipelineHandle FindDrawPipeline(ERHIFormat ColorFormat,
-		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask) const noexcept;
+		ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask,
+		std::uint32_t VariantFlags) const noexcept;
 
 	/// @brief The stream-mask bits `EnsureDrawPipeline` / the shader variants key on.
 	[[nodiscard]] static std::uint32_t MakeStreamMask(const FMeshGeometry& Geometry) noexcept
@@ -1412,6 +1531,17 @@ private:
 	/// PARALLEL -- a shared buffer would be written by every view and the last writer would decide the
 	/// frustum for all of them.
 	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> CullViewBuffers{};
+
+	/// @brief Per-VIEW, per-slot `FGPUDrivenShadowBlock` (uniform buffer, `CpuToGpu`).
+	///
+	/// Created LAZILY, the first frame a view publishes a cascade atlas: a process that never asks for
+	/// shadows allocates not one byte for them, which is why every pre-existing test keeps its exact
+	/// resource counts. Same per-view argument as `CullViewBuffers`: two views' draw passes record in
+	/// parallel, so one shared block would hand both of them the last writer's matrices.
+	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> ShadowBuffers{};
+
+	/// @brief Creates (or reuses) this view/slot's shadow block buffer. `false` on a device failure.
+	bool EnsureShadowBuffer(std::uint32_t ViewIndex, std::size_t Slot);
 
 	// ---- HZB (P3.1) ---------------------------------------------------------------------
 	static constexpr std::size_t KMaxHzbLevels = 12;

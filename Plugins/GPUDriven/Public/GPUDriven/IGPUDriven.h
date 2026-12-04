@@ -27,6 +27,12 @@
 
 #include <Core/Module/ServiceRegistry.h>
 #include <Math/IMath.h>
+// `FRHITextureHandle` for the OPTIONAL cascade shadow atlas a view may sample. `RHI.Interfaces` is
+// HEADER-ONLY (every handle is a plain value struct), so naming it here adds no `.lib` and leaves the
+// plugin's PE import table at `MahoCore.dll + CRT + KERNEL32.dll`. Every value below that is NOT a handle
+// (matrices, splits, cascade count) stays plain data, so a consumer that never asks for shadows is
+// unaffected by the include.
+#include <RHI/IRHI.h>
 // The Cluster-LOD DAG a caller hands `RegisterNanoMesh`. Pure values only (`FNanoMeshAsset` is a POD
 // container of `FVec3` / `FNanoCluster`), so this stays a ZERO-GPU, ZERO-RHI include: it is exactly the
 // header-only `NanoMesh.Interfaces` target, never `NanoMesh.lib` (see `Plugins/GPUDriven/CMakeLists.txt`).
@@ -291,7 +297,14 @@ struct FGPUDrivenInstanceDesc
 };
 
 /// @brief How many views one frame may declare (main / shadow cascades / reflection probes).
-inline constexpr std::uint32_t KGPUDrivenMaxViews = 4;
+///
+/// EIGHT, not four: a frame that renders a real 4-cascade sun CSM publishes ONE depth-only caster view per
+/// cascade AND the main colour view (5), plus room for a planar reflection / probe. Four was exactly enough
+/// for "the main view + three cascade tiles", which is a shadow setup that silently loses its last cascade
+/// because `SetViews` truncates at the cap instead of failing. Every array below is sized by this constant,
+/// and a caller that publishes one view pays nothing for the extra capacity (the per-view buffers are
+/// created lazily, per live view).
+inline constexpr std::uint32_t KGPUDrivenMaxViews = 8;
 
 /// @brief One view: the camera matrix, the frustum, the lighting and the targets it draws into.
 ///
@@ -369,6 +382,81 @@ struct FGPUDrivenViewDesc
 	/// buffers are also exposed through `IGPUDrivenVisibilityAccess`, so ANY external shading pass can consume
 	/// them directly without linking a single `GPUDriven` type.
 	bool bUseVisibilityBuffer = false;
+
+	// ── APPENDED ABI (every field defaults to the pre-existing behaviour) ───────────────────────────
+	//
+	// Everything below was added AFTER `bUseVisibilityBuffer`, so a consumer that aggregate-initialises this
+	// struct keeps byte-identical behaviour: `false` / `0` / an invalid handle reproduce exactly what the
+	// plugin did before these fields existed.
+
+	/// @brief `true` emits PHYSICAL LINEAR HDR instead of the legacy `pow(1/2.2)`-encoded LDR colour.
+	///
+	/// The legacy path writes `pow(clamp(Linear, 0, 1), 1/2.2)` into the caller's target. That is correct
+	/// for a demo that displays the target directly, and WRONG for a caller that composites the geometry
+	/// into an HDR scene a tone mapper later gamma-encodes (the double gamma lifts a 0.05 shadow to 0.26,
+	/// which is the "the whole image looks like it is behind a sheet of milk" symptom).
+	///
+	/// When this is `true` the fragment stage:
+	///   - sRGB-DECODES a bindless albedo texture (`pow(Albedo, 2.2)`), because `IPCGMaterial`'s albedo is
+	///     authored gamma-encoded;
+	///   - lights with a PHYSICAL HEMISPHERE sky model (a 0.10 ground / 0.14 sky ambient, i.e. 8-10x darker
+	///     than the direct sun) instead of the flat `0.22 + 0.78 * NdotL` grey wash;
+	///   - writes `max(Color, 0)` with NO `pow` and NO upper clamp, so a real HDR value survives.
+	/// Default `false` keeps `RHIDemo` / `Scene3DDemo` / `AgentHost` pixel-for-pixel unchanged.
+	bool bLinearOutput = false;
+
+	/// @brief `true` makes a depth-only view use a STANDARD `[0, 1]` depth range (`LessOrEqual`).
+	///
+	/// The engine is Reverse-Z (`Greater`, clear `0.0`). A classic orthographic CSM light matrix is NOT:
+	/// it is `[0, 1]` with the NEAR plane at `0`, so it must compare with `LessOrEqual` and clear to
+	/// `1.0`. Default `false` keeps the Reverse-Z contract of every existing depth pass.
+	bool bStandardDepthCompare = false;
+
+	/// @brief `true` bakes the CSM constant + slope depth bias into the depth-only pipeline.
+	///
+	/// A shadow caster is rasterised from the LIGHT, so its depth is compared against a receiver a texel
+	/// away: without a bias the terrain shadows itself with acne. Default `false` (no bias) keeps the
+	/// existing depth prepass bit-exact.
+	bool bDepthBias = false;
+
+	/// @brief OPTIONAL cascade shadow atlas (a `2 x 2` tile grid: 4 cascades in ONE texture).
+	///
+	/// Ignored unless `ShadowCascadeCount > 0`. The tiles are addressed as
+	/// `uv = (tileXY + localUv) * 0.5`, matching `Atmosphere`'s `AtmosphereShadowAtlasUv`, so the same
+	/// atlas can be sampled by the terrain, the water and the volumetric fog. The atlas is a STANDARD
+	/// `[0, 1]` depth map (near `0`, far `1`) rendered with `bStandardDepthCompare` + `bDepthBias`.
+	FRHITextureHandle ShadowAtlas{};
+
+	/// @brief World -> light-clip matrix per cascade (`ShadowCascadeCount` entries are read).
+	FMat4 ShadowViewProj[4]{};
+
+	/// @brief `x` = the cascade's far view distance (metres); `yzw` reserved.
+	///
+	/// A receiver at view distance `d` picks the FIRST cascade with `d <= Splits[c].X`, exactly like
+	/// `AtmosphereSelectCascade`, so the geometry pass and the fog agree about which cascade owns a pixel.
+	FVec4 ShadowSplits[4]{};
+
+	/// @brief How many cascades of `ShadowAtlas` / `ShadowViewProj` are live (`0` = no shadow sampling).
+	std::uint32_t ShadowCascadeCount = 0u;
+
+	/// @brief `0..1` multiplier on the shadow term (`1` = the atlas is fully trusted).
+	float ShadowStrength = 1.0f;
+
+	/// @brief How much the shadowed direct term is lifted so a shadow reads as "in shadow", not "black".
+	float ShadowAmbient = 0.0f;
+
+	/// @brief OPTIONAL sub-viewport of the target this view rasterises into.
+	///
+	/// All four are INCLUSIVE pixel edges INCLUSIVE-origin: `(ViewportX, ViewportY)` is the top-left. A
+	/// `ViewportWidth == 0` or `ViewportHeight == 0` means "the whole target", which is what every
+	/// pre-existing caller gets. This is what lets FOUR cascades render into the four `1024 x 1024`
+	/// quadrants of one `2048 x 2048` 2x2 atlas WITHOUT clearing each other: the render area is still the
+	/// whole texture (so `bClearTargets == false` preserves the other three tiles) while the rasteriser is
+	/// scissored to this quadrant.
+	std::uint32_t ViewportX = 0u;
+	std::uint32_t ViewportY = 0u;
+	std::uint32_t ViewportWidth = 0u;
+	std::uint32_t ViewportHeight = 0u;
 };
 
 /// @brief One in-place instance update: the slot to overwrite plus the new value.

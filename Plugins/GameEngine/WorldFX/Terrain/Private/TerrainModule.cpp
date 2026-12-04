@@ -46,7 +46,16 @@ using namespace Maho;
 /// A ring (not one buffer) because a frame in flight still reads the bytes it was handed: the GPU sees the
 /// block at submit time, so a shallow ring would let the next frame's `memcpy` rewrite a block the previous
 /// frame is still consuming.
-constexpr std::size_t KTerrainFrameBlockSlots = 4;
+///
+/// SIXTEEN, not four: one frame now records ONE terrain pass plus FOUR cascade depth passes (a 2x2 shadow
+/// atlas), i.e. FIVE blocks back to back. With a four-slot ring the fifth upload wrapped onto the first
+/// block the terrain pass had just handed the GPU, so cascade 0 was drawn with ANOTHER cascade's camera --
+/// patches silently missing from the shadow atlas, and (because the frame cursor is global) the same
+/// overwrite could land on the PBR block of the frame before. Sixteen slots cover three whole frames.
+constexpr std::size_t KTerrainFrameBlockSlots = 16;
+
+/// @brief How many `CpuToGpu` cascade-shadow block slots the ring owns (`binding = 1`).
+constexpr std::size_t KTerrainShadowBlockSlots = 8;
 
 /// @brief How many depth-pipeline variants the module builds (`compare op` x `depth bias`).
 constexpr std::size_t KTerrainDepthVariants = 3;
@@ -219,6 +228,12 @@ private:
 	/// @brief Uploads `Frame` into the ring and hands back the slot it landed in.
 	[[nodiscard]] FRHIBufferHandle UploadFrameBlock(IRHI& Rhi, const FTerrainGpuFrame& Frame);
 
+	/// @brief Uploads one cascade block into its own ring and hands back the slot (`{}` on failure).
+	[[nodiscard]] FRHIBufferHandle UploadShadowBlock(IRHI& Rhi, const FTerrainShadowBlock& Block);
+
+	/// @brief Lazily creates the `FTerrainShadowBlock` ring (the first shadowed pass in the process).
+	[[nodiscard]] bool EnsureShadowBlocks(IRHI& Rhi);
+
 	/// @brief Refreshes the bake provider's own copy of the frame block (world size + layers + blend params).
 	void RefreshBakeUniforms(IRHI& Rhi);
 
@@ -248,10 +263,24 @@ private:
 	// Pipelines
 	FRHIPipelineHandle PbrPipeline{};
 	FRHIPipelineHandle RvtPipeline{};
+
+	/// @brief The SHADOWED direct-draw variant (`binding = 1` shadow block + `binding = 7` atlas).
+	///
+	/// A separate PSO, never a mode of `PbrPipeline`: the unshadowed pipeline's descriptor set is exactly
+	/// the three-slot one `P4.4` grades against the CPU reference, so adding a binding to it would change
+	/// the frame the test compares. `Invalid` until `EnsureGpuResources` builds it.
+	FRHIPipelineHandle ShadowPbrPipeline{};
+
 	std::array<FRHIPipelineHandle, KTerrainDepthVariants> DepthPipelines{};
 
 	std::vector<FRHIBufferHandle> FrameBlocks;
 	std::size_t                   FrameCursor = 0;
+
+	/// @brief The `FTerrainShadowBlock` ring (`binding = 1`), allocated lazily on the FIRST shadowed pass.
+	///
+	/// A process that never passes an atlas (every existing test, the cook tools) allocates nothing.
+	std::vector<FRHIBufferHandle> ShadowBlocks;
+	std::size_t                   ShadowCursor = 0;
 
 	/// @brief The CDLOD cut of the pass being recorded (reused across frames: no per-frame allocation).
 	std::vector<FTerrainPatchInstance> ScratchNodes;
@@ -434,8 +463,23 @@ bool FTerrainModule::EvaluateTerrainSurfaceCpu(
 std::uint32_t FTerrainModule::SelectCdlodNodes(FVec3 CameraPos, std::span<const FVec4> FrustumPlanes,
 	std::span<FTerrainPatchInstance> OutNodes) const
 {
+	std::uint32_t Dropped = 0u;
 	const std::uint32_t Count = TerrainDetail::SelectCdlodNodes(Config, Heightfield, CameraPos,
-		FrustumPlanes, OutNodes);
+		FrustumPlanes, OutNodes, &Dropped);
+
+	// A truncated cut is a HOLE, so it is an observable, never a silent clamp: the counter is what an
+	// acceptance run asserts on when it moves the camera far from the origin.
+	Stats.DroppedPatchCount = Dropped;
+	Stats.DroppedPatchTotal += Dropped;
+	if (Dropped > 0u)
+	{
+		MAHO_LOG_WARN("Terrain",
+			"the CDLOD cut was TRUNCATED: {} frontier nodes did not fit the {} node buffer (camera "
+			"({:.1f}, {:.1f}, {:.1f})) -- the far terrain will have holes",
+			static_cast<unsigned long long>(Dropped),
+			static_cast<unsigned long long>(OutNodes.size()), static_cast<double>(CameraPos.X),
+			static_cast<double>(CameraPos.Y), static_cast<double>(CameraPos.Z));
+	}
 
 	std::uint32_t LevelMask = 0u;
 	for (std::uint32_t Index = 0; Index < Count; ++Index)
@@ -626,18 +670,21 @@ bool FTerrainModule::EnsureGpuResources()
 	// ── 5) The GLSL -> SPIR-V bridge (the renderer owns it; this plugin never sees a GLSL compiler) ──
 	std::vector<std::uint32_t> VertexSpirv;
 	std::vector<std::uint32_t> FragmentSpirv;
+	std::vector<std::uint32_t> ShadowFragmentSpirv;
 	std::vector<std::uint32_t> RvtFragmentSpirv;
 	std::vector<std::uint32_t> BakeSpirv;
 	if (!Render->CompileGlslStageToSpirv(TerrainShaders::BuildVertexGlsl(), EShaderStageType::Vertex,
 			VertexSpirv)
 		|| !Render->CompileGlslStageToSpirv(TerrainShaders::BuildFragmentGlsl(),
 			EShaderStageType::Fragment, FragmentSpirv)
+		|| !Render->CompileGlslStageToSpirv(TerrainShaders::BuildShadowFragmentGlsl(),
+			EShaderStageType::Fragment, ShadowFragmentSpirv)
 		|| !Render->CompileGlslStageToSpirv(TerrainShaders::BuildRvtFragmentGlsl(),
 			EShaderStageType::Fragment, RvtFragmentSpirv)
 		|| !Render->CompileGlslStageToSpirv(TerrainShaders::BuildBakeGlsl(), EShaderStageType::Compute,
 			BakeSpirv))
 	{
-		MAHO_LOG_ERROR("Terrain", "one of the four terrain stages failed to compile to SPIR-V");
+		MAHO_LOG_ERROR("Terrain", "one of the five terrain stages failed to compile to SPIR-V");
 		return false;
 	}
 
@@ -663,6 +710,18 @@ bool FTerrainModule::EnsureGpuResources()
 	PbrDesc.bDepthWrite = true;
 	PbrDesc.DebugName = "Terrain.Pbr";
 	PbrPipeline = Rhi.CreateGraphicsPipeline(PbrDesc);
+
+	// The SHADOWED direct-draw variant: the SAME vertex stage, the SAME attachment formats and the SAME
+	// push constant, with ONE extra uniform block (`binding = 1`) and ONE extra sampler (`binding = 7`).
+	// The unshadowed `Terrain.Pbr` layout is untouched, which is what keeps `P4.4`'s GPU-vs-CPU pixel
+	// comparison on exactly the frame it graded before.
+	FRHIGraphicsPipelineDesc ShadowDesc = PbrDesc;
+	ShadowDesc.FragmentSpirv = std::span<const std::uint32_t>(ShadowFragmentSpirv.data(),
+		ShadowFragmentSpirv.size());
+	ShadowDesc.UniformBindingCount        = 2; // 0 = the frame block, 1 = the cascade block
+	ShadowDesc.SampledTextureBindingCount = 4; // 4/5/6 = height + two splats, 7 = the shadow atlas
+	ShadowDesc.DebugName = "Terrain.Pbr.Shadowed";
+	ShadowPbrPipeline = Rhi.CreateGraphicsPipeline(ShadowDesc);
 
 	FRHIGraphicsPipelineDesc RvtDesc = PbrDesc;
 	RvtDesc.FragmentSpirv = std::span<const std::uint32_t>(RvtFragmentSpirv.data(), RvtFragmentSpirv.size());
@@ -721,6 +780,16 @@ bool FTerrainModule::EnsureGpuResources()
 		return false;
 	}
 
+	// The shadowed variant is OPTIONAL in the sense that a device that rejects the extra bindings only
+	// loses the shadow path: it is logged, never fatal, and `RecordTerrainPass` falls back to the
+	// unshadowed PSO in that case rather than drawing nothing.
+	if (!ShadowPbrPipeline.IsValid())
+	{
+		MAHO_LOG_WARN("Terrain",
+			"the shadowed terrain pipeline could not be created; a pass that publishes a shadow atlas will "
+			"render unshadowed instead");
+	}
+
 	RefreshBakeUniforms(Rhi);
 	bGpuReady = true;
 	++Stats.GpuInitializations;
@@ -760,6 +829,13 @@ void FTerrainModule::ReleaseGpuResources()
 				Rhi.DestroyBuffer(Block);
 			}
 		}
+		for (FRHIBufferHandle& Block : ShadowBlocks)
+		{
+			if (Block.IsValid())
+			{
+				Rhi.DestroyBuffer(Block);
+			}
+		}
 		if (BakeProvider.Uniform.IsValid())
 		{
 			Rhi.DestroyBuffer(BakeProvider.Uniform);
@@ -771,6 +847,10 @@ void FTerrainModule::ReleaseGpuResources()
 		if (PbrPipeline.IsValid())
 		{
 			Rhi.DestroyPipeline(PbrPipeline);
+		}
+		if (ShadowPbrPipeline.IsValid())
+		{
+			Rhi.DestroyPipeline(ShadowPbrPipeline);
 		}
 		if (RvtPipeline.IsValid())
 		{
@@ -791,6 +871,7 @@ void FTerrainModule::ReleaseGpuResources()
 	IndexBuffer = FRHIBufferHandle{};
 	PbrPipeline = FRHIPipelineHandle{};
 	RvtPipeline = FRHIPipelineHandle{};
+	ShadowPbrPipeline = FRHIPipelineHandle{};
 	BakeProvider.Pipeline = FRHIComputePipelineHandle{};
 	BakeProvider.Uniform = FRHIBufferHandle{};
 	BakeProvider.Heightmap = FRHITextureHandle{};
@@ -799,6 +880,8 @@ void FTerrainModule::ReleaseGpuResources()
 
 	FrameBlocks.clear();
 	FrameCursor = 0;
+	ShadowBlocks.clear();
+	ShadowCursor = 0;
 	IndexCount = 0;
 	VertexCount = 0;
 	bGpuReady = false;
@@ -874,6 +957,48 @@ FRHIBufferHandle FTerrainModule::UploadFrameBlock(IRHI& Rhi, const FTerrainGpuFr
 	return Block;
 }
 
+bool FTerrainModule::EnsureShadowBlocks(IRHI& Rhi)
+{
+	if (ShadowBlocks.size() >= KTerrainShadowBlockSlots)
+	{
+		return true;
+	}
+	// Lazily: a process that never publishes a cascade atlas allocates not one byte, which is what keeps
+	// every pre-existing test's resource census unchanged.
+	while (ShadowBlocks.size() < KTerrainShadowBlockSlots)
+	{
+		FRHIBufferDesc BlockDesc{};
+		BlockDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FTerrainShadowBlock));
+		BlockDesc.Usage     = ERHIBufferUsage::Uniform;
+		BlockDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
+		BlockDesc.DebugName = "Terrain.ShadowBlock";
+		const FRHIBufferHandle Block = Rhi.CreateBuffer(BlockDesc);
+		if (!Block.IsValid())
+		{
+			MAHO_LOG_ERROR("Terrain", "the cascade shadow block ring could not be created");
+			return false;
+		}
+		ShadowBlocks.push_back(Block);
+	}
+	return true;
+}
+
+FRHIBufferHandle FTerrainModule::UploadShadowBlock(IRHI& Rhi, const FTerrainShadowBlock& Block)
+{
+	if (ShadowBlocks.empty())
+	{
+		return FRHIBufferHandle{};
+	}
+	const std::size_t Slot = ShadowCursor % ShadowBlocks.size();
+	++ShadowCursor;
+	const FRHIBufferHandle Target = ShadowBlocks[Slot];
+	if (!Rhi.UploadBuffer(Target, std::as_bytes(std::span<const FTerrainShadowBlock>(&Block, 1))))
+	{
+		return FRHIBufferHandle{};
+	}
+	return Target;
+}
+
 void FTerrainModule::RefreshBakeUniforms(IRHI& Rhi)
 {
 	if (!BakeProvider.Uniform.IsValid())
@@ -917,7 +1042,16 @@ bool FTerrainModule::RecordTerrainPass(IRHI& Rhi, IRHICommandList& List, const F
 		return false;
 	}
 	const bool bRvt = (Desc.Mode == ETerrainShadingMode::RvtAtlas);
-	const FRHIPipelineHandle Pipeline = bRvt ? RvtPipeline : PbrPipeline;
+	// The shadow variant exists ONLY for the direct-draw path: the RVT stage samples a baked page (an albedo
+	// cache of the same surface), so shadowing it would need a second stage the atlas' consumer does not
+	// bind. A caller that asks for both gets the RVT look, which is the documented precedence.
+	const bool bShadowRequested = !bRvt && Desc.ShadowCascadeCount > 0u && Desc.ShadowAtlas.IsValid()
+		&& ShadowPbrPipeline.IsValid();
+	FRHIPipelineHandle Pipeline = bRvt ? RvtPipeline : PbrPipeline;
+	if (bShadowRequested)
+	{
+		Pipeline = ShadowPbrPipeline;
+	}
 	if (!Pipeline.IsValid())
 	{
 		return false;
@@ -951,6 +1085,29 @@ bool FTerrainModule::RecordTerrainPass(IRHI& Rhi, IRHICommandList& List, const F
 	if (!Block.IsValid())
 	{
 		return false;
+	}
+
+	// 2b) The cascade block, in its OWN ring slot: it is what turns the sun's direct term into a shadowed
+	// one. Same `CpuToGpu` argument as the frame block, but a separate buffer because `FTerrainGpuFrame` is
+	// a frozen 544 B ABI the CPU reference and the RVT baker both index.
+	FRHIBufferHandle ShadowBlock{};
+	if (bShadowRequested && EnsureShadowBlocks(Rhi))
+	{
+		FTerrainShadowBlock Block2{};
+		for (std::uint32_t Cascade = 0; Cascade < KTerrainMaxCascades; ++Cascade)
+		{
+			Block2.ViewProj[Cascade] = Desc.ShadowViewProj[Cascade];
+			Block2.Splits[Cascade]   = Desc.ShadowSplits[Cascade];
+		}
+		Block2.Params = FVec4{ static_cast<float>((std::min)(Desc.ShadowCascadeCount,
+								static_cast<std::uint32_t>(KTerrainMaxCascades))),
+			Desc.ShadowStrength, Desc.ShadowAmbient, 0.0f };
+		ShadowBlock = UploadShadowBlock(Rhi, Block2);
+	}
+	// A shadow pipeline with no block would read another frame's cascades: fall back instead.
+	if (bShadowRequested && !ShadowBlock.IsValid())
+	{
+		Pipeline = PbrPipeline;
 	}
 
 	// 3) Record: clear, bind, one push-constant'd indexed draw per patch.
@@ -992,6 +1149,14 @@ bool FTerrainModule::RecordTerrainPass(IRHI& Rhi, IRHICommandList& List, const F
 		List.BindSampledTexture(0, HeightmapTexture, ERHISamplerType::NearestClamp);
 		List.BindSampledTexture(1, SplatTextures[0], ERHISamplerType::NearestClamp);
 		List.BindSampledTexture(2, SplatTextures[1], ERHISamplerType::NearestClamp);
+		// Slot 3 (`binding = 7`) is declared ONLY by the shadow variant: binding it on the unshadowed PSO
+		// would be a descriptor in an undeclared slot (a validation error), and an unbound declared slot is
+		// the other one, so the pair is bound exactly when the variant that declares it was selected.
+		if (ShadowBlock.IsValid() && Pipeline == ShadowPbrPipeline)
+		{
+			List.BindUniformBuffer(1, ShadowBlock);
+			List.BindSampledTexture(3, Desc.ShadowAtlas, ERHISamplerType::LinearClamp);
+		}
 	}
 	List.BindVertexBuffer(0, VertexBuffer);
 	List.BindIndexBuffer(IndexBuffer, 0u, true);
@@ -1068,6 +1233,9 @@ bool FTerrainModule::RecordTerrainDepthPass(
 	DepthAttachment.ClearDepth = Desc.ClearDepth;
 
 	FRHIRenderingInfo Info{};
+	// The render area is the WHOLE target even for a quadrant: `bClearDepth == false` then preserves the
+	// three tiles the other cascades already filled (a render area shrunk to the quadrant would be legal
+	// but would also make the "clear once, then draw four cascades" contract impossible to express).
 	Info.RenderArea = Desc.Extent;
 	Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>();
 	Info.DepthAttachment = &DepthAttachment;
@@ -1078,9 +1246,16 @@ bool FTerrainModule::RecordTerrainDepthPass(
 	List.BindSampledTexture(0, HeightmapTexture, ERHISamplerType::NearestClamp);
 	List.BindVertexBuffer(0, VertexBuffer);
 	List.BindIndexBuffer(IndexBuffer, 0u, true);
-	List.SetViewport(0.0f, 0.0f, static_cast<float>(Desc.Extent.Width),
-		static_cast<float>(Desc.Extent.Height));
-	List.SetScissor(0, 0, Desc.Extent.Width, Desc.Extent.Height);
+	// The OPTIONAL sub-viewport: four `1024 x 1024` quadrants of one `2048 x 2048` 2x2 CSM atlas. All four
+	// zero means "the whole target", which is the pre-existing behaviour every other caller gets.
+	const bool bSubViewport = Desc.ViewportWidth > 0u && Desc.ViewportHeight > 0u;
+	const std::uint32_t ViewX = bSubViewport ? Desc.ViewportX : 0u;
+	const std::uint32_t ViewY = bSubViewport ? Desc.ViewportY : 0u;
+	const std::uint32_t ViewW = bSubViewport ? Desc.ViewportWidth : Desc.Extent.Width;
+	const std::uint32_t ViewH = bSubViewport ? Desc.ViewportHeight : Desc.Extent.Height;
+	List.SetViewport(static_cast<float>(ViewX), static_cast<float>(ViewY), static_cast<float>(ViewW),
+		static_cast<float>(ViewH));
+	List.SetScissor(static_cast<std::int32_t>(ViewX), static_cast<std::int32_t>(ViewY), ViewW, ViewH);
 	for (std::uint32_t Index = 0; Index < Count; ++Index)
 	{
 		List.PushConstants(Pipeline, 0u, KTerrainPatchInstanceBytes, &Nodes[Index]);

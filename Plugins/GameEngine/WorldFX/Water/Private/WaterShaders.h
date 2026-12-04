@@ -143,6 +143,75 @@ vec3 WaterSkyRadiance(vec3 Direction)
 #endif
 }
 
+// ── Screen-space reflection (SSR) ───────────────────────────────────────────────────────────────
+//
+// A lake only reads as water when it MIRRORS what stands around it: the far ridge, the tower, the tree
+// line, the floating island. A sky cube alone can never show any of them, which is exactly why the surface
+// used to look like a sheet of blue plastic.
+//
+// This marches the reflected ray in WORLD space over `uSceneColor` + `uSceneDepth` -- the two textures the
+// pass already binds (bindings 4 / 5), so the whole feature costs ZERO new descriptors and works on the
+// Mobile 1.1 track too. The hit test is done in METRES (the ray's travelled distance against the distance
+// of the reconstructed scene point, both measured from the SAME water origin), never in the non-linear
+// Reverse-Z encoding: a raw depth compare there reports a hit on anything within a hundred metres of the
+// far plane and produces the classic smear.
+//
+// Contract: `rgb` = the scene colour at the hit, `a` = confidence (`0` = a miss, and the caller falls back
+// to the sky cube). The step count and the growth are fixed constants, so the result is deterministic and a
+// pixel readback is reproducible.
+vec4 WaterScreenSpaceReflection(vec3 Origin, vec3 Reflected)
+{
+  const int KSteps = 20;
+
+  vec3  Hit        = vec3(0.0);
+  float Confidence = 0.0;
+  float T          = 0.35;
+
+  for (int Step = 0; Step < KSteps; ++Step)
+  {
+    // A growing stride: dense near the surface (a ripple's own reflection matters there) and coarse far
+    // away (where one screen pixel already spans metres).
+    const float Advance = 0.55 + float(Step) * 1.05 + float(Step) * float(Step) * 0.52;
+    T += Advance;
+
+    vec4 Clip = uWater.uViewProj * vec4(Origin + Reflected * T, 1.0);
+    if (Clip.w <= 1.0e-4)
+    {
+      break; // behind the eye
+    }
+    vec2 Uv = Clip.xy / Clip.w * 0.5 + 0.5;
+    if (Uv.x < 0.0 || Uv.x > 1.0 || Uv.y < 0.0 || Uv.y > 1.0)
+    {
+      break; // the ray left the frame: there is nothing left to sample
+    }
+
+    float SceneDepth = texture(uSceneDepth, Uv).r;
+    if (SceneDepth <= 0.0)
+    {
+      continue; // sky at that pixel: the ray is still travelling through open air
+    }
+    vec3  SceneWorld    = WaterReconstructWorldPosition(Uv, SceneDepth);
+    float SceneDistance = length(SceneWorld - Origin);
+
+    // The ray reaches the surface once it has travelled at least `SceneDistance`, and it only counts as a
+    // HIT while it is still within one step's thickness of it -- otherwise a distant mountain would catch a
+    // reflection that belongs to a nearby rock.
+    const float Delta = T - SceneDistance;
+    if (Delta >= 0.0 && Delta <= max(1.0, Advance) * 1.5)
+    {
+      Hit = texture(uSceneColor, Uv).rgb;
+      // The confidence fades at the screen border (a border-stretched texel is a smear, not a reflection)
+      // and with the step index (a grazing ray at step 19 has resolved only a few pixels).
+      const vec2 Edge = smoothstep(vec2(0.0), vec2(0.10), Uv)
+        * smoothstep(vec2(0.0), vec2(0.10), vec2(1.0) - Uv);
+      Confidence = Edge.x * Edge.y
+        * (1.0 - smoothstep(0.45, 1.0, float(Step) / float(KSteps - 1)));
+      break;
+    }
+  }
+  return vec4(Hit, clamp(Confidence, 0.0, 1.0));
+}
+
 void main()
 {
   vec2  Uv              = clamp(gl_FragCoord.xy * uWater.uExtent.zw, vec2(0.0), vec2(1.0));
@@ -162,6 +231,15 @@ void main()
   vec3  SceneWorld = WaterReconstructWorldPosition(Uv, SceneDepthValue);
   float WaterLevel = uWater.uSurfaceParams.x;
   float WaterDepth = clamp(WaterLevel - SceneWorld.y, 0.0, max(uWater.uAbsorption.w, 0.01));
+
+  // The REAL optical path through the water column: the distance from the surface fragment to the seabed
+  // point behind it, not the vertical height difference. A lake seen at a grazing angle has a 1.5 m depth
+  // and a 20 m optical path, and treating that as 1.5 m is exactly why the water used to look like a
+  // transparent sheet of plastic no matter how deep it was.
+  float ViewWaterDist = length(SceneWorld - vWorldPosition);
+  // The 55 % mix is the turbidity model: the vertical column dominates the COLOUR (light penetrates
+  // downwards) while the true slant path dominates the EXTINCTION of whatever is behind the surface.
+  float EffectiveDepth = mix(WaterDepth, ViewWaterDist, 0.55);
 
   // --- 2) the surface normal: Gerstner base + the dual-phase flow detail --------------------
   vec3 NormalBase = normalize(vWorldNormal);
@@ -193,10 +271,16 @@ void main()
     * SunIncidence;
   Bottom *= 1.0 + Caustic * uWater.uCaustics.x * CausticMask;
 
-  // --- 4) Beer-Lambert absorption + in-scattering ------------------------------------------
-  vec3 WaterColor = WaterApplyAbsorption(Bottom, uWater.uScatter.rgb, uWater.uAbsorption.rgb, WaterDepth);
+  // --- 4) Beer-Lambert absorption + in-scattering, over the OPTICAL PATH --------------------
+  // `exp(-Absorption * EffectiveDepth)`: 0..1 m stays clear enough to see the sand and its caustics,
+  // 2..5 m turns emerald and the rocks blur into it, and past ~8 m the bottom is gone and only the gem
+  // blue-green in-scatter is left. That gradient IS the "you can see the depth" cue.
+  vec3 WaterColor = WaterApplyAbsorption(Bottom, uWater.uScatter.rgb, uWater.uAbsorption.rgb, EffectiveDepth);
 
   // --- 5) two-source shoreline foam --------------------------------------------------------
+  // Foam is a VERTICAL phenomenon (waves breaking on a shelving bank), so it keeps using `WaterDepth`:
+  // driving it from the optical path would paint white foam over the middle of a deep lake seen at a
+  // grazing angle, which is the "white sheet" failure in the other direction.
   float FoamFromDepth = 1.0 - smoothstep(0.0, max(uWater.uOptics.w, 0.01), WaterDepth);
   float FoamFromSdf   = 0.0;
 #if WATER_SHORE_SDF
@@ -212,11 +296,15 @@ void main()
   Foam = clamp((Foam + Convergence * 0.35 * FoamNoise) * uWater.uFoam.x, 0.0, 1.0);
   WaterColor = mix(WaterColor, vec3(0.94, 0.97, 1.00), Foam);
 
-  // --- 6) Schlick Fresnel + sky reflection, then the GGX sun glitter -----------------------
+  // --- 6) the reflection: REAL screen-space geometry first, the sky cube as the fallback ----
   vec3  Reflected = reflect(-ToEye, N);
   vec3  Sky       = WaterSkyRadiance(Reflected);
+  vec4  Ssr       = WaterScreenSpaceReflection(vWorldPosition, Reflected);
+  // A seamless hand-over: where the SSR has a confident hit the water mirrors the ridge / tower / trees,
+  // and everywhere else (off-screen, behind the eye, or pure sky) it is the cube it always was.
+  vec3  Mirror    = mix(Sky, Ssr.rgb, Ssr.a);
   float Fresnel   = WaterSchlickFresnel(NdotV, uWater.uOptics.x);
-  vec3  Color     = mix(WaterColor, Sky, Fresnel);
+  vec3  Color     = mix(WaterColor, Mirror, Fresnel);
 
   // `Sun` was normalised above, for the caustic's incidence term; the lobe reuses it.
   vec3  HalfVector          = normalize(Sun + ToEye);
@@ -229,7 +317,10 @@ void main()
   float Specular            = (D * G * F) / max(4.0 * NdotV * NdotL, 1.0e-4);
   Color += vec3(1.00, 0.95, 0.86) * Specular * NdotL * max(uWater.uSunDirection.w, 0.0) * 0.25;
 
-  oColor = vec4(clamp(Color, 0.0, 1.0), 1.0);
+  // REAL HDR: `max(..., 0)` only. The old `clamp(0, 1)` threw away every sun-glitter value above white,
+  // which is why the sparkle on the crests never reached the bloom pass. A tone-mapping caller now sees the
+  // highlight, while a caller writing straight into an 8-bit target still saturates cleanly.
+  oColor = vec4(max(Color, vec3(0.0)), 1.0);
 }
 )GLSL", Defines);
 }

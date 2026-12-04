@@ -675,11 +675,22 @@ void AppendClosedSoup(FNatureBuilder& Builder, const std::vector<FVec3>& Points,
 	}
 }
 
-/// @brief The area-weighted smooth normals of a closed triangle soup.
+/// @brief The area-weighted smooth normals of a closed triangle soup, GUARANTEED to point outward.
+///
+/// The signed volume of the soup decides the global sign: the divergence theorem says
+/// `sum(A . (B x C)) / 6` is the enclosed volume for an OUTWARD-wound closed mesh, so a negative value means
+/// the whole soup is wound inside-out. Flipping every accumulated normal then restores an outward field in
+/// ONE place, for every caller (the tree's leaf blobs, the rock body, and anything added later), instead of
+/// depending on each generator getting its sphere's winding right -- the bug where a tree's crown is lit from
+/// behind because its normals point into the trunk.
+///
+/// A non-closed soup (volume ~ 0) keeps its normals untouched: there is no inside, so there is nothing to be
+/// inside-out about.
 [[nodiscard]] std::vector<FVec3> ComputeSoupNormals(const std::vector<FVec3>& Points,
 	const std::vector<std::uint32_t>& Triangles)
 {
 	std::vector<FVec3> Normals(Points.size(), FVec3{});
+	float Volume = 0.0f;
 	for (std::size_t Index = 0; Index + 2 < Triangles.size(); Index += 3)
 	{
 		const std::uint32_t I0 = Triangles[Index + 0];
@@ -694,10 +705,13 @@ void AppendClosedSoup(FNatureBuilder& Builder, const std::vector<FVec3>& Points,
 		Normals[I0] += FaceNormal;
 		Normals[I1] += FaceNormal;
 		Normals[I2] += FaceNormal;
+		Volume += Points[I0].Dot(Points[I1].Cross(Points[I2]));
 	}
+
+	const float Sign = (Volume < 0.0f) ? -1.0f : 1.0f;
 	for (FVec3& Normal : Normals)
 	{
-		Normal = SafeUnit(Normal);
+		Normal = SafeUnit(Normal * Sign);
 	}
 	return Normals;
 }

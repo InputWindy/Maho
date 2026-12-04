@@ -411,6 +411,37 @@ struct FTerrainGpuFrame
 static_assert(sizeof(FTerrainGpuFrame) == 544,
 	"the terrain frame block is mat4 + 5 vec4 + 8 layers * 48 + vec4 = 544 bytes");
 
+/// @brief How many CSM cascades a shadow atlas holds (a `2 x 2` tile grid, matching `Atmosphere`).
+inline constexpr std::uint32_t KTerrainMaxCascades = 4u;
+
+/// @brief The OPTIONAL cascade-shadow block a shadowed terrain pass uploads (`set 0, binding 1`).
+///
+/// It is a SEPARATE uniform block on purpose: `FTerrainGpuFrame` is a frozen 544 B ABI (the RVT baker and
+/// every consumer stage index it, and a `static_assert` pins the size), so growing it would break every
+/// existing user. A shadowed pass therefore binds this second block at `binding = 1` and the atlas
+/// `sampler2D` at `binding = 7`, which is why the NO-SHADOW pipeline keeps its exact three-slot layout and
+/// `P4.4`'s GPU-vs-CPU pixel comparison stays bit-identical.
+///
+/// The atlas is a `2 x 2` tile grid of four cascades (matching `Atmosphere`'s `AtmosphereShadowAtlasUv`), and
+/// the depth convention is the STANDARD `[0, 1]` one the caster's `LessOrEqual` pipeline writes: a receiver
+/// is lit when `Ndc.z <= Stored`.
+struct FTerrainShadowBlock
+{
+	/// @brief World -> light clip per cascade.
+	FMat4 ViewProj[KTerrainMaxCascades]{};
+
+	/// @brief `x` = the cascade's far view distance (metres); `yzw` reserved.
+	FVec4 Splits[KTerrainMaxCascades]{};
+
+	/// @brief `x` = live cascade count, `y` = shadow strength, `z` = ambient floor, `w` = reserved.
+	FVec4 Params{};
+};
+
+static_assert(sizeof(FTerrainShadowBlock) == 336,
+	"the terrain shadow block is 4 mat4 + 4 vec4 + vec4 = 336 bytes (std140)");
+static_assert(KTerrainMaxCascades == 4u,
+	"the shadow atlas is a 2x2 tile grid: the plugin addresses the quadrants as (c % 2, c / 2)");
+
 /// @brief Live counters; every field is an observable a regression can assert on.
 struct FTerrainStats
 {
@@ -440,6 +471,16 @@ struct FTerrainStats
 
 	/// @brief Total `Initialize` calls that produced a live GPU half.
 	std::uint64_t GpuInitializations = 0;
+
+	/// @brief Frontier nodes the LAST cut's capacity could not hold (`0` in every normal frame).
+	///
+	/// The one silent failure mode of a CDLOD cut: when the node buffer fills before the quadtree frontier
+	/// is exhausted, the remaining patches are simply not emitted, which reads as a HOLE in the terrain.
+	/// Publishing the count is what turns "the ground disappeared out there" from a mystery into a number.
+	std::uint32_t DroppedPatchCount = 0;
+
+	/// @brief Total patches dropped by a full node buffer since `Initialize` (monotone; `0` = healthy).
+	std::uint64_t DroppedPatchTotal = 0;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -712,6 +753,31 @@ struct FTerrainDrawDesc
 	/// @brief Culls back faces (`false` == "draw both sides", the terrain default: a cliff shadow pass
 	///        must not lose its far wall).
 	bool bCullBackFaces = false;
+
+	// ── APPENDED ABI: the OPTIONAL 4-cascade shadow input (all defaults keep `P4.4` unchanged) ────────
+
+	/// @brief The cascade shadow atlas (`2 x 2` tiles of one image). Invalid == unshadowed.
+	FRHITextureHandle ShadowAtlas{};
+
+	/// @brief World -> light clip per cascade (only `ShadowCascadeCount` entries are read).
+	FMat4 ShadowViewProj[KTerrainMaxCascades]{};
+
+	/// @brief `x` = each cascade's far view distance (metres), matching `Atmosphere`'s split ladder.
+	FVec4 ShadowSplits[KTerrainMaxCascades]{};
+
+	/// @brief How many cascades are live. `0` selects the EXISTING unshadowed pipeline, byte for byte.
+	std::uint32_t ShadowCascadeCount = 0u;
+
+	/// @brief `0..1` multiplier on the shadow term (`1` = trust the atlas fully).
+	float ShadowStrength = 1.0f;
+
+	/// @brief The ambient floor a fully shadowed slope keeps (`0` = only the direct term is shaded).
+	///
+	/// A shadowed meadow still receives the sky's hemisphere light, so `0` would read as a black hole. The
+	/// shadow variant uses `Ambient + (1 - Ambient) * NdotL * Shadow` and this value IS that ambient floor;
+	/// the default `0.14` is what makes a cast shadow read as a real, deep, blue-ish shadow instead of a
+	/// slightly darker patch (the old 0.35 floor flattened every ridge into the same value).
+	float ShadowAmbient = 0.14f;
 };
 
 /// @brief One `PositionOnly` Reverse-Z depth pass (depth pre-pass or a CSM cascade).
@@ -744,6 +810,24 @@ struct FTerrainDepthPassDesc
 	ERHICompareOp DepthCompareOp = ERHICompareOp::Greater;
 
 	bool bCullBackFaces = false;
+
+	// ── APPENDED ABI: the OPTIONAL sub-viewport of the depth target ──────────────────────────────
+	//
+	// Four cascades live in the four `1024 x 1024` quadrants of ONE `2048 x 2048` atlas. A pass that wrote
+	// the whole texture per cascade would CLEAR the three tiles the previous cascades had just filled, so
+	// the render area stays the WHOLE texture (`bClearDepth == false` then preserves them) while the
+	// rasteriser is scissored to this quadrant.
+	//
+	// ALL FOUR ZERO == the whole target, which is exactly the pre-existing behaviour.
+
+	/// @brief Left edge of the sub-viewport (pixels, `0` == the target's left edge).
+	std::uint32_t ViewportX = 0u;
+	/// @brief Top edge of the sub-viewport (pixels).
+	std::uint32_t ViewportY = 0u;
+	/// @brief Width of the sub-viewport (`0` == the whole target).
+	std::uint32_t ViewportWidth = 0u;
+	/// @brief Height of the sub-viewport (`0` == the whole target).
+	std::uint32_t ViewportHeight = 0u;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

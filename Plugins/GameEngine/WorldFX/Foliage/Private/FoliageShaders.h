@@ -108,6 +108,15 @@ void main()
     return;
   }
 
+  // 2b) The terrain rectangle. `FoliageTerrainHeight` clamps to the height map's edge texel, so beyond the
+  //     map a cell still reads a plausible ground height and the meadow would keep growing in mid-air (or
+  //     hanging over the cliff that ends the world) as soon as the camera flies past it. Rejecting here is
+  //     the reason the grass stops exactly where the ground stops.
+  if (!FoliageInsideWorldExtent(WorldXZ))
+  {
+    return;
+  }
+
   // 3) The ground height and its slope (a cliff face grows no grass).
   float Height = FoliageTerrainHeight(uHeightmap, WorldXZ);
   vec3  Normal = FoliageTerrainNormal(uHeightmap, WorldXZ);
@@ -343,6 +352,20 @@ void main()
 
   float BendScale = max(uFoliage.uTerrainParams.w, 0.0);
   vec3  World     = Blade.WorldPos + Local + (Wind + FieldBend) * BendScale;
+
+  // The second half of the world-rectangle rule (the generator is the first): a blade already in the buffer
+  // when the camera crosses the edge is collapsed to a clipped position this frame instead of standing in
+  // mid-air. A vertex stage cannot `discard`, so the whole strip is pushed outside the guard band and the
+  // clipper removes it before rasterisation.
+  if (!FoliageInsideWorldExtent(World.xz))
+  {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // x > w and y > w: clipped on both axes
+    vNormal        = vec3(0.0, 1.0, 0.0);
+    vWorldPosition = World;
+    vHeight        = H;
+    vRootColor     = uFoliage.uTintRoot.rgb;
+    return;
+  }
 
   // The face normal is perpendicular to the strip's own plane; the pixel stage flips it for back faces.
   vNormal = vec3(Right.y, 0.0, -Right.x);

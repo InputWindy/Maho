@@ -100,12 +100,26 @@ void ComputeExtent(std::span<const FVec3> Positions, FVec3& OutMin, FVec3& OutEx
 }
 
 /// @brief Assembles the fragment stage: the bindless / plain header, then the same stream defines + body.
-[[nodiscard]] std::string BuildFragmentShaderSource(bool bBindless, std::uint32_t StreamMask)
+/// @param VariantFlags `KDrawVariant*` bits: `LinearOutput` adds `GD_LINEAR_OUTPUT`, `CsmShadow` adds
+///        `GD_CSM_SHADOW` (which is what declares the shadow uniform block + atlas sampler, so the plain
+///        variant keeps its exact descriptor shape).
+[[nodiscard]] std::string BuildFragmentShaderSource(bool bBindless, std::uint32_t StreamMask,
+	std::uint32_t VariantFlags)
 {
 	std::string Source;
-	Source.reserve(Detail::KFragmentShaderHeaderBindless.size() + Detail::KFragmentShaderBody.size() + 64u);
+	Source.reserve(Detail::KFragmentShaderHeaderBindless.size() + Detail::KFragmentShaderBody.size() + 128u);
 	Source.append(bBindless ? Detail::KFragmentShaderHeaderBindless
 							: Detail::KFragmentShaderHeaderPlain);
+	if ((VariantFlags & KDrawVariantLinearOutput) != 0u)
+	{
+		// Physical linear HDR: sRGB-decode the albedo, hemisphere ambient, no `pow`/clamp on output.
+		Source.append("#define GD_LINEAR_OUTPUT 1\n");
+	}
+	if ((VariantFlags & KDrawVariantCsmShadow) != 0u)
+	{
+		// Cascade shadow sampling: declares `binding = 0` (the shadow block) and `binding = 4` (the atlas).
+		Source.append("#define GD_CSM_SHADOW 1\n");
+	}
 	if ((StreamMask & KStreamMaskTangent) != 0u)
 	{
 		// The matching input for the vertex stage's `location = 6` tangent output: the two stages must
@@ -919,6 +933,18 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 		Buffer = {};
 	}
 	for (auto& ViewBuffers : CullViewBuffers)
+	{
+		for (FRHIBufferHandle& Buffer : ViewBuffers)
+		{
+			if (Buffer.IsValid())
+			{
+				InRHI.DestroyBuffer(Buffer);
+			}
+			Buffer = {};
+		}
+	}
+	// The cascade shadow block ring (created lazily the first frame a view published a shadow atlas).
+	for (auto& ViewBuffers : ShadowBuffers)
 	{
 		for (FRHIBufferHandle& Buffer : ViewBuffers)
 		{
@@ -2493,7 +2519,8 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Dependency,
 	const FGPUDrivenDrawPush& DrawPush, const FGPUDrivenCullView& ViewBlock, FRHIExtent2D Extent,
 	bool bClear, std::string_view Name, FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry,
-	EVertexFactoryPassType PassType, const IVertexFactory* Factory, bool bDepthOnly)
+	EVertexFactoryPassType PassType, const IVertexFactory* Factory, bool bDepthOnly,
+	const FGPUDrivenPassOptions& Options, FRHITextureHandle ShadowAtlas, FRHIBufferHandle ShadowBlock)
 {
 	// `Geometry` / `Factory` / `Pipeline` are captured BY VALUE: the pool may grow between setup and
 	// execution, and a frame must draw with the layout its PSO was compiled for. The factory is a raw
@@ -2502,8 +2529,8 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 	const IVertexFactory* const FactoryPtr = Factory;
 	return Rdg.AddPass(Name,
 		[this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, ViewBlock,
-			Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly](
-			IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly, Options, ShadowAtlas,
+			ShadowBlock](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 		{
 			if (Dependency.IsValid())
 			{
@@ -2513,6 +2540,10 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
 			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
 			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			// The cascade block is NOT claimed through the RDG: it is a `CpuToGpu` uniform buffer the CPU
+			// writes through its mapped pointer right before the pass records, exactly like the cull view
+			// block above (a barrier there would be a no-op on host-visible memory and a lie about the
+			// dependency the real one is: the host write happened before the submit).
 			if (!bDepthOnly)
 			{
 				Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
@@ -2521,8 +2552,8 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
 			return [this, Color, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, ViewBlock,
-					   Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly](
-					   const FRDGPassContext& Context)
+					   Extent, bClear, Pipeline, Geometry, PassType, FactoryPtr, bDepthOnly, Options,
+					   ShadowAtlas, ShadowBlock](const FRDGPassContext& Context)
 			{
 				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
 				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
@@ -2544,10 +2575,16 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
 				DepthAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
 				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
-				// Reverse-Z: clear to the FAR plane (0.0); the pipeline compares with `Greater`.
-				DepthAttachment.ClearDepth = 0.0f;
+				// Reverse-Z: clear to the FAR plane (0.0); the pipeline compares with `Greater`. A STANDARD
+				// `[0, 1]` CSM cascade is the opposite convention (`LessOrEqual`, near == 0), so its clear
+				// must be the FAR value of that convention, i.e. `1.0`.
+				DepthAttachment.ClearDepth = Options.bStandardDepthCompare ? 1.0f : 0.0f;
 
 				FRHIRenderingInfo Info{};
+				// The RENDER AREA stays the WHOLE target even when this view rasterises one quadrant: that
+				// is what makes a `Load` of the other three tiles a real preserve (a render area shrunk to
+				// the quadrant would be legal too, but keeping it full is what lets a caller clear the
+				// atlas ONCE and then draw four cascades into it).
 				Info.RenderArea = Extent;
 				// ZERO colour attachments for a depth-only pass: the pipeline was created with
 				// `ColorFormat == Unknown`, and an attachment array of one against that is a validation
@@ -2557,14 +2594,35 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 					: std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
 				Info.DepthAttachment  = &DepthAttachment;
 				List.BeginRendering(Info);
-				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
-					static_cast<float>(Extent.Height));
-				List.SetScissor(0, 0, Extent.Width, Extent.Height);
+
+				// The SUB-VIEWPORT: a `0` width means "the whole target" (every pre-existing caller), and a
+				// non-zero one scissions the rasteriser to that quadrant while the render area still covers
+				// the image. Scissor AND viewport both have to move: the viewport decides the NDC mapping
+				// (a depth value depends on it) and the scissor decides which pixels may be written.
+				const std::uint32_t ViewX = Options.HasSubViewport() ? Options.ViewportX : 0u;
+				const std::uint32_t ViewY = Options.HasSubViewport() ? Options.ViewportY : 0u;
+				const std::uint32_t ViewW = Options.HasSubViewport() ? Options.ViewportWidth : Extent.Width;
+				const std::uint32_t ViewH = Options.HasSubViewport() ? Options.ViewportHeight : Extent.Height;
+				List.SetViewport(static_cast<float>(ViewX), static_cast<float>(ViewY),
+					static_cast<float>(ViewW), static_cast<float>(ViewH));
+				List.SetScissor(static_cast<std::int32_t>(ViewX), static_cast<std::int32_t>(ViewY),
+					static_cast<std::uint32_t>(ViewW), static_cast<std::uint32_t>(ViewH));
 
 				List.BindPipeline(Pipeline);
 				List.BindStorageBuffer(0, InstanceBuffer);
 				List.BindStorageBuffer(1, Context.GetRHIBuffer(MeshRangesGraph));
 				List.BindStorageBuffer(2, MaterialBuffer);
+				// The shadow variant's two extra descriptors: declared ONLY when the PSO was built with
+				// `GD_CSM_SHADOW`, so a plain draw never binds them (an unbound descriptor in a declared
+				// slot is a validation error, and binding one in an undeclared slot is another).
+				if (ShadowBlock.IsValid())
+				{
+					List.BindUniformBuffer(0, ShadowBlock);
+				}
+				if (ShadowAtlas.IsValid())
+				{
+					List.BindSampledTexture(0, ShadowAtlas, ERHISamplerType::LinearClamp);
+				}
 				// THE vertex streams + the index buffer come from the FACTORY, not from three hard-coded
 				// `BindVertexBuffer` calls: the SAME geometry binds one stream for `PositionOnly` and five
 				// for `Default`, and the slots are the compact ones the PSO's layout declared.
@@ -3364,6 +3422,25 @@ void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
 	// `SetViews` are two entry points into the same state, and a mode that only one of them honours is a
 	// switch that silently does nothing on the path a game actually uses.
 	Target.bUseVisibilityBuffer = InView.bUseVisibilityBuffer;
+	// The appended contract (linear HDR output / standard depth / cascade atlas / sub-viewport). Both entry
+	// points must carry it: a mode only one of them honours is a switch that silently does nothing on the
+	// path a game actually uses.
+	Target.bLinearOutput         = InView.bLinearOutput;
+	Target.bStandardDepthCompare = InView.bStandardDepthCompare;
+	Target.bDepthBias            = InView.bDepthBias;
+	Target.ShadowAtlas           = InView.ShadowAtlas;
+	for (std::uint32_t Cascade = 0; Cascade < KGPUDrivenCsmCascades; ++Cascade)
+	{
+		Target.ShadowViewProj[Cascade] = InView.ShadowViewProj[Cascade];
+		Target.ShadowSplits[Cascade]   = InView.ShadowSplits[Cascade];
+	}
+	Target.ShadowCascadeCount = (std::min)(InView.ShadowCascadeCount, KGPUDrivenCsmCascades);
+	Target.ShadowStrength     = InView.ShadowStrength;
+	Target.ShadowAmbient      = InView.ShadowAmbient;
+	Target.ViewportX          = InView.ViewportX;
+	Target.ViewportY          = InView.ViewportY;
+	Target.ViewportWidth      = InView.ViewportWidth;
+	Target.ViewportHeight     = InView.ViewportHeight;
 	if (!InView.ColorTargetName.empty())
 	{
 		Target.ColorTargetName.assign(InView.ColorTargetName);
@@ -3400,6 +3477,23 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 		Target.bDepthOnly = Source.bDepthOnly;
 		Target.bClearTargets = Source.bClearTargets;
 		Target.bUseVisibilityBuffer = Source.bUseVisibilityBuffer;
+		// The appended contract, mirrored from `SetView` (see the comment there).
+		Target.bLinearOutput         = Source.bLinearOutput;
+		Target.bStandardDepthCompare = Source.bStandardDepthCompare;
+		Target.bDepthBias            = Source.bDepthBias;
+		Target.ShadowAtlas           = Source.ShadowAtlas;
+		for (std::uint32_t Cascade = 0; Cascade < KGPUDrivenCsmCascades; ++Cascade)
+		{
+			Target.ShadowViewProj[Cascade] = Source.ShadowViewProj[Cascade];
+			Target.ShadowSplits[Cascade]   = Source.ShadowSplits[Cascade];
+		}
+		Target.ShadowCascadeCount = (std::min)(Source.ShadowCascadeCount, KGPUDrivenCsmCascades);
+		Target.ShadowStrength     = Source.ShadowStrength;
+		Target.ShadowAmbient      = Source.ShadowAmbient;
+		Target.ViewportX          = Source.ViewportX;
+		Target.ViewportY          = Source.ViewportY;
+		Target.ViewportWidth      = Source.ViewportWidth;
+		Target.ViewportHeight     = Source.ViewportHeight;
 		// A `PositionOnly` view owns no colour target: its liveness is the depth target alone.
 		Target.bActive = !Target.DepthTargetName.empty()
 			&& (Target.bDepthOnly || !Target.ColorTargetName.empty());
@@ -3474,10 +3568,39 @@ bool FGPUDrivenModule::HasWork() const noexcept
 	return false;
 }
 
+bool FGPUDrivenModule::EnsureShadowBuffer(std::uint32_t ViewIndex, std::size_t Slot)
+{
+	if (RHI == nullptr || ViewIndex >= KGPUDrivenMaxViews || Slot >= KMaxSlots)
+	{
+		return false;
+	}
+	FRHIBufferHandle& Buffer = ShadowBuffers[ViewIndex][Slot];
+	if (Buffer.IsValid())
+	{
+		return true;
+	}
+	// Created LAZILY, the first frame a view publishes a cascade atlas: a process that never asks for
+	// shadows allocates not one byte for them, which is what keeps every pre-existing resource count.
+	FRHIBufferDesc Desc{};
+	Desc.SizeBytes = static_cast<std::uint64_t>(KShadowBlockBytes);
+	Desc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+	Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
+	Desc.DebugName = "GPUDriven.ShadowBlock";
+	Buffer = RHI->CreateBuffer(Desc);
+	if (!Buffer.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the cascade shadow block for view {} slot {} could not be created",
+			ViewIndex, static_cast<unsigned long long>(Slot));
+		return false;
+	}
+	return true;
+}
+
 FGPUDrivenFrameStats FGPUDrivenModule::GetLastFrameStats() const noexcept
 {
 	return LastStats;
 }
+
 
 bool FGPUDrivenModule::GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible)
 {
@@ -3637,11 +3760,12 @@ bool FGPUDrivenModule::CreatePipelines()
 }
 
 FRHIPipelineHandle FGPUDrivenModule::FindDrawPipeline(ERHIFormat ColorFormat,
-	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask) const noexcept
+	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask,
+	std::uint32_t VariantFlags) const noexcept
 {
 	const IVertexFactory* const Factory = GetActiveVertexFactory();
 	const FDrawPipelineKey      Key{ ColorFormat, DepthFormat, PassType, StreamMask,
-		(Factory != nullptr) ? Factory->GetTypeId() : nullptr };
+		(Factory != nullptr) ? Factory->GetTypeId() : nullptr, VariantFlags };
 	for (const FDrawPipelineEntry& Entry : DrawPipelines)
 	{
 		if (Entry.Key == Key)
@@ -3653,7 +3777,8 @@ FRHIPipelineHandle FGPUDrivenModule::FindDrawPipeline(ERHIFormat ColorFormat,
 }
 
 bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFormat ColorFormat,
-	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask)
+	ERHIFormat DepthFormat, EVertexFactoryPassType PassType, std::uint32_t StreamMask,
+	std::uint32_t VariantFlags)
 {
 	if (Render == nullptr || RHI == nullptr)
 	{
@@ -3668,7 +3793,7 @@ bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFor
 	const bool             bDepthOnly = (PassType == EVertexFactoryPassType::PositionOnly);
 	const ERHIFormat       EffectiveColor = bDepthOnly ? ERHIFormat::Unknown : ColorFormat;
 	const FDrawPipelineKey Key{ EffectiveColor, DepthFormat, PassType, StreamMask,
-		Factory->GetTypeId() };
+		Factory->GetTypeId(), VariantFlags };
 	for (const FDrawPipelineEntry& Entry : DrawPipelines)
 	{
 		if (Entry.Key == Key)
@@ -3712,14 +3837,18 @@ bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFor
 	}
 	if (!bDepthOnly)
 	{
-		const std::string FragmentSource = BuildFragmentShaderSource(bBindlessMaterials, StreamMask);
+		const std::string FragmentSource = BuildFragmentShaderSource(bBindlessMaterials, StreamMask,
+			VariantFlags);
 		if (!Render->CompileGlslStageToSpirv(FragmentSource, EShaderStageType::Fragment,
 				Entry.FragmentSpirv))
 		{
-			MAHO_LOG_ERROR("GPUDriven", "the fragment stage failed to compile (mask={})", StreamMask);
+			MAHO_LOG_ERROR("GPUDriven", "the fragment stage failed to compile (mask={} variant={})",
+				StreamMask, VariantFlags);
 			return false;
 		}
 	}
+
+	const bool bShadowed = !bDepthOnly && (VariantFlags & KDrawVariantCsmShadow) != 0u;
 
 	FRHIGraphicsPipelineDesc Desc{};
 	Desc.VertexSpirv       = std::span<const std::uint32_t>(Entry.VertexSpirv);
@@ -3732,13 +3861,28 @@ bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFor
 	// binding 12 = instance table, binding 13 = mesh ranges (the quantized position decode needs `Min` /
 	// `Extent` per range, which only the range table carries), 14 = the material table.
 	Desc.StorageBufferBindingCount = 3;
+	// The shadow variant additionally declares `binding = 0` (the cascade block) and `binding = 4` (the
+	// atlas). The plain variant declares NEITHER, so its descriptor set is byte-for-byte what it was.
+	Desc.UniformBindingCount        = bShadowed ? 1u : 0u;
+	Desc.SampledTextureBindingCount = bShadowed ? 1u : 0u;
 	// P2.1b: the albedo table is the GLOBAL Set 1 bindless set. A depth-only pipeline has no fragment stage
 	// to sample it, so declaring Set 1 there would be an unused descriptor set (and a needless layout).
 	Desc.bUseBindlessSet1 = !bDepthOnly && bBindlessMaterials;
 	Desc.bDepthTest       = (DepthFormat != ERHIFormat::Unknown);
 	Desc.bDepthWrite      = (DepthFormat != ERHIFormat::Unknown);
-	// Reverse-Z: near == 1.0, far == 0.0, so the closer fragment (greater depth) wins.
-	Desc.DepthCompareOp   = ERHICompareOp::Greater;
+	// Reverse-Z: near == 1.0, far == 0.0, so the closer fragment (greater depth) wins. A caller that
+	// rasterises a STANDARD `[0, 1]` orthographic light matrix (a classic CSM cascade) asks for the
+	// opposite convention explicitly, which is a pipeline state and therefore part of the cache key.
+	Desc.DepthCompareOp   = ((VariantFlags & KDrawVariantStandardDepth) != 0u) ? ERHICompareOp::LessOrEqual
+																			  : ERHICompareOp::Greater;
+	// A shadow caster is seen from the LIGHT: without the constant + slope bias the receiver and the caster
+	// (a mountain and its own slope, a trunk and its bark) z-fight into acne.
+	if ((VariantFlags & KDrawVariantDepthBias) != 0u)
+	{
+		Desc.bDepthBias        = true;
+		Desc.DepthBiasConstant = KGPUDrivenDepthBiasConstant;
+		Desc.DepthBiasSlope    = KGPUDrivenDepthBiasSlope;
+	}
 	// The pool is shared by every instance, so the plugin cannot assume a winding: a mirrored instance
 	// transform would flip it. Culling is therefore off and the fragment stage stays two-sided.
 	Desc.CullMode  = ERHICullMode::None;
@@ -4144,11 +4288,14 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 
 	// Per view: cull the shared scene, then ONE MDI draw into that view's own targets.
 	static constexpr const char* KCullNames[KGPUDrivenMaxViews] = { "GPUDriven.Cull.0",
-		"GPUDriven.Cull.1", "GPUDriven.Cull.2", "GPUDriven.Cull.3" };
+		"GPUDriven.Cull.1", "GPUDriven.Cull.2", "GPUDriven.Cull.3", "GPUDriven.Cull.4",
+		"GPUDriven.Cull.5", "GPUDriven.Cull.6", "GPUDriven.Cull.7" };
 	static constexpr const char* KDrawNames[KGPUDrivenMaxViews] = { "GPUDriven.Draw.0",
-		"GPUDriven.Draw.1", "GPUDriven.Draw.2", "GPUDriven.Draw.3" };
+		"GPUDriven.Draw.1", "GPUDriven.Draw.2", "GPUDriven.Draw.3", "GPUDriven.Draw.4",
+		"GPUDriven.Draw.5", "GPUDriven.Draw.6", "GPUDriven.Draw.7" };
 	static constexpr const char* KDraw2Names[KGPUDrivenMaxViews] = { "GPUDriven.Draw2.0",
-		"GPUDriven.Draw2.1", "GPUDriven.Draw2.2", "GPUDriven.Draw2.3" };
+		"GPUDriven.Draw2.1", "GPUDriven.Draw2.2", "GPUDriven.Draw2.3", "GPUDriven.Draw2.4",
+		"GPUDriven.Draw2.5", "GPUDriven.Draw2.6", "GPUDriven.Draw2.7" };
 
 	// ---- Prepare: the dirty uploads and the scatter have been recorded ----
 	RecordStageHooks(RDG, EGPUDrivenStageType::Prepare, Payload);
@@ -4232,6 +4379,90 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			View.bDepthOnly ? ERHIFormat::Unknown : RDG.GetTextureFormat(Color);
 		const ERHIFormat             DepthFormat = RDG.GetTextureFormat(Depth);
 
+		// ── The draw VARIANT this view needs (see `KDrawVariant*`) ───────────────────────────────
+		//
+		// Every bit below changes COMPILED state, so it is part of the PSO cache key: a linear-HDR view and
+		// a legacy view must never share a fragment stage, and a standard-depth cascade must never share the
+		// Reverse-Z compare of a depth prepass.
+		bool bViewShadowed = !View.bDepthOnly && View.HasShadowAtlas();
+		std::uint32_t ViewVariant = 0u;
+		if (View.bLinearOutput)
+		{
+			ViewVariant |= KDrawVariantLinearOutput;
+		}
+		if (bViewShadowed)
+		{
+			ViewVariant |= KDrawVariantCsmShadow;
+		}
+		if (View.bStandardDepthCompare)
+		{
+			ViewVariant |= KDrawVariantStandardDepth;
+		}
+		if (View.bDepthBias)
+		{
+			ViewVariant |= KDrawVariantDepthBias;
+		}
+
+		// The sub-viewport this view rasterises into (`0` == the whole target).
+		FGPUDrivenPassOptions PassOptions{};
+		PassOptions.ViewportX = View.ViewportX;
+		PassOptions.ViewportY = View.ViewportY;
+		PassOptions.ViewportWidth = View.ViewportWidth;
+		PassOptions.ViewportHeight = View.ViewportHeight;
+		PassOptions.bStandardDepthCompare = View.bStandardDepthCompare;
+		if (PassOptions.HasSubViewport())
+		{
+			const FRHIExtent2D TargetExtent =
+				View.bDepthOnly ? RDG.GetTextureExtent(Depth) : RDG.GetTextureExtent(Color);
+			// A quadrant that leaves the target is clamped instead of rejected: a projection that lands on
+			// the very edge (x + w == extent) is legal and must still draw its cascade.
+			if (PassOptions.ViewportX + PassOptions.ViewportWidth > TargetExtent.Width
+				|| PassOptions.ViewportY + PassOptions.ViewportHeight > TargetExtent.Height)
+			{
+				PassOptions.ViewportWidth  = (PassOptions.ViewportX < TargetExtent.Width)
+					? (TargetExtent.Width - PassOptions.ViewportX) : 0u;
+				PassOptions.ViewportHeight = (PassOptions.ViewportY < TargetExtent.Height)
+					? (TargetExtent.Height - PassOptions.ViewportY) : 0u;
+			}
+			if (!PassOptions.HasSubViewport())
+			{
+				PassOptions = FGPUDrivenPassOptions{};
+				PassOptions.bStandardDepthCompare = View.bStandardDepthCompare;
+			}
+		}
+
+		// Upload this view's cascade block BEFORE the draw pass is recorded (the pass body reads the mapped
+		// bytes, and the buffer is per view / per slot so two parallel recordings never race).
+		FRHIBufferHandle ViewShadowBlock{};
+		if (bViewShadowed && EnsureShadowBuffer(ViewIndex, Slot))
+		{
+			const FRHIBufferHandle Buffer = ShadowBuffers[ViewIndex][Slot];
+			FGPUDrivenShadowBlock  Block{};
+			for (std::uint32_t Cascade = 0; Cascade < KGPUDrivenCsmCascades; ++Cascade)
+			{
+				Block.ViewProj[Cascade] = View.ShadowViewProj[Cascade];
+				Block.Splits[Cascade]   = View.ShadowSplits[Cascade];
+			}
+			// `x` = cascade count, `y` = reserved, `z` = strength, `w` = ambient lift. The shader derives the
+			// atlas texel size from `textureSize(uShadowAtlas, 0)`, so the CPU never has to know the atlas
+			// resolution and a caller is free to pick any power-of-two 2x2 atlas.
+			Block.Params = FVec4{ static_cast<float>(View.ShadowCascadeCount), 0.0f,
+				View.ShadowStrength, View.ShadowAmbient };
+			if (RHI->UploadBuffer(Buffer,
+					std::as_bytes(std::span<const FGPUDrivenShadowBlock>(&Block, 1))))
+			{
+				ViewShadowBlock = Buffer;
+			}
+		}
+		if (bViewShadowed && !ViewShadowBlock.IsValid())
+		{
+			// The block could not be created / uploaded: drop the shadow bit for this frame instead of
+			// compiling a variant whose uniform buffer would be bound uninitialised (an unbound descriptor is
+			// a validation error, and sampling last frame's cascades would put a wrong shadow on screen).
+			bViewShadowed = false;
+			ViewVariant &= ~KDrawVariantCsmShadow;
+		}
+
 		// ── The Visibility-Buffer mode (P3.5a) ────────────────────────────────────────────────
 		//
 		// A view that asked for it gets the two-pass pipeline INSTEAD of the forward draw: the visibility
@@ -4266,11 +4497,13 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 		if (!bVisRecording)
 		{
-			if (!EnsureDrawPipeline(PoolGeometry, ColorFormat, DepthFormat, PassType, ViewStreamMask))
+			if (!EnsureDrawPipeline(PoolGeometry, ColorFormat, DepthFormat, PassType, ViewStreamMask,
+					ViewVariant))
 			{
 				continue;
 			}
-			DrawPipeline = FindDrawPipeline(ColorFormat, DepthFormat, PassType, ViewStreamMask);
+			DrawPipeline = FindDrawPipeline(ColorFormat, DepthFormat, PassType, ViewStreamMask,
+				ViewVariant);
 			if (!DrawPipeline.IsValid())
 			{
 				continue;
@@ -4366,7 +4599,18 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		{
 			const std::uint32_t MaskRows = static_cast<std::uint32_t>(
 				(InstanceTable.size() + BvhMaskWidth - 1u) / BvhMaskWidth);
-			if (bHierarchicalCulling && !SceneTlas.Nodes.empty() && TlasNodeBuffer.IsValid()
+			// A DEPTH-ONLY view (a sun-CSM caster) skips the hierarchy gate on purpose.
+			//
+			// The gate costs one full-resolution `R32_UInt` mask texture per view, imported as an EXTERNAL
+			// RDG resource -- and the frame graph's external budget (16 per slot) is shared with every other
+			// mechanism in the frame (the atmosphere's volumes, the post chain's ping-pong targets, the
+			// cloud history). Four cascade casters would spend a quarter of that budget to gate a cull whose
+			// own frustum is already the tightest conservative bound there is: a caster view is culled
+			// against the LIGHT's cascade volume, which is exactly the set of instances that can land in the
+			// tile. The cull therefore falls back to its disarmed 1x1 mask ("every instance is a candidate")
+			// and still frustum-tests every one of them -- a slightly larger candidate list, never a wrong
+			// pixel.
+			if (!View.bDepthOnly && bHierarchicalCulling && !SceneTlas.Nodes.empty() && TlasNodeBuffer.IsValid()
 				&& TlasPrimBuffer.IsValid() && EnsureBvhCullPipeline()
 				&& EnsureBvhMaskTexture(ViewIndex, Slot, MaskRows))
 			{
@@ -4613,9 +4857,13 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			if (VisGraph.IsValid())
 			{
 				static constexpr const char* KVisNames[KGPUDrivenMaxViews] = { "GPUDriven.VisBuffer.0",
-					"GPUDriven.VisBuffer.1", "GPUDriven.VisBuffer.2", "GPUDriven.VisBuffer.3" };
+					"GPUDriven.VisBuffer.1", "GPUDriven.VisBuffer.2", "GPUDriven.VisBuffer.3",
+					"GPUDriven.VisBuffer.4", "GPUDriven.VisBuffer.5", "GPUDriven.VisBuffer.6",
+					"GPUDriven.VisBuffer.7" };
 				static constexpr const char* KResolveNames[KGPUDrivenMaxViews] = { "GPUDriven.VisResolve.0",
-					"GPUDriven.VisResolve.1", "GPUDriven.VisResolve.2", "GPUDriven.VisResolve.3" };
+					"GPUDriven.VisResolve.1", "GPUDriven.VisResolve.2", "GPUDriven.VisResolve.3",
+					"GPUDriven.VisResolve.4", "GPUDriven.VisResolve.5", "GPUDriven.VisResolve.6",
+					"GPUDriven.VisResolve.7" };
 
 				// Pass 1 CLEARS the visibility target and the depth when the view owns its clear; a scene that
 				// cleared them upstream publishes `bClearTargets == false` and the `{0,0}` of the previous
@@ -4631,6 +4879,10 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				ResolveView.ViewProj  = View.ViewProj;
 				ResolveView.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
 				ResolveView.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
+				// `Reserved.x` is the resolve's `bLinearOutput` switch: the pass shades each visible pixel
+				// ONCE, so it has to agree with the forward path about which transfer function the caller
+				// wants (a double-gamma here is exactly the same grey-film bug, one pass later).
+				ResolveView.Reserved   = FVec4{ View.bLinearOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
 				ResolveView.ScreenSize = FVec4{ static_cast<float>(Extent.Width),
 					static_cast<float>(Extent.Height),
 					(Extent.Width > 0u) ? 1.0f / static_cast<float>(Extent.Width) : 0.0f,
@@ -4658,14 +4910,18 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				// The import failed: draw the view with the forward path instead of leaving it black.
 				Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask,
 					DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex], DrawPipeline,
-					PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+					PoolGeometry, PassType, ActiveFactory, View.bDepthOnly, PassOptions,
+					bViewShadowed ? View.ShadowAtlas : FRHITextureHandle{},
+					bViewShadowed ? ViewShadowBlock : FRHIBufferHandle{});
 			}
 		}
 		else
 		{
 			Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask,
 				DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex], DrawPipeline,
-				PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+				PoolGeometry, PassType, ActiveFactory, View.bDepthOnly, PassOptions,
+				bViewShadowed ? View.ShadowAtlas : FRHITextureHandle{},
+				bViewShadowed ? ViewShadowBlock : FRHIBufferHandle{});
 		}
 
 		// ---- Draw: the consumer's shading hook, after the engine's minimal draw is recorded ----
@@ -4679,7 +4935,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 			(void)AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
 				Draw1Task, PreviousHzbGraph, DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity,
 				bViewChainReady, KDraw2Names[ViewIndex], DrawPipeline, PoolGeometry, PassType,
-				ActiveFactory);
+				ActiveFactory, PassOptions, bViewShadowed ? View.ShadowAtlas : FRHITextureHandle{},
+				bViewShadowed ? ViewShadowBlock : FRHIBufferHandle{});
 		}
 	}
 
@@ -4704,7 +4961,8 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	FRHIExtent2D Extent, const FGPUDrivenCullView& ViewBlock, std::uint32_t ViewIndex,
 	std::size_t Slot, std::size_t ChainParity, bool bChainReady, std::string_view SecondDrawName,
 	FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry, EVertexFactoryPassType PassType,
-	const IVertexFactory* Factory)
+	const IVertexFactory* Factory, const FGPUDrivenPassOptions& Options, FRHITextureHandle ShadowAtlas,
+	FRHIBufferHandle ShadowBlock)
 {
 	const std::uint32_t MipCount = (std::min)(HzbPyramidMipLevels,
 		static_cast<std::uint32_t>(KMaxHzbLevels));
@@ -4887,7 +5145,8 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 		});
 
 	(void)AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, Phase2Task, DrawPush,
-		ViewBlock, Extent, false, SecondDrawName, Pipeline, Geometry, PassType, Factory, false);
+		ViewBlock, Extent, false, SecondDrawName, Pipeline, Geometry, PassType, Factory, false, Options,
+		ShadowAtlas, ShadowBlock);
 	return true;
 }
 

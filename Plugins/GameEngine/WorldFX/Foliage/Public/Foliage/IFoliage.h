@@ -118,6 +118,16 @@ enum class EFoliageReject : std::uint8_t
 	OutsideRing,  ///< the cell is outside the layer's `[InnerRadius, OuterRadius]` annulus.
 	DistanceFade, ///< the deterministic fade-out hash rejected this cell.
 	Frustum,      ///< the blade's bounding sphere is outside one of the six planes.
+
+	/// @brief The cell is outside the caller's terrain rectangle `[-WorldSizeX/2, +WorldSizeX/2] x
+	///        [-WorldSizeZ/2, +WorldSizeZ/2]`.
+	///
+	/// APPENDED, so every existing value keeps its number. `SampleHeight` CLAMPS an out-of-range query to
+	/// the edge texel, which is the right answer for a gameplay probe -- and a disaster for a meadow,
+	/// because past the terrain's edge the clamped height is whatever the last row was, so a camera flying
+	/// off the map keeps growing grass in mid-air / over a cliff face. This rejection is what confines the
+	/// meadow to the ground that actually exists.
+	OutsideWorld,
 };
 
 /// @brief Human-readable name of a rejection reason (diagnostics / test labels).
@@ -132,6 +142,7 @@ enum class EFoliageReject : std::uint8_t
 	case EFoliageReject::OutsideRing:  return "OutsideRing";
 	case EFoliageReject::DistanceFade: return "DistanceFade";
 	case EFoliageReject::Frustum:      return "Frustum";
+	case EFoliageReject::OutsideWorld: return "OutsideWorld";
 	}
 	return "Unknown";
 }
@@ -890,6 +901,23 @@ struct FFoliageWorldCell
 		(static_cast<float>(World.Z) + 0.5f) * SafeSpacing };
 }
 
+/// @brief `true` when `WorldXZ` is inside the caller's terrain rectangle (`Config.WorldSizeX / Z`).
+///
+/// The GLSL mirror is `FoliageInsideWorldExtent` in `KFoliageGlsl`. A NON-POSITIVE extent disables the test
+/// (a caller that never published a world size keeps the old, unbounded meadow), and the boundary itself is
+/// INCLUSIVE, so a blade exactly on the edge still grows.
+[[nodiscard]] inline bool FoliageInsideWorldRect(const FFoliageConfig& Config, float WorldX,
+	float WorldZ) noexcept
+{
+	const float HalfX = Config.WorldSizeX * 0.5f;
+	const float HalfZ = Config.WorldSizeZ * 0.5f;
+	if (!(HalfX > 0.0f) || !(HalfZ > 0.0f))
+	{
+		return true;
+	}
+	return (WorldX >= -HalfX) && (WorldX <= HalfX) && (WorldZ >= -HalfZ) && (WorldZ <= HalfZ);
+}
+
 /// @brief The shared placement kernel: jitter, ring test, slope / water / density filters, fade, frustum.
 ///
 /// This is the CPU half of `Foliage.Generate`, and it runs the identical arithmetic:
@@ -942,6 +970,18 @@ struct FFoliageWorldCell
 	if (Distance < Plan.InnerRadius || Distance > Plan.OuterRadius)
 	{
 		Out.Reject = EFoliageReject::OutsideRing;
+		return Out;
+	}
+
+	// The terrain rectangle. `SampleHeight` clamps an out-of-range query to the edge texel (the right answer
+	// for a gameplay probe, a disaster for a meadow): past the map's edge that clamped height makes the
+	// lattice look like continuous ground, so a camera flying beyond `+-WorldSize/2` kept growing grass in
+	// mid-air and over the cliff that ends the world. This is the rejection that confines the meadow to the
+	// ground that actually exists -- it runs BEFORE the slope test because the clamped height there is
+	// meaningless, so reporting a slope would be inventing a reason.
+	if (!FoliageInsideWorldRect(Config, WorldX, WorldZ))
+	{
+		Out.Reject = EFoliageReject::OutsideWorld;
 		return Out;
 	}
 
@@ -1579,6 +1619,23 @@ FoliageBlade FoliageDecodeBlade(uint W0, uint W1, uint W2, uint W3, uint W4, uin
 vec2 FoliageWorldToUv(vec2 WorldXZ)
 {
   return vec2(WorldXZ.x * uFoliage.uWorldParams.z, WorldXZ.y * uFoliage.uWorldParams.w) + vec2(0.5);
+}
+
+// `true` when `WorldXZ` is inside the caller's terrain rectangle -- the CPU mirror is
+// `FoliageInsideWorldRect`. `uWorldParams.xy` IS that rectangle's extent (the height map's world size), and
+// a NON-POSITIVE one disables the test; the boundary itself is inclusive.
+//
+// Why it exists: the height sample below CLAMPS to the edge texel, so past the terrain's edge the kernel
+// still gets a plausible "ground" height and happily grows blades in mid-air / over the cliff that ends the
+// world. Rejecting here is what stops a meadow from spilling past the ground.
+bool FoliageInsideWorldExtent(vec2 WorldXZ)
+{
+  vec2 HalfExtent = uFoliage.uWorldParams.xy * 0.5;
+  if (HalfExtent.x <= 0.0 || HalfExtent.y <= 0.0)
+  {
+    return true;
+  }
+  return abs(WorldXZ.x) <= HalfExtent.x && abs(WorldXZ.y) <= HalfExtent.y;
 }
 
 float FoliageTerrainHeight(sampler2D Heightmap, vec2 WorldXZ)

@@ -137,6 +137,139 @@ void main()
 )GLSL");
 }
 
+/// @brief The SHADOWED direct-draw fragment stage: the same surface model, lit through a 4-cascade atlas.
+///
+/// It is a SEPARATE variant (not a `#define` inside the default body) so the unshadowed pipeline keeps its
+/// exact three-slot descriptor set: `P4.4` compares a rendered texel against `EvaluateTerrainSurfaceCpu`
+/// within a few 8-bit steps, and that comparison only stays meaningful if the lighting formula the test
+/// grades is untouched. The shadow variant therefore binds TWO extra resources (`binding = 1` = the
+/// `FTerrainShadowBlock`, `binding = 7` = the atlas) and changes the LIGHTING, never the surface.
+///
+/// The lighting contrast is the second half of the fix: the unshadowed stage uses `0.35 + 0.65 * NdotL`,
+/// which lifts a back-lit slope to 35 % of full brightness -- the reason a mountain's own shadow side reads
+/// as if it were sunlit. A shadowed stage uses `Ambient + (1 - Ambient) * NdotL * Shadow` with a 0.14
+/// ambient floor and the atlas' 9-tap PCF, so a cast shadow is DEEP and a lit crest is untouched.
+[[nodiscard]] inline std::string BuildShadowFragmentGlsl()
+{
+	// The same order `TerrainModule` records: 0 = frame block (from the snippet), 1 = the shadow block,
+	// 4/5/6 = height map / two splat maps, 7 = the shadow atlas.
+	return BuildTerrainGlsl(R"GLSL(
+layout(set = 0, binding = 1) uniform TerrainShadowBlock
+{
+  mat4 uShadowViewProj[4];
+  vec4 uShadowSplits[4];  // x = the cascade's far view distance
+  vec4 uShadowParams;     // x = cascade count, y = strength, z = ambient floor
+} uShadow;
+
+layout(set = 0, binding = 4) uniform sampler2D uHeightmap;
+layout(set = 0, binding = 5) uniform sampler2D uSplat0;
+layout(set = 0, binding = 6) uniform sampler2D uSplat1;
+layout(set = 0, binding = 7) uniform sampler2D uShadowAtlas;
+
+layout(location = 0) in vec3 vWorldPosition;
+
+layout(location = 0) out vec4 oColor;
+
+// The SAME 9-tap Poisson disc `AtmosphereSampleCsmCascade` and the GPU-driven shadow variant use, so one
+// shadow edge lands on ONE set of texels no matter which of the three passes shaded the surface.
+const vec2 KTerrainShadowPoisson[9] = vec2[9](
+  vec2( 0.0000,  0.0000), vec2(-0.9420, -0.3990), vec2( 0.9456, -0.7682),
+  vec2( 0.3449,  0.2939), vec2(-0.9150,  0.4571), vec2( 0.5148, -0.1299),
+  vec2(-0.1906, -0.9100), vec2(-0.5316,  0.8539), vec2( 0.7552,  0.6977));
+
+// 1.0 = fully lit. A receiver at view distance d picks the FIRST cascade whose split it is inside (the
+// `AtmosphereSelectCascade` ladder), samples its `2 x 2` quadrant, and compares in the STANDARD `[0, 1]`
+// depth convention the caster's `LessOrEqual` pipeline wrote -- so `Ndc.z <= Stored` means LIT.
+float TerrainCsmShadow(vec3 World, vec3 Normal)
+{
+  if (uShadow.uShadowParams.x <= 0.0)
+  {
+    return 1.0;
+  }
+  float ViewDistance = length(World - uTerrain.uTerrainCameraPosition.xyz);
+  int Cascade = -1;
+  for (int Index = 0; Index < 4; ++Index)
+  {
+    if (float(Index) >= uShadow.uShadowParams.x)
+    {
+      break;
+    }
+    if (ViewDistance <= uShadow.uShadowSplits[Index].x)
+    {
+      Cascade = Index;
+      break;
+    }
+  }
+  if (Cascade < 0)
+  {
+    return 1.0;
+  }
+
+  // A normal-offset receiver: a slope's own depth must not shadow it (the acne a rasterised caster leaves).
+  vec4 Clip = uShadow.uShadowViewProj[Cascade] * vec4(World + Normal * 0.08, 1.0);
+  if (Clip.w <= 1.0e-5)
+  {
+    return 1.0;
+  }
+  vec3 Ndc = Clip.xyz / Clip.w;
+  vec2 Local = Ndc.xy * 0.5 + 0.5;
+  if (Local.x < 0.0 || Local.x > 1.0 || Local.y < 0.0 || Local.y > 1.0)
+  {
+    return 1.0;
+  }
+
+  vec2  Tile  = vec2(float(Cascade - (Cascade / 2) * 2), float(Cascade / 2));
+  vec2  Base  = (Tile + Local) * 0.5;
+  float Texel = 1.0 / max(float(textureSize(uShadowAtlas, 0).x), 1.0);
+  float Stored = 0.0;
+  for (int Tap = 0; Tap < 9; ++Tap)
+  {
+    Stored += texture(uShadowAtlas, Base + KTerrainShadowPoisson[Tap] * Texel).r;
+  }
+  Stored /= 9.0;
+
+  // A small bias on the COMPARE (the depth precision of a float atlas is far finer than the offset above).
+  float Lit = (Ndc.z <= Stored + 2.0e-4) ? 1.0 : 0.0;
+  return mix(1.0, Lit, clamp(uShadow.uShadowParams.y, 0.0, 1.0));
+}
+
+void main()
+{
+  float Height;
+  vec3  Normal;
+  TerrainNormalAt(uHeightmap, vWorldPosition.xz, Height, Normal);
+
+  vec4 Splat0;
+  vec4 Splat1;
+  TerrainSplatAt(uSplat0, uSplat1, vWorldPosition.xz, Splat0, Splat1);
+
+  vec4 Effective0;
+  vec4 Effective1;
+  TerrainEffectiveWeights(Splat0, Splat1, Effective0, Effective1);
+
+  float SlopeBlend = TerrainSlopeBlend(Normal, uTerrain.uTerrainBlendParams.y);
+  vec3  SurfacePos = vec3(vWorldPosition.x, Height, vWorldPosition.z);
+  vec3  Albedo = TerrainBlendAlbedo(Effective0, Effective1, SurfacePos, Normal, SlopeBlend);
+  float Roughness = TerrainBlendRoughness(Effective0, Effective1);
+
+  // The SAME Lambert term the unshadowed stage grades, TIMES the cascade shadow and with the ambient floor
+  // pulled down from 0.35 to `uShadowParams.z` -- that pair is what turns a ridge into a lit crest with a
+  // genuinely dark shadow side instead of two nearly equal grey slopes.
+  vec3  Sun = normalize(uTerrain.uTerrainSunDirection.xyz);
+  float NdotL = max(dot(Normal, Sun), 0.0);
+  float Shadow = TerrainCsmShadow(vWorldPosition, Normal);
+  float Ambient = clamp(uShadow.uShadowParams.z, 0.0, 1.0);
+  float Luminance = Ambient + (1.0 - Ambient) * NdotL * Shadow;
+  // A tiny view-independent gloss so a high-roughness rock and a low-roughness snow cap read differently.
+  Luminance += (1.0 - Roughness) * 0.05 * (0.25 + 0.75 * Shadow);
+
+  // Measurably richer contrast than the 0.35-floor version: a shadowed slope keeps 14 % of the ambient and
+  // NO direct sun, so the shadow reads at ~1/4 of the lit value instead of ~2/3.
+  oColor = vec4(Albedo * Luminance, 1.0);
+}
+)GLSL");
+}
+
 /// @brief The RVT-atlas fragment stage: ONE virtual-texture sample instead of the whole layer stack.
 ///
 /// It implements the SAME page-table decode + 4 px border mapping as `KVirtualTextureSampleGlsl`, minus the
