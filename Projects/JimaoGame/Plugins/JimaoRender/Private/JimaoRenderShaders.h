@@ -897,7 +897,7 @@ void main()
     // One oversized triangle covers the whole target with no vertex buffer at all.
     vec2 uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
     vUV = uv;
-    gl_Position = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 )GLSL";
 
@@ -1430,9 +1430,9 @@ float jiLinearDepth(float ndcDepth)
 {
     float nearZ = uScene.CameraUp.w;
     float farZ = uScene.SunDir.w;
-    float a = farZ / (nearZ - farZ);
-    float b = farZ * nearZ / (nearZ - farZ);
-    return -b / (ndcDepth + a);
+    float a = nearZ / (farZ - nearZ);
+    float b = farZ * nearZ / (farZ - nearZ);
+    return b / max(ndcDepth + a, 1.0e-6);
 }
 
 void main()
@@ -1800,9 +1800,9 @@ vec3 jiViewPosition(vec2 uv, float rawDepth)
 {
     float nearZ = uScene.CameraUp.w;
     float farZ = uScene.SunDir.w;
-    float a = farZ / (nearZ - farZ);
-    float b = farZ * nearZ / (nearZ - farZ);
-    float viewZ = -b / (rawDepth + a);
+    float a = nearZ / (farZ - nearZ);
+    float b = farZ * nearZ / (farZ - nearZ);
+    float viewZ = -b / max(rawDepth + a, 1.0e-6);
     vec2 ndc = uv * 2.0 - 1.0;
     float tanHalf = uScene.CameraForward.w;
     float aspect = uScene.CameraRight.w;

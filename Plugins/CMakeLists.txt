@@ -38,6 +38,13 @@ add_subdirectory(Asset)
 # `.lib`, and `Asset` is probed at run time through `GetAssetService()`.
 add_subdirectory(NanoMesh)
 add_subdirectory(Render)
+# `SpatialAccel` is the engine's spatial-acceleration mechanism: a 64 B BVH2 with inlined child AABBs,
+# a 16-bin SAH builder, a Morton LBVH builder, an in-place O(N) refit, three exact CPU queries and the
+# GPU upload + the standard GLSL traversal snippet. It is configured AFTER `Render` (its Private sources
+# name the header-only `Render.Interfaces` target) and BEFORE `GPUDriven`, which names only its
+# `.Interfaces` target -- include paths, never `SpatialAccel.lib`, so `GPUDriven.dll` still imports
+# nothing but MahoCore + CRT + KERNEL32 and falls back to its flat cull when this DLL is absent.
+add_subdirectory(SpatialAccel)
 # `VirtualTexture` is the SVT + RVT virtual-texturing engine (phase ③). It is configured AFTER `Render`
 # because its sources name `Render.Interfaces` (the `Setup`-stage feature + the flat RDG), and it is
 # deliberately independent of `NanoMesh` / `GPUDriven`: virtual textures and virtual geometry share the

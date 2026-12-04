@@ -3,20 +3,23 @@
 ///
 /// Why a CPU reference lives in the plugin: the GPU kernel is a GLSL string, so nothing in the compiler
 /// checks that it builds the pyramid the cull pass assumes. This file states the contract ONCE — level
-/// sizing, the conservative max reduction, the odd-extent edge rule — and the unit test pins it. The
+/// sizing, the conservative MIN reduction, the odd-extent edge rule — and the unit test pins it. The
 /// compute shader is then verified against these numbers rather than against intuition.
 ///
 /// Contract (each clause is load-bearing for "occlusion culling never drops a visible instance"):
-///   - **Standard depth** (`0` = near, `1` = far): a parent texel is the MAX of the children it covers, so
-///     comparing `instanceNearZ >= parentZ` answers "is the whole box behind everything in this region?".
-///     Reverse-Z builds would use MIN — the two are not interchangeable.
+///   - **Reverse-Z** (`1` = near, `0` = far): a parent texel is the MIN of the children it covers, i.e.
+///     the FARTHEST occluder in that block. Comparing `objectNearZ < parentZ` answers "is the whole box
+///     behind everything in this region?" — under Reverse-Z a smaller value is farther, so MIN is the
+///     conservative reduction (MAX would be the standard-depth rule and is NOT interchangeable).
 ///   - **Odd extents**: a parent at the right/bottom edge covers a 2x2 block that is partially outside the
-///     level. The missing children are IGNORED (clamp-to-edge), which can only make the parent SMALLER and
-///     therefore the occlusion test STRICTER -- the safe direction. Filling them with `1.0` would instead
-///     saturate every odd level to `1.0` and silently disable culling there.
+///     level. The missing children are IGNORED (clamp-to-edge), which under MIN can only make the parent
+///     LARGER (= nearer / more occluding) and therefore the occlusion test STRICTER -- the safe direction.
+///     Filling them with `0.0` would instead saturate every odd level to `0.0` (all-far) and silently
+///     disable culling there.
 ///   - **Level count**: `floor(log2(max(W, H))) + 1`, so the top level is a single texel.
-///   - **Conservative test**: an instance is rejected only when its whole depth interval is strictly
-///     farther than the parent texel (`[MinZ, MaxZ]` with `MinZ > parentZ`). Anything ambiguous stays.
+///   - **Conservative test**: an instance is rejected only when its nearest depth is strictly SMALLER
+///     than the farthest occluder in every texel of its rectangle (`MaxZ < parentZ`, where `MaxZ` is the
+///     Reverse-Z near end and `parentZ` the MIN-reduced far occluder). Anything ambiguous stays.
 #pragma once
 
 #include <cmath>
@@ -64,9 +67,9 @@ struct FHzbPyramid
 	return Levels;
 }
 
-/// @brief Builds the pyramid: level 0 is `Source`, every parent is the MAX of its 2x2 children.
+/// @brief Builds the pyramid: level 0 is `Source`, every parent is the MIN of its 2x2 children.
 ///
-/// @param Source        `Width * Height` standard-depth values (`0` near .. `1` far).
+/// @param Source        `Width * Height` Reverse-Z depth values (`1` near .. `0` far).
 /// @param Width/Height  Source extents (both `>= 1`).
 /// @return A pyramid whose levels are always non-empty; an empty `Source` yields an invalid pyramid.
 [[nodiscard]] inline FHzbPyramid BuildPyramid(const float* Source, std::uint32_t Width,
@@ -97,7 +100,9 @@ struct FHzbPyramid
 		{
 			for (std::uint32_t X = 0; X < Parent.Width; ++X)
 			{
-				float Maximum = 0.0f;
+				// `1.0` is the near end: as the identity of the MIN reduction it lets the first real
+				// child take over, so an incomplete block still reduces to the MIN of the children it has.
+				float Minimum = 1.0f;
 				for (std::uint32_t OffsetY = 0; OffsetY < 2u; ++OffsetY)
 				{
 					for (std::uint32_t OffsetX = 0; OffsetX < 2u; ++OffsetX)
@@ -107,18 +112,19 @@ struct FHzbPyramid
 						if (ChildX >= Child.Width || ChildY >= Child.Height)
 						{
 							// An odd extent leaves the last block incomplete. Those children are IGNORED
-							// (clamp-to-edge semantics) rather than treated as `1.0`: substituting the
-							// farthest value would saturate every odd level to 1.0 and make those levels
-							// useless, while ignoring them can only make the parent SMALLER -- i.e. the
-							// occlusion test STRICTER, which still never drops a visible instance.
+							// (clamp-to-edge semantics) rather than treated as `0.0`: substituting the
+							// farthest value would saturate every odd level to 0.0 (all-far) and make
+							// those levels useless, while ignoring them can only make the parent LARGER
+							// (= nearer) -- i.e. the occlusion test STRICTER, which still never drops a
+							// visible instance.
 							continue;
 						}
 						const float Value =
 							Child.Depth[static_cast<std::size_t>(ChildY) * Child.Width + ChildX];
-						Maximum = (Value > Maximum) ? Value : Maximum;
+						Minimum = (Value < Minimum) ? Value : Minimum;
 					}
 				}
-				Parent.Depth[static_cast<std::size_t>(Y) * Parent.Width + X] = Maximum;
+				Parent.Depth[static_cast<std::size_t>(Y) * Parent.Width + X] = Minimum;
 			}
 		}
 		Pyramid.Levels.push_back(std::move(Parent));
@@ -129,7 +135,8 @@ struct FHzbPyramid
 /// @brief The conservative occlusion test for one axis-aligned depth interval over a screen rectangle.
 ///
 /// @param Pyramid           A pyramid built by `BuildPyramid`.
-/// @param MinZ / MaxZ       The instance's depth interval (standard depth, near = 0).
+/// @param MinZ / MaxZ       The instance's depth interval in Reverse-Z (near = 1, far = 0), i.e.
+///                           `MinZ` is the FAR end and `MaxZ` the NEAR end (`MinZ <= MaxZ`).
 /// @param MinX/MaxX/MinY/MaxY The screen-space rectangle in NORMALIZED `[0, 1]` coordinates.
 /// @return `true` when the interval is FULLY behind the occluders in every texel of that rectangle
 ///         (i.e. it may be culled). `false` means "keep it" — the safe answer, always.
@@ -173,9 +180,11 @@ struct FHzbPyramid
 		for (std::int32_t X = FirstX; X <= LastX; ++X)
 		{
 			const float Occluder = Level.Depth[static_cast<std::size_t>(Y) * Level.Width + X];
-			// Reject only when the NEAREST point of the box is already behind the farthest occluder in this
-			// texel. `<` (not `<=`) keeps a touching box: a tie means "ambiguous", and ambiguity keeps.
-			if (!(MinZ > Occluder))
+			// Reverse-Z: a SMALLER value is FARTHER. Reject only when the NEAREST point of the box
+			// (`MaxZ`, the largest depth it can produce) is still strictly smaller than the farthest
+			// occluder in this texel. `<` (not `<=`) keeps a touching box: a tie means "ambiguous", and
+			// ambiguity keeps.
+			if (!(MaxZ < Occluder))
 			{
 				return false;
 			}

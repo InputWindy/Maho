@@ -501,12 +501,21 @@ struct FMat4
 		return Result;
 	}
 
-	/// @brief Vulkan-style right-handed perspective projection.
+	/// @brief Vulkan-style right-handed **Reverse-Z** perspective projection.
+	///
+	/// `z_ndc == 1.0` at `NearZ` and `z_ndc == 0.0` at `FarZ` (Vulkan's `z in [0, 1]` clip range, Y
+	/// flipped for its Y-down NDC). Reverse-Z puts the floating-point precision where a perspective
+	/// projection needs it — next to the near plane — which is what keeps a kilometre-scale world free
+	/// of z-fighting without a logarithmic depth buffer.
+	///
+	/// A pass that consumes this matrix must clear depth to `0.0` and compare with `Greater` /
+	/// `GreaterOrEqual` (near == larger). A pass that keeps a STANDARD `[0, 1]` orthographic projection
+	/// (e.g. a shadow map) must keep clearing to `1.0` and comparing with `Less`.
+	///
 	/// @param FovYRadians Vertical field of view in radians.
 	/// @param Aspect      Width / height of the RENDER TARGET (never stored on the game camera).
 	/// @param NearZ       Near clip plane distance (`> 0`; defensive fallback to `0.001`).
 	/// @param FarZ        Far clip plane distance (`> NearZ`; defensive fallback to `NearZ + 1`).
-	/// @return A matrix mapping `-Z` view space onto NDC `z in [0, 1]` with `Y` flipped (Vulkan).
 	[[nodiscard]] static FMat4 Perspective(float FovYRadians, float Aspect, float NearZ, float FarZ) noexcept
 	{
 		const float SafeAspect = (Aspect > 0.0f) ? Aspect : 1.0f;
@@ -525,12 +534,53 @@ struct FMat4
 
 		const float Focal = 1.0f / std::tan(0.5f * SafeFov);
 
+		// Reverse-Z (near -> 1.0, far -> 0.0, Vulkan Y-down):
+		//   z_clip = A * z_view + B with A = Near / (Far - Near), B = Far * Near / (Far - Near);
+		//   z_view = -Near => z_clip / w = 1.0;   z_view = -Far => z_clip / w = 0.0.
 		FMat4 Result{};
 		Result.At(0, 0) = Focal / SafeAspect;
 		Result.At(1, 1) = -Focal; // Vulkan NDC is Y-down.
-		Result.At(2, 2) = SafeFar / (SafeNear - SafeFar);
+		Result.At(2, 2) = SafeNear / (SafeFar - SafeNear);
 		Result.At(2, 3) = -1.0f;
-		Result.At(3, 2) = (SafeFar * SafeNear) / (SafeNear - SafeFar);
+		Result.At(3, 2) = (SafeFar * SafeNear) / (SafeFar - SafeNear);
+		Result.At(3, 3) = 0.0f;
+		return Result;
+	}
+
+	/// @brief Reverse-Z perspective with an INFINITE far plane (the industrial large-world default).
+	///
+	/// `z_ndc == 1.0` at `NearZ` and `z_ndc -> 0.0` as the view depth goes to infinity. It removes the
+	/// far-plane term from the denominator entirely, so distant geometry keeps its (admittedly tiny but)
+	/// non-zero separation instead of collapsing onto one depth value.
+	///
+	/// @param FovYRadians Vertical field of view in radians.
+	/// @param Aspect      Width / height of the RENDER TARGET.
+	/// @param NearZ       Near clip plane distance (`> 0`; defensive fallback to `0.001`).
+	[[nodiscard]] static FMat4 PerspectiveInfiniteReverseZ(float FovYRadians, float Aspect,
+		float NearZ) noexcept
+	{
+		const float SafeAspect = (Aspect > 0.0f) ? Aspect : 1.0f;
+		const float SafeNear = (NearZ > 0.0f) ? NearZ : 0.001f;
+
+		float SafeFov = FovYRadians;
+		if (!(SafeFov > 0.01f))
+		{
+			SafeFov = 0.01f;
+		}
+		else if (!(SafeFov < (KPi - 0.01f)))
+		{
+			SafeFov = KPi - 0.01f;
+		}
+
+		const float Focal = 1.0f / std::tan(0.5f * SafeFov);
+
+		// z_view = -NearZ => z_clip / w = 1.0;  z_view -> -inf => z_clip / w -> 0.0.
+		FMat4 Result{};
+		Result.At(0, 0) = Focal / SafeAspect;
+		Result.At(1, 1) = -Focal; // Vulkan NDC is Y-down.
+		Result.At(2, 2) = 0.0f;
+		Result.At(2, 3) = -1.0f;
+		Result.At(3, 2) = SafeNear;
 		Result.At(3, 3) = 0.0f;
 		return Result;
 	}

@@ -407,6 +407,34 @@ struct FGPUDrivenFrameStats
 	std::uint32_t Scattered = 0;
 };
 
+/// @brief The TLAS hierarchy's counters: the observable that proves the acceleration structure is LIVE.
+///
+/// `bActive` is the single answer to "is the hierarchical path really running this frame?": it is true
+/// only when the `SpatialAccel` plugin is installed, the caller left `SetHierarchicalCullingEnabled(true)`
+/// and a TLAS was built AND uploaded to the device. Everything else in this struct is then a real counter
+/// of the resident tree -- never a re-derivation.
+///
+/// `RefitCount` vs `RebuildCount` is the "delta, not a rebuild" contract in observable form: a frame that
+/// only MOVES objects (`UpdateInstances`) bumps `RefitCount` and leaves the node array's topology (and
+/// `NodeCount`) untouched, while a wholesale `SetInstances` bumps `RebuildCount`.
+struct FGPUDrivenBvhStats
+{
+	/// @brief Internal nodes in the resident TLAS (`0` when the hierarchy is inactive).
+	std::uint32_t NodeCount = 0;
+
+	/// @brief Instances (primitives) the TLAS addresses.
+	std::uint32_t PrimCount = 0;
+
+	/// @brief How many in-place `RefitBvh` calls have run (monotone).
+	std::uint32_t RefitCount = 0;
+
+	/// @brief How many full `BuildDynamicLBVH` calls have run (monotone).
+	std::uint32_t RebuildCount = 0;
+
+	/// @brief `true` when this frame's cull is really gated by the hierarchy (see above).
+	bool bActive = false;
+};
+
 /// @brief The virtual-geometry page pool's counters (the observable that proves streaming ran).
 ///
 /// Every number is a direct counter of the resident pool, never a re-derivation: `ResidentPages` counts
@@ -605,8 +633,30 @@ public:
 	///       index from silently teleporting an unrelated object.
 	virtual void UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> Updates) = 0;
 
-	/// @brief Publishes this frame's view (camera matrix + frustum planes + light).
+	// ── Hierarchical (TLAS) instance culling ───────────────────────────────────────────────
+
+	/// @brief Enables / disables the TLAS hierarchy gate of the cull pass (default `true`).
 	///
+	/// When enabled AND the `SpatialAccel` plugin is installed, `SetInstances` builds a 64 B Morton LBVH
+	/// over the instance bounds, `UpdateInstances` refits it IN PLACE, and a `GPUDriven.BvhCull` compute
+	/// pass walks that tree on the device to produce a per-instance candidate mask. The existing cull then
+	/// skips an instance whose mask bit is 0 before it pays for the range fetch, the Cluster-LOD
+	/// projection or the HZB taps.
+	///
+	/// The mask is CONSERVATIVE by construction (a subtree is only rejected when its bounding box is
+	/// outside a frustum plane, and an instance's sphere is inside that box), so the visible set -- and
+	/// therefore every pixel of every frame -- is bit-for-bit what the flat cull produced. With the plugin
+	/// ABSENT the whole path is skipped and the cull runs exactly as it always did: no error, no warning,
+	/// no regression.
+	virtual void SetHierarchicalCullingEnabled(bool bEnabled) = 0;
+
+	/// @brief Whether the hierarchy gate is enabled (the switch's own value, never "is it active").
+	[[nodiscard]] virtual bool IsHierarchicalCullingEnabled() const noexcept = 0;
+
+	/// @brief The resident TLAS counters (`bActive` says whether the hierarchy really gated this frame).
+	[[nodiscard]] virtual FGPUDrivenBvhStats GetLastFrameBvhStats() const noexcept = 0;
+
+	/// @brief Publishes this frame's view (camera matrix + frustum planes + light).	///
 	/// Single-view convenience: it overwrites view 0 and keeps any target names already set. A frame that
 	/// needs several views (shadow cascades, reflections) calls `SetViews` instead.
 	virtual void SetView(const FGPUDrivenViewDesc& View) = 0;
@@ -666,6 +716,7 @@ public:
 static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceDesc>
 		&& std::is_trivially_copyable_v<FGPUDrivenViewDesc>
 		&& std::is_trivially_copyable_v<FGPUDrivenFrameStats>
+		&& std::is_trivially_copyable_v<FGPUDrivenBvhStats>
 		&& std::is_trivially_copyable_v<FGPUDrivenStreamingStats>,
 	"Every value that crosses the DLL boundary must stay trivially copyable");
 

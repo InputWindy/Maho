@@ -1087,14 +1087,19 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 			Region.MipLevel, Destination.MipLevels);
 		return;
 	}
-	// Every texture the RHI creates is a single-layer 2D image, so a layer range can only ever be `0..1`.
-	// Rejecting anything else here is what keeps the descriptor / copy ABI honest instead of silently
-	// copying into layer 0 of an image the caller thinks is an array.
-	if (Region.BaseArrayLayer != 0 || Region.LayerCount != 1)
+	// The DIMENSION decides which part of the region is meaningful:
+	//   * 2D     -- exactly one array layer, `Extent.Depth == 1`;
+	//   * 3D     -- one image whose `Extent.Depth` may be a SUB-BLOCK along Z, `DstOffset.Z` in range;
+	//   * CUBE   -- `LayerCount` faces starting at `BaseArrayLayer`, each `Width x Height` of one depth.
+	// Rejecting an out-of-range value here is what keeps the descriptor / copy ABI honest instead of
+	// silently copying into layer 0 of an image the caller thinks is a cube.
+	const bool b3D = Destination.Dimension == ERHITextureDimension::Texture3D;
+	if (Region.BaseArrayLayer + ((Region.LayerCount == 0) ? 1u : Region.LayerCount)
+		> Destination.ArrayLayers)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture supports a single-layer 2D image (got layer {} count {})",
-			Region.BaseArrayLayer, Region.LayerCount);
+			"CopyBufferToTexture layers {}..{} exceed the texture's {} array layer(s)",
+			Region.BaseArrayLayer, Region.BaseArrayLayer + Region.LayerCount, Destination.ArrayLayers);
 		return;
 	}
 
@@ -1103,6 +1108,7 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 	// issued correctly and zero validation errors).
 	const std::uint32_t MipWidth  = (std::max)(1u, Destination.Width >> Region.MipLevel);
 	const std::uint32_t MipHeight = (std::max)(1u, Destination.Height >> Region.MipLevel);
+	const std::uint32_t MipDepth  = (std::max)(1u, Destination.Depth >> Region.MipLevel);
 
 	FRHITextureCopyRegion Resolved = Region;
 	if (Resolved.Extent.Width == 0)
@@ -1115,23 +1121,36 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 	}
 	if (Resolved.Extent.Depth == 0)
 	{
-		Resolved.Extent.Depth = 1;
+		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
+	}
+	if (Resolved.LayerCount == 0)
+	{
+		Resolved.LayerCount = 1;
 	}
 
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth != 1)
+	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
 	{
-		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture rejected extent {}x{}x{} (2D only)",
+		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture rejected an empty extent {}x{}x{}",
 			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
 		return;
 	}
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z != 0
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight)
+	if (!b3D && Resolved.Extent.Depth != 1)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture region ({}x{} at {},{}) exceeds mip {} ({}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.DstOffset.X, Resolved.DstOffset.Y,
-			Region.MipLevel, MipWidth, MipHeight);
+			"CopyBufferToTexture rejected extent {}x{}x{} (a 2D / cube copy is one layer deep)",
+			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
+		return;
+	}
+	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z < 0
+		|| (!b3D && Resolved.DstOffset.Z != 0)
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
+			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
+			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
 		return;
 	}
 
@@ -1157,7 +1176,8 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 
 	const std::uint64_t CopyBytes = static_cast<std::uint64_t>(Resolved.Extent.Width)
 		* static_cast<std::uint64_t>(Resolved.Extent.Height)
-		* static_cast<std::uint64_t>(Resolved.Extent.Depth) * BytesPerPixel;
+		* static_cast<std::uint64_t>(Resolved.Extent.Depth)
+		* static_cast<std::uint64_t>(Resolved.LayerCount) * BytesPerPixel;
 	if (SrcBufferOffset + CopyBytes > Source.Size)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",

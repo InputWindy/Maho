@@ -423,6 +423,17 @@ struct FRHIBufferDesc
 	std::string_view DebugName;
 };
 
+/// @brief The dimensionality of a texture the RHI creates natively.
+///
+/// A closed enum, and every value after `Texture2D` is APPENDED, so a 2D texture that never sets
+/// `FRHITextureDesc::Dimension` keeps exactly the image, view and upload behaviour it always had.
+enum class ERHITextureDimension : std::uint8_t
+{
+	Texture2D   = 0, ///< `VK_IMAGE_TYPE_2D`, one array layer (the historical default)
+	Texture3D   = 1, ///< `VK_IMAGE_TYPE_3D`, `extent.depth = Desc.Depth`, `VK_IMAGE_VIEW_TYPE_3D`
+	TextureCube = 2, ///< `VK_IMAGE_TYPE_2D` + CUBE_COMPATIBLE, 6 layers, `VK_IMAGE_VIEW_TYPE_CUBE`
+};
+
 struct FRHITextureDesc
 {
 	std::uint32_t      Width     = 1;
@@ -431,6 +442,19 @@ struct FRHITextureDesc
 	ERHIFormat         Format    = ERHIFormat::R8G8B8A8_UNorm;
 	ERHITextureUsage   Usage     = ERHITextureUsage::ColorAttachment;
 	std::string_view   DebugName;
+
+	/// @brief Depth of a 3D texture (`1` for every 2D / cube texture).
+	///
+	/// Appended with a default so the pre-existing 2D aggregates are untouched; a 3D upload resolves
+	/// `max(1, Depth >> Mip)` for the `Extent.Depth == 0` ("whole mip") convention.
+	std::uint32_t      Depth     = 1;
+
+	/// @brief `Texture2D` / `Texture3D` / `TextureCube` — see `ERHITextureDimension`.
+	///
+	/// A cube texture must be square (`Width == Height`), `Depth == 1`, gets
+	/// `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` and `arrayLayers = 6`; a 3D texture carries
+	/// `extent.depth = Depth` and `arrayLayers = 1`.
+	ERHITextureDimension Dimension = ERHITextureDimension::Texture2D;
 };
 
 struct FRHIVertexAttribute
@@ -549,7 +573,8 @@ struct FRHIGraphicsPipelineDesc
 
 	bool                                    bDepthTest        = true;
 	bool                                    bDepthWrite       = true;
-	ERHICompareOp                           DepthCompareOp    = ERHICompareOp::Less;
+	/// @brief Reverse-Z default: `Greater` keeps the NEAR fragment, because near == 1.0 and far == 0.0.
+	ERHICompareOp                           DepthCompareOp    = ERHICompareOp::Greater;
 	ERHICullMode                            CullMode          = ERHICullMode::Back;
 	ERHIFrontFace                           FrontFace         = ERHIFrontFace::CounterClockwise;
 
@@ -637,7 +662,10 @@ struct FRHIRenderingDepthAttachment
 	FRHITextureHandle Texture;
 	ERHILoadOp        LoadOp     = ERHILoadOp::Load;
 	ERHIStoreOp       StoreOp    = ERHIStoreOp::Store;
-	float             ClearDepth = 1.0f;
+	/// @brief Reverse-Z clear value: `0.0` is the FAR plane (and `1.0` the near plane).
+	/// @note A pass that renders with a STANDARD `[0, 1]` projection (e.g. a `MakeOrtho` shadow map)
+	///       must set `1.0f` here explicitly, exactly as it must keep `ERHICompareOp::Less`.
+	float             ClearDepth = 0.0f;
 };
 
 struct FRHIRenderingInfo
@@ -850,8 +878,10 @@ public:
 	/// @param Src             Buffer holding the tightly packed source rows. Needs `TransferSrc` usage.
 	/// @param Dst             Destination texture. Needs `TransferDst` usage.
 	/// @param Region          `MipLevel` selects the level; `Extent == {0,0,0}` resolves to the FULL extent
-	///                        of that mip (`max(1, Width >> Mip)` x `max(1, Height >> Mip)` x 1) — never one
-	///                        texel. `DstOffset` places a smaller extent inside the mip.
+	///                        of that mip (`max(1, Width >> Mip)` x `max(1, Height >> Mip)` x
+	///                        `max(1, Depth >> Mip)` for a 3D texture, `1` otherwise) — never one texel.
+	///                        `DstOffset` places a smaller extent inside the mip, including `Z` for a
+	///                        `Texture3D`. `BaseArrayLayer` / `LayerCount` select cube faces (`0..5`).
 	/// @param SrcBufferOffset Byte offset of the first source texel inside `Src` (texel-aligned).
 	///
 	/// @note Caller owns the barriers: the image must already be in `TRANSFER_DST_OPTIMAL`
@@ -919,8 +949,10 @@ public:
 	/// @param PixelData Tightly packed rows of the region's extent, in the texture's own format (RGBA8 =
 	///                  4 bytes / pixel, B8G8R8A8 = 4, R16G16B16A16 = 8). Depth formats are rejected.
 	/// @param Region    `Extent == {0, 0, 0}` means "the WHOLE mip": it resolves to
-	///                  `max(1, Width >> Mip)` x `max(1, Height >> Mip)` x 1 — never one texel. A
-	///                  non-zero extent is used verbatim and must fit inside that mip.
+	///                  `max(1, Width >> Mip)` x `max(1, Height >> Mip)` x `max(1, Depth >> Mip)` for a
+	///                  `Texture3D` (`1` for a 2D / cube texture) — never one texel. A non-zero extent is
+	///                  used verbatim and must fit inside that mip. `BaseArrayLayer` / `LayerCount` select
+	///                  a cube face range (`0..5`), whose layers are packed back-to-back in `PixelData`.
 	/// @param FinalState State the texture is left in (`ShaderRead` by default, ready for sampling).
 	///
 	/// Recording contract: a BLOCKING one-shot upload, marshalled onto the RHI thread. It records

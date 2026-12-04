@@ -1189,6 +1189,23 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		return {};
 	}
 
+	const bool b3D   = Desc.Dimension == ERHITextureDimension::Texture3D;
+	const bool bCube = Desc.Dimension == ERHITextureDimension::TextureCube;
+	if (b3D && Desc.Depth == 0)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "CreateTexture rejected a Texture3D with Depth == 0 ({}x{})",
+			Desc.Width, Desc.Height);
+		return {};
+	}
+	if (bCube && (Desc.Width != Desc.Height || Desc.Depth != 1))
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"CreateTexture rejected a TextureCube that is not square / Depth != 1 ({}x{}x{})",
+			Desc.Width, Desc.Height, Desc.Depth);
+		return {};
+	}
+	const std::uint32_t ArrayLayers = bCube ? 6u : 1u;
+
 	const VkFormat Format = ToVkFormat(Desc.Format);
 	if (Format == VK_FORMAT_UNDEFINED)
 	{
@@ -1198,9 +1215,9 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 
 	VkImageCreateInfo ImageInfo{};
 	ImageInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	ImageInfo.imageType     = VK_IMAGE_TYPE_2D;
+	ImageInfo.imageType     = b3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
 	ImageInfo.format        = Format;
-	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, 1 };
+	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, b3D ? Desc.Depth : 1u };
 	ImageInfo.mipLevels     = (Desc.MipLevels > 0) ? Desc.MipLevels : 1;
 	if (ImageInfo.mipLevels > KMaxTextureMipLevels)
 	{
@@ -1208,12 +1225,15 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			KMaxTextureMipLevels);
 		ImageInfo.mipLevels = KMaxTextureMipLevels;
 	}
-	ImageInfo.arrayLayers   = 1;
+	ImageInfo.arrayLayers   = ArrayLayers;
 	ImageInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
 	ImageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
 	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
 	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
 	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	// A cube texture must be created CUBE_COMPATIBLE or every later `VK_IMAGE_VIEW_TYPE_CUBE` view
+	// creation is a validation error (VUID-VkImageViewCreateInfo-image-01003).
+	ImageInfo.flags         = bCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
 	if (ImageInfo.usage == 0)
 	{
 		ImageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -1250,7 +1270,10 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		VkImageViewCreateInfo ViewInfo{};
 		ViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		ViewInfo.image                           = Image;
-		ViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+		// The MAIN view is what a sampled binding uses, so it must match the shader's sampler type:
+		// `sampler3D` needs a 3D view, `samplerCube` a CUBE view (which reads all 6 layers at once).
+		ViewInfo.viewType                        = b3D ? VK_IMAGE_VIEW_TYPE_3D
+			: (bCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D);
 		ViewInfo.format                          = Format;
 		ViewInfo.components                      = VkComponentMapping{
 			VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1259,7 +1282,7 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		ViewInfo.subresourceRange.baseMipLevel   = 0;
 		ViewInfo.subresourceRange.levelCount     = ImageInfo.mipLevels;
 		ViewInfo.subresourceRange.baseArrayLayer = 0;
-		ViewInfo.subresourceRange.layerCount     = 1;
+		ViewInfo.subresourceRange.layerCount     = ArrayLayers;
 
 		if (vkCreateImageView(Device, &ViewInfo, nullptr, &View) != VK_SUCCESS)
 		{
@@ -1276,6 +1299,9 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 	Entry.Allocation = Allocation;
 	Entry.Width      = Desc.Width;
 	Entry.Height     = Desc.Height;
+	Entry.Depth      = b3D ? Desc.Depth : 1u;
+	Entry.ArrayLayers = ArrayLayers;
+	Entry.Dimension  = Desc.Dimension;
 	Entry.MipLevels  = ImageInfo.mipLevels;
 	Entry.Format     = Desc.Format;
 	Entry.VkFormat   = Format;
@@ -1286,7 +1312,13 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 	// `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` descriptor from referencing a view with `levelCount > 1`, and a
 	// compute downsample / upsample / blur chain writes exactly one level per dispatch. Creating them
 	// here — at creation time, on the RHI thread — is what keeps `BindStorageTextureMip` lock-free.
-	if (HasFlag(Desc.Usage, ERHITextureUsage::Storage) && ImageInfo.mipLevels > 1 && View != VK_NULL_HANDLE)
+	//
+	// A CUBE always gets the table even with ONE mip: `VK_IMAGE_VIEW_TYPE_CUBE` is not a legal STORAGE
+	// image view, so the per-level table is the only way a compute shader can write faces through a
+	// `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (`image2DArray`) view. A 3D texture's per-level views stay 3D.
+	const bool bNeedsStorageViews = HasFlag(Desc.Usage, ERHITextureUsage::Storage)
+		&& (ImageInfo.mipLevels > 1 || bCube) && View != VK_NULL_HANDLE;
+	if (bNeedsStorageViews)
 	{
 		auto MipViews = std::make_shared<FVulkanStorageMipViews>();
 		for (std::uint32_t Mip = 0; Mip < ImageInfo.mipLevels; ++Mip)
@@ -1294,7 +1326,8 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			VkImageViewCreateInfo MipViewInfo{};
 			MipViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 			MipViewInfo.image                           = Image;
-			MipViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+			MipViewInfo.viewType                        = b3D ? VK_IMAGE_VIEW_TYPE_3D
+				: (bCube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
 			MipViewInfo.format                          = Format;
 			MipViewInfo.components                      = VkComponentMapping{
 				VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1303,7 +1336,7 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			MipViewInfo.subresourceRange.baseMipLevel   = Mip;
 			MipViewInfo.subresourceRange.levelCount     = 1;
 			MipViewInfo.subresourceRange.baseArrayLayer = 0;
-			MipViewInfo.subresourceRange.layerCount     = 1;
+			MipViewInfo.subresourceRange.layerCount     = ArrayLayers;
 
 			if (vkCreateImageView(Device, &MipViewInfo, nullptr, &MipViews->Views[Mip]) != VK_SUCCESS)
 			{
@@ -1403,7 +1436,9 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 				Copy.imageSubresource.aspectMask     = Destination.Aspect;
 				Copy.imageSubresource.mipLevel       = Region.MipLevel;
 				Copy.imageSubresource.baseArrayLayer = Region.BaseArrayLayer;
-				Copy.imageSubresource.layerCount     = 1;
+				// One layer for a 2D / 3D upload, `1..6` for a cube face range: `vkCmdCopyBufferToImage`
+				// packs the layers back-to-back in the source buffer.
+				Copy.imageSubresource.layerCount     = (Region.LayerCount == 0) ? 1u : Region.LayerCount;
 				Copy.imageOffset                     = VkOffset3D{ Region.DstOffset.X,
 					Region.DstOffset.Y, Region.DstOffset.Z };
 				Copy.imageExtent                     = VkExtent3D{ Region.Extent.Width,
@@ -1481,6 +1516,8 @@ bool FVulkanResourceManager::UploadTexture(FRHITextureHandle Handle,
 	// inherited `{1, 1, 1}` default silently uploaded a single texel and produced a grey screen.
 	const std::uint32_t MipWidth  = (std::max)(1u, Entry.Width >> Region.MipLevel);
 	const std::uint32_t MipHeight = (std::max)(1u, Entry.Height >> Region.MipLevel);
+	const std::uint32_t MipDepth  = (std::max)(1u, Entry.Depth >> Region.MipLevel);
+	const bool          b3D       = Entry.Dimension == ERHITextureDimension::Texture3D;
 
 	FRHITextureCopyRegion Resolved = Region;
 	if (Resolved.Extent.Width == 0)
@@ -1493,27 +1530,52 @@ bool FVulkanResourceManager::UploadTexture(FRHITextureHandle Handle,
 	}
 	if (Resolved.Extent.Depth == 0)
 	{
-		Resolved.Extent.Depth = 1;
+		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
+	}
+	if (Resolved.LayerCount == 0)
+	{
+		Resolved.LayerCount = 1;
 	}
 
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth != 1)
+	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
 	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected extent {}x{}x{} (2D uploads only)",
+		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected an empty extent {}x{}x{}",
 			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
 		return false;
 	}
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z != 0
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight)
+	if (!b3D && Resolved.Extent.Depth != 1)
 	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture region ({}x{} at {},{}) exceeds mip {} ({}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.DstOffset.X, Resolved.DstOffset.Y,
-			Region.MipLevel, MipWidth, MipHeight);
+		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected extent {}x{}x{} (a 2D / cube upload is "
+			"one layer deep)", Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
+		return false;
+	}
+	if (Resolved.BaseArrayLayer + Resolved.LayerCount > Entry.ArrayLayers)
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"UploadTexture rejected layers {}..{} (the texture has {})", Resolved.BaseArrayLayer,
+			Resolved.BaseArrayLayer + Resolved.LayerCount, Entry.ArrayLayers);
+		return false;
+	}
+	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0
+		|| Resolved.DstOffset.Z < 0
+		|| (!b3D && Resolved.DstOffset.Z != 0)
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"UploadTexture region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
+			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
+			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
 		return false;
 	}
 
+	// A cube face range is `LayerCount` images of `Width * Height * Depth` texels each; a 3D sub-block is
+	// one image of `Width * Height * Depth`. Both are exactly what `vkCmdCopyBufferToImage` consumes.
 	const std::uint64_t Needed = static_cast<std::uint64_t>(Resolved.Extent.Width)
-		* static_cast<std::uint64_t>(Resolved.Extent.Height) * BytesPerPixel;
+		* static_cast<std::uint64_t>(Resolved.Extent.Height)
+		* static_cast<std::uint64_t>(Resolved.Extent.Depth)
+		* static_cast<std::uint64_t>(Resolved.LayerCount) * BytesPerPixel;
 	if (static_cast<std::uint64_t>(PixelData.size()) < Needed)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture pixel span too small ({} < {} bytes)",

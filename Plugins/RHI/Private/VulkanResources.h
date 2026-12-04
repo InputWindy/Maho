@@ -89,6 +89,13 @@ struct FVulkanTexture
 	VkImageAspectFlags Aspect    = VK_IMAGE_ASPECT_COLOR_BIT;
 	ERHITextureUsage  Usage      = ERHITextureUsage::None;
 
+	/// @brief Depth of a 3D image (`1` for every 2D / cube texture).
+	std::uint32_t     Depth      = 1;
+	/// @brief `VkImageCreateInfo::arrayLayers` (`1`, or `6` for a cube).
+	std::uint32_t     ArrayLayers = 1;
+	/// @brief The dimension the image was created with (`CreateTexture` validates against it).
+	ERHITextureDimension Dimension = ERHITextureDimension::Texture2D;
+
 	/// @brief Per-level views, allocated ONLY for `Storage && MipLevels > 1` (empty otherwise).
 	///
 	/// A `shared_ptr` rather than a member array: the texture entry is copied out of the handle pool on
@@ -97,15 +104,17 @@ struct FVulkanTexture
 
 	/// @brief The image view a STORAGE binding at `MipLevel` must use (`VK_NULL_HANDLE` when invalid).
 	///
-	/// `MipLevels == 1` reuses the full `View` (its `levelCount` is already 1); a multi-mip storage
-	/// texture answers from the per-level table, never from the full-mip view.
+	/// The per-level table wins whenever it exists: a CUBE texture always has one (a CUBE view is not a
+	/// legal storage-image view, so the table carries the `2D_ARRAY` views a compute shader writes), and
+	/// a multi-mip 2D / 3D storage texture needs one `levelCount == 1` view per level. A plain single-mip
+	/// 2D texture reuses the full `View` (its `levelCount` is already 1).
 	[[nodiscard]] VkImageView GetStorageView(std::uint32_t MipLevel) const noexcept
 	{
-		if (MipLevels <= 1 || !StorageMipViews || MipLevel >= StorageMipViews->Count)
+		if (StorageMipViews && MipLevel < StorageMipViews->Count)
 		{
-			return (MipLevel == 0) ? View : VK_NULL_HANDLE;
+			return StorageMipViews->Views[MipLevel];
 		}
-		return StorageMipViews->Views[MipLevel];
+		return (MipLevel == 0) ? View : VK_NULL_HANDLE;
 	}
 };
 

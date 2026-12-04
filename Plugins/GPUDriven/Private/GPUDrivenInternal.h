@@ -17,6 +17,10 @@
 #include <GPUDriven/IGPUDrivenStage.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
+// The TLAS is built through the header-only `SpatialAccel.Interfaces` ABI: `FSpatialBvh` is a VALUE (its
+// arrays are std::vectors the plugin fills from a pure function), so this include costs ZERO link
+// dependency and `SpatialAccel.dll` stays resolved at RUN time through `Maho::GetSpatialAccel()`.
+#include <SpatialAccel/ISpatialAccel.h>
 
 #include <array>
 #include <cstddef>
@@ -209,17 +213,24 @@ struct FGPUDrivenCullView
 	/// The occlusion test needs the eye to walk the bound TOWARD the camera by its radius; deriving the near
 	/// depth from `radius / w` instead over-estimates it by an order of magnitude and silently disables the
 	/// test. `w` used to be a constant `1.0f` nobody read, so the Cluster-LOD threshold rides there instead
-	/// of growing this block: `FGPUDrivenCullView` stays EXACTLY 192 B (the cull and the Phase-2 re-test both
+	/// of growing this block: `FGPUDrivenCullView` stays a fixed 208 B (the cull and the Phase-2 re-test both
 	/// read it, and a grown block would have to be re-validated against both kernels' offsets).
 	FVec4 CameraPos{};
 
 	/// @brief `x` = instance count, `y` = per-bucket capacity, `z` = range count, `w` = occlusion armed.
 	FVec4 Params{};
+
+	/// @brief The TLAS hierarchy gate: `x` = armed (`0` / `1`), `y` = mask texture WIDTH in texels,
+	///        `z` = TLAS node count (the dispatch bound), `w` = the mask texture HEIGHT in texels.
+	///
+	/// It rides at the END of this block on purpose: every existing field keeps its byte offset, so the
+	/// Phase-2 / feedback kernels (which declare the same block name) keep reading identical bytes.
+	FVec4 BvhParams{};
 };
 
-inline constexpr std::uint32_t KCullViewBytes = 192;
+inline constexpr std::uint32_t KCullViewBytes = 208;
 static_assert(sizeof(FGPUDrivenCullView) == KCullViewBytes,
-	"FGPUDrivenCullView must stay exactly 192 B (vec4 x7 + mat4 + vec4)");
+	"FGPUDrivenCullView must stay exactly 208 B (vec4 x8 + mat4 + vec4)");
 
 /// @brief The frame's scalar tuple: `x` = instance count, `y` = per-bucket capacity,
 ///        `z` = mesh range count, `w` = occlusion armed (`0` / `1`).
@@ -748,6 +759,11 @@ public:
 	void SetRenderTargets(std::string_view ColorTargetName,
 		std::string_view DepthTargetName) override;
 
+	// 鈹€鈹€ Hierarchical (TLAS) instance culling 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+	void SetHierarchicalCullingEnabled(bool bEnabled) override;
+	[[nodiscard]] bool IsHierarchicalCullingEnabled() const noexcept override;
+	[[nodiscard]] FGPUDrivenBvhStats GetLastFrameBvhStats() const noexcept override;
+
 	[[nodiscard]] FGPUDrivenFrameStats GetLastFrameStats() const noexcept override;
 	bool GetGpuVisibleCount(std::uint32_t ViewIndex, std::uint32_t& OutVisible) override;
 	bool GetGpuDeferredCount(std::uint32_t ViewIndex, std::uint32_t& OutDeferred) override;
@@ -1256,6 +1272,72 @@ private:
 
 	/// @brief Per-slot, per-view `uint32` draw counter the cull pass `atomicAdd`s and the draw reads.
 	std::array<std::array<FRHIBufferHandle, KMaxSlots>, KGPUDrivenMaxViews> CountBuffers{};
+
+	// ── Hierarchical (TLAS) instance culling — the `SpatialAccel` bridge ─────────────────────
+	//
+	// The whole path is LATE-BOUND: `Maho::GetSpatialAccel()` is asked on the frame it is needed, so a
+	// process that never installs `SpatialAccel.dll` runs the flat cull with zero cost and zero error.
+	// Nothing below is created unless the plugin is present, the caller left the switch on, and a TLAS
+	// really exists -- `BvhStats.bActive` is exactly that conjunction.
+
+	/// @brief The caller's switch (`SetHierarchicalCullingEnabled`, default `true`).
+	bool bHierarchicalCulling = true;
+
+	/// @brief The CPU mirror of the resident TLAS (a VALUE: the plugin never owns it).
+	FSpatialBvh SceneTlas;
+
+	/// @brief The device mirrors `UploadBvhToGpu` produced (64 B nodes + 4 B primitive indices).
+	FRHIBufferHandle TlasNodeBuffer{};
+	FRHIBufferHandle TlasPrimBuffer{};
+
+	/// @brief Per-instance bounds, reused across rebuilds / refits (no per-frame allocation).
+	std::vector<FSpatialAabb> SceneTlasBounds;
+
+	/// @brief `true` when the CPU TLAS changed since the last upload (a delta, never a per-frame upload).
+	bool bTlasUploadPending = false;
+
+	/// @brief The counters a caller observes (`GetLastFrameBvhStats`).
+	FGPUDrivenBvhStats BvhStats{};
+
+	/// @brief The node-parallel TLAS traversal kernel (`GPUDriven.BvhCull`).
+	FRHIComputePipelineHandle BvhCullPipeline{};
+	std::vector<std::uint32_t> BvhCullSpirv;
+
+	/// @brief Per (view, slot) `R32_UInt` candidate mask, written by `GPUDriven.BvhCull`.
+	///
+	/// One texel per instance, laid out `width = BvhMaskWidth` (1024) so a 10^5-instance scene is a
+	/// 1024 x 98 image. It is imported as an EXTERNAL texture per frame with `Undefined` initial state,
+	/// because the mask pass REWRITES every texel it owns (see `KBvhCullShader`): a clear pass would be
+	/// pure overhead.
+	std::array<std::array<FRHITextureHandle, KMaxSlots>, KGPUDrivenMaxViews> BvhMaskTextures{};
+	std::array<std::array<std::uint32_t, KMaxSlots>, KGPUDrivenMaxViews>    BvhMaskHeights{};
+
+	/// @brief Mask texel width (a power of two, so instance -> texel is a shift + mask).
+	std::uint32_t BvhMaskWidth = 1024;
+
+	/// @brief The 1x1 all-ones mask bound when the hierarchy is NOT armed (the layout always declares it).
+	FRHITextureHandle BvhMaskFallback{};
+
+	/// @brief Rebuilds the TLAS from every published instance bound (`SetInstances`).
+	void BuildSceneTlas();
+
+	/// @brief Refits the resident TLAS in place from the published instance bounds (`UpdateInstances`).
+	void RefitSceneTlas();
+
+	/// @brief The AABB the TLAS uses for one instance (`radius <= 0` becomes a practically infinite box).
+	[[nodiscard]] static FSpatialAabb MakeInstanceAabb(const FGPUDrivenInstanceGpu& Instance) noexcept;
+
+	/// @brief Pushes the TLAS to the device when `bTlasUploadPending` (one blocking upload, never per frame).
+	bool UploadSceneTlasIfPending();
+
+	/// @brief Creates / grows ONE view's slot mask to `Height` rows (a no-op when it already fits).
+	bool EnsureBvhMaskTexture(std::uint32_t ViewIndex, std::size_t Slot, std::uint32_t Height);
+
+	/// @brief Compiles the traversal kernel through the renderer's GLSL bridge (idempotent).
+	bool EnsureBvhCullPipeline();
+
+	/// @brief Destroys every TLAS / mask / pipeline handle this section created (idempotent).
+	void ReleaseBvhResources(IRHI& Device);
 
 	/// @brief The mesh range table (80 B per entry), uploaded once per `RegisterMesh` batch.
 	FRHIBufferHandle MeshRangeBuffer{};

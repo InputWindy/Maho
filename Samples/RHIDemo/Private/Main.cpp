@@ -26,12 +26,16 @@
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <Runtime/EngineRuntime.h>
+// The 64 B BVH2 value ABI + the standard GLSL traversal snippet (1B). Header-only: `SpatialAccel.dll` is
+// installed by `StartupModules` and resolved through `Maho::GetSpatialAccel()`, never linked.
+#include <SpatialAccel/ISpatialAccel.h>
 #include <VFS/IVFS.h>
 #include <VirtualTexture/IVirtualTexture.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -775,7 +779,8 @@ void RunMipmapAndBlendPipelineTest(Maho::IRHI& RHI, FCheckTracker& Checks)
 	BaseDesc.SampledTextureBindingCount = 1;
 	BaseDesc.StorageBufferBindingCount  = 1;
 	BaseDesc.CullMode                   = Maho::ERHICullMode::None;
-	BaseDesc.DepthCompareOp             = Maho::ERHICompareOp::LessOrEqual;
+	// Reverse-Z: near == 1.0, far == 0.0, so "closer" is GREATER and the depth clear is 0.0.
+	BaseDesc.DepthCompareOp             = Maho::ERHICompareOp::GreaterOrEqual;
 
 	Maho::FRHIGraphicsPipelineDesc AdditiveDesc = BaseDesc;
 	AdditiveDesc.BlendMode = Maho::ERHIBlendModeType::Additive;
@@ -849,7 +854,8 @@ void RunMipmapAndBlendPipelineTest(Maho::IRHI& RHI, FCheckTracker& Checks)
 		DepthAttachment.Texture    = DepthTarget;
 		DepthAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
 		DepthAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
-		DepthAttachment.ClearDepth = 1.0f;
+		// Reverse-Z: 0.0 is the far plane.
+		DepthAttachment.ClearDepth = 0.0f;
 
 		Maho::FRHIRenderingInfo RenderingInfo{};
 		RenderingInfo.RenderArea = Maho::FRHIExtent2D{ KMipSize, KMipSize };
@@ -878,7 +884,8 @@ void RunMipmapAndBlendPipelineTest(Maho::IRHI& RHI, FCheckTracker& Checks)
 		DepthOnlyAttachment.Texture    = DepthTarget;
 		DepthOnlyAttachment.LoadOp     = Maho::ERHILoadOp::Load;
 		DepthOnlyAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
-		DepthOnlyAttachment.ClearDepth = 1.0f;
+		// Reverse-Z: 0.0 is the far plane (the pass LOADs, so this is documentation of the convention).
+		DepthOnlyAttachment.ClearDepth = 0.0f;
 
 		Maho::FRHIRenderingInfo DepthOnlyInfo{};
 		DepthOnlyInfo.RenderArea      = Maho::FRHIExtent2D{ KMipSize, KMipSize };
@@ -1539,6 +1546,440 @@ void RunStep0PrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FChec
 	RHI.DestroyTexture(VisibilityTexture);
 	RHI.DestroyTexture(PageTableTexture);
 	RHI.DestroyTexture(IntegerTarget);
+	RHI.DestroyBuffer(StagingBuffer);
+	RHI.DestroyBuffer(ReadbackBuffer);
+	RHI.WaitIdle();
+}
+
+// ── S0 (Batch 1A): RHI-native `Texture3D` & `TextureCube` ──────────────────────────────────
+//
+// The two dimensions the RHI never had, proven on BOTH device tracks in ONE submit:
+//   1. an `8x8x8 R8_UNorm` `Texture3D` (`Sampled | Storage | TransferDst`) receives a NON-BLOCKING
+//      `CopyBufferToTexture` of a `4x4x4` sub-block at `(2,2,2)` — the 3D byte-count + Z-offset path —
+//      and a compute `sampler3D` reads ALL 512 texels back bit-exactly (inside the sub-block the uploaded
+//      value, everywhere else 0);
+//   2. the same volume is then written through an `image3D` storage view (`imageStore` at (7,7,7)) and a
+//      second `sampler3D` pass proves the read/write loop closed on the SAME texture;
+//   3. an `8x8` `TextureCube` (6 faces, `Sampled | TransferDst`) receives SIX unique face colours through
+//      six `BaseArrayLayer` uploads, and a `samplerCube` dispatch samples `+X/-X/+Y/-Y/+Z/-Z` and matches
+//      all 24 channel values EXACTLY.
+// Neither upload moves `GetBlockingUploadCount()`, and the whole verification moves
+// `GetReadbackCount()` by 0 (the readback buffer is persistently mapped).
+
+/// @brief Compute stage: reads every texel of the 3D volume through `sampler3D` into one SSBO.
+///
+/// `pc.Offset` is the destination word offset, so the SAME pipeline is reused for the pre-write and the
+/// post-write readback (the second call lands at word 512 and proves the `image3D` store).
+constexpr const char* KTexture3DReadbackGlsl = R"glsl(#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 4) uniform sampler3D uVolume;
+layout(set = 0, binding = 12) writeonly buffer VolumeOut { uint Values[]; };
+
+layout(push_constant) uniform Push
+{
+	uint Offset;
+} pc;
+
+void main()
+{
+	uint Index = pc.Offset;
+	for (int Z = 0; Z < 8; ++Z)
+	{
+		for (int Y = 0; Y < 8; ++Y)
+		{
+			for (int X = 0; X < 8; ++X)
+			{
+				Values[Index] = uint(round(texelFetch(uVolume, ivec3(X, Y, Z), 0).r * 255.0));
+				++Index;
+			}
+		}
+	}
+}
+)glsl";
+
+/// @brief Compute stage: writes ONE texel of the 3D volume through an `image3D` storage view.
+constexpr const char* KTexture3DWriteGlsl = R"glsl(#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 16, r8) uniform writeonly image3D uVolumeOut;
+
+void main()
+{
+	// 200 is deliberately different from every uploaded sub-block value (1..64) and from the 0 clear.
+	imageStore(uVolumeOut, ivec3(7, 7, 7), vec4(200.0 / 255.0, 0.0, 0.0, 1.0));
+}
+)glsl";
+
+/// @brief Compute stage: samples the cube from the six axis directions and writes 24 channel values.
+///
+/// The Vulkan cube layer order is `+X, -X, +Y, -Y, +Z, -Z` = layers 0..5, and each face was uploaded one
+/// solid colour, so an exact per-channel match proves BOTH the layer indexing and the `CUBE` view.
+constexpr const char* KTextureCubeReadbackGlsl = R"glsl(#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 4) uniform samplerCube uCube;
+layout(set = 0, binding = 12) writeonly buffer CubeOut { uint Values[]; };
+
+layout(push_constant) uniform Push
+{
+	uint Offset;
+} pc;
+
+void main()
+{
+	const vec3 Directions[6] = vec3[](vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0),
+		vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+	uint Index = pc.Offset;
+	for (int Face = 0; Face < 6; ++Face)
+	{
+		const vec4 Sample = textureLod(uCube, Directions[Face], 0.0);
+		Values[Index++] = uint(round(Sample.r * 255.0));
+		Values[Index++] = uint(round(Sample.g * 255.0));
+		Values[Index++] = uint(round(Sample.b * 255.0));
+		Values[Index++] = uint(round(Sample.a * 255.0));
+	}
+}
+)glsl";
+
+/// @brief Runs the `Texture3D` + `TextureCube` unit test (upload, sample, storage write, 0 stalls).
+void RunTexture3DAndCubeTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	constexpr std::uint32_t KSlot        = 0;
+	constexpr std::uint32_t KSize        = 8; // 8x8x8 volume / 8x8 cube face
+	constexpr std::uint32_t KSubSize     = 4; // the 3D partial upload is a 4x4x4 sub-block...
+	constexpr std::uint32_t KSubOrigin   = 2; // ...at (2,2,2)
+	constexpr std::uint32_t KCubeFaces   = 6;
+	constexpr std::uint32_t KFaceBytes   = KSize * KSize * 4u;               // 256 (RGBA8)
+	constexpr std::uint32_t KVolumeTexels = KSize * KSize * KSize;           // 512
+	constexpr std::uint32_t KVolumeWords  = KVolumeTexels * 2u;              // 1024: pre + post write
+	constexpr std::uint32_t KCubeWords    = KCubeFaces * 4u;                 // 24
+	constexpr std::uint32_t KOutputWords  = KVolumeWords + KCubeWords;       // 1048
+
+	// ONE `CpuToGpu` staging buffer:
+	//   [0 .. 511]       8x8x8 R8 full mip, all-zero (clears every texel the partial upload does not cover)
+	//   [512 .. 575]     4x4x4 R8 sub-block (64 B)
+	//   [576 .. 2111]    six cube faces, 8x8 RGBA8 each (6 * 256 B)
+	constexpr std::uint64_t KVolumeFullOffset = 0;
+	constexpr std::uint64_t KVolumeSubOffset  = KSize * KSize * KSize;
+	constexpr std::uint64_t KCubeOffset       = KVolumeSubOffset + 64;
+	constexpr std::size_t   KStagingBytes     = static_cast<std::size_t>(KCubeOffset)
+		+ KCubeFaces * KFaceBytes;
+
+	// 3D payload: 1 + x + 4y + 16z (1..64), so every texel of the sub-block is unique.
+	std::vector<std::byte> Staging(KStagingBytes, std::byte{ 0 });
+	for (std::uint32_t Z = 0; Z < KSubSize; ++Z)
+	{
+		for (std::uint32_t Y = 0; Y < KSubSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < KSubSize; ++X)
+			{
+				const std::uint32_t Value = 1u + X + KSubSize * Y + KSubSize * KSubSize * Z;
+				Staging[static_cast<std::size_t>(KVolumeSubOffset) + (Z * KSubSize + Y) * KSubSize + X]
+					= static_cast<std::byte>(Value);
+			}
+		}
+	}
+
+	// Cube payload: six unique opaque colours, one per face (layer order +X,-X,+Y,-Y,+Z,-Z).
+	const std::uint8_t FaceColors[KCubeFaces][4] = {
+		{ 255u, 0u, 0u, 255u },     // +X
+		{ 0u, 255u, 0u, 255u },     // -X
+		{ 0u, 0u, 255u, 255u },     // +Y
+		{ 255u, 255u, 0u, 255u },   // -Y
+		{ 0u, 255u, 255u, 255u },   // +Z
+		{ 255u, 0u, 255u, 255u },   // -Z
+	};
+	for (std::uint32_t Face = 0; Face < KCubeFaces; ++Face)
+	{
+		for (std::uint32_t Y = 0; Y < KSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < KSize; ++X)
+			{
+				const std::size_t Pixel = static_cast<std::size_t>(KCubeOffset)
+					+ static_cast<std::size_t>(Face) * KFaceBytes + (Y * KSize + X) * 4u;
+				for (std::uint32_t Channel = 0; Channel < 4u; ++Channel)
+				{
+					Staging[Pixel + Channel] = static_cast<std::byte>(FaceColors[Face][Channel]);
+				}
+			}
+		}
+	}
+
+	// ── 1) The two native dimensions as real textures ───────────────────────────────────────
+	Maho::FRHITextureDesc VolumeDesc{};
+	VolumeDesc.Width     = KSize;
+	VolumeDesc.Height    = KSize;
+	VolumeDesc.Depth     = KSize;
+	VolumeDesc.MipLevels = 1;
+	VolumeDesc.Format    = Maho::ERHIFormat::R8_UNorm;
+	VolumeDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::Storage
+		| Maho::ERHITextureUsage::TransferDst;
+	VolumeDesc.Dimension = Maho::ERHITextureDimension::Texture3D;
+	VolumeDesc.DebugName = "S0.Texture3D";
+	const Maho::FRHITextureHandle VolumeTexture = RHI.CreateTexture(VolumeDesc);
+
+	Maho::FRHITextureDesc CubeDesc{};
+	CubeDesc.Width     = KSize;
+	CubeDesc.Height    = KSize;
+	CubeDesc.MipLevels = 1;
+	CubeDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	CubeDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	CubeDesc.Dimension = Maho::ERHITextureDimension::TextureCube;
+	CubeDesc.DebugName = "S0.TextureCube";
+	const Maho::FRHITextureHandle CubeTexture = RHI.CreateTexture(CubeDesc);
+
+	Checks.Expect(VolumeTexture.IsValid(),
+		"S0_Texture3DAndCube: an 8x8x8 R8_UNorm Texture3D (Sampled|Storage|TransferDst) was created");
+	Checks.Expect(CubeTexture.IsValid(),
+		"S0_Texture3DAndCube: an 8x8 TextureCube (6 layers, Sampled|TransferDst) was created");
+
+	// ── 2) Staging + readback buffers ───────────────────────────────────────────────────────
+	Maho::FRHIBufferDesc StagingDesc{};
+	StagingDesc.SizeBytes = KStagingBytes;
+	StagingDesc.Usage     = Maho::ERHIBufferUsage::TransferSrc;
+	StagingDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	StagingDesc.DebugName = "S0.Texture3DStaging";
+	const Maho::FRHIBufferHandle StagingBuffer = RHI.CreateBuffer(StagingDesc);
+
+	Maho::FRHIBufferDesc ReadbackDesc{};
+	ReadbackDesc.SizeBytes = static_cast<std::uint64_t>(KOutputWords) * sizeof(std::uint32_t);
+	ReadbackDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	ReadbackDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	ReadbackDesc.DebugName = "S0.Texture3DReadback";
+	const Maho::FRHIBufferHandle ReadbackBuffer = RHI.CreateBuffer(ReadbackDesc);
+
+	Checks.Expect(StagingBuffer.IsValid() && ReadbackBuffer.IsValid(),
+		"S0_Texture3DAndCube: the CpuToGpu staging + GpuToCpu readback buffers were created");
+	Checks.Expect(RHI.UploadBuffer(StagingBuffer, std::as_bytes(std::span<const std::byte>(Staging))),
+		"S0_Texture3DAndCube: the staging buffer was filled through the persistently mapped path");
+
+	// ── 3) Shaders + compute pipelines (via the renderer's GLSL bridge, both tiers) ─────────
+	std::vector<std::uint32_t> VolumeReadSpirv;
+	std::vector<std::uint32_t> VolumeWriteSpirv;
+	std::vector<std::uint32_t> CubeReadSpirv;
+	const bool bCompiled =
+		Render.CompileGlslStageToSpirv(KTexture3DReadbackGlsl, Maho::EShaderStageType::Compute,
+			VolumeReadSpirv)
+		&& Render.CompileGlslStageToSpirv(KTexture3DWriteGlsl, Maho::EShaderStageType::Compute,
+			VolumeWriteSpirv)
+		&& Render.CompileGlslStageToSpirv(KTextureCubeReadbackGlsl, Maho::EShaderStageType::Compute,
+			CubeReadSpirv);
+	Checks.Expect(bCompiled && !VolumeReadSpirv.empty() && !VolumeWriteSpirv.empty()
+			&& !CubeReadSpirv.empty(),
+		"S0_Texture3DAndCube: the sampler3D / image3D / samplerCube compute shaders compiled to SPIR-V");
+
+	Maho::FRHIComputePipelineDesc VolumeReadDesc{};
+	VolumeReadDesc.ComputeSpirv              = VolumeReadSpirv;
+	VolumeReadDesc.PushConstantBytes         = sizeof(std::uint32_t);
+	VolumeReadDesc.SampledTextureBindingCount = 1; // slot 0 -> binding 4 (`sampler3D`)
+	VolumeReadDesc.StorageBufferBindingCount  = 1; // slot 0 -> binding 12
+	VolumeReadDesc.DebugName                  = "S0.Texture3D.Readback";
+	const Maho::FRHIComputePipelineHandle VolumeReadPipeline =
+		RHI.CreateComputePipeline(VolumeReadDesc);
+
+	Maho::FRHIComputePipelineDesc VolumeWriteDesc{};
+	VolumeWriteDesc.ComputeSpirv               = VolumeWriteSpirv;
+	VolumeWriteDesc.StorageImageBindingCount   = 1; // slot 0 -> binding 16 (`image3D`)
+	VolumeWriteDesc.DebugName                  = "S0.Texture3D.Write";
+	const Maho::FRHIComputePipelineHandle VolumeWritePipeline =
+		RHI.CreateComputePipeline(VolumeWriteDesc);
+
+	Maho::FRHIComputePipelineDesc CubeReadDesc{};
+	CubeReadDesc.ComputeSpirv              = CubeReadSpirv;
+	CubeReadDesc.PushConstantBytes         = sizeof(std::uint32_t);
+	CubeReadDesc.SampledTextureBindingCount = 1; // slot 0 -> binding 4 (`samplerCube`)
+	CubeReadDesc.StorageBufferBindingCount  = 1; // slot 0 -> binding 12
+	CubeReadDesc.DebugName                  = "S0.TextureCube.Readback";
+	const Maho::FRHIComputePipelineHandle CubeReadPipeline = RHI.CreateComputePipeline(CubeReadDesc);
+
+	Checks.Expect(VolumeReadPipeline.IsValid() && VolumeWritePipeline.IsValid()
+			&& CubeReadPipeline.IsValid(),
+		"S0_Texture3DAndCube: the sampler3D / image3D / samplerCube compute pipelines were created");
+
+	// ── 4) Record ONE submission: upload -> sample -> image3D write -> sample -> cube sample ─
+	const std::uint64_t UploadsBefore   = RHI.GetBlockingUploadCount();
+	const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+
+	RHI.BeginFrameSlot(KSlot);
+	Maho::IRHICommandList* List       = RHI.AcquireCommandList(KSlot, 0);
+	bool                   bSubmitted = false;
+	if (List != nullptr && VolumeReadPipeline.IsValid() && VolumeWritePipeline.IsValid()
+		&& CubeReadPipeline.IsValid() && VolumeTexture.IsValid() && CubeTexture.IsValid()
+		&& StagingBuffer.IsValid() && ReadbackBuffer.IsValid())
+	{
+		List->Begin();
+
+		// (a) the NON-BLOCKING full-mip 3D clear (`Extent == {0,0,0}` resolves to 8x8x8, INCLUDING the Z
+		//     depth), then the 4x4x4 sub-block upload at (2,2,2) of mip 0.
+		List->TransitionTexture(VolumeTexture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		List->CopyBufferToTexture(StagingBuffer, VolumeTexture, {}, KVolumeFullOffset);
+		Maho::FRHITextureCopyRegion VolumeRegion{};
+		VolumeRegion.MipLevel       = 0;
+		VolumeRegion.BaseArrayLayer = 0;
+		VolumeRegion.LayerCount     = 1;
+		VolumeRegion.DstOffset      = Maho::FRHIOffset3D{ static_cast<std::int32_t>(KSubOrigin),
+			static_cast<std::int32_t>(KSubOrigin), static_cast<std::int32_t>(KSubOrigin) };
+		VolumeRegion.Extent         = Maho::FRHIExtent3D{ KSubSize, KSubSize, KSubSize };
+		List->CopyBufferToTexture(StagingBuffer, VolumeTexture, VolumeRegion, KVolumeSubOffset);
+		List->TransitionTexture(VolumeTexture, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (b) SIX face uploads, one per `BaseArrayLayer` (the cube layer-range path).
+		List->TransitionTexture(CubeTexture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		for (std::uint32_t Face = 0; Face < KCubeFaces; ++Face)
+		{
+			Maho::FRHITextureCopyRegion FaceRegion{};
+			FaceRegion.MipLevel       = 0;
+			FaceRegion.BaseArrayLayer = Face;
+			FaceRegion.LayerCount     = 1;
+			FaceRegion.Extent         = Maho::FRHIExtent3D{ KSize, KSize, 1 };
+			List->CopyBufferToTexture(StagingBuffer, CubeTexture, FaceRegion,
+				KCubeOffset + static_cast<std::uint64_t>(Face) * KFaceBytes);
+		}
+		List->TransitionTexture(CubeTexture, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (c) `sampler3D` readback BEFORE the storage write.
+		const std::uint32_t FirstOffset = 0;
+		List->BindComputePipeline(VolumeReadPipeline);
+		List->BindSampledTexture(0, VolumeTexture, Maho::ERHISamplerType::NearestClamp);
+		List->BindStorageBuffer(0, ReadbackBuffer);
+		List->PushComputeConstants(VolumeReadPipeline, 0, sizeof(std::uint32_t), &FirstOffset);
+		List->Dispatch(1, 1, 1);
+
+		// (d) `image3D` write at (7,7,7), then back to ShaderRead for the second sample.
+		List->TransitionTexture(VolumeTexture, Maho::ERHITextureState::ShaderRead,
+			Maho::ERHITextureState::StorageWrite);
+		List->BindComputePipeline(VolumeWritePipeline);
+		List->BindStorageTexture(0, VolumeTexture);
+		List->Dispatch(1, 1, 1);
+		List->TransitionTexture(VolumeTexture, Maho::ERHITextureState::StorageWrite,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (e) `sampler3D` readback AFTER the storage write (same pipeline, destination word 512).
+		const std::uint32_t SecondOffset = KVolumeTexels;
+		List->BindComputePipeline(VolumeReadPipeline);
+		List->BindSampledTexture(0, VolumeTexture, Maho::ERHISamplerType::NearestClamp);
+		List->BindStorageBuffer(0, ReadbackBuffer);
+		List->PushComputeConstants(VolumeReadPipeline, 0, sizeof(std::uint32_t), &SecondOffset);
+		List->Dispatch(1, 1, 1);
+
+		// (f) `samplerCube` readback of the six axis directions.
+		const std::uint32_t CubeOffset = KVolumeWords;
+		List->BindComputePipeline(CubeReadPipeline);
+		List->BindSampledTexture(0, CubeTexture, Maho::ERHISamplerType::LinearClamp);
+		List->BindStorageBuffer(0, ReadbackBuffer);
+		List->PushComputeConstants(CubeReadPipeline, 0, sizeof(std::uint32_t), &CubeOffset);
+		List->Dispatch(1, 1, 1);
+
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		bSubmitted = RHI.SubmitFrameAndPresent(KSlot,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+	}
+	Checks.Expect(bSubmitted,
+		"S0_Texture3DAndCube: the 3D + cube upload / sample / storage-write submission was accepted");
+
+	// The test's own synchronization (not the RHI's): neither counter below may move because of it.
+	RHI.WaitIdle();
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+		"S0_Texture3DAndCube: HARD: the 3D + cube CopyBufferToTexture uploads moved "
+		"GetBlockingUploadCount() by 0");
+	Checks.Expect(RHI.GetReadbackCount() == ReadbacksBefore,
+		"S0_Texture3DAndCube: HARD: the GpuToCpu readback moved GetReadbackCount() by 0");
+
+	// ── 5) Exact expectations ───────────────────────────────────────────────────────────────
+	std::vector<std::uint32_t> Expected(KOutputWords, 0u);
+	for (std::uint32_t Z = 0; Z < KSize; ++Z)
+	{
+		for (std::uint32_t Y = 0; Y < KSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < KSize; ++X)
+			{
+				std::uint32_t Value = 0u;
+				if (X >= KSubOrigin && X < KSubOrigin + KSubSize && Y >= KSubOrigin
+					&& Y < KSubOrigin + KSubSize && Z >= KSubOrigin && Z < KSubOrigin + KSubSize)
+				{
+					const std::uint32_t LocalX = X - KSubOrigin;
+					const std::uint32_t LocalY = Y - KSubOrigin;
+					const std::uint32_t LocalZ = Z - KSubOrigin;
+					Value = 1u + LocalX + KSubSize * LocalY + KSubSize * KSubSize * LocalZ;
+				}
+				const std::uint32_t Texel = (Z * KSize + Y) * KSize + X;
+				Expected[Texel]           = Value;
+				Expected[KVolumeTexels + Texel] = Value;
+			}
+		}
+	}
+	// The `image3D` store overwrote exactly one texel in the SECOND readback.
+	Expected[KVolumeTexels + (7u * KSize + 7u) * KSize + 7u] = 200u;
+	// The cube: six directions, four channels each, in the exact uploaded colours.
+	for (std::uint32_t Face = 0; Face < KCubeFaces; ++Face)
+	{
+		for (std::uint32_t Channel = 0; Channel < 4u; ++Channel)
+		{
+			Expected[KVolumeWords + Face * 4u + Channel] = FaceColors[Face][Channel];
+		}
+	}
+
+	std::vector<std::uint32_t> Output(KOutputWords, 0u);
+	const bool bReadBack = RHI.ReadbackBuffer(ReadbackBuffer,
+		std::as_writable_bytes(std::span<std::uint32_t>(Output)));
+	Checks.Expect(bReadBack,
+		"S0_Texture3DAndCube: ReadbackBuffer pulled the GPU readback buffer into host memory");
+
+	std::uint32_t Mismatches    = 0;
+	std::uint32_t FirstBad      = 0;
+	std::uint32_t VolumeBad     = 0;
+	std::uint32_t CubeBad       = 0;
+	for (std::uint32_t Index = 0; Index < KOutputWords; ++Index)
+	{
+		if (Output[Index] != Expected[Index])
+		{
+			if (Mismatches == 0)
+			{
+				FirstBad = Index;
+			}
+			++Mismatches;
+			if (Index < KVolumeWords)
+			{
+				++VolumeBad;
+			}
+			else
+			{
+				++CubeBad;
+			}
+		}
+	}
+	Checks.Expect(VolumeBad == 0,
+		"S0_Texture3DAndCube: HARD: every sampler3D texel matches the 4x4x4 upload (and the image3D "
+		"store at (7,7,7) closed the read/write loop)");
+	Checks.Expect(CubeBad == 0,
+		"S0_Texture3DAndCube: HARD: all 6 samplerCube directions return their face colour exactly");
+	Checks.Expect(Mismatches == 0,
+		"S0_Texture3DAndCube: HARD: every one of the 1048 uint32 values is BIT-EXACT");
+
+	if (Mismatches > 0)
+	{
+		std::fprintf(stderr,
+			"[FAIL] S0_Texture3DAndCube: %u of %u uint32 mismatched (first at %u: got 0x%08X "
+			"expected 0x%08X)\n",
+			Mismatches, KOutputWords, FirstBad, Output[FirstBad], Expected[FirstBad]);
+	}
+
+	// ── 6) Release everything (0 leaked handles) ────────────────────────────────────────────
+	RHI.DestroyComputePipeline(VolumeReadPipeline);
+	RHI.DestroyComputePipeline(VolumeWritePipeline);
+	RHI.DestroyComputePipeline(CubeReadPipeline);
+	RHI.DestroyTexture(VolumeTexture);
+	RHI.DestroyTexture(CubeTexture);
 	RHI.DestroyBuffer(StagingBuffer);
 	RHI.DestroyBuffer(ReadbackBuffer);
 	RHI.WaitIdle();
@@ -2835,8 +3276,10 @@ void RunGpuDrivenPrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render,
 /// `MeshId` to an invalid range (so the future cull pass skips it instead of drawing garbage).
 /// @brief Gribb-Hartmann plane extraction for `FMat4`'s COLUMN-major `M * v` convention.
 ///
-/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the near plane is row 2
-/// itself (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the far plane is `row3 - row2`.
+/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the `z_clip >= 0` plane is
+/// row 2 itself (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the `z_clip <= w` plane is
+/// `row3 - row2`. Under Reverse-Z those are the FAR and NEAR planes respectively: the roles swap, the six
+/// half-spaces do not, which is why this arithmetic needs no Reverse-Z special case.
 /// Every plane is normalized to `{xyz = unit normal, w = d}` with "inside" being `dot(n, p) + d >= 0`.
 void ExtractFrustumPlanes(const Maho::FMat4& Matrix, Maho::FVec4 OutPlanes[6])
 {
@@ -3133,10 +3576,11 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 
 		// ---- P3.1: the HZB conservative contract (CPU reference; the GPU kernel must mirror it) ----
 		//
-		// A hierarchical-Z pyramid is only useful if every parent is >= the deepest child it covers: that
-		// is what makes "the box is behind this texel" a safe question. The test builds a pyramid from a
-		// known 4x2 grid and pins three properties: the max reduction, the odd-extent edge rule (out of
-		// range children count as 1.0), and the "ambiguity keeps" rule of the occlusion test.
+		// A hierarchical-Z pyramid is only useful if every parent is <= the farthest child it covers: that
+		// is what makes "the box is behind this texel" a safe question under Reverse-Z (near == 1, far == 0).
+		// The test builds a pyramid from a known 4x2 grid and pins three properties: the MIN reduction, the
+		// odd-extent edge rule (out-of-range children are IGNORED, never filled with an all-far 0.0), and
+		// the "ambiguity keeps" rule of the occlusion test.
 		{
 			const float Source[8] = { 0.1f, 0.9f, 0.2f, 0.3f, 0.5f, 0.4f, 0.7f, 0.6f };
 			const Maho::GPUDriven::Hzb::FHzbPyramid Pyramid =
@@ -3147,21 +3591,22 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			Checks.Expect(Pyramid.Levels[1].Width == 2u && Pyramid.Levels[1].Height == 1u,
 				"P3.1: the odd extent halves with a floor (2x1), never a zero");
 
-			// Level 1 is the MAX of each 2x2 block: {0.1,0.9,0.5,0.4} -> 0.9 and {0.2,0.3,0.7,0.6} -> 0.7.
-			Checks.Expect(Pyramid.Levels[1].Depth[0] == 0.9f && Pyramid.Levels[1].Depth[1] == 0.7f,
-				"P3.1: each parent is the MAX of the children it covers");
-			Checks.Expect(Pyramid.Levels[2].Depth[0] == 0.9f,
-				"P3.1: the single-texel top level is the max of the whole image");
+			// Level 1 is the MIN of each 2x2 block: {0.1,0.9,0.5,0.4} -> 0.1 and {0.2,0.3,0.7,0.6} -> 0.2.
+			Checks.Expect(Pyramid.Levels[1].Depth[0] == 0.1f && Pyramid.Levels[1].Depth[1] == 0.2f,
+				"P3.1: each parent is the MIN of the children it covers (Reverse-Z: farthest occluder)");
+			Checks.Expect(Pyramid.Levels[2].Depth[0] == 0.1f,
+				"P3.1: the single-texel top level is the min of the whole image");
 
-			// Conservative occlusion: a box entirely farther than 0.9 behind the LEFT half is rejected...
-			Checks.Expect(Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.95f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f),
+			// Conservative occlusion: a box whose nearest depth is still farther than 0.1 behind the LEFT half
+			// is rejected... (Reverse-Z: smaller == farther, so the box lives in [0.0, 0.05].)
+			Checks.Expect(Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.0f, 0.05f, 0.0f, 0.5f, 0.0f, 1.0f),
 				"P3.1: a box strictly behind the left half is culled");
 			// ...but a box that touches the boundary (near == far occluder) is KEPT: ambiguity keeps.
-			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.9f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f),
+			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.0f, 0.1f, 0.0f, 0.5f, 0.0f, 1.0f),
 				"P3.1: a box whose near plane TOUCHES the occluder is kept (no false negative)");
-			// A box spanning both halves sees the 0.7 texel too, so it must be kept.
-			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.75f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f),
-				"P3.1: a box spanning a shallower region is never culled");
+			// A box spanning both halves sees the 0.2 texel too, so it must be kept.
+			Checks.Expect(!Maho::GPUDriven::Hzb::IsOccluded(Pyramid, 0.1f, 0.9f, 0.0f, 1.0f, 0.0f, 1.0f),
+				"P3.1: a box spanning a farther region is never culled");
 
 			// Level selection never overshoots: a tiny rectangle stays on level 0.
 			Checks.Expect(Maho::GPUDriven::Hzb::SelectLevel(Pyramid, 1.0f / 32.0f) == 0u,
@@ -3552,8 +3997,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				return Texture;
 			};
 
-			const Maho::FRHITextureHandle NearHzb = MakeDepthTexture(0);
-			const Maho::FRHITextureHandle FarHzb  = MakeDepthTexture(255);
+			// Reverse-Z: 255 (0xFF / 0xFFFF) is NEAR, 0 is the FAR background.
+			const Maho::FRHITextureHandle NearHzb = MakeDepthTexture(255);
+			const Maho::FRHITextureHandle FarHzb  = MakeDepthTexture(0);
 			Checks.Expect(NearHzb.IsValid() && FarHzb.IsValid(),
 				"P3.2: two 1x1 occluder pyramids uploaded (all-near / all-far)");
 
@@ -3617,8 +4063,8 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		// ---- P3.2b: the frame DEPTH converts into the HZB encoding the cull consumes ----
 		//
 		// The pyramid test above used a synthetic 1x1 occluder. The production path is: depth attachment ->
-		// RGBA8 (R = standard depth) -> HZB chain -> cull. This assertion pins the first hop: the converted
-		// image must be a real depth buffer, i.e. NOT uniform, background at 1.0 and geometry in front.
+		// RGBA8 (R = Reverse-Z depth) -> HZB chain -> cull. This assertion pins the first hop: the converted
+		// image must be a real depth buffer, i.e. NOT uniform, background at 0.0 (far) and geometry in front.
 		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
 		{
 			const Maho::FRHITextureHandle DepthTexture =
@@ -3633,15 +4079,15 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			{
 				std::size_t BackgroundPixels = 0;
 				std::size_t GeometryPixels   = 0;
-				std::uint8_t MinimumDepth    = 255u;
+				std::uint8_t MaximumDepth    = 0u;
 				for (std::size_t Index = 0; Index + 3u < DepthRgba8.size(); Index += 4u)
 				{
 					const auto DepthByte = static_cast<std::uint8_t>(
 						std::to_integer<int>(DepthRgba8[Index]));
-					MinimumDepth = (std::min)(MinimumDepth, DepthByte);
-					if (DepthByte == 255u)
+					MaximumDepth = (std::max)(MaximumDepth, DepthByte);
+					if (DepthByte == 0u)
 					{
-						++BackgroundPixels; // the cleared far plane (exactly 1.0)
+						++BackgroundPixels; // the cleared FAR plane (Reverse-Z: exactly 0.0)
 					}
 					else
 					{
@@ -3650,10 +4096,11 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				}
 				Checks.Expect(BackgroundPixels > 0u && GeometryPixels > 0u,
 					"P3.2b: the converted depth has BOTH a far background and drawn geometry");
-				// The 0.1..100 projection compresses a 6 m cube to ~0.98 (250/255), so the discriminator is
-				// "strictly less than the cleared far plane", not an absolute depth.
-				Checks.Expect(MinimumDepth < 255u,
-					"P3.2b: the nearest geometry sits strictly in front of the cleared far plane");
+				// The 0.1..100 Reverse-Z projection puts a 6 m cube close to the near end of the range, so
+				// the discriminator is "strictly above the cleared far plane", not an absolute depth.
+				Checks.Expect(MaximumDepth > 0u,
+					"P3.2b: the nearest geometry sits strictly in front of the cleared far plane "
+					"(Reverse-Z: geometry depth > 0)");
 			}
 		}
 
@@ -3824,7 +4271,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		// occluder covering only that centre then rejected the whole bound even though its silhouette was
 		// still on screen. An 8x1 occluder whose LEFT half is near and RIGHT half is far makes the
 		// difference observable: the bound's centre lands in the near half, its screen rectangle reaches
-		// into the far half, and only the conservative (8-corner AABB + max-of-5-samples) version keeps it.
+		// into the far half, and only the conservative (8-corner AABB + min-of-5-samples) version keeps it.
 		if (RHI.GetCapabilities().bMultiDrawIndirect && HzbProbe != nullptr)
 		{
 			const auto MakeStripOccluder = [&RHI](bool bFarRightHalf)
@@ -3842,9 +4289,10 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 				for (std::uint32_t Column = 0; Column < 8u; ++Column)
 				{
 					const bool bFar = bFarRightHalf && Column >= 4u;
-					// 16-bit fixed point: near == 0/0, far == 255/255 (the same encoding the cull decodes).
-					Bytes[Column * 4u + 0u] = bFar ? std::byte{ 0xFF } : std::byte{ 0 };
-					Bytes[Column * 4u + 1u] = bFar ? std::byte{ 0xFF } : std::byte{ 0 };
+					// Reverse-Z 16-bit fixed point: near == 0xFFFF, far == 0x0000 (the encoding the cull
+					// decodes: high byte in R, low byte in G).
+					Bytes[Column * 4u + 0u] = bFar ? std::byte{ 0 } : std::byte{ 0xFF };
+					Bytes[Column * 4u + 1u] = bFar ? std::byte{ 0 } : std::byte{ 0xFF };
 					Bytes[Column * 4u + 3u] = std::byte{ 0xFF };
 				}
 				if (Texture.IsValid())
@@ -3886,7 +4334,7 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			RunStripFrame(41u, HalfFarStrip);
 			Checks.Expect(StripSeen == 1u,
 				"P3.2e: a bound whose screen rectangle crosses into a FAR texel is KEPT (8-corner AABB + "
-				"max-of-5 samples, not one centre texel)");
+				"min-of-5 samples, not one centre texel)");
 
 			HzbProbe->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
 			if (AllNearStrip.IsValid())
@@ -3912,13 +4360,14 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		// "It culled something" cannot tell a correct multi-level pyramid from a shader that hard-codes
 		// `textureLod(..., 0.0)`, so this is a CONSTRUCTED counter-example where the two answers differ:
 		//
-		//   * an 8x8, 4-level pyramid (8x8 -> 4x4 -> 2x2 -> 1x1) whose mip 0 is uniformly NEAR except for
-		//     ONE far pixel at (2,5), with mips 1..3 built by the SAME conservative MAX rule `KHzbShader`
-		//     uses. The far pixel therefore reaches (1,2) at mip 1, (0,1) at mip 2 and the single mip-3
-		//     texel -- it is never "lost" by the reduction;
+		//   * an 8x8, 4-level pyramid (8x8 -> 4x4 -> 2x2 -> 1x1) whose mip 0 is uniformly NEAR (0xFFFF)
+		//     except for ONE far pixel (0x0000) at (2,5), with mips 1..3 built by the SAME conservative MIN
+		//     rule `KHzbShader` uses. The far pixel therefore reaches (1,2) at mip 1, (0,1) at mip 2 and the
+		//     single mip-3 texel -- it is never "lost" by the reduction;
 		//   * a bound covering the WHOLE screen (radius 5 at the origin, camera at z = +6, the view every
 		//     P3.x block above uses), whose projected rectangle clamps to [0,1]x[0,1] and whose near depth
-		//     is ~0.90: strictly behind 0xFFFF, strictly in front of 0x0000.
+		//     is ~0.10 (Reverse-Z: 1 m from a 0.1 m near plane): strictly above 0x0000, strictly below
+		//     0xFFFF.
 		//
 		// At mip 0 the four corners + the centre land on (0,0), (0,7), (7,0), (7,7) and (3|4, 3|4) -- all
 		// NEAR -- so a shader pinned to lod 0 CULLS the bound. The rectangle is 8x8 pixels, which selects
@@ -3955,10 +4404,10 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 					return Texture;
 				}
 
-				std::vector<std::uint16_t> Current(static_cast<std::size_t>(KHzbGrid) * KHzbGrid, 0u);
+				std::vector<std::uint16_t> Current(static_cast<std::size_t>(KHzbGrid) * KHzbGrid, 0xFFFFu);
 				if (bHideFarPixel)
 				{
-					Current[static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] = 0xFFFFu;
+					Current[static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] = 0x0000u;
 				}
 
 				bool bUploaded = true;
@@ -3981,17 +4430,17 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 
 					if (Level + 1u < KHzbMips)
 					{
-						// The conservative MAX reduction of `KHzbShader` / `Hzb::BuildPyramid`, including the
-						// clamp-to-edge rule for a partial last block (a missing child is IGNORED, never 1.0).
+						// The conservative MIN reduction of `KHzbShader` / `Hzb::BuildPyramid`, including the
+						// clamp-to-edge rule for a partial last block (a missing child is IGNORED, never 0).
 						const std::uint32_t NextWidth  = (std::max)(1u, KHzbGrid >> (Level + 1u));
 						const std::uint32_t NextHeight = (std::max)(1u, KHzbGrid >> (Level + 1u));
 						std::vector<std::uint16_t> Next(
-							static_cast<std::size_t>(NextWidth) * NextHeight, 0u);
+							static_cast<std::size_t>(NextWidth) * NextHeight, 0xFFFFu);
 						for (std::uint32_t Y = 0; Y < NextHeight; ++Y)
 						{
 							for (std::uint32_t X = 0; X < NextWidth; ++X)
 							{
-								std::uint16_t Maximum = 0u;
+								std::uint16_t Minimum = 0xFFFFu;
 								for (std::uint32_t OffsetY = 0; OffsetY < 2u; ++OffsetY)
 								{
 									for (std::uint32_t OffsetX = 0; OffsetX < 2u; ++OffsetX)
@@ -4002,11 +4451,11 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 										{
 											continue;
 										}
-										Maximum = (std::max)(Maximum,
+										Minimum = (std::min)(Minimum,
 											Current[static_cast<std::size_t>(ChildY) * Width + ChildX]);
 									}
 								}
-								Next[static_cast<std::size_t>(Y) * NextWidth + X] = Maximum;
+								Next[static_cast<std::size_t>(Y) * NextWidth + X] = Minimum;
 							}
 						}
 						Current = std::move(Next);
@@ -4035,20 +4484,20 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			if (bChainOk)
 			{
 				bChainOk = FarLevels[0].size() == 64u
-					&& FarLevels[0][static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] == 0xFFFFu
-					&& FarLevels[1].size() == 16u && FarLevels[1][2u * 4u + 1u] == 0xFFFFu
-					&& FarLevels[2].size() == 4u && FarLevels[2][1u * 2u + 0u] == 0xFFFFu
-					&& FarLevels[3].size() == 1u && FarLevels[3][0] == 0xFFFFu;
+					&& FarLevels[0][static_cast<std::size_t>(KFarPixelY) * KHzbGrid + KFarPixelX] == 0x0000u
+					&& FarLevels[1].size() == 16u && FarLevels[1][2u * 4u + 1u] == 0x0000u
+					&& FarLevels[2].size() == 4u && FarLevels[2][1u * 2u + 0u] == 0x0000u
+					&& FarLevels[3].size() == 1u && FarLevels[3][0] == 0x0000u;
 				for (const std::vector<std::uint16_t>& Level : NearLevels)
 				{
 					for (const std::uint16_t Value : Level)
 					{
-						bChainOk = bChainOk && Value == 0u;
+						bChainOk = bChainOk && Value == 0xFFFFu;
 					}
 				}
 			}
 			Checks.Expect(bChainOk,
-				"P3.2g: the MAX chain carries the far pixel to (1,2) / (0,1) / (0,0), and the control is "
+				"P3.2g: the MIN chain carries the far pixel to (1,2) / (0,1) / (0,0), and the control is "
 				"uniformly near");
 
 			// The bound that covers the whole screen: its corner samples clamp to [0,1]^2 and its near
@@ -4945,9 +5394,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 					{
 						const int High = std::to_integer<int>(DepthRgba8[Index + 0u]);
 						const int Low  = std::to_integer<int>(DepthRgba8[Index + 1u]);
-						if (High == 255 && Low == 255)
+						if (High == 0 && Low == 0)
 						{
-							++BackgroundPixels; // the cleared far plane (depth == 1.0)
+							++BackgroundPixels; // the cleared FAR plane (Reverse-Z: depth == 0.0)
 						}
 						else
 						{
@@ -4955,9 +5404,9 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 						}
 					}
 					Checks.Expect(BackgroundPixels > 0u,
-						"P3.4: the depth-only target was cleared to the far plane");
+						"P3.4: the depth-only target was cleared to the far plane (0.0)");
 					Checks.Expect(GeometryPixels > 100u,
-						"P3.4: the PositionOnly pass WROTE geometry depth (the image is not all 255)");
+						"P3.4: the PositionOnly pass WROTE geometry depth (the image is not all 0)");
 				}
 
 				// ── Restore the opaque view + scene, then release the multi-stream asset ─────────
@@ -5600,9 +6049,226 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 		(void)Render.DestroyRenderTarget("GPUDrivenTestDepth");
 	}
 
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// P3.7b: `GPUDriven` really gates its cull on a TLAS it built through the `SpatialAccel` plugin
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	//
+	// Three machine-checkable claims, in the order they matter:
+	//   1. the hierarchy is ACTIVE and RESIDENT (`bActive && NodeCount > 0`) -- not a silently disabled
+	//      switch;
+	//   2. a MOVED instance is a `RefitBvh` (RefitCount grows) that leaves the node count untouched --
+	//      an in-place update, never a rebuild;
+	//   3. the gate is EXACT: the visible count is identical with the hierarchy armed, disarmed and
+	//      re-armed, which is the only defensible definition of "the optimisation changed nothing".
+	if (Maho::GetSpatialAccel() != nullptr)
+	{
+		Checks.Expect(Driven->IsHierarchicalCullingEnabled(),
+			"P3.7: hierarchical TLAS culling is ON by default");
+
+		// The S2b targets were released above, and a view without targets records NOTHING -- so this block
+		// owns its own pair (and releases it again) instead of silently asserting against an empty frame.
+		Maho::FRHITextureDesc TlasColorDesc{};
+		TlasColorDesc.Width     = 128;
+		TlasColorDesc.Height    = 128;
+		TlasColorDesc.MipLevels = 1;
+		TlasColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		TlasColorDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+			| Maho::ERHITextureUsage::TransferSrc;
+		TlasColorDesc.DebugName = "P3.7.Color";
+		Maho::FRHITextureDesc TlasDepthDesc{};
+		TlasDepthDesc.Width     = 128;
+		TlasDepthDesc.Height    = 128;
+		TlasDepthDesc.MipLevels = 1;
+		TlasDepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+		TlasDepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment
+			| Maho::ERHITextureUsage::Sampled;
+		TlasDepthDesc.DebugName = "P3.7.Depth";
+		const bool bTlasTargets = Render.CreateOrResizeRenderTarget("P3.7.Color", TlasColorDesc)
+			&& Render.CreateOrResizeRenderTarget("P3.7.Depth", TlasDepthDesc);
+		Checks.Expect(bTlasTargets, "P3.7: the TLAS block's colour / depth targets were created");
+
+		// A camera at z = +6 looking at the origin, exactly like the S2b block.
+		Maho::FGPUDrivenViewDesc TlasView{};
+		{
+			const Maho::FVec3 Eye{ 0.0f, 0.0f, 6.0f };
+			TlasView.ViewProj   = Maho::FMat4::Perspective(1.0471976f, 1.0f, 0.1f, 100.0f)
+				* Maho::FMat4::LookAt(Eye, Maho::FVec3{ 0.0f, 0.0f, 0.0f },
+					Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+			TlasView.CameraPos  = Eye;
+			TlasView.ColorTargetName = "P3.7.Color";
+			TlasView.DepthTargetName = "P3.7.Depth";
+			ExtractFrustumPlanes(TlasView.ViewProj, TlasView.FrustumPlanes);
+		}
+		Driven->SetView(TlasView);
+
+		std::vector<Maho::FGPUDrivenInstanceDesc> HierarchyScene(48);
+		for (std::uint32_t Index = 0; Index < HierarchyScene.size(); ++Index)
+		{
+			const std::uint32_t X = Index % 8u;
+			const std::uint32_t Y = Index / 8u;
+			HierarchyScene[Index].MeshId       = MeshA;
+			HierarchyScene[Index].BoundsCenter = Maho::FVec3{
+				(static_cast<float>(X) - 3.5f) * 1.2f, (static_cast<float>(Y) - 2.5f) * 1.2f, -8.0f };
+			HierarchyScene[Index].BoundsRadius = 0.5f;
+			HierarchyScene[Index].Bucket       = Index % 4u;
+		}
+		Driven->SetInstances(HierarchyScene);
+
+		// The HZB chain is what makes the visible count frame-history dependent (a pyramid built from the
+		// PREVIOUS frame defers instances for the next one). An EMPTY explicit occluder disarms the chain
+		// while keeping the layout bound, so the counts below are a pure function of the scene -- which is
+		// the only way "armed == disarmed" is a meaningful assertion.
+		Maho::IGPUDrivenHzbProbe* HzbSwitch = Maho::GetGPUDrivenHzbProbe();
+		Checks.Expect(HzbSwitch != nullptr, "P3.7: the HZB probe resolved (the chain switch lives there)");
+		// A 1x1 ALL-FAR pyramid (Reverse-Z: `0` is the farthest value) armed as an EXPLICIT occluder does
+		// two things at once: it makes the occlusion test trivially "not occluded", and -- because an
+		// explicit occluder means "Phase 1 only" -- it stops the frame-internal chain from deferring
+		// instances to the next frame. The visible count therefore becomes a pure function of the scene,
+		// which is the only way "armed == disarmed" is a meaningful assertion.
+		Maho::FRHITextureHandle FarOccluder;
+		{
+			Maho::FRHITextureDesc FarDesc{};
+			FarDesc.Width     = 1;
+			FarDesc.Height    = 1;
+			FarDesc.MipLevels = 1;
+			FarDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+			FarDesc.Usage     = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::Sampled
+				| Maho::ERHITextureUsage::TransferDst;
+			FarDesc.DebugName = "P3.7.FarOccluder";
+			FarOccluder = RHI.CreateTexture(FarDesc);
+			if (FarOccluder.IsValid())
+			{
+				const std::byte FarPixel[4] = { std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0xFF } };
+				(void)RHI.UploadTexture(FarOccluder, std::span<const std::byte>(FarPixel, 4));
+			}
+			Checks.Expect(FarOccluder.IsValid(), "P3.7: the 1x1 all-far explicit occluder was created");
+			if (HzbSwitch != nullptr && FarOccluder.IsValid())
+			{
+				HzbSwitch->SetOcclusionSource(FarOccluder, true);
+			}
+		}
+
+		const std::uint64_t TlasBaseFrame = Tasks.Frame();
+		std::uint64_t       TlasFrame     = 0u;
+		const auto          RunTlasFrame  = [&]()
+		{
+			const Maho::FFrameAdvance Adv = Tasks.Advance(TlasBaseFrame + (++TlasFrame));
+			Render.BuildFrame(Tasks, Adv);
+			Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			RHI.WaitIdle();
+		};
+
+		RunTlasFrame();
+		RunTlasFrame();
+		const Maho::FGPUDrivenBvhStats Built = Driven->GetLastFrameBvhStats();
+		std::printf("[P3.7] tlas: active=%d nodes=%u prims=%u rebuild=%u refit=%u instances=%zu stats=%u\n",
+			Built.bActive ? 1 : 0, Built.NodeCount, Built.PrimCount, Built.RebuildCount, Built.RefitCount,
+			Driven->GetInstanceCount(), Driven->GetLastFrameStats().Instances);
+		Checks.Expect(Built.bActive && Built.NodeCount > 0u,
+			"P3.7: HARD: the GPUDriven TLAS is ACTIVE and resident (NodeCount > 0)");
+		Checks.Expect(Built.PrimCount == HierarchyScene.size() && Built.RebuildCount > 0u,
+			"P3.7: the TLAS addresses every published instance and reports the rebuild");
+
+		// ── a MOVED instance is a REFIT: same topology, same node count, RefitCount up ────────────
+		const std::uint32_t TlasNodesBefore   = Built.NodeCount;
+		const std::uint32_t TlasRebuildsBefore = Built.RebuildCount;
+		Maho::FGPUDrivenInstanceUpdate Move;
+		Move.Index                 = 0u;
+		Move.Instance              = HierarchyScene[0];
+		Move.Instance.BoundsCenter = Maho::FVec3{ -40.0f, 0.0f, -8.0f };
+		Driven->UpdateInstances(std::span<const Maho::FGPUDrivenInstanceUpdate>(&Move, 1));
+		const Maho::FGPUDrivenBvhStats Refitted = Driven->GetLastFrameBvhStats();
+		Checks.Expect(Refitted.RefitCount > Built.RefitCount,
+			"P3.7: UpdateInstances ran `RefitBvh` (RefitCount grew)");
+		Checks.Expect(Refitted.NodeCount == TlasNodesBefore && Refitted.RebuildCount == TlasRebuildsBefore,
+			"P3.7: HARD: a refit never changes the node count and never rebuilds the tree");
+
+		// ── EXACTNESS: the gate may not change ONE visible instance ───────────────────────────────
+		//
+		// The comparison is only MEANINGFUL where the cull's counters are cleared every frame and drive a
+		// real `DrawIndexedIndirectCount` (Desktop / HighEnd). On the Mobile tier `IRHICommandList::
+		// FillBuffer` is a documented NO-OP, so those counters ACCUMULATE across frames and a readback is
+		// not a per-frame visible count at all -- asserting on it there would be asserting on a counter the
+		// tier cannot clear. The gate's own exactness is still pinned on that tier by `bActive` (the pass
+		// really records) and, on every tier, by the GPU frustum set above.
+		// Every configuration runs TWO frames before it is sampled: the resident scene is PER RING SLOT, so
+		// the frame right after a scene change is still catching the older slot up. Two frames is the
+		// engine's own "settled" contract (the P4.1 benchmark warms up the same way).
+		RunTlasFrame();
+		RunTlasFrame();
+		std::uint32_t VisibleArmed = 0u;
+		const bool    bArmedRead  = Driven->GetGpuVisibleCount(0u, VisibleArmed);
+		Driven->SetHierarchicalCullingEnabled(false);
+		Checks.Expect(!Driven->IsHierarchicalCullingEnabled(), "P3.7: the switch round-trips to OFF");
+		RunTlasFrame();
+		RunTlasFrame();
+		std::uint32_t VisibleFlat = 0u;
+		const bool    bFlatRead  = Driven->GetGpuVisibleCount(0u, VisibleFlat);
+		Checks.Expect(!Driven->GetLastFrameBvhStats().bActive,
+			"P3.7: while disarmed the stats report INACTIVE (the flat path is really taken)");
+		Driven->SetHierarchicalCullingEnabled(true);
+		RunTlasFrame();
+		RunTlasFrame();
+		std::uint32_t VisibleAgain = 0u;
+		const bool    bAgainRead   = Driven->GetGpuVisibleCount(0u, VisibleAgain);
+		Checks.Expect(bArmedRead && bFlatRead && bAgainRead && VisibleArmed > 0u,
+			"P3.7: the three diagnostic readbacks all succeeded");
+		std::printf("[P3.7] exactness: armed=%u flat=%u rearmed=%u\n", VisibleArmed, VisibleFlat,
+			VisibleAgain);
+		if (RHI.GetCapabilities().bMultiDrawIndirect)
+		{
+			// A CPU ORACLE for the same scene and the same six planes: the tree the plugin built from the
+			// exact bounds `GPUDriven` published, queried with the view's own frustum. That is what makes
+			// "the gate changed nothing" a statement about INSTANCES and not just about a counter.
+			std::vector<Maho::FSpatialAabb> OracleBounds(HierarchyScene.size());
+			for (std::size_t Index = 0; Index < HierarchyScene.size(); ++Index)
+			{
+				const Maho::FVec3 Center = (Index == 0u)
+					? Maho::FVec3{ -40.0f, 0.0f, -8.0f } // the row `UpdateInstances` moved
+					: HierarchyScene[Index].BoundsCenter;
+				const float Radius = HierarchyScene[Index].BoundsRadius;
+				OracleBounds[Index] = Maho::FSpatialAabb{
+					Maho::FVec3{ Center.X - Radius, Center.Y - Radius, Center.Z - Radius },
+					Maho::FVec3{ Center.X + Radius, Center.Y + Radius, Center.Z + Radius } };
+			}
+			Maho::FSpatialBvh OracleTree;
+			std::vector<std::uint32_t> OracleVisible;
+			(void)Maho::GetSpatialAccel()->BuildDynamicLBVH(OracleBounds, OracleTree);
+			(void)Maho::GetSpatialAccel()->QueryFrustum(OracleTree,
+				std::span<const Maho::FVec4>(TlasView.FrustumPlanes, Maho::KSpatialFrustumPlaneCount),
+				OracleVisible, nullptr);
+			std::printf("[P3.7] cpuFrustum=%zu\n", OracleVisible.size());
+			Checks.Expect(VisibleArmed == OracleVisible.size(),
+				"P3.7: HARD: the GATED cull's count equals the CPU oracle's frustum set (the hierarchy "
+				"changed no instance)");
+			Checks.Expect(VisibleFlat == OracleVisible.size(),
+				"P3.7: the FLAT cull's count equals the same CPU oracle (the two paths agree)");
+			Checks.Expect(VisibleFlat == VisibleArmed && VisibleAgain == VisibleArmed,
+				"P3.7: HARD: the TLAS gate is EXACT -- the visible count is identical with the hierarchy "
+				"armed, disarmed and re-armed");
+		}
+		else
+		{
+			Checks.Expect(Driven->GetLastFrameBvhStats().bActive,
+				"P3.7: on the non-indirect tier the traversal still records every frame (its counters are "
+				"not cleared there, so the exact count comparison runs where an MDI draw consumes them)");
+		}
+
+		// Restore the automatic occlusion chain and release this block's own GPU objects.
+		if (HzbSwitch != nullptr)
+		{
+			HzbSwitch->SetOcclusionSource(Maho::FRHITextureHandle{}, false);
+		}
+		if (FarOccluder.IsValid())
+		{
+			RHI.DestroyTexture(FarOccluder);
+		}
+		(void)Render.DestroyRenderTarget("P3.7.Color");
+		(void)Render.DestroyRenderTarget("P3.7.Depth");
+	}
+
 	Driven->ClearMeshes();
-	Checks.Expect(Driven->GetMeshRangeCount() == 0u, "S2a: ClearMeshes drops every range");
-	Driven->Shutdown();
+	Checks.Expect(Driven->GetMeshRangeCount() == 0u, "S2a: ClearMeshes drops every range");	Driven->Shutdown();
 	Checks.Expect(!Driven->IsInitialized(), "S2a: Shutdown releases the pool and the instance buffers");
 }
 
@@ -6354,6 +7020,333 @@ void main()
 		}
 	}
 
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1B) SPATIAL ACCELERATION: the GPU walks the SAME 64 B BVH the CPU built, and `GPUDriven` gates its
+	//     cull on a TLAS it owns. Everything below is graded against the plugin's own CPU query, so a GPU
+	//     traversal that "looks plausible" still has to answer exactly what the CPU answers.
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		Maho::ISpatialAccelService* Spatial = Maho::GetSpatialAccel();
+		Checks.Expect(Spatial != nullptr,
+			"P3.7: ISpatialAccelService resolved anonymously (SpatialAccel.dll, zero .lib)");
+
+		if (Spatial != nullptr)
+		{
+			// ── (a) a 24-primitive LBVH: real geometry, one primitive per leaf ──────────────────
+			constexpr std::uint32_t KProbePrimitives = 24u;
+			constexpr std::uint32_t KProbeRays       = 16u;
+			constexpr std::uint32_t KProbeOutBase    = 64u;
+			constexpr std::uint32_t KProbeOutWords    = 128u;
+
+			std::vector<Maho::FSpatialAabb> ProbeBounds(KProbePrimitives);
+			for (std::uint32_t Index = 0; Index < KProbePrimitives; ++Index)
+			{
+				const std::uint32_t X = Index % 4u;
+				const std::uint32_t Y = (Index / 4u) % 3u;
+				const std::uint32_t Z = Index / 12u;
+				const Maho::FVec3   Center{ (static_cast<float>(X) - 1.5f) * 5.0f,
+					(static_cast<float>(Y) - 1.0f) * 5.0f, (static_cast<float>(Z) - 0.5f) * 5.0f };
+				ProbeBounds[Index] = Maho::FSpatialAabb{
+					Maho::FVec3{ Center.X - 1.0f, Center.Y - 1.0f, Center.Z - 1.0f },
+					Maho::FVec3{ Center.X + 1.0f, Center.Y + 1.0f, Center.Z + 1.0f } };
+			}
+
+			Maho::FSpatialBvh ProbeTree;
+			Checks.Expect(Spatial->BuildDynamicLBVH(ProbeBounds, ProbeTree) && ProbeTree.GetNodeCount() > 0u,
+				"P3.7: the CPU built a 24-primitive Morton LBVH for the GPU probe");
+
+			// 16 deterministic rays: straight down -Z through each column of the grid.
+			std::array<Maho::FSpatialRay, KProbeRays> ProbeRays{};
+			for (std::uint32_t Index = 0; Index < KProbeRays; ++Index)
+			{
+				const std::uint32_t Column = Index % 4u;
+				const std::uint32_t Row    = Index / 4u;
+				ProbeRays[Index].Origin    = Maho::FVec3{ (static_cast<float>(Column) - 1.5f) * 5.0f,
+					(static_cast<float>(Row) - 1.0f) * 5.0f, 40.0f };
+				ProbeRays[Index].Direction = Maho::FVec3{ 0.0f, 0.0f, -1.0f };
+				ProbeRays[Index].TMin      = 0.0f;
+				ProbeRays[Index].TMax      = 100.0f;
+			}
+
+			// A six-plane box frustum (`|x|, |y|, |z| <= 6`): a strict subset of the 24 boxes, so the
+			// traversal really has to reject subtrees.
+			std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount> ProbePlanes{};
+			ProbePlanes[0] = Maho::FVec4{ 1.0f, 0.0f, 0.0f, 6.0f };
+			ProbePlanes[1] = Maho::FVec4{ -1.0f, 0.0f, 0.0f, 6.0f };
+			ProbePlanes[2] = Maho::FVec4{ 0.0f, 1.0f, 0.0f, 6.0f };
+			ProbePlanes[3] = Maho::FVec4{ 0.0f, -1.0f, 0.0f, 6.0f };
+			ProbePlanes[4] = Maho::FVec4{ 0.0f, 0.0f, 1.0f, 6.0f };
+			ProbePlanes[5] = Maho::FVec4{ 0.0f, 0.0f, -1.0f, 6.0f };
+
+			// The CPU ORACLE: the plugin's own exact queries on the same tree.
+			std::array<Maho::FSpatialHit, KProbeRays> OracleHits{};
+			for (std::uint32_t Index = 0; Index < KProbeRays; ++Index)
+			{
+				(void)Spatial->QueryRay(ProbeTree, ProbeRays[Index], OracleHits[Index]);
+			}
+			std::vector<std::uint32_t> OracleFrustum;
+			Maho::FSpatialQueryStats   OracleStats;
+			(void)Spatial->QueryFrustum(ProbeTree,
+				std::span<const Maho::FVec4>(ProbePlanes.data(), ProbePlanes.size()), OracleFrustum,
+				&OracleStats);
+			Checks.Expect(!OracleFrustum.empty() && OracleFrustum.size() < KProbePrimitives
+					&& OracleStats.CulledSubtrees > 0u,
+				"P3.7: the CPU frustum oracle is a strict subset and it really pruned subtrees");
+
+			// ── (b) the GPU probe: the SAME `KSpatialBvhGlsl` snippet a project would include ──
+			const std::string ProbeGlsl = std::string("#version 450\n") + std::string(Maho::KSpatialBvhGlsl)
+				+ R"GLSL(
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform ProbeView
+{
+  vec4 uRays[32];   // per ray: [2i] = origin.xyz + TMax, [2i+1] = direction.xyz
+  vec4 uPlanes[6];
+  vec4 uParams;     // x = ray count, y = 0 (unused)
+} uView;
+
+// Disjoint from the ray results: the two dispatches never share a word, so no barrier is needed.
+layout(set = 0, binding = 14) writeonly buffer ProbeOut { uint uOut[]; };
+
+layout(push_constant) uniform ProbePush { uvec4 uParams; } uPush;
+
+void main()
+{
+  if (uPush.uParams.x == 0u)
+  {
+    // ── mode 0: one exact nearest-hit ray query per lane ────────────────────────────────────────
+    const uint Ray = gl_GlobalInvocationID.x;
+    if (Ray >= uint(uView.uParams.x) || Ray >= 16u)
+    {
+      return;
+    }
+    const vec3 Origin = uView.uRays[Ray * 2u].xyz;
+    const vec3 Direct = uView.uRays[Ray * 2u + 1u].xyz;
+    uint  Primitive = 0u;
+    float Distance  = 0.0f;
+    const bool bHit = SpatialBvhRayQuery(Origin, Direct, 0.0, uView.uRays[Ray * 2u].w,
+                                         Primitive, Distance);
+    // Word 0 = the ray count, then three words per ray (primitive, distance bit pattern, hit flag).
+    uOut[1u + Ray * 3u + 0u] = bHit ? Primitive : 0xFFFFFFFFu;
+    uOut[1u + Ray * 3u + 1u] = floatBitsToUint(bHit ? Distance : 0.0);
+    uOut[1u + Ray * 3u + 2u] = bHit ? 1u : 0u;
+    if (Ray == 0u)
+    {
+      uOut[0] = uint(uView.uParams.x);
+    }
+    return;
+  }
+
+  // ── mode 1: ONE lane walks the whole tree and collects every visible primitive ───────────────
+  if (gl_GlobalInvocationID.x != 0u)
+  {
+    return;
+  }
+  SpatialBvhTraversal Stack;
+  SpatialBvhTraversalBegin(Stack);
+  SpatialBvhPushNode(Stack, 0u);
+
+  const uint OutBase = 64u;
+  uint Count = 0u;
+  uint NodeIndex = 0u;
+  while (SpatialBvhPopNode(Stack, NodeIndex))
+  {
+    const SpatialBvhNode Node = uBvhNodes[NodeIndex];
+    for (int Side = 0; Side < 2; ++Side)
+    {
+      const vec3 BoxMin = (Side == 0) ? Node.LeftMin_LeftChild.xyz : Node.RightMin_Counts.xyz;
+      const vec3 BoxMax = (Side == 0) ? Node.LeftMax_RightChild.xyz : Node.RightMax_MissLink.xyz;
+      const uint First  = (Side == 0) ? SpatialBvhLeftChild(Node) : SpatialBvhRightChild(Node);
+      const uint LeafCount = (Side == 0) ? SpatialBvhLeftLeafCount(Node) : SpatialBvhRightLeafCount(Node);
+      if (LeafCount == 0u)
+      {
+        if (SpatialBvhAabbInsideFrustum(BoxMin, BoxMax, uView.uPlanes))
+        {
+          SpatialBvhPushNode(Stack, First);
+        }
+        continue;
+      }
+      if (!SpatialBvhAabbInsideFrustum(BoxMin, BoxMax, uView.uPlanes))
+      {
+        continue;
+      }
+      for (uint Slot = 0u; Slot < LeafCount; ++Slot)
+      {
+        uOut[OutBase + 1u + Count] = uBvhPrims[First + Slot];
+        Count += 1u;
+      }
+    }
+  }
+  uOut[OutBase] = Count;
+}
+)GLSL";
+
+			std::vector<std::uint32_t> BvhProbeSpirv;
+			const bool bProbeCompiled =
+				Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute, BvhProbeSpirv);
+			Checks.Expect(bProbeCompiled && !BvhProbeSpirv.empty(),
+				"P3.7: the ray + frustum kernel compiled from `KSpatialBvhGlsl` to SPIR-V");
+
+			Maho::FRHIComputePipelineDesc ProbeDesc{};
+			ProbeDesc.ComputeSpirv             = BvhProbeSpirv;
+			ProbeDesc.PushConstantBytes        = 16u; // uvec4 mode
+			ProbeDesc.UniformBindingCount      = 1;  // binding 0 = ProbeView
+			ProbeDesc.StorageBufferBindingCount = 3; // binding 12/13 = nodes/prims, 14 = the results
+			ProbeDesc.DebugName                = "P3.7.BvhProbe";
+			const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+			Checks.Expect(ProbePipeline.IsValid(),
+				"P3.7: the GPU BVH probe pipeline was created");
+
+			// The tree on the device: `UploadBvhToGpu` owns the create / reuse / ledger bookkeeping.
+			Maho::FRHIBufferHandle ProbeNodes;
+			Maho::FRHIBufferHandle ProbePrims;
+			Checks.Expect(Spatial->UploadBvhToGpu(RHI, ProbeTree, ProbeNodes, ProbePrims),
+				"P3.7: the 64 B nodes and the primitive permutation were uploaded (GetSpatialAccel + IRHI, "
+				"zero .lib)");
+
+			Maho::FRHIBufferDesc ProbeViewDesc{};
+			ProbeViewDesc.SizeBytes = 1024u;
+			ProbeViewDesc.Usage     = Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst;
+			ProbeViewDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+			ProbeViewDesc.DebugName = "P3.7.ProbeView";
+			const Maho::FRHIBufferHandle ProbeView = RHI.CreateBuffer(ProbeViewDesc);
+
+			Maho::FRHIBufferDesc ProbeOutDesc{};
+			ProbeOutDesc.SizeBytes = KProbeOutWords * sizeof(std::uint32_t);
+			ProbeOutDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+				| Maho::ERHIBufferUsage::TransferSrc;
+			ProbeOutDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+			ProbeOutDesc.DebugName = "P3.7.ProbeOut";
+			const Maho::FRHIBufferHandle ProbeOut = RHI.CreateBuffer(ProbeOutDesc);
+
+			if (ProbeView.IsValid() && ProbeOut.IsValid() && ProbeNodes.IsValid() && ProbePrims.IsValid()
+				&& ProbePipeline.IsValid())
+			{
+				// The view block: 16 rays + the six planes (std140: two vec4 per ray, one per plane).
+				std::vector<float> ViewWords(1024u / sizeof(float), 0.0f);
+				for (std::uint32_t Index = 0; Index < KProbeRays; ++Index)
+				{
+					ViewWords[Index * 8u + 0u] = ProbeRays[Index].Origin.X;
+					ViewWords[Index * 8u + 1u] = ProbeRays[Index].Origin.Y;
+					ViewWords[Index * 8u + 2u] = ProbeRays[Index].Origin.Z;
+					ViewWords[Index * 8u + 3u] = ProbeRays[Index].TMax;
+					ViewWords[Index * 8u + 4u] = ProbeRays[Index].Direction.X;
+					ViewWords[Index * 8u + 5u] = ProbeRays[Index].Direction.Y;
+					ViewWords[Index * 8u + 6u] = ProbeRays[Index].Direction.Z;
+					ViewWords[Index * 8u + 7u] = 0.0f;
+				}
+				for (std::uint32_t Plane = 0; Plane < Maho::KSpatialFrustumPlaneCount; ++Plane)
+				{
+					ViewWords[128u + Plane * 4u + 0u] = ProbePlanes[Plane].X;
+					ViewWords[128u + Plane * 4u + 1u] = ProbePlanes[Plane].Y;
+					ViewWords[128u + Plane * 4u + 2u] = ProbePlanes[Plane].Z;
+					ViewWords[128u + Plane * 4u + 3u] = ProbePlanes[Plane].W;
+				}
+				ViewWords[152u + 0u] = static_cast<float>(KProbeRays);
+				(void)RHI.UploadBuffer(ProbeView,
+					std::as_bytes(std::span<const float>(ViewWords.data(), ViewWords.size())));
+
+				const std::uint64_t ProbeReadbacksBefore = RHI.GetReadbackCount();
+				RHI.BeginFrameSlot(0);
+				Maho::IRHICommandList* ProbeList = RHI.AcquireCommandList(0, 0);
+				bool bProbeSubmitted = false;
+				if (ProbeList != nullptr)
+				{
+					ProbeList->Begin();
+					ProbeList->BindComputePipeline(ProbePipeline);
+					ProbeList->BindUniformBuffer(0, ProbeView);
+					ProbeList->BindStorageBuffer(0, ProbeNodes);
+					ProbeList->BindStorageBuffer(1, ProbePrims);
+					ProbeList->BindStorageBuffer(2, ProbeOut);
+
+					std::uint32_t RayMode[4] = { 0u, 0u, 0u, 0u };
+					ProbeList->PushComputeConstants(ProbePipeline, 0, 16u, RayMode);
+					ProbeList->Dispatch(1, 1, 1);
+
+					std::uint32_t FrustumMode[4] = { 1u, 0u, 0u, 0u };
+					ProbeList->PushComputeConstants(ProbePipeline, 0, 16u, FrustumMode);
+					ProbeList->Dispatch(1, 1, 1);
+					ProbeList->End();
+
+					const Maho::FRHICommandListHandle ProbeHandles[1] = { ProbeList->GetHandle() };
+					bProbeSubmitted = RHI.SubmitFrameAndPresent(0,
+						std::span<const Maho::FRHICommandListHandle>(ProbeHandles, 1),
+						Maho::FRHITextureHandle{});
+				}
+				RHI.WaitIdle();
+				Checks.Expect(bProbeSubmitted && RHI.GetReadbackCount() == ProbeReadbacksBefore,
+					"P3.7: the GPU BVH probe submission was accepted (no engine readback inside it)");
+
+				std::vector<std::uint32_t> ProbeResult(KProbeOutWords, 0u);
+				const bool bProbeRead = RHI.ReadbackBuffer(ProbeOut,
+					std::as_writable_bytes(std::span<std::uint32_t>(ProbeResult)));
+				Checks.Expect(bProbeRead && ProbeResult[0] == KProbeRays,
+					"P3.7: the GPU probe's result buffer was read back (16 rays answered)");
+
+				// ── the ray answers must equal the CPU oracle EXACTLY (primitive id) ────────────────
+				std::uint32_t RayMismatches = 0;
+				for (std::uint32_t Index = 0; Index < KProbeRays; ++Index)
+				{
+					const std::uint32_t GpuPrim = ProbeResult[1u + Index * 3u + 0u];
+					const std::uint32_t GpuHit  = ProbeResult[1u + Index * 3u + 2u];
+					const float GpuT = std::bit_cast<float>(ProbeResult[1u + Index * 3u + 1u]);
+					const Maho::FSpatialHit& Cpu = OracleHits[Index];
+					if ((GpuHit != 0u) != Cpu.bHit)
+					{
+						++RayMismatches;
+						continue;
+					}
+					if (!Cpu.bHit)
+					{
+						continue;
+					}
+					const float Tolerance = 1.0e-3f * (std::max)(1.0f, std::fabs(Cpu.Distance));
+					if (GpuPrim != Cpu.PrimitiveId || std::fabs(GpuT - Cpu.Distance) > Tolerance)
+					{
+						++RayMismatches;
+					}
+				}
+				Checks.Expect(RayMismatches == 0,
+					"P3.7: HARD: all 16 GPU ray queries answer exactly what the CPU oracle answers");
+
+				// ── the frustum answers must be the same SET the CPU oracle produced ───────────────
+				const std::uint32_t GpuCount = ProbeResult[KProbeOutBase];
+				std::vector<std::uint32_t> GpuFrustum;
+				GpuFrustum.reserve(GpuCount);
+				for (std::uint32_t Index = 0; Index < GpuCount && KProbeOutBase + 1u + Index < KProbeOutWords;
+					++Index)
+				{
+					GpuFrustum.push_back(ProbeResult[KProbeOutBase + 1u + Index]);
+				}
+				std::sort(GpuFrustum.begin(), GpuFrustum.end());
+				std::printf("[P3.7] gpuFrustum=%zu cpuFrustum=%zu nodes=%u culled=%u\n", GpuFrustum.size(),
+					OracleFrustum.size(), ProbeTree.GetNodeCount(), OracleStats.CulledSubtrees);
+				Checks.Expect(GpuFrustum == OracleFrustum,
+					"P3.7: HARD: the GPU frustum collect is the SAME primitive set the CPU oracle returns");
+			}
+
+			// Release the probe's device objects BEFORE the plugin does its own teardown.
+			if (ProbeOut.IsValid())
+			{
+				RHI.DestroyBuffer(ProbeOut);
+			}
+			if (ProbeView.IsValid())
+			{
+				RHI.DestroyBuffer(ProbeView);
+			}
+			if (ProbePipeline.IsValid())
+			{
+				RHI.DestroyComputePipeline(ProbePipeline);
+			}
+			Spatial->DestroyGpuBvh(RHI, ProbeNodes, ProbePrims);
+			Checks.Expect(!ProbeNodes.IsValid() && !ProbePrims.IsValid(),
+				"P3.7: DestroyGpuBvh released both mirrors (zero leaked device buffers)");
+		}
+
+		// ── (c) `GPUDriven` really gates its cull on the TLAS it built ──────────────────────────
+		//     (this half runs inside `RunGPUDrivenPoolTest`, where the service is INITIALIZED)
+	}
+
 	// ── 8) Teardown: feature, pool, archive ─────────────────────────────────────────────────────
 	Probe.bEnabled = false;
 	Checks.Expect(Render.UnregisterFeature(&Probe), "P3.6a: the probe feature unregistered");
@@ -6399,7 +7392,7 @@ int main(int Argc, char** Argv)
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
-		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture" };
+		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -6644,6 +7637,13 @@ int main(int Argc, char** Argv)
 		// loop below.
 		RunStep0PrimitivesTest(*RHI, *Render, Checks);
 
+		// ── S0 (Batch 1A): the RHI's native Texture3D / TextureCube dimensions ───────────────
+		//
+		// Runs right after Step 0 on BOTH tiers: a 4x4x4 non-blocking sub-block upload into an 8x8x8
+		// volume sampled through `sampler3D`, an `image3D` storage write + re-sample loop, and six
+		// `BaseArrayLayer` cube-face uploads sampled through `samplerCube` from all six axis directions.
+		RunTexture3DAndCubeTest(*RHI, *Render, Checks);
+
 		RunPCGMaterialBakeCheck(*RHI, *Render, *Tasks, *Clock, BakeResolution, bDumpMaterials, Checks);
 
 		// ── GPU-Driven Step 1: RHI indirect / FillBuffer / Set 1 bindless + RDG buffer tracking ──
@@ -6815,7 +7815,8 @@ int main(int Argc, char** Argv)
 				DepthAttachment.Texture    = SceneDepth;
 				DepthAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
 				DepthAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
-				DepthAttachment.ClearDepth = 1.0f;
+				// Reverse-Z: 0.0 is the far plane.
+				DepthAttachment.ClearDepth = 0.0f;
 
 				Maho::FRHIRenderingInfo RenderingInfo{};
 				RenderingInfo.RenderArea = Maho::FRHIExtent2D{ SceneWidth, SceneHeight };

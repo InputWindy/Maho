@@ -9,6 +9,9 @@
 /// the compiler checks a GLSL layout, so those assertions are the only guard against a silent misalignment.
 #pragma once
 
+#include <SpatialAccel/ISpatialAccel.h>
+
+#include <string>
 #include <string_view>
 
 namespace Maho::GPUDriven::Detail
@@ -76,7 +79,7 @@ void main()
 /// @brief Depth -> RGBA8 conversion (the bridge from a depth attachment to the HZB input).
 ///
 /// The HZB chain and its readback both work on RGBA8 (`ReadbackTexture` accepts nothing else), while the
-/// depth attachment is `D32_SFloat`. This pass samples the depth buffer and writes the standard-depth value
+/// depth attachment is `D32_SFloat`. This pass samples the depth buffer and writes the Reverse-Z depth value
 /// into R, so the pyramid built from it is byte-comparable and the occlusion test reads the SAME encoding.
 inline constexpr std::string_view KDepthToColorShader = R"GLSL(#version 450
 
@@ -223,13 +226,13 @@ bool PassesClusterLodCut(Instance Inst, MeshRange Range)
 // narrow occluder at its centre while its silhouette pokes out on both sides, and a single-texel answer then
 // culls something that is visibly on screen. This walks the bound's 8-corner AABB in CLIP space, keeps the
 // union of the projected corners (a rectangle that CONTAINS the whole bound for any camera pose), samples the
-// pyramid at its four corners plus the centre, and compares the bound's NEAR depth against the MAXIMUM of the
-// five occluders. Taking the maximum is the only conservative reduction for a standard (larger == farther)
-// depth encoding: `NearZ > max(occluders)` is the exact statement "every texel this bound covers is in front".
+// pyramid at its four corners plus the centre, and compares the bound's NEAR depth against the MINIMUM of the
+// five occluders. The engine is Reverse-Z (near == 1, far == 0), so the MINIMUM is the FARTHEST occluder and
+// `NearZ < min(occluders)` is exactly "every texel this bound covers has an occluder in front of it".
 //
 // The five fetches happen at the mip level whose texel is as large as half the rectangle (see the level
 // selection below), which is what makes those five points cover the WHOLE rectangle instead of five isolated
-// texels: a full-screen bound reads a coarse, conservatively MAX-reduced level, so a single far pixel buried
+// texels: a full-screen bound reads a coarse, conservatively MIN-reduced level, so a single far pixel buried
 // anywhere under it survives the reduction and keeps the bound visible.
 //
 // A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
@@ -280,14 +283,16 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   Samples[3] = Hi;
   Samples[4] = (Lo + Hi) * 0.5;
 
-  uint MaxOccluder = 0u;
+  uint MinOccluder = 65535u;
   for (int Index = 0; Index < 5; ++Index)
   {
     const vec4 Texel = textureLod(Pyramid, Samples[Index], MipLevel);
-    MaxOccluder = max(MaxOccluder,
+    MinOccluder = min(MinOccluder,
       uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
   }
-  return Near16 > MaxOccluder;
+  // Reverse-Z: a smaller depth is FARTHER, so the MIN over the block is the farthest occluder and the
+  // bound is hidden only when its NEAREST depth (`Near16`) is still strictly smaller than it.
+  return Near16 < MinOccluder;
 }
 
 void main()
@@ -379,12 +384,13 @@ void main()
 }
 )GLSL";
 
-/// @brief The HZB downsample kernel: one level per dispatch, 2x2 MAX, clamp-to-edge on odd extents.
+/// @brief The HZB downsample kernel: one level per dispatch, 2x2 MIN, clamp-to-edge on odd extents.
 ///
-/// Mirrors `Hzb::BuildPyramid` exactly -- including the rule that a partially covered block IGNORES its
-/// missing children (clamp-to-edge) instead of treating them as `1.0`, which would saturate every odd level
-/// and silently disable culling there. RGBA8 with the value in R is deliberate: `ReadbackTexture` only
-/// accepts RGBA8, and that is what lets the regression compare this kernel against the CPU reference.
+/// Mirrors `Hzb::BuildPyramid` exactly -- Reverse-Z means the parent is the MINIMUM (farthest) child, and a
+/// partially covered block IGNORES its missing children (clamp-to-edge) instead of treating them as `0.0`,
+/// which would saturate every odd level (all-far) and silently disable culling there. RGBA8 with the value
+/// in R is deliberate: `ReadbackTexture` only accepts RGBA8, and that is what lets the regression compare
+/// this kernel against the CPU reference.
 inline constexpr std::string_view KHzbShader = R"GLSL(#version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -405,7 +411,9 @@ void main()
     return;
   }
 
-  uint Maximum = 0u;
+  // `65535u` is the near end (the identity of MIN), so a block whose children are all missing would still
+  // answer "near / never an occluder" instead of turning into an all-far hole.
+  uint Minimum = 65535u;
   for (int OffsetY = 0; OffsetY < 2; ++OffsetY)
   {
     for (int OffsetX = 0; OffsetX < 2; ++OffsetX)
@@ -415,11 +423,11 @@ void main()
       {
         const vec4 Texel = imageLoad(uSrc, Src);
         const uint Depth16 = uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0));
-        Maximum = max(Maximum, Depth16);
+        Minimum = min(Minimum, Depth16);
       }
     }
   }
-  imageStore(uDst, Dst, vec4(float(Maximum >> 8u) / 255.0, float(Maximum & 255u) / 255.0, 0.0, 1.0));
+  imageStore(uDst, Dst, vec4(float(Minimum >> 8u) / 255.0, float(Minimum & 255u) / 255.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -479,7 +487,17 @@ layout(set = 0, binding = 0) uniform CullView
   mat4 uViewProj;
   vec4 uCameraPos; // xyz = eye, w = the Cluster-LOD normalized screen-space error threshold
   vec4 uParams;    // x = count, y = per-bucket capacity, z = range count, w = occlusion armed
+  vec4 uBvh;       // x = hierarchy armed, y = mask width, z = TLAS node count, w = mask height
 } uView;
+
+// ── The TLAS hierarchy gate (1B) ────────────────────────────────────────────────────────────
+//
+// `GPUDriven.BvhCull` walked the resident 64 B BVH2 for this view and wrote ONE candidate bit per
+// instance. A zero means "the bounding box this instance lives in is outside a frustum plane", which is a
+// SUPERSET of what the sphere test below rejects (a sphere is inside its box), so reading the bit can
+// only skip work -- it can never change the visible set. When `uBvh.x == 0` the bound texture is a 1x1
+// all-ones fallback and the fetch is skipped entirely, which is what makes the fallback path free.
+layout(set = 0, binding = 5) uniform usampler2D uBvhMask;
 
 // ── Cluster-LOD cut (NanoMesh cluster ranges only) ───────────────────────────────────────────
 //
@@ -548,12 +566,12 @@ layout(set = 0, binding = 4) uniform sampler2D uHzb;
 // A sphere's CENTRE projected to one texel under-estimates its footprint: an object can hide behind a narrow
 // occluder at its centre while its silhouette pokes out on both sides. This projects the bound's 8-corner AABB
 // in CLIP space (the union of the corners CONTAINS the bound for any camera pose), samples the pyramid at the
-// rectangle's four corners plus its centre, and keeps the MAXIMUM of the five occluders. Under a standard
-// depth encoding that maximum is the conservative one: `NearZ > max(occluders)` means "every texel this
-// bound covers is strictly in front of the deepest occluder behind it".
+// rectangle's four corners plus its centre, and keeps the MINIMUM of the five occluders. The engine is Reverse-Z
+// (near == 1, far == 0), so the conservative answer is the MINIMUM: `NearZ < min(occluders)` means "every texel
+// this bound covers has an occluder strictly in front of it".
 //
 // The level is chosen from the rectangle's pixel size (P3.2g): at level ceil(log2(MaxDim / 2)) one texel spans
-// half the rectangle, so the five fetches cover it entirely -- a full-screen bound reads a coarse, MAX-reduced
+// half the rectangle, so the five fetches cover it entirely -- a full-screen bound reads a coarse, MIN-reduced
 // level and a single far pixel under it keeps the bound, while a small bound still reads the full-res mip 0.
 //
 // A corner at or behind the eye plane (`w <= 0`) means the bound straddles the camera, where no screen-space
@@ -605,14 +623,16 @@ bool OccludedByPyramid(sampler2D Pyramid, vec3 Center, float Radius, uint Near16
   Samples[3] = Hi;
   Samples[4] = (Lo + Hi) * 0.5;
 
-  uint MaxOccluder = 0u;
+  uint MinOccluder = 65535u;
   for (int Index = 0; Index < 5; ++Index)
   {
     const vec4 Texel = textureLod(Pyramid, Samples[Index], MipLevel);
-    MaxOccluder = max(MaxOccluder,
+    MinOccluder = min(MinOccluder,
       uint(round(Texel.r * 255.0)) * 256u + uint(round(Texel.g * 255.0)));
   }
-  return Near16 > MaxOccluder;
+  // Reverse-Z: a smaller depth is FARTHER, so the MIN over the block is the farthest occluder and the
+  // bound is hidden only when its NEAREST depth (`Near16`) is still strictly smaller than it.
+  return Near16 < MinOccluder;
 }
 
 void main()
@@ -621,6 +641,19 @@ void main()
   if (Id >= uint(uView.uParams.x))
   {
     return;
+  }
+
+  // The hierarchy gate: the TLAS walk ALREADY decided whether this instance's bounding box touches the
+  // view's frustum. A zero bit is a provable reject, so every fetch / projection / HZB tap below is
+  // skipped -- which is exactly the work the hierarchy exists to save.
+  if (uView.uBvh.x > 0.5)
+  {
+    const uint  MaskWidth = uint(uView.uBvh.y);
+    const ivec2 Texel     = ivec2(int(Id % MaskWidth), int(Id / MaskWidth));
+    if (texelFetch(uBvhMask, Texel, 0).r == 0u)
+    {
+      return;
+    }
   }
 
   const Instance Inst = uInstances[Id];
@@ -662,8 +695,8 @@ void main()
   }
 
   // Hierarchical-Z test (P3.2). Conservative by construction: the NEAR edge of the bound is compared
-  // against the MAXIMUM occluder its whole screen rectangle covers, so a box that merely touches the
-  // occluder stays visible.
+  // against the MINIMUM (farthest) occluder its whole screen rectangle covers, so a box that merely
+  // touches the occluder stays visible.
   if (uView.uParams.w > 0.5 && Radius > 0.0)
   {
     // Walk the bound TOWARD the eye by its radius and project THAT point: it is the nearest depth the
@@ -1401,5 +1434,105 @@ void main()
   uFeedback[1u + Slot] = (AssetId << 16u) | PageIndex;
 }
 )GLSL";
+
+// ── 1B: the TLAS hierarchy prune (`GPUDriven.BvhCull`) ──────────────────────────────────────────
+//
+// The kernel is ONE THREAD PER INTERNAL NODE of the resident 64 B BVH2, and it is a genuine HIERARCHY
+// walk rather than a re-test of each instance:
+//
+//   * a thread reads its node ONCE (one 64 B cache line), tests BOTH inlined child AABBs against the
+//     view's six planes and, for every LEAF child that survives, writes the leaf band's candidate bit
+//     into the per-instance mask. It NEVER descends: an internal child is handled by that child's own
+//     thread, because the tree's node array is DFS preorder and every node owns exactly one thread.
+//   * a subtree whose bounding box is outside a plane is rejected at the node that inlines it, so the
+//     instances under it are never touched at all -- the per-instance cost of a frustum-out object
+//     becomes ONE mask texel store instead of a range fetch + Cluster-LOD projection + five HZB taps.
+//
+// Correctness argument (why the visible set cannot change): a leaf band's box CONTAINS every primitive's
+// box, and an instance's sphere is inside its own box. So "band box outside a plane" implies "sphere
+// outside that plane", which is exactly what the cull's own sphere test would reject. The mask can only
+// ever skip a provable reject, never a visible instance.
+//
+// Every texel the cull reads is WRITTEN by this dispatch (each instance belongs to exactly one leaf band,
+// which is a child of exactly one node), which is why the pass needs NO clear: the mask texture can be
+// imported with `Undefined` initial state every frame.
+inline constexpr std::string_view KBvhCullShaderBody = R"GLSL(
+layout(local_size_x = 64) in;
+
+// The six planes are all this pass needs; the rest of the block keeps the ONE `FGPUDrivenCullView`
+// upload valid for both kernels (the cull reads the same bytes).
+layout(set = 0, binding = 0) uniform BvhCullView
+{
+  vec4 uPlanes[6];
+  mat4 uViewProj;
+  vec4 uCameraPos;
+  vec4 uParams; // x = node count, y = mask width, z = mask height, w = instance count
+  vec4 uBvh;    // x = armed, y = mask width, z = node count, w = mask height
+} uView;
+
+layout(set = 0, binding = 16, r32ui) uniform uimage2D uBvhMask;
+
+void main()
+{
+  const uint NodeIndex = gl_GlobalInvocationID.x;
+  // `uBvh.z` = the resident node count (the dispatch bound); `uBvh.y` = the mask texel WIDTH. `uParams`
+  // carries the CULL's scalars (instance count / bucket capacity), which are NOT this pass's geometry --
+  // reading them here is how the mask would be written at the wrong stride.
+  if (NodeIndex >= uint(uView.uBvh.z))
+  {
+    return;
+  }
+  if (NodeIndex >= uBvhNodes.length())
+  {
+    return;
+  }
+
+  const SpatialBvhNode Node = uBvhNodes[NodeIndex];
+  const uint MaskWidth = max(uint(uView.uBvh.y), 1u);
+
+  for (int Side = 0; Side < 2; ++Side)
+  {
+    const vec3 BoxMin = (Side == 0) ? Node.LeftMin_LeftChild.xyz : Node.RightMin_Counts.xyz;
+    const vec3 BoxMax = (Side == 0) ? Node.LeftMax_RightChild.xyz : Node.RightMax_MissLink.xyz;
+    const uint First  = (Side == 0) ? SpatialBvhLeftChild(Node) : SpatialBvhRightChild(Node);
+    const uint Count  = (Side == 0) ? SpatialBvhLeftLeafCount(Node) : SpatialBvhRightLeafCount(Node);
+
+    // A count of 0 is an INTERNAL child: its own thread owns it (see the file header). Test only bands.
+    if (Count == 0u)
+    {
+      continue;
+    }
+    const bool bInside = SpatialBvhAabbInsideFrustum(BoxMin, BoxMax, uView.uPlanes);
+    for (uint Slot = 0u; Slot < Count; ++Slot)
+    {
+      const uint PrimSlot = First + Slot;
+      if (PrimSlot >= uBvhPrims.length())
+      {
+        break;
+      }
+      const uint   Primitive = uBvhPrims[PrimSlot];
+      const ivec2  Texel     = ivec2(int(Primitive % MaskWidth), int(Primitive / MaskWidth));
+      imageStore(uBvhMask, Texel, uvec4(bInside ? 1u : 0u, 0u, 0u, 0u));
+    }
+  }
+}
+)GLSL";
+
+/// @brief Assembles the traversal kernel: `#version`, then the STANDARD `SpatialAccel` GLSL snippet (which
+///        declares the 64 B node at Set 0 slot 0 / binding 12 and the primitive list at slot 1 / binding
+///        13), then this plugin's own `main`.
+///
+/// Why the snippet is CONCATENATED instead of copied: `KSpatialBvhGlsl` is the single source of truth for
+/// the node layout and the two tests, so a change to the 64 B format (or to the slab / frustum arithmetic)
+/// can never leave the CPU builder, this kernel and a project's own probe three different opinions.
+[[nodiscard]] inline std::string BuildBvhCullShaderSource()
+{
+	std::string Source;
+	Source.reserve(KSpatialBvhGlsl.size() + KBvhCullShaderBody.size() + 64u);
+	Source.append("#version 450\n");
+	Source.append(KSpatialBvhGlsl);
+	Source.append(KBvhCullShaderBody);
+	return Source;
+}
 
 } // namespace Maho::GPUDriven::Detail

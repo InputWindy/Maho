@@ -1098,7 +1098,9 @@ bool FJimaoRenderModule::CreatePipelines()
 	constexpr ERHIFormat KHdr = ERHIFormat::R16G16B16A16_SFloat;
 	constexpr ERHIFormat KDepth = ERHIFormat::D32_SFloat;
 
-	// The shadow map is DEPTH-ONLY: no colour format, no fragment stage at all.
+	// The shadow map is DEPTH-ONLY: no colour format, no fragment stage at all. Its projection is a
+	// STANDARD `MakeOrtho` (`z in [0,1]`), so it keeps `Less`; the main camera pipelines below use
+	// Reverse-Z (`Greater` / `GreaterOrEqual`).
 	{
 		FRHIGraphicsPipelineDesc Desc{};
 		Desc.VertexSpirv               = std::span<const std::uint32_t>(ShadowVertexSpirv);
@@ -1111,7 +1113,9 @@ bool FJimaoRenderModule::CreatePipelines()
 		Desc.StorageBufferBindingCount = KSceneStorageBufferCount;
 		Desc.bDepthTest                = true;
 		Desc.bDepthWrite               = true;
-		Desc.DepthCompareOp            = ERHICompareOp::LessOrEqual;
+		// STANDARD-depth orthographic sun pass: `MakeOrtho` maps the light's near plane to 0 and its far
+		// plane to 1, so it keeps the standard `Less` compare and the 1.0 clear.
+		Desc.DepthCompareOp            = ERHICompareOp::Less;
 		Desc.CullMode                  = ERHICullMode::Back;
 		Desc.FrontFace                 = ERHIFrontFace::CounterClockwise;
 		Desc.bDepthBias                = true;
@@ -1137,7 +1141,7 @@ bool FJimaoRenderModule::CreatePipelines()
 	// those interiors solid, and because the shading normals are still the authored outward ones the
 	// result stays stable instead of flickering.
 	if (!MakeScenePipeline(EPipelineType::Opaque, EnvlessFragment, KHdr, KDepth, 5,
-			ERHIBlendModeType::Opaque, true, ERHICompareOp::Less, ERHICullMode::Back, false,
+			ERHIBlendModeType::Opaque, true, ERHICompareOp::Greater, ERHICullMode::Back, false,
 			"Jimao.SceneOpaque"))
 	{
 		return false;
@@ -1145,19 +1149,19 @@ bool FJimaoRenderModule::CreatePipelines()
 	// The apron and the sea are single planes whose winding is genuinely UPWARD (see `BuildGrid`), so
 	// they can stay back-face culled: nobody can ever stand under the ground or the sea.
 	if (!MakeScenePipeline(EPipelineType::Ground, Spirv[static_cast<std::size_t>(EPipelineType::Ground)],
-			KHdr, KDepth, 6, ERHIBlendModeType::Opaque, true, ERHICompareOp::Less, ERHICullMode::Back,
+			KHdr, KDepth, 6, ERHIBlendModeType::Opaque, true, ERHICompareOp::Greater, ERHICullMode::Back,
 			false, "Jimao.Ground"))
 	{
 		return false;
 	}
 	if (!MakeScenePipeline(EPipelineType::Sea, Spirv[static_cast<std::size_t>(EPipelineType::Sea)], KHdr,
-			KDepth, 3, ERHIBlendModeType::Opaque, true, ERHICompareOp::Less, ERHICullMode::Back, false,
+			KDepth, 3, ERHIBlendModeType::Opaque, true, ERHICompareOp::Greater, ERHICullMode::Back, false,
 			"Jimao.Sea"))
 	{
 		return false;
 	}
 	// The view model reuses the opaque pipeline verbatim: its "independent depth range" is a VIEWPORT
-	// property (minDepth 0.0 / maxDepth 0.05) plus a depth clear, never a different shader.
+	// property (Reverse-Z minDepth 0.95 / maxDepth 1.0) plus a depth clear, never a different shader.
 	Pipelines[static_cast<std::size_t>(EPipelineType::ViewModel)] =
 		Pipelines[static_cast<std::size_t>(EPipelineType::Opaque)];
 
@@ -1173,7 +1177,9 @@ bool FJimaoRenderModule::CreatePipelines()
 		Desc.SampledTextureBindingCount = 1;
 		Desc.bDepthTest                 = true;
 		Desc.bDepthWrite                = false;
-		Desc.DepthCompareOp             = ERHICompareOp::LessOrEqual;
+		// The sky writes z == 0.0 (the FAR plane in Reverse-Z), so `GreaterOrEqual` against the cleared
+		// 0.0 keeps it where nothing was drawn and culls it behind real geometry.
+		Desc.DepthCompareOp             = ERHICompareOp::GreaterOrEqual;
 		Desc.CullMode                   = ERHICullMode::None;
 		Desc.DebugName                  = "Jimao.Sky";
 		Pipelines[static_cast<std::size_t>(EPipelineType::Sky)] =
@@ -1239,14 +1245,14 @@ bool FJimaoRenderModule::CreatePipelines()
 	// Holosight / muzzle flash are world-space cards drawn with the scene vertex contract.
 	if (!MakeScenePipeline(EPipelineType::Holosight,
 			Spirv[static_cast<std::size_t>(EPipelineType::Holosight)], KHdr, KDepth, 1,
-			ERHIBlendModeType::PremultipliedAlpha, false, ERHICompareOp::LessOrEqual, ERHICullMode::None,
-			false, "Jimao.Holosight"))
+			ERHIBlendModeType::PremultipliedAlpha, false, ERHICompareOp::GreaterOrEqual,
+			ERHICullMode::None, false, "Jimao.Holosight"))
 	{
 		return false;
 	}
 	if (!MakeScenePipeline(EPipelineType::MuzzleFlash,
 			Spirv[static_cast<std::size_t>(EPipelineType::MuzzleFlash)], KHdr, KDepth, 1,
-			ERHIBlendModeType::Additive, false, ERHICompareOp::LessOrEqual, ERHICullMode::None, false,
+			ERHIBlendModeType::Additive, false, ERHICompareOp::GreaterOrEqual, ERHICullMode::None, false,
 			"Jimao.MuzzleFlash"))
 	{
 		return false;

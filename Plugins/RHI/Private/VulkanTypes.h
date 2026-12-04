@@ -456,7 +456,8 @@ struct FVulkanBufferStateMapping
 // ----------------------------------------------------------------------------------------------
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState, bool bUseSync2,
-	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS)
+	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
+	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
@@ -483,7 +484,10 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 		// EVERY mip / array layer the image owns, not just mip 0 layer 0: a barrier that covers only
 		// one subresource leaves the rest in their previous layout, and the resulting validation error
 		// ("image layout does not match") appears only once an upper layer starts using mips > 0.
-		Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount, 0, 1 };
+		// `LayerCount` defaults to `VK_REMAINING_ARRAY_LAYERS`, which is what makes a 6-face CUBE
+		// texture transition EVERY face instead of silently leaving faces 1..5 undefined.
+		Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
+			BaseArrayLayer, LayerCount };
 
 		VkDependencyInfo Dependency{};
 		Dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -505,7 +509,8 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.image               = Image;
-	Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount, 0, 1 };
+	Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
+		BaseArrayLayer, LayerCount };
 
 	vkCmdPipelineBarrier(CommandBuffer, Source.LegacyStage, Destination.LegacyStage, 0,
 		0, nullptr, 0, nullptr, 1, &Barrier);

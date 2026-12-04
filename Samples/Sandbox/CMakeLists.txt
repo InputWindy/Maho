@@ -58,9 +58,14 @@ maho_group_sources(MahoSandbox)
 # negative corruption rejection) and then reads ONE tile's 73 984 bytes through `VFS::ReadFileRange` from
 # a real memory mount to verify the 4 px protective border pixel by pixel. Linking `VirtualTexture.lib`
 # would defeat the anonymous-plugin model, so only its header-only `.Interfaces` target is named.
+#
+# `SpatialAccel` (1B) is the same kind of entry: `TestSpatialAccelPlugin` installs the 64 B BVH2 plugin
+# ALONE (no Log, no Platform, no RHI, no Render) and grades the SAH tree, the Morton LBVH, the in-place
+# refit and all three queries against a brute-force oracle written inside the test. Only its header-only
+# `.Interfaces` target is named -- `SpatialAccel.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture)
+	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -92,6 +97,7 @@ target_link_libraries(MahoSandbox PRIVATE
 	PCGTex2D.Interfaces
 	PCGAudio.Interfaces
 	VirtualTexture.Interfaces
+	SpatialAccel.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

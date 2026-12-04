@@ -126,8 +126,10 @@ static_assert(std::is_trivially_copyable_v<FSceneUniform>
 
 /// @brief Gribb-Hartmann frustum extraction for `FMat4`'s column-major `M * v` convention.
 ///
-/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the NEAR plane is row 2 itself
-/// (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the far plane is `row3 - row2`. Every plane is
+/// `FMat4::Perspective` maps `-Z` view space onto Vulkan's `z in [0, 1]`, so the `z_clip >= 0` plane is row 2
+/// itself (not `row3 + row2`, which is the OpenGL `[-1, 1]` form) and the `z_clip <= w` plane is `row3 - row2`.
+/// Under Reverse-Z those two are the FAR and NEAR planes respectively (the roles swap, the half-spaces do not),
+/// which is why the same six planes remain exactly correct without a single arithmetic change. Every plane is
 /// normalized to `{xyz = unit normal, w = d}` with "inside" being `dot(n, p) + d >= 0`, which is exactly the
 /// convention `FGPUDrivenViewDesc::FrustumPlanes` documents.
 ///
@@ -813,7 +815,8 @@ bool FMeshFeatureModule::CreatePipelines()
 	PipelineDesc.SampledTextureBindingCount = 1;
 	PipelineDesc.bDepthTest          = true;
 	PipelineDesc.bDepthWrite         = true;
-	PipelineDesc.DepthCompareOp      = Maho::ERHICompareOp::Less;
+	// Reverse-Z: the near plane is 1.0 and the far plane is 0.0, so "closer" means GREATER.
+	PipelineDesc.DepthCompareOp      = Maho::ERHICompareOp::Greater;
 	PipelineDesc.CullMode            = Maho::ERHICullMode::Back;
 	// `IMath::Perspective` flips Y for Vulkan, which mirrors screen-space winding: the outward-CCW
 	// geometry therefore appears CLOCKWISE in NDC.

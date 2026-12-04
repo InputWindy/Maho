@@ -16,6 +16,16 @@
 #                                                            vertex factory -- PURE HEADERS, no `.lib`, so the
 #                                                            import table below is unchanged)
 #   PRIVATE_DEPS    RHI.Interfaces Render.Interfaces Log.Interfaces   (header-only)
+#                   SpatialAccel.Interfaces                         (ONLY the header-only
+#                                                                    `ISpatialAccel.h` value ABI: the TLAS
+#                                                                    is built through
+#                                                                    `GetSpatialAccel()`, so
+#                                                                    `SpatialAccel.dll` is resolved at
+#                                                                    RUN time and NOT ONE BYTE of its
+#                                                                    `.lib` is linked. A process that
+#                                                                    never installs it falls back to the
+#                                                                    flat cull -- that is the whole
+#                                                                    point of the header-only link)
 #                   VFS.Interfaces                                  (the virtual-geometry page pool streams a
 #                                                                    single page through
 #                                                                    `IVirtualFileSystem::ReadFileRange`, so
@@ -53,4 +63,5 @@ maho_add_plugin(
 		Render.Interfaces
 		Log.Interfaces
 		VFS.Interfaces
+		SpatialAccel.Interfaces
 )

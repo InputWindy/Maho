@@ -1142,7 +1142,8 @@ void FRenderKitModule::AddClearPass(IRDGBuilder& RDG, std::string_view PassName,
 					DepthAttachment.Texture    = Context.GetRHITexture(Depth);
 					DepthAttachment.LoadOp     = ERHILoadOp::Clear;
 					DepthAttachment.StoreOp    = ERHIStoreOp::Store;
-					DepthAttachment.ClearDepth = 1.0f;
+					// Reverse-Z: 0.0 is the FAR plane (the whole engine clears depth to 0.0).
+					DepthAttachment.ClearDepth = 0.0f;
 					Info.DepthAttachment       = &DepthAttachment;
 				}
 

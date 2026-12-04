@@ -22,8 +22,13 @@ maho_group_sources(MahoRHIDemo)
 # names only the header-only `VirtualTexture.Interfaces` target. That is what keeps the demo's PE import
 # table free of `VirtualTexture.dll` and proves the plugin is an INDEPENDENT module (P3.6a / P3.6b drive a
 # 2048x2048 `.mvtex` stream and an RVT bake through it without linking it).
+#
+# `SpatialAccel` (1B) is the same kind of entry: the 64 B BVH2 plugin is installed by `StartupModules` and
+# resolved through `Maho::GetSpatialAccel()`, so this target names only its header-only `.Interfaces`
+# target. `P3.7` runs a GPU ray + frustum traversal of the tree the plugin built (through the standard
+# `KSpatialBvhGlsl` snippet) AND drives the `GPUDriven` TLAS gate -- neither of which links a `.lib`.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
-	VirtualTexture)
+	VirtualTexture SpatialAccel)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -45,6 +50,9 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# `VirtualTexture/VirtualTextureCodec.h` (P3.6a cooks a 2048x2048 `.mvtex`) is header-only, and the
 	# service is reached through `GetVirtualTexture()` -- include paths only, zero `.lib`.
 	VirtualTexture.Interfaces
+	# `SpatialAccel/ISpatialAccel.h` (P3.7 builds a 64 B BVH2, uploads it and imports `KSpatialBvhGlsl`) is
+	# header-only too: include paths only, zero `.lib`.
+	SpatialAccel.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

@@ -686,15 +686,38 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 		HzbFallback = InRHI.CreateTexture(HzbDesc);
 		if (HzbFallback.IsValid())
 		{
-			const std::byte FarPixel[4] = { std::byte{ 0xFF }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0xFF } };
+			// Reverse-Z: `0` is the FARTHEST value, so an all-`0` pyramid never occludes anything and is
+			// the only safe "no occluder armed" fallback (an all-near fallback would cull the whole scene).
+			const std::byte FarPixel[4] = { std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0xFF } };
 			(void)InRHI.UploadTexture(HzbFallback, std::span<const std::byte>(FarPixel, 4));
+		}
+	}
+
+	// The hierarchy gate's DISARMED bound: a 1x1 `R32_UInt` texel holding `1` ("every instance is a
+	// candidate"). The cull pipeline always declares the sampled slot, and an unbound descriptor is a
+	// validation error even when the shader skips the fetch -- exactly like `HzbFallback` above.
+	if (!BvhMaskFallback.IsValid())
+	{
+		FRHITextureDesc MaskDesc{};
+		MaskDesc.Width     = 1;
+		MaskDesc.Height    = 1;
+		MaskDesc.MipLevels = 1;
+		MaskDesc.Format    = ERHIFormat::R32_UInt;
+		// `TransferDst` is what `IRHI::UploadTexture` needs for the one-shot all-ones upload below.
+		MaskDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled
+			| ERHITextureUsage::TransferDst;
+		MaskDesc.DebugName = "GPUDriven.BvhMaskFallback";
+		BvhMaskFallback = InRHI.CreateTexture(MaskDesc);
+		if (BvhMaskFallback.IsValid())
+		{
+			const std::byte AllVisible[4] = { std::byte{ 1 }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 } };
+			(void)InRHI.UploadTexture(BvhMaskFallback, std::span<const std::byte>(AllVisible, 4));
 		}
 	}
 
 	// One instance buffer per ring slot: a slot's buffer is written while a previous frame that used the
 	// SAME slot has already been fenced (the renderer's admission task).
-	const std::size_t FramesInFlight = (std::max)(std::size_t{ 1 }, Render->GetFramesInFlight());
-	SlotCount = (std::min)(FramesInFlight, KMaxSlots);
+	const std::size_t FramesInFlight = (std::max)(std::size_t{ 1 }, Render->GetFramesInFlight());	SlotCount = (std::min)(FramesInFlight, KMaxSlots);
 	if (!CreateSlotBuffers(SlotCount))
 	{
 		return false;
@@ -999,6 +1022,11 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	VisBufferFragmentSpirv.clear();
 	VisResolveVertexSpirv.clear();
 	VisResolveFragmentSpirv.clear();
+
+	// ── 1B: the TLAS mirrors, the per-view masks and the traversal PSO ──────────────────────
+	// Released BEFORE the per-slot / per-view tables below, so the `SpatialAccel` service is still asked
+	// for the teardown of the two buffers it created (its byte ledger stays consistent).
+	ReleaseBvhResources(InRHI);
 	for (auto& ViewSlots : VisResolveBuffers)
 	{
 		for (FRHIBufferHandle& Buffer : ViewSlots)
@@ -2516,7 +2544,8 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
 				DepthAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
 				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
-				DepthAttachment.ClearDepth = 1.0f;
+				// Reverse-Z: clear to the FAR plane (0.0); the pipeline compares with `Greater`.
+				DepthAttachment.ClearDepth = 0.0f;
 
 				FRHIRenderingInfo Info{};
 				Info.RenderArea = Extent;
@@ -2930,6 +2959,9 @@ void FGPUDrivenModule::SetInstances(std::span<const FGPUDrivenInstanceDesc> InIn
 	if (!bResourcesReady || InInstances.empty())
 	{
 		LastStats.Instances = 0;
+		// An empty scene has no tree: drop it so the next frame records no hierarchy pass at all.
+		SceneTlas.Clear();
+		BvhStats = FGPUDrivenBvhStats{};
 		return;
 	}
 
@@ -2939,14 +2971,17 @@ void FGPUDrivenModule::SetInstances(std::span<const FGPUDrivenInstanceDesc> InIn
 	{
 		InstanceTable.push_back(MakeInstanceGpu(InInstances[Index]));
 	}
-	// A wholesale replacement invalidates every row, so the next frame scatters the whole table ONCE. This
- // ----------------------------------------------------------------------------------------------
+	// A wholesale replacement invalidates every row, so the next frame scatters the whole table ONCE.
+	// It also REBUILDS the TLAS: the instance SET changed, which an in-place refit cannot express.
 	bFullRebuildPending = true;
 	// The scene lives per ring slot: every slot must be re-filled before its cull result is trustworthy.
 	SlotSequence.fill(0);
 	SceneSequence = 0;
 	BatchLog.clear();
 	LastStats.Instances = static_cast<std::uint32_t>(InstanceTable.size());
+
+	// ── 1B: the TLAS is rebuilt HERE, at a frame boundary, never inside a pass ────────────────
+	BuildSceneTlas();
 }
 
 void FGPUDrivenModule::UpdateInstances(std::span<const FGPUDrivenInstanceUpdate> InUpdates)
@@ -2955,6 +2990,7 @@ void FGPUDrivenModule::UpdateInstances(std::span<const FGPUDrivenInstanceUpdate>
 	{
 		return;
 	}
+	bool bRowChanged = false;
 	for (const FGPUDrivenInstanceUpdate& Update : InUpdates)
 	{
 		if (Update.Index >= InstanceTable.size())
@@ -2963,8 +2999,15 @@ void FGPUDrivenModule::UpdateInstances(std::span<const FGPUDrivenInstanceUpdate>
 		}
 		InstanceTable[Update.Index] = MakeInstanceGpu(Update.Instance);
 		PendingUpdates.push_back(Update);
+		bRowChanged = true;
 	}
 	LastStats.Instances = static_cast<std::uint32_t>(InstanceTable.size());
+
+	// ── 1B: an in-place REFIT, never a rebuild: the topology (and `NodeCount`) stays identical ──
+	if (bRowChanged)
+	{
+		RefitSceneTlas();
+	}
 }
 
 void FGPUDrivenModule::BuildScatterBatch(bool bForceFull)
@@ -3019,6 +3062,287 @@ void FGPUDrivenModule::BuildScatterBatch(bool bForceFull)
 std::size_t FGPUDrivenModule::GetInstanceCount() const noexcept
 {
 	return InstanceTable.size();
+}
+
+// ----------------------------------------------------------------------------------------------
+// Hierarchical (TLAS) instance culling — the `SpatialAccel` bridge
+// ----------------------------------------------------------------------------------------------
+//
+// The whole section is LATE-BOUND on purpose: every entry point asks `Maho::GetSpatialAccel()` and does
+// NOTHING when the plugin is absent (a log line is the only trace, and `bActive` stays false). That is
+// what makes a process without `SpatialAccel.dll` run the flat cull with zero cost and zero error, which
+// is the hard compatibility requirement of the mechanism.
+//
+// Why a MASK and not a compacted list: the cull kernel already owns all four Set 0 storage-buffer slots
+// and the engine's descriptor ABI is fixed (four storage buffers / eight sampled textures). A per-instance
+// candidate BIT therefore travels as an `R32_UInt` SAMPLED texture, which is one of the mandatory
+// storage-image formats on Vulkan 1.1 and costs the cull exactly one `texelFetch` per instance.
+
+void FGPUDrivenModule::SetHierarchicalCullingEnabled(bool bEnabled)
+{
+	if (bHierarchicalCulling == bEnabled)
+	{
+		return;
+	}
+	bHierarchicalCulling = bEnabled;
+	BvhStats.bActive     = false;
+	MAHO_LOG_INFO("GPUDriven", "hierarchical TLAS culling {}", bEnabled ? "enabled" : "disabled");
+}
+
+bool FGPUDrivenModule::IsHierarchicalCullingEnabled() const noexcept
+{
+	return bHierarchicalCulling;
+}
+
+FGPUDrivenBvhStats FGPUDrivenModule::GetLastFrameBvhStats() const noexcept
+{
+	return BvhStats;
+}
+
+FSpatialAabb FGPUDrivenModule::MakeInstanceAabb(const FGPUDrivenInstanceGpu& Instance) noexcept
+{
+	const FVec3 Center{ Instance.Bounds.X, Instance.Bounds.Y, Instance.Bounds.Z };
+	const float Radius = Instance.Bounds.W;
+	if (!(Radius > 0.0f))
+	{
+		// `radius <= 0` means "always visible" to the cull, so its tree box must never be rejected either:
+		// a practically infinite box keeps that semantic WITHOUT excluding it from the tree (an excluded
+		// instance would own no mask texel, which is exactly the clear pass this design avoids).
+		constexpr float KInfinite = 1.0e18f;
+		return FSpatialAabb{ FVec3{ -KInfinite, -KInfinite, -KInfinite },
+			FVec3{ KInfinite, KInfinite, KInfinite } };
+	}
+	return FSpatialAabb{ FVec3{ Center.X - Radius, Center.Y - Radius, Center.Z - Radius },
+		FVec3{ Center.X + Radius, Center.Y + Radius, Center.Z + Radius } };
+}
+
+void FGPUDrivenModule::BuildSceneTlas()
+{
+	BvhStats.NodeCount = 0;
+	BvhStats.PrimCount = 0;
+	BvhStats.bActive   = false;
+
+	if (!bHierarchicalCulling || InstanceTable.empty())
+	{
+		SceneTlas.Clear();
+		return;
+	}
+	ISpatialAccelService* const Spatial = GetSpatialAccel();
+	if (Spatial == nullptr)
+	{
+		SceneTlas.Clear();
+		return;
+	}
+
+	SceneTlasBounds.resize(InstanceTable.size());
+	for (std::size_t Row = 0; Row < InstanceTable.size(); ++Row)
+	{
+		SceneTlasBounds[Row] = MakeInstanceAabb(InstanceTable[Row]);
+	}
+	if (!Spatial->BuildDynamicLBVH(SceneTlasBounds, SceneTlas) || SceneTlas.Nodes.empty())
+	{
+		SceneTlas.Clear();
+		return;
+	}
+
+	++BvhStats.RebuildCount;
+	BvhStats.NodeCount = SceneTlas.GetNodeCount();
+	BvhStats.PrimCount = SceneTlas.GetPrimCount();
+	bTlasUploadPending = true;
+	// Upload NOW, at the frame boundary this call already is: a `SetInstances` is a level-load / a scene
+	// publish, so its one blocking transfer must NOT be charged to the next steady-state frame (the G1
+	// gate asserts a steady frame stages nothing).
+	(void)UploadSceneTlasIfPending();
+}
+
+void FGPUDrivenModule::RefitSceneTlas()
+{
+	if (!bHierarchicalCulling || SceneTlas.Nodes.empty() || InstanceTable.empty())
+	{
+		return;
+	}
+	ISpatialAccelService* const Spatial = GetSpatialAccel();
+	if (Spatial == nullptr)
+	{
+		// The plugin disappeared (an uninstall during play): drop the tree so the next frame falls back.
+		SceneTlas.Clear();
+		BvhStats        = FGPUDrivenBvhStats{};
+		return;
+	}
+	if (SceneTlas.PrimBounds.size() != InstanceTable.size())
+	{
+		// The row count changed without a `SetInstances`: a refit cannot express that, so rebuild.
+		BuildSceneTlas();
+		return;
+	}
+	SceneTlasBounds.resize(InstanceTable.size());
+	for (std::size_t Row = 0; Row < InstanceTable.size(); ++Row)
+	{
+		SceneTlasBounds[Row] = MakeInstanceAabb(InstanceTable[Row]);
+	}
+	if (Spatial->RefitBvh(SceneTlas, SceneTlasBounds))
+	{
+		++BvhStats.RefitCount;
+		bTlasUploadPending = true;
+		// Same rule as the rebuild: the delta reaches the device at THIS boundary, never inside a frame.
+		(void)UploadSceneTlasIfPending();
+	}
+}
+
+bool FGPUDrivenModule::UploadSceneTlasIfPending()
+{
+	if (!bTlasUploadPending)
+	{
+		return TlasNodeBuffer.IsValid() && TlasPrimBuffer.IsValid();
+	}
+	bTlasUploadPending = false;
+
+	ISpatialAccelService* const Spatial = GetSpatialAccel();
+	if (Spatial == nullptr || RHI == nullptr || SceneTlas.Nodes.empty())
+	{
+		return false;
+	}
+	if (!Spatial->UploadBvhToGpu(*RHI, SceneTlas, TlasNodeBuffer, TlasPrimBuffer))
+	{
+		// Keep the flag set: the next frame boundary retries instead of silently culling against a stale
+		// (or missing) tree.
+		bTlasUploadPending = true;
+		MAHO_LOG_WARN("GPUDriven", "the TLAS node / primitive upload failed; falling back to the flat cull");
+		return false;
+	}
+	return true;
+}
+
+bool FGPUDrivenModule::EnsureBvhMaskTexture(std::uint32_t ViewIndex, std::size_t Slot,
+	std::uint32_t Height)
+{
+	if (RHI == nullptr || ViewIndex >= KGPUDrivenMaxViews || Slot >= KMaxSlots)
+	{
+		return false;
+	}
+	// Grow in powers of two so a scene that gains a few instances does not re-create the texture every
+	// frame; it only ever GROWS (a shrinking scene keeps its mask and simply ignores the extra rows).
+	std::uint32_t Rows = 1u;
+	while (Rows < Height && Rows < (1u << 20u))
+	{
+		Rows <<= 1u;
+	}
+	if (BvhMaskTextures[ViewIndex][Slot].IsValid() && BvhMaskHeights[ViewIndex][Slot] >= Rows)
+	{
+		return true;
+	}
+	if (BvhMaskTextures[ViewIndex][Slot].IsValid())
+	{
+		RHI->DestroyTexture(BvhMaskTextures[ViewIndex][Slot]);
+		BvhMaskTextures[ViewIndex][Slot] = {};
+		BvhMaskHeights[ViewIndex][Slot]  = 0;
+	}
+
+	FRHITextureDesc Desc{};
+	Desc.Width     = BvhMaskWidth;
+	Desc.Height    = Rows;
+	Desc.MipLevels = 1;
+	Desc.Format    = ERHIFormat::R32_UInt;
+	// A mandatory storage-image format on every Vulkan 1.1 device, readable as a `usampler2D`.
+	Desc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	Desc.DebugName = "GPUDriven.BvhMask";
+	BvhMaskTextures[ViewIndex][Slot] = RHI->CreateTexture(Desc);
+	if (!BvhMaskTextures[ViewIndex][Slot].IsValid())
+	{
+		MAHO_LOG_WARN("GPUDriven", "the BVH mask texture creation failed (view={} slot={} rows={})",
+			ViewIndex, Slot, Rows);
+		BvhMaskHeights[ViewIndex][Slot] = 0;
+		return false;
+	}
+	BvhMaskHeights[ViewIndex][Slot] = Rows;
+	return true;
+}
+
+bool FGPUDrivenModule::EnsureBvhCullPipeline()
+{
+	if (BvhCullPipeline.IsValid())
+	{
+		return true;
+	}
+	if (Render == nullptr)
+	{
+		return false;
+	}
+	const std::string Source = Detail::BuildBvhCullShaderSource();
+	if (!Render->CompileGlslStageToSpirv(Source, EShaderStageType::Compute, BvhCullSpirv))
+	{
+		MAHO_LOG_WARN("GPUDriven", "the BVH traversal kernel failed to compile; using the flat cull");
+		return false;
+	}
+	FRHIComputePipelineDesc Desc{};
+	Desc.ComputeSpirv = BvhCullSpirv;
+	// The node / primitive lists ride the STANDARD `SpatialAccel` slots (0 / 1), the candidate mask is
+	// storage image slot 0 and the view block is uniform slot 0.
+	Desc.PushConstantBytes          = 0;
+	Desc.UniformBindingCount        = 1;
+	Desc.StorageBufferBindingCount  = 2;
+	Desc.StorageImageBindingCount   = 1;
+	Desc.DebugName                  = "GPUDriven.BvhCull";
+	BvhCullPipeline = Render->GetOrCreateComputePipeline(Desc);
+	if (!BvhCullPipeline.IsValid())
+	{
+		MAHO_LOG_WARN("GPUDriven", "the BVH traversal pipeline could not be created; using the flat cull");
+		return false;
+	}
+	MAHO_LOG_INFO("GPUDriven", "TLAS traversal kernel compiled ({} SPIR-V words)", BvhCullSpirv.size());
+	return true;
+}
+
+void FGPUDrivenModule::ReleaseBvhResources(IRHI& Device)
+{
+	for (std::uint32_t ViewIndex = 0; ViewIndex < KGPUDrivenMaxViews; ++ViewIndex)
+	{
+		for (std::size_t Slot = 0; Slot < KMaxSlots; ++Slot)
+		{
+			if (BvhMaskTextures[ViewIndex][Slot].IsValid())
+			{
+				Device.DestroyTexture(BvhMaskTextures[ViewIndex][Slot]);
+			}
+			BvhMaskTextures[ViewIndex][Slot] = {};
+			BvhMaskHeights[ViewIndex][Slot]  = 0;
+		}
+	}
+	if (BvhMaskFallback.IsValid())
+	{
+		Device.DestroyTexture(BvhMaskFallback);
+	}
+	BvhMaskFallback = {};
+
+	// The tree's two buffers were created by `SpatialAccel::UploadBvhToGpu`. Hand them back through the
+	// service WHEN IT IS STILL INSTALLED (it owns the byte ledger); otherwise destroy them directly, so a
+	// module unloaded after the plugin can never leak a device buffer.
+	if (TlasNodeBuffer.IsValid() || TlasPrimBuffer.IsValid())
+	{
+		if (ISpatialAccelService* const Spatial = GetSpatialAccel())
+		{
+			Spatial->DestroyGpuBvh(Device, TlasNodeBuffer, TlasPrimBuffer);
+		}
+		else
+		{
+			if (TlasNodeBuffer.IsValid())
+			{
+				Device.DestroyBuffer(TlasNodeBuffer);
+			}
+			if (TlasPrimBuffer.IsValid())
+			{
+				Device.DestroyBuffer(TlasPrimBuffer);
+			}
+		}
+	}
+	TlasNodeBuffer     = {};
+	TlasPrimBuffer     = {};
+	bTlasUploadPending = false;
+
+	BvhCullPipeline = {};
+	BvhCullSpirv.clear();
+	SceneTlas.Clear();
+	SceneTlasBounds.clear();
+	BvhStats = FGPUDrivenBvhStats{};
 }
 
 void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
@@ -3271,7 +3595,8 @@ bool FGPUDrivenModule::CreatePipelines()
 	CullDesc.ComputeSpirv             = CullSpirv;
 	CullDesc.PushConstantBytes        = 0; // the frame's scalars ride in `FGPUDrivenCullView::Params`
 	CullDesc.UniformBindingCount      = 1; // binding 0 = FGPUDrivenCullView
-	CullDesc.SampledTextureBindingCount = 1; // binding 4 = the HZB occluder
+	// binding 4 = the HZB occluder, binding 5 = the TLAS candidate mask (1x1 all-ones when disarmed)
+	CullDesc.SampledTextureBindingCount = 2;
 	CullDesc.StorageBufferBindingCount = KGPUDrivenStorageBufferCount;
 	CullDesc.DebugName                = "GPUDriven.Cull";
 	CullPipeline = Render->GetOrCreateComputePipeline(CullDesc);
@@ -3412,7 +3737,8 @@ bool FGPUDrivenModule::EnsureDrawPipeline(const FMeshGeometry& Geometry, ERHIFor
 	Desc.bUseBindlessSet1 = !bDepthOnly && bBindlessMaterials;
 	Desc.bDepthTest       = (DepthFormat != ERHIFormat::Unknown);
 	Desc.bDepthWrite      = (DepthFormat != ERHIFormat::Unknown);
-	Desc.DepthCompareOp   = ERHICompareOp::Less;
+	// Reverse-Z: near == 1.0, far == 0.0, so the closer fragment (greater depth) wins.
+	Desc.DepthCompareOp   = ERHICompareOp::Greater;
 	// The pool is shared by every instance, so the plugin cannot assume a winding: a mirrored instance
 	// transform would flip it. Culling is therefore off and the fragment stage stays two-sided.
 	Desc.CullMode  = ERHICullMode::None;
@@ -3834,6 +4160,15 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 	const IVertexFactory* const ActiveFactory = GetActiveVertexFactory();
 	const std::uint32_t StreamMask = MakeStreamMask(PoolGeometry);
 
+	// ── 1B: the TLAS reaches the device HERE, and ONLY when it changed ────────────────────────────
+	//
+	// A blocking staged upload is a frame-boundary cost, so it must never happen in a steady-state frame:
+	// `bTlasUploadPending` is set by `SetInstances` (a rebuild) and by `UpdateInstances` (a refit), and
+	// cleared the moment the nodes are on the device. A frame that only renders therefore uploads ZERO
+	// bytes -- the G1 gate the 100k benchmark asserts.
+	(void)UploadSceneTlasIfPending();
+	BvhStats.bActive = false;
+
 	for (std::uint32_t ViewIndex = 0; ViewIndex < ViewCount; ++ViewIndex)
 	{
 		const FGPUDrivenViewState& View = Views[ViewIndex];
@@ -3976,8 +4311,9 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		}
 		ViewBlock.ViewProj   = View.ViewProj;
 		// `w` carries the Cluster-LOD screen-space error budget instead of the constant 1.0f nobody read:
-		// `FGPUDrivenCullView` stays 192 B (the cull and the Phase-2 re-test both index this block), and the
-		// two kernels read the threshold out of the ONE place the CPU already uploads once per view.
+		// `FGPUDrivenCullView` is one fixed 208 B block (the cull and the Phase-2 re-test both index it, and
+		// the TLAS gate's `BvhParams` was APPENDED so no existing offset moved), and the two kernels read
+		// the threshold out of the ONE place the CPU already uploads once per view.
 		ViewBlock.CameraPos  = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z,
 			LodErrorThreshold };
 
@@ -4019,10 +4355,96 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				InitialState);
 		}
 
+		// ── 1B: THE HIERARCHY TRAVERSE for THIS view, recorded BEFORE the flat cull consumes it ─────
+		//
+		// One thread per internal TLAS node tests that node's two inlined child AABBs and writes the
+		// candidate bit of every leaf band that survives. Every instance owns exactly ONE such bit (it is
+		// in exactly one leaf band of exactly one node), so the mask is fully rewritten each frame and the
+		// texture needs no clear -- which is why it is imported with `Undefined` initial state.
+		FRDGTextureHandle BvhMaskGraph{};
+		FTaskHandle       BvhCullTask{};
+		{
+			const std::uint32_t MaskRows = static_cast<std::uint32_t>(
+				(InstanceTable.size() + BvhMaskWidth - 1u) / BvhMaskWidth);
+			if (bHierarchicalCulling && !SceneTlas.Nodes.empty() && TlasNodeBuffer.IsValid()
+				&& TlasPrimBuffer.IsValid() && EnsureBvhCullPipeline()
+				&& EnsureBvhMaskTexture(ViewIndex, Slot, MaskRows))
+			{
+				FRHITextureDesc MaskDesc{};
+				MaskDesc.Width     = BvhMaskWidth;
+				MaskDesc.Height    = BvhMaskHeights[ViewIndex][Slot];
+				MaskDesc.MipLevels = 1;
+				MaskDesc.Format    = ERHIFormat::R32_UInt;
+				MaskDesc.Usage     = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+				BvhMaskGraph = RDG.ImportExternalTexture("GPUDriven.BvhMask",
+					BvhMaskTextures[ViewIndex][Slot], MaskDesc, ERHITextureState::Undefined);
+			}
+			if (BvhMaskGraph.IsValid())
+			{
+				ViewBlock.BvhParams = FVec4{ 1.0f, static_cast<float>(BvhMaskWidth),
+					static_cast<float>(SceneTlas.GetNodeCount()),
+					static_cast<float>(BvhMaskHeights[ViewIndex][Slot]) };
+				const std::uint32_t BvhGroups =
+					static_cast<std::uint32_t>((SceneTlas.GetNodeCount() + 63u) / 64u);
+				const FRHITextureHandle MaskTexture = BvhMaskTextures[ViewIndex][Slot];
+				const FRHIBufferHandle  NodeBuffer  = TlasNodeBuffer;
+				const FRHIBufferHandle  PrimBuffer  = TlasPrimBuffer;
+				BvhCullTask = RDG.AddPass("GPUDriven.BvhCull",
+					[this, BvhMaskGraph, MaskTexture, NodeBuffer, PrimBuffer, BvhGroups, ViewBlock,
+						ViewIndex, Slot](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						Pass.WriteTexture(BvhMaskGraph, ERHITextureState::StorageWrite);
+						return [this, MaskTexture, NodeBuffer, PrimBuffer, BvhGroups, ViewBlock,
+								   ViewIndex, Slot](const FRDGPassContext& Context)
+						{
+							IRHICommandList& List = Context.CommandList;
+							if (!BvhCullPipeline.IsValid() || !NodeBuffer.IsValid() || !PrimBuffer.IsValid())
+							{
+								return;
+							}
+							const FRHIBufferHandle ViewBuffer = CullViewBuffers[ViewIndex][Slot];
+							if (!ViewBuffer.IsValid() || RHI == nullptr)
+							{
+								return;
+							}
+							// The cull pass below SKIPS its own upload when the hierarchy is armed (this
+							// pass already published the exact same block), which keeps one writer per
+							// frame -- two parallel recordings must never memcpy the same buffer.
+							(void)RHI->UploadBuffer(ViewBuffer,
+								std::as_bytes(std::span<const FGPUDrivenCullView>(&ViewBlock, 1)));
+							List.BindComputePipeline(BvhCullPipeline);
+							List.BindUniformBuffer(0, ViewBuffer);
+							List.BindStorageBuffer(0, NodeBuffer);
+							List.BindStorageBuffer(1, PrimBuffer);
+							List.BindStorageTexture(0, MaskTexture);
+							List.Dispatch(BvhGroups, 1u, 1u);
+						};
+					});
+				if (!BvhCullTask.IsValid())
+				{
+					// The pass could not be recorded: disarm, so the cull binds the 1x1 fallback instead
+					// of a mask nobody wrote this frame.
+					BvhMaskGraph        = {};
+					ViewBlock.BvhParams = FVec4{};
+				}
+			}
+			if (BvhCullTask.IsValid())
+			{
+				BvhStats.bActive = true;
+			}
+		}
 		const FTaskHandle CullTask = RDG.AddPass(KCullNames[ViewIndex],
 			[this, Scene, MeshRangesGraph, Count, Commands, CullPush, Groups, ViewBlock, ViewIndex, Slot,
-				OccluderGraph](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+				OccluderGraph, BvhMaskGraph, BvhCullTask](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 			{
+				if (BvhCullTask.IsValid())
+				{
+					Pass.GetTaskBuilder().DependsOn(BvhCullTask);
+				}
+				if (BvhMaskGraph.IsValid())
+				{
+					Pass.ReadTexture(BvhMaskGraph, ERHITextureState::ShaderRead);
+				}
 				if (OccluderGraph.IsValid())
 				{
 					Pass.ReadTexture(OccluderGraph, ERHITextureState::ShaderRead);
@@ -4033,7 +4455,8 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				Pass.WriteBuffer(Count, ERHIBufferState::StorageReadWrite);
 
 				return [this, Scene, MeshRangesGraph, Count, Commands, CullPush,
-						   Groups, ViewBlock, ViewIndex, Slot, OccluderGraph](const FRDGPassContext& Context)
+						   Groups, ViewBlock, ViewIndex, Slot, OccluderGraph,
+						   BvhMaskGraph](const FRDGPassContext& Context)
 				{
 					IRHICommandList& List = Context.CommandList;
 					const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
@@ -4053,8 +4476,10 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 						ERHIBufferState::StorageReadWrite);
 
 					// The slot's cull-view buffer was fenced by the admission task, so a mapped write here is
-					// stall-free (the same argument the instance scatter uses).
-					if (CullViewBuffers[ViewIndex][Slot].IsValid() && RHI != nullptr)
+					// stall-free (the same argument the instance scatter uses). When the hierarchy is ARMED
+					// the traverse pass already published this exact block (one writer per frame).
+					if (CullViewBuffers[ViewIndex][Slot].IsValid() && RHI != nullptr
+						&& ViewBlock.BvhParams.X <= 0.5f)
 					{
 						(void)RHI->UploadBuffer(CullViewBuffers[ViewIndex][Slot],
 							std::as_bytes(std::span<const FGPUDrivenCullView>(&ViewBlock, 1)));
@@ -4064,6 +4489,10 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
 					List.BindSampledTexture(0, OccluderGraph.IsValid()
 							? Context.GetRHITexture(OccluderGraph) : HzbFallback,
+						ERHISamplerType::NearestClamp);
+					// Sampled slot 1 = the TLAS candidate mask (the all-ones fallback when disarmed).
+					List.BindSampledTexture(1, BvhMaskGraph.IsValid()
+							? Context.GetRHITexture(BvhMaskGraph) : BvhMaskFallback,
 						ERHISamplerType::NearestClamp);
 					List.BindStorageBuffer(0, InstanceBuffer);
 					List.BindStorageBuffer(1, RangeBuffer);
@@ -4586,7 +5015,8 @@ bool FGPUDrivenModule::EnsureVisBufferPipeline(ERHIFormat DepthFormat)
 	Desc.StorageBufferBindingCount = 4; // 12 = instances, 13 = ranges, 14 = indices, 15 = the vertex stream
 	Desc.bDepthTest        = true;
 	Desc.bDepthWrite       = true;
-	Desc.DepthCompareOp    = ERHICompareOp::Less;
+	// Reverse-Z: near == 1.0, far == 0.0, so the closer fragment (greater depth) wins.
+	Desc.DepthCompareOp    = ERHICompareOp::Greater;
 	Desc.CullMode          = ERHICullMode::None;
 	Desc.DebugName         = "GPUDriven.VisBuffer";
 	const FRHIPipelineHandle Created = Render->GetOrCreateGraphicsPipeline(Desc);
@@ -4720,7 +5150,8 @@ FTaskHandle FGPUDrivenModule::AddVisBufferPass(IRDGBuilder& RDG, FRDGTextureHand
 				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
 				DepthAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
 				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
-				DepthAttachment.ClearDepth = 1.0f;
+				// Reverse-Z: clear to the FAR plane (0.0); the pipeline compares with `Greater`.
+				DepthAttachment.ClearDepth = 0.0f;
 
 				FRHIRenderingInfo Info{};
 				Info.RenderArea       = Extent;

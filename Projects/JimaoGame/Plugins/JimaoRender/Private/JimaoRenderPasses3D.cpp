@@ -4,12 +4,13 @@
 /// Pass topology (all on the host's flat RDG; every image barrier is DERIVED from the declarations):
 ///   Setup      `Jimao.SetupPass`      clears Hdr/Depth/Shadow and uploads the ring slot's UBO / SSBOs
 ///              `Jimao.EnvBakePass`     one 256x128 equirect sky probe (compute), first frame only
-///   Scene3D    `Jimao.ShadowPass`     depth-only sun map (statics + skinned enemies)
+///   Scene3D    `Jimao.ShadowPass`     depth-only sun map (statics + skinned enemies), STANDARD `[0,1]`
+///                                     orthographic depth: cleared to `1.0`, compared with `Less`
 ///              `Jimao.OpaquePass`     PBR statics, skinned enemies, the wet apron and the Gerstner sea
-///              `Jimao.SkyPass`        full-screen dawn cloud deck, `LessOrEqual`, no depth write
+///              `Jimao.SkyPass`        full-screen dawn cloud deck, `GreaterOrEqual`, no depth write
 ///              `Jimao.VfxWeatherPass` soft particles / sparks / tracers / decals, three blend states
-///              `Jimao.ViewModelPass`  PAC-9 + gloves in a CLEARED `[0, 0.05]` depth range, then the
-///                                     parallax holosight and the cross-star muzzle flash
+///              `Jimao.ViewModelPass`  PAC-9 + gloves in a CLEARED `[0.95, 1.0]` Reverse-Z depth window,
+///                                     then the parallax holosight and the cross-star muzzle flash
 ///
 /// The setup task is an EXPLICIT predecessor of every later pass (`GetTaskBuilder().DependsOn`): the
 /// uniform upload happens in its body, so the edge makes "this ring slot's buffers are written before
@@ -54,14 +55,17 @@ namespace
 }
 
 /// @brief A depth attachment with an explicit load op.
+///
+/// `ClearDepth` defaults to `0.0` — the engine-wide Reverse-Z FAR plane. The one pass that renders with a
+/// STANDARD `[0, 1]` projection (the `MakeOrtho` sun map) passes `1.0f` explicitly.
 [[nodiscard]] FRHIRenderingDepthAttachment MakeDepth(const FRDGPassContext& Context,
-	FRDGTextureHandle Handle, ERHILoadOp LoadOp)
+	FRDGTextureHandle Handle, ERHILoadOp LoadOp, float ClearDepth = 0.0f)
 {
 	FRHIRenderingDepthAttachment Attachment{};
 	Attachment.Texture    = Context.GetRHITexture(Handle);
 	Attachment.LoadOp     = LoadOp;
 	Attachment.StoreOp    = ERHIStoreOp::Store;
-	Attachment.ClearDepth = 1.0f;
+	Attachment.ClearDepth = ClearDepth;
 	return Attachment;
 }
 
@@ -188,10 +192,12 @@ void FJimaoRenderModule::AddSetupPass(IRDGBuilder& RDG, FTaskHandle& OutSetupTas
 					Commands.EndRendering();
 				}
 
-				// 2) The 2048x2048 sun map (a different render area from the frame's).
+				// 2) The 2048x2048 sun map (a different render area from the frame's). It uses a STANDARD
+				//    `MakeOrtho` projection (`z in [0,1]`, near == 0), so it keeps the standard clear (1.0)
+				//    and the standard `Less` compare -- Reverse-Z is deliberately NOT applied to it.
 				{
 					const FRHIRenderingDepthAttachment DepthAttachment =
-						MakeDepth(Context, Shadow, ERHILoadOp::Clear);
+						MakeDepth(Context, Shadow, ERHILoadOp::Clear, 1.0f);
 					FRHIRenderingInfo Info{};
 					Info.RenderArea       = ShadowExtent;
 					Info.DepthAttachment  = &DepthAttachment;
@@ -265,8 +271,10 @@ void FJimaoRenderModule::AddShadowPass(IRDGBuilder& RDG, FTaskHandle SetupTask)
 			return [this, Shadow, ShadowExtent](const FRDGPassContext& Context)
 			{
 				IRHICommandList& Commands = Context.CommandList;
+				// The sun map is a STANDARD-depth orthographic target: its clear value is 1.0, never the
+				// Reverse-Z 0.0 the main camera depth uses.
 				const FRHIRenderingDepthAttachment DepthAttachment =
-					MakeDepth(Context, Shadow, ERHILoadOp::Load);
+					MakeDepth(Context, Shadow, ERHILoadOp::Load, 1.0f);
 				FRHIRenderingInfo Info{};
 				Info.RenderArea      = ShadowExtent;
 				Info.DepthAttachment = &DepthAttachment;
@@ -526,7 +534,7 @@ void FJimaoRenderModule::AddSkyPass(IRDGBuilder& RDG, FTaskHandle SetupTask)
 		{
 			Pass.GetTaskBuilder().DependsOn(SetupTask);
 			Pass.WriteTexture(Hdr, ERHITextureState::ColorAttachment);
-			// Depth is only TESTED here (`LessOrEqual`, no write), so it stays an attachment.
+			// Depth is only TESTED here (`GreaterOrEqual`, no write), so it stays an attachment.
 			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
 
 			return [this, Hdr, Depth, Extent](const FRDGPassContext& Context)
@@ -663,9 +671,10 @@ void FJimaoRenderModule::AddViewModelPass(IRDGBuilder& RDG, FTaskHandle SetupTas
 				}
 				IRHICommandList& Commands = Context.CommandList;
 				const FRHIRenderingColorAttachment Color = MakeLoadColor(Context, Hdr);
-				// The weapon lives in its OWN depth range: the previous depth is CLEARED here, so the
-				// PAC-9 can never clip into a container wall, and the viewport's `[0, 0.05]` window keeps
-				// every weapon fragment packed into the top 5% of the depth buffer.
+				// The weapon lives in its OWN Reverse-Z depth window: the previous depth is CLEARED to the
+				// FAR plane (0.0) here, so the PAC-9 can never clip into a container wall, and the
+				// viewport's `[0.95, 1.0]` range keeps every weapon fragment packed into the NEAR 5% of
+				// the depth buffer (Reverse-Z: 1.0 is the near plane).
 				const FRHIRenderingDepthAttachment DepthAttachment =
 					MakeDepth(Context, Depth, ERHILoadOp::Clear);
 				FRHIRenderingInfo Info{};
@@ -674,7 +683,7 @@ void FJimaoRenderModule::AddViewModelPass(IRDGBuilder& RDG, FTaskHandle SetupTas
 				Info.DepthAttachment  = &DepthAttachment;
 				Commands.BeginRendering(Info);
 				Commands.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
-					static_cast<float>(Extent.Height), 0.0f, 0.05f);
+					static_cast<float>(Extent.Height), 0.95f, 1.0f);
 				Commands.SetScissor(0, 0, Extent.Width, Extent.Height);
 
 				const FRHIPipelineHandle ViewModel =

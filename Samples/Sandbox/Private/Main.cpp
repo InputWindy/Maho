@@ -17,6 +17,7 @@
 #include <Script/IScript.h>
 #include <ScriptBindings/IScriptBindings.h>
 #include <Physics/IPhysics.h>
+#include <SpatialAccel/ISpatialAccel.h>
 #include <NanoMesh/INanoMesh.h>
 #include <NanoMesh/NanoMeshCodec.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
@@ -1010,15 +1011,46 @@ void TestInterfaceMathAndStructure()
 	}
 	Expect(bEulerQuatAgree, "IMath: FromEulerXYZ quaternion reproduces the Euler MakeTRS matrix");
 
-	// 8d. Vulkan perspective: [0, 1] depth + Y flip
+	// 8d. Vulkan perspective: Reverse-Z ([1, 0], near == 1, far == 0) + Y flip
 	const Maho::FMat4 Projection = Maho::FMat4::Perspective(
 		60.0f * Maho::KDegToRad, 16.0f / 9.0f, 0.1f, 100.0f);
 	const Maho::FVec3 NearNdc = ProjectToNdc(Projection, Maho::FVec4{ 0.0f, 0.0f, -0.1f, 1.0f });
 	const Maho::FVec3 FarNdc  = ProjectToNdc(Projection, Maho::FVec4{ 0.0f, 0.0f, -100.0f, 1.0f });
-	Expect(NearlyEqual(NearNdc.Z, 0.0f) && NearlyEqual(FarNdc.Z, 1.0f),
-		"IMath: Perspective maps the near plane to NDC z=0 and the far plane to NDC z=1 (Vulkan [0,1])");
+	Expect(NearlyEqual(NearNdc.Z, 1.0f) && NearlyEqual(FarNdc.Z, 0.0f),
+		"IMath: Perspective is Reverse-Z (near plane -> NDC z=1, far plane -> NDC z=0, Vulkan [0,1])");
 	Expect(Projection.At(1, 1) < 0.0f,
 		"IMath: Perspective flips Y (M[1][1] < 0) to match Vulkan's Y-down NDC");
+
+	// 8d-2. Infinite-far Reverse-Z: near -> 1, and it decays monotonically toward 0 with no far term.
+	const Maho::FMat4 InfiniteProjection =
+		Maho::FMat4::PerspectiveInfiniteReverseZ(60.0f * Maho::KDegToRad, 16.0f / 9.0f, 0.1f);
+	const Maho::FVec3 InfiniteNear = ProjectToNdc(InfiniteProjection, Maho::FVec4{ 0.0f, 0.0f, -0.1f, 1.0f });
+	const Maho::FVec3 InfiniteFar  = ProjectToNdc(InfiniteProjection, Maho::FVec4{ 0.0f, 0.0f, -1.0e6f, 1.0f });
+	Expect(NearlyEqual(InfiniteNear.Z, 1.0f) && InfiniteFar.Z > 0.0f && InfiniteFar.Z < 1.0e-3f,
+		"IMath: PerspectiveInfiniteReverseZ maps the near plane to 1 and still separates a 1000 km point");
+
+	// 8d-3. 10 km Reverse-Z PRECISION: two points 1 km apart at 9 km / 10 km must stay distinguishable.
+	// This is the whole point of the switch: the separation lands at a MAGNITUDE of ~1.1e-6 (where a
+	// float resolves ~1.1e-13), i.e. thousands of representable steps, instead of being packed into the
+	// last fraction of [0,1] next to 1.0 where a standard projection leaves only a few hundred.
+	const Maho::FMat4 LongRangeProjection =
+		Maho::FMat4::Perspective(60.0f * Maho::KDegToRad, 16.0f / 9.0f, 0.1f, 10000.0f);
+	const Maho::FVec3 At9Km  = ProjectToNdc(LongRangeProjection, Maho::FVec4{ 0.0f, 0.0f, -9000.0f, 1.0f });
+	const Maho::FVec3 At10Km = ProjectToNdc(LongRangeProjection, Maho::FVec4{ 0.0f, 0.0f, -10000.0f, 1.0f });
+	const float Separation = At9Km.Z - At10Km.Z;
+	// The far plane lands on 0 up to the float rounding of `A * Far + B` (it can be a few 1e-9 below 0),
+	// so the assertion is "at the far plane" within a tiny epsilon rather than an exact 0.0.
+	Expect(At9Km.Z > At10Km.Z && At9Km.Z > 1.0e-7f && std::fabs(At10Km.Z) < 1.0e-7f,
+		"IMath: Reverse-Z at Near=0.1 / Far=10000 keeps z(9000 m) > z(10000 m) (monotonic, no collapse)");
+	Expect(Separation > 0.0f && Separation < 1.0e-3f,
+		"IMath: the 9 km / 10 km separation is small in [0,1] yet strictly positive");
+	// The decisive precision claim: at z(9000 m) the separation spans thousands of float ULPs, so a depth
+	// test still resolves the two surfaces. (`nextafter` is the exact spacing at that magnitude.)
+	const float ULP = std::nextafter(At9Km.Z, 1.0f) - At9Km.Z;
+	Expect(ULP > 0.0f && Separation > 1000.0f * ULP,
+		"IMath: Reverse-Z 10 km precision does not collapse (separation > 1000 ulps at z(9000 m))");
+	Expect(std::fabs(At9Km.X) < 1.0e-6f && std::fabs(At10Km.X) < 1.0e-6f,
+		"IMath: the on-axis 9 km / 10 km points project to x == 0 exactly");
 
 	// 8e. No aspect ratio on either camera struct (it belongs to the render target)
 	Expect(!CHasAspectMember<Maho::FCameraComponent> && !CHasAspectMember<Maho::FRenderCamera>,
@@ -1033,6 +1065,22 @@ void TestInterfaceMathAndStructure()
 	const Maho::FRHIExtent3D DefaultExtent{};
 	Expect(DefaultExtent.Width == 1 && DefaultExtent.Height == 1 && DefaultExtent.Depth == 1,
 		"IRHI: FRHIExtent3D keeps its own {1,1,1} texture-desc default");
+
+	// 8f-2. The appended texture-dimension fields are 100% backward compatible for every 2D texture, and
+	// the depth conventions are the Reverse-Z ones (clear 0.0, compare Greater).
+	const Maho::FRHITextureDesc DefaultTextureDesc{};
+	Expect(DefaultTextureDesc.Depth == 1
+			&& DefaultTextureDesc.Dimension == Maho::ERHITextureDimension::Texture2D,
+		"IRHI: FRHITextureDesc defaults to a 1-deep Texture2D (existing 2D call sites unchanged)");
+	Expect(Maho::ERHITextureDimension::Texture3D == static_cast<Maho::ERHITextureDimension>(1)
+			&& Maho::ERHITextureDimension::TextureCube == static_cast<Maho::ERHITextureDimension>(2),
+		"IRHI: ERHITextureDimension values are appended (2D == 0, 3D == 1, Cube == 2)");
+
+	const Maho::FRHIGraphicsPipelineDesc DefaultPipelineDesc{};
+	const Maho::FRHIRenderingDepthAttachment DefaultDepthAttachment{};
+	Expect(DefaultPipelineDesc.DepthCompareOp == Maho::ERHICompareOp::Greater
+			&& DefaultDepthAttachment.ClearDepth == 0.0f,
+		"IRHI: Reverse-Z defaults (DepthCompareOp == Greater, ClearDepth == 0.0)");
 
 	const Maho::ERHITextureUsage TextureUsage =
 		Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled;
@@ -11417,6 +11465,507 @@ void TestVirtualTextureCodecAndStreaming()
 	}
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 1B: the INDEPENDENT `SpatialAccel` plugin — 64 B BVH2, SAH / LBVH / refit, exact queries, determinism
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Every assertion here is graded against a BRUTE-FORCE ORACLE written in this file (a plain linear scan
+// with the documented query semantics), never against the plugin's own intermediate state: a tree that
+// "looks plausible" must still answer exactly what the linear scan answers, on every ray, every frustum
+// and every sphere. The plugin is installed ALONE -- no Log, no RHI, no Render -- which is the whole
+// point of an app-agnostic mechanism.
+
+namespace
+{
+
+/// @brief A deterministic LCG: the fixture (and therefore every expected answer) is identical everywhere.
+struct FSpatialTestRng
+{
+	std::uint32_t State = 0x12345678u;
+
+	[[nodiscard]] std::uint32_t NextU32() noexcept
+	{
+		State = State * 1664525u + 1013904223u;
+		return State;
+	}
+
+	[[nodiscard]] float NextUnit() noexcept
+	{
+		return static_cast<float>(NextU32() >> 8u) * (1.0f / 16777216.0f);
+	}
+
+	[[nodiscard]] float NextRange(float Lo, float Hi) noexcept { return Lo + (Hi - Lo) * NextUnit(); }
+};
+
+/// @brief `Count` deterministic boxes with `Min < Max` on every axis (a builder rejects an inverted box).
+void MakeSpatialTestBoxes(std::uint32_t Count, std::uint32_t Seed,
+	std::vector<Maho::FSpatialAabb>& Out)
+{
+	FSpatialTestRng Rng;
+	Rng.State = Seed;
+	Out.clear();
+	Out.reserve(Count);
+	for (std::uint32_t Index = 0; Index < Count; ++Index)
+	{
+		const float CenterX = Rng.NextRange(-40.0f, 40.0f);
+		const float CenterY = Rng.NextRange(-40.0f, 40.0f);
+		const float CenterZ = Rng.NextRange(-40.0f, 40.0f);
+		const float HalfX   = Rng.NextRange(0.05f, 3.0f);
+		const float HalfY   = Rng.NextRange(0.05f, 3.0f);
+		const float HalfZ   = Rng.NextRange(0.05f, 3.0f);
+		Out.push_back(Maho::FSpatialAabb{ Maho::FVec3{ CenterX - HalfX, CenterY - HalfY, CenterZ - HalfZ },
+			Maho::FVec3{ CenterX + HalfX, CenterY + HalfY, CenterZ + HalfZ } });
+	}
+}
+
+/// @brief The ORACLE's own slab test (`1 / direction`, `max(near) <= min(far)`).
+[[nodiscard]] bool OracleRayAabb(const Maho::FSpatialRay& Ray, const Maho::FVec3& InvDirection,
+	const Maho::FSpatialAabb& Box, float& OutEntry) noexcept
+{
+	const float T0X = (Box.Min.X - Ray.Origin.X) * InvDirection.X;
+	const float T0Y = (Box.Min.Y - Ray.Origin.Y) * InvDirection.Y;
+	const float T0Z = (Box.Min.Z - Ray.Origin.Z) * InvDirection.Z;
+	const float T1X = (Box.Max.X - Ray.Origin.X) * InvDirection.X;
+	const float T1Y = (Box.Max.Y - Ray.Origin.Y) * InvDirection.Y;
+	const float T1Z = (Box.Max.Z - Ray.Origin.Z) * InvDirection.Z;
+	const float NearT = (std::max)((std::max)((std::min)(T0X, T1X), (std::min)(T0Y, T1Y)),
+		(std::max)((std::min)(T0Z, T1Z), Ray.TMin));
+	const float FarT = (std::min)((std::min)((std::max)(T0X, T1X), (std::max)(T0Y, T1Y)),
+		(std::min)((std::max)(T0Z, T1Z), Ray.TMax));
+	OutEntry = NearT;
+	return NearT <= FarT;
+}
+
+[[nodiscard]] Maho::FVec3 OracleSafeDirection(const Maho::FVec3& Direction) noexcept
+{
+	const auto Snap = [](float Value)
+	{
+		if (std::fabs(Value) < 1.0e-8f)
+		{
+			return (Value < 0.0f) ? -1.0e-8f : 1.0e-8f;
+		}
+		return Value;
+	};
+	return Maho::FVec3{ Snap(Direction.X), Snap(Direction.Y), Snap(Direction.Z) };
+}
+
+/// @brief The exact nearest hit by LINEAR SCAN (the oracle the tree's ray answer is graded against).
+[[nodiscard]] bool OracleRay(const std::vector<Maho::FSpatialAabb>& Boxes, const Maho::FSpatialRay& Ray,
+	std::uint32_t& OutPrimitive, float& OutDistance)
+{
+	const Maho::FVec3 Safe = OracleSafeDirection(Ray.Direction);
+	const Maho::FVec3 Inv{ 1.0f / Safe.X, 1.0f / Safe.Y, 1.0f / Safe.Z };
+	bool  bHit    = false;
+	float BestT   = 0.0f;
+	std::uint32_t BestPrim = Maho::KSpatialInvalidIndex;
+	for (std::uint32_t Index = 0; Index < Boxes.size(); ++Index)
+	{
+		float Entry = 0.0f;
+		if (!OracleRayAabb(Ray, Inv, Boxes[Index], Entry))
+		{
+			continue;
+		}
+		if (!bHit || Entry < BestT || (Entry == BestT && Index < BestPrim))
+		{
+			bHit     = true;
+			BestT    = Entry;
+			BestPrim = Index;
+		}
+	}
+	OutPrimitive = BestPrim;
+	OutDistance  = BestT;
+	return bHit;
+}
+
+/// @brief The exact frustum answer by LINEAR SCAN (`dot(n, corner) + w >= 0` on the most-positive corner).
+[[nodiscard]] bool OracleBoxInsideFrustum(const Maho::FSpatialAabb& Box,
+	const std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount>& Planes) noexcept
+{
+	for (const Maho::FVec4& Plane : Planes)
+	{
+		const Maho::FVec3 Corner{ (Plane.X >= 0.0f) ? Box.Max.X : Box.Min.X,
+			(Plane.Y >= 0.0f) ? Box.Max.Y : Box.Min.Y, (Plane.Z >= 0.0f) ? Box.Max.Z : Box.Min.Z };
+		if (Plane.X * Corner.X + Plane.Y * Corner.Y + Plane.Z * Corner.Z + Plane.W < 0.0f)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void OracleFrustum(const std::vector<Maho::FSpatialAabb>& Boxes,
+	const std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount>& Planes,
+	std::vector<std::uint32_t>& Out)
+{
+	Out.clear();
+	for (std::uint32_t Index = 0; Index < Boxes.size(); ++Index)
+	{
+		if (OracleBoxInsideFrustum(Boxes[Index], Planes))
+		{
+			Out.push_back(Index);
+		}
+	}
+}
+
+/// @brief The exact sphere answer by LINEAR SCAN (`distance(center, box) <= radius`).
+[[nodiscard]] bool OracleBoxIntersectsSphere(const Maho::FSpatialAabb& Box, const Maho::FVec3& Center,
+	float Radius) noexcept
+{
+	const Maho::FVec3 Closest{ (std::min)((std::max)(Center.X, Box.Min.X), Box.Max.X),
+		(std::min)((std::max)(Center.Y, Box.Min.Y), Box.Max.Y),
+		(std::min)((std::max)(Center.Z, Box.Min.Z), Box.Max.Z) };
+	const float DX = Closest.X - Center.X;
+	const float DY = Closest.Y - Center.Y;
+	const float DZ = Closest.Z - Center.Z;
+	return (DX * DX + DY * DY + DZ * DZ) <= (Radius * Radius);
+}
+
+void OracleSphere(const std::vector<Maho::FSpatialAabb>& Boxes, const Maho::FVec3& Center, float Radius,
+	std::vector<std::uint32_t>& Out)
+{
+	Out.clear();
+	for (std::uint32_t Index = 0; Index < Boxes.size(); ++Index)
+	{
+		if (OracleBoxIntersectsSphere(Boxes[Index], Center, Radius))
+		{
+			Out.push_back(Index);
+		}
+	}
+}
+
+/// @brief The two query sets must be IDENTICAL element for element (both sides are sorted ascending).
+[[nodiscard]] bool SamePrimitiveSet(const std::vector<std::uint32_t>& Lhs,
+	const std::vector<std::uint32_t>& Rhs)
+{
+	return Lhs == Rhs;
+}
+
+/// @brief A six-plane box frustum (`|x|, |y|, |z| <= Extent`), the tightest fixture that really prunes.
+[[nodiscard]] std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount> MakeBoxFrustum(float Extent)
+{
+	std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount> Planes{};
+	Planes[0] = Maho::FVec4{ 1.0f, 0.0f, 0.0f, Extent };
+	Planes[1] = Maho::FVec4{ -1.0f, 0.0f, 0.0f, Extent };
+	Planes[2] = Maho::FVec4{ 0.0f, 1.0f, 0.0f, Extent };
+	Planes[3] = Maho::FVec4{ 0.0f, -1.0f, 0.0f, Extent };
+	Planes[4] = Maho::FVec4{ 0.0f, 0.0f, 1.0f, Extent };
+	Planes[5] = Maho::FVec4{ 0.0f, 0.0f, -1.0f, Extent };
+	return Planes;
+}
+
+/// @brief The 50 deterministic rays both builders are queried with.
+[[nodiscard]] std::vector<Maho::FSpatialRay> MakeSpatialTestRays()
+{
+	FSpatialTestRng Rng;
+	Rng.State = 0xC0FFEEu;
+	std::vector<Maho::FSpatialRay> Rays;
+	Rays.reserve(50);
+	for (std::uint32_t Index = 0; Index < 50u; ++Index)
+	{
+		Maho::FSpatialRay Ray;
+		Ray.Origin    = Maho::FVec3{ Rng.NextRange(-90.0f, 90.0f), Rng.NextRange(-90.0f, 90.0f),
+			 Rng.NextRange(-90.0f, 90.0f) };
+		Ray.Direction = Maho::FVec3{ Rng.NextRange(-1.0f, 1.0f), Rng.NextRange(-1.0f, 1.0f),
+			Rng.NextRange(-1.0f, 1.0f) };
+		if (std::fabs(Ray.Direction.X) + std::fabs(Ray.Direction.Y) + std::fabs(Ray.Direction.Z) < 0.1f)
+		{
+			Ray.Direction = Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+		}
+		Ray.TMin = 0.0f;
+		Ray.TMax = 400.0f;
+		Rays.push_back(Ray);
+	}
+	return Rays;
+}
+
+/// @brief `PrimIndices` must be a PERMUTATION of `0 .. N-1` (every primitive exactly once).
+[[nodiscard]] bool IsPrimitivePermutation(const Maho::FSpatialBvh& Bvh, std::uint32_t Count)
+{
+	if (Bvh.PrimIndices.size() != Count)
+	{
+		return false;
+	}
+	std::vector<std::uint32_t> Seen(Count, 0u);
+	for (const std::uint32_t Primitive : Bvh.PrimIndices)
+	{
+		if (Primitive >= Count || Seen[Primitive] != 0u)
+		{
+			return false;
+		}
+		Seen[Primitive] = 1u;
+	}
+	return true;
+}
+
+/// @brief `true` when two trees are byte-identical (the determinism contract).
+[[nodiscard]] bool SameTree(const Maho::FSpatialBvh& A, const Maho::FSpatialBvh& B)
+{
+	if (A.Nodes.size() != B.Nodes.size() || A.PrimIndices != B.PrimIndices)
+	{
+		return false;
+	}
+	if (A.Nodes.empty())
+	{
+		return true;
+	}
+	return std::memcmp(A.Nodes.data(), B.Nodes.data(), A.Nodes.size() * sizeof(Maho::FSpatialBvhNode)) == 0;
+}
+
+/// @brief Every ray answer must equal the oracle's (id EXACT, distance within a tight epsilon).
+void ExpectRaysMatchOracle(const Maho::ISpatialAccelService& Service, const Maho::FSpatialBvh& Bvh,
+	const std::vector<Maho::FSpatialAabb>& Boxes, const std::vector<Maho::FSpatialRay>& Rays,
+	const char* Label)
+{
+	std::uint32_t Mismatches = 0;
+	for (const Maho::FSpatialRay& Ray : Rays)
+	{
+		Maho::FSpatialHit Hit;
+		const bool        bHit = Service.QueryRay(Bvh, Ray, Hit);
+		std::uint32_t     OraclePrimitive = Maho::KSpatialInvalidIndex;
+		float             OracleDistance  = 0.0f;
+		const bool        bOracle = OracleRay(Boxes, Ray, OraclePrimitive, OracleDistance);
+		if (bHit != bOracle)
+		{
+			++Mismatches;
+			continue;
+		}
+		if (!bHit)
+		{
+			continue;
+		}
+		const float Tolerance = 1.0e-4f * (std::max)(1.0f, std::fabs(OracleDistance));
+		if (Hit.PrimitiveId != OraclePrimitive || std::fabs(Hit.Distance - OracleDistance) > Tolerance)
+		{
+			++Mismatches;
+		}
+	}
+	Expect(Mismatches == 0, Label);
+}
+
+/// @brief The frustum / sphere answers must equal the oracle's, AND the tree must really have pruned.
+void ExpectFrustumMatchesOracle(const Maho::ISpatialAccelService& Service, const Maho::FSpatialBvh& Bvh,
+	const std::vector<Maho::FSpatialAabb>& Boxes,
+	const std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount>& Planes, const char* Label,
+	const char* PruneLabel)
+{
+	std::vector<std::uint32_t> TreePrimitives;
+	Maho::FSpatialQueryStats  Stats;
+	const bool bHit = Service.QueryFrustum(Bvh, std::span<const Maho::FVec4>(Planes.data(), Planes.size()),
+		TreePrimitives, &Stats);
+	std::vector<std::uint32_t> OraclePrimitives;
+	OracleFrustum(Boxes, Planes, OraclePrimitives);
+	Expect(SamePrimitiveSet(TreePrimitives, OraclePrimitives), Label);
+	Expect(bHit == !OraclePrimitives.empty(), "SpatialAccel: the frustum query reports the oracle's hit state");
+	Expect(Stats.CulledSubtrees > 0u && Stats.VisitedNodes < Bvh.GetNodeCount(),
+		PruneLabel);
+	Expect(Stats.TestedPrimitives >= TreePrimitives.size(),
+		"SpatialAccel: every reported primitive was individually TESTED against the planes (a band AABB "
+		"never stands in for a per-primitive answer)");
+}
+
+} // namespace
+
+void TestSpatialAccelPlugin()
+{
+	// The layout contract IS the GPU contract: a 64 B node with a trivially copyable body.
+	static_assert(sizeof(Maho::FSpatialBvhNode) == 64 && std::is_trivially_copyable_v<Maho::FSpatialBvhNode>,
+		"the BVH node must stay one 64 B GPU cache line");
+	static_assert(Maho::KSpatialMaxLeafPrimitives == 4u && Maho::KSpatialSahBinCount == 16u,
+		"the documented SAH shape (4 primitives per leaf, 16 bins)");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetSpatialAccel() == nullptr,
+		"SpatialAccel: no ISpatialAccelService exists before SpatialAccel.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "SpatialAccel" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("SpatialAccel"),
+		"SpatialAccel: InstallBatch installed SpatialAccel.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr,
+		"SpatialAccel: zero window / GPU / render dependency (a CLI or server process can build a tree)");
+
+	Maho::ISpatialAccelService* Service = Maho::GetSpatialAccel();
+	Expect(Service != nullptr,
+		"SpatialAccel: GetSpatialAccel() resolved across the DLL boundary without RTTI");
+	if (Service == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ── The fixture: 500 deterministic AABBs ─────────────────────────────────────────────────
+	constexpr std::uint32_t KPrimitiveCount = 500u;
+	std::vector<Maho::FSpatialAabb> Boxes;
+	MakeSpatialTestBoxes(KPrimitiveCount, 0x5EEDu, Boxes);
+	Expect(Boxes.size() == KPrimitiveCount,
+		"SpatialAccel fixture: 500 deterministic AABBs were generated");
+
+	const std::vector<Maho::FSpatialRay> Rays = MakeSpatialTestRays();
+	const std::array<Maho::FVec4, Maho::KSpatialFrustumPlaneCount> Frustum = MakeBoxFrustum(10.0f);
+
+	// ── The STATIC SAH tree ──────────────────────────────────────────────────────────────────
+	Maho::FSpatialBvh Sah;
+	Expect(Service->BuildStaticBvh(Boxes, Sah),
+		"SpatialAccel: BuildStaticBvh built the 500-primitive SAH tree");
+	Expect(Sah.IsValid() && Sah.GetPrimCount() == KPrimitiveCount,
+		"SpatialAccel: the SAH tree addresses every primitive");
+	Expect(Sah.GetNodeCount() > 0u && Sah.GetNodeCount() < KPrimitiveCount,
+		"SpatialAccel: the SAH tree is a real hierarchy (more than one primitive per leaf)");
+	Expect(IsPrimitivePermutation(Sah, KPrimitiveCount),
+		"SpatialAccel: the SAH leaf bands are a PERMUTATION of 0..N-1 (every primitive exactly once)");
+	{
+		// The root box must enclose every primitive: it is what a whole-tree reject is decided on.
+		bool bRootEnclosesScene = true;
+		for (const Maho::FSpatialAabb& Box : Boxes)
+		{
+			bRootEnclosesScene = bRootEnclosesScene && Box.Min.X >= Sah.RootBounds.Min.X
+				&& Box.Min.Y >= Sah.RootBounds.Min.Y && Box.Min.Z >= Sah.RootBounds.Min.Z
+				&& Box.Max.X <= Sah.RootBounds.Max.X && Box.Max.Y <= Sah.RootBounds.Max.Y
+				&& Box.Max.Z <= Sah.RootBounds.Max.Z;
+		}
+		Expect(bRootEnclosesScene,
+			"SpatialAccel: the root bounds enclose every primitive (a whole-tree reject is sound)");
+	}
+
+	ExpectRaysMatchOracle(*Service, Sah, Boxes, Rays,
+		"SpatialAccel: HARD: all 50 SAH ray queries answer EXACTLY what the linear oracle answers");
+	ExpectFrustumMatchesOracle(*Service, Sah, Boxes, Frustum,
+		"SpatialAccel: HARD: the SAH frustum set is identical to the linear oracle's",
+		"SpatialAccel: the SAH frustum query really PRUNED (fewer visited nodes than nodes, subtrees "
+		"culled)");
+
+	{
+		std::vector<std::uint32_t> TreePrimitives;
+		std::vector<std::uint32_t> OraclePrimitives;
+		Maho::FSpatialQueryStats  Stats;
+		(void)Service->QuerySphere(Sah, Maho::FVec3{ 0.0f, 0.0f, 0.0f }, 12.0f, TreePrimitives, &Stats);
+		OracleSphere(Boxes, Maho::FVec3{ 0.0f, 0.0f, 0.0f }, 12.0f, OraclePrimitives);
+		Expect(SamePrimitiveSet(TreePrimitives, OraclePrimitives),
+			"SpatialAccel: HARD: the SAH sphere set is identical to the linear oracle's");
+		Expect(Stats.CulledSubtrees > 0u,
+			"SpatialAccel: the SAH sphere query really pruned subtrees");
+	}
+
+	// A ray that leaves the scene entirely must answer "no hit" (never a stale last hit).
+	{
+		Maho::FSpatialRay      MissRay;
+		MissRay.Origin    = Maho::FVec3{ 5000.0f, 5000.0f, 5000.0f };
+		MissRay.Direction = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+		MissRay.TMax      = 10.0f;
+		Maho::FSpatialHit Miss;
+		Expect(!Service->QueryRay(Sah, MissRay, Miss) && !Miss.bHit,
+			"SpatialAccel: a ray that leaves the scene answers 'no hit'");
+	}
+
+	// ── The DYNAMIC Morton LBVH ─────────────────────────────────────────────────────────────
+	Maho::FSpatialBvh Lbvh;
+	Expect(Service->BuildDynamicLBVH(Boxes, Lbvh),
+		"SpatialAccel: BuildDynamicLBVH built the 500-primitive Morton tree");
+	Expect(Lbvh.GetPrimCount() == KPrimitiveCount && Lbvh.GetNodeCount() == KPrimitiveCount - 1u,
+		"SpatialAccel: the LBVH is one leaf per primitive (N-1 internal nodes)");
+	Expect(IsPrimitivePermutation(Lbvh, KPrimitiveCount),
+		"SpatialAccel: the LBVH leaves are a permutation of 0..N-1 too");
+
+	ExpectRaysMatchOracle(*Service, Lbvh, Boxes, Rays,
+		"SpatialAccel: HARD: all 50 LBVH ray queries answer EXACTLY what the linear oracle answers");
+	ExpectFrustumMatchesOracle(*Service, Lbvh, Boxes, Frustum,
+		"SpatialAccel: HARD: the LBVH frustum set is identical to the linear oracle's",
+		"SpatialAccel: the LBVH frustum query really PRUNED");
+	{
+		std::vector<std::uint32_t> TreePrimitives;
+		std::vector<std::uint32_t> OraclePrimitives;
+		(void)Service->QuerySphere(Lbvh, Maho::FVec3{ -15.0f, 4.0f, 8.0f }, 9.0f, TreePrimitives, nullptr);
+		OracleSphere(Boxes, Maho::FVec3{ -15.0f, 4.0f, 8.0f }, 9.0f, OraclePrimitives);
+		Expect(SamePrimitiveSet(TreePrimitives, OraclePrimitives),
+			"SpatialAccel: HARD: the LBVH sphere set is identical to the linear oracle's");
+	}
+
+	// ── DETERMINISM: the same input must produce a BYTE-IDENTICAL node array ────────────────
+	{
+		Maho::FSpatialBvh SecondSah;
+		Maho::FSpatialBvh SecondLbvh;
+		Expect(Service->BuildStaticBvh(Boxes, SecondSah) && Service->BuildDynamicLBVH(Boxes, SecondLbvh),
+			"SpatialAccel: both builders ran a second time on the same input");
+		Expect(SameTree(Sah, SecondSah),
+			"SpatialAccel: HARD: the SAH build is DETERMINISTIC (identical nodes, byte for byte)");
+		Expect(SameTree(Lbvh, SecondLbvh),
+			"SpatialAccel: HARD: the LBVH build is DETERMINISTIC (identical nodes, byte for byte)");
+	}
+
+	// ── REFIT: move a third of the scene, refit in place, re-query ──────────────────────────
+	{
+		std::vector<Maho::FSpatialAabb> Moved = Boxes;
+		for (std::uint32_t Index = 0; Index < KPrimitiveCount; Index += 3u)
+		{
+			const Maho::FVec3 Shift{ 3.0f, -7.0f, 1.5f };
+			Moved[Index].Min = Maho::FVec3{ Moved[Index].Min.X + Shift.X, Moved[Index].Min.Y + Shift.Y,
+				Moved[Index].Min.Z + Shift.Z };
+			Moved[Index].Max = Maho::FVec3{ Moved[Index].Max.X + Shift.X, Moved[Index].Max.Y + Shift.Y,
+				Moved[Index].Max.Z + Shift.Z };
+		}
+
+		const std::size_t SahNodesBefore  = Sah.GetNodeCount();
+		const std::size_t LbvhNodesBefore = Lbvh.GetNodeCount();
+		const std::vector<std::uint32_t> SahOrderBefore  = Sah.PrimIndices;
+		const std::vector<std::uint32_t> LbvhOrderBefore = Lbvh.PrimIndices;
+
+		Expect(Service->RefitBvh(Sah, Moved) && Service->RefitBvh(Lbvh, Moved),
+			"SpatialAccel: both trees refitted in place from the moved bounds");
+		Expect(Sah.GetNodeCount() == SahNodesBefore && Lbvh.GetNodeCount() == LbvhNodesBefore,
+			"SpatialAccel: HARD: a refit never changes the node count (it is in place, never a rebuild)");
+		Expect(Sah.PrimIndices == SahOrderBefore && Lbvh.PrimIndices == LbvhOrderBefore,
+			"SpatialAccel: HARD: a refit never changes the topology (the leaf order is untouched)");
+
+		ExpectRaysMatchOracle(*Service, Sah, Moved, Rays,
+			"SpatialAccel: HARD: the SAH ray answers survive the refit (still exact vs the oracle)");
+		ExpectRaysMatchOracle(*Service, Lbvh, Moved, Rays,
+			"SpatialAccel: HARD: the LBVH ray answers survive the refit (still exact vs the oracle)");
+		ExpectFrustumMatchesOracle(*Service, Sah, Moved, Frustum,
+			"SpatialAccel: HARD: the SAH frustum set survives the refit",
+			"SpatialAccel: the refitted SAH frustum query still prunes");
+		ExpectFrustumMatchesOracle(*Service, Lbvh, Moved, Frustum,
+			"SpatialAccel: HARD: the LBVH frustum set survives the refit",
+			"SpatialAccel: the refitted LBVH frustum query still prunes");
+
+		// A refit whose element count disagrees cannot change the topology, so it must be refused.
+		std::vector<Maho::FSpatialAabb> WrongCount(Moved.begin(), Moved.end() - 1);
+		Expect(!Service->RefitBvh(Sah, WrongCount),
+			"SpatialAccel: a refit with the wrong primitive count is refused (never a silent rebuild)");
+	}
+
+	// ── Degenerate inputs ───────────────────────────────────────────────────────────────────
+	{
+		Maho::FSpatialBvh Empty;
+		Expect(!Service->BuildStaticBvh(std::span<const Maho::FSpatialAabb>(), Empty) && !Empty.IsValid(),
+			"SpatialAccel: an empty input is refused and leaves no tree behind");
+
+		std::vector<Maho::FSpatialAabb> Single(Boxes.begin(), Boxes.begin() + 1);
+		Maho::FSpatialBvh LeafOnly;
+		Expect(Service->BuildStaticBvh(Single, LeafOnly) && LeafOnly.GetNodeCount() == 0u
+				&& LeafOnly.GetPrimCount() == 1u,
+			"SpatialAccel: a one-primitive static build is a LEAF-ONLY tree (no internal node)");
+		Maho::FSpatialRay Through = Rays[0];
+		Maho::FSpatialHit Hit;
+		std::uint32_t     OraclePrimitive = Maho::KSpatialInvalidIndex;
+		float             OracleDistance  = 0.0f;
+		const bool        bHit            = Service->QueryRay(LeafOnly, Through, Hit);
+		const bool        bOracle         = OracleRay(Single, Through, OraclePrimitive, OracleDistance);
+		Expect(bHit == bOracle && (!bHit || Hit.PrimitiveId == OraclePrimitive),
+			"SpatialAccel: a leaf-only tree answers exactly like the oracle");
+	}
+
+	// ── The GPU upload path is LATE-BOUND: with no RHI there is nothing to leak ─────────────
+	Expect(Maho::GetRHI() == nullptr && Maho::GetRenderService() == nullptr,
+		"SpatialAccel: the plugin still owns no GPU object after every query (the upload pair is "
+		"late-bound to a caller-supplied IRHI)");
+
+	Modules.UninstallAll();
+	Expect(Maho::GetSpatialAccel() == nullptr,
+		"SpatialAccel: UninstallAll withdrew the service");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -11445,6 +11994,7 @@ int main()
 	TestPlatformCursorLockHeadless();
 	TestPhysicsPlugin();
 	TestNanoMeshPlugin();
+	TestSpatialAccelPlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();
