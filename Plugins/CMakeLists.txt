@@ -38,6 +38,21 @@ add_subdirectory(Asset)
 # `.lib`, and `Asset` is probed at run time through `GetAssetService()`.
 add_subdirectory(NanoMesh)
 add_subdirectory(Render)
+# `VoxelSDF` is the INDEPENDENT voxel / SDF mechanism (Batch 2, subtask 2A): a two-level sparse brick
+# volume, a pure-CPU exact mesh-SDF baker with a `.masset` payload, and a four-cascade toroidal 3D
+# clipmap. It is configured right after `Render` because its Private sources name `Render.Interfaces`
+# (the `Setup`-stage feature) and its `.masset` codec header names `Asset.Interfaces` -- both are
+# include-path-only targets, so `VoxelSDF.dll` still imports nothing but MahoCore + CRT + KERNEL32 and
+# falls back to its CPU-only surface when no RHI / Render / Asset is installed.
+add_subdirectory(VoxelSDF)
+# `SurfaceCache` is the INDEPENDENT surface-cache mechanism (Batch 2, subtask 2B): six-face mesh cards, a
+# binary-buddy atlas, the static G-Buffer capture / temporal compute relight split, octahedral probes and
+# the sky TextureCube + L2 SH bake. It is configured right after `Render` (its Private sources name the
+# header-only `Render.Interfaces` target for the `Setup`-stage feature and the GLSL -> SPIR-V bridge), so
+# `SurfaceCache.dll` still imports nothing but MahoCore + CRT + KERNEL32 and falls back to its CPU-only
+# surface when no RHI / Render is installed. It shares NOTHING with `VoxelSDF` -- the two are sibling
+# modules, and either one installs without the other.
+add_subdirectory(SurfaceCache)
 # `SpatialAccel` is the engine's spatial-acceleration mechanism: a 64 B BVH2 with inlined child AABBs,
 # a 16-bin SAH builder, a Morton LBVH builder, an in-place O(N) refit, three exact CPU queries and the
 # GPU upload + the standard GLSL traversal snippet. It is configured AFTER `Render` (its Private sources

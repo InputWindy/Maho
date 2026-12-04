@@ -63,9 +63,22 @@ maho_group_sources(MahoSandbox)
 # ALONE (no Log, no Platform, no RHI, no Render) and grades the SAH tree, the Morton LBVH, the in-place
 # refit and all three queries against a brute-force oracle written inside the test. Only its header-only
 # `.Interfaces` target is named -- `SpatialAccel.lib` is never linked.
+#
+# `VoxelSDF` (Batch 2 / 2A) is the same kind of entry: `TestVoxelSdfPlugin` installs the voxel / SDF
+# plugin ALONE (no Log, no Platform, no RHI, no Render, no Asset) and drives the exact mesh-SDF bake, the
+# two-level sparse brick volume with its 1-texel border, the `.masset` payload (in memory and on disk
+# through the OPTIONAL asset hub) -- all through `Maho::GetVoxelSDF()`, so `VoxelSDF.lib` is never
+# linked either.
+#
+# `SurfaceCache` (Batch 2 / 2B) is the same kind of entry, and it shares NOTHING with `VoxelSDF`:
+# `TestSurfaceCachePlugin` installs the surface-cache plugin ALONE (no Log, no Platform, no RHI, no
+# Render, no Asset) and drives the six-face card projector, the static G-Buffer rasterizer, the 2D
+# binary-buddy atlas (mixed 16/32/64/128, coalescing, LRU) and the octahedral probe codec with its
+# mirrored 1-texel guard -- through `Maho::GetSurfaceCache()`, so `SurfaceCache.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel)
+	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel VoxelSDF
+	SurfaceCache)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -98,6 +111,8 @@ target_link_libraries(MahoSandbox PRIVATE
 	PCGAudio.Interfaces
 	VirtualTexture.Interfaces
 	SpatialAccel.Interfaces
+	VoxelSDF.Interfaces
+	SurfaceCache.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

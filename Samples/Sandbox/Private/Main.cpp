@@ -21,6 +21,13 @@
 #include <NanoMesh/INanoMesh.h>
 #include <NanoMesh/NanoMeshCodec.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
+// Batch 2 / 2A: the INDEPENDENT voxel / SDF plugin. Header-only include paths -- `VoxelSDF.lib` is
+// never linked, the service is resolved through `Maho::GetVoxelSDF()` at run time.
+#include <VoxelSDF/IVoxelSDF.h>
+#include <VoxelSDF/VoxelSDFCodec.h>
+// Batch 2 / 2B: the INDEPENDENT surface-cache plugin (mesh cards + buddy atlas + octahedral probes).
+// Same contract: header-only include path, resolved through `Maho::GetSurfaceCache()`.
+#include <SurfaceCache/ISurfaceCache.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -11966,6 +11973,1346 @@ void TestSpatialAccelPlugin()
 		"SpatialAccel: UninstallAll withdrew the service");
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Batch 2 / 2A: the INDEPENDENT `VoxelSDF` plugin
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// What this group proves, and why each piece is load-bearing:
+//   1. `VoxelSDF.dll` installs and runs ALONE -- no Log, no Platform, no RHI, no Render, no Asset --
+//      and bakes an EXACT signed distance from a real closed mesh (inside < 0 / surface ~ 0 / outside
+//      > 0), deterministically, with a non-uniform-scale world sample that never OVER-estimates.
+//   2. The two-level sparse brick volume really compresses: pure-air and deep-interior bricks cost zero
+//      level-2 storage, `EmptyCells > 0`, and the 1-texel protective border makes the trilinear field
+//      continuous ACROSS a brick seam instead of jumping.
+//   3. The `.masset` payload round-trips in memory and on disk through the OPTIONAL asset Hub (the codec
+//      is registered by name, a guid-addressed load decodes it, and unloading the plugin withdraws it),
+//      and every corrupt header is refused before a single byte is allocated.
+namespace
+{
+
+/// @brief A deterministic UV sphere: `Segments x Rings` quads, duplicated pole vertices (watertight).
+void MakeSphereMesh(float Radius, std::uint32_t Segments, std::uint32_t Rings,
+	std::vector<Maho::FVec3>& OutPositions, std::vector<std::uint32_t>& OutIndices)
+{
+	OutPositions.clear();
+	OutIndices.clear();
+	for (std::uint32_t Ring = 0; Ring <= Rings; ++Ring)
+	{
+		const float Theta = -Maho::KPi * 0.5f
+			+ Maho::KPi * static_cast<float>(Ring) / static_cast<float>(Rings);
+		const float Cos = std::cos(Theta);
+		const float Sin = std::sin(Theta);
+		for (std::uint32_t Segment = 0; Segment < Segments; ++Segment)
+		{
+			const float Phi = Maho::KTwoPi * static_cast<float>(Segment)
+				/ static_cast<float>(Segments);
+			OutPositions.push_back(Maho::FVec3{ Radius * Cos * std::cos(Phi), Radius * Sin,
+				Radius * Cos * std::sin(Phi) });
+		}
+	}
+	for (std::uint32_t Ring = 0; Ring < Rings; ++Ring)
+	{
+		for (std::uint32_t Segment = 0; Segment < Segments; ++Segment)
+		{
+			const std::uint32_t Next = (Segment + 1u) % Segments;
+			const std::uint32_t V00  = Ring * Segments + Segment;
+			const std::uint32_t V01  = Ring * Segments + Next;
+			const std::uint32_t V10  = (Ring + 1u) * Segments + Segment;
+			const std::uint32_t V11  = (Ring + 1u) * Segments + Next;
+			OutIndices.push_back(V00);
+			OutIndices.push_back(V10);
+			OutIndices.push_back(V11);
+			OutIndices.push_back(V00);
+			OutIndices.push_back(V11);
+			OutIndices.push_back(V01);
+		}
+	}
+}
+
+/// @brief A watertight axis-aligned box (12 triangles) -- the fixture the exact world SDF is known for.
+void MakeBoxMesh(const Maho::FVec3& HalfExtent, std::vector<Maho::FVec3>& OutPositions,
+	std::vector<std::uint32_t>& OutIndices)
+{
+	const float X = HalfExtent.X;
+	const float Y = HalfExtent.Y;
+	const float Z = HalfExtent.Z;
+	OutPositions = { Maho::FVec3{ -X, -Y, -Z }, Maho::FVec3{ X, -Y, -Z }, Maho::FVec3{ X, Y, -Z },
+		Maho::FVec3{ -X, Y, -Z }, Maho::FVec3{ -X, -Y, Z }, Maho::FVec3{ X, -Y, Z },
+		Maho::FVec3{ X, Y, Z }, Maho::FVec3{ -X, Y, Z } };
+	OutIndices = { 0u, 1u, 2u, 0u, 2u, 3u, 4u, 6u, 5u, 4u, 7u, 6u, 0u, 4u, 5u, 0u, 5u, 1u, 1u, 5u, 6u,
+		1u, 6u, 2u, 2u, 6u, 7u, 2u, 7u, 3u, 3u, 7u, 4u, 3u, 4u, 0u };
+}
+
+/// @brief The analytic signed distance of an axis-aligned box (the non-uniform-scale oracle).
+[[nodiscard]] float AnalyticBoxSdf(const Maho::FVec3& P, const Maho::FVec3& HalfExtent) noexcept
+{
+	const float Qx = std::fabs(P.X) - HalfExtent.X;
+	const float Qy = std::fabs(P.Y) - HalfExtent.Y;
+	const float Qz = std::fabs(P.Z) - HalfExtent.Z;
+	const float OutsideX = (std::max)(Qx, 0.0f);
+	const float OutsideY = (std::max)(Qy, 0.0f);
+	const float OutsideZ = (std::max)(Qz, 0.0f);
+	const float Inside   = (std::min)((std::max)(Qx, (std::max)(Qy, Qz)), 0.0f);
+	return std::sqrt(OutsideX * OutsideX + OutsideY * OutsideY + OutsideZ * OutsideZ) + Inside;
+}
+
+/// @brief The analytic signed distance of a sphere (the sparse-volume oracle).
+[[nodiscard]] float AnalyticSphereSdf(const Maho::FVec3& P, float Radius) noexcept
+{
+	return P.Length() - Radius;
+}
+
+struct FSphereSamplerContext
+{
+	float Radius = 1.0f;
+};
+
+/// @brief The `FSdfVolumeSamplerFn` the sparse build calls (a plain function pointer, ABI-safe).
+float SampleSphereField(const Maho::FVec3& WorldPos, void* UserData)
+{
+	const auto* Context = static_cast<const FSphereSamplerContext*>(UserData);
+	return AnalyticSphereSdf(WorldPos, (Context != nullptr) ? Context->Radius : 1.0f);
+}
+
+/// @brief Byte-for-byte equality of two baked blocks (the determinism / round-trip contract).
+[[nodiscard]] bool SameMeshSdfAsset(const Maho::FMeshSdfAsset& A, const Maho::FMeshSdfAsset& B)
+{
+	if (A.ResolutionX != B.ResolutionX || A.ResolutionY != B.ResolutionY
+		|| A.ResolutionZ != B.ResolutionZ || A.MaxDistance != B.MaxDistance)
+	{
+		return false;
+	}
+	if (A.BoundsMin.X != B.BoundsMin.X || A.BoundsMin.Y != B.BoundsMin.Y
+		|| A.BoundsMin.Z != B.BoundsMin.Z || A.BoundsMax.X != B.BoundsMax.X
+		|| A.BoundsMax.Y != B.BoundsMax.Y || A.BoundsMax.Z != B.BoundsMax.Z)
+	{
+		return false;
+	}
+	return A.Voxels.size() == B.Voxels.size()
+		&& (A.Voxels.empty() || std::memcmp(A.Voxels.data(), B.Voxels.data(), A.Voxels.size()) == 0);
+}
+
+/// @brief Overwrites one `u32` of a byte image (the negative-codec corruption helper).
+void PatchU32(std::vector<std::byte>& Bytes, std::size_t Offset, std::uint32_t Value)
+{
+	for (std::size_t Index = 0; Index < sizeof(std::uint32_t); ++Index)
+	{
+		Bytes[Offset + Index] = static_cast<std::byte>((Value >> (8u * Index)) & 0xFFu);
+	}
+}
+
+/// @brief Overwrites one `u64` of a byte image.
+void PatchU64(std::vector<std::byte>& Bytes, std::size_t Offset, std::uint64_t Value)
+{
+	for (std::size_t Index = 0; Index < sizeof(std::uint64_t); ++Index)
+	{
+		Bytes[Offset + Index] = static_cast<std::byte>((Value >> (8u * Index)) & 0xFFu);
+	}
+}
+
+} // namespace
+
+void TestVoxelSdfPlugin()
+{
+	// The brick geometry IS the format: a wrong constant here would silently change every shader.
+	static_assert(Maho::KVoxelBrickUsable == 6u && Maho::KVoxelBrickBorder == 1u
+			&& Maho::KVoxelBrickPhysical == 8u && Maho::KVoxelBrickTexels == 512u,
+		"a physical brick is 6 usable + a 1-texel border on each side = 8^3 texels");
+	static_assert(Maho::KVoxelSdfClipmapCascades == 4u,
+		"the toroidal clipmap has exactly four nested cascades");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetVoxelSDF() == nullptr,
+		"VoxelSDF: no IVoxelSDFService exists before VoxelSDF.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "VoxelSDF" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("VoxelSDF"),
+		"VoxelSDF: InstallBatch installed VoxelSDF.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr,
+		"VoxelSDF: zero window / GPU / render / asset dependency (a CLI or cook process can bake)");
+
+	Maho::IVoxelSDFService* Voxel = Maho::GetVoxelSDF();
+	Expect(Voxel != nullptr, "VoxelSDF: GetVoxelSDF() resolved across the DLL boundary without RTTI");
+	if (Voxel == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) EXACT mesh SDF: inside < 0 / surface ~ 0 / outside > 0, plus determinism
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	std::vector<Maho::FVec3>   SpherePositions;
+	std::vector<std::uint32_t> SphereIndices;
+	constexpr std::uint32_t    KSphereResolution = 20u;
+	MakeSphereMesh(1.0f, 24u, 12u, SpherePositions, SphereIndices);
+	Expect(SpherePositions.size() == 13u * 24u && SphereIndices.size() == 24u * 12u * 6u,
+		"VoxelSDF fixture: the unit sphere is a 24x12 UV sphere (576 triangles)");
+
+	Maho::FMeshSdfInput SphereInput;
+	SphereInput.Positions = std::span<const Maho::FVec3>(SpherePositions.data(),
+		SpherePositions.size());
+	SphereInput.Indices    = std::span<const std::uint32_t>(SphereIndices.data(), SphereIndices.size());
+	SphereInput.Resolution = KSphereResolution;
+	SphereInput.DebugName  = "UnitSphere";
+
+	Maho::FMeshSdfAsset SphereAsset;
+	Expect(Voxel->BakeMeshSdf(SphereInput, SphereAsset) && SphereAsset.IsValid(),
+		"VoxelSDF: BakeMeshSdf baked the unit sphere into a valid block");
+	Expect(SphereAsset.ResolutionX == KSphereResolution
+			&& SphereAsset.Voxels.size() == static_cast<std::size_t>(KSphereResolution)
+				* KSphereResolution * KSphereResolution,
+		"VoxelSDF: the block is Resolution^3 R8 voxels");
+	Expect(SphereAsset.BoundsMin.X < -1.0f && SphereAsset.BoundsMax.X > 1.0f
+			&& SphereAsset.MaxDistance > 0.0f,
+		"VoxelSDF: the block bounds enclose the mesh and carry a positive decode range");
+
+	{
+		const float Centre   = SphereAsset.SampleLocalDistance(Maho::FVec3{ 0.0f, 0.0f, 0.0f });
+		const float Surface  = SphereAsset.SampleLocalDistance(Maho::FVec3{ 1.0f, 0.0f, 0.0f });
+		// A probe INSIDE the block: outside it the read is clamped to the border, which is correct but
+		// would compare against a distance that belongs to a different point.
+		const float Outside  = SphereAsset.SampleLocalDistance(Maho::FVec3{ 1.2f, 0.0f, 0.0f });
+		const float CellSize = (SphereAsset.BoundsMax.X - SphereAsset.BoundsMin.X)
+			/ static_cast<float>(SphereAsset.ResolutionX);
+		std::printf("[VoxelSDF] sphere sdf: centre=%.4f surface=%.4f outside=%.4f cell=%.4f\n", Centre,
+			Surface, Outside, CellSize);
+		Expect(Centre < -0.5f,
+			"VoxelSDF: HARD: the sphere CENTRE samples strictly NEGATIVE (inside the closed mesh)");
+		Expect(std::fabs(Surface) < 1.5f * CellSize,
+			"VoxelSDF: HARD: a point on the sphere surface samples ~0 (within 1.5 voxels)");
+		Expect(Outside > 0.15f,
+			"VoxelSDF: HARD: a point outside the sphere samples strictly POSITIVE");
+	}
+
+	// Determinism: the same mesh twice must be BYTE-IDENTICAL.
+	{
+		Maho::FMeshSdfAsset Second;
+		Expect(Voxel->BakeMeshSdf(SphereInput, Second) && SameMeshSdfAsset(SphereAsset, Second),
+			"VoxelSDF: HARD: two bakes of the same mesh are byte-identical (deterministic)");
+	}
+
+	// Degenerate / hostile inputs are refused instead of producing a plausible-looking block.
+	{
+		Maho::FMeshSdfAsset Refused;
+		Maho::FMeshSdfInput Empty;
+		Empty.Resolution = 8;
+		Expect(!Voxel->BakeMeshSdf(Empty, Refused) && !Refused.IsValid(),
+			"VoxelSDF: an empty mesh is refused and leaves no block behind");
+
+		std::vector<std::uint32_t> BadIndices = SphereIndices;
+		BadIndices[0] = static_cast<std::uint32_t>(SpherePositions.size()) + 7u;
+		Maho::FMeshSdfInput OutOfRange = SphereInput;
+		OutOfRange.Indices = std::span<const std::uint32_t>(BadIndices.data(), BadIndices.size());
+		Expect(!Voxel->BakeMeshSdf(OutOfRange, Refused),
+			"VoxelSDF: an out-of-range triangle index is refused");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) NON-UNIFORM SCALE: the world distance is CONSERVATIVE (never over-estimates, never steps past)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	std::vector<Maho::FVec3>   BoxPositions;
+	std::vector<std::uint32_t> BoxIndices;
+	MakeBoxMesh(Maho::FVec3{ 1.0f, 1.0f, 1.0f }, BoxPositions, BoxIndices);
+
+	Maho::FMeshSdfInput BoxInput;
+	BoxInput.Positions  = std::span<const Maho::FVec3>(BoxPositions.data(), BoxPositions.size());
+	BoxInput.Indices    = std::span<const std::uint32_t>(BoxIndices.data(), BoxIndices.size());
+	BoxInput.Resolution = 24;
+	BoxInput.DebugName  = "UnitBox";
+
+	Maho::FMeshSdfAsset BoxAsset;
+	Expect(Voxel->BakeMeshSdf(BoxInput, BoxAsset) && BoxAsset.IsValid(),
+		"VoxelSDF: BakeMeshSdf baked a closed 12-triangle box");
+	{
+		// A box's SDF is exact in its interior too, not only at the surface: the centre must be < 0 and a
+		// mid-face sample must be negative but closer to zero.
+		const float Centre = BoxAsset.SampleLocalDistance(Maho::FVec3{ 0.0f, 0.0f, 0.0f });
+		const float FaceAt = BoxAsset.SampleLocalDistance(Maho::FVec3{ 0.5f, 0.0f, 0.0f });
+		Expect(Centre < -0.5f && FaceAt < 0.0f && FaceAt > -0.9f,
+			"VoxelSDF: the box interior samples are negative and grow towards the centre");
+	}
+
+	{
+		// scale = (2, 1, 0.5) -> the world box has half-extents (2, 1, 0.5).
+		const Maho::FVec3 Scale{ 2.0f, 1.0f, 0.5f };
+		const Maho::FVec3 InverseScale{ 0.5f, 1.0f, 2.0f };
+		const Maho::FMat4 InvModel = Maho::FMat4::Scale(InverseScale);
+		const float       MinScale = (std::min)(Scale.X, (std::min)(Scale.Y, Scale.Z));
+		const Maho::FVec3 WorldHalfExtent{ Scale.X, Scale.Y, Scale.Z };
+
+		std::uint32_t SignMismatches = 0;
+		std::uint32_t OverEstimates  = 0;
+		float         WorstOvershoot = 0.0f;
+		std::uint32_t Samples        = 0;
+		for (std::int32_t Z = -6; Z <= 6; ++Z)
+		{
+			for (std::int32_t Y = -6; Y <= 6; ++Y)
+			{
+				for (std::int32_t X = -6; X <= 6; ++X)
+				{
+					const Maho::FVec3 WorldPos{ static_cast<float>(X) * 0.45f,
+						static_cast<float>(Y) * 0.3f, static_cast<float>(Z) * 0.2f };
+					const float Conservative =
+						BoxAsset.SampleWorldDistance(WorldPos, InvModel, MinScale);
+					const float Exact = AnalyticBoxSdf(WorldPos, WorldHalfExtent);
+					++Samples;
+					if ((Conservative < 0.0f) != (Exact < 0.0f))
+					{
+						++SignMismatches;
+					}
+					// CONSERVATIVE means |sampled| <= |exact|: the invariant a sphere trace needs.
+					if (std::fabs(Conservative) > std::fabs(Exact) + 1.0e-4f)
+					{
+						++OverEstimates;
+						WorstOvershoot = (std::max)(WorstOvershoot,
+							std::fabs(Conservative) - std::fabs(Exact));
+					}
+				}
+			}
+		}
+		std::printf("[VoxelSDF] non-uniform scale: samples=%u signMismatches=%u overEstimates=%u "
+					"worst=%.5f\n",
+			Samples, SignMismatches, OverEstimates, static_cast<double>(WorstOvershoot));
+		Expect(SignMismatches == 0,
+			"VoxelSDF: HARD: the non-uniform-scaled samples never disagree with the exact box sign");
+		Expect(OverEstimates == 0,
+			"VoxelSDF: HARD: the world sample (local distance * min(scale)) never OVER-estimates the "
+			"true distance (a sphere trace cannot step through the surface)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) TWO-LEVEL SPARSE BRICKS: air costs nothing, and the 1-texel border keeps the field continuous
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	constexpr std::uint32_t KGridDim     = 48u;
+	constexpr float         KVoxelSize   = 0.25f;
+	constexpr float         KMaxDistance = 2.0f;
+
+	FSphereSamplerContext SamplerContext;
+	SamplerContext.Radius = 1.0f;
+
+	Maho::FSparseVolumeBuildDesc BuildDesc;
+	BuildDesc.WorldOrigin = Maho::FVec3{ -6.0f, -6.0f, -6.0f };
+	BuildDesc.VoxelSize   = KVoxelSize;
+	BuildDesc.GridDimX    = KGridDim;
+	BuildDesc.GridDimY    = KGridDim;
+	BuildDesc.GridDimZ    = KGridDim;
+	BuildDesc.MaxDistance = KMaxDistance;
+	BuildDesc.Sampler     = &SampleSphereField;
+	BuildDesc.UserData    = &SamplerContext;
+
+	Maho::FSparseVoxelVolume Volume;
+	Expect(Voxel->BuildSparseVolume(BuildDesc, Volume) && Volume.IsValid(),
+		"VoxelSDF: BuildSparseVolume built a valid two-level volume");
+	Expect(Volume.BricksX == 8u && Volume.BricksY == 8u && Volume.BricksZ == 8u,
+		"VoxelSDF: a 48^3 grid is 8 bricks per axis (ceil(48 / 6))");
+
+	const Maho::FSparseVoxelVolumeStats Stats = Volume.ComputeStats();
+	std::printf("[VoxelSDF] sparse: bricks=%llu empty=%llu solid=%llu allocated=%llu "
+				"compression=%.2fx\n",
+		static_cast<unsigned long long>(Stats.TotalIndirectionCells),
+		static_cast<unsigned long long>(Stats.EmptyCells),
+		static_cast<unsigned long long>(Stats.SolidCells),
+		static_cast<unsigned long long>(Stats.AllocatedBricks),
+		static_cast<double>(Stats.CompressionRatio));
+	Expect(Stats.TotalIndirectionCells == 512u,
+		"VoxelSDF: the level-1 table is 8x8x8 entries");
+	Expect(Stats.EmptyCells > 0u,
+		"VoxelSDF: HARD: pure-air bricks are classified Empty and consume ZERO physical bricks");
+	Expect(Stats.AllocatedBricks < Stats.TotalIndirectionCells,
+		"VoxelSDF: HARD: fewer bricks are ALLOCATED than exist (sparsity is real, not cosmetic)");
+	Expect(Stats.AllocatedBricks + Stats.EmptyCells + Stats.SolidCells == Stats.TotalIndirectionCells,
+		"VoxelSDF: every level-1 cell is classified exactly once");
+	Expect(Stats.PhysicalVoxels == Stats.AllocatedBricks * Maho::KVoxelBrickTexels,
+		"VoxelSDF: the physical pool is exactly AllocatedBricks * 512 bytes");
+	Expect(Stats.CompressionRatio > 1.5f,
+		"VoxelSDF: the sparse volume stores far less than a dense grid of the same shape");
+
+	{
+		// A sample inside an EMPTY brick answers +MaxDistance in ONE step (no pool fetch at all).
+		const Maho::FVec3 Air{ 5.0f, 5.0f, 5.0f };
+		Expect(Voxel->SampleSparseVolume(Volume, Air) == KMaxDistance,
+			"VoxelSDF: an EMPTY brick short-circuits to +MaxDistance (0 physical storage)");
+	}
+
+	{
+		// ── Both short-circuits, proven on fields that are UNAMBIGUOUS: a constant interior field is
+		//    every-brick SOLID and a constant exterior field is every-brick EMPTY. Neither owns a single
+		//    physical brick, because both are extreme by construction.
+		auto BuildUniform = [Voxel](float ConstantValue, Maho::FSparseVoxelVolume& OutVolume) -> bool
+		{
+			struct FUniformContext
+			{
+				float Value = 0.0f;
+			};
+			// A stack context: `BuildSparseVolume` is synchronous, so the pointer stays valid for exactly
+			// as long as the call that reads it.
+			FUniformContext Context;
+			Context.Value = ConstantValue;
+			Maho::FSparseVolumeBuildDesc Desc;
+			Desc.WorldOrigin = Maho::FVec3{ -1.5f, -1.5f, -1.5f };
+			Desc.VoxelSize   = 0.25f;
+			Desc.GridDimX    = 12;
+			Desc.GridDimY    = 12;
+			Desc.GridDimZ    = 12;
+			Desc.MaxDistance = 0.5f;
+			Desc.UserData    = &Context;
+			Desc.Sampler     = [](const Maho::FVec3&, void* UserData) -> float
+			{
+				const auto* Values = static_cast<const FUniformContext*>(UserData);
+				return (Values != nullptr) ? Values->Value : 0.0f;
+			};
+			return Voxel->BuildSparseVolume(Desc, OutVolume);
+		};
+
+		Maho::FSparseVoxelVolume Interior;
+		Expect(BuildUniform(-1.0f, Interior) && Interior.IsValid(),
+			"VoxelSDF: a uniformly-interior field built a valid volume");
+		const Maho::FSparseVoxelVolumeStats InteriorStats = Interior.ComputeStats();
+		Expect(InteriorStats.SolidCells == InteriorStats.TotalIndirectionCells
+				&& InteriorStats.AllocatedBricks == 0u && InteriorStats.PhysicalVoxels == 0u,
+			"VoxelSDF: HARD: a fully-interior field is EVERY brick Solid and allocates zero pool blocks");
+		Expect(Voxel->SampleSparseVolume(Interior, Maho::FVec3{ 0.0f, 0.0f, 0.0f }) == -0.5f,
+			"VoxelSDF: a SOLID brick short-circuits to -MaxDistance (0 physical storage)");
+
+		Maho::FSparseVoxelVolume Exterior;
+		Expect(BuildUniform(1.0f, Exterior) && Exterior.IsValid(),
+			"VoxelSDF: a uniformly-exterior field built a valid volume");
+		const Maho::FSparseVoxelVolumeStats ExteriorStats = Exterior.ComputeStats();
+		Expect(ExteriorStats.EmptyCells == ExteriorStats.TotalIndirectionCells
+				&& ExteriorStats.AllocatedBricks == 0u,
+			"VoxelSDF: HARD: a fully-exterior field is EVERY brick Empty and allocates zero pool blocks");
+		Expect(Voxel->SampleSparseVolume(Exterior, Maho::FVec3{ 0.25f, 0.0f, 0.0f }) == 0.5f,
+			"VoxelSDF: an EMPTY brick short-circuits to +MaxDistance with no pool access");
+	}
+
+	{
+		// ── The 1-texel border: walk ACROSS a brick seam (world x = 0 is voxel 24, a brick boundary) in
+		//    fine steps and require (a) every sample matches the analytic sphere and (b) no consecutive
+		//    pair jumps -- a missing border would show up as a ~1-voxel discontinuity.
+		float WorstError    = 0.0f;
+		float WorstJump     = 0.0f;
+		float PreviousValue = 0.0f;
+		bool  bHavePrevious = false;
+		for (std::int32_t Step = -60; Step <= 60; ++Step)
+		{
+			const float       X       = static_cast<float>(Step) * 0.05f;
+			const Maho::FVec3 Probe{ X, 0.0f, 0.0f };
+			const float       Sampled = Voxel->SampleSparseVolume(Volume, Probe);
+			const float       Exact   = AnalyticSphereSdf(Probe, 1.0f);
+			// Only the SHELL around the surface is graded for accuracy: deep inside the sphere the exact
+			// field has a cone kink at r = 0, where any trilinear grid legitimately under-reads.
+			if (std::fabs(Exact) < 0.5f)
+			{
+				WorstError = (std::max)(WorstError, std::fabs(Sampled - Exact));
+			}
+			if (bHavePrevious)
+			{
+				WorstJump = (std::max)(WorstJump, std::fabs(Sampled - PreviousValue));
+			}
+			PreviousValue = Sampled;
+			bHavePrevious = true;
+		}
+		std::printf(
+			"[VoxelSDF] border continuity: worstError=%.4f worstJump=%.4f (step=0.05, cell=%.2f)\n",
+			static_cast<double>(WorstError), static_cast<double>(WorstJump), KVoxelSize);
+		Expect(WorstError < 0.15f,
+			"VoxelSDF: HARD: the trilinear samples match the analytic sphere within a voxel in the "
+			"surface shell, ACROSS the brick seam at x = 0");
+		Expect(WorstJump < 0.15f,
+			"VoxelSDF: HARD: no discontinuity at the brick boundary (the 1-texel border really is "
+			"duplicated into both bricks)");
+	}
+
+	{
+		// The world-grid sample must agree with the analytic field everywhere the value is NOT clamped,
+		// including a full sweep of voxel centres around the surface.
+		std::uint32_t Mismatches = 0;
+		std::uint32_t Tested     = 0;
+		for (std::int32_t Z = -8; Z <= 8; ++Z)
+		{
+			for (std::int32_t Y = -8; Y <= 8; ++Y)
+			{
+				for (std::int32_t X = -8; X <= 8; ++X)
+				{
+					const Maho::FVec3 WorldPos{ static_cast<float>(X) * KVoxelSize + 0.125f,
+						static_cast<float>(Y) * KVoxelSize + 0.125f,
+						static_cast<float>(Z) * KVoxelSize + 0.125f };
+					const float Sampled = Voxel->SampleSparseVolume(Volume, WorldPos);
+					const float Exact   = AnalyticSphereSdf(WorldPos, 1.0f);
+					// Beyond the decode range the stored value is CLAMPED on purpose (conservative), so
+					// those samples are graded by the short-circuit tests instead of by the raw distance.
+					if (std::fabs(Exact) > KMaxDistance - 0.25f)
+					{
+						continue;
+					}
+					++Tested;
+					if (std::fabs(Sampled - Exact) > 0.4f)
+					{
+						++Mismatches;
+					}
+				}
+			}
+		}
+		std::printf("[VoxelSDF] grid sweep: tested=%u mismatches=%u\n", Tested, Mismatches);
+		Expect(Tested > 1000u && Mismatches == 0,
+			"VoxelSDF: HARD: every unclamped voxel-centre sample agrees with the analytic sphere within "
+			"0.4 m");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) `.masset` PERSISTENCE: in-memory round trip + every corrupt header refused
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		std::vector<std::byte> Payload;
+		Expect(Maho::TAssetCodec<Maho::FMeshSdfAsset>::Validate(SphereAsset)
+				&& Maho::TAssetCodec<Maho::FMeshSdfAsset>::EncodePayload(SphereAsset, Payload)
+				&& !Payload.empty(),
+			"VoxelSDF persist: EncodePayload wrote the native `.masset` payload");
+
+		Maho::FMeshSdfAsset Decoded;
+		Expect(Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+				   std::span<const std::byte>(Payload.data(), Payload.size()), Decoded)
+				&& SameMeshSdfAsset(SphereAsset, Decoded),
+			"VoxelSDF persist: HARD: the payload round-trips BYTE-IDENTICALLY (bounds, range, voxels)");
+
+		std::vector<std::byte> Container;
+		Expect(Maho::TAssetCodec<Maho::FMeshSdfAsset>::Encode(SphereAsset, Container)
+				&& Maho::IsMassetBytes(std::span<const std::byte>(Container.data(), Container.size())),
+			"VoxelSDF persist: Encode wrapped the payload in a real `MAST` container");
+		Maho::FMassetHeader        Header;
+		std::span<const std::byte> Unwrapped;
+		Expect(Maho::UnpackMassetPayload(std::span<const std::byte>(Container.data(), Container.size()),
+				   Header, Unwrapped)
+				&& Header.TypeName == "FMeshSdfAsset",
+			"VoxelSDF persist: the container header carries the 'FMeshSdfAsset' type name");
+		{
+			Maho::FMeshSdfAsset FromContainer;
+			Expect(Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Container.data(), Container.size()), FromContainer)
+					&& SameMeshSdfAsset(SphereAsset, FromContainer),
+				"VoxelSDF persist: Decode also accepts a whole container (it unwraps `MAST` itself)");
+		}
+
+		// ── Every corruption must be a clean `false`, never a partial asset ──────────────────────
+		// Payload header: magic@0, version@4, 7 floats@8..36, ResolutionXYZ@36..48, u64 count@48.
+		constexpr std::size_t KMagicOffset    = 0;
+		constexpr std::size_t KVersionOffset  = 4;
+		constexpr std::size_t KResolutionXOff = 36;
+		constexpr std::size_t KVoxelCountOff  = 48;
+
+		Maho::FMeshSdfAsset Corrupt;
+		{
+			std::vector<std::byte> Bytes = Payload;
+			PatchU32(Bytes, KMagicOffset, 0x4644534Cu);
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt),
+				"VoxelSDF persist: a bad magic is refused");
+		}
+		{
+			std::vector<std::byte> Bytes = Payload;
+			PatchU32(Bytes, KVersionOffset, 2u);
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt),
+				"VoxelSDF persist: an unknown payload version is refused");
+		}
+		{
+			std::vector<std::byte> Bytes = Payload;
+			PatchU32(Bytes, KResolutionXOff, 0u);
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt),
+				"VoxelSDF persist: a zero resolution is refused");
+		}
+		{
+			// A 4 GiB voxel count in an 8 KiB payload must be an OOM-safe `false`.
+			std::vector<std::byte> Bytes = Payload;
+			PatchU64(Bytes, KVoxelCountOff, 4ull * 1024ull * 1024ull * 1024ull);
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt)
+					&& !Corrupt.IsValid(),
+				"VoxelSDF persist: HARD: a hostile 4 GiB voxel count is refused BEFORE any allocation");
+		}
+		{
+			std::vector<std::byte> Bytes = Payload;
+			Bytes.resize(Bytes.size() - 64u);
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt),
+				"VoxelSDF persist: a truncated payload is refused");
+		}
+		{
+			std::vector<std::byte> Bytes = Payload;
+			PatchU32(Bytes, KMagicOffset, 0x494E5641u); // "AVNI"
+			Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Decode(
+					   std::span<const std::byte>(Bytes.data(), Bytes.size()), Corrupt),
+				"VoxelSDF persist: a foreign payload type is refused");
+		}
+	}
+
+	// A bad asset can never be written in the first place.
+	{
+		Maho::FMeshSdfAsset    Degenerate;
+		std::vector<std::byte> Bytes;
+		Degenerate.MaxDistance = 0.0f;
+		Expect(!Maho::TAssetCodec<Maho::FMeshSdfAsset>::Validate(Degenerate)
+				&& !Maho::TAssetCodec<Maho::FMeshSdfAsset>::EncodePayload(Degenerate, Bytes)
+				&& Bytes.empty(),
+			"VoxelSDF persist: EncodePayload refuses an invalid block and writes nothing");
+	}
+
+	Modules.UninstallAll();
+	Expect(Maho::GetVoxelSDF() == nullptr && Modules.InstalledCount() == 0,
+		"VoxelSDF: UninstallAll unloaded VoxelSDF.dll and withdrew the IVoxelSDFService");
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) The REAL disk `.masset` loop through the OPTIONAL asset Hub
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	//
+	// The group above proved the plugin installs and bakes ALONE. This one proves the OPTIONAL
+	// integration: with `Asset.dll` present, `VoxelSDF::Startup` publishes the `"FMeshSdfAsset"` codec
+	// into the Hub's runtime registry, a guid-addressed streaming load can therefore decode a mesh-SDF
+	// container BY TYPE NAME, and `Shutdown` withdraws that registration cleanly (a leftover would be a
+	// dangling closure, not a leak). `Asset` is NOT a module dependency: it is probed through
+	// `GetAssetService()`.
+	{
+		Maho::FModuleManager HubModules;
+		HubModules.SetShadowCopyEnabled(true);
+
+		const std::array<std::string_view, 5> AssetBatch{ "Paths", "Config", "Log", "Name", "Asset" };
+		Expect(HubModules.InstallBatch(AssetBatch) && HubModules.IsInstalled("Asset"),
+			"VoxelSDF persist: the asset hub (Asset.dll + its Paths/Config/Log/Name prerequisites) "
+			"installed");
+
+		// Installed AFTER the hub on purpose: `Asset` declares its own prerequisites, while `VoxelSDF`
+		// declares NONE (it must stay installable in a process with no asset layer at all), so a single
+		// `InstallBatch` would start `VoxelSDF` FIRST and its optional probe would correctly find no hub.
+		Expect(HubModules.Install("VoxelSDF") && HubModules.IsInstalled("VoxelSDF")
+				&& HubModules.InstalledCount() == 6,
+			"VoxelSDF persist: VoxelSDF.dll hot-installed next to a live asset hub");
+
+		Maho::IAssetService* Hub = Maho::GetAssetService();
+		Expect(Hub != nullptr && Maho::GetVoxelSDF() != nullptr,
+			"VoxelSDF persist: both services resolved across the DLL boundary");
+		if (Hub == nullptr)
+		{
+			HubModules.UninstallAll();
+			return;
+		}
+
+		Expect(Hub->GetRegisteredAssetTypeCount() == 1,
+			"VoxelSDF persist: VoxelSDF::Startup auto-registered exactly ONE hub codec "
+			"('FMeshSdfAsset')");
+		Expect(Hub->Initialize(), "VoxelSDF persist: Initialize started the AssetIO thread");
+
+		std::error_code       ErrorCode;
+		std::filesystem::path Base = std::filesystem::path(".") / "Saved" / "VoxelSdfPersistTest";
+		if (Maho::IPaths* Paths = Maho::GetPaths())
+		{
+			Base = Paths->GetExecutableDir() / "Saved" / "VoxelSdfPersistTest";
+		}
+		std::filesystem::remove_all(Base, ErrorCode);
+		std::filesystem::create_directories(Base, ErrorCode);
+		Expect(!ErrorCode && std::filesystem::is_directory(Base, ErrorCode),
+			"VoxelSDF persist: the temporary content root exists");
+
+		const auto ToUtf8 = [](const std::filesystem::path& Path)
+		{
+			const std::u8string Utf8 = Path.u8string();
+			return std::string(reinterpret_cast<const char*>(Utf8.data()), Utf8.size());
+		};
+
+		const Maho::FAssetGuid      Guid       = Maho::MakeDeterministicGuid("Maho/VoxelSDF/MSDF_Hub");
+		const std::filesystem::path MassetPath = Base / "MSDF_Hub.masset";
+
+		Expect(Hub->ExportMassetAsync<Maho::FMeshSdfAsset>(ToUtf8(MassetPath), Guid, {}, SphereAsset)
+				.IsValid(),
+			"VoxelSDF persist: ExportMassetAsync queued a real `.masset` write");
+		Hub->WaitForAll();
+
+		std::error_code FileError;
+		const auto      FileBytes = std::filesystem::exists(MassetPath, FileError)
+			? std::filesystem::file_size(MassetPath, FileError)
+			: 0u;
+		Expect(!FileError && FileBytes > 0u,
+			"VoxelSDF persist: the `.masset` file really exists on disk and is not empty");
+
+		Expect(Hub->ScanContentRoot(ToUtf8(Base)) == 1,
+			"VoxelSDF persist: ScanContentRoot indexed exactly one container (header-only read)");
+
+		Maho::FAssetRegistryEntry Entry;
+		Expect(Hub->FindRegistryEntry(Guid, Entry) && Entry.TypeName == "FMeshSdfAsset"
+				&& !Entry.PhysicalPath.empty() && Entry.VirtualPath == "MSDF_Hub.masset"
+				&& Entry.Dependencies.empty(),
+			"VoxelSDF persist: the registry maps the guid to an 'FMeshSdfAsset' container");
+
+		{
+			const Maho::FAssetHandle Imported = Hub->ImportByGuidAsync<Maho::FMeshSdfAsset>(Guid);
+			Expect(Imported.IsValid(),
+				"VoxelSDF persist: ImportByGuidAsync<FMeshSdfAsset> resolved the guid");
+			Hub->WaitForAll();
+			{
+				const std::shared_ptr<const Maho::FMeshSdfAsset> Loaded =
+					Hub->Get<Maho::FMeshSdfAsset>(Imported);
+				Expect(Loaded != nullptr && Loaded->IsValid()
+						&& SameMeshSdfAsset(SphereAsset, *Loaded),
+					"VoxelSDF persist: HARD: the disk load is byte-identical to the baked block");
+			}
+			Expect(Hub->ReleaseAsset(Imported), "VoxelSDF persist: the imported slot was released");
+		}
+
+		{
+			// ONE guid and NO C++ type at the decoding site: the codec published BY NAME is what turns
+			// the container's `TypeName` into a decoded payload here.
+			const Maho::FAssetRequestHandle Request = Hub->RequestLoadAsync(Guid);
+			Expect(Request.IsValid(), "VoxelSDF persist: RequestLoadAsync({ guid }) opened the package");
+			Hub->WaitForAll();
+
+			const Maho::FAssetRequestProgress Progress = Hub->GetRequestProgress(Request);
+			Expect(Progress.TotalCount == 1 && Progress.ReadyCount == 1 && Progress.FailedCount == 0
+					&& Progress.bComplete && Progress.bSucceeded,
+				"VoxelSDF persist: the hub decoded 'FMeshSdfAsset' through its registered codec alone");
+			{
+				const std::shared_ptr<const Maho::FMeshSdfAsset> Streamed =
+					Hub->Get<Maho::FMeshSdfAsset>(Hub->ResolveGuidHandle(Guid));
+				Expect(Streamed != nullptr && SameMeshSdfAsset(SphereAsset, *Streamed),
+					"VoxelSDF persist: the streamed payload reproduces the baked block byte for byte");
+			}
+			Expect(Hub->ReleaseLoadRequest(Request), "VoxelSDF persist: the package released cleanly");
+		}
+
+		Expect(Hub->GetRegisteredAssetTypeCount() == 1,
+			"VoxelSDF persist: the codec registry still holds exactly the one mesh-SDF codec");
+
+		// ── VoxelSDF unloads while Asset STAYS resident: the registration must be withdrawn ──────
+		Expect(HubModules.Uninstall("VoxelSDF") && Maho::GetVoxelSDF() == nullptr,
+			"VoxelSDF persist: VoxelSDF.dll unloaded hot while Asset.dll stayed up");
+		Expect(Hub->GetRegisteredAssetTypeCount() == 0,
+			"VoxelSDF persist: VoxelSDF::Shutdown withdrew its hub codec (no dangling lambda)");
+
+		Hub->Shutdown();
+		HubModules.UninstallAll();
+		Expect(Maho::GetAssetService() == nullptr && HubModules.InstalledCount() == 0,
+			"VoxelSDF persist: UninstallAll unloaded every DLL of the batch");
+
+		std::filesystem::remove_all(Base, ErrorCode);
+		Expect(!std::filesystem::exists(Base, ErrorCode),
+			"VoxelSDF persist: the temporary content root was removed");
+	}
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Batch 2 / 2B: the INDEPENDENT `SurfaceCache` plugin
+//
+// What this proves, with the plugin installed ALONE (no Log, no Platform, no RHI, no Render, no Asset):
+//   1. the six-face card projector -- a closed box yields six cards, an up-facing plane yields exactly
+//      ONE (a direction with no facing triangle is dropped, never paid for as an empty card), the
+//      resolution ladder really follows the projected area, and two builds are identical;
+//   2. the 2D binary-buddy atlas -- mixed `16/32/64/128` blocks never overlap, a partial free coalesces
+//      its buddy pair, freeing EVERYTHING merges back to the single root block and LRU eviction returns
+//      the least recently touched block;
+//   3. the octahedral probe codec -- encode/decode round-trip precision, the four mirrored guard-border
+//      identities (`Fold(-1, y) == (0, Size-1-y)`, ...), the involution of the guard, the border fill
+//      that makes a bilinear tap across the seam read the adjacent face, and the angular error bound.
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+namespace
+{
+
+/// @brief A closed box with OUTWARD winding and per-face normals (24 vertices / 12 triangles).
+///
+/// `MakeBoxMesh` above is wound inwards on purpose (the VoxelSDF baker signs by pseudo-normal + parity,
+/// so winding never mattered there). A card projector signs by the triangle normal, which is exactly
+/// what "which side of this surface is outside" means, so this fixture is built the honest way.
+void MakeCardBoxMesh(const Maho::FVec3& HalfExtent, std::vector<Maho::FVec3>& OutPositions,
+	std::vector<Maho::FVec3>& OutNormals, std::vector<std::uint32_t>& OutIndices)
+{
+	const float X = HalfExtent.X;
+	const float Y = HalfExtent.Y;
+	const float Z = HalfExtent.Z;
+	OutPositions = {
+		// +X
+		{ X, -Y, -Z }, { X, Y, -Z }, { X, Y, Z }, { X, -Y, Z },
+		// -X
+		{ -X, -Y, Z }, { -X, Y, Z }, { -X, Y, -Z }, { -X, -Y, -Z },
+		// +Y
+		{ -X, Y, -Z }, { -X, Y, Z }, { X, Y, Z }, { X, Y, -Z },
+		// -Y
+		{ -X, -Y, Z }, { -X, -Y, -Z }, { X, -Y, -Z }, { X, -Y, Z },
+		// +Z
+		{ -X, -Y, Z }, { X, -Y, Z }, { X, Y, Z }, { -X, Y, Z },
+		// -Z
+		{ X, -Y, -Z }, { -X, -Y, -Z }, { -X, Y, -Z }, { X, Y, -Z },
+	};
+	const Maho::FVec3 FaceNormals[6] = { { 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f },
+		{ 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f } };
+	OutNormals.assign(24u, Maho::FVec3{});
+	for (std::uint32_t Face = 0; Face < 6u; ++Face)
+	{
+		for (std::uint32_t Corner = 0; Corner < 4u; ++Corner)
+		{
+			OutNormals[Face * 4u + Corner] = FaceNormals[Face];
+		}
+	}
+	OutIndices.clear();
+	for (std::uint32_t Face = 0; Face < 6u; ++Face)
+	{
+		const std::uint32_t Base = Face * 4u;
+		OutIndices.push_back(Base + 0u);
+		OutIndices.push_back(Base + 1u);
+		OutIndices.push_back(Base + 2u);
+		OutIndices.push_back(Base + 0u);
+		OutIndices.push_back(Base + 2u);
+		OutIndices.push_back(Base + 3u);
+	}
+}
+
+/// @brief An up-facing quad of `HalfSize` on the XZ plane (normal `+Y`): the single-card fixture.
+void MakeCardPlaneMesh(float HalfSize, std::vector<Maho::FVec3>& OutPositions,
+	std::vector<Maho::FVec3>& OutNormals, std::vector<std::uint32_t>& OutIndices)
+{
+	OutPositions = { { -HalfSize, 0.0f, HalfSize }, { HalfSize, 0.0f, HalfSize },
+		{ HalfSize, 0.0f, -HalfSize }, { -HalfSize, 0.0f, -HalfSize } };
+	OutNormals.assign(4u, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	OutIndices = { 0u, 1u, 2u, 0u, 2u, 3u };
+}
+
+/// @brief Bit-for-bit equality of two card sets (the determinism contract).
+[[nodiscard]] bool SameMeshCards(const std::vector<Maho::FMeshCardDesc>& A,
+	const std::vector<Maho::FMeshCardDesc>& B)
+{
+	if (A.size() != B.size())
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < A.size(); ++Index)
+	{
+		const Maho::FMeshCardDesc& L = A[Index];
+		const Maho::FMeshCardDesc& R = B[Index];
+		if (std::memcmp(&L, &R, sizeof(Maho::FMeshCardDesc)) != 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief `true` when `Size` is one of the four supported buddy leaves.
+[[nodiscard]] bool IsCardLadderSize(std::uint32_t Size) noexcept
+{
+	return Size == 16u || Size == 32u || Size == 64u || Size == 128u;
+}
+
+} // namespace
+
+void TestSurfaceCachePlugin()
+{
+	// The ABI the GLSL struct mirrors is a hard contract: a wrong size would silently read the wrong
+	// field in every shader that includes `KSurfaceCacheGlsl`.
+	static_assert(sizeof(Maho::FSurfaceCacheCardGpu) == 96,
+		"a card record is six 16-byte rows (std430)");
+	static_assert(Maho::KProbePhysicalSize == 10u,
+		"a probe is 8x8 usable texels plus a 1-texel mirrored guard");
+	static_assert(Maho::KSurfaceCardDirectionCount == 6u, "a mesh card set covers six faces");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetSurfaceCache() == nullptr,
+		"SurfaceCache: no ISurfaceCacheService exists before SurfaceCache.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "SurfaceCache" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("SurfaceCache"),
+		"SurfaceCache: InstallBatch installed SurfaceCache.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr,
+		"SurfaceCache: zero window / GPU / render / asset dependency (a cook process can project cards)");
+
+	Maho::ISurfaceCacheService* Cache = Maho::GetSurfaceCache();
+	Expect(Cache != nullptr,
+		"SurfaceCache: GetSurfaceCache() resolved across the DLL boundary without RTTI");
+	if (Cache == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) SIX-FACE CARD PROJECTION: a closed box makes six, an up-facing plane makes exactly one
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	std::vector<Maho::FVec3>   BoxPositions;
+	std::vector<Maho::FVec3>   BoxNormals;
+	std::vector<std::uint32_t> BoxIndices;
+	MakeCardBoxMesh(Maho::FVec3{ 1.0f, 1.0f, 1.0f }, BoxPositions, BoxNormals, BoxIndices);
+	Expect(BoxPositions.size() == 24u && BoxNormals.size() == 24u && BoxIndices.size() == 36u,
+		"SurfaceCache fixture: a 24-vertex / 12-triangle outward-wound box");
+
+	Maho::FMeshCardBuildDesc BoxBuild;
+	BoxBuild.Positions      = std::span<const Maho::FVec3>(BoxPositions.data(), BoxPositions.size());
+	BoxBuild.Normals        = std::span<const Maho::FVec3>(BoxNormals.data(), BoxNormals.size());
+	BoxBuild.Indices        = std::span<const std::uint32_t>(BoxIndices.data(), BoxIndices.size());
+	BoxBuild.LocalBoundsMin = Maho::FVec3{ -1.0f, -1.0f, -1.0f };
+	BoxBuild.LocalBoundsMax = Maho::FVec3{ 1.0f, 1.0f, 1.0f };
+	BoxBuild.DebugName      = "SandboxCardBox";
+
+	std::vector<Maho::FMeshCardDesc> BoxCards;
+	Expect(Cache->BuildMeshCards(BoxBuild, BoxCards) && BoxCards.size() == 6u,
+		"SurfaceCache: HARD: a closed box projects SIX cards (one per facing direction)");
+	{
+		bool bEveryDirection = BoxCards.size() == 6u;
+		bool bLadderOk       = true;
+		bool bNormalsOk      = true;
+		for (std::size_t Index = 0; Index < BoxCards.size(); ++Index)
+		{
+			const Maho::FMeshCardDesc& Card = BoxCards[Index];
+			bEveryDirection = bEveryDirection && (Card.Direction == static_cast<Maho::ESurfaceCardDirection>(Index));
+			bLadderOk       = bLadderOk && IsCardLadderSize(Card.ResolutionX)
+				&& Card.ResolutionX == Card.ResolutionY;
+			const Maho::FVec3 Expected =
+				Maho::GetCardDirectionNormal(static_cast<Maho::ESurfaceCardDirection>(Index));
+			bNormalsOk = bNormalsOk && (Card.GetNormal() - Expected).Length() < 1.0e-5f;
+		}
+		Expect(bEveryDirection,
+			"SurfaceCache: the six cards are the six directions, in the documented order");
+		Expect(bNormalsOk,
+			"SurfaceCache: HARD: every card's normal is the axis its facing triangles face");
+		Expect(bLadderOk,
+			"SurfaceCache: every resolution is on the 16/32/64/128 power-of-two ladder");
+		// A 2 m x 2 m face at 64 texels/m asks for 128: the ladder follows the PROJECTED AREA.
+		Expect(BoxCards[0].ResolutionX == Maho::KSurfaceCardMaxResolution,
+			"SurfaceCache: HARD: a 2x2 m face selects the 128 texel bucket (sqrt(area) * 64 texels/m)");
+		Expect(BoxCards[0].ProjectedArea > 3.9f && BoxCards[0].ProjectedArea < 4.1f,
+			"SurfaceCache: the card's projected area is 4 m^2 (2 m x 2 m)");
+		std::printf("[SurfaceCache] box: cards=%zu res=%u/%u/%u/%u/%u/%u area=%.2f\n", BoxCards.size(),
+			BoxCards[0].ResolutionX, BoxCards[1].ResolutionX, BoxCards[2].ResolutionX,
+			BoxCards[3].ResolutionX, BoxCards[4].ResolutionX, BoxCards[5].ResolutionX,
+			static_cast<double>(BoxCards[0].ProjectedArea));
+	}
+
+	// Determinism: the same mesh twice must be BIT-IDENTICAL (`memcmp` over every field).
+	{
+		std::vector<Maho::FMeshCardDesc> Second;
+		Expect(Cache->BuildMeshCards(BoxBuild, Second) && SameMeshCards(BoxCards, Second),
+			"SurfaceCache: HARD: two projections of the same mesh are byte-identical (deterministic)");
+	}
+
+	// A hostile index must be refused instead of reading out of bounds.
+	{
+		std::vector<std::uint32_t> BadIndices = BoxIndices;
+		BadIndices[0] = static_cast<std::uint32_t>(BoxPositions.size()) + 5u;
+		Maho::FMeshCardBuildDesc Broken = BoxBuild;
+		Broken.Indices = std::span<const std::uint32_t>(BadIndices.data(), BadIndices.size());
+		std::vector<Maho::FMeshCardDesc> Refused;
+		Expect(!Cache->BuildMeshCards(Broken, Refused) && Refused.empty(),
+			"SurfaceCache: an out-of-range triangle index is refused");
+	}
+
+	// The up-facing plane: exactly ONE card, and it is the +Y one.
+	std::vector<Maho::FVec3>   PlanePositions;
+	std::vector<Maho::FVec3>   PlaneNormals;
+	std::vector<std::uint32_t> PlaneIndices;
+	MakeCardPlaneMesh(1.0f, PlanePositions, PlaneNormals, PlaneIndices);
+	Maho::FMeshCardBuildDesc PlaneBuild;
+	PlaneBuild.Positions = std::span<const Maho::FVec3>(PlanePositions.data(), PlanePositions.size());
+	PlaneBuild.Normals   = std::span<const Maho::FVec3>(PlaneNormals.data(), PlaneNormals.size());
+	PlaneBuild.Indices   = std::span<const std::uint32_t>(PlaneIndices.data(), PlaneIndices.size());
+	PlaneBuild.DebugName = "SandboxCardPlane";
+	{
+		std::vector<Maho::FMeshCardDesc> PlaneCards;
+		Expect(Cache->BuildMeshCards(PlaneBuild, PlaneCards),
+			"SurfaceCache: BuildMeshCards accepted the up-facing plane");
+		Expect(PlaneCards.size() == 1u,
+			"SurfaceCache: HARD: an up-facing plane projects exactly ONE card (the five directions with "
+			"no facing triangle are dropped, not paid for as empty cards)");
+		Expect(!PlaneCards.empty() && PlaneCards[0].Direction == Maho::ESurfaceCardDirection::PositiveY,
+			"SurfaceCache: HARD: that one card is the +Y face");
+		Expect(!PlaneCards.empty() && PlaneCards[0].ResolutionX == 128u,
+			"SurfaceCache: a 2x2 m plane selects the 128 texel bucket (its area is 4 m^2)");
+		std::printf("[SurfaceCache] plane: cards=%zu dir=%u res=%u\n", PlaneCards.size(),
+			(PlaneCards.empty()) ? 99u : static_cast<std::uint32_t>(PlaneCards[0].Direction),
+			(PlaneCards.empty()) ? 0u : PlaneCards[0].ResolutionX);
+	}
+
+	// The resolution ladder is a function of the projected area alone.
+	{
+		const float                      Sizes[4] = { 1.0f, 0.5f, 0.25f, 0.05f };
+		const std::uint32_t              Expect4[4] = { 128u, 64u, 32u, 16u };
+		std::uint32_t                    Mismatches = 0u;
+		for (std::uint32_t Index = 0; Index < 4u; ++Index)
+		{
+			std::vector<Maho::FVec3>   Positions;
+			std::vector<Maho::FVec3>   Normals;
+			std::vector<std::uint32_t> Indices;
+			MakeCardPlaneMesh(Sizes[Index], Positions, Normals, Indices);
+			Maho::FMeshCardBuildDesc Build;
+			Build.Positions = std::span<const Maho::FVec3>(Positions.data(), Positions.size());
+			Build.Normals   = std::span<const Maho::FVec3>(Normals.data(), Normals.size());
+			Build.Indices   = std::span<const std::uint32_t>(Indices.data(), Indices.size());
+			std::vector<Maho::FMeshCardDesc> Cards;
+			if (!Cache->BuildMeshCards(Build, Cards) || Cards.size() != 1u
+				|| Cards[0].ResolutionX != Expect4[Index])
+			{
+				++Mismatches;
+			}
+		}
+		Expect(Mismatches == 0u,
+			"SurfaceCache: HARD: the resolution ladder is exactly area -> 16/32/64/128");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) STATIC G-BUFFER CAPTURE: the card rasterizes its facing triangles, front-most surface wins
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FMeshCardDesc& TopCard = BoxCards[2]; // +Y
+		Maho::FMeshCardGBufferDesc Capture;
+		Capture.Positions = std::span<const Maho::FVec3>(BoxPositions.data(), BoxPositions.size());
+		Capture.Normals   = std::span<const Maho::FVec3>(BoxNormals.data(), BoxNormals.size());
+		Capture.Indices   = std::span<const std::uint32_t>(BoxIndices.data(), BoxIndices.size());
+		Capture.Card      = TopCard;
+		Capture.BaseColor = Maho::FVec3{ 0.8f, 0.5f, 0.25f };
+
+		Maho::FMeshCardGBuffer GBuffer;
+		Expect(Cache->CaptureCardGBuffer(Capture, GBuffer) && GBuffer.IsValid(),
+			"SurfaceCache: the +Y card's static G-Buffer was captured");
+		Expect(GBuffer.Width == TopCard.ResolutionX && GBuffer.Height == TopCard.ResolutionY,
+			"SurfaceCache: the capture is exactly the card's atlas resolution");
+		std::uint32_t Covered = 0u;
+		for (std::uint32_t Texel = 0; Texel < GBuffer.Width * GBuffer.Height; ++Texel)
+		{
+			Covered += (GBuffer.Normal[static_cast<std::size_t>(Texel) * 4u + 3u] != 0u) ? 1u : 0u;
+		}
+		Expect(Covered == GBuffer.Width * GBuffer.Height,
+			"SurfaceCache: HARD: the top face covers EVERY texel of its card (a full projection)");
+		// The albedo is the card's base colour quantized to R8G8B8A8.
+		Expect(GBuffer.Albedo[0] == 204u && GBuffer.Albedo[1] == 128u && GBuffer.Albedo[2] == 64u,
+			"SurfaceCache: the captured albedo is the base colour quantized to 8 bit");
+		// The stored normal is the card's normal (+Y) encoded as 0.5 * n + 0.5.
+		Expect(GBuffer.Normal[1] > 250u,
+			"SurfaceCache: HARD: the captured normal is +Y (the face the card represents)");
+		std::printf("[SurfaceCache] gbuffer: %ux%u covered=%u/%u depth0=%u\n", GBuffer.Width,
+			GBuffer.Height, Covered, GBuffer.Width * GBuffer.Height, GBuffer.Depth[0]);
+
+		// A degenerate card (no resolution) is refused rather than producing a plausible image.
+		Maho::FMeshCardGBufferDesc Degenerate = Capture;
+		Degenerate.Card.ResolutionX = 0u;
+		Degenerate.Card.ResolutionY = 0u;
+		Maho::FMeshCardGBuffer Refused;
+		Expect(!Cache->CaptureCardGBuffer(Degenerate, Refused) && !Refused.IsValid(),
+			"SurfaceCache: a degenerate card resolution is refused");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) THE 2D BINARY-BUDDY ATLAS: mixed sizes, coalescing, and "free everything -> root back"
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		Maho::FBinaryBuddyAtlas Atlas;
+		Atlas.Initialize(1024u, 16u);
+		const Maho::FBinaryBuddyAtlasStats Root = Atlas.GetStats();
+		Expect(Root.RootSize == 1024u && Root.LevelCount == 7u,
+			"SurfaceCache atlas: a 1024 texel atlas with a 16 texel leaf has seven buddy levels");
+		Expect(Root.FreeBlocks == 1u && Root.LargestFreeBlock == 1024u && Root.bMergedToRoot,
+			"SurfaceCache atlas: a fresh atlas is ONE free root block (zero fragmentation)");
+		Expect(Root.FragmentationPercent == 0.0f,
+			"SurfaceCache atlas: the fragmentation statistic starts at exactly 0");
+
+		// Mixed allocation: three 128s, two 64s, two 32s, two 16s -- every ladder size at once.
+		const std::uint32_t          Requests[9] = { 128u, 16u, 32u, 64u, 128u, 16u, 32u, 64u, 128u };
+		std::vector<Maho::FAtlasRect> Rects;
+		std::uint32_t                 Failures = 0u;
+		for (const std::uint32_t Request : Requests)
+		{
+			Maho::FAtlasRect Rect;
+			if (Atlas.Allocate(Request, Rect))
+			{
+				Rects.push_back(Rect);
+			}
+			else
+			{
+				++Failures;
+			}
+		}
+		Expect(Failures == 0u && Rects.size() == 9u,
+			"SurfaceCache atlas: nine mixed 16/32/64/128 allocations all succeeded");
+		{
+			std::uint32_t Overlaps = 0u;
+			std::uint32_t Misaligned = 0u;
+			std::uint32_t Outside = 0u;
+			for (std::size_t Left = 0; Left < Rects.size(); ++Left)
+			{
+				if (Rects[Left].MaxX() > 1024u || Rects[Left].MaxY() > 1024u)
+				{
+					++Outside;
+				}
+				if (Rects[Left].X % Rects[Left].Size != 0u || Rects[Left].Y % Rects[Left].Size != 0u)
+				{
+					++Misaligned;
+				}
+				for (std::size_t Right = Left + 1u; Right < Rects.size(); ++Right)
+				{
+					if (Rects[Left].Overlaps(Rects[Right]))
+					{
+						++Overlaps;
+					}
+				}
+			}
+			Expect(Overlaps == 0u,
+				"SurfaceCache atlas: HARD: no two live blocks overlap (a card never aliases another)");
+			Expect(Misaligned == 0u,
+				"SurfaceCache atlas: every block is aligned to its own size (the buddy invariant)");
+			Expect(Outside == 0u, "SurfaceCache atlas: every block lies inside the physical atlas");
+			Expect(Atlas.IsLayoutSound(),
+				"SurfaceCache atlas: the whole layout is self-consistent");
+		}
+
+		// A double free must be refused: the ledger is the single source of truth.
+		Expect(Atlas.Free(Rects[0]),
+			"SurfaceCache atlas: freeing a live block succeeds");
+		Expect(!Atlas.Free(Rects[0]),
+			"SurfaceCache atlas: a double free is refused (no silently free block)");
+		Expect(Atlas.Free(Rects[5]) && !Atlas.Free(Rects[5]),
+			"SurfaceCache atlas: the second block is freed exactly once");
+
+		// Free EVERYTHING that is still live: the buddy tree must coalesce back to the single root block.
+		for (std::size_t Index = 0; Index < Rects.size(); ++Index)
+		{
+			if (Index == 0u || Index == 5u)
+			{
+				continue; // already returned above
+			}
+			(void)Atlas.Free(Rects[Index]);
+		}
+		const Maho::FBinaryBuddyAtlasStats Merged = Atlas.GetStats();
+		Expect(Merged.AllocatedPixels == 0u && Merged.AllocatedBlocks == 0u,
+			"SurfaceCache atlas: every block was returned");
+		Expect(Merged.FreeBlocks == 1u && Merged.LargestFreeBlock == 1024u && Merged.bMergedToRoot,
+			"SurfaceCache: HARD: freeing everything COALESCES back to the single 1024 root block "
+			"(zero fragmentation, not a scar of 9 holes)");
+		Expect(Merged.FragmentationPercent == 0.0f,
+			"SurfaceCache: HARD: the fragmentation statistic is exactly 0 after the merge");
+		std::printf("[SurfaceCache] atlas: merged freeBlocks=%u largest=%u frag=%.2f%%\n",
+			Merged.FreeBlocks, Merged.LargestFreeBlock,
+			static_cast<double>(Merged.FragmentationPercent));
+	}
+
+	// Partial coalescing: the four quadrants of one node dissolve only when ALL FOUR are free.
+	{
+		Maho::FBinaryBuddyAtlas Atlas;
+		Atlas.Initialize(256u, 16u);
+		Maho::FAtlasRect Quadrants[4];
+		bool             bAllocated = true;
+		for (Maho::FAtlasRect& Rect : Quadrants)
+		{
+			bAllocated = Atlas.Allocate(64u, Rect) && bAllocated;
+		}
+		Expect(bAllocated, "SurfaceCache atlas: the four 64 quadrants of one node were allocated");
+		Expect(Quadrants[0].X != Quadrants[1].X && Quadrants[0].Y != Quadrants[2].Y,
+			"SurfaceCache atlas: they really are the four quadrants of one node");
+		(void)Atlas.Free(Quadrants[0]);
+		(void)Atlas.Free(Quadrants[1]);
+		(void)Atlas.Free(Quadrants[2]);
+		const Maho::FBinaryBuddyAtlasStats Partial = Atlas.GetStats();
+		Expect(!Partial.bMergedToRoot && Partial.FreeBlocks == 6u,
+			"SurfaceCache atlas: three quarters free does NOT merge (the quadtree rule), leaving six "
+			"maximal free blocks");
+		(void)Atlas.Free(Quadrants[3]);
+		const Maho::FBinaryBuddyAtlasStats Full = Atlas.GetStats();
+		Expect(Full.bMergedToRoot && Full.FreeBlocks == 1u && Full.LargestFreeBlock == 256u,
+			"SurfaceCache: HARD: freeing the FOURTH quadrant dissolves the node, cascades to the root and "
+			"leaves exactly one 256 block");
+	}
+
+	// LRU eviction returns the least recently touched block, deterministically.
+	{
+		Maho::FBinaryBuddyAtlas Atlas;
+		Atlas.Initialize(512u, 16u);
+		Maho::FAtlasRect A;
+		Maho::FAtlasRect B;
+		Maho::FAtlasRect C;
+		Expect(Atlas.Allocate(64u, A, 50u) && Atlas.Allocate(64u, B, 10u) && Atlas.Allocate(64u, C, 90u),
+			"SurfaceCache atlas: three aged 64 blocks were allocated");
+		Maho::FAtlasRect    Victim;
+		std::uint64_t       VictimAge = 0u;
+		Expect(Atlas.EvictLeastRecentlyUsed(Victim, VictimAge) && VictimAge == 10u && Victim == B,
+			"SurfaceCache: HARD: LRU eviction returns the least recently used block (age 10)");
+		Maho::FAtlasRect Second;
+		std::uint64_t    SecondAge = 0u;
+		Expect(Atlas.EvictLeastRecentlyUsed(Second, SecondAge) && SecondAge == 50u,
+			"SurfaceCache: the next victim is the next-oldest block (age 50)");
+		Expect(Atlas.Touch(C, 5u),
+			"SurfaceCache: a live block accepts a new LRU age");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) OCTAHEDRAL PROBE CODEC: round-trip precision + the mirrored 1-texel guard border
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		// (a) Direction round trip over a dense lattice (both hemispheres).
+		float         WorstAngle = 0.0f;
+		std::uint32_t RoundTripFailures = 0u;
+		for (std::int32_t Z = -3; Z <= 3; ++Z)
+		{
+			for (std::int32_t Y = -3; Y <= 3; ++Y)
+			{
+				for (std::int32_t X = -3; X <= 3; ++X)
+				{
+					const Maho::FVec3 Direction = Maho::FVec3{ static_cast<float>(X),
+						static_cast<float>(Y), static_cast<float>(Z) }.Normalized();
+					if (!(Direction.LengthSq() > 0.0f))
+					{
+						continue;
+					}
+					const Maho::FVec2 Oct    = Maho::OctEncodeDirection(Direction);
+					const Maho::FVec3 Back   = Maho::OctDecodeDirection(Oct);
+					// The CHORD distance, not `acos(dot)`: near a unit dot `acos` amplifies a 1e-7 float
+					// error into 0.03 deg, which would measure the metric instead of the codec.
+					const float       Chord  = (Back - Direction).Length();
+					WorstAngle = (std::max)(WorstAngle, Chord);
+					RoundTripFailures += (Chord > 2.0e-5f) ? 1u : 0u;
+				}
+			}
+		}
+		std::printf("[SurfaceCache] oct: worstChord=%.8f failures=%u\n",
+			static_cast<double>(WorstAngle), RoundTripFailures);
+		Expect(RoundTripFailures == 0u && WorstAngle < 2.0e-5f,
+			"SurfaceCache: HARD: octahedral encode/decode round-trips a direction to float precision "
+			"(chord error < 2e-5, i.e. well under 0.002 deg)");
+
+		// (b) The texel mapping is the inverse of the texel-centre decode.
+		std::uint32_t TexelMismatches = 0u;
+		for (std::uint32_t Y = 0; Y < Maho::KProbeOctahedralSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < Maho::KProbeOctahedralSize; ++X)
+			{
+				const Maho::FVec3 Direction = Maho::OctTexelToDirection(X, Y, Maho::KProbeOctahedralSize);
+				const Maho::FVec2 Texel     = Maho::OctDirectionToTexel(Direction, Maho::KProbeOctahedralSize);
+				const std::uint32_t BackX   = static_cast<std::uint32_t>(std::floor(Texel.X));
+				const std::uint32_t BackY   = static_cast<std::uint32_t>(std::floor(Texel.Y));
+				TexelMismatches += (BackX == X && BackY == Y) ? 0u : 1u;
+			}
+		}
+		Expect(TexelMismatches == 0u,
+			"SurfaceCache: HARD: direction -> texel -> direction is exact at every texel centre");
+
+		// (c) The four mirrored guard-border identities (the symmetry the plan asks for).
+		std::uint32_t FoldMismatches = 0u;
+		for (std::uint32_t Index = 0; Index < Maho::KProbeOctahedralSize; ++Index)
+		{
+			const std::uint32_t Last = Maho::KProbeOctahedralSize - 1u;
+			const std::int32_t  Signed = static_cast<std::int32_t>(Index);
+			const Maho::FOctTexel Left = Maho::OctFoldTexel(-1, Signed, Maho::KProbeOctahedralSize);
+			const Maho::FOctTexel Right = Maho::OctFoldTexel(
+				static_cast<std::int32_t>(Maho::KProbeOctahedralSize), Signed, Maho::KProbeOctahedralSize);
+			const Maho::FOctTexel Bottom = Maho::OctFoldTexel(Signed, -1, Maho::KProbeOctahedralSize);
+			const Maho::FOctTexel Top = Maho::OctFoldTexel(Signed,
+				static_cast<std::int32_t>(Maho::KProbeOctahedralSize), Maho::KProbeOctahedralSize);
+			FoldMismatches += (Left.X == 0u && Left.Y == Last - Index) ? 0u : 1u;
+			FoldMismatches += (Right.X == Last && Right.Y == Last - Index) ? 0u : 1u;
+			FoldMismatches += (Bottom.X == Last - Index && Bottom.Y == 0u) ? 0u : 1u;
+			FoldMismatches += (Top.X == Last - Index && Top.Y == Last) ? 0u : 1u;
+		}
+		Expect(FoldMismatches == 0u,
+			"SurfaceCache: HARD: the 1-texel guard is a MIRRORED fold (Fold(-1,y)=(0,Size-1-y), "
+			"Fold(Size,y)=(Size-1,Size-1-y), and the same flip on the top / bottom edges)");
+
+		// (d) The fold is an involution on the guard ring: folding a border texel lands inside the usable
+		//     square, and folding that result again is the identity (the guard is symmetric).
+		std::uint32_t InvolutionMismatches = 0u;
+		for (std::int32_t Border = -1; Border <= static_cast<std::int32_t>(Maho::KProbeOctahedralSize);
+			++Border)
+		{
+			for (std::int32_t Inner = 0; Inner < static_cast<std::int32_t>(Maho::KProbeOctahedralSize);
+				++Inner)
+			{
+				const Maho::FOctTexel Folded = Maho::OctFoldTexel(Border, Inner, Maho::KProbeOctahedralSize);
+				const Maho::FOctTexel Again  = Maho::OctFoldTexel(static_cast<std::int32_t>(Folded.X),
+					static_cast<std::int32_t>(Folded.Y), Maho::KProbeOctahedralSize);
+				InvolutionMismatches += (Again.X == Folded.X && Again.Y == Folded.Y) ? 0u : 1u;
+			}
+		}
+		Expect(InvolutionMismatches == 0u,
+			"SurfaceCache: HARD: the guard fold is idempotent (a folded texel is already in range)");
+
+		// (e) The border FILL writes exactly the folded interior value, so a bilinear tap across the
+		//     seam reads the adjacent face instead of clamping the edge texel.
+		std::vector<Maho::FVec3> Interior(static_cast<std::size_t>(Maho::KProbeOctahedralSize)
+			* Maho::KProbeOctahedralSize);
+		for (std::uint32_t Y = 0; Y < Maho::KProbeOctahedralSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < Maho::KProbeOctahedralSize; ++X)
+			{
+				Interior[static_cast<std::size_t>(Y) * Maho::KProbeOctahedralSize + X] =
+					Maho::OctTexelToDirection(X, Y, Maho::KProbeOctahedralSize);
+			}
+		}
+		std::vector<Maho::FVec3> Physical(static_cast<std::size_t>(Maho::KProbePhysicalSize)
+			* Maho::KProbePhysicalSize);
+		const bool bFilled = Maho::OctFillProbeBorder(std::span<const Maho::FVec3>(Interior),
+			Maho::KProbeOctahedralSize, std::span<Maho::FVec3>(Physical));
+		std::uint32_t FillMismatches = 0u;
+		for (std::uint32_t Y = 0; Y < Maho::KProbePhysicalSize; ++Y)
+		{
+			for (std::uint32_t X = 0; X < Maho::KProbePhysicalSize; ++X)
+			{
+				const std::int32_t SourceX = static_cast<std::int32_t>(X) - 1;
+				const std::int32_t SourceY = static_cast<std::int32_t>(Y) - 1;
+				const Maho::FOctTexel Folded = Maho::OctFoldTexel(SourceX, SourceY,
+					Maho::KProbeOctahedralSize);
+				const Maho::FVec3 Expected = Interior[static_cast<std::size_t>(Folded.Y)
+					* Maho::KProbeOctahedralSize + Folded.X];
+				const Maho::FVec3 Actual = Physical[static_cast<std::size_t>(Y)
+					* Maho::KProbePhysicalSize + X];
+				FillMismatches += ((Actual - Expected).Length() < 1.0e-6f) ? 0u : 1u;
+			}
+		}
+		Expect(bFilled && FillMismatches == 0u,
+			"SurfaceCache: HARD: every one of the 10x10 probe texels holds the interior value of its "
+			"FOLDED coordinate (a seamless 1-texel guard)");
+		Expect(!Maho::OctFillProbeBorder(std::span<const Maho::FVec3>(Interior),
+				   Maho::KProbeOctahedralSize + 1u, std::span<Maho::FVec3>(Physical)),
+			"SurfaceCache: a probe fill with the wrong physical size is refused");
+
+		// (f) The guard is not garbage: an out-of-range tap decodes close to the analytic direction it
+		//     represents (at 8x8 a texel spans ~11 deg, so the bound is two texels of angular error).
+		float         WorstBorderAngle = 0.0f;
+		std::uint32_t BorderSamples    = 0u;
+		for (std::uint32_t Index = 1; Index + 1u < Maho::KProbeOctahedralSize; ++Index)
+		{
+			for (std::uint32_t Edge = 0; Edge < 4u; ++Edge)
+			{
+				// The guard texel's continuous centre, one half texel OUTSIDE the usable square.
+				const std::int32_t SourceX = (Edge == 0u) ? -1
+					: ((Edge == 1u) ? static_cast<std::int32_t>(Maho::KProbeOctahedralSize)
+									: static_cast<std::int32_t>(Index));
+				const std::int32_t SourceY = (Edge == 2u) ? -1
+					: ((Edge == 3u) ? static_cast<std::int32_t>(Maho::KProbeOctahedralSize)
+									: static_cast<std::int32_t>(Index));
+				const float Denominator =
+					static_cast<float>(Maho::KProbeOctahedralSize);
+				const float U = (static_cast<float>(SourceX) + 0.5f) / Denominator;
+				const float V = (static_cast<float>(SourceY) + 0.5f) / Denominator;
+				// `OctDecodeDirection` accepts coordinates outside [-1, 1]: that IS the octahedral fold.
+				const Maho::FVec3 Analytic =
+					Maho::OctDecodeDirection(Maho::FVec2{ U * 2.0f - 1.0f, V * 2.0f - 1.0f });
+				const Maho::FVec3 GuardDirection = Physical[static_cast<std::size_t>(SourceY + 1)
+					* Maho::KProbePhysicalSize + static_cast<std::size_t>(SourceX + 1)];
+				const float Dot = (std::max)(-1.0f, (std::min)(GuardDirection.Dot(Analytic), 1.0f));
+				WorstBorderAngle = (std::max)(WorstBorderAngle, std::acos(Dot) * 57.2957795f);
+				++BorderSamples;
+			}
+		}
+		std::printf("[SurfaceCache] oct guard: samples=%u worstAngle=%.2f deg\n", BorderSamples,
+			static_cast<double>(WorstBorderAngle));
+		Expect(BorderSamples > 0u && WorstBorderAngle < 25.0f,
+			"SurfaceCache: HARD: a guard texel decodes within two texels of the analytic direction just "
+			"outside the seam (the mirror border is real geometry, not padding noise)");
+	}
+
+	Modules.UninstallAll();
+	Expect(Maho::GetSurfaceCache() == nullptr && Modules.InstalledCount() == 0,
+		"SurfaceCache: UninstallAll unloaded SurfaceCache.dll and withdrew the ISurfaceCacheService");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -11995,6 +13342,8 @@ int main()
 	TestPhysicsPlugin();
 	TestNanoMeshPlugin();
 	TestSpatialAccelPlugin();
+	TestVoxelSdfPlugin();
+	TestSurfaceCachePlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();

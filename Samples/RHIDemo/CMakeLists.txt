@@ -27,8 +27,14 @@ maho_group_sources(MahoRHIDemo)
 # resolved through `Maho::GetSpatialAccel()`, so this target names only its header-only `.Interfaces`
 # target. `P3.7` runs a GPU ray + frustum traversal of the tree the plugin built (through the standard
 # `KSpatialBvhGlsl` snippet) AND drives the `GPUDriven` TLAS gate -- neither of which links a `.lib`.
+#
+# `SurfaceCache` (Batch 2 / 2B) is the same kind of entry, and it names NOTHING `VoxelSDF` names: the
+# plugin is installed by `StartupModules` and resolved through `Maho::GetSurfaceCache()`, so this target
+# names only its header-only `.Interfaces` target. `P3.9` builds six cards, uploads their static G-Buffer,
+# runs the plugin's own `SurfaceCache.Relight` compute pass and imports `KSurfaceCacheGlsl` -- without
+# linking a single `.lib`.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
-	VirtualTexture SpatialAccel)
+	VirtualTexture SpatialAccel VoxelSDF SurfaceCache)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -53,6 +59,12 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# `SpatialAccel/ISpatialAccel.h` (P3.7 builds a 64 B BVH2, uploads it and imports `KSpatialBvhGlsl`) is
 	# header-only too: include paths only, zero `.lib`.
 	SpatialAccel.Interfaces
+	# `VoxelSDF/IVoxelSDF.h` (P3.8 builds a sparse brick volume, uploads it and imports `KVoxelSdfGlsl`) is
+	# header-only too: include paths only, zero `.lib`.
+	VoxelSDF.Interfaces
+	# `SurfaceCache/ISurfaceCache.h` (P3.9 projects six cards, uploads a static G-Buffer and imports
+	# `KSurfaceCacheGlsl`) is header-only too: include paths only, zero `.lib`.
+	SurfaceCache.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

@@ -30,6 +30,12 @@
 // installed by `StartupModules` and resolved through `Maho::GetSpatialAccel()`, never linked.
 #include <SpatialAccel/ISpatialAccel.h>
 #include <VFS/IVFS.h>
+// Batch 2 / 2A: the INDEPENDENT voxel / SDF plugin. Header-only include path -- `VoxelSDF.dll` is
+// installed by `StartupModules` and resolved through `Maho::GetVoxelSDF()`, never linked.
+#include <VoxelSDF/IVoxelSDF.h>
+// Batch 2 / 2B: the INDEPENDENT surface-cache plugin. Header-only include path -- `SurfaceCache.dll` is
+// installed by `StartupModules` and resolved through `Maho::GetSurfaceCache()`, never linked.
+#include <SurfaceCache/ISurfaceCache.h>
 #include <VirtualTexture/IVirtualTexture.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
 
@@ -7365,7 +7371,1407 @@ void main()
 	Vfs->Unmount(Mount);
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Batch 2 / 2A: the INDEPENDENT `VoxelSDF` plugin — sparse 2-level bricks on the GPU + clipmap scroll
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is narrow and GPU-side:
+//   1. a 48^3 sparse brick volume travels into an `R32_UInt` L1 indirection 3D texture and an `R8_UNorm`
+//      L2 brick-pool 3D texture with a NON-BLOCKING upload (`GetBlockingUploadCount()` never moves);
+//   2. a real compute kernel built from the plugin's OWN `KVoxelSdfGlsl` snippet samples that volume,
+//      exercises the EMPTY-brick short-circuit and the 1-texel-protective-border trilinear fetch, and
+//      SPHERE-TRACES a sphere; every answer is graded against the plugin's exact CPU oracle;
+//   3. the four-cascade toroidal clipmap only re-marks the BOUNDARY slices a camera move exposes, and
+//      `Shutdown` leaves zero live GPU handles behind.
+//
+// The probe kernel is `#version 450` + `KVoxelSdfGlsl` + the body below, compiled by the renderer's own
+// GLSL -> SPIR-V bridge, so the snippet is graded exactly as a project would consume it.
+
+/// @brief The dispatch body appended to `KVoxelSdfGlsl` (mode 0 = sparse sample lattice, mode 1 = trace).
+constexpr const char* KVoxelSdfProbeBody = R"glsl(
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform VoxelSdfView
+{
+  vec4 uVolume0;   // xyz = WorldOrigin, w = VoxelSize
+  vec4 uVolume1;   // x = MaxDistance, y = GridDimX, z = GridDimY, w = GridDimZ
+  vec4 uVolume2;   // xyz = bricks per axis, w = unused
+  vec4 uProbe;     // xyz = probe lattice origin, w = probe step   (mirrored in the push constant)
+  vec4 uCounts;    // x = probe dimension, y = ray count
+  vec4 uRays[32];  // per ray: [2i] = origin + TMax, [2i+1] = direction
+} uView;
+
+layout(set = 0, binding = 4) uniform usampler3D uIndirection;
+layout(set = 0, binding = 5) uniform sampler3D  uBrickPool;
+layout(set = 0, binding = 12) writeonly buffer VoxelSdfOut { uint uOut[]; };
+
+// x = mode (0 sample / 1 trace), y = output word base, z = probe dimension, w = unused;
+// `uProbe` = the lattice origin + step, so ONE pipeline serves a dense near-surface lattice AND a
+// coarse whole-volume one.
+layout(push_constant) uniform VoxelSdfPush { uvec4 uMode; vec4 uProbe; } uPush;
+
+VoxelSdfVolume VoxelSdfMakeVolume()
+{
+  VoxelSdfVolume V;
+  V.IndirectionDim = ivec3(uView.uVolume2.xyz);
+  V.PoolDim        = V.IndirectionDim * KVS_BRICK_PHYSICAL;
+  V.WorldOrigin    = uView.uVolume0.xyz;
+  V.VoxelSize      = uView.uVolume0.w;
+  V.GridDim        = uView.uVolume1.yzw;
+  V.MaxDistance    = uView.uVolume1.x;
+  return V;
+}
+
+uint VoxelSdfQuantize(float Distance, float MaxDistance)
+{
+  const float Norm = clamp(Distance / MaxDistance * 0.5 + 0.5, 0.0, 1.0);
+  return uint(Norm * 255.0 + 0.5);
+}
+
+void main()
+{
+  const VoxelSdfVolume V = VoxelSdfMakeVolume();
+
+  if (uPush.uMode.x == 0u)
+  {
+    // ── mode 0: one sparse sample per lane over an N^3 lattice of EXACT voxel centres ────────────
+    const uint Dim   = uPush.uMode.z;
+    const uint Count = Dim * Dim * Dim;
+    const uint Index = gl_GlobalInvocationID.x;
+    if (Index >= Count) { return; }
+    const uint X = Index % Dim;
+    const uint Y = (Index / Dim) % Dim;
+    const uint Z = Index / (Dim * Dim);
+    const vec3 P = uPush.uProbe.xyz + vec3(float(X), float(Y), float(Z)) * uPush.uProbe.w;
+    uint State = 0u;
+    const float D = VoxelSdfSampleSparse(uIndirection, uBrickPool, V, P, State);
+    uOut[uPush.uMode.y + Index] = (VoxelSdfQuantize(D, V.MaxDistance) & 0xFFu) | (State << 8u);
+    if (Index == 0u) { uOut[0] = Count; }
+    return;
+  }
+
+  // ── mode 1: ONE lane sphere-traces every ray with the plugin's own `VoxelSdfTraceSparse` ──────
+  if (gl_GlobalInvocationID.x != 0u) { return; }
+  const uint RayCount = uint(uView.uCounts.y);
+  const uint TraceBase = uPush.uMode.y;
+  uint Hits = 0u;
+  for (uint Ray = 0u; Ray < RayCount; ++Ray)
+  {
+    const vec3  Ro   = uView.uRays[Ray * 2u].xyz;
+    const float TMax = uView.uRays[Ray * 2u].w;
+    const vec3  Rd   = uView.uRays[Ray * 2u + 1u].xyz;
+    const VoxelSdfTraceHit Hit = VoxelSdfTraceSparse(uIndirection, uBrickPool, V, Ro, Rd, TMax, 256u);
+    const uint Base = TraceBase + Ray * 5u;
+    uOut[Base + 0u] = Hit.Hit ? 1u : 0u;
+    uOut[Base + 1u] = floatBitsToUint(Hit.T);
+    uOut[Base + 2u] = Hit.Steps;
+    uOut[Base + 3u] = Hit.EmptySkips;
+    uOut[Base + 4u] = Hit.Hit ? floatBitsToUint(dot(Hit.Position, Hit.Position)) : 0u;
+    Hits += Hit.Hit ? 1u : 0u;
+  }
+  uOut[7] = Hits;
+}
+)glsl";
+
+/// @brief A world-space sphere field: the analytic oracle the sparse volume is built from.
+struct FVoxelSdfSphereField
+{
+	float Radius = 1.0f;
+};
+
+float SampleVoxelSdfSphere(const Maho::FVec3& WorldPos, void* UserData)
+{
+	const auto* Field = static_cast<const FVoxelSdfSphereField*>(UserData);
+	return WorldPos.Length() - ((Field != nullptr) ? Field->Radius : 1.0f);
+}
+
+/// @brief One ray's CPU trace result (the exact mirror of `VoxelSdfTraceSparse`).
+struct FVoxelSdfCpuHit
+{
+	bool          bHit   = false;
+	float         T      = 0.0f;
+	std::uint32_t Steps  = 0;
+	std::uint32_t Skips  = 0;
+	Maho::FVec3   Position{};
+};
+
+/// @brief `min(scale)`-safe brick exit `t` -- the C++ twin of `VoxelSdfBrickExitT`.
+[[nodiscard]] float VoxelSdfSafeComponent(float Value) noexcept
+{
+	if (std::fabs(Value) >= 1.0e-6f)
+	{
+		return Value;
+	}
+	return (Value < 0.0f) ? -1.0e-6f : 1.0e-6f;
+}
+
+[[nodiscard]] float VoxelSdfBrickExitDistance(const Maho::FSparseVoxelVolume& Volume,
+	std::uint32_t BrickX, std::uint32_t BrickY, std::uint32_t BrickZ, const Maho::FVec3& Origin,
+	const Maho::FVec3& Direction) noexcept
+{
+	const float Extent = static_cast<float>(Maho::KVoxelBrickUsable) * Volume.VoxelSize;
+	const Maho::FVec3 BrickMin{ Volume.WorldOrigin.X + static_cast<float>(BrickX)
+			* static_cast<float>(Maho::KVoxelBrickUsable) * Volume.VoxelSize,
+		Volume.WorldOrigin.Y + static_cast<float>(BrickY) * static_cast<float>(Maho::KVoxelBrickUsable)
+			* Volume.VoxelSize,
+		Volume.WorldOrigin.Z + static_cast<float>(BrickZ) * static_cast<float>(Maho::KVoxelBrickUsable)
+			* Volume.VoxelSize };
+	const Maho::FVec3 BrickMax{ BrickMin.X + Extent, BrickMin.Y + Extent, BrickMin.Z + Extent };
+
+	const auto Axis = [](float Min, float Max, float RayOrigin, float RayDirection) -> float
+	{
+		const float Safe = VoxelSdfSafeComponent(RayDirection);
+		const float T0   = (Min - RayOrigin) / Safe;
+		const float T1   = (Max - RayOrigin) / Safe;
+		return (std::max)(T0, T1);
+	};
+	const float Tx = Axis(BrickMin.X, BrickMax.X, Origin.X, Direction.X);
+	const float Ty = Axis(BrickMin.Y, BrickMax.Y, Origin.Y, Direction.Y);
+	const float Tz = Axis(BrickMin.Z, BrickMax.Z, Origin.Z, Direction.Z);
+	return (std::min)(Tx, (std::min)(Ty, Tz));
+}
+
+/// @brief The CPU oracle: the SAME loop, the SAME stepping and the SAME short-circuit as the shader.
+[[nodiscard]] FVoxelSdfCpuHit TraceVoxelSdfOnCpu(const Maho::IVoxelSDFService& Service,
+	const Maho::FSparseVoxelVolume& Volume, const Maho::FVec3& Origin, const Maho::FVec3& Direction,
+	float TMax, std::uint32_t MaxSteps)
+{
+	FVoxelSdfCpuHit Result;
+	Result.Position = Origin;
+	Result.T        = TMax;
+
+	const Maho::FVec3 DirectionUnit = Direction.Normalized();
+	const float       MinStep = (std::max)(Volume.VoxelSize * 0.25f, 1.0e-4f);
+	const float       HitEps  = Volume.VoxelSize * 0.5f;
+	float             T       = 0.0f;
+
+	for (std::uint32_t Step = 0; Step < MaxSteps; ++Step)
+	{
+		if (T > TMax)
+		{
+			break;
+		}
+		Result.Steps = Step + 1u;
+		const Maho::FVec3 P{ Origin.X + DirectionUnit.X * T, Origin.Y + DirectionUnit.Y * T,
+			Origin.Z + DirectionUnit.Z * T };
+		const float Distance = Service.SampleSparseVolume(Volume, P);
+		if (Distance < HitEps)
+		{
+			Result.bHit     = true;
+			Result.T        = T;
+			Result.Position = P;
+			return Result;
+		}
+		// Mirror the shader's brick classification so the empty-brick skip is apples to apples.
+		const std::int32_t LocalX = static_cast<std::int32_t>(
+			(std::floor((P.X - Volume.WorldOrigin.X) / Volume.VoxelSize)));
+		const std::int32_t LocalY = static_cast<std::int32_t>(
+			(std::floor((P.Y - Volume.WorldOrigin.Y) / Volume.VoxelSize)));
+		const std::int32_t LocalZ = static_cast<std::int32_t>(
+			(std::floor((P.Z - Volume.WorldOrigin.Z) / Volume.VoxelSize)));
+		const std::int32_t BricksX = static_cast<std::int32_t>(Volume.BricksX);
+		const std::int32_t BricksY = static_cast<std::int32_t>(Volume.BricksY);
+		const std::int32_t BricksZ = static_cast<std::int32_t>(Volume.BricksZ);
+		const std::int32_t BrickX  = (std::min)((std::max)(LocalX / static_cast<std::int32_t>(
+													 Maho::KVoxelBrickUsable), 0), BricksX - 1);
+		const std::int32_t BrickY  = (std::min)((std::max)(LocalY / static_cast<std::int32_t>(
+													 Maho::KVoxelBrickUsable), 0), BricksY - 1);
+		const std::int32_t BrickZ  = (std::min)((std::max)(LocalZ / static_cast<std::int32_t>(
+													 Maho::KVoxelBrickUsable), 0), BricksZ - 1);
+		if (Volume.GetBrickState(static_cast<std::uint32_t>(BrickX), static_cast<std::uint32_t>(BrickY),
+				static_cast<std::uint32_t>(BrickZ))
+			== Maho::EVoxelBrickState::Empty)
+		{
+			const float Exit = VoxelSdfBrickExitDistance(Volume, static_cast<std::uint32_t>(BrickX),
+				static_cast<std::uint32_t>(BrickY), static_cast<std::uint32_t>(BrickZ), Origin,
+				DirectionUnit);
+			T += (std::max)(Exit - T, MinStep);
+			++Result.Skips;
+		}
+		else
+		{
+			T += (std::max)(Distance, MinStep);
+		}
+	}
+	return Result;
+}
+
+/// @brief `P3.8`: the sparse 2-level volume on the GPU, its sphere trace, and the clipmap scroll.
+void RunVoxelSdfTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	Maho::IVoxelSDFService* Voxel = Maho::GetVoxelSDF();
+	Checks.Expect(Voxel != nullptr,
+		"P3.8: IVoxelSDFService resolved anonymously (VoxelSDF.dll installed by StartupModules, zero .lib)");
+	if (Voxel == nullptr)
+	{
+		return;
+	}
+
+	// ── (a) Initialize: the L1 indirection, the L2 pool and four clipmap cascades ────────────────
+	Maho::FVoxelSdfConfig Config;
+	Config.BricksX            = 8;
+	Config.BricksY            = 8;
+	Config.BricksZ            = 8;
+	Config.VoxelSize          = 0.25f;
+	Config.MaxDistance        = 2.0f;
+	Config.ClipmapResolution  = 32;
+	Config.ClipmapCascadeCount = Maho::KVoxelSdfClipmapCascades;
+	Checks.Expect(Voxel->Initialize(Config),
+		"P3.8: Initialize created the L1 R32_UInt + L2 R8_UNorm 3D textures and four clipmap cascades");
+	Checks.Expect(Voxel->IsInitialized(), "P3.8: the service reports initialized");
+
+	const Maho::FVoxelSdfStats InitStats = Voxel->GetStats();
+	Checks.Expect(InitStats.GpuIndirectionTexels == 512u,
+		"P3.8: the L1 indirection volume is 8x8x8 u32 texels");
+	Checks.Expect(InitStats.GpuPoolTexels == 64u * 64u * 64u,
+		"P3.8: the L2 brick pool is 64^3 R8 texels (8 bricks * 8 texels)");
+	Checks.Expect(InitStats.ClipmapCascadeCount == 4u,
+		"P3.8: four toroidal clipmap cascades are configured");
+	{
+		std::uint32_t LiveCascades = 0;
+		for (std::uint32_t Cascade = 0; Cascade < Maho::KVoxelSdfClipmapCascades; ++Cascade)
+		{
+			if (Voxel->GetClipmapTexture(Cascade).IsValid())
+			{
+				++LiveCascades;
+			}
+		}
+		Checks.Expect(LiveCascades == 4u,
+			"P3.8: HARD: every one of the four cascades owns a real 32^3 R8 3D texture");
+		Checks.Expect(!Voxel->GetClipmapTexture(Maho::KVoxelSdfClipmapCascades).IsValid(),
+			"P3.8: a cascade index out of range answers an INVALID handle (never a recycled one)");
+	}
+
+	// ── (b) the sparse volume (CPU) ──────────────────────────────────────────────────────────────
+	FVoxelSdfSphereField Field;
+	Field.Radius = 1.0f;
+
+	Maho::FSparseVolumeBuildDesc BuildDesc;
+	BuildDesc.WorldOrigin = Maho::FVec3{ -6.0f, -6.0f, -6.0f };
+	BuildDesc.VoxelSize   = Config.VoxelSize;
+	BuildDesc.GridDimX    = 48;
+	BuildDesc.GridDimY    = 48;
+	BuildDesc.GridDimZ    = 48;
+	BuildDesc.MaxDistance = Config.MaxDistance;
+	BuildDesc.Sampler     = &SampleVoxelSdfSphere;
+	BuildDesc.UserData    = &Field;
+
+	Maho::FSparseVoxelVolume Volume;
+	Checks.Expect(Voxel->BuildSparseVolume(BuildDesc, Volume) && Volume.IsValid(),
+		"P3.8: the 48^3 two-level sparse volume was built on the CPU");
+	const Maho::FSparseVoxelVolumeStats VolumeStats = Volume.ComputeStats();
+	std::printf("[P3.8] sparse: bricks=%llu empty=%llu solid=%llu allocated=%llu ratio=%.2fx\n",
+		static_cast<unsigned long long>(VolumeStats.TotalIndirectionCells),
+		static_cast<unsigned long long>(VolumeStats.EmptyCells),
+		static_cast<unsigned long long>(VolumeStats.SolidCells),
+		static_cast<unsigned long long>(VolumeStats.AllocatedBricks),
+		static_cast<double>(VolumeStats.CompressionRatio));
+	Checks.Expect(VolumeStats.EmptyCells > 0u && VolumeStats.AllocatedBricks < 512u,
+		"P3.8: the volume is really sparse (air bricks own zero physical storage)");
+
+	// ── (c) the NON-BLOCKING upload ──────────────────────────────────────────────────────────────
+	const std::uint64_t UploadsBefore   = RHI.GetBlockingUploadCount();
+	const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+	bool                bUploaded       = false;
+	RHI.BeginFrameSlot(0);
+	{
+		Maho::IRHICommandList* UploadList = RHI.AcquireCommandList(0, 0);
+		if (UploadList != nullptr)
+		{
+			UploadList->Begin();
+			bUploaded = Voxel->UploadSparseVolumeToGpu(RHI, Volume, *UploadList);
+			UploadList->End();
+			const Maho::FRHICommandListHandle Handles[1] = { UploadList->GetHandle() };
+			(void)RHI.SubmitFrameAndPresent(0, std::span<const Maho::FRHICommandListHandle>(Handles, 1),
+				Maho::FRHITextureHandle{});
+		}
+	}
+	RHI.WaitIdle();
+	Checks.Expect(bUploaded, "P3.8: UploadSparseVolumeToGpu recorded the two 3D copies");
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+		"P3.8: HARD: the sparse-volume upload moved GetBlockingUploadCount() by 0 (CpuToGpu staging + "
+		"CopyBufferToTexture, no fence wait)");
+	Checks.Expect(Voxel->GetStats().UploadCount == 1u,
+		"P3.8: the service counted exactly one sparse-volume upload");
+
+	// ── (d) the probe kernel: `#version 450` + the plugin's OWN `KVoxelSdfGlsl` + the body ───────
+	const std::string ProbeGlsl =
+		std::string("#version 450\n") + std::string(Maho::KVoxelSdfGlsl) + KVoxelSdfProbeBody;
+	std::vector<std::uint32_t> ProbeSpirv;
+	const bool bCompiled =
+		Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute, ProbeSpirv);
+	Checks.Expect(bCompiled && !ProbeSpirv.empty(),
+		"P3.8: the probe kernel compiled from `KVoxelSdfGlsl` to SPIR-V (both device tracks)");
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv              = ProbeSpirv;
+	ProbeDesc.PushConstantBytes         = 32u; // uvec4 mode + vec4 probe
+	ProbeDesc.UniformBindingCount       = 1;   // set 0 binding 0  = the volume view
+	ProbeDesc.SampledTextureBindingCount = 2;  // set 0 bindings 4/5 = indirection + brick pool
+	ProbeDesc.StorageBufferBindingCount = 1;   // set 0 binding 12  = the result words
+	ProbeDesc.DebugName                 = "P3.8.VoxelSdfProbe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P3.8: the GPU voxel-SDF probe pipeline was created");
+
+	// ── (e) the view block + the result buffer ───────────────────────────────────────────────────
+	constexpr std::uint32_t KProbeDim    = 8u;
+	constexpr std::uint32_t KProbeCount  = KProbeDim * KProbeDim * KProbeDim;
+	// Lattice A: a 0.25 m step over +/-0.875 m, i.e. the sphere's immediate neighbourhood. Every point is
+	// an EXACT voxel centre and the lattice crosses the brick seams at x/y/z = 0 and +/-0.75.
+	constexpr float         KProbeNear   = -0.875f;
+	constexpr float         KProbeNearStep = 0.25f;
+	// Lattice B: a 1.5 m step over +/-5.375 m, i.e. the whole 12 m volume. It reaches the corner bricks,
+	// which are pure air, so the EMPTY-brick short-circuit is really exercised by a sampled lattice.
+	constexpr float         KProbeFar    = -5.375f;
+	constexpr float         KProbeFarStep = 1.5f;
+	constexpr std::uint32_t KBaseNear    = 8u;
+	constexpr std::uint32_t KBaseFar     = KBaseNear + KProbeCount;            // 520
+	constexpr std::uint32_t KBaseTrace   = KBaseFar + KProbeCount;             // 1032
+	constexpr std::uint32_t KRayCount    = 16u;
+	constexpr std::uint32_t KOutWords    = 2048u;
+
+	/// @brief The 32-byte push block: `uvec4 uMode` then `vec4 uProbe`.
+	struct FProbePush
+	{
+		std::uint32_t Mode  = 0;
+		std::uint32_t Base  = 0;
+		std::uint32_t Dim   = 0;
+		std::uint32_t Pad   = 0;
+		float         OriginX = 0.0f;
+		float         OriginY = 0.0f;
+		float         OriginZ = 0.0f;
+		float         Step    = 0.0f;
+	};
+	static_assert(sizeof(FProbePush) == 32u, "the push block is uvec4 + vec4");
+
+	Maho::FRHIBufferDesc ViewDesc{};
+	ViewDesc.SizeBytes = 1024u;
+	ViewDesc.Usage     = Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst;
+	ViewDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	ViewDesc.DebugName = "P3.8.VoxelSdfView";
+	const Maho::FRHIBufferHandle ViewBuffer = RHI.CreateBuffer(ViewDesc);
+
+	Maho::FRHIBufferDesc OutDesc{};
+	OutDesc.SizeBytes = KOutWords * sizeof(std::uint32_t);
+	OutDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	OutDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	OutDesc.DebugName = "P3.8.VoxelSdfOut";
+	const Maho::FRHIBufferHandle OutBuffer = RHI.CreateBuffer(OutDesc);
+
+	Checks.Expect(ViewBuffer.IsValid() && OutBuffer.IsValid(),
+		"P3.8: the CpuToGpu view block + the GpuToCpu result buffer were created");
+
+	// 16 rays straight down -Z through a 4x4 lattice: the four inner rays hit the unit sphere, the twelve
+	// outer ones miss it (nothing is near the 0.125 m hit epsilon), so the hit COUNT is a real assertion.
+	std::array<Maho::FVec3, KRayCount> RayOrigins{};
+	std::array<Maho::FVec3, KRayCount> RayDirections{};
+	constexpr float                    KRayStart = 5.0f;
+	constexpr float                    KRayLength = 10.0f;
+	for (std::uint32_t Ray = 0; Ray < KRayCount; ++Ray)
+	{
+		const std::uint32_t Column = Ray % 4u;
+		const std::uint32_t Row    = Ray / 4u;
+		const float         AxisX  = ((Column == 0u) ? -1.4f : ((Column == 1u) ? -0.5f
+			: ((Column == 2u) ? 0.5f : 1.4f)));
+		const float         AxisY  = ((Row == 0u) ? -1.4f : ((Row == 1u) ? -0.5f
+			: ((Row == 2u) ? 0.5f : 1.4f)));
+		RayOrigins[Ray]    = Maho::FVec3{ AxisX, AxisY, KRayStart };
+		RayDirections[Ray] = Maho::FVec3{ 0.0f, 0.0f, -1.0f };
+	}
+
+	std::vector<float> ViewWords(256u, 0.0f);
+	ViewWords[0]  = Volume.WorldOrigin.X;
+	ViewWords[1]  = Volume.WorldOrigin.Y;
+	ViewWords[2]  = Volume.WorldOrigin.Z;
+	ViewWords[3]  = Volume.VoxelSize;
+	ViewWords[4]  = Volume.MaxDistance;
+	ViewWords[5]  = static_cast<float>(Volume.GridDimX);
+	ViewWords[6]  = static_cast<float>(Volume.GridDimY);
+	ViewWords[7]  = static_cast<float>(Volume.GridDimZ);
+	ViewWords[8]  = static_cast<float>(Volume.BricksX);
+	ViewWords[9]  = static_cast<float>(Volume.BricksY);
+	ViewWords[10] = static_cast<float>(Volume.BricksZ);
+	ViewWords[11] = 0.0f;
+	ViewWords[12] = KProbeNear;
+	ViewWords[13] = KProbeNear;
+	ViewWords[14] = KProbeNear;
+	ViewWords[15] = KProbeNearStep;
+	ViewWords[16] = static_cast<float>(KProbeDim);
+	ViewWords[17] = static_cast<float>(KRayCount);
+	for (std::uint32_t Ray = 0; Ray < KRayCount; ++Ray)
+	{
+		ViewWords[20u + Ray * 8u + 0u] = RayOrigins[Ray].X;
+		ViewWords[20u + Ray * 8u + 1u] = RayOrigins[Ray].Y;
+		ViewWords[20u + Ray * 8u + 2u] = RayOrigins[Ray].Z;
+		ViewWords[20u + Ray * 8u + 3u] = KRayLength;
+		ViewWords[20u + Ray * 8u + 4u] = RayDirections[Ray].X;
+		ViewWords[20u + Ray * 8u + 5u] = RayDirections[Ray].Y;
+		ViewWords[20u + Ray * 8u + 6u] = RayDirections[Ray].Z;
+		ViewWords[20u + Ray * 8u + 7u] = 0.0f;
+	}
+	Checks.Expect(RHI.UploadBuffer(ViewBuffer,
+					 std::as_bytes(std::span<const float>(ViewWords.data(), ViewWords.size()))),
+		"P3.8: the view block was filled through the persistently mapped CpuToGpu path");
+
+	// ── (f) one submission: two sample lattices, then the sphere trace ──────────────────────────
+	bool bDispatched = false;
+	if (ProbePipeline.IsValid() && ViewBuffer.IsValid() && OutBuffer.IsValid())
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* ProbeList = RHI.AcquireCommandList(0, 0);
+		if (ProbeList != nullptr)
+		{
+			ProbeList->Begin();
+			ProbeList->BindComputePipeline(ProbePipeline);
+			ProbeList->BindUniformBuffer(0, ViewBuffer);
+			ProbeList->BindSampledTexture(0, Voxel->GetIndirectionTexture(),
+				Maho::ERHISamplerType::NearestClamp);
+			ProbeList->BindSampledTexture(1, Voxel->GetBrickPoolTexture(),
+				Maho::ERHISamplerType::LinearClamp);
+			ProbeList->BindStorageBuffer(0, OutBuffer);
+
+			FProbePush NearPush;
+			NearPush.Mode    = 0u;
+			NearPush.Base    = KBaseNear;
+			NearPush.Dim     = KProbeDim;
+			NearPush.OriginX = KProbeNear;
+			NearPush.OriginY = KProbeNear;
+			NearPush.OriginZ = KProbeNear;
+			NearPush.Step    = KProbeNearStep;
+			ProbeList->PushComputeConstants(ProbePipeline, 0, sizeof(FProbePush), &NearPush);
+			ProbeList->Dispatch(KProbeCount / 64u, 1, 1);
+
+			FProbePush FarPush;
+			FarPush.Mode    = 0u;
+			FarPush.Base    = KBaseFar;
+			FarPush.Dim     = KProbeDim;
+			FarPush.OriginX = KProbeFar;
+			FarPush.OriginY = KProbeFar;
+			FarPush.OriginZ = KProbeFar;
+			FarPush.Step    = KProbeFarStep;
+			ProbeList->PushComputeConstants(ProbePipeline, 0, sizeof(FProbePush), &FarPush);
+			ProbeList->Dispatch(KProbeCount / 64u, 1, 1);
+
+			FProbePush TracePush;
+			TracePush.Mode = 1u;
+			TracePush.Base = KBaseTrace;
+			ProbeList->PushComputeConstants(ProbePipeline, 0, sizeof(FProbePush), &TracePush);
+			ProbeList->Dispatch(1, 1, 1);
+			ProbeList->End();
+
+			const Maho::FRHICommandListHandle Handles[1] = { ProbeList->GetHandle() };
+			bDispatched = RHI.SubmitFrameAndPresent(0,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		}
+	}
+	RHI.WaitIdle();
+	Checks.Expect(bDispatched, "P3.8: the sample + trace dispatch submission was accepted");
+
+	std::vector<std::uint32_t> Words(KOutWords, 0u);
+	const bool bReadBack = RHI.ReadbackBuffer(OutBuffer,
+		std::as_writable_bytes(std::span<std::uint32_t>(Words.data(), Words.size())));
+	Checks.Expect(bReadBack && Words[0] == KProbeCount,
+		"P3.8: the GPU wrote its sample count and the result buffer was read back");
+	Checks.Expect(RHI.GetReadbackCount() == ReadbacksBefore,
+		"P3.8: HARD: the GpuToCpu readback moved GetReadbackCount() by 0 (persistent mapping)");
+
+	std::printf("[P3.8] samples=%u traceHits=%u\n", Words[0], Words[7]);
+
+	// ── (g) EXACT sample agreement with the CPU oracle, on BOTH lattices ───────────────────────
+	{
+		std::uint32_t TotalMismatches = 0;
+		std::uint32_t TotalEmpty = 0;
+		std::uint32_t TotalSolid = 0;
+		std::uint32_t TotalAllocated = 0;
+		const auto    GradeLattice = [&](std::uint32_t Base, float Origin, float Step, const char* Label)
+		{
+			std::uint32_t Mismatches = 0;
+			std::uint32_t EmptySamples = 0;
+			std::uint32_t AllocatedSamples = 0;
+			for (std::uint32_t Index = 0; Index < KProbeCount; ++Index)
+			{
+				const std::uint32_t Word     = Words[Base + Index];
+				const std::uint32_t GpuByte  = Word & 0xFFu;
+				const std::uint32_t GpuState = (Word >> 8u) & 3u;
+				const std::uint32_t X = Index % KProbeDim;
+				const std::uint32_t Y = (Index / KProbeDim) % KProbeDim;
+				const std::uint32_t Z = Index / (KProbeDim * KProbeDim);
+				const Maho::FVec3 P{ Origin + static_cast<float>(X) * Step,
+					Origin + static_cast<float>(Y) * Step, Origin + static_cast<float>(Z) * Step };
+				const float CpuDistance = Voxel->SampleSparseVolume(Volume, P);
+				const std::uint32_t CpuByte = static_cast<std::uint32_t>(
+					Maho::QuantizeVoxelSdfDistance(CpuDistance, Volume.MaxDistance));
+				if (GpuByte != CpuByte)
+				{
+					++Mismatches;
+					if (Mismatches <= 3u)
+					{
+						std::fprintf(stderr, "[FAIL] P3.8 %s sample %u: gpu=%u cpu=%u state=%u\n", Label,
+							Index, GpuByte, CpuByte, GpuState);
+					}
+				}
+				TotalEmpty += (GpuState == 0u) ? 1u : 0u;
+				TotalSolid += (GpuState == 1u) ? 1u : 0u;
+				TotalAllocated += (GpuState == 2u) ? 1u : 0u;
+				EmptySamples += (GpuState == 0u) ? 1u : 0u;
+				AllocatedSamples += (GpuState == 2u) ? 1u : 0u;
+				// An EMPTY sample must answer EXACTLY +MaxDistance: that value can only come from the
+				// short-circuit, so its presence proves the fast path really ran on the GPU.
+				if (GpuState == 0u && GpuByte != 255u)
+				{
+					++Mismatches;
+				}
+			}
+			std::printf("[P3.8] lattice %s: empty=%u allocated=%u mismatches=%u\n", Label, EmptySamples,
+				AllocatedSamples, Mismatches);
+			TotalMismatches += Mismatches;
+		};
+
+		GradeLattice(KBaseNear, KProbeNear, KProbeNearStep, "near");
+		GradeLattice(KBaseFar, KProbeFar, KProbeFarStep, "whole");
+
+		std::printf("[P3.8] sample states: empty=%u solid=%u allocated=%u mismatches=%u\n", TotalEmpty,
+			TotalSolid, TotalAllocated, TotalMismatches);
+		Checks.Expect(TotalMismatches == 0,
+			"P3.8: HARD: every one of the 1024 GPU sparse samples is BIT-EXACT against the CPU oracle");
+		Checks.Expect(TotalEmpty > 0u && TotalAllocated > 0u,
+			"P3.8: HARD: the lattices really crossed both EMPTY bricks (short-circuited, no pool fetch) and "
+			"ALLOCATED bricks (pool-sampled)");
+	}
+
+	// ── (h) the sphere trace: GPU vs the CPU oracle, ray by ray ─────────────────────────────────
+	{
+		const std::uint32_t GpuHits = Words[7];
+		std::uint32_t       GpuSkipTotal = 0u;
+		std::uint32_t       CpuHits = 0u;
+		std::uint32_t       CpuSkipTotal = 0u;
+		std::uint32_t       HitMismatches = 0u;
+		float               WorstDelta = 0.0f;
+		float               WorstSurfaceError = 0.0f;
+		for (std::uint32_t Ray = 0; Ray < KRayCount; ++Ray)
+		{
+			const std::uint32_t Base = KBaseTrace + Ray * 5u;
+			const bool  bGpuHit = Words[Base + 0u] != 0u;
+			const float GpuT    = std::bit_cast<float>(Words[Base + 1u]);
+			GpuSkipTotal += Words[Base + 3u];
+			const float GpuRadius = (bGpuHit && Words[Base + 4u] != 0u)
+				? std::sqrt(std::bit_cast<float>(Words[Base + 4u]))
+				: 0.0f;
+
+			const FVoxelSdfCpuHit Cpu = TraceVoxelSdfOnCpu(*Voxel, Volume, RayOrigins[Ray],
+				RayDirections[Ray], KRayLength, 256u);
+			CpuHits += Cpu.bHit ? 1u : 0u;
+			CpuSkipTotal += Cpu.Skips;
+			if (bGpuHit != Cpu.bHit)
+			{
+				++HitMismatches;
+				std::fprintf(stderr, "[FAIL] P3.8 ray %u: gpuHit=%d cpuHit=%d\n", Ray, bGpuHit ? 1 : 0,
+					Cpu.bHit ? 1 : 0);
+				continue;
+			}
+			if (!bGpuHit)
+			{
+				continue;
+			}
+			WorstDelta = (std::max)(WorstDelta, std::fabs(GpuT - Cpu.T));
+			WorstSurfaceError = (std::max)(WorstSurfaceError, std::fabs(GpuRadius - 1.0f));
+		}
+		std::printf("[P3.8] trace: gpuHits=%u cpuHits=%u gpuSkips=%u cpuSkips=%u worstDeltaT=%.4f "
+					"worstSurface=%.4f\n",
+			GpuHits, CpuHits, GpuSkipTotal, CpuSkipTotal, static_cast<double>(WorstDelta),
+			static_cast<double>(WorstSurfaceError));
+		Checks.Expect(HitMismatches == 0,
+			"P3.8: HARD: the GPU sphere trace hits EXACTLY the rays the CPU oracle hits");
+		Checks.Expect(GpuHits == 4u,
+			"P3.8: HARD: exactly the four inner rays hit the unit sphere (the twelve outer ones miss)");
+		Checks.Expect(WorstDelta <= 0.05f,
+			"P3.8: HARD: the GPU hit distance matches the CPU oracle within 5 cm");
+		Checks.Expect(WorstSurfaceError <= 0.35f,
+			"P3.8: HARD: every hit point really lies on the sphere's surface (|p| ~ 1 m)");
+		Checks.Expect(GpuSkipTotal > 0u,
+			"P3.8: HARD: the empty-brick short-circuit really fired (the trace skipped whole brick AABBs)");
+	}
+
+	// ── (i) the four-cascade toroidal clipmap scroll ────────────────────────────────────────────
+	{
+		Checks.Expect(Voxel->UpdateClipmapCenter(Maho::FVec3{ 0.0f, 0.0f, 0.0f }) == 0u,
+			"P3.8: the FIRST clipmap placement is an initial bake, not a scroll (0 boundary slices)");
+
+		const std::uint32_t Dirty = Voxel->UpdateClipmapCenter(Maho::FVec3{ 3.0f, 0.0f, 2.0f });
+		const Maho::FVoxelSdfStats ScrollStats = Voxel->GetStats();
+		const std::uint64_t FullVolume = static_cast<std::uint64_t>(Maho::KVoxelSdfClipmapCascades)
+			* Config.ClipmapResolution * Config.ClipmapResolution * Config.ClipmapResolution;
+		std::printf("[P3.8] clipmap: dirty=%u total=%llu full=%llu updates=%llu\n", Dirty,
+			static_cast<unsigned long long>(ScrollStats.TotalDirtySlices),
+			static_cast<unsigned long long>(FullVolume),
+			static_cast<unsigned long long>(ScrollStats.ClipmapUpdates));
+		Checks.Expect(Dirty > 0u,
+			"P3.8: HARD: moving the camera marks the ENTERING boundary slices dirty");
+		Checks.Expect(ScrollStats.TotalDirtySlices == Dirty,
+			"P3.8: the cumulative dirty-slice counter is exactly the last scroll's slices");
+		Checks.Expect(static_cast<std::uint64_t>(ScrollStats.TotalDirtySlices) * 4u < FullVolume,
+			"P3.8: HARD: a scroll re-bakes FAR less than a whole cascade volume (2 * 32^2 slices vs "
+			"4 * 32^3)");
+		Checks.Expect(ScrollStats.ClipmapUpdates == 5u,
+			"P3.8: four first placements + one real scroll were counted");
+
+		Maho::FVoxelClipmapCascade Cascade0;
+		Checks.Expect(Voxel->GetClipmapCascade(0, Cascade0) && Cascade0.VoxelSize == 1.0f,
+			"P3.8: cascade 0 covers +/-16 m with 32 voxels of 1 m");
+		Checks.Expect(Cascade0.OriginVoxels[0] != 0,
+			"P3.8: the ring origin really moved, in WHOLE voxels");
+		Checks.Expect(!Voxel->GetClipmapCascade(Maho::KVoxelSdfClipmapCascades, Cascade0),
+			"P3.8: a cascade index out of range is refused");
+	}
+
+	// ── (j) SDF instances ───────────────────────────────────────────────────────────────────────
+	{
+		Maho::FSdfInstanceDesc Instance;
+		Instance.LocalBoundsMin = Maho::FVec3{ -1.0f, -1.0f, -1.0f };
+		Instance.LocalBoundsMax = Maho::FVec3{ 1.0f, 1.0f, 1.0f };
+		Instance.MaxDrawDistance = 4096.0f;
+		Instance.DebugName       = "P3.8.Instance";
+		Checks.Expect(Voxel->RegisterSdfInstance(Instance) && Voxel->GetStats().InstanceCount == 1u,
+			"P3.8: an SDF instance registered against the global field");
+	}
+
+	// ── (k) teardown: every handle this block created, then the plugin's own 3D textures ───────
+	if (ProbePipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(ProbePipeline);
+	}
+	if (OutBuffer.IsValid())
+	{
+		RHI.DestroyBuffer(OutBuffer);
+	}
+	if (ViewBuffer.IsValid())
+	{
+		RHI.DestroyBuffer(ViewBuffer);
+	}
+	Voxel->Shutdown();
+	Checks.Expect(!Voxel->IsInitialized(), "P3.8: Shutdown reports uninitialized");
+	Checks.Expect(!Voxel->GetIndirectionTexture().IsValid() && !Voxel->GetBrickPoolTexture().IsValid(),
+		"P3.8: HARD: the L1 / L2 3D texture handles were invalidated (zero leaked GPU handles)");
+	{
+		std::uint32_t Leaked = 0;
+		for (std::uint32_t Cascade = 0; Cascade < Maho::KVoxelSdfClipmapCascades; ++Cascade)
+		{
+			Leaked += Voxel->GetClipmapTexture(Cascade).IsValid() ? 1u : 0u;
+		}
+		Checks.Expect(Leaked == 0u,
+			"P3.8: HARD: all four clipmap textures were destroyed (0 leaked GPU handles)");
+	}
+	RHI.WaitIdle();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P3.9: the INDEPENDENT `SurfaceCache` plugin (Batch 2 / 2B)
+//
+// What this proves, on BOTH device tracks:
+//   1. six cards are captured into the binary-buddy atlas with ZERO blocking uploads and then
+//      `SurfaceCache.Relight` recomputes their HDR radiance from the STATIC G-Buffer;
+//   2. `KSurfaceCacheGlsl` samples the front face EXACTLY (the analytic lighting contract) and REJECTS
+//      the surface behind it -- the depth anti-leak gate is what stops light from bleeding through;
+//   3. rotating the sun WITHOUT re-uploading a single G-Buffer texel refreshes the radiance atlas, and
+//      the temporal blend lands exactly halfway between the two targets;
+//   4. `BakeSkyCubeAndSH` produces a native `TextureCube` whose GPU `samplerCube` fetch matches the
+//      analytic dome at the zenith / horizon / ground, plus the 9-coefficient L2 ambient term.
+//
+// The probe kernel is `#version 450` + `KSurfaceCacheGlsl` + the body below, compiled by the renderer's
+// own GLSL -> SPIR-V bridge, so the snippet is graded exactly as a project would consume it.
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The card-sampling dispatch body appended to `KSurfaceCacheGlsl`.
+///
+/// It declares its own SET 0 layout: the card SSBO comes from the snippet (binding 12), the probe output
+/// takes binding 13, and the two atlases are bound into sampled slots 0 / 1 (bindings 4 / 5).
+constexpr const char* KSurfaceCacheProbeBody = R"glsl(
+layout(local_size_x = 4) in;
+
+layout(set = 0, binding = 0) uniform SurfaceCacheProbeBlock
+{
+  vec4 uProbes[16];   // [2i] = local position + object id, [2i+1] = local normal
+  vec4 uProbeParams;  // x = probe count, y = card count, z = atlas size, w = depth tolerance
+} uProbe;
+
+layout(set = 0, binding = 4) uniform sampler2D uRadianceAtlas;
+layout(set = 0, binding = 5) uniform sampler2D uDepthAtlas;
+layout(set = 0, binding = 13) writeonly buffer SurfaceCacheProbeOut { vec4 uProbeOut[]; };
+
+void main()
+{
+  uint Index = gl_GlobalInvocationID.x;
+  if (Index >= uint(uProbe.uProbeParams.x)) { return; }
+  vec3  Position = uProbe.uProbes[Index * 2u].xyz;
+  int   ObjectId = int(uProbe.uProbes[Index * 2u].w);
+  vec3  Normal   = uProbe.uProbes[Index * 2u + 1u].xyz;
+  float Weight   = 0.0;
+  int   Cards    = 0;
+  vec3  Color    = SurfaceCacheBlendRadiance(uRadianceAtlas, uDepthAtlas, Position, Normal, ObjectId,
+    int(uProbe.uProbeParams.y), uProbe.uProbeParams.z, uProbe.uProbeParams.w, Weight, Cards);
+  uProbeOut[Index * 2u]      = vec4(Color, Weight);
+  uProbeOut[Index * 2u + 1u] = vec4(float(Cards), 0.0, 0.0, 0.0);
+}
+)glsl";
+
+/// @brief The sky `samplerCube` dispatch: one direction per lane, the raw cube radiance out.
+constexpr const char* KSurfaceCacheSkyProbeBody = R"glsl(
+layout(local_size_x = 4) in;
+
+layout(set = 0, binding = 0) uniform SurfaceCacheSkyBlock
+{
+  vec4 uDirections[8]; // xyz = direction, w unused
+  vec4 uParams;        // x = direction count
+} uSky;
+
+layout(set = 0, binding = 4) uniform samplerCube uSkyCube;
+layout(set = 0, binding = 12) writeonly buffer SurfaceCacheSkyOut { vec4 uSkyOut[]; };
+
+void main()
+{
+  uint Index = gl_GlobalInvocationID.x;
+  if (Index >= uint(uSky.uParams.x)) { return; }
+  uSkyOut[Index] = texture(uSkyCube, normalize(uSky.uDirections[Index].xyz));
+}
+)glsl";
+
+/// @brief The 272-byte uniform block `KSurfaceCacheProbeBody` declares (16 `vec4` + 1 `vec4`).
+struct FSurfaceCacheProbeUniforms
+{
+	float Probes[16][4] = {};
+	float Params[4]     = { 0.0f, 0.0f, 0.0f, 0.0f };
+};
+
+static_assert(sizeof(FSurfaceCacheProbeUniforms) == 272,
+	"the probe block is sixteen vec4 probe rows plus one vec4 of parameters");
+
+/// @brief The 144-byte uniform block `KSurfaceCacheSkyProbeBody` declares.
+struct FSurfaceCacheSkyUniforms
+{
+	float Directions[8][4] = {};
+	float Params[4]        = { 0.0f, 0.0f, 0.0f, 0.0f };
+};
+
+static_assert(sizeof(FSurfaceCacheSkyUniforms) == 144,
+	"the sky block is eight vec4 directions plus one vec4 of parameters");
+
+/// @brief Appends an outward-wound axis-aligned box (24 vertices / 12 triangles) to a triangle soup.
+void AppendCardBox(const Maho::FVec3& Min, const Maho::FVec3& Max,
+	std::vector<Maho::FVec3>& OutPositions, std::vector<Maho::FVec3>& OutNormals,
+	std::vector<std::uint32_t>& OutIndices)
+{
+	const float X0 = Min.X;
+	const float Y0 = Min.Y;
+	const float Z0 = Min.Z;
+	const float X1 = Max.X;
+	const float Y1 = Max.Y;
+	const float Z1 = Max.Z;
+	const Maho::FVec3 Corners[24] = {
+		{ X1, Y0, Z0 }, { X1, Y1, Z0 }, { X1, Y1, Z1 }, { X1, Y0, Z1 }, // +X
+		{ X0, Y0, Z1 }, { X0, Y1, Z1 }, { X0, Y1, Z0 }, { X0, Y0, Z0 }, // -X
+		{ X0, Y1, Z0 }, { X0, Y1, Z1 }, { X1, Y1, Z1 }, { X1, Y1, Z0 }, // +Y
+		{ X0, Y0, Z1 }, { X0, Y0, Z0 }, { X1, Y0, Z0 }, { X1, Y0, Z1 }, // -Y
+		{ X0, Y0, Z1 }, { X1, Y0, Z1 }, { X1, Y1, Z1 }, { X0, Y1, Z1 }, // +Z
+		{ X1, Y0, Z0 }, { X0, Y0, Z0 }, { X0, Y1, Z0 }, { X1, Y1, Z0 }, // -Z
+	};
+	const Maho::FVec3 Normals[6] = { { 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f },
+		{ 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f } };
+	const std::uint32_t Base = static_cast<std::uint32_t>(OutPositions.size());
+	for (std::uint32_t Index = 0; Index < 24u; ++Index)
+	{
+		OutPositions.push_back(Corners[Index]);
+		OutNormals.push_back(Normals[Index / 4u]);
+	}
+	for (std::uint32_t Face = 0; Face < 6u; ++Face)
+	{
+		const std::uint32_t First = Base + Face * 4u;
+		OutIndices.push_back(First + 0u);
+		OutIndices.push_back(First + 1u);
+		OutIndices.push_back(First + 2u);
+		OutIndices.push_back(First + 0u);
+		OutIndices.push_back(First + 2u);
+		OutIndices.push_back(First + 3u);
+	}
+}
+
+/// @brief The analytic radiance the compute relight must produce for one card texel.
+///
+/// It is the shader's own contract written down twice on purpose (shader in the plugin, oracle here):
+/// `albedo * (SunColor * max(dot(N, L), 0) + SkyAmbient * (0.5 + 0.5 * N.y)) * (1 + bounce)`.
+[[nodiscard]] Maho::FVec3 ExpectedCardRadiance(const Maho::FSurfaceCacheLightingParams& Params,
+	const Maho::FVec3& Albedo, const Maho::FVec3& Normal) noexcept
+{
+	const Maho::FVec3 Light = Params.SunDirection.Normalized();
+	const float       NdotL = (std::max)(0.0f, Normal.Dot(Light));
+	const float       Sky   = 0.5f + 0.5f * Normal.Y;
+	const float       Gain  = 1.0f + Params.BounceFactor;
+	Maho::FVec3       Result;
+	Result.X = Albedo.X * (Params.SunColorHdr.X * NdotL + Params.SkyAmbientColor.X * Sky) * Gain;
+	Result.Y = Albedo.Y * (Params.SunColorHdr.Y * NdotL + Params.SkyAmbientColor.Y * Sky) * Gain;
+	Result.Z = Albedo.Z * (Params.SunColorHdr.Z * NdotL + Params.SkyAmbientColor.Z * Sky) * Gain;
+	return Result;
+}
+
+/// @brief The quantized albedo an `R8G8B8A8_UNorm` atlas really stores (`round(v * 255) / 255`).
+[[nodiscard]] Maho::FVec3 QuantizedAlbedo(const Maho::FVec3& Albedo) noexcept
+{
+	const auto Byte = [](float Value) -> float
+	{
+		const float Scaled = (std::max)(0.0f, (std::min)(Value, 1.0f)) * 255.0f + 0.5f;
+		return static_cast<float>(static_cast<std::uint32_t>(Scaled)) / 255.0f;
+	};
+	return Maho::FVec3{ Byte(Albedo.X), Byte(Albedo.Y), Byte(Albedo.Z) };
+}
+
+/// @brief `P3.9`: the surface cache on the GPU -- cards, relight, depth gate, sun rotation, sky cube.
+void RunSurfaceCacheTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	Maho::ISurfaceCacheService* Cache = Maho::GetSurfaceCache();
+	Checks.Expect(Cache != nullptr,
+		"P3.9: ISurfaceCacheService resolved anonymously (SurfaceCache.dll installed by StartupModules, "
+		"zero .lib)");
+	if (Cache == nullptr)
+	{
+		return;
+	}
+
+	// ── (a) Initialize: four atlases + the card SSBO + the relight pipeline ──────────────────────
+	Maho::FSurfaceCacheConfig Config;
+	Config.AtlasSize               = 512;
+	Config.MinBlockSize            = 16;
+	Config.MaxCards                = 8;
+	Config.MaxCardResolution       = Maho::KSurfaceCardMaxResolution;
+	Config.MaxRelightCardsPerFrame = 8;   // one pass covers every card this demo registers
+	Config.DepthTolerance          = 0.02f;
+	Config.SkyCubeSize             = 32;
+	Config.bEnableSkyCube          = true;
+	Checks.Expect(Cache->Initialize(Config),
+		"P3.9: Initialize created the four atlases, the card SSBO and the SurfaceCache.Relight pipeline");
+	Checks.Expect(Cache->IsInitialized(), "P3.9: the service reports initialized");
+	Checks.Expect(Cache->GetAlbedoAtlas().IsValid() && Cache->GetNormalAtlas().IsValid()
+			&& Cache->GetDepthAtlas().IsValid() && Cache->GetRadianceAtlas().IsValid(),
+		"P3.9: HARD: the albedo / normal / depth / HDR radiance atlases all exist");
+	Checks.Expect(Cache->GetCardBuffer().IsValid(), "P3.9: the card SSBO exists");
+
+	// ── (b) The geometry: TWO stacked boxes sharing one XZ footprint ─────────────────────────────
+	//
+	// The stack is what makes the depth gate measurable: the `+Y` card projects BOTH top faces, so the
+	// front-most one is captured and the one behind it must be REJECTED -- the classic thin-wall leak.
+	std::vector<Maho::FVec3>   Positions;
+	std::vector<Maho::FVec3>   Normals;
+	std::vector<std::uint32_t> Indices;
+	AppendCardBox(Maho::FVec3{ -1.0f, -1.0f, -1.0f }, Maho::FVec3{ 1.0f, -0.6f, 1.0f }, Positions,
+		Normals, Indices); // lower slab: its TOP face sits at y = -0.6
+	AppendCardBox(Maho::FVec3{ -1.0f, 0.6f, -1.0f }, Maho::FVec3{ 1.0f, 1.0f, 1.0f }, Positions,
+		Normals, Indices); // upper slab: its TOP face sits at y = +1.0 (the front-most one)
+
+	Maho::FMeshCardBuildDesc CardBuild;
+	CardBuild.Positions      = std::span<const Maho::FVec3>(Positions.data(), Positions.size());
+	CardBuild.Normals        = std::span<const Maho::FVec3>(Normals.data(), Normals.size());
+	CardBuild.Indices        = std::span<const std::uint32_t>(Indices.data(), Indices.size());
+	CardBuild.LocalBoundsMin = Maho::FVec3{ -1.0f, -1.0f, -1.0f };
+	CardBuild.LocalBoundsMax = Maho::FVec3{ 1.0f, 1.0f, 1.0f };
+	CardBuild.DebugName      = "P3.9.TwoSlabStack";
+
+	std::vector<Maho::FMeshCardDesc> Cards;
+	Checks.Expect(Cache->BuildMeshCards(CardBuild, Cards) && Cards.size() == 6u,
+		"P3.9: the two-slab stack projected SIX cards");
+
+	const Maho::FVec3 BaseColor{ 0.8f, 0.5f, 0.25f };
+	Maho::FSurfaceCacheObjectDesc ObjectDesc;
+	ObjectDesc.Cards     = Cards;
+	ObjectDesc.BaseColor = BaseColor;
+	ObjectDesc.DebugName = "P3.9.Object";
+	Maho::FSurfaceCacheObject Object;
+	Checks.Expect(Cache->RegisterObject(ObjectDesc, Object) && Object.ObjectId != Maho::KSurfaceCacheInvalidIndex,
+		"P3.9: the object registered and every card owns an atlas rect");
+	Checks.Expect(Object.CardRects.size() == Cards.size(),
+		"P3.9: one atlas rect per card");
+	{
+		std::uint32_t Overlaps = 0u;
+		for (std::size_t Left = 0; Left < Object.CardRects.size(); ++Left)
+		{
+			for (std::size_t Right = Left + 1u; Right < Object.CardRects.size(); ++Right)
+			{
+				Overlaps += Object.CardRects[Left].Overlaps(Object.CardRects[Right]) ? 1u : 0u;
+			}
+		}
+		Checks.Expect(Overlaps == 0u,
+			"P3.9: HARD: the six cards occupy six disjoint buddy blocks of the physical atlas");
+	}
+
+	// ── (c) The static G-Buffer: capture on the CPU, upload NON-BLOCKING into the atlases ────────
+	std::vector<Maho::FMeshCardGBuffer> GBuffers(Cards.size());
+	bool                                bCaptured = true;
+	for (std::uint32_t CardIndex = 0; CardIndex < Cards.size(); ++CardIndex)
+	{
+		Maho::FMeshCardGBufferDesc Capture;
+		Capture.Positions = std::span<const Maho::FVec3>(Positions.data(), Positions.size());
+		Capture.Normals   = std::span<const Maho::FVec3>(Normals.data(), Normals.size());
+		Capture.Indices   = std::span<const std::uint32_t>(Indices.data(), Indices.size());
+		Capture.Card      = Cards[CardIndex];
+		Capture.BaseColor = BaseColor;
+		bCaptured = Cache->CaptureCardGBuffer(Capture, GBuffers[CardIndex]) && bCaptured;
+	}
+	Checks.Expect(bCaptured, "P3.9: all six cards captured their static G-Buffer on the CPU");
+	// The `+Y` card's captured depth must be the FRONT-MOST top face (y = +1), i.e. exactly 1.0.
+	Checks.Expect(GBuffers.size() == 6u && GBuffers[2].IsValid() && GBuffers[2].Depth[0] == 255u,
+		"P3.9: HARD: the +Y card stored the front-most top face at full depth (255)");
+
+	{
+		const std::uint64_t UploadsBefore = RHI.GetBlockingUploadCount();
+		bool                bUploaded     = false;
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* UploadList = RHI.AcquireCommandList(0, 0);
+		if (UploadList != nullptr)
+		{
+			UploadList->Begin();
+			bUploaded = Cache->UploadObjectGBuffers(RHI, Object,
+				std::span<const Maho::FMeshCardGBuffer>(GBuffers.data(), GBuffers.size()), *UploadList);
+			UploadList->End();
+			const Maho::FRHICommandListHandle Handles[1] = { UploadList->GetHandle() };
+			(void)RHI.SubmitFrameAndPresent(0,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		}
+		RHI.WaitIdle();
+		Checks.Expect(bUploaded, "P3.9: UploadObjectGBuffers recorded every card's atlas copies");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+			"P3.9: HARD: the six-card static G-Buffer upload moved GetBlockingUploadCount() by 0 "
+			"(CpuToGpu staging + CopyBufferToTexture, no fence wait)");
+		Checks.Expect(Cache->GetStats().UploadedCards == 6u,
+			"P3.9: the service counted six captured cards");
+	}
+
+	// ── (d) The probe kernel + the GPU result buffer ─────────────────────────────────────────────
+	const std::string ProbeSource =
+		std::string("#version 450\n") + Maho::KSurfaceCacheGlsl + KSurfaceCacheProbeBody;
+	std::vector<std::uint32_t> ProbeSpirv;
+	Checks.Expect(Render.CompileGlslStageToSpirv(ProbeSource, Maho::EShaderStageType::Compute, ProbeSpirv)
+			&& !ProbeSpirv.empty(),
+		"P3.9: the card-sampling kernel compiled from `KSurfaceCacheGlsl` to SPIR-V (both tracks)");
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv               = ProbeSpirv;
+	ProbeDesc.UniformBindingCount        = 1; // set 0 binding 0  = the probe block
+	ProbeDesc.SampledTextureBindingCount = 2; // set 0 bindings 4/5 = radiance + depth atlases
+	ProbeDesc.StorageBufferBindingCount  = 2; // set 0 bindings 12/13 = the cards (snippet) + the output
+	ProbeDesc.DebugName                  = "P3.9.SurfaceCacheProbe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P3.9: the surface-cache probe pipeline was created");
+
+	Maho::FRHIBufferDesc ProbeBlockDesc{};
+	ProbeBlockDesc.SizeBytes = sizeof(FSurfaceCacheProbeUniforms);
+	ProbeBlockDesc.Usage     = Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst;
+	ProbeBlockDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	ProbeBlockDesc.DebugName = "P3.9.ProbeBlock";
+	const Maho::FRHIBufferHandle ProbeBlock = RHI.CreateBuffer(ProbeBlockDesc);
+
+	Maho::FRHIBufferDesc ProbeOutDesc{};
+	ProbeOutDesc.SizeBytes = 64u * sizeof(float) * 4u;
+	ProbeOutDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	ProbeOutDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	ProbeOutDesc.DebugName = "P3.9.ProbeOut";
+	const Maho::FRHIBufferHandle ProbeOut = RHI.CreateBuffer(ProbeOutDesc);
+	Checks.Expect(ProbeBlock.IsValid() && ProbeOut.IsValid(),
+		"P3.9: the CpuToGpu probe block + the GpuToCpu result buffer were created");
+
+	// Two probes: the FRONT face (y = +1, normal +Y) and the surface BEHIND it (the lower slab's top at
+	// y = -0.6, normal +Y). Both project onto the same `+Y` card; only the front one may survive the
+	// depth gate.
+	const Maho::FVec3 FrontPoint{ 0.0f, 1.0f, 0.0f };
+	const Maho::FVec3 FrontNormal{ 0.0f, 1.0f, 0.0f };
+	const Maho::FVec3 BehindPoint{ 0.0f, -0.6f, 0.0f };
+	const Maho::FVec3 BehindNormal{ 0.0f, 1.0f, 0.0f };
+
+	// The lambda that relights + samples and hands the graded result back.
+	const auto SampleProbes = [&](Maho::FVec3& OutFront, float& OutFrontWeight,
+								  std::uint32_t& OutFrontCards, Maho::FVec3& OutBehind,
+								  float& OutBehindWeight, std::uint32_t& OutBehindCards) -> bool
+	{
+		FSurfaceCacheProbeUniforms Uniforms;
+		Uniforms.Probes[0][0] = FrontPoint.X;
+		Uniforms.Probes[0][1] = FrontPoint.Y;
+		Uniforms.Probes[0][2] = FrontPoint.Z;
+		Uniforms.Probes[0][3] = static_cast<float>(Object.ObjectId);
+		Uniforms.Probes[1][0] = FrontNormal.X;
+		Uniforms.Probes[1][1] = FrontNormal.Y;
+		Uniforms.Probes[1][2] = FrontNormal.Z;
+		Uniforms.Probes[2][0] = BehindPoint.X;
+		Uniforms.Probes[2][1] = BehindPoint.Y;
+		Uniforms.Probes[2][2] = BehindPoint.Z;
+		Uniforms.Probes[2][3] = static_cast<float>(Object.ObjectId);
+		Uniforms.Probes[3][0] = BehindNormal.X;
+		Uniforms.Probes[3][1] = BehindNormal.Y;
+		Uniforms.Probes[3][2] = BehindNormal.Z;
+		Uniforms.Params[0]    = 2.0f;
+		Uniforms.Params[1]    = static_cast<float>(Cache->GetCardRecords().size());
+		Uniforms.Params[2]    = static_cast<float>(Cache->GetConfig().AtlasSize);
+		Uniforms.Params[3]    = Cache->GetConfig().DepthTolerance;
+		if (!RHI.UploadBuffer(ProbeBlock,
+				std::as_bytes(std::span<const FSurfaceCacheProbeUniforms>(&Uniforms, 1))))
+		{
+			return false;
+		}
+
+		bool bRecorded = false;
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List != nullptr)
+		{
+			List->Begin();
+			// 1) The relight pass: the lighting is supplied per call, the G-Buffer is NOT touched.
+			(void)Cache->RelightCards(RHI, *List, 0u);
+			// 2) The sampling pass: `KSurfaceCacheGlsl` blends the six faces of the object.
+			List->BindComputePipeline(ProbePipeline);
+			List->BindUniformBuffer(0, ProbeBlock);
+			List->BindSampledTexture(0, Cache->GetRadianceAtlas(), Maho::ERHISamplerType::NearestClamp);
+			List->BindSampledTexture(1, Cache->GetDepthAtlas(), Maho::ERHISamplerType::NearestClamp);
+			List->BindStorageBuffer(0, Cache->GetCardBuffer());
+			List->BindStorageBuffer(1, ProbeOut);
+			List->Dispatch(1, 1, 1);
+			List->End();
+			const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+			bRecorded = RHI.SubmitFrameAndPresent(0,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		}
+		RHI.WaitIdle();
+		if (!bRecorded)
+		{
+			return false;
+		}
+
+		std::vector<float> Words(64u * 4u, 0.0f);
+		if (!RHI.ReadbackBuffer(ProbeOut,
+				std::as_writable_bytes(std::span<float>(Words.data(), Words.size()))))
+		{
+			return false;
+		}
+		OutFront       = Maho::FVec3{ Words[0], Words[1], Words[2] };
+		OutFrontWeight = Words[3];
+		OutFrontCards  = static_cast<std::uint32_t>(Words[4] + 0.5f);
+		OutBehind       = Maho::FVec3{ Words[8], Words[9], Words[10] };
+		OutBehindWeight = Words[11];
+		OutBehindCards  = static_cast<std::uint32_t>(Words[12] + 0.5f);
+		return true;
+	};
+
+	// ── (e) Sun A: the front face must be lit EXACTLY, the one behind it must be rejected ────────
+	Maho::FSurfaceCacheLightingParams Lighting;
+	Lighting.SunDirection       = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+	Lighting.SunColorHdr        = Maho::FVec3{ 3.0f, 2.9f, 2.7f };
+	Lighting.SkyAmbientColor    = Maho::FVec3{ 0.25f, 0.30f, 0.42f };
+	Lighting.BounceFactor       = 0.0f;
+	Lighting.TemporalHysteresis = 1.0f; // no history yet: snap to the analytic target
+	Cache->SetLightingParams(Lighting);
+
+	const Maho::FVec3 Albedo     = QuantizedAlbedo(BaseColor);
+	const Maho::FVec3 ExpectedA  = ExpectedCardRadiance(Lighting, Albedo, FrontNormal);
+	Maho::FVec3       FrontA;
+	Maho::FVec3       BehindA;
+	float             FrontWeightA  = 0.0f;
+	float             BehindWeightA = 0.0f;
+	std::uint32_t     FrontCardsA   = 0u;
+	std::uint32_t     BehindCardsA  = 0u;
+	const bool        bSampledA     = SampleProbes(FrontA, FrontWeightA, FrontCardsA, BehindA,
+		   BehindWeightA, BehindCardsA);
+	Checks.Expect(bSampledA, "P3.9: the sun-A relight + sampling submission was accepted");
+	std::printf("[P3.9] sunA: front=(%.4f,%.4f,%.4f) expect=(%.4f,%.4f,%.4f) w=%.3f cards=%u "
+				"behindW=%.3f behindCards=%u behind=(%.4f,%.4f,%.4f)\n",
+		static_cast<double>(FrontA.X), static_cast<double>(FrontA.Y), static_cast<double>(FrontA.Z),
+		static_cast<double>(ExpectedA.X), static_cast<double>(ExpectedA.Y),
+		static_cast<double>(ExpectedA.Z), static_cast<double>(FrontWeightA), FrontCardsA,
+		static_cast<double>(BehindWeightA), BehindCardsA, static_cast<double>(BehindA.X),
+		static_cast<double>(BehindA.Y), static_cast<double>(BehindA.Z));
+	Checks.Expect(FrontWeightA > 0.9f,
+		"P3.9: HARD: the front face found a card whose depth agrees (the gate ACCEPTS it)");
+	Checks.Expect(FrontCardsA == 1u,
+		"P3.9: exactly ONE of the six cards passed (the normal^4 weight zeroes the other five)");
+	{
+		const Maho::FVec3 Delta = FrontA - ExpectedA;
+		const float       Worst = (std::max)({ std::fabs(Delta.X), std::fabs(Delta.Y),
+			std::fabs(Delta.Z) });
+		std::printf("[P3.9] sunA exactness: worst=%.6f\n", static_cast<double>(Worst));
+		Checks.Expect(Worst < 5.0e-3f,
+			"P3.9: HARD: the sampled front-face radiance is EXACTLY the analytic lighting contract "
+			"(sun + sky ambient, no bounce)");
+	}
+	Checks.Expect(BehindCardsA == 0u && BehindWeightA == 0.0f,
+		"P3.9: HARD: the surface BEHIND the front-most one is REJECTED by the depth anti-leak gate "
+		"(other cards zero by normal, the +Y card by depth)");
+	Checks.Expect(BehindA.LengthSq() == 0.0f,
+		"P3.9: HARD: a fully rejected probe returns black, never a guess");
+
+	// ── (f) Sun B: NO G-Buffer re-upload, only the radiance atlas -- and a 0.5 temporal blend ────
+	{
+		const std::uint64_t UploadsBefore  = RHI.GetBlockingUploadCount();
+		const std::uint32_t UploadedCards  = static_cast<std::uint32_t>(Cache->GetStats().UploadedCards);
+		Maho::FSurfaceCacheLightingParams Rotated = Lighting;
+		Rotated.SunDirection        = Maho::FVec3{ 0.9f, 0.2f, -0.4f };
+		Rotated.TemporalHysteresis  = 0.5f; // an EMA: the result lands halfway between A and B
+		Cache->SetLightingParams(Rotated);
+
+		const Maho::FVec3 TargetB    = ExpectedCardRadiance(Rotated, Albedo, FrontNormal);
+		const Maho::FVec3 ExpectedB = Maho::FVec3{ (ExpectedA.X + TargetB.X) * 0.5f,
+			(ExpectedA.Y + TargetB.Y) * 0.5f, (ExpectedA.Z + TargetB.Z) * 0.5f };
+		Maho::FVec3   FrontB;
+		Maho::FVec3   BehindB;
+		float         FrontWeightB  = 0.0f;
+		float         BehindWeightB = 0.0f;
+		std::uint32_t FrontCardsB   = 0u;
+		std::uint32_t BehindCardsB  = 0u;
+		const bool    bSampledB     = SampleProbes(FrontB, FrontWeightB, FrontCardsB, BehindB,
+			   BehindWeightB, BehindCardsB);
+		Checks.Expect(bSampledB, "P3.9: the sun-B relight + sampling submission was accepted");
+		const float DeltaB = (FrontB - ExpectedB).Length();
+		std::printf("[P3.9] sunB: front=(%.4f,%.4f,%.4f) expect=(%.4f,%.4f,%.4f) delta=%.6f "
+					"brightnessA=%.4f brightnessB=%.4f\n",
+			static_cast<double>(FrontB.X), static_cast<double>(FrontB.Y),
+			static_cast<double>(FrontB.Z), static_cast<double>(ExpectedB.X),
+			static_cast<double>(ExpectedB.Y), static_cast<double>(ExpectedB.Z),
+			static_cast<double>(DeltaB), static_cast<double>(FrontA.X + FrontA.Y + FrontA.Z),
+			static_cast<double>(FrontB.X + FrontB.Y + FrontB.Z));
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore
+				&& Cache->GetStats().UploadedCards == UploadedCards,
+			"P3.9: HARD: rotating the sun re-uploaded ZERO G-Buffer texels (the capture is static)");
+		Checks.Expect(DeltaB < 5.0e-3f,
+			"P3.9: HARD: the rotated sun produced exactly the analytic target blended 0.5 with history "
+			"(a real temporal EMA, not a snap)");
+		Checks.Expect((FrontB - FrontA).Length() > 0.5f,
+			"P3.9: HARD: the radiance atlas really changed when the sun moved (no geometry re-render)");
+		Checks.Expect(BehindCardsB == 0u && BehindWeightB == 0.0f,
+			"P3.9: the depth gate still rejects the surface behind the front one after the rotation");
+		Checks.Expect(Cache->GetStats().RelightPasses >= 2u && Cache->GetStats().RelitCards >= 2u,
+			"P3.9: the compute relight pass ran at least twice and refreshed the cards each time");
+	}
+
+	// ── (f2) The TIME-SLICE budget: a 1-card window sweeps the whole table over N calls ──────────
+	{
+		std::uint64_t       RelitBefore  = 0u;
+		std::uint32_t       CursorBefore = 0u;
+		std::uint32_t       MaxPerCall   = 0u;
+		std::uint32_t       RelitTotal   = 0u;
+		std::uint32_t       SweepCalls   = 0u;
+		bool                bRecorded    = false;
+		RelitBefore  = Cache->GetStats().RelitCards;
+		CursorBefore = Cache->GetStats().RelightCursor;
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* SweepList = RHI.AcquireCommandList(0, 0);
+		if (SweepList != nullptr)
+		{
+			SweepList->Begin();
+			// Eight single-card slices cover the whole eight-slot table exactly once, so the six live
+			// cards are refreshed by eight BUDGETED calls instead of one wide pass.
+			for (std::uint32_t Step = 0; Step < 8u; ++Step)
+			{
+				const std::uint32_t Relit = Cache->RelightCards(RHI, *SweepList, 1u);
+				MaxPerCall = (std::max)(MaxPerCall, Relit);
+				RelitTotal += Relit;
+				SweepCalls += 1u;
+			}
+			SweepList->End();
+			const Maho::FRHICommandListHandle Handles[1] = { SweepList->GetHandle() };
+			bRecorded = RHI.SubmitFrameAndPresent(0,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		}
+		RHI.WaitIdle();
+		std::printf("[P3.9] budget: calls=%u maxPerCall=%u total=%u cursorBefore=%u relitBefore=%llu\n",
+			SweepCalls, MaxPerCall, RelitTotal, CursorBefore,
+			static_cast<unsigned long long>(RelitBefore));
+		Checks.Expect(bRecorded && SweepCalls == 8u,
+			"P3.9: the eight budgeted relight slices were recorded and submitted");
+		Checks.Expect(MaxPerCall <= 1u,
+			"P3.9: HARD: a 1-card budget is a HARD window (no call refreshed more than one card)");
+		Checks.Expect(RelitTotal == 6u,
+			"P3.9: HARD: eight single-card slices refreshed exactly the six live cards (the rotating "
+			"cursor sweeps the whole table)");
+		Checks.Expect(Cache->GetStats().RelitCards == RelitBefore + 6u,
+			"P3.9: the cumulative re-lit counter grew by exactly the sweep's six cards");
+	}
+
+	// ── (g) The sky `TextureCube` + the 9-coefficient L2 ambient term ────────────────────────────
+	// The sky pipeline is created here and destroyed in the teardown below (one handle, one owner).
+	Maho::FRHIComputePipelineHandle SkyPipeline{};
+	{
+		Maho::FSurfaceCacheSkyDesc Sky;
+		Sky.Params.ZenithColor    = Maho::FVec3{ 0.32f, 0.52f, 0.95f };
+		Sky.Params.HorizonColor   = Maho::FVec3{ 0.78f, 0.84f, 0.92f };
+		Sky.Params.GroundColor    = Maho::FVec3{ 0.16f, 0.14f, 0.12f };
+		Sky.Params.SunDirection   = Maho::FVec3{ 0.6f, 0.35f, 0.72f };
+		Sky.Params.SunDiskColor   = Maho::FVec3{ 1.0f, 0.94f, 0.82f };
+		Sky.Params.SunDiskIntensity = 6.0f;
+		Sky.Params.SunDiskSharpness = 64.0f;
+		Sky.AmbientScale            = 1.0f;
+
+		// Three directions that are EXACT face-texel centres, so a nearest cube fetch is exact:
+		//   +Y (zenith), +Z (horizon), -Y (ground).
+		const std::uint32_t Edge = Config.SkyCubeSize;
+		const std::uint32_t Middle = Edge / 2u;
+		const float         U = (static_cast<float>(Middle) + 0.5f) / static_cast<float>(Edge);
+		const Maho::FVec3   Zenith  = Maho::SkyCubeFaceDirection(2u, U, U);
+		const Maho::FVec3   Horizon = Maho::SkyCubeFaceDirection(4u, U, U);
+		const Maho::FVec3   Ground  = Maho::SkyCubeFaceDirection(3u, U, U);
+
+		FSurfaceCacheSkyUniforms SkyUniforms;
+		const Maho::FVec3        Directions[3] = { Zenith, Horizon, Ground };
+		for (std::uint32_t Index = 0; Index < 3u; ++Index)
+		{
+			SkyUniforms.Directions[Index][0] = Directions[Index].X;
+			SkyUniforms.Directions[Index][1] = Directions[Index].Y;
+			SkyUniforms.Directions[Index][2] = Directions[Index].Z;
+		}
+		SkyUniforms.Params[0] = 3.0f;
+		Checks.Expect(RHI.UploadBuffer(ProbeBlock,
+					 std::as_bytes(std::span<const FSurfaceCacheSkyUniforms>(&SkyUniforms, 1))),
+			"P3.9: the sky probe block was filled");
+
+		const std::string SkySource =
+			std::string("#version 450\n") + KSurfaceCacheSkyProbeBody;
+		std::vector<std::uint32_t> SkySpirv;
+		Checks.Expect(Render.CompileGlslStageToSpirv(SkySource, Maho::EShaderStageType::Compute, SkySpirv)
+				&& !SkySpirv.empty(),
+			"P3.9: the samplerCube kernel compiled to SPIR-V");
+		Maho::FRHIComputePipelineDesc SkyDesc{};
+		SkyDesc.ComputeSpirv               = SkySpirv;
+		SkyDesc.UniformBindingCount        = 1;
+		SkyDesc.SampledTextureBindingCount = 1; // set 0 binding 4 = the cube
+		SkyDesc.StorageBufferBindingCount  = 1; // set 0 binding 12 = the result
+		SkyDesc.DebugName                  = "P3.9.SkyProbe";
+		SkyPipeline = RHI.CreateComputePipeline(SkyDesc);
+		Checks.Expect(SkyPipeline.IsValid(), "P3.9: the samplerCube probe pipeline was created");
+
+		Maho::FSkySh9 SkySh;
+		bool          bBaked         = false;
+		bool          bSkySubmitted  = false;
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List != nullptr && SkyPipeline.IsValid())
+		{
+			List->Begin();
+			bBaked = Cache->BakeSkyCubeAndSH(Sky, RHI, *List, SkySh);
+			List->BindComputePipeline(SkyPipeline);
+			List->BindUniformBuffer(0, ProbeBlock);
+			List->BindSampledTexture(0, Cache->GetSkyCube(), Maho::ERHISamplerType::NearestClamp);
+			List->BindStorageBuffer(0, ProbeOut);
+			List->Dispatch(1, 1, 1);
+			List->End();
+			const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+			bSkySubmitted = RHI.SubmitFrameAndPresent(0,
+				std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		}
+		RHI.WaitIdle();
+		Checks.Expect(bBaked, "P3.9: BakeSkyCubeAndSH produced the native TextureCube + the L2 SH");
+		Checks.Expect(Cache->GetSkyCube().IsValid(),
+			"P3.9: HARD: the sky cube is a real TextureCube handle");
+		Checks.Expect(bSkySubmitted, "P3.9: the samplerCube submission was accepted");
+		Checks.Expect(SkySh.IsSane(),
+			"P3.9: the nine L2 coefficients are finite with a positive DC term");
+
+		std::vector<float> Words(64u * 4u, 0.0f);
+		const bool bRead = RHI.ReadbackBuffer(ProbeOut,
+			std::as_writable_bytes(std::span<float>(Words.data(), Words.size())));
+		Checks.Expect(bRead, "P3.9: the samplerCube result was read back");
+		float WorstSkyError = 0.0f;
+		for (std::uint32_t Index = 0; Index < 3u; ++Index)
+		{
+			const Maho::FVec3 Sampled{ Words[Index * 4u + 0u], Words[Index * 4u + 1u],
+				Words[Index * 4u + 2u] };
+			const Maho::FVec3 Expected = Maho::SkyDomeRadiance(Sky.Params, Directions[Index]);
+			const Maho::FVec3 Delta    = Sampled - Expected;
+			WorstSkyError = (std::max)(WorstSkyError,
+				(std::max)({ std::fabs(Delta.X), std::fabs(Delta.Y), std::fabs(Delta.Z) }));
+			std::printf("[P3.9] sky dir %u: sampled=(%.4f,%.4f,%.4f) expected=(%.4f,%.4f,%.4f)\n", Index,
+				static_cast<double>(Sampled.X), static_cast<double>(Sampled.Y),
+				static_cast<double>(Sampled.Z), static_cast<double>(Expected.X),
+				static_cast<double>(Expected.Y), static_cast<double>(Expected.Z));
+		}
+		std::printf("[P3.9] sky: worstError=%.6f sh=%d bakes=%llu\n",
+			static_cast<double>(WorstSkyError), SkySh.IsSane() ? 1 : 0,
+			static_cast<unsigned long long>(Cache->GetStats().SkyBakes));
+		Checks.Expect(WorstSkyError < 3.0e-3f,
+			"P3.9: HARD: the GPU samplerCube fetch matches the analytic dome at the zenith, the horizon "
+			"and the ground (the face mapping + the non-blocking six-face upload are exact)");
+		Checks.Expect(Cache->GetStats().SkyBakes >= 1u,
+			"P3.9: the service counted the sky bake");
+
+		// The 9 coefficients must reproduce the smooth dome (which lies entirely inside the L2 band).
+		float WorstShError = 0.0f;
+		for (std::uint32_t Index = 0; Index < 3u; ++Index)
+		{
+			const Maho::FVec3 Reconstructed = Maho::EvaluateSkyShRadiance(SkySh, Directions[Index]);
+			const Maho::FVec3 Expected      = Maho::SkyDomeGradient(Sky.Params, Directions[Index]);
+			const Maho::FVec3 Delta         = Reconstructed - Expected;
+			WorstShError = (std::max)(WorstShError,
+				(std::max)({ std::fabs(Delta.X), std::fabs(Delta.Y), std::fabs(Delta.Z) }));
+		}
+		const Maho::FVec3 SkyUp   = Maho::EvaluateSkyShIrradiance(SkySh, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		const Maho::FVec3 SkyDown = Maho::EvaluateSkyShIrradiance(SkySh, Maho::FVec3{ 0.0f, -1.0f, 0.0f });
+		std::printf("[P3.9] sh: worstError=%.5f up=(%.4f,%.4f,%.4f) down=(%.4f,%.4f,%.4f)\n",
+			static_cast<double>(WorstShError), static_cast<double>(SkyUp.X),
+			static_cast<double>(SkyUp.Y), static_cast<double>(SkyUp.Z),
+			static_cast<double>(SkyDown.X), static_cast<double>(SkyDown.Y),
+			static_cast<double>(SkyDown.Z));
+		Checks.Expect(WorstShError < 0.05f,
+			"P3.9: HARD: the nine coefficients reconstruct the analytic dome (a quadratic in y is exactly "
+			"inside the L2 band, so this is a real accuracy claim)");
+		Checks.Expect(SkyUp.X > SkyDown.X && SkyUp.Z > SkyDown.Z,
+			"P3.9: HARD: the cosine-convolved sky irradiance is brighter above than below (the ambient "
+			"term is usable for whole-scene lighting)");
+	}
+
+	// ── (h) The SAME work through the frame graph: the Setup-stage feature records the pass ──────
+	{
+		const std::uint64_t RelightPassesBefore = Cache->GetStats().RelightPasses;
+		const std::uint64_t ValidationBefore    = RHI.GetValidationErrorCount();
+		const std::uint64_t BaseFrame           = Tasks.Frame();
+		std::uint64_t       FrameIndex          = 0u;
+		for (std::uint32_t Step = 0; Step < 2u; ++Step)
+		{
+			const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + (++FrameIndex));
+			Render.BuildFrame(Tasks, Adv);
+			Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			RHI.WaitIdle();
+		}
+		std::printf("[P3.9] frames: relightPasses %llu -> %llu\n",
+			static_cast<unsigned long long>(RelightPassesBefore),
+			static_cast<unsigned long long>(Cache->GetStats().RelightPasses));
+		Checks.Expect(Cache->GetStats().RelightPasses >= RelightPassesBefore + 2u,
+			"P3.9: HARD: the Setup-stage `SurfaceCache.Relight` feature recorded a pass in EVERY "
+			"BuildFrame (the frame-graph path and the explicit path share one dispatch)");
+		Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+			"P3.9: the two frame-graph frames recorded ZERO new validation errors");
+	}
+
+	// ── (i) Teardown: every handle this block created, then the plugin's own atlases ────────────
+	if (ProbePipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(ProbePipeline);
+	}
+	if (SkyPipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(SkyPipeline);
+	}
+	if (ProbeOut.IsValid())
+	{
+		RHI.DestroyBuffer(ProbeOut);
+	}
+	if (ProbeBlock.IsValid())
+	{
+		RHI.DestroyBuffer(ProbeBlock);
+	}
+	Cache->Shutdown();
+	Checks.Expect(!Cache->IsInitialized(), "P3.9: Shutdown reports uninitialized");
+	Checks.Expect(!Cache->GetAlbedoAtlas().IsValid() && !Cache->GetNormalAtlas().IsValid()
+			&& !Cache->GetDepthAtlas().IsValid() && !Cache->GetRadianceAtlas().IsValid()
+			&& !Cache->GetSkyCube().IsValid() && !Cache->GetCardBuffer().IsValid(),
+		"P3.9: HARD: every atlas, the sky cube and the card SSBO were destroyed (0 leaked GPU handles)");
+	RHI.WaitIdle();
+}
+
 } // namespace
+
 
 int main(int Argc, char** Argv)
 {
@@ -7392,7 +8798,8 @@ int main(int Argc, char** Argv)
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
-		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel" };
+		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel", "VoxelSDF",
+		"SurfaceCache" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -7667,6 +9074,24 @@ int main(int Argc, char** Argv)
 		// VFS with a real probe kernel, then swaps the pool over to an RVT and re-bakes a dirty page. It
 		// depends on NOTHING the geometry plugins own — the probe feature lives in this demo.
 		RunVirtualTextureTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P3.8: the INDEPENDENT `VoxelSDF` plugin (sparse 2-level bricks + sphere trace) ──────
+		//
+		// Last, and self-contained: it builds a real 48^3 sparse brick volume on the CPU, uploads it into
+		// the `R32_UInt` L1 / `R8_UNorm` L2 3D textures with ZERO blocking uploads, sphere-traces a sphere
+		// through the plugin's own `KVoxelSdfGlsl` snippet and grades every GPU answer against the plugin's
+		// CPU oracle, then scrolls the four-cascade toroidal clipmap and releases every handle.
+		RunVoxelSdfTest(*RHI, *Render, Checks);
+
+		// ── P3.9: the INDEPENDENT `SurfaceCache` plugin (mesh cards + compute relight + sky IBL) ────
+		//
+		// Last, and self-contained: it projects a two-slab stack into six cards, captures their static
+		// G-Buffer into the buddy atlas with ZERO blocking uploads, re-lights them with the plugin's own
+		// `SurfaceCache.Relight` compute pass, grades `KSurfaceCacheGlsl` against the analytic lighting
+		// contract (front face exact, the surface behind it REJECTED by the depth gate), rotates the sun
+		// without re-capturing anything, bakes the sky `TextureCube` + 9-coefficient L2 SH, drives the
+		// same pass through two real `BuildFrame` calls and releases every handle.
+		RunSurfaceCacheTest(*RHI, *Render, *Tasks, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{
