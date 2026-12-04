@@ -33,8 +33,20 @@ maho_group_sources(MahoRHIDemo)
 # names only its header-only `.Interfaces` target. `P3.9` builds six cards, uploads their static G-Buffer,
 # runs the plugin's own `SurfaceCache.Relight` compute pass and imports `KSurfaceCacheGlsl` -- without
 # linking a single `.lib`.
+#
+# `Atmosphere` (M1-A) is the same kind of entry: `Atmosphere.dll` is installed by `StartupModules` and
+# resolved through `Maho::GetAtmosphere()`, so this target names only its header-only `.Interfaces`
+# target. `P4.2` bakes the three physical sky LUTs on the GPU, renders a Reverse-Z sky pass, runs the
+# native `Texture3D` 80x45x64 Froxel scatter + integrate and validates the 4-cascade texel-snapped CSM
+# through the public `KAtmosphereGlsl` snippet -- zero `.lib`, zero `vulkan.h`.
+#
+# `PostProcess` (M1-B) is the same kind of entry: `PostProcess.dll` is installed by `StartupModules` and
+# resolved through `Maho::GetPostProcess()`, so this target names only its header-only `.Interfaces`
+# target. `P4.3` builds a 128x128 HDR fixture, runs the 9-dispatch Bloom pyramid + the 64-bin histogram
+# auto exposure + AgX/ACES + Lift/Gamma/Gain + FXAA 3.11 into an LDR target, and grades the readback --
+# zero `.lib`, zero `vulkan.h`.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
-	VirtualTexture SpatialAccel VoxelSDF SurfaceCache)
+	VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -65,6 +77,12 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# `SurfaceCache/ISurfaceCache.h` (P3.9 projects six cards, uploads a static G-Buffer and imports
 	# `KSurfaceCacheGlsl`) is header-only too: include paths only, zero `.lib`.
 	SurfaceCache.Interfaces
+	# `Atmosphere/IAtmosphere.h` (P4.2 bakes the sky LUTs, renders the Reverse-Z sky pass, runs the Froxel
+	# volume and imports `KAtmosphereGlsl`) is header-only too: include paths only, zero `.lib`.
+	Atmosphere.Interfaces
+	# `PostProcess/IPostProcess.h` (P4.3 builds an HDR fixture, runs the Bloom pyramid + histogram auto
+	# exposure + AgX/ACES + FXAA chain and imports `KPostProcessGlsl`) is header-only too.
+	PostProcess.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

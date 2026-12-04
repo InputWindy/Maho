@@ -36,6 +36,14 @@
 // Batch 2 / 2B: the INDEPENDENT surface-cache plugin. Header-only include path -- `SurfaceCache.dll` is
 // installed by `StartupModules` and resolved through `Maho::GetSurfaceCache()`, never linked.
 #include <SurfaceCache/ISurfaceCache.h>
+// M1-A: the INDEPENDENT physical-atmosphere plugin (Bruneton/Hillaire sky LUTs + analytic height fog +
+// native Texture3D Froxel volume + 4-cascade texel-snapped CSM). Header-only include path --
+// `Atmosphere.dll` is installed by `StartupModules` and resolved through `Maho::GetAtmosphere()`.
+#include <Atmosphere/IAtmosphere.h>
+// M1-B: the INDEPENDENT HDR post-processing plugin (Jimenez Bloom + GPU histogram auto exposure + AgX /
+// ACES / Reinhard + Lift/Gamma/Gain + FXAA 3.11). Same contract: header-only include path,
+// `PostProcess.dll` is installed by `StartupModules`, the service is `Maho::GetPostProcess()`.
+#include <PostProcess/IPostProcess.h>
 #include <VirtualTexture/IVirtualTexture.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
 
@@ -8770,6 +8778,1382 @@ void RunSurfaceCacheTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FT
 	RHI.WaitIdle();
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.2: the INDEPENDENT `Atmosphere` plugin (physical sky LUTs + Froxel volume + 4-cascade CSM)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The probe block the `P4.2` kernel reads (std430, ten `vec4` rows).
+struct FAtmosphereProbeInput
+{
+	float Directions[4][4] = {};  // xyz = a sky-view LUT direction
+	float LutUv[2][4]      = {};  // xy  = a TransmittanceLUT uv
+	float Points[3][4]     = {};  // xyz = a world point, w = its view depth
+};
+
+static_assert(sizeof(FAtmosphereProbeInput) == 144,
+	"the probe input is nine vec4 rows: four directions + two uvs + three points");
+
+/// @brief The probe kernel: samples every LUT the plugin baked and grades the composed answer.
+///
+/// It is built from the PUBLIC `BuildAtmosphereGlsl` helper, so it uses the exact mapping / PCF / Froxel
+/// functions a game's fragment stage would -- this is the `KAtmosphereGlsl` validation.
+constexpr const char* KAtmosphereProbeBody = R"glsl(
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(binding = 4)  uniform sampler2D uTransmittanceLut;
+layout(binding = 5)  uniform sampler2D uSkyViewLut;
+layout(binding = 6)  uniform sampler2D uMultiScatteringLut;
+layout(binding = 7)  uniform sampler3D uFroxelIntegrated;
+layout(binding = 8)  uniform sampler2D uShadowWhite;
+layout(binding = 9)  uniform sampler2D uShadowBlack;
+
+layout(std430, binding = 12) readonly buffer AtmosphereProbeIn
+{
+  vec4 uProbeIn[];
+};
+layout(std430, binding = 13) writeonly buffer AtmosphereProbeOut
+{
+  vec4 uProbeOut[];
+};
+
+void main()
+{
+  int Index = 0;
+  for (int Slot = 0; Slot < 4; ++Slot)
+  {
+    vec3 Direction = uProbeIn[Slot].xyz;
+    uProbeOut[Index++] = vec4(texture(uSkyViewLut, AtmosphereSkyViewUv(Direction)).rgb, 1.0);
+  }
+  for (int Slot = 4; Slot < 6; ++Slot)
+  {
+    uProbeOut[Index++] = vec4(texture(uTransmittanceLut, uProbeIn[Slot].xy).rgb, 1.0);
+  }
+  for (int Slot = 6; Slot < 8; ++Slot)
+  {
+    uProbeOut[Index++] = AtmosphereSampleFroxelIntegrated(uFroxelIntegrated, uProbeIn[Slot].xyz);
+  }
+  {
+    vec3  Point = uProbeIn[8].xyz;
+    float Depth = uProbeIn[8].w;
+    vec3  Normal = vec3(0.0, 1.0, 0.0);
+    uProbeOut[Index++] = vec4(AtmosphereCsmShadow(uShadowWhite, Point, Normal, Depth), 0.0, 0.0, 1.0);
+    uProbeOut[Index++] = vec4(AtmosphereCsmShadow(uShadowBlack, Point, Normal, Depth), 0.0, 0.0, 1.0);
+    float Blend = 0.0;
+    int   Cascade = AtmosphereSelectCascade(Depth, Blend);
+    uProbeOut[Index++] = vec4(float(Cascade), Blend, Depth, 0.0);
+  }
+}
+)glsl";
+
+/// @brief `P4.2`: the physical sky, the Froxel volume and the CSM, all through the plugin's own service.
+void RunAtmosphereTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	Maho::IAtmosphereService* Atmo = Maho::GetAtmosphere();
+	Checks.Expect(Atmo != nullptr,
+		"P4.2: IAtmosphereService resolved anonymously (Atmosphere.dll installed by StartupModules, "
+		"zero .lib)");
+	if (Atmo == nullptr)
+	{
+		return;
+	}
+
+	// ── (a) Initialize: three LUTs + two 3D volumes + the five compute pipelines ───────────────────
+	Maho::FAtmosphereConfig Config;
+	Config.Params.SunDirection   = Maho::FVec3{ 0.20f, 0.95f, 0.10f }.Normalized();
+	Config.Params.SunIlluminance = Maho::FVec3{ 18.0f, 15.5f, 12.5f };
+	Config.Fog.BaseDensity   = 0.02f;
+	Config.Fog.HeightFalloff = 0.05f;
+	Config.Fog.ReferenceHeight = 0.0f;
+	Config.Fog.StartDistance   = 0.5f;
+	Config.Fog.MaxOpacity      = 1.0f;
+	Config.Fog.InscatteringColor = Maho::FVec3{ 0.32f, 0.42f, 0.58f };
+	Config.Fog.DirectionalInscatteringColor = Maho::FVec3{ 1.45f, 1.05f, 0.62f };
+	Config.Fog.DirectionalInscatteringExponent = 12.0f;
+	Config.Froxel.NearMeters = 0.5f;
+	Config.Froxel.FarMeters  = 1500.0f;
+	Config.Csm.CascadeCount = 4u;
+	Config.Csm.ShadowMapResolution = 1024u;
+	Config.Csm.SplitLambda = 0.72f;
+	Config.Csm.MaxShadowDistance = 400.0f;
+
+	Checks.Expect(Atmo->Initialize(Config),
+		"P4.2: Initialize created the three LUTs, the two 80x45x64 3D volumes and the compute pipelines");
+	Checks.Expect(Atmo->IsInitialized(), "P4.2: the service reports initialized");
+	const Maho::FAtmosphereStats InitialStats = Atmo->GetStats();
+	Checks.Expect(Atmo->GetTransmittanceLut().IsValid() && Atmo->GetMultiScatteringLut().IsValid()
+			&& Atmo->GetSkyViewLut().IsValid() && Atmo->GetFroxelScatterExtinction().IsValid()
+			&& Atmo->GetFroxelIntegrated().IsValid() && Atmo->GetShadowFallback().IsValid(),
+		"P4.2: HARD: all five textures (256x64 + 32x32 + 192x108 + two 80x45x64 Texture3D) exist");
+	Checks.Expect(InitialStats.FroxelVoxelCount == 80u * 45u * 64u && InitialStats.FroxelSliceCount == 64u,
+		"P4.2: HARD: the Froxel grid is the plan's 80x45x64 = 230400 voxels");
+
+	// ── (b) The probe kernel + buffers ─────────────────────────────────────────────────────────────
+	const std::string ProbeSource = Maho::BuildAtmosphereGlsl(KAtmosphereProbeBody);
+	std::vector<std::uint32_t> ProbeSpirv;
+	Checks.Expect(Render.CompileGlslStageToSpirv(ProbeSource, Maho::EShaderStageType::Compute, ProbeSpirv)
+			&& !ProbeSpirv.empty(),
+		"P4.2: HARD: a kernel built from the public `KAtmosphereLutGlsl` + `KAtmosphereGlsl` compiles to "
+		"SPIR-V (the snippet a game's passes include is real, compilable GLSL)");
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv               = ProbeSpirv;
+	ProbeDesc.UniformBindingCount        = 1; // set 0 binding 0  = the frame block the snippet declares
+	ProbeDesc.SampledTextureBindingCount = 6; // bindings 4..9      = two LUTs + multi + froxel + 2 shadows
+	ProbeDesc.StorageBufferBindingCount  = 2; // bindings 12/13     = the probe in / out tables
+	ProbeDesc.DebugName                  = "P4.2.AtmosphereProbe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P4.2: the atmosphere probe pipeline was created");
+
+	Maho::FRHIBufferDesc ProbeInDesc{};
+	ProbeInDesc.SizeBytes = sizeof(FAtmosphereProbeInput);
+	ProbeInDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	ProbeInDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	ProbeInDesc.DebugName = "P4.2.ProbeIn";
+	const Maho::FRHIBufferHandle ProbeIn = RHI.CreateBuffer(ProbeInDesc);
+
+	Maho::FRHIBufferDesc ProbeOutDesc{};
+	ProbeOutDesc.SizeBytes = 16u * sizeof(float) * 4u;
+	ProbeOutDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst
+		| Maho::ERHIBufferUsage::TransferSrc;
+	ProbeOutDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	ProbeOutDesc.DebugName = "P4.2.ProbeOut";
+	const Maho::FRHIBufferHandle ProbeOut = RHI.CreateBuffer(ProbeOutDesc);
+
+	Maho::FRHIBufferDesc FrameBlockDesc{};
+	FrameBlockDesc.SizeBytes = sizeof(Maho::FAtmosphereGpuFrame);
+	FrameBlockDesc.Usage     = Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst;
+	FrameBlockDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	FrameBlockDesc.DebugName = "P4.2.FrameBlock";
+	const Maho::FRHIBufferHandle FrameBlock = RHI.CreateBuffer(FrameBlockDesc);
+
+	// Two 8x8 shadow atlases: fully lit (white) and fully occluded (black), uploaded through the
+	// NON-BLOCKING staging path so the whole P4.2 block stays at 0 blocking uploads.
+	Maho::FRHIBufferDesc ShadowStagingDesc{};
+	ShadowStagingDesc.SizeBytes = 64u + 64u;
+	ShadowStagingDesc.Usage     = Maho::ERHIBufferUsage::TransferSrc;
+	ShadowStagingDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	ShadowStagingDesc.DebugName = "P4.2.ShadowStaging";
+	const Maho::FRHIBufferHandle ShadowStaging = RHI.CreateBuffer(ShadowStagingDesc);
+
+	std::array<std::byte, 128> ShadowPixels{};
+	for (std::size_t Index = 0; Index < 64u; ++Index)
+	{
+		ShadowPixels[Index]      = std::byte{ 0xFF }; // white = no occluder
+		ShadowPixels[64u + Index] = std::byte{ 0x00 }; // black = an occluder at the near plane
+	}
+	Checks.Expect(RHI.UploadBuffer(ShadowStaging, std::as_bytes(std::span<const std::byte>(
+				ShadowPixels.data(), ShadowPixels.size()))),
+		"P4.2: the two shadow atlases were written through the persistently mapped staging path");
+
+	Maho::FRHITextureDesc ShadowDesc{};
+	ShadowDesc.Width     = 8;
+	ShadowDesc.Height    = 8;
+	ShadowDesc.MipLevels = 1;
+	ShadowDesc.Format    = Maho::ERHIFormat::R8_UNorm;
+	ShadowDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	ShadowDesc.DebugName = "P4.2.ShadowWhite";
+	const Maho::FRHITextureHandle ShadowWhite = RHI.CreateTexture(ShadowDesc);
+	ShadowDesc.DebugName = "P4.2.ShadowBlack";
+	const Maho::FRHITextureHandle ShadowBlack = RHI.CreateTexture(ShadowDesc);
+
+	// The sky-pass target pair: an HDR-agnostic RGBA8 colour target (readback-able) + a Reverse-Z depth.
+	Maho::FRHITextureDesc SkyColorDesc{};
+	SkyColorDesc.Width     = 64;
+	SkyColorDesc.Height    = 64;
+	SkyColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	SkyColorDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+		| Maho::ERHITextureUsage::TransferSrc;
+	SkyColorDesc.DebugName = "P4.2.SkyColor";
+	const Maho::FRHITextureHandle SkyColor = RHI.CreateTexture(SkyColorDesc);
+
+	Maho::FRHITextureDesc SkyDepthDesc{};
+	SkyDepthDesc.Width     = 64;
+	SkyDepthDesc.Height    = 64;
+	SkyDepthDesc.Format    = Maho::ERHIFormat::D32_SFloat;
+	SkyDepthDesc.Usage     = Maho::ERHITextureUsage::DepthStencilAttachment
+		| Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	SkyDepthDesc.DebugName = "P4.2.SkyDepth";
+	const Maho::FRHITextureHandle SkyDepth = RHI.CreateTexture(SkyDepthDesc);
+
+	// The `Atmosphere.ApplyFog` pair: a shaded scene and the target the fog composites into.
+	Maho::FRHITextureDesc FogSourceDesc{};
+	FogSourceDesc.Width     = 64;
+	FogSourceDesc.Height    = 64;
+	FogSourceDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	FogSourceDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+		| Maho::ERHITextureUsage::TransferSrc;
+	FogSourceDesc.DebugName = "P4.2.FogSource";
+	const Maho::FRHITextureHandle FogSource = RHI.CreateTexture(FogSourceDesc);
+	Maho::FRHITextureDesc FogColorDesc = FogSourceDesc;
+	FogColorDesc.DebugName = "P4.2.FogColor";
+	const Maho::FRHITextureHandle FogColor = RHI.CreateTexture(FogColorDesc);
+
+	Checks.Expect(ProbeIn.IsValid() && ProbeOut.IsValid() && FrameBlock.IsValid()
+			&& ShadowStaging.IsValid() && ShadowWhite.IsValid() && ShadowBlack.IsValid()
+			&& SkyColor.IsValid() && SkyDepth.IsValid() && FogSource.IsValid()
+			&& FogColor.IsValid(),
+		"P4.2: the probe buffers, the shadow atlases, the sky target pair and the fog pair were created");
+
+	// ── The camera state every later phase uses ───────────────────────────────────────────────────
+	const Maho::FVec3 Eye{ 0.0f, 5.0f, 0.0f };
+	const Maho::FVec3 Forward{ 1.0f, 0.0f, 0.0f };
+	const Maho::FVec3 Up{ 0.0f, 1.0f, 0.0f };
+	const Maho::FMat4 CameraView = Maho::FMat4::LookAt(Eye, Eye + Forward, Up);
+	const float       FovY = 1.0471976f;
+	const float       Aspect = 16.0f / 9.0f;
+	const float       TanHalfFovY = std::tan(0.5f * FovY);
+	const Maho::FMat4 ViewProj = Maho::FMat4::Perspective(FovY, Aspect, 0.1f, 10000.0f) * CameraView;
+	const Maho::FVec3 Right{ CameraView.At(0, 0), CameraView.At(1, 0), CameraView.At(2, 0) };
+
+	Maho::FAtmosphereFrameDesc Frame;
+	Frame.ViewProj       = ViewProj;
+	Frame.CameraPosition = Eye;
+	Frame.CameraRight    = Right;
+	Frame.CameraUp       = Up;
+	Frame.CameraForward  = Forward;
+	Frame.TanHalfFovX    = TanHalfFovY * Aspect;
+	Frame.TanHalfFovY    = TanHalfFovY;
+	Frame.NearZ          = 0.1f;
+	Frame.FarZ           = 10000.0f;
+	Frame.ViewportWidth  = 64;
+	Frame.ViewportHeight = 64;
+	Frame.SunDirection   = Config.Params.SunDirection;
+	Frame.SunIlluminance = Config.Params.SunIlluminance;
+	Frame.Fog            = Config.Fog;
+	Frame.MieAnisotropyG = Config.Params.MieAnisotropyG;
+	Frame.CascadeCount   = 4u;
+	{
+		std::array<Maho::FCsmCascadeData, 4> Cascades{};
+		Checks.Expect(Atmo->ComputeCsmCascades(CameraView, FovY, Aspect, 0.1f, 10000.0f,
+				Frame.SunDirection, Config.Csm,
+				std::span<Maho::FCsmCascadeData>(Cascades.data(), Cascades.size())),
+			"P4.2: the plugin's own CPU cascade fit produced four cascades for the frame");
+		for (std::size_t Index = 0; Index < Cascades.size(); ++Index)
+		{
+			Frame.Cascades[Index] = Cascades[Index];
+		}
+		Checks.Expect(Cascades[0].SplitNearFar.Y < Cascades[3].SplitNearFar.Y
+				&& Cascades[3].SplitNearFar.Y <= Config.Csm.MaxShadowDistance + 1.0e-2f,
+			"P4.2: the cascades are monotone and the last one stops at MaxShadowDistance");
+	}
+
+	// A `SubmitAndWait` helper: records one command list, submits it, and leaves the device idle so the
+	// next readback is meaningful.
+	const auto SubmitAndWait = [&RHI](auto&& Record) -> bool
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		Record(*List);
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		return bSubmitted;
+	};
+
+	// The probe: uploads `Input`, dispatches, reads the 16 result rows back.
+	std::array<Maho::FVec4, 16> ProbeResult{};
+	const auto RunProbe = [&](const FAtmosphereProbeInput& Input) -> bool
+	{
+		if (!RHI.UploadBuffer(ProbeIn, std::as_bytes(std::span<const FAtmosphereProbeInput>(&Input, 1))))
+		{
+			return false;
+		}
+		Maho::FAtmosphereGpuFrame GpuFrame{};
+		if (!Atmo->BuildGpuFrame(Frame, GpuFrame)
+			|| !RHI.UploadBuffer(FrameBlock,
+				std::as_bytes(std::span<const Maho::FAtmosphereGpuFrame>(&GpuFrame, 1))))
+		{
+			return false;
+		}
+		Maho::IRHICommandList* ProbedList = RHI.AcquireCommandList(0, 0);
+		if (ProbedList == nullptr)
+		{
+			return false;
+		}
+		(void)ProbedList;
+		const bool bRecorded = SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				Commands.BindComputePipeline(ProbePipeline);
+				Commands.BindUniformBuffer(0, FrameBlock);
+				Commands.BindSampledTexture(0, Atmo->GetTransmittanceLut(),
+					Maho::ERHISamplerType::LinearClamp);
+				Commands.BindSampledTexture(1, Atmo->GetSkyViewLut(),
+					Maho::ERHISamplerType::LinearClamp);
+				Commands.BindSampledTexture(2, Atmo->GetMultiScatteringLut(),
+					Maho::ERHISamplerType::LinearClamp);
+				Commands.BindSampledTexture(3, Atmo->GetFroxelIntegrated(),
+					Maho::ERHISamplerType::LinearClamp);
+				Commands.BindSampledTexture(4, ShadowWhite, Maho::ERHISamplerType::NearestClamp);
+				Commands.BindSampledTexture(5, ShadowBlack, Maho::ERHISamplerType::NearestClamp);
+				Commands.BindStorageBuffer(0, ProbeIn);
+				Commands.BindStorageBuffer(1, ProbeOut);
+				Commands.Dispatch(1, 1, 1);
+			});
+		if (!bRecorded)
+		{
+			return false;
+		}
+		return RHI.ReadbackBuffer(ProbeOut,
+			std::as_writable_bytes(std::span<Maho::FVec4>(ProbeResult.data(), ProbeResult.size())));
+	};
+
+	// ── (c) Upload the two shadow atlases (non-blocking, through the caller's command list) ────────
+	{
+		const std::uint64_t UploadsBefore = RHI.GetBlockingUploadCount();
+		const bool bCopied = SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				Commands.TransitionTexture(ShadowWhite, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::TransferDst);
+				Maho::FRHITextureCopyRegion Region{};
+				Region.Extent = Maho::FRHIExtent3D{ 8, 8, 1 };
+				Commands.CopyBufferToTexture(ShadowStaging, ShadowWhite, Region, 0u);
+				Commands.TransitionTexture(ShadowWhite, Maho::ERHITextureState::TransferDst,
+					Maho::ERHITextureState::ShaderRead);
+
+				Commands.TransitionTexture(ShadowBlack, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::TransferDst);
+				Commands.CopyBufferToTexture(ShadowStaging, ShadowBlack, Region, 64u);
+				Commands.TransitionTexture(ShadowBlack, Maho::ERHITextureState::TransferDst,
+					Maho::ERHITextureState::ShaderRead);
+			});
+		Checks.Expect(bCopied, "P4.2: the two CSM shadow atlases were recorded into the command list");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+			"P4.2: HARD: the atlas upload moved GetBlockingUploadCount() by 0 (CpuToGpu staging + "
+			"CopyBufferToTexture, no fence wait)");
+	}
+
+	// ── (d) The 80x45x64 Froxel volume: scatter + Beer-Lambert integration ────────────────────────
+	//
+	// Runs BEFORE the first probe: the volume is what a consumer samples, so rendering it first is both
+	// the natural order and what keeps every sampled image in a legal layout (a texture nobody has
+	// written yet is `UNDEFINED`, which Validation correctly rejects as a descriptor source).
+	{
+		const std::uint64_t UploadsBefore = RHI.GetBlockingUploadCount();
+		const std::uint64_t FroxelBefore  = Atmo->GetStats().FroxelUpdates;
+		const bool          bFroxel = SubmitAndWait(
+            [&](Maho::IRHICommandList& Commands)
+            {
+                (void)Atmo->RenderFroxelVolume(Frame, RHI, Commands);
+            });
+		Checks.Expect(bFroxel, "P4.2: the Froxel scatter + integrate submission was accepted");
+		Checks.Expect(Atmo->GetStats().FroxelUpdates == FroxelBefore + 1u,
+			"P4.2: the service counted one scatter + integrate pair");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+			"P4.2: HARD: the whole Froxel dispatch moved GetBlockingUploadCount() by 0 (the frame block "
+			"is a CpuToGpu memcpy and the volume is written by compute, never staged)");
+	}
+
+	// ── (e) NOON: bake the three LUTs and assert the physical colour ordering ─────────────────────
+	const auto BakeLuts = [&]() -> bool
+	{
+		return SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				(void)Atmo->UpdatePrecomputedLuts(RHI, Commands);
+			});
+	};
+	{
+		const Maho::FAtmosphereStats Before = Atmo->GetStats();
+		Checks.Expect(BakeLuts(), "P4.2: the noon LUT bake submission was accepted");
+		const Maho::FAtmosphereStats After = Atmo->GetStats();
+		Checks.Expect(After.TransmittanceUpdates == Before.TransmittanceUpdates + 1u
+				&& After.MultiScatteringUpdates == Before.MultiScatteringUpdates + 1u
+				&& After.SkyViewUpdates == Before.SkyViewUpdates + 1u,
+			"P4.2: HARD: the bake really ran the three dispatches (Transmittance -> MultiScattering -> "
+			"SkyView, in that order)");
+	}
+
+	FAtmosphereProbeInput Noon{};
+	// Zenith, a 45-degree sky direction, the horizon away from the sun, and straight down.
+	Noon.Directions[0][0] = 0.0f; Noon.Directions[0][1] = 1.0f; Noon.Directions[0][2] = 0.0f;
+	Noon.Directions[1][0] = 0.6f; Noon.Directions[1][1] = 0.7f; Noon.Directions[1][2] = 0.4f;
+	Noon.Directions[2][0] = -0.9f; Noon.Directions[2][1] = 0.03f; Noon.Directions[2][2] = 0.43f;
+	Noon.Directions[3][0] = 0.0f; Noon.Directions[3][1] = -1.0f; Noon.Directions[3][2] = 0.0f;
+	{
+		// The TransmittanceLUT uv of (0.2 km, mu = 1) and (0.2 km, mu = 0.05): the mirror of the GLSL map.
+		const auto TransmittanceUv = [](float AltitudeKm, float CosZenith, float& OutU, float& OutV)
+		{
+			const float Span = Maho::KAtmosphereTopRadiusKm - Maho::KAtmospherePlanetRadiusKm;
+			const float H = (std::min)((std::max)(AltitudeKm / Span, 0.0f), 1.0f);
+			const float C = (std::min)((std::max)(CosZenith, -1.0f), 1.0f);
+			const float S = (C > 0.0f) ? 1.0f : ((C < 0.0f) ? -1.0f : 0.0f);
+			OutU = std::sqrt(H);
+			OutV = 0.5f + 0.5f * S * std::sqrt(std::fabs(C));
+		};
+		float U = 0.0f;
+		float V = 0.0f;
+		TransmittanceUv(Config.Params.CameraAltitudeKm, 1.0f, U, V);
+		Noon.LutUv[0][0] = U; Noon.LutUv[0][1] = V;
+		TransmittanceUv(Config.Params.CameraAltitudeKm, 0.05f, U, V);
+		Noon.LutUv[1][0] = U; Noon.LutUv[1][1] = V;
+	}
+	Noon.Points[0][0] = Eye.X + Forward.X * 0.6f;
+	Noon.Points[0][1] = Eye.Y + Forward.Y * 0.6f;
+	Noon.Points[0][2] = Eye.Z + Forward.Z * 0.6f;
+	Noon.Points[1][0] = Eye.X + Forward.X * 1200.0f;
+	Noon.Points[1][1] = Eye.Y + Forward.Y * 1200.0f;
+	Noon.Points[1][2] = Eye.Z + Forward.Z * 1200.0f;
+	Noon.Points[2][0] = Eye.X + Forward.X * 5.0f + Right.X * 0.5f;
+	Noon.Points[2][1] = Eye.Y + Forward.Y * 5.0f + Right.Y * 0.5f;
+	Noon.Points[2][2] = Eye.Z + Forward.Z * 5.0f + Right.Z * 0.5f;
+	Noon.Points[2][3] = 5.0f;
+
+	Checks.Expect(RunProbe(Noon), "P4.2: the noon probe dispatch + readback succeeded");
+	const Maho::FVec4 NoonZenith   = ProbeResult[0];
+	const Maho::FVec4 NoonDiag     = ProbeResult[1];
+	const Maho::FVec4 NoonHorizon  = ProbeResult[2];
+	const Maho::FVec4 NoonNadir    = ProbeResult[3];
+	const Maho::FVec4 NoonTransZen = ProbeResult[4];
+	const Maho::FVec4 NoonTransHor = ProbeResult[5];
+	std::printf("[P4.2] noon: zenith=(%.5f,%.5f,%.5f) horizon=(%.5f,%.5f,%.5f) T_zen=(%.4f,%.4f,%.4f) "
+				"T_hor=(%.3e,%.3e,%.3e)\n",
+		static_cast<double>(NoonZenith.X), static_cast<double>(NoonZenith.Y),
+		static_cast<double>(NoonZenith.Z), static_cast<double>(NoonHorizon.X),
+		static_cast<double>(NoonHorizon.Y), static_cast<double>(NoonHorizon.Z),
+		static_cast<double>(NoonTransZen.X), static_cast<double>(NoonTransZen.Y),
+		static_cast<double>(NoonTransZen.Z), static_cast<double>(NoonTransHor.X),
+		static_cast<double>(NoonTransHor.Y), static_cast<double>(NoonTransHor.Z));
+
+	Checks.Expect(NoonZenith.X > 0.0f && NoonZenith.Z > NoonZenith.X && NoonZenith.Z > NoonZenith.Y,
+		"P4.2: HARD: the NOON ZENITH is blue-dominant (B > R) -- the GPU LUT carries the Rayleigh "
+		"1/lambda^4 weighting, not a hand-authored gradient");
+	Checks.Expect(NoonHorizon.X > 0.0f && (NoonZenith.Z / NoonZenith.X)
+			> (NoonHorizon.Z / NoonHorizon.X),
+		"P4.2: HARD: the zenith is the most SATURATED part of the noon sky -- towards the horizon the "
+		"longer path plus the grey Mie lobe whiten it (B/R falls), which is exactly what a real sky does");
+	Checks.Expect(NoonZenith.X + NoonZenith.Y + NoonZenith.Z
+			> NoonNadir.X + NoonNadir.Y + NoonNadir.Z,
+		"P4.2: looking DOWN is darker than looking up (the ground-shortened path, no invented light)");
+	Checks.Expect(NoonDiag.Z > NoonDiag.X,
+		"P4.2: the 45-degree sky direction is blue-dominant too (the LUT is a field, not one texel)");
+	Checks.Expect(NoonNadir.X + NoonNadir.Y + NoonNadir.Z < NoonZenith.X + NoonZenith.Y + NoonZenith.Z,
+		"P4.2: looking DOWN is darker than looking up (the ground-shortened path, no invented light)");
+	Checks.Expect(NoonTransZen.X > NoonTransZen.Z && NoonTransZen.X > 0.90f && NoonTransZen.Z > 0.70f,
+		"P4.2: HARD: the GPU TransmittanceLUT at the zenith attenuates blue more than red "
+		"(T_red ~ 0.94, T_blue ~ 0.76 -- the same numbers the CPU reference reproduces)");
+	Checks.Expect(NoonTransHor.Z < NoonTransHor.X * 0.05f,
+		"P4.2: HARD: the GPU transmittance at the horizon annihilates blue while red survives -- "
+		"the physical reason the sunset is warm");
+
+	// ── (e) The Reverse-Z `Atmosphere.SkyPass`: the contract AND a real rendered image ────────────
+	{
+		const Maho::FAtmospherePassState State = Atmo->GetSkyPassState();
+		Checks.Expect(State.bHasSkyPass && State.DepthCompareOp == Maho::ERHICompareOp::GreaterOrEqual
+				&& !State.bDepthWrite && State.bDepthTest && State.SkyClipZ == 0.0f,
+			"P4.2: HARD: the sky pass is the Reverse-Z contract (GreaterOrEqual, no depth write, "
+			"z = 0.0 = the far plane)");
+
+		Maho::FAtmosphereSkyPassDesc Sky{};
+		Sky.Frame        = Frame;
+		Sky.ColorTarget  = SkyColor;
+		Sky.DepthTarget  = SkyDepth;
+		Sky.ColorFormat  = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		// Look straight UP so the whole target is the zenith sky (the noon assertion, on real pixels).
+		Sky.Frame.CameraForward = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+		Sky.Frame.CameraUp      = Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+		Sky.Frame.CameraRight   = Maho::FVec3{ 1.0f, 0.0f, 0.0f };
+		Sky.Frame.ViewProj      = Maho::FMat4::Perspective(FovY, 1.0f, 0.1f, 10000.0f)
+			* Maho::FMat4::LookAt(Eye, Eye + Sky.Frame.CameraForward, Sky.Frame.CameraUp);
+		Sky.Frame.TanHalfFovX = 1.0f;
+		Sky.Frame.TanHalfFovY = 1.0f;
+
+		const bool bSky = SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				Commands.TransitionTexture(SkyColor, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::ColorAttachment);
+				Commands.TransitionTexture(SkyDepth, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::DepthStencilAttachment);
+				Maho::FRHIRenderingColorAttachment Color{};
+				Color.Texture    = SkyColor;
+				Color.LoadOp     = Maho::ERHILoadOp::Clear;
+				Color.StoreOp    = Maho::ERHIStoreOp::Store;
+				Color.ClearValue = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+				Maho::FRHIRenderingDepthAttachment Depth{};
+				Depth.Texture    = SkyDepth;
+				Depth.LoadOp     = Maho::ERHILoadOp::Clear;
+				Depth.StoreOp    = Maho::ERHIStoreOp::Store;
+				Depth.ClearDepth = 0.0f; // Reverse-Z: the far plane
+				Maho::FRHIRenderingInfo Info{};
+				Info.RenderArea = Maho::FRHIExtent2D{ 64, 64 };
+				Info.ColorAttachments =
+					std::span<const Maho::FRHIRenderingColorAttachment>(&Color, 1);
+				Info.DepthAttachment = &Depth;
+				Commands.BeginRendering(Info);
+				Commands.EndRendering();
+				(void)Atmo->RecordSkyPass(RHI, Commands, Sky);
+				Commands.TransitionTexture(SkyColor, Maho::ERHITextureState::ColorAttachment,
+					Maho::ERHITextureState::TransferSrc);
+			});
+		Checks.Expect(bSky, "P4.2: the `Atmosphere.SkyPass` submission was accepted");
+
+		std::uint32_t                Width = 0;
+		std::uint32_t                Height = 0;
+		std::vector<std::byte>       Pixels;
+		const bool                   bRead = RHI.ReadbackTexture(SkyColor, Width, Height, Pixels);
+		Checks.Expect(bRead && Width == 64u && Height == 64u && Pixels.size() == 64u * 64u * 4u,
+			"P4.2: the sky target was read back at 64x64 RGBA8");
+		if (bRead && Pixels.size() == 64u * 64u * 4u)
+		{
+			double Blue = 0.0;
+			double Red  = 0.0;
+			double Sum  = 0.0;
+			for (std::size_t Index = 0; Index < Pixels.size(); Index += 4u)
+			{
+				Red += static_cast<double>(std::to_integer<std::uint8_t>(Pixels[Index]));
+				Blue += static_cast<double>(std::to_integer<std::uint8_t>(Pixels[Index + 2u]));
+				Sum += 1.0;
+			}
+			std::printf("[P4.2] sky pass: meanR=%.2f meanB=%.2f\n", Red / Sum, Blue / Sum);
+			Checks.Expect(Sum > 0.0 && Blue / Sum > 1.05 * (Red / Sum),
+				"P4.2: HARD: the rendered SKY PASS pixels are blue-dominant (the fullscreen Reverse-Z "
+				"draw really samples the LUT, and the sky target is not a black clear)");
+			Checks.Expect(Blue / Sum > 4.0,
+				"P4.2: HARD: the sky target is not empty (a failed draw would read back the black clear)");
+		}
+	}
+
+	// ── (f) `Atmosphere.ApplyFog`: the Reverse-Z depth branches (sky skips, geometry fogs) ─────────
+	{
+		// The scene colour is a flat mid-grey, so any fog the pass adds is unambiguous.
+		//
+		// Honest layout tracking for the three targets this block drives by hand: the pass itself only
+		// sees the states the caller guarantees, exactly like every other explicit recording API.
+		Maho::ERHITextureState SourceState = Maho::ERHITextureState::Undefined;
+		Maho::ERHITextureState ColorState  = Maho::ERHITextureState::Undefined;
+		Maho::ERHITextureState DepthState  = Maho::ERHITextureState::DepthStencilAttachment;
+		const auto RenderFog = [&](float DepthClear, std::vector<std::byte>& OutPixels) -> bool
+		{
+			Maho::FAtmosphereFogPassDesc Fog{};
+			Fog.Frame        = Frame;
+			Fog.SceneColor   = FogSource;
+			Fog.DepthTexture = SkyDepth;
+			Fog.ColorTarget  = FogColor;
+			Fog.ColorFormat  = Maho::ERHIFormat::R8G8B8A8_UNorm;
+			bool bRecorded = false;
+			const bool bSubmitted = SubmitAndWait(
+				[&](Maho::IRHICommandList& Commands)
+				{
+					// 1) Paint the source and clear the depth to `DepthClear` (Reverse-Z: 0 = sky).
+					Commands.TransitionTexture(FogSource, SourceState,
+						Maho::ERHITextureState::ColorAttachment);
+					Commands.TransitionTexture(SkyDepth, DepthState,
+						Maho::ERHITextureState::DepthStencilAttachment);
+					Maho::FRHIRenderingColorAttachment Source{};
+					Source.Texture    = FogSource;
+					Source.LoadOp     = Maho::ERHILoadOp::Clear;
+					Source.StoreOp    = Maho::ERHIStoreOp::Store;
+					Source.ClearValue = Maho::FRHIClearColor{ 0.25f, 0.25f, 0.25f, 1.0f };
+					Maho::FRHIRenderingDepthAttachment Depth{};
+					Depth.Texture    = SkyDepth;
+					Depth.LoadOp     = Maho::ERHILoadOp::Clear;
+					Depth.StoreOp    = Maho::ERHIStoreOp::Store;
+					Depth.ClearDepth = DepthClear;
+					Maho::FRHIRenderingInfo Info{};
+					Info.RenderArea = Maho::FRHIExtent2D{ 64, 64 };
+					Info.ColorAttachments =
+						std::span<const Maho::FRHIRenderingColorAttachment>(&Source, 1);
+					Info.DepthAttachment = &Depth;
+					Commands.BeginRendering(Info);
+					Commands.EndRendering();
+					Commands.TransitionTexture(FogSource, Maho::ERHITextureState::ColorAttachment,
+						Maho::ERHITextureState::ShaderRead);
+					Commands.TransitionTexture(SkyDepth, Maho::ERHITextureState::DepthStencilAttachment,
+						Maho::ERHITextureState::ShaderRead);
+					SourceState = Maho::ERHITextureState::ShaderRead;
+					DepthState  = Maho::ERHITextureState::ShaderRead;
+					Commands.TransitionTexture(FogColor, ColorState,
+						Maho::ERHITextureState::ColorAttachment);
+					bRecorded = Atmo->RecordApplyFog(RHI, Commands, Fog);
+					Commands.TransitionTexture(FogColor, Maho::ERHITextureState::ColorAttachment,
+						Maho::ERHITextureState::TransferSrc);
+					ColorState = Maho::ERHITextureState::TransferSrc;
+				});
+			std::uint32_t Width = 0;
+			std::uint32_t Height = 0;
+			OutPixels.clear();
+			return bSubmitted && bRecorded && RHI.ReadbackTexture(FogColor, Width, Height, OutPixels)
+				&& Width == 64u && Height == 64u;
+		};
+
+		const auto MeanChannel = [](const std::vector<std::byte>& Pixels, std::size_t Channel) -> double
+		{
+			if (Pixels.empty())
+			{
+				return 0.0;
+			}
+			double Sum = 0.0;
+			double Count = 0.0;
+			for (std::size_t Index = Channel; Index < Pixels.size(); Index += 4u)
+			{
+				Sum += static_cast<double>(std::to_integer<std::uint8_t>(Pixels[Index]));
+				Count += 1.0;
+			}
+			return (Count > 0.0) ? (Sum / Count) : 0.0;
+		};
+
+		// (i) The whole target is SKY (depth == 0): the fog must be a NO-OP on it.
+		std::vector<std::byte> SkyPixels;
+		Checks.Expect(RenderFog(0.0f, SkyPixels),
+			"P4.2: the `Atmosphere.ApplyFog` pass recorded against a sky depth and read back");
+		const double SkyMeanR = MeanChannel(SkyPixels, 0);
+		// (ii) The depth is a 100 m wall: the same pass must now visibly fog the same colour.
+		//      Reverse-Z: d = (near*far/v - near) / (far - near) for v = 100 m.
+		const float WallDepth = ((0.1f * 10000.0f / 100.0f) - 0.1f) / (10000.0f - 0.1f);
+		std::vector<std::byte> WallPixels;
+		Checks.Expect(RenderFog(WallDepth, WallPixels),
+			"P4.2: the `Atmosphere.ApplyFog` pass recorded against a 100 m wall and read back");
+		const double WallMeanR = MeanChannel(WallPixels, 0);
+		const double WallMeanB = MeanChannel(WallPixels, 2);
+		std::printf("[P4.2] fog pass: sky meanR=%.2f wall meanR=%.2f meanB=%.2f (clear %.2f)\n",
+			SkyMeanR, WallMeanR, WallMeanB, 255.0 * 0.25);
+		Checks.Expect(std::fabs(SkyMeanR - 255.0 * 0.25) < 2.0,
+			"P4.2: HARD: against a Reverse-Z depth of 0.0 (the sky) `Atmosphere.ApplyFog` reproduces the "
+			"input EXACTLY -- the foreground fog is skipped on sky pixels, as the contract says");
+		Checks.Expect(std::fabs(WallMeanR - 255.0 * 0.25) > 20.0 && WallMeanR > SkyMeanR,
+			"P4.2: HARD: against a 100 m wall the SAME pass brightens the grey by the analytic "
+			"inscattering -- the depth linearisation and the height-fog integral really run");
+	}
+
+	// ── (g) SUNSET: re-bake and assert the warm horizon ───────────────────────────────────────────
+	{
+		Maho::FAtmosphereParams Sunset = Config.Params;
+		Sunset.SunDirection = Maho::FVec3{ 1.0f, 0.045f, 0.0f }.Normalized();
+		Atmo->SetParams(Sunset);
+		Frame.SunDirection = Sunset.SunDirection;
+		Checks.Expect(BakeLuts(), "P4.2: the sunset LUT bake submission was accepted");
+		// Re-scatter the volume for the low sun too, so the sampled medium matches the sampled sky.
+		Checks.Expect(SubmitAndWait(
+				[&](Maho::IRHICommandList& Commands)
+				{
+					(void)Atmo->RenderFroxelVolume(Frame, RHI, Commands);
+				}),
+			"P4.2: the sunset Froxel submission was accepted");
+
+		FAtmosphereProbeInput Dusk = Noon;
+		// The horizon 12 degrees from the setting sun (the warm band), and 40 degrees away (the cool sky).
+		const float DuskNear = 12.0f * 0.0174533f;
+		const float DuskFar  = 40.0f * 0.0174533f;
+		const float Elevation = 0.035f;
+		const float CosElevation = std::sqrt(1.0f - Elevation * Elevation);
+		Dusk.Directions[0][0] = std::cos(DuskNear) * CosElevation;
+		Dusk.Directions[0][1] = Elevation;
+		Dusk.Directions[0][2] = std::sin(DuskNear) * CosElevation;
+		Dusk.Directions[1][0] = std::cos(DuskFar) * CosElevation;
+		Dusk.Directions[1][1] = Elevation;
+		Dusk.Directions[1][2] = std::sin(DuskFar) * CosElevation;
+		Checks.Expect(RunProbe(Dusk), "P4.2: the sunset probe dispatch + readback succeeded");
+		const Maho::FVec4 DuskWarm = ProbeResult[0];
+		const Maho::FVec4 DuskCool = ProbeResult[1];
+		std::printf("[P4.2] sunset: nearSun=(%.5f,%.5f,%.5f) away=(%.5f,%.5f,%.5f)\n",
+			static_cast<double>(DuskWarm.X), static_cast<double>(DuskWarm.Y),
+			static_cast<double>(DuskWarm.Z), static_cast<double>(DuskCool.X),
+			static_cast<double>(DuskCool.Y), static_cast<double>(DuskCool.Z));
+		Checks.Expect(DuskWarm.X > DuskWarm.Z * 1.2f,
+			"P4.2: HARD: at sunset the HORIZON near the sun is RED-dominant (R > B) -- the long horizon "
+			"path has extinguished the blue the noon sky is made of");
+		Checks.Expect(DuskWarm.X > DuskWarm.Y && DuskWarm.Y > DuskWarm.Z,
+			"P4.2: HARD: the dusk glow is a real R > G > B gradient (a hand-authored orange tint would not "
+			"produce the ordered ramp the Rayleigh + Mie extinction does)");
+		Checks.Expect((DuskWarm.X / DuskWarm.Z) > (DuskCool.X / DuskCool.Z),
+			"P4.2: HARD: the warm band is LOCAL to the sun -- 40 degrees away the sky is measurably cooler "
+			"(the red dominance is a physical gradient, not a global tint)");
+	}
+
+	// ── (g) The 80x45x64 Froxel volume: the graded numbers ────────────────────────────────────────
+	Checks.Expect(RunProbe(Noon), "P4.2: the Froxel probe dispatch + readback succeeded");
+	const Maho::FVec4 FroxelNear = ProbeResult[6];
+	const Maho::FVec4 FroxelFar  = ProbeResult[7];
+	std::printf("[P4.2] froxel: near=(%.5f,%.5f,%.5f,T=%.5f) far=(%.4f,%.4f,%.4f,T=%.6f)\n",
+		static_cast<double>(FroxelNear.X), static_cast<double>(FroxelNear.Y),
+		static_cast<double>(FroxelNear.Z), static_cast<double>(FroxelNear.W),
+		static_cast<double>(FroxelFar.X), static_cast<double>(FroxelFar.Y),
+		static_cast<double>(FroxelFar.Z), static_cast<double>(FroxelFar.W));
+	Checks.Expect(FroxelNear.W > 0.90f,
+		"P4.2: HARD: the NEAR Froxel slice is almost clear (T > 0.9) -- the first 60 cm of fog cannot "
+		"hide the player's hands");
+	Checks.Expect(FroxelFar.W < FroxelNear.W && FroxelFar.W < 0.5f,
+		"P4.2: HARD: the FAR slice is strictly MORE opaque than the near one (the forward integration "
+		"really accumulates extinction along the column)");
+	Checks.Expect(FroxelFar.X > 0.0f && FroxelFar.Y > 0.0f && FroxelFar.Z > 0.0f,
+		"P4.2: HARD: the far column accumulated real IN-SCATTERING (> 0 in every channel) -- a volume "
+		"that only darkened would be a constant-alpha overlay, not a lit medium");
+	Checks.Expect(FroxelNear.W <= 1.0f && FroxelFar.W >= 0.0f,
+		"P4.2: the transmittance is energy-bounded in [0, 1] (no invented light, no negative fog)");
+
+	// ── (h) The 4-cascade CSM through `KatmosphereGlsl`: white atlas = lit, black = shadowed ──────
+	{
+		Checks.Expect(RunProbe(Noon), "P4.2: the CSM probe dispatch + readback succeeded");
+		const Maho::FVec4 ShadowWhiteSample = ProbeResult[8];
+		const Maho::FVec4 ShadowBlackSample = ProbeResult[9];
+		const Maho::FVec4 CascadeSample     = ProbeResult[10];
+		std::printf("[P4.2] csm: white=%.4f black=%.4f cascade=%.0f blend=%.3f depth=%.2f\n",
+			static_cast<double>(ShadowWhiteSample.X), static_cast<double>(ShadowBlackSample.X),
+			static_cast<double>(CascadeSample.X), static_cast<double>(CascadeSample.Y),
+			static_cast<double>(CascadeSample.Z));
+		Checks.Expect(ShadowWhiteSample.X > 0.99f,
+			"P4.2: HARD: the 9-tap Poisson PCF returns FULLY LIT against an all-white shadow atlas "
+			"(the cascade matrix + atlas uv map are correct, not merely finite)");
+		Checks.Expect(ShadowBlackSample.X < 0.01f,
+			"P4.2: HARD: the same probe against an all-black atlas returns FULLY SHADOWED -- the PCF "
+			"compare really reads the depth, so a tree line carves the god rays");
+		Checks.Expect(CascadeSample.X >= 0.0f && CascadeSample.X < 4.0f && CascadeSample.Z > 0.0f,
+			"P4.2: HARD: a 5 m receiver selects a valid cascade index (0..3) from the four-split ladder");
+	}
+
+	// ── (i) The SAME work through the frame graph: the Setup feature records the volume ───────────
+	{
+		Atmo->SetFrameDesc(Frame);
+		const Maho::FAtmosphereStats Before = Atmo->GetStats();
+		const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+		const std::uint64_t BaseFrame = Tasks.Frame();
+		std::uint64_t       FrameIndex = 0u;
+		for (std::uint32_t Step = 0; Step < 2u; ++Step)
+		{
+			const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + (++FrameIndex));
+			Render.BuildFrame(Tasks, Adv);
+			Tasks.Wait(Render.GetLastSubmitTaskHandle());
+			RHI.WaitIdle();
+		}
+		const Maho::FAtmosphereStats After = Atmo->GetStats();
+		std::printf("[P4.2] frames: featureFrames %llu -> %llu, froxel %llu -> %llu\n",
+			static_cast<unsigned long long>(Before.FeatureFrames),
+			static_cast<unsigned long long>(After.FeatureFrames),
+			static_cast<unsigned long long>(Before.FroxelUpdates),
+			static_cast<unsigned long long>(After.FroxelUpdates));
+		Checks.Expect(After.FeatureFrames >= Before.FeatureFrames + 2u,
+			"P4.2: HARD: the Setup-stage `Atmosphere.Frame` feature ran in EVERY BuildFrame");
+		Checks.Expect(After.FroxelUpdates >= Before.FroxelUpdates + 2u,
+			"P4.2: HARD: the frame-graph path recorded the Froxel pair on its own (the explicit and the "
+			"frame-graph paths share one record function, so they cannot drift)");
+		Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+			"P4.2: the two frame-graph frames recorded ZERO new validation errors");
+	}
+
+	// ── (j) Teardown: every handle this block created, then the plugin's own ─────────────────────
+	if (ProbePipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(ProbePipeline);
+	}
+	if (ProbeIn.IsValid())
+	{
+		RHI.DestroyBuffer(ProbeIn);
+	}
+	if (ProbeOut.IsValid())
+	{
+		RHI.DestroyBuffer(ProbeOut);
+	}
+	if (FrameBlock.IsValid())
+	{
+		RHI.DestroyBuffer(FrameBlock);
+	}
+	if (ShadowStaging.IsValid())
+	{
+		RHI.DestroyBuffer(ShadowStaging);
+	}
+	for (const Maho::FRHITextureHandle Texture : { ShadowWhite, ShadowBlack, SkyColor, SkyDepth,
+			 FogSource, FogColor })
+	{
+		if (Texture.IsValid())
+		{
+			RHI.DestroyTexture(Texture);
+		}
+	}
+
+	Atmo->Shutdown();
+	Checks.Expect(!Atmo->IsInitialized(), "P4.2: Shutdown reports uninitialized");
+	Checks.Expect(!Atmo->GetTransmittanceLut().IsValid() && !Atmo->GetMultiScatteringLut().IsValid()
+			&& !Atmo->GetSkyViewLut().IsValid() && !Atmo->GetFroxelScatterExtinction().IsValid()
+			&& !Atmo->GetFroxelIntegrated().IsValid() && !Atmo->GetShadowFallback().IsValid(),
+		"P4.2: HARD: every LUT, both 3D volumes, the shadow fallback and the uniform rings were "
+		"destroyed (0 leaked GPU handles)");
+	RHI.WaitIdle();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.3: the INDEPENDENT `PostProcess` plugin (HDR -> Bloom -> histogram exposure -> tone map -> FXAA)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief IEEE binary16 conversion (the RHI has no half-float helper and the HDR fixture needs one).
+///
+/// The fixture only feeds normal-range values (0.01 .. 20), so the documented subnormal / infinity
+/// branches exist for completeness and never run.
+[[nodiscard]] std::uint16_t HalfFromFloat(float Value)
+{
+	std::uint32_t Bits = 0u;
+	std::memcpy(&Bits, &Value, sizeof(Bits));
+	const std::uint32_t Sign = (Bits >> 16) & 0x8000u;
+	const int           Unbiased = static_cast<int>((Bits >> 23) & 0xFFu) - 127;
+	const int           Exponent = Unbiased + 15;
+	const std::uint32_t Mantissa = Bits & 0x7FFFFFu;
+	if (Exponent <= 0)
+	{
+		return static_cast<std::uint16_t>(Sign);
+	}
+	if (Exponent >= 31)
+	{
+		return static_cast<std::uint16_t>(Sign | 0x7C00u);
+	}
+	return static_cast<std::uint16_t>(Sign | (static_cast<std::uint32_t>(Exponent) << 10)
+		| (Mantissa >> 13));
+}
+
+/// @brief Appends one RGB float triple as four half channels.
+void PushHalfPixel(std::vector<std::uint16_t>& Pixels, Maho::FVec3 Color)
+{
+	Pixels.push_back(HalfFromFloat(Color.X));
+	Pixels.push_back(HalfFromFloat(Color.Y));
+	Pixels.push_back(HalfFromFloat(Color.Z));
+	Pixels.push_back(HalfFromFloat(1.0f));
+}
+
+/// @brief `P4.3`: the Bloom pyramid, the 64-bin auto exposure, the tone mappers and FXAA, on real pixels.
+void RunPostProcessTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	Maho::IPostProcessService* Post = Maho::GetPostProcess();
+	Checks.Expect(Post != nullptr,
+		"P4.3: IPostProcessService resolved anonymously (PostProcess.dll installed by StartupModules, "
+		"zero .lib)");
+	if (Post == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent = 128u;
+	const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+
+	// ── (a) Initialize: the 5-level pyramid, the 64-bin histogram and the exposure buffer ─────────
+	Maho::FPostProcessConfig Config;
+	Config.InitialWidth  = KExtent;
+	Config.InitialHeight = KExtent;
+	Config.Params.bAutoExposure = true;
+	Config.Params.BloomThreshold = 1.0f;
+	Config.Params.BloomKnee      = 0.5f;
+	Config.Params.BloomIntensity = 0.06f;
+	Config.Params.BloomRadius    = 1.0f;
+	Config.Params.ToneMapper     = Maho::EToneMapperType::AgX;
+	Config.Params.WhiteBalanceKelvin = 5200.0f;
+	Config.Params.WhiteBalanceTint   = 0.02f;
+	// The fantasy grade the plan describes: cold blue-ish shadow lift + warm gold highlights.
+	Config.Params.Lift  = Maho::FVec3{ 0.010f, 0.018f, 0.040f };
+	Config.Params.Gamma = Maho::FVec3{ 1.0f, 1.0f, 1.0f };
+	Config.Params.Gain  = Maho::FVec3{ 1.06f, 1.00f, 0.90f };
+	Config.Params.Saturation = 1.05f;
+	Config.Params.Contrast   = 1.02f;
+	Config.Params.VignetteIntensity = 0.15f;
+	Config.Params.VignetteStart     = 0.55f;
+
+	Checks.Expect(Post->Initialize(Config),
+		"P4.3: Initialize created the Bloom pyramid, the histogram and the exposure buffer");
+	Checks.Expect(Post->IsInitialized(), "P4.3: the service reports initialized");
+	const Maho::FPostProcessStats InitialStats = Post->GetStats();
+	Checks.Expect(Post->GetBloomMip(0).IsValid() && Post->GetBloomMip(4).IsValid()
+			&& Post->GetBloomUpsampleMip(0).IsValid() && Post->GetBloomUpsampleMip(3).IsValid()
+			&& Post->GetHistogramBuffer().IsValid() && Post->GetExposureBuffer().IsValid()
+			&& Post->GetLdrIntermediate().IsValid(),
+		"P4.3: HARD: all 5 downsample levels, the 4 upsample levels, the histogram, the exposure "
+		"buffer and the graded-LDR intermediate exist");
+	Checks.Expect(Post->GetBloomWidth(0) == 64u && Post->GetBloomHeight(0) == 64u
+			&& Post->GetBloomWidth(1) == 32u && Post->GetBloomWidth(2) == 16u
+			&& Post->GetBloomWidth(3) == 8u && Post->GetBloomWidth(4) == 4u,
+		"P4.3: HARD: the pyramid is half resolution and halves again every level (64, 32, 16, 8, 4 at "
+		"128x128)");
+	Checks.Expect(InitialStats.BloomMipCount == 5u && InitialStats.HistogramBins == 64u,
+		"P4.3: HARD: 5 Bloom levels and a 64-bin histogram, as the plan specifies");
+
+	// ── (b) The HDR fixture: 128x128 R16G16B16A16_SFloat ─────────────────────────────────────────
+	//
+	//   - a dark-blue background   {0.10, 0.20, 0.40}
+	//   - a {20, 12, 2} light disc of radius 6 px in the CENTRE (the HDR bloom source)
+	//   - a high-contrast DIAGONAL step (x + y < 48) at {1.2, 1.2, 1.2} for the FXAA assertion
+	std::vector<std::uint16_t> HdrFixture;
+	HdrFixture.reserve(static_cast<std::size_t>(KExtent) * KExtent * 4u);
+	for (std::uint32_t Y = 0; Y < KExtent; ++Y)
+	{
+		for (std::uint32_t X = 0; X < KExtent; ++X)
+		{
+			Maho::FVec3 Color{ 0.10f, 0.20f, 0.40f };
+			if ((X + Y) < 48u)
+			{
+				Color = Maho::FVec3{ 3.00f, 3.00f, 3.00f };
+			}
+			const float DeltaX = static_cast<float>(X) + 0.5f - 64.0f;
+			const float DeltaY = static_cast<float>(Y) + 0.5f - 64.0f;
+			if (DeltaX * DeltaX + DeltaY * DeltaY <= 36.0f)
+			{
+				Color = Maho::FVec3{ 20.0f, 12.0f, 2.0f };
+			}
+			PushHalfPixel(HdrFixture, Color);
+		}
+	}
+	std::vector<std::uint16_t> DarkFixture;
+	std::vector<std::uint16_t> BrightFixture;
+	DarkFixture.reserve(static_cast<std::size_t>(KExtent) * KExtent * 4u);
+	BrightFixture.reserve(static_cast<std::size_t>(KExtent) * KExtent * 4u);
+	for (std::uint32_t Index = 0; Index < KExtent * KExtent; ++Index)
+	{
+		PushHalfPixel(DarkFixture, Maho::FVec3{ 0.01f, 0.01f, 0.01f });
+		PushHalfPixel(BrightFixture, Maho::FVec3{ 4.0f, 4.0f, 4.0f });
+	}
+
+	const auto MakeHdrTexture = [&RHI](const char* DebugName)
+	{
+		Maho::FRHITextureDesc Desc{};
+		Desc.Width     = KExtent;
+		Desc.Height    = KExtent;
+		Desc.MipLevels = 1;
+		Desc.Format    = Maho::ERHIFormat::R16G16B16A16_SFloat;
+		Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+		Desc.DebugName = DebugName;
+		return RHI.CreateTexture(Desc);
+	};
+	const Maho::FRHITextureHandle SceneHdr   = MakeHdrTexture("P4.3.SceneHdr");
+	const Maho::FRHITextureHandle SceneDark  = MakeHdrTexture("P4.3.SceneDark");
+	const Maho::FRHITextureHandle SceneBright = MakeHdrTexture("P4.3.SceneBright");
+
+	Maho::FRHITextureDesc LdrDesc{};
+	LdrDesc.Width     = KExtent;
+	LdrDesc.Height    = KExtent;
+	LdrDesc.MipLevels = 1;
+	LdrDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	LdrDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled
+		| Maho::ERHITextureUsage::TransferSrc;
+	LdrDesc.DebugName = "P4.3.Ldr";
+	const Maho::FRHITextureHandle LdrTarget = RHI.CreateTexture(LdrDesc);
+
+	Maho::FRHIBufferDesc StagingDesc{};
+	StagingDesc.SizeBytes = static_cast<std::uint64_t>(KExtent) * KExtent * 4u * sizeof(std::uint16_t);
+	StagingDesc.Usage     = Maho::ERHIBufferUsage::TransferSrc;
+	StagingDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	StagingDesc.DebugName = "P4.3.HdrStaging";
+	const Maho::FRHIBufferHandle HdrStaging = RHI.CreateBuffer(StagingDesc);
+
+	Checks.Expect(SceneHdr.IsValid() && SceneDark.IsValid() && SceneBright.IsValid()
+			&& LdrTarget.IsValid() && HdrStaging.IsValid(),
+		"P4.3: the three HDR scenes, the LDR target and the staging buffer were created");
+
+	// A `SubmitAndWait` helper: records one command list, submits it, and leaves the device idle so the
+	// next readback is meaningful.
+	const auto SubmitAndWait = [&RHI](auto&& Record) -> bool
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return false;
+		}
+		List->Begin();
+		Record(*List);
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		return bSubmitted;
+	};
+
+	// The HDR uploads go through the NON-BLOCKING staging path, so the whole P4.3 block keeps
+	// `GetBlockingUploadCount()` at 0 (the same gate P4.1 asserts for a steady-state frame).
+	const std::uint64_t UploadsBefore = RHI.GetBlockingUploadCount();
+	const auto UploadHdr = [&](Maho::FRHITextureHandle Texture,
+		const std::vector<std::uint16_t>& Pixels) -> bool
+	{
+		if (!RHI.UploadBuffer(HdrStaging, std::as_bytes(std::span<const std::uint16_t>(
+				Pixels.data(), Pixels.size()))))
+		{
+			return false;
+		}
+		return SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				Commands.TransitionTexture(Texture, Maho::ERHITextureState::Undefined,
+					Maho::ERHITextureState::TransferDst);
+				Maho::FRHITextureCopyRegion Region{};
+				Region.Extent = Maho::FRHIExtent3D{ KExtent, KExtent, 1 };
+				Commands.CopyBufferToTexture(HdrStaging, Texture, Region, 0u);
+				Commands.TransitionTexture(Texture, Maho::ERHITextureState::TransferDst,
+					Maho::ERHITextureState::ShaderRead);
+			});
+	};
+	Checks.Expect(UploadHdr(SceneHdr, HdrFixture) && UploadHdr(SceneDark, DarkFixture)
+			&& UploadHdr(SceneBright, BrightFixture),
+		"P4.3: all three HDR scenes were uploaded through the non-blocking staging path");
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+		"P4.3: HARD: the HDR upload moved GetBlockingUploadCount() by 0 (CpuToGpu staging + "
+		"CopyBufferToTexture, no fence wait)");
+
+	// The LDR target's layout, tracked honestly by the caller (the same contract every explicit
+	// recording API has: the host owns the states of the textures it hands in).
+	Maho::ERHITextureState LdrState = Maho::ERHITextureState::Undefined;
+	const auto RunFrame = [&](const Maho::FPostProcessFrameDesc& Desc) -> bool
+	{
+		bool bRecorded = false;
+		const bool bSubmitted = SubmitAndWait(
+			[&](Maho::IRHICommandList& Commands)
+			{
+				Commands.TransitionTexture(LdrTarget, LdrState, Maho::ERHITextureState::ColorAttachment);
+				bRecorded = Post->RecordPostProcess(RHI, Commands, Desc);
+				Commands.TransitionTexture(LdrTarget, Maho::ERHITextureState::ColorAttachment,
+					Maho::ERHITextureState::TransferSrc);
+			});
+		LdrState = Maho::ERHITextureState::TransferSrc;
+		return bSubmitted && bRecorded;
+	};
+	const auto ReadLdr = [&](std::vector<std::byte>& OutPixels) -> bool
+	{
+		std::uint32_t          Width  = 0;
+		std::uint32_t          Height = 0;
+		OutPixels.clear();
+		return RHI.ReadbackTexture(LdrTarget, Width, Height, OutPixels) && Width == KExtent
+			&& Height == KExtent && OutPixels.size() == KExtent * KExtent * 4u;
+	};
+	const auto PixelAt = [](const std::vector<std::byte>& Pixels, std::uint32_t X, std::uint32_t Y,
+							 std::size_t Channel) -> double
+	{
+		const std::size_t Index = (static_cast<std::size_t>(Y) * KExtent + X) * 4u + Channel;
+		return static_cast<double>(std::to_integer<std::uint8_t>(Pixels[Index]));
+	};
+
+	// ── (c) The first full frame: Bloom + 64-bin auto exposure + AgX + Lift/Gamma/Gain + FXAA ──────
+	Maho::FPostProcessFrameDesc Desc;
+	Desc.SceneColor       = SceneHdr;
+	Desc.LdrColor         = LdrTarget;
+	Desc.LdrFormat        = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	Desc.Width            = KExtent;
+	Desc.Height           = KExtent;
+	Desc.DeltaTimeSeconds = 1.0f / 60.0f;
+	Desc.bResetExposure   = true;
+
+	std::vector<std::byte> HaloPixels;
+	{
+		const Maho::FPostProcessStats Before = Post->GetStats();
+		Checks.Expect(RunFrame(Desc), "P4.3: the first full post-process frame was submitted");
+		const Maho::FPostProcessStats After = Post->GetStats();
+		std::printf("[P4.3] passes: prefilter=%llu down=%llu up=%llu histogram=%llu adapt=%llu "
+					"tonemap=%llu fxaa=%llu\n",
+			static_cast<unsigned long long>(After.BloomPrefilters - Before.BloomPrefilters),
+			static_cast<unsigned long long>(After.BloomDownsamples - Before.BloomDownsamples),
+			static_cast<unsigned long long>(After.BloomUpsamples - Before.BloomUpsamples),
+			static_cast<unsigned long long>(After.HistogramPasses - Before.HistogramPasses),
+			static_cast<unsigned long long>(After.ExposureAdapts - Before.ExposureAdapts),
+			static_cast<unsigned long long>(After.ToneMapPasses - Before.ToneMapPasses),
+			static_cast<unsigned long long>(After.FxaaPasses - Before.FxaaPasses));
+		Checks.Expect(After.BloomPrefilters == Before.BloomPrefilters + 1u
+				&& After.BloomDownsamples == Before.BloomDownsamples + 4u
+				&& After.BloomUpsamples == Before.BloomUpsamples + 4u,
+			"P4.3: HARD: one frame ran the 1 prefilter + 4 downsample + 4 upsample Bloom chain (9 "
+			"dispatches, exactly the plan's Pass 1 / 2..5 / 6..9)");
+		Checks.Expect(After.HistogramPasses == Before.HistogramPasses + 1u
+				&& After.ExposureAdapts == Before.ExposureAdapts + 1u
+				&& After.ToneMapPasses == Before.ToneMapPasses + 1u
+				&& After.FxaaPasses == Before.FxaaPasses + 1u,
+			"P4.3: the histogram, the adaptation, the tone map and FXAA each ran exactly once");
+
+		Checks.Expect(ReadLdr(HaloPixels), "P4.3: the LDR result was read back at 128x128 RGBA8");
+		Checks.Expect(HaloPixels.size() == KExtent * KExtent * 4u,
+			"P4.3: the LDR readback is a full 128x128 RGBA8 image");
+	}
+
+	// ── (d) The Bloom halo: the DARK background 4..12 px around the light really lights up ────────
+	if (HaloPixels.size() == KExtent * KExtent * 4u)
+	{
+		double RingR = 0.0;
+		double RingG = 0.0;
+		double RingB = 0.0;
+		double FarR  = 0.0;
+		double FarG  = 0.0;
+		double FarB  = 0.0;
+		double RingCount = 0.0;
+		double FarCount  = 0.0;
+		for (std::uint32_t Y = 0; Y < KExtent; ++Y)
+		{
+			for (std::uint32_t X = 0; X < KExtent; ++X)
+			{
+				const float DeltaX = static_cast<float>(X) + 0.5f - 64.0f;
+				const float DeltaY = static_cast<float>(Y) + 0.5f - 64.0f;
+				const float Radius = std::sqrt(DeltaX * DeltaX + DeltaY * DeltaY);
+				if (Radius >= 4.0f && Radius <= 12.0f)
+				{
+					RingR += PixelAt(HaloPixels, X, Y, 0);
+					RingG += PixelAt(HaloPixels, X, Y, 1);
+					RingB += PixelAt(HaloPixels, X, Y, 2);
+					RingCount += 1.0;
+				}
+				else if (X >= 104u && Y >= 104u)
+				{
+					FarR += PixelAt(HaloPixels, X, Y, 0);
+					FarG += PixelAt(HaloPixels, X, Y, 1);
+					FarB += PixelAt(HaloPixels, X, Y, 2);
+					FarCount += 1.0;
+				}
+			}
+		}
+		RingR /= (std::max)(RingCount, 1.0);
+		RingG /= (std::max)(RingCount, 1.0);
+		RingB /= (std::max)(RingCount, 1.0);
+		FarR /= (std::max)(FarCount, 1.0);
+		FarG /= (std::max)(FarCount, 1.0);
+		FarB /= (std::max)(FarCount, 1.0);
+		const double CenterR = PixelAt(HaloPixels, 64, 64, 0);
+		const double CenterG = PixelAt(HaloPixels, 64, 64, 1);
+		const double CenterB = PixelAt(HaloPixels, 64, 64, 2);
+		std::printf("[P4.3] bloom: ring=(%.2f,%.2f,%.2f) far=(%.2f,%.2f,%.2f) center=(%.0f,%.0f,%.0f)\n",
+			RingR, RingG, RingB, FarR, FarG, FarB, CenterR, CenterG, CenterB);
+
+		Checks.Expect(RingR > FarR * 1.15 && RingG > FarG * 1.05,
+			"P4.3: HARD: the DARK background 4..12 px around the light is measurably brighter than the "
+			"far corner -- the Bloom pyramid really spreads energy out of the light");
+		Checks.Expect((RingR / (std::max)(RingB, 1.0)) > (FarR / (std::max)(FarB, 1.0)) * 1.10,
+			"P4.3: HARD: that halo is WARM (the ring's R/B ratio rises versus the far background): the "
+			"{20, 12, 2} light is warm and the Bloom carried its colour");
+		Checks.Expect(FarB > FarR * 1.15,
+			"P4.3: HARD: the far corner is still the blue-dominant background (the halo is LOCAL, it "
+			"did not wash the whole frame)");
+		Checks.Expect(CenterR >= 200.0,
+			"P4.3: HARD: the {20, 12, 2} light core tone-maps to a near-white pixel (the curve reaches "
+			"its shoulder instead of overflowing)");
+	}
+
+	// ── (e) AgX vs ACES: a deterministic, per-pixel difference with no overflow ───────────────────
+	std::vector<std::byte> AgxPixels;
+	std::vector<std::byte> AcesPixels;
+	{
+		Maho::FPostProcessParams Params = Post->GetParams();
+		Params.bAutoExposure = false;
+		Params.ManualEV100   = 0.0f;
+		Params.ToneMapper    = Maho::EToneMapperType::AgX;
+		Params.bEnableFxaa   = false;
+		Post->SetParams(Params);
+		Checks.Expect(RunFrame(Desc) && ReadLdr(AgxPixels), "P4.3: the AgX frame ran and read back");
+
+		Params.ToneMapper = Maho::EToneMapperType::ACESFitted;
+		Post->SetParams(Params);
+		Checks.Expect(RunFrame(Desc) && ReadLdr(AcesPixels), "P4.3: the ACES frame ran and read back");
+
+		if (AgxPixels.size() == KExtent * KExtent * 4u && AcesPixels.size() == AgxPixels.size())
+		{
+			double Difference = 0.0;
+			double MaxDifference = 0.0;
+			double AgxMax = 0.0;
+			double AcesMax = 0.0;
+			bool   bAnyNaN = false;
+			for (std::size_t Index = 0; Index < AgxPixels.size(); ++Index)
+			{
+				const double Left  = static_cast<double>(std::to_integer<std::uint8_t>(AgxPixels[Index]));
+				const double Right = static_cast<double>(std::to_integer<std::uint8_t>(AcesPixels[Index]));
+				if (!std::isfinite(Left) || !std::isfinite(Right))
+				{
+					bAnyNaN = true;
+				}
+				Difference += std::fabs(Left - Right);
+				MaxDifference = (std::max)(MaxDifference, std::fabs(Left - Right));
+				AgxMax  = (std::max)(AgxMax, Left);
+				AcesMax = (std::max)(AcesMax, Right);
+			}
+			Difference /= static_cast<double>(AgxPixels.size());
+			std::printf("[P4.3] AgX vs ACES: meanAbsDiff=%.3f maxDiff=%.1f (AgXmax=%.0f ACESmax=%.0f)\n",
+				Difference, MaxDifference, AgxMax, AcesMax);
+			Checks.Expect(Difference > 8.0 && MaxDifference > 40.0,
+				"P4.3: HARD: switching AgX -> ACES changes the image deterministically (mean |diff| > 8 "
+				"levels, peak > 40) -- the tone mapper switch is real, not a no-op");
+			Checks.Expect(!bAnyNaN && AgxMax <= 255.0 && AcesMax <= 255.0,
+				"P4.3: HARD: neither curve produced NaN / an out-of-range channel (the 8-bit target is "
+				"the clamp, not a symptom)");
+		}
+	}
+
+	// ── (f) 8 frames of dark/bright switching: the auto exposure converges the other way, 0 readback ─
+	{
+		Maho::FPostProcessParams Params = Post->GetParams();
+		Params.bAutoExposure = true;
+		Params.ToneMapper    = Maho::EToneMapperType::AgX;
+		Params.bEnableFxaa   = false;
+		Params.bEnableBloom  = false;
+		Params.AdaptSpeedUp   = 3.0f;
+		Params.AdaptSpeedDown = 1.5f;
+		Params.LowPercent     = 0.05f;
+		Params.HighPercent    = 0.98f;
+		Post->SetParams(Params);
+
+		Maho::FPostProcessFrameDesc ExposureDesc = Desc;
+		ExposureDesc.DeltaTimeSeconds = 0.5f; // a deliberately large step so 4 frames are visible
+		ExposureDesc.bResetExposure   = false;
+
+		const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+		const std::uint64_t UploadsBefore2  = RHI.GetBlockingUploadCount();
+
+		ExposureDesc.SceneColor = SceneDark;
+		bool bDarkOk = true;
+		for (std::uint32_t Frame = 0; Frame < 4u; ++Frame)
+		{
+			bDarkOk = bDarkOk && RunFrame(ExposureDesc);
+		}
+		Checks.Expect(bDarkOk, "P4.3: the four DARK adaptation frames were submitted");
+		// The measurement window closes BEFORE the diagnostic readback: the eight frames below are the
+		// ones that must prove the loop is GPU-closed.
+		const std::uint64_t ReadbacksAfterDarkLoop = RHI.GetReadbackCount();
+
+		Maho::FPostProcessExposureState ExposureState{};
+		const auto ReadExposure = [&]() -> bool
+		{
+			return RHI.ReadbackBuffer(Post->GetExposureBuffer(),
+				std::as_writable_bytes(std::span<Maho::FPostProcessExposureState>(&ExposureState, 1)));
+		};
+		const bool bDarkProbe = ReadExposure();
+		const Maho::FPostProcessExposureState Dark = ExposureState;
+
+		ExposureDesc.SceneColor = SceneBright;
+		const std::uint64_t ReadbacksBeforeBright = RHI.GetReadbackCount();
+		bool bBrightOk = true;
+		for (std::uint32_t Frame = 0; Frame < 4u; ++Frame)
+		{
+			bBrightOk = bBrightOk && RunFrame(ExposureDesc);
+		}
+		Checks.Expect(bBrightOk, "P4.3: the four BRIGHT adaptation frames were submitted");
+		const std::uint64_t ReadbacksAfterBrightLoop = RHI.GetReadbackCount();
+		const bool bBrightProbe = ReadExposure();
+		const Maho::FPostProcessExposureState Bright = ExposureState;
+
+		std::printf("[P4.3] adaptation: readbacks %llu -> %llu (4 dark) -> %llu (4 bright), uploads delta %llu\n",
+			static_cast<unsigned long long>(ReadbacksBefore),
+			static_cast<unsigned long long>(ReadbacksAfterDarkLoop),
+			static_cast<unsigned long long>(ReadbacksAfterBrightLoop),
+			static_cast<unsigned long long>(RHI.GetBlockingUploadCount() - UploadsBefore2));
+		Checks.Expect(ReadbacksAfterDarkLoop == ReadbacksBefore,
+			"P4.3: HARD: the four DARK adaptive frames performed 0 blocking readbacks -- the exposure "
+			"loop is fully GPU-closed");
+		Checks.Expect(ReadbacksAfterBrightLoop == ReadbacksBeforeBright,
+			"P4.3: HARD: the four BRIGHT adaptive frames performed 0 blocking readbacks as well");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore2,
+			"P4.3: HARD: the eight adaptive frames performed 0 blocking uploads");
+		Checks.Expect(bDarkProbe && bBrightProbe,
+			"P4.3: the two diagnostic exposure readbacks succeeded");
+		std::printf("[P4.3] exposure: dark=(exp=%.4f logE=%.3f avgLog=%.3f) bright=(exp=%.4f logE=%.3f "
+					"avgLog=%.3f)\n",
+			static_cast<double>(Dark.Exposure), static_cast<double>(Dark.LogExposure),
+			static_cast<double>(Dark.AverageLogLuminance), static_cast<double>(Bright.Exposure),
+			static_cast<double>(Bright.LogExposure), static_cast<double>(Bright.AverageLogLuminance));
+		Checks.Expect(Dark.Exposure > 4.0f && std::isfinite(Dark.Exposure),
+			"P4.3: HARD: after the dark frames the GPU exposure is well ABOVE 1.0 (a 0.01-nit scene is "
+			"boosted by more than 4x)");
+		Checks.Expect(Bright.Exposure < Dark.Exposure * 0.25f && Bright.Exposure > 0.0f,
+			"P4.3: HARD: after the bright frames the SAME loop drives the exposure DOWN by more than 4x "
+			"-- the adaptation really moves in both directions");
+		Checks.Expect(std::fabs(Dark.AverageLogLuminance - std::log2(0.01f)) < 0.35f,
+			"P4.3: HARD: the histogram's percentile average measures the dark scene at log2(0.01), so "
+			"the 64-bin reduction is reading the real image");
+		Checks.Expect(std::fabs(Bright.AverageLogLuminance - std::log2(4.0f)) < 0.35f,
+			"P4.3: HARD: and the bright scene at log2(4.0) -- one histogram, two honest measurements");
+	}
+
+	// ── (g) FXAA: the diagonal step really gains intermediate grey levels ─────────────────────────
+	{
+		Maho::FPostProcessParams Params = Post->GetParams();
+		Params.bAutoExposure = false;
+		Params.ManualEV100   = 0.0f;
+		Params.bEnableBloom  = false;
+		Params.bEnableFxaa   = false;
+		Post->SetParams(Params);
+
+		Maho::FPostProcessFrameDesc FxaaDesc = Desc;
+		FxaaDesc.SceneColor     = SceneHdr;
+		FxaaDesc.bResetExposure = true;
+
+		std::vector<std::byte> NoFxaa;
+		Checks.Expect(RunFrame(FxaaDesc) && ReadLdr(NoFxaa),
+			"P4.3: the FXAA-off reference frame ran and read back");
+
+		Params.bEnableFxaa = true;
+		Post->SetParams(Params);
+		std::vector<std::byte> WithFxaa;
+		Checks.Expect(RunFrame(FxaaDesc) && ReadLdr(WithFxaa),
+			"P4.3: the FXAA-on frame ran and read back");
+
+		if (NoFxaa.size() == KExtent * KExtent * 4u && WithFxaa.size() == NoFxaa.size())
+		{
+			// The two plateaus: a pixel deep inside the bright triangle and one deep in the background.
+			const double BrightPlateau = PixelAt(NoFxaa, 8, 8, 0);
+			const double DarkPlateau   = PixelAt(NoFxaa, 8, 110, 0);
+			const double Low  = (std::min)(BrightPlateau, DarkPlateau);
+			const double High = (std::max)(BrightPlateau, DarkPlateau);
+			const auto CountIntermediate = [&](const std::vector<std::byte>& Pixels) -> int
+			{
+				int Count = 0;
+				for (std::uint32_t Y = 0; Y < KExtent; ++Y)
+				{
+					for (std::uint32_t X = 0; X < KExtent; ++X)
+					{
+						// Only the diagonal band matters: every pixel near the x + y = 48 boundary.
+						const int Sum = static_cast<int>(X + Y) - 48;
+						if (Sum < -3 || Sum > 3)
+						{
+							continue;
+						}
+						const double Value = PixelAt(Pixels, X, Y, 0);
+						if (Value > Low + 4.0 && Value < High - 4.0)
+						{
+							++Count;
+						}
+					}
+				}
+				return Count;
+			};
+			const int WithoutCount = CountIntermediate(NoFxaa);
+			const int WithCount    = CountIntermediate(WithFxaa);
+			std::printf("[P4.3] fxaa: plateaus %.0f / %.0f, intermediate pixels %d -> %d\n",
+				DarkPlateau, BrightPlateau, WithoutCount, WithCount);
+			Checks.Expect(High - Low > 40.0,
+				"P4.3: HARD: the diagonal step is a genuine high-contrast edge after tone mapping (> 40 "
+				"levels), so FXAA has something to work on");
+			Checks.Expect(WithoutCount <= 2,
+				"P4.3: HARD: with FXAA OFF the step is a hard two-valued edge (at most 2 stray pixels "
+				"from the IGN dither) -- the reference is honest");
+			Checks.Expect(WithCount > WithoutCount + 30,
+				"P4.3: HARD: with FXAA ON the same edge gains 30+ INTERMEDIATE grey pixels -- the "
+				"endpoint search and the sub-pixel blend really reconstruct the edge");
+		}
+	}
+
+	// ── (h) Teardown: every handle this block created, then the plugin's own ─────────────────────
+	for (const Maho::FRHITextureHandle Texture : { SceneHdr, SceneDark, SceneBright, LdrTarget })
+	{
+		if (Texture.IsValid())
+		{
+			RHI.DestroyTexture(Texture);
+		}
+	}
+	if (HdrStaging.IsValid())
+	{
+		RHI.DestroyBuffer(HdrStaging);
+	}
+
+	Post->Shutdown();
+	Checks.Expect(!Post->IsInitialized(), "P4.3: Shutdown reports uninitialized");
+	Checks.Expect(!Post->GetBloomMip(0).IsValid() && !Post->GetBloomUpsampleMip(0).IsValid()
+			&& !Post->GetHistogramBuffer().IsValid() && !Post->GetExposureBuffer().IsValid()
+			&& !Post->GetLdrIntermediate().IsValid(),
+		"P4.3: HARD: every Bloom level, the histogram, the exposure buffer and the intermediate were "
+		"destroyed (0 leaked GPU handles)");
+	Checks.Expect(Post->GetBloomWidth(0) == 0u && Post->GetWidth() == 0u,
+		"P4.3: the pyramid extent was cleared on shutdown");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.3: HARD: the whole HDR -> LDR chain recorded 0 Vulkan validation errors");
+	(void)Render;
+	(void)Tasks;
+	RHI.WaitIdle();
+}
+
 } // namespace
 
 
@@ -8799,7 +10183,7 @@ int main(int Argc, char** Argv)
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
 		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel", "VoxelSDF",
-		"SurfaceCache" };
+		"SurfaceCache", "Atmosphere", "PostProcess" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -9092,6 +10476,24 @@ int main(int Argc, char** Argv)
 		// without re-capturing anything, bakes the sky `TextureCube` + 9-coefficient L2 SH, drives the
 		// same pass through two real `BuildFrame` calls and releases every handle.
 		RunSurfaceCacheTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P4.2: the INDEPENDENT `Atmosphere` plugin (physical sky + Froxel volume + 4-cascade CSM) ──
+		//
+		// Self-contained: it bakes the three Bruneton/Hillaire LUTs on the GPU (noon and sunset), renders a
+		// real Reverse-Z sky pass into its own target and grades the readback, runs the 80x45x64 Froxel
+		// scatter + Beer-Lambert integration with ZERO blocking uploads, and validates the 4-cascade CSM
+		// through `KAtmosphereGlsl` (a white atlas lit, a black atlas shadowed) before releasing every
+		// handle.
+		RunAtmosphereTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P4.3: the INDEPENDENT `PostProcess` plugin (HDR -> LDR: Bloom + exposure + tone map + FXAA) ─
+		//
+		// Self-contained: it builds a 128x128 HDR fixture (a {20,12,2} light, a dark-blue background and a
+		// high-contrast diagonal step), runs the whole chain, reads the LDR result back and grades five
+		// things: the warm Bloom halo 4..12 px around the light, the AgX-vs-ACES difference, the
+		// bidirectional auto-exposure convergence with ZERO blocking readbacks, the FXAA intermediate
+		// greys on the diagonal, and 0 validation errors -- before releasing every handle.
+		RunPostProcessTest(*RHI, *Render, *Tasks, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{

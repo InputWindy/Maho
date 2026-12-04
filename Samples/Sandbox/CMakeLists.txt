@@ -75,10 +75,24 @@ maho_group_sources(MahoSandbox)
 # Render, no Asset) and drives the six-face card projector, the static G-Buffer rasterizer, the 2D
 # binary-buddy atlas (mixed 16/32/64/128, coalescing, LRU) and the octahedral probe codec with its
 # mirrored 1-texel guard -- through `Maho::GetSurfaceCache()`, so `SurfaceCache.lib` is never linked.
+#
+# `Atmosphere` (M1-A) is the same kind of build-order-only entry: `TestAtmospherePlugin` installs the
+# physical-atmosphere plugin ALONE and grades the CPU reference half -- the 32-step Rayleigh + Mie +
+# ozone transmittance, the ozone green notch, the Henyey-Greenstein normalisation, the analytic height
+# fog's `dy == 0` limit, the exponential Froxel slice ladder and the 4-cascade texel-snapped PSSM (splits
+# monotone, planes inward, a sub-texel camera nudge moving the shadow uv by WHOLE texels) -- through
+# `Maho::GetAtmosphere()`, so `Atmosphere.lib` is never linked.
+#
+# `PostProcess` (M1-B) is the same kind of entry: `TestPostProcessPlugin` installs the HDR post-process
+# plugin ALONE and grades the CPU reference half -- AgX / ACES strictly monotone over the HDR range and
+# inside [0, 1), AgX smoothly desaturating a {50, 0, 0} pure colour, the Bloom soft knee continuous at
+# both boundaries, the 64-bin log histogram's percentile reduction ignoring 10,000-nit outliers, the
+# manual EV100 lock and the luminance-preserving white balance -- through `Maho::GetPostProcess()`, so
+# `PostProcess.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
 	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel VoxelSDF
-	SurfaceCache)
+	SurfaceCache Atmosphere PostProcess)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -113,6 +127,8 @@ target_link_libraries(MahoSandbox PRIVATE
 	SpatialAccel.Interfaces
 	VoxelSDF.Interfaces
 	SurfaceCache.Interfaces
+	Atmosphere.Interfaces
+	PostProcess.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

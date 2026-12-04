@@ -28,6 +28,12 @@
 // Batch 2 / 2B: the INDEPENDENT surface-cache plugin (mesh cards + buddy atlas + octahedral probes).
 // Same contract: header-only include path, resolved through `Maho::GetSurfaceCache()`.
 #include <SurfaceCache/ISurfaceCache.h>
+// M1-A: the INDEPENDENT physical-atmosphere plugin. Header-only include path -- `Atmosphere.dll` is
+// installed by the anonymous module manager and resolved through `Maho::GetAtmosphere()`, never linked.
+#include <Atmosphere/IAtmosphere.h>
+// M1-B: the INDEPENDENT HDR post-processing plugin (Bloom + histogram auto exposure + tone maps +
+// grading + FXAA). Same contract: header-only include path, resolved through `Maho::GetPostProcess()`.
+#include <PostProcess/IPostProcess.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -13313,6 +13319,802 @@ void TestSurfaceCachePlugin()
 		"SurfaceCache: UninstallAll unloaded SurfaceCache.dll and withdrew the ISurfaceCacheService");
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M1-A: the INDEPENDENT `Atmosphere` plugin (physical sky + analytic fog + Froxel volume + CSM)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief `M * vec4(Point, 1)` for the CSM assertions (the sandbox owns no matrix helpers of its own).
+[[nodiscard]] Maho::FVec4 ProjectAtmospherePoint(const Maho::FMat4& Matrix, Maho::FVec3 Point)
+{
+	return Maho::FVec4{
+		Matrix.At(0, 0) * Point.X + Matrix.At(1, 0) * Point.Y + Matrix.At(2, 0) * Point.Z
+			+ Matrix.At(3, 0),
+		Matrix.At(0, 1) * Point.X + Matrix.At(1, 1) * Point.Y + Matrix.At(2, 1) * Point.Z
+			+ Matrix.At(3, 1),
+		Matrix.At(0, 2) * Point.X + Matrix.At(1, 2) * Point.Y + Matrix.At(2, 2) * Point.Z
+			+ Matrix.At(3, 2),
+		Matrix.At(0, 3) * Point.X + Matrix.At(1, 3) * Point.Y + Matrix.At(2, 3) * Point.Z
+			+ Matrix.At(3, 3) };
+}
+
+/// @brief The shadow-map uv (and depth) of a world point through one cascade.
+[[nodiscard]] Maho::FVec3 ProjectAtmosphereShadowUv(const Maho::FMat4& LightViewProj, Maho::FVec3 Point)
+{
+	const Maho::FVec4 Clip = ProjectAtmospherePoint(LightViewProj, Point);
+	if (std::fabs(Clip.W) < 1.0e-6f)
+	{
+		return Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+	}
+	const float InvW = 1.0f / Clip.W;
+	return Maho::FVec3{ Clip.X * InvW * 0.5f + 0.5f, Clip.Y * InvW * 0.5f + 0.5f, Clip.Z * InvW };
+}
+
+void TestAtmospherePlugin()
+{
+	// The ABI every consumer's uniform block mirrors is a hard contract: a wrong size would silently read
+	// the wrong field in every shader that includes `KAtmosphereGlsl`.
+	static_assert(sizeof(Maho::FAtmosphereGpuFrame) == 608,
+		"the atmosphere frame block is mat4 + 13 vec4 + 4 vec4 + 4 mat4 + 2 vec4 = 608 bytes");
+	static_assert(sizeof(Maho::FAtmosphereLutUniforms) == 112, "the LUT block is seven vec4 rows");
+	static_assert(sizeof(Maho::FCsmCascadeData) == 176,
+		"a cascade is mat4 + six vec4 planes + one vec4 split row");
+	static_assert(Maho::KAtmosphereMultiScatteringDirections == 64u,
+		"the multi-scattering LUT integrates 64 Fibonacci directions per texel");
+	static_assert(Maho::KAtmosphereFroxelWidth == 80u && Maho::KAtmosphereFroxelHeight == 45u
+			&& Maho::KAtmosphereFroxelDepth == 64u,
+		"the plan's Froxel grid is 80x45x64");
+	static_assert(Maho::KAtmosphereTransmittanceWidth == 256u
+			&& Maho::KAtmosphereMultiScatteringWidth == 32u && Maho::KAtmosphereSkyViewWidth == 192u,
+		"the plan's LUT extents");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetAtmosphere() == nullptr,
+		"Atmosphere: no IAtmosphereService exists before Atmosphere.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "Atmosphere" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("Atmosphere"),
+		"Atmosphere: InstallBatch installed Atmosphere.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr,
+		"Atmosphere: zero window / GPU / render / asset dependency (a cook process can grade the sky)");
+
+	Maho::IAtmosphereService* Atmo = Maho::GetAtmosphere();
+	Expect(Atmo != nullptr,
+		"Atmosphere: GetAtmosphere() resolved across the DLL boundary without RTTI");
+	if (Atmo == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) PHYSICAL TRANSMITTANCE: Rayleigh 1/lambda^4 + Mie + OZONE, integrated in 32 exact steps
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	const Maho::FAtmosphereParams Params{};
+	const Maho::FVec3 Zenith  = Atmo->ComputeTransmittanceCpu(Params, Params.CameraAltitudeKm, 1.0f);
+	const Maho::FVec3 Horizon = Atmo->ComputeTransmittanceCpu(Params, Params.CameraAltitudeKm, 0.02f);
+	std::printf("[Atmosphere] T(zenith)=(%.5f,%.5f,%.5f) T(horizon)=(%.3e,%.3e,%.3e)\n",
+		static_cast<double>(Zenith.X), static_cast<double>(Zenith.Y), static_cast<double>(Zenith.Z),
+		static_cast<double>(Horizon.X), static_cast<double>(Horizon.Y),
+		static_cast<double>(Horizon.Z));
+
+	const bool bZenithFinite = std::isfinite(Zenith.X) && std::isfinite(Zenith.Y) && std::isfinite(Zenith.Z);
+	Expect(bZenithFinite && Zenith.X > 0.0f && Zenith.X <= 1.0f && Zenith.Y > 0.0f && Zenith.Y <= 1.0f
+			&& Zenith.Z > 0.0f && Zenith.Z <= 1.0f,
+		"Atmosphere: HARD: the zenith transmittance is a real transmittance (finite, inside (0, 1])");
+	Expect(Zenith.X > Zenith.Y && Zenith.Y > Zenith.Z,
+		"Atmosphere: HARD: red survives better than green, and green better than blue -- the Rayleigh "
+		"1/lambda^4 cross-section really is in the integral (a grey extinction would return r == g == b)");
+	Expect(Zenith.X > 0.90f && Zenith.X < 1.0f && Zenith.Z > 0.70f && Zenith.Z < 0.85f,
+		"Atmosphere: HARD: the zenith optical depth matches the analytic 8 km Rayleigh column "
+		"(T_red ~ 0.94, T_blue ~ 0.76, not an arbitrary curve)");
+	Expect(Horizon.X < Zenith.X && Horizon.Y < Zenith.Y && Horizon.Z < Zenith.Z,
+		"Atmosphere: HARD: the horizon path attenuates MORE than the zenith path in every channel");
+	Expect(Horizon.X < 0.30f && Horizon.Z < 1.0e-2f,
+		"Atmosphere: HARD: a 0.02 cos-zenith ray crosses ~1000 km of air, so blue is annihilated "
+		"(T_blue < 1e-2) while red still passes -- the physical reason a sunset is red");
+
+	// Ozone: the Chappuis band eats the GREEN (550-600 nm) far harder than red or blue.
+	{
+		Maho::FAtmosphereParams NoOzone = Params;
+		NoOzone.OzoneAbsorption = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		const Maho::FVec3 WithOzone = Zenith;
+		const Maho::FVec3 WithoutOzone = Atmo->ComputeTransmittanceCpu(NoOzone, Params.CameraAltitudeKm, 1.0f);
+		const float GreenGain = (WithoutOzone.Y / WithOzone.Y) - 1.0f;
+		const float RedGain   = (WithoutOzone.X / WithOzone.X) - 1.0f;
+		const float BlueGain  = (WithoutOzone.Z / WithOzone.Z) - 1.0f;
+		std::printf("[Atmosphere] ozone gains: r=%.4f g=%.4f b=%.4f\n", static_cast<double>(RedGain),
+			static_cast<double>(GreenGain), static_cast<double>(BlueGain));
+		Expect(WithoutOzone.Y > WithOzone.Y && WithoutOzone.X > WithOzone.X,
+			"Atmosphere: HARD: removing the ozone layer raises the transmittance (it really absorbs)");
+		Expect(GreenGain > RedGain * 1.5f && GreenGain > BlueGain * 5.0f,
+			"Atmosphere: HARD: the ozone notch is GREEN-dominant (the 550-600 nm Chappuis band), which is "
+			"what makes a physically-lit twilight zenith teal instead of a flat orange");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) HENYEY-GREENSTEIN: the phase function is NORMALIZED (integral over the sphere == 1)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const std::array<float, 3> Anisotropies{ 0.0f, 0.8f, -0.5f };
+		constexpr float            KPi          = 3.14159265358979f;
+		double                     WorstError = 0.0;
+		for (const float G : Anisotropies)
+		{
+			// Integral over the sphere: integral(2*pi*p(mu) dmu) for mu in [-1, 1] (midpoint rule).
+			constexpr int KSamples = 20000;
+			double        Accumulator = 0.0;
+			for (int Index = 0; Index < KSamples; ++Index)
+			{
+				const float Mu = -1.0f + (static_cast<float>(Index) + 0.5f) * (2.0f / KSamples);
+				Accumulator += static_cast<double>(2.0f * KPi * Atmo->EvaluateHenyeyGreensteinCpu(Mu, G))
+					* (2.0 / KSamples);
+			}
+			WorstError = (std::max)(WorstError, std::fabs(Accumulator - 1.0));
+			std::printf("[Atmosphere] HG integral g=%.2f -> %.8f\n", static_cast<double>(G), Accumulator);
+		}
+		Expect(WorstError < 1.0e-3,
+			"Atmosphere: HARD: the Henyey-Greenstein phase integrates to 1 over the sphere for g = 0, 0.8 "
+			"and -0.5 (a real distribution, not an arbitrary glow curve)");
+		Expect(Atmo->EvaluateHenyeyGreensteinCpu(1.0f, 0.8f) > Atmo->EvaluateHenyeyGreensteinCpu(-1.0f, 0.8f) * 50.0f,
+			"Atmosphere: HARD: g = 0.8 is a strong FORWARD lobe (that is the Mie aerosol glow)");
+		Expect(Atmo->EvaluateHenyeyGreensteinCpu(0.0f, 0.0f) > 0.0f
+				&& std::isfinite(Atmo->EvaluateHenyeyGreensteinCpu(0.0f, 0.999f)),
+			"Atmosphere: the isotropic and the near-singular lobes are both finite and positive");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) ANALYTIC HEIGHT FOG: the exact closed form, and the `|k*dy| -> 0` limit with NO NaN
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		Maho::FHeightFogParams Fog;
+		Fog.BaseDensity = 0.02f;
+		Fog.HeightFalloff = 0.08f;
+		Fog.ReferenceHeight = 0.0f;
+		Fog.StartDistance = 0.0f;
+		Fog.MaxOpacity = 1.0f;
+
+		const Maho::FVec3 Eye{ 0.0f, 10.0f, 0.0f };
+		// (a) A HORIZONTAL ray: dy == 0 is exactly the branch a naive formula turns into 0/0.
+		const Maho::FVec3 Flat{ 100.0f, 10.0f, 0.0f };
+		const Maho::FHeightFogSample FlatSample = Atmo->ComputeHeightFogCpu(Fog, Eye, Flat);
+		const float ExpectedTau = Fog.BaseDensity * std::exp(-Fog.HeightFalloff * Eye.Y) * 100.0f;
+		const float ExpectedT = std::exp(-ExpectedTau);
+		const bool  bFlatFinite = std::isfinite(FlatSample.OpticalDepth)
+			&& std::isfinite(FlatSample.Transmittance.X) && std::isfinite(FlatSample.Inscattering.X);
+		std::printf("[Atmosphere] fog flat: tau=%.6f (expected %.6f) T=%.6f\n",
+			static_cast<double>(FlatSample.OpticalDepth), static_cast<double>(ExpectedTau),
+			static_cast<double>(FlatSample.Transmittance.X));
+		Expect(bFlatFinite,
+			"Atmosphere: HARD: a perfectly HORIZONTAL ray (dy == 0) produces no NaN and no infinity "
+			"(the |k*dy| < 1e-4 Taylor branch is what makes that possible)");
+		Expect(std::fabs(FlatSample.OpticalDepth - ExpectedTau) < 1.0e-4f
+				&& std::fabs(FlatSample.Transmittance.X - ExpectedT) < 1.0e-5f,
+			"Atmosphere: HARD: the horizontal limit equals the analytic rho0 * d * exp(-k*(y0-yref)) "
+			"EXACTLY (the Taylor branch is the limit, not an approximation)");
+
+		// (b) BOTH numerical bands agree with the analytic integral, including the 1e-4 seam.
+		//
+		// The two probes straddle the `|k*dy| == 1e-4` cutoff (one lands on the Taylor limit, the other in
+		// the series band), so the honest claim is not "they are equal" but "each equals its OWN analytic
+		// value": `rho0 * d * (1 - exp(-k*dy)) / (k*dy)`, computed in double on the test side.
+		const float BelowDy = 0.9e-4f / Fog.HeightFalloff;
+		const float AboveDy = 1.1e-4f / Fog.HeightFalloff;
+		const Maho::FVec3 BelowTarget{ Eye.X + 100.0f, Eye.Y + BelowDy, Eye.Z };
+		const Maho::FVec3 AboveTarget{ Eye.X + 100.0f, Eye.Y + AboveDy, Eye.Z };
+		const Maho::FHeightFogSample Below = Atmo->ComputeHeightFogCpu(Fog, Eye, BelowTarget);
+		const Maho::FHeightFogSample Above = Atmo->ComputeHeightFogCpu(Fog, Eye, AboveTarget);
+		const auto AnalyticTau = [&Fog, &Eye](const Maho::FVec3& Target) -> double
+		{
+			const double DeltaX = static_cast<double>(Target.X) - static_cast<double>(Eye.X);
+			const double DeltaY = static_cast<double>(Target.Y) - static_cast<double>(Eye.Y);
+			const double DeltaZ = static_cast<double>(Target.Z) - static_cast<double>(Eye.Z);
+			const double Distance = std::sqrt(DeltaX * DeltaX + DeltaY * DeltaY + DeltaZ * DeltaZ);
+			const double K = static_cast<double>(Fog.HeightFalloff);
+			const double Rho0 = static_cast<double>(Fog.BaseDensity)
+				* std::exp(-K * (static_cast<double>(Eye.Y) - static_cast<double>(Fog.ReferenceHeight)));
+			const double X = K * DeltaY;
+			const double Factor = (std::fabs(X) < 1.0e-12) ? 1.0 : ((1.0 - std::exp(-X)) / X);
+			return Rho0 * Distance * Factor;
+		};
+		const double BelowExpected = AnalyticTau(BelowTarget);
+		const double AboveExpected = AnalyticTau(AboveTarget);
+		std::printf("[Atmosphere] fog band: below=%.8f (exp %.8f) above=%.8f (exp %.8f) seam=%.2e\n",
+			static_cast<double>(Below.OpticalDepth), BelowExpected,
+			static_cast<double>(Above.OpticalDepth), AboveExpected,
+			static_cast<double>(std::fabs(Below.OpticalDepth - Above.OpticalDepth)));
+		Expect(std::fabs(static_cast<double>(Below.OpticalDepth) - BelowExpected) < 2.0e-6
+				&& std::fabs(static_cast<double>(Above.OpticalDepth) - AboveExpected) < 2.0e-6,
+			"Atmosphere: HARD: both numerical bands match the analytic height-fog integral to 2e-6 "
+			"(the Taylor limit and the series are the SAME function, so no seam is visible)");
+		Expect(std::fabs(Below.OpticalDepth - Above.OpticalDepth) < 2.0e-5f,
+			"Atmosphere: HARD: straddling the k*dy cutoff does not move the optical depth by more than "
+			"0.002% (a camera pitching through the horizontal cannot pop the fog)");
+
+		// (c) A RISING ray attenuates less than a horizontal one on a descending density profile.
+		const Maho::FHeightFogSample Rising = Atmo->ComputeHeightFogCpu(Fog, Eye,
+			Maho::FVec3{ Eye.X + 100.0f, Eye.Y + 50.0f, Eye.Z });
+		Expect(Rising.Transmittance.X > FlatSample.Transmittance.X,
+			"Atmosphere: HARD: climbing out of the fog attenuates less (the density really falls with "
+			"height, which is the whole point of an exponential profile)");
+
+		// (d) StartDistance is a hard bubble: inside it the fog does not exist.
+		Maho::FHeightFogParams Bubble = Fog;
+		Bubble.StartDistance = 50.0f;
+		const Maho::FHeightFogSample Inside = Atmo->ComputeHeightFogCpu(Bubble, Eye,
+			Maho::FVec3{ Eye.X, Eye.Y, Eye.Z + 20.0f });
+		Expect(Inside.Transmittance.X == 1.0f && Inside.OpticalDepth == 0.0f
+				&& Inside.Inscattering.X == 0.0f,
+			"Atmosphere: HARD: inside StartDistance the transmittance is exactly 1 and the in-scatter "
+			"exactly 0 (the player's hands stay clear)");
+
+		// (e) MaxOpacity is a floor on the transmittance, never a negative one.
+		Maho::FHeightFogParams Clamped = Fog;
+		Clamped.MaxOpacity = 0.75f;
+		Clamped.BaseDensity = 50.0f;
+		const Maho::FHeightFogSample Clamp = Atmo->ComputeHeightFogCpu(Clamped, Eye,
+			Maho::FVec3{ Eye.X + 100.0f, Eye.Y, Eye.Z });
+		Expect(std::fabs(Clamp.Transmittance.X - 0.25f) < 1.0e-5f && Clamp.Inscattering.X >= 0.0f,
+			"Atmosphere: HARD: MaxOpacity clamps the transmittance to 1 - MaxOpacity (the fog can be told "
+			"to leave the horizon readable)");
+
+		// (f) A degenerate ray is the identity, not a NaN.
+		const Maho::FHeightFogSample Self = Atmo->ComputeHeightFogCpu(Fog, Eye, Eye);
+		Expect(Self.Transmittance.X == 1.0f && Self.OpticalDepth == 0.0f,
+			"Atmosphere: a zero-length ray returns the identity (no 0/0)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) FROXEL GRID: exponential slices, near-dense, exact endpoints
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		Maho::FFroxelFogConfig Grid;
+		Grid.NearMeters = 0.5f;
+		Grid.FarMeters = 2000.0f;
+		Grid.GridDepth = 64u;
+		const float First = Atmo->ComputeFroxelSliceDistanceCpu(Grid, 0.0f);
+		const float Second = Atmo->ComputeFroxelSliceDistanceCpu(Grid, 1.0f);
+		const float Last = Atmo->ComputeFroxelSliceDistanceCpu(Grid, 64.0f);
+		bool        bMonotone = true;
+		float       Previous = First;
+		for (std::uint32_t Slice = 1; Slice <= Grid.GridDepth; ++Slice)
+		{
+			const float Distance = Atmo->ComputeFroxelSliceDistanceCpu(Grid,
+				static_cast<float>(Slice));
+			bMonotone = bMonotone && (Distance > Previous);
+			Previous = Distance;
+		}
+		const float NearSlab = Second - First;
+		const float FarSlab = Last - Atmo->ComputeFroxelSliceDistanceCpu(Grid, 63.0f);
+		std::printf("[Atmosphere] froxel: first=%.4f second=%.4f last=%.2f nearSlab=%.4f farSlab=%.2f\n",
+			static_cast<double>(First), static_cast<double>(Second), static_cast<double>(Last),
+			static_cast<double>(NearSlab), static_cast<double>(FarSlab));
+		Expect(std::fabs(First - Grid.NearMeters) < 1.0e-4f
+				&& std::fabs(Last - Grid.FarMeters) < 1.0e-2f,
+			"Atmosphere: HARD: the Froxel grid starts exactly at NearMeters and ends exactly at "
+			"FarMeters (z(s) = near * (far/near)^(s/D))");
+		Expect(bMonotone,
+			"Atmosphere: HARD: all 64 slice boundaries are strictly increasing (no inverted slice can "
+			"make the forward integration subtract light)");
+		Expect(NearSlab < 0.1f && FarSlab > 20.0f,
+			"Atmosphere: HARD: the slices are EXPONENTIAL -- the first covers 7 cm, the last covers tens "
+			"of metres, which is what puts the resolution where the eye is");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) 4-CASCADE PSSM: log-linear splits + LIGHT-SPACE TEXEL SNAPPING (anti shadow-swim)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FVec3 Eye{ 0.0f, 5.0f, 0.0f };
+		const Maho::FMat4 CameraView = Maho::FMat4::LookAt(Eye, Maho::FVec3{ 0.0f, 5.0f, -20.0f },
+			Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+		const float    FovY = 1.0471976f; // 60 degrees
+		const float    Aspect = 16.0f / 9.0f;
+		const float    NearZ = 0.1f;
+		const float    FarZ = 1000.0f;
+		const Maho::FVec3 Sun = Maho::FVec3{ 0.35f, 0.85f, 0.15f }.Normalized();
+
+		Maho::FCsmConfig Config;
+		Config.CascadeCount = 4u;
+		Config.ShadowMapResolution = 1024u;
+		Config.SplitLambda = 0.72f;
+		Config.MaxShadowDistance = 400.0f;
+		Config.FadeFraction = 0.1f;
+
+		std::array<Maho::FCsmCascadeData, 4> Cascades{};
+		const bool bComputed = Atmo->ComputeCsmCascades(CameraView, FovY, Aspect, NearZ, FarZ, Sun, Config,
+			std::span<Maho::FCsmCascadeData>(Cascades.data(), Cascades.size()));
+		Expect(bComputed, "Atmosphere: ComputeCsmCascades produced the four cascades");
+
+		bool  bMonotone = Cascades[0].SplitNearFar.X == NearZ;
+		bool  bContiguous = true;
+		bool  bFinite = true;
+		bool  bTexelPositive = true;
+		float PreviousFar = NearZ;
+		for (std::size_t Index = 0; Index < Cascades.size(); ++Index)
+		{
+			const Maho::FVec4& Split = Cascades[Index].SplitNearFar;
+			bMonotone = bMonotone && (Split.Y > Split.X);
+			bContiguous = bContiguous && (std::fabs(Split.X - PreviousFar) < 1.0e-3f);
+			bTexelPositive = bTexelPositive && (Split.Z > 0.0f);
+			PreviousFar = Split.Y;
+			for (int Row = 0; Row < 4; ++Row)
+			{
+				for (int Column = 0; Column < 4; ++Column)
+				{
+					bFinite = bFinite && std::isfinite(Cascades[Index].LightViewProj.At(Column, Row));
+				}
+			}
+			for (const Maho::FVec4& Plane : Cascades[Index].Planes)
+			{
+				bFinite = bFinite && std::isfinite(Plane.X) && std::isfinite(Plane.Y)
+					&& std::isfinite(Plane.Z) && std::isfinite(Plane.W);
+			}
+		}
+		std::printf("[Atmosphere] csm splits: %.2f %.2f %.2f %.2f | texel=%.5f\n",
+			static_cast<double>(Cascades[0].SplitNearFar.Y), static_cast<double>(Cascades[1].SplitNearFar.Y),
+			static_cast<double>(Cascades[2].SplitNearFar.Y), static_cast<double>(Cascades[3].SplitNearFar.Y),
+			static_cast<double>(Cascades[0].SplitNearFar.Z));
+		Expect(bMonotone && bContiguous,
+			"Atmosphere: HARD: the four splits are STRICTLY increasing and CONTIGUOUS "
+			"(SplitFar[i] == SplitNear[i+1] -- no gap a fragment could fall into unshadowed)");
+		Expect(Cascades[0].SplitNearFar.Y < Cascades[3].SplitNearFar.Y * 0.25f,
+			"Atmosphere: HARD: the first cascade is a small fraction of the last (the log-linear blend "
+			"really spends its texels on the near field)");
+		Expect(bFinite && bTexelPositive,
+			"Atmosphere: HARD: every one of the four light matrices and 24 frustum planes is finite, and "
+			"every cascade reports a positive WorldTexelSize");
+
+		// The planes are normalized and FACE INWARD (a point inside the cascade must satisfy all six).
+		for (const Maho::FCsmCascadeData& Cascade : Cascades)
+		{
+			// The cascade's own frustum centre: the midpoint of its near/far planes, dead ahead.
+			const float     Mid = 0.5f * (Cascade.SplitNearFar.X + Cascade.SplitNearFar.Y);
+			const Maho::FVec3 Center = Eye + Maho::FVec3{ 0.0f, 0.0f, -1.0f } * Mid;
+			bool              bInside = true;
+			bool              bNormalized = true;
+			for (const Maho::FVec4& Plane : Cascade.Planes)
+			{
+				const Maho::FVec3 Normal{ Plane.X, Plane.Y, Plane.Z };
+				bNormalized = bNormalized && std::fabs(Normal.Length() - 1.0f) < 1.0e-4f;
+				bInside = bInside && (Normal.Dot(Center) + Plane.W > 0.0f);
+			}
+			Expect(bNormalized,
+				"Atmosphere: HARD: the six frustum planes are unit-normalized (a consumer can use the "
+				"plane distance directly as a signed distance)");
+			Expect(bInside,
+				"Atmosphere: HARD: all six planes face INWARD (the cascade centre is on the positive side "
+				"of every one of them)");
+		}
+
+		// ── Texel snapping: the projected uv must land on the SAME texel grid after a camera nudge ───
+		{
+			const std::uint32_t Resolution = Config.ShadowMapResolution;
+			const float         TexelWorld = Cascades[0].SplitNearFar.Z;
+			const Maho::FVec3   FixedPoint = Eye + Maho::FVec3{ 0.0f, 0.0f, -10.0f };
+			const Maho::FVec3   Right{ CameraView.At(0, 0), CameraView.At(1, 0), CameraView.At(2, 0) };
+
+			const auto UvDeltaInTexels = [&](float ShiftTexels, float& OutMagnitude) -> bool
+			{
+				const Maho::FMat4 MovedView = Maho::FMat4::LookAt(Eye + Right * (ShiftTexels * TexelWorld),
+					Maho::FVec3{ 0.0f, 5.0f, -20.0f } + Right * (ShiftTexels * TexelWorld),
+					Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+				std::array<Maho::FCsmCascadeData, 4> Moved{};
+				if (!Atmo->ComputeCsmCascades(MovedView, FovY, Aspect, NearZ, FarZ, Sun, Config,
+						std::span<Maho::FCsmCascadeData>(Moved.data(), Moved.size())))
+				{
+					return false;
+				}
+				const Maho::FVec3 Before = ProjectAtmosphereShadowUv(Cascades[0].LightViewProj, FixedPoint);
+				const Maho::FVec3 After  = ProjectAtmosphereShadowUv(Moved[0].LightViewProj, FixedPoint);
+				const float DeltaU = (After.X - Before.X) * static_cast<float>(Resolution);
+				const float DeltaV = (After.Y - Before.Y) * static_cast<float>(Resolution);
+				OutMagnitude = std::sqrt(DeltaU * DeltaU + DeltaV * DeltaV);
+				// The claim: BOTH components are whole texels, so the shadow map never slides sub-texel.
+				return std::fabs(DeltaU - std::round(DeltaU)) < 0.02f
+					&& std::fabs(DeltaV - std::round(DeltaV)) < 0.02f;
+			};
+
+			float SmallMagnitude = 0.0f;
+			float LargeMagnitude = 0.0f;
+			const bool bSmallSnapped = UvDeltaInTexels(0.2f, SmallMagnitude);
+			const bool bLargeSnapped = UvDeltaInTexels(3.7f, LargeMagnitude);
+			std::printf("[Atmosphere] csm snap: small=%.4f texels large=%.4f texels\n",
+				static_cast<double>(SmallMagnitude), static_cast<double>(LargeMagnitude));
+			Expect(bSmallSnapped,
+				"Atmosphere: HARD: a 0.2-texel camera nudge moves the shadow uv by a WHOLE number of "
+				"texels (that is the anti-swim guarantee, and a non-snapped fit would produce 0.2)");
+			Expect(SmallMagnitude < 1.5f,
+				"Atmosphere: HARD: a sub-texel nudge does not teleport the shadow (|delta| stays under "
+				"two texels, so the quantisation is not a rounding avalanche)");
+			Expect(bLargeSnapped && LargeMagnitude > 0.99f,
+				"Atmosphere: HARD: a 3.7-texel nudge moves the shadow by an INTEGER number of texels, "
+				"never by 3.7 (a non-snapped PSSM would swim by 3.7 and shimmer)");
+		}
+
+		// A bad request is refused, not silently half-written.
+		std::array<Maho::FCsmCascadeData, 2> TooSmall{};
+		Expect(!Atmo->ComputeCsmCascades(CameraView, FovY, Aspect, NearZ, FarZ, Sun, Config,
+				  std::span<Maho::FCsmCascadeData>(TooSmall.data(), TooSmall.size())),
+			"Atmosphere: a cascade span smaller than CascadeCount is REFUSED");
+		Expect(!Atmo->ComputeCsmCascades(CameraView, 0.0f, Aspect, NearZ, FarZ, Sun, Config,
+				  std::span<Maho::FCsmCascadeData>(Cascades.data(), Cascades.size())),
+			"Atmosphere: a degenerate field of view is REFUSED");
+	}
+
+	// The service reports an honest (empty) GPU half when no device exists.
+	Expect(!Atmo->IsInitialized(), "Atmosphere: with no device the service reports uninitialized");
+	Expect(!Atmo->GetTransmittanceLut().IsValid() && !Atmo->GetFroxelIntegrated().IsValid(),
+		"Atmosphere: no GPU texture handle exists before Initialize (a cook process allocates nothing)");
+
+	Modules.UninstallAll();
+	Expect(Maho::GetAtmosphere() == nullptr && Modules.InstalledCount() == 0,
+		"Atmosphere: UninstallAll unloaded Atmosphere.dll and withdrew the IAtmosphereService");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M1-B: the INDEPENDENT `PostProcess` plugin (Bloom + histogram auto exposure + tone maps + FXAA)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief Rec.709 luminance (the sandbox owns no colour helpers of its own).
+[[nodiscard]] float LuminanceOf(const Maho::FVec3& Color)
+{
+	return 0.2126f * Color.X + 0.7152f * Color.Y + 0.0722f * Color.Z;
+}
+
+void TestPostProcessPlugin()
+{
+	// The ABI every consumer's uniform block mirrors is a hard contract: a wrong size would silently
+	// read the wrong field in every shader that includes `KPostProcessGlsl`.
+	static_assert(sizeof(Maho::FPostProcessGpuParams) == 192,
+		"the post-process parameter block is twelve vec4 rows = 192 bytes");
+	static_assert(sizeof(Maho::FPostProcessExposureState) == 16, "the exposure buffer is one vec4 row");
+	static_assert(Maho::KBloomMipCount == 5u, "the plan's Bloom pyramid is five levels");
+	static_assert(Maho::KPostProcessHistogramBins == 64u, "the plan's histogram is 64 bins");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetPostProcess() == nullptr,
+		"PostProcess: no IPostProcessService exists before PostProcess.dll is installed");
+
+	const std::array<std::string_view, 1> Batch{ "PostProcess" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("PostProcess"),
+		"PostProcess: InstallBatch installed PostProcess.dll completely on its own");
+	Expect(Maho::GetPlatform() == nullptr && Maho::GetRHI() == nullptr
+			&& Maho::GetRenderService() == nullptr && Maho::GetAssetService() == nullptr,
+		"PostProcess: zero window / GPU / render / asset dependency (a cook process can grade colour)");
+
+	Maho::IPostProcessService* Post = Maho::GetPostProcess();
+	Expect(Post != nullptr,
+		"PostProcess: GetPostProcess() resolved across the DLL boundary without RTTI");
+	if (Post == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 1) AgX: a real filmic curve -- STRICTLY monotone, inside [0, 1), and desaturating
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FVec3 Black = Post->EvaluateAgxCpu(Maho::FVec3{ 0.0f, 0.0f, 0.0f });
+		const Maho::FVec3 White = Post->EvaluateAgxCpu(Maho::FVec3{ 100.0f, 100.0f, 100.0f });
+		const Maho::FVec3 Mid   = Post->EvaluateAgxCpu(Maho::FVec3{ 0.18f, 0.18f, 0.18f });
+		std::printf("[PostProcess] AgX: black=(%.5f) mid=(%.5f) hdr100=(%.5f)\n",
+			static_cast<double>(LuminanceOf(Black)), static_cast<double>(LuminanceOf(Mid)),
+			static_cast<double>(LuminanceOf(White)));
+
+		Expect(Black.X == 0.0f && Black.Y == 0.0f && Black.Z == 0.0f,
+			"PostProcess: HARD: AgX maps black to EXACTLY black (a lifted toe would wash the shadows)");
+		Expect(White.X < 1.0f && White.Y < 1.0f && White.Z < 1.0f && White.X > 0.80f,
+			"PostProcess: HARD: AgX maps 100 nits INSIDE [0, 1) (the shoulder asymptotes, it never "
+			"clips), while still reaching a near-white 0.8+");
+		Expect(Mid.X > 0.10f && Mid.X < 0.17f,
+			"PostProcess: HARD: 0.18 nits lands on a filmic middle grey (~0.133 display-linear), not on "
+			"a linear 0.18 and not on a crushed black");
+
+		// Strictly increasing over the whole HDR range (the black floor of the log encoding is
+		// 2^-12 = 0.000244 nits, so the sweep starts above it). The samples are LOG-spaced because that
+		// is the axis the curve lives on: a linear sweep would step straight over the toe.
+		float Previous = -1.0f;
+		bool  bMonotone = true;
+		bool  bFinite   = true;
+		bool  bInRange  = true;
+		float WorstJump = 0.0f;
+		constexpr int KSteps = 4096;
+		const float   LogMin = std::log2(1.0e-3f);
+		const float   LogMax = std::log2(100.0f);
+		for (int Step = 0; Step <= KSteps; ++Step)
+		{
+			const float T = static_cast<float>(Step) / static_cast<float>(KSteps);
+			const float Value = std::exp2(LogMin + T * (LogMax - LogMin));
+			const Maho::FVec3 Mapped = Post->EvaluateAgxCpu(Maho::FVec3{ Value, Value, Value });
+			const float Luma = LuminanceOf(Mapped);
+			if (!std::isfinite(Luma) || !std::isfinite(Mapped.X))
+			{
+				bFinite = false;
+			}
+			if (!(Mapped.X >= 0.0f && Mapped.X < 1.0f))
+			{
+				bInRange = false;
+			}
+			if (!(Luma > Previous))
+			{
+				bMonotone = false;
+			}
+			if (Previous >= 0.0f)
+			{
+				WorstJump = (std::max)(WorstJump, Luma - Previous);
+			}
+			Previous = Luma;
+		}
+		std::printf("[PostProcess] AgX monotone=%d finite=%d inRange=%d worstJump=%.5f\n", bMonotone ? 1 : 0,
+			bFinite ? 1 : 0, bInRange ? 1 : 0, static_cast<double>(WorstJump));
+		Expect(bMonotone,
+			"PostProcess: HARD: AgX is STRICTLY increasing across the whole 1e-3..100 nit range (the "
+			"degree-6 contrast polynomial is monotone by construction)");
+		Expect(bFinite && bInRange,
+			"PostProcess: HARD: every AgX sample over [0, 100] nits is finite and inside [0, 1)");
+		Expect(WorstJump < 0.01f,
+			"PostProcess: HARD: no log-spaced sample-to-sample jump exceeds 0.01 (no hidden "
+			"discontinuity in the curve -- a piecewise hack would show a step here)");
+
+		// The reason AgX is the fantasy default: an extreme PURE colour desaturates smoothly instead of
+		// clipping to a fluorescent primary.
+		const Maho::FVec3 PureRed = Post->EvaluateAgxCpu(Maho::FVec3{ 50.0f, 0.0f, 0.0f });
+		const Maho::FVec3 PureGrn = Post->EvaluateAgxCpu(Maho::FVec3{ 0.0f, 50.0f, 0.0f });
+		const Maho::FVec3 PureBlu = Post->EvaluateAgxCpu(Maho::FVec3{ 0.0f, 0.0f, 50.0f });
+		const float RedChroma   = (PureRed.X - PureRed.Z) / (std::max)(PureRed.X + PureRed.Z, 1.0e-6f);
+		const float GreenChroma = (PureGrn.Y - PureGrn.X) / (std::max)(PureGrn.Y + PureGrn.X, 1.0e-6f);
+		const float BlueChroma  = (PureBlu.Z - PureBlu.X) / (std::max)(PureBlu.Z + PureBlu.X, 1.0e-6f);
+		std::printf("[PostProcess] AgX pure colors: r=(%.4f,%.4f,%.4f) g=(%.4f,%.4f,%.4f) "
+					"b=(%.4f,%.4f,%.4f)\n",
+			static_cast<double>(PureRed.X), static_cast<double>(PureRed.Y),
+			static_cast<double>(PureRed.Z), static_cast<double>(PureGrn.X),
+			static_cast<double>(PureGrn.Y), static_cast<double>(PureGrn.Z),
+			static_cast<double>(PureBlu.X), static_cast<double>(PureBlu.Y),
+			static_cast<double>(PureBlu.Z));
+		Expect(PureRed.X > PureRed.Y && PureRed.Y > 0.20f && PureRed.X < 1.0f,
+			"PostProcess: HARD: a {50, 0, 0} highlight keeps a red-dominant order while its energy BLEEDS "
+			"into green (the inset matrix), so it can never clip to a fluorescent primary");
+		Expect(RedChroma < 0.60f && RedChroma > 0.20f,
+			"PostProcess: HARD: that pure red is MEASURABLY desaturated (chroma 0.31, versus the 1.0 it "
+			"started with) -- the smooth highlight desaturation AgX is famous for");
+		Expect(GreenChroma > 0.20f && GreenChroma < 0.60f && BlueChroma > 0.20f && BlueChroma < 0.60f,
+			"PostProcess: HARD: the same holds for pure green and pure blue (the inset works on every "
+			"hue, it is a matrix and not a red-specific hack)");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 2) ACES fitted: also strictly monotone and inside [0, 1), but measurably brighter in the
+	//    upper mid-tones (which is what makes the AgX-vs-ACES switch a real, assertable difference)
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		float Previous = -1.0f;
+		bool  bMonotone = true;
+		bool  bInRange  = true;
+		constexpr int KSteps = 4096;
+		for (int Step = 0; Step <= KSteps; ++Step)
+		{
+			const float T = static_cast<float>(Step) / static_cast<float>(KSteps);
+			const float Value = 1.0e-4f + T * (100.0f - 1.0e-4f);
+			const Maho::FVec3 Mapped = Post->EvaluateAcesCpu(Maho::FVec3{ Value, Value, Value });
+			const float Luma = LuminanceOf(Mapped);
+			if (!(Luma > Previous))
+			{
+				bMonotone = false;
+			}
+			if (!(Mapped.X >= 0.0f && Mapped.X < 1.0f) || !std::isfinite(Mapped.X))
+			{
+				bInRange = false;
+			}
+			Previous = Luma;
+		}
+		Expect(bMonotone,
+			"PostProcess: HARD: ACES fitted is STRICTLY increasing across 1e-4..100 nits");
+		Expect(bInRange,
+			"PostProcess: HARD: every ACES sample is finite and inside [0, 1)");
+
+		const Maho::FVec3 AcesOne = Post->EvaluateAcesCpu(Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+		const Maho::FVec3 AgxOne  = Post->EvaluateAgxCpu(Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+		std::printf("[PostProcess] 1.0 nit: AgX=%.4f ACES=%.4f (difference %.4f)\n",
+			static_cast<double>(LuminanceOf(AgxOne)), static_cast<double>(LuminanceOf(AcesOne)),
+			static_cast<double>(std::fabs(LuminanceOf(AcesOne) - LuminanceOf(AgxOne))));
+		Expect(std::fabs(LuminanceOf(AcesOne) - LuminanceOf(AgxOne)) > 0.15f,
+			"PostProcess: HARD: AgX and ACES differ by more than 0.15 at 1.0 nit -- they are two REAL "
+			"curves, not two spellings of one, so switching is observable on screen");
+
+		const Maho::FVec3 Reinhard = Post->EvaluateReinhardCpu(Maho::FVec3{ 4.0f, 4.0f, 4.0f }, 4.0f);
+		Expect(Reinhard.X > 0.0f && Reinhard.X < 1.0f && std::isfinite(Reinhard.X),
+			"PostProcess: the extended-Reinhard baseline is finite and inside [0, 1) at its own white "
+			"point");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 3) The Bloom SOFT KNEE: zero below the window, continuous at BOTH boundaries, monotone inside
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const float Threshold = 1.0f;
+		const float Knee      = 0.5f;
+		const auto  Filter    = [&](float Value) -> float
+		{
+			return LuminanceOf(Post->EvaluateBloomSoftKneeCpu(Maho::FVec3{ Value, Value, Value },
+				Threshold, Knee));
+		};
+		const float BelowWindow = Filter(Threshold - Knee - 1.0e-3f);
+		const float AboveWindow = Filter(Threshold + Knee + 1.0e-3f);
+		const float AtLow       = Filter(Threshold - Knee);
+		const float AtHigh      = Filter(Threshold + Knee);
+		const float JustBelowLow = Filter(Threshold - Knee - 1.0e-5f);
+		const float JustAboveLow = Filter(Threshold - Knee + 1.0e-5f);
+		const float JustBelowHigh = Filter(Threshold + Knee - 1.0e-5f);
+		const float JustAboveHigh = Filter(Threshold + Knee + 1.0e-5f);
+		std::printf("[PostProcess] soft knee: below=%.6f atLow=%.6f atHigh=%.6f above=%.6f\n",
+			static_cast<double>(BelowWindow), static_cast<double>(AtLow),
+			static_cast<double>(AtHigh), static_cast<double>(AboveWindow));
+
+		Expect(BelowWindow == 0.0f,
+			"PostProcess: HARD: the soft knee is EXACTLY zero below Threshold - Knee (a dark scene pays "
+			"nothing for Bloom)");
+		Expect(AboveWindow > 0.0f && std::fabs(AboveWindow - (Threshold + Knee + 1.0e-3f - Threshold)) < 2.0e-3f,
+			"PostProcess: HARD: above Threshold + Knee the filter is the linear Color - Threshold (the "
+			"knee really is a knee, not a global scale)");
+		Expect(std::fabs(JustAboveLow - JustBelowLow) < 2.0e-3f,
+			"PostProcess: HARD: the knee is CONTINUOUS on entry (a hard threshold would step by 0.5 here "
+			"and paint a ring around every sun)");
+		Expect(std::fabs(JustAboveHigh - JustBelowHigh) < 2.0e-3f,
+			"PostProcess: HARD: the knee is CONTINUOUS on exit as well");
+		Expect(AtLow >= 0.0f && AtHigh > AtLow,
+			"PostProcess: the transition band rises monotonically from the entry boundary (where it is "
+			"exactly 0) to the exit one");
+
+		bool  bMonotone = true;
+		float Previous  = -1.0f;
+		for (int Step = 0; Step <= 2000; ++Step)
+		{
+			const float Value = static_cast<float>(Step) * 0.005f;
+			const float Result = Filter(Value);
+			if (!(Result >= Previous))
+			{
+				bMonotone = false;
+			}
+			Previous = Result;
+		}
+		Expect(bMonotone, "PostProcess: the whole soft-knee response is monotonically non-decreasing");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 4) The 64-bin log luminance histogram: binning + PERCENTILE OUTLIER REJECTION
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const float MinLog = -12.0f;
+		const float MaxLog = 16.0f;
+		const std::uint32_t BinDim = Post->ComputeLogLuminanceBinCpu(1.0f, MinLog, MaxLog,
+			Maho::KPostProcessHistogramBins);
+		const std::uint32_t BinDark = Post->ComputeLogLuminanceBinCpu(0.001f, MinLog, MaxLog,
+			Maho::KPostProcessHistogramBins);
+		const std::uint32_t BinBright = Post->ComputeLogLuminanceBinCpu(10000.0f, MinLog, MaxLog,
+			Maho::KPostProcessHistogramBins);
+		std::printf("[PostProcess] bins: 0.001->%u 1.0->%u 10000->%u of %u\n", BinDark, BinDim, BinBright,
+			Maho::KPostProcessHistogramBins);
+		Expect(BinDark < BinDim && BinDim < BinBright,
+			"PostProcess: HARD: the bin index is monotone in luminance across a 7-decade range");
+		Expect(Post->ComputeLogLuminanceBinCpu(0.0f, MinLog, MaxLog, 64u)
+				== Maho::IPostProcessService::KInvalidBin,
+			"PostProcess: a zero / negative luminance is NOT binnable (it is not a log)");
+		Expect(Post->ComputeLogLuminanceBinCpu(1.0e-9f, MinLog, MaxLog, 64u) == 0u
+				&& Post->ComputeLogLuminanceBinCpu(1.0e9f, MinLog, MaxLog, 64u) == 63u,
+			"PostProcess: HARD: values below / above the window CLAMP into the first / last bin "
+			"instead of writing out of bounds");
+
+		// A night scene: 1000 pixels at exactly 1.0 nit, plus 40 specular outliers at 10,000 nits (4%).
+		std::array<std::uint32_t, Maho::KPostProcessHistogramBins> Bins{};
+		const std::uint32_t NightBin = Post->ComputeLogLuminanceBinCpu(1.0f, MinLog, MaxLog, 64u);
+		const std::uint32_t SunBin   = Post->ComputeLogLuminanceBinCpu(10000.0f, MinLog, MaxLog, 64u);
+		Bins[NightBin] = 1000u;
+		Bins[SunBin]   = 40u;
+
+		float Average = 0.0f;
+		const bool bReduced = Post->ComputeAverageLogLuminanceCpu(
+			std::span<const std::uint32_t>(Bins.data(), Bins.size()), MinLog, MaxLog, 0.10f, 0.95f,
+			Average);
+		std::printf("[PostProcess] histogram: outlierBin=%u averageLog2=%.4f (target 0.0)\n", SunBin,
+			static_cast<double>(Average));
+		Expect(bReduced,
+			"PostProcess: the percentile reduction accepts a non-empty histogram");
+		Expect(std::fabs(Average) < 0.05f,
+			"PostProcess: HARD: the 10,000-nit OUTLIERS do not move the average of the 1.0-nit scene "
+			"(|log2 error| < 0.05, i.e. under 1/20th of a stop) -- the HighPercent cut really removes "
+			"them");
+
+		// The differential: with HighPercent = 1.0 (no cut) the same outliers DO pull the average up,
+		// which proves the clip above is what did the work.
+		float PulledAverage = 0.0f;
+		const bool bPulled = Post->ComputeAverageLogLuminanceCpu(
+			std::span<const std::uint32_t>(Bins.data(), Bins.size()), MinLog, MaxLog, 0.0f, 1.0f,
+			PulledAverage);
+		std::printf("[PostProcess] histogram without the clip: averageLog2=%.4f\n",
+			static_cast<double>(PulledAverage));
+		Expect(bPulled && PulledAverage > Average + 0.5f,
+			"PostProcess: HARD: WITHOUT the HighPercent clip the same 40 pixels pull the average up by "
+			"more than half a stop -- the outlier rejection is real work, not a no-op");
+
+		Maho::FPostProcessParams AutoParams;
+		AutoParams.bAutoExposure = true;
+		AutoParams.LowPercent    = 0.10f;
+		AutoParams.HighPercent   = 0.95f;
+		AutoParams.KeyValue      = 0.18f;
+		const float Exposure = Post->ComputeExposureFromHistogramCpu(
+			std::span<const std::uint32_t>(Bins.data(), Bins.size()), AutoParams);
+		std::printf("[PostProcess] auto exposure target=%.5f (0.18 / ~1.0)\n",
+			static_cast<double>(Exposure));
+		Expect(std::fabs(Exposure - 0.18f) < 0.02f,
+			"PostProcess: HARD: auto exposure targets KeyValue / averageLuminance = 0.18 for a "
+			"1.0-nit scene, unaffected by the outliers");
+
+		Maho::FPostProcessParams ManualParams;
+		ManualParams.bAutoExposure = false;
+		ManualParams.ManualEV100   = 0.0f;
+		const float ManualZero = Post->ComputeExposureFromHistogramCpu(
+			std::span<const std::uint32_t>(), ManualParams);
+		ManualParams.ManualEV100 = 2.0f;
+		const float ManualTwo = Post->ComputeExposureFromHistogramCpu(
+			std::span<const std::uint32_t>(), ManualParams);
+		std::printf("[PostProcess] manual EV100: 0 -> %.4f, 2 -> %.4f\n",
+			static_cast<double>(ManualZero), static_cast<double>(ManualTwo));
+		Expect(std::fabs(ManualZero - 1.0f) < 1.0e-5f && std::fabs(ManualTwo - 0.25f) < 1.0e-5f,
+			"PostProcess: HARD: manual exposure is a locked EV100 law (0 -> 1.0, 2 -> 0.25), which is "
+			"what makes an exact colour regression possible");
+
+		float Unused = 0.0f;
+		std::array<std::uint32_t, Maho::KPostProcessHistogramBins> Empty{};
+		Expect(!Post->ComputeAverageLogLuminanceCpu(
+				  std::span<const std::uint32_t>(Empty.data(), Empty.size()), MinLog, MaxLog, 0.1f, 0.95f,
+				  Unused),
+			"PostProcess: an empty histogram is REFUSED instead of dividing by zero");
+	}
+
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 5) White balance: neutral at 6500 K, luminance-preserving, the right direction when warmer
+	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	{
+		const Maho::FVec3 Neutral = Post->ComputeWhiteBalanceCpu(6500.0f, 0.0f);
+		const Maho::FVec3 Warm    = Post->ComputeWhiteBalanceCpu(3200.0f, 0.0f);
+		const Maho::FVec3 Cool    = Post->ComputeWhiteBalanceCpu(10000.0f, 0.0f);
+		std::printf("[PostProcess] white balance: neutral=(%.4f,%.4f,%.4f) warm=(%.4f,%.4f,%.4f) "
+					"cool=(%.4f,%.4f,%.4f)\n",
+			static_cast<double>(Neutral.X), static_cast<double>(Neutral.Y),
+			static_cast<double>(Neutral.Z), static_cast<double>(Warm.X),
+			static_cast<double>(Warm.Y), static_cast<double>(Warm.Z), static_cast<double>(Cool.X),
+			static_cast<double>(Cool.Y), static_cast<double>(Cool.Z));
+		Expect(std::fabs(Neutral.X - 1.0f) < 1.0e-4f && std::fabs(Neutral.Y - 1.0f) < 1.0e-4f
+				&& std::fabs(Neutral.Z - 1.0f) < 1.0e-4f,
+			"PostProcess: HARD: 6500 K / tint 0 is EXACTLY (1, 1, 1) -- the default grade is neutral");
+		Expect(std::fabs(LuminanceOf(Warm) - 1.0f) < 1.0e-3f
+				&& std::fabs(LuminanceOf(Cool) - 1.0f) < 1.0e-3f,
+			"PostProcess: HARD: the multipliers are LUMINANCE-PRESERVING, so warming a shot cannot "
+			"silently change its exposure");
+		Expect(Warm.X > Warm.Z && Cool.Z > Cool.X,
+			"PostProcess: HARD: 3200 K pushes red over blue and 10000 K the other way -- the direction "
+			"is physical, not arbitrary");
+	}
+
+	// The service reports an honest (empty) GPU half when no device exists.
+	Expect(!Post->IsInitialized(), "PostProcess: with no device the service reports uninitialized");
+	Expect(Post->GetBloomMip(0).IsValid() == false && Post->GetExposureBuffer().IsValid() == false,
+		"PostProcess: no GPU texture / buffer handle exists before Initialize (a cook process "
+		"allocates nothing)");
+	Expect(Post->GetBloomWidth(0) == 0u && Post->GetWidth() == 0u,
+		"PostProcess: the pyramid extent is 0 before Initialize");
+
+	Modules.UninstallAll();
+	Expect(Maho::GetPostProcess() == nullptr && Modules.InstalledCount() == 0,
+		"PostProcess: UninstallAll unloaded PostProcess.dll and withdrew the IPostProcessService");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -13344,6 +14146,8 @@ int main()
 	TestSpatialAccelPlugin();
 	TestVoxelSdfPlugin();
 	TestSurfaceCachePlugin();
+	TestAtmospherePlugin();
+	TestPostProcessPlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();
