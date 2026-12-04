@@ -172,8 +172,25 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 		Out.imageLayout   = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		Out.loadOp        = ToVkLoadOp(Attachment.LoadOp);
 		Out.storeOp       = ToVkStoreOp(Attachment.StoreOp);
-		Out.clearValue.color = VkClearColorValue{ { Attachment.ClearValue.R, Attachment.ClearValue.G,
-			Attachment.ClearValue.B, Attachment.ClearValue.A } };
+		// `VkClearColorValue` is a UNION: writing the `float32` arm of an INTEGER attachment stores the
+		// FLOAT BIT PATTERN instead of the integer the caller named, and a visibility buffer / VT page
+		// table then reads `0x3F800000` where it asked for `1`. `FRHIClearColor` stays the interface (it
+		// carries no format), so the integer arm is selected from the texture's own format and the value
+		// is the one the caller spelled (e.g. `{7, 9, 0, 0}` -> `{7u, 9u, 0u, 0u}`).
+		// @note The same union is what the Mobile path copies into `VkClearValue`, so one branch covers
+		//       both tiers: dynamic rendering reads it directly, the cached `VkRenderPass` via `pClearValues`.
+		if (IsIntegerColorFormat(Resolved.Format))
+		{
+			Out.clearValue.color.uint32[0] = static_cast<std::uint32_t>(Attachment.ClearValue.R);
+			Out.clearValue.color.uint32[1] = static_cast<std::uint32_t>(Attachment.ClearValue.G);
+			Out.clearValue.color.uint32[2] = static_cast<std::uint32_t>(Attachment.ClearValue.B);
+			Out.clearValue.color.uint32[3] = static_cast<std::uint32_t>(Attachment.ClearValue.A);
+		}
+		else
+		{
+			Out.clearValue.color = VkClearColorValue{ { Attachment.ClearValue.R,
+				Attachment.ClearValue.G, Attachment.ClearValue.B, Attachment.ClearValue.A } };
+		}
 		Views[ColorCount] = Resolved.View;
 		ColorFormats[ColorCount] = Resolved.VkFormat;
 		++ColorCount;
@@ -1016,6 +1033,157 @@ void FVulkanCommandList::BlitTexture(FRHITextureHandle Src, FRHITextureHandle Ds
 	// contradict the barriers the upper layer just recorded.
 	(void)RecordTextureBlit(CommandBuffer, Source.Image, Source.Aspect, Source.Width, Source.Height,
 		Destination.Image, Destination.Aspect, Destination.Width, Destination.Height, bLinearFilter);
+}
+
+void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
+	const FRHITextureCopyRegion& Region, std::uint64_t SrcBufferOffset)
+{
+	// This is the NON-BLOCKING half of the upload story: it only RECORDS a transfer command into the
+	// frame's own command buffer. There is deliberately no submit, no fence and no
+	// `BlockingUploadCounter` bump below — the streaming paths (VT tiles, Nanite pages) assert exactly
+	// that counter stays put while they upload a tile per frame.
+	if (!bRecording)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture requires a command list that is recording");
+		return;
+	}
+	// `vkCmdCopyBufferToImage` is a transfer command: recording it inside a dynamic-rendering /
+	// render-pass scope is illegal on both tiers.
+	if (bRendering)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture must be called outside a render pass");
+		return;
+	}
+
+	FVulkanBuffer Source;
+	if (!Resources.GetBuffer(Src, Source))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture referenced a stale buffer handle ({}/{})", Src.Index, Src.Generation);
+		return;
+	}
+	FVulkanTexture Destination;
+	if (!ResolveTexture(Dst, Destination))
+	{
+		return;
+	}
+	if (Source.Buffer == VK_NULL_HANDLE || Destination.Image == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture referenced an empty buffer / image");
+		return;
+	}
+	if (!HasFlag(Destination.Usage, ERHITextureUsage::TransferDst))
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture requires ERHITextureUsage::TransferDst on texture {}/{}",
+			Dst.Index, Dst.Generation);
+		return;
+	}
+
+	if (Region.MipLevel >= Destination.MipLevels)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture mip {} out of range (texture has {})",
+			Region.MipLevel, Destination.MipLevels);
+		return;
+	}
+	// Every texture the RHI creates is a single-layer 2D image, so a layer range can only ever be `0..1`.
+	// Rejecting anything else here is what keeps the descriptor / copy ABI honest instead of silently
+	// copying into layer 0 of an image the caller thinks is an array.
+	if (Region.BaseArrayLayer != 0 || Region.LayerCount != 1)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture supports a single-layer 2D image (got layer {} count {})",
+			Region.BaseArrayLayer, Region.LayerCount);
+		return;
+	}
+
+	// `{0,0,0}` resolves to the WHOLE mip — the interface's hard requirement (the inherited `{1,1,1}`
+	// default would silently upload ONE texel, the bug that once produced a grey screen with every draw
+	// issued correctly and zero validation errors).
+	const std::uint32_t MipWidth  = (std::max)(1u, Destination.Width >> Region.MipLevel);
+	const std::uint32_t MipHeight = (std::max)(1u, Destination.Height >> Region.MipLevel);
+
+	FRHITextureCopyRegion Resolved = Region;
+	if (Resolved.Extent.Width == 0)
+	{
+		Resolved.Extent.Width = MipWidth;
+	}
+	if (Resolved.Extent.Height == 0)
+	{
+		Resolved.Extent.Height = MipHeight;
+	}
+	if (Resolved.Extent.Depth == 0)
+	{
+		Resolved.Extent.Depth = 1;
+	}
+
+	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth != 1)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture rejected extent {}x{}x{} (2D only)",
+			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
+		return;
+	}
+	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z != 0
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
+		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture region ({}x{} at {},{}) exceeds mip {} ({}x{})",
+			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.DstOffset.X, Resolved.DstOffset.Y,
+			Region.MipLevel, MipWidth, MipHeight);
+		return;
+	}
+
+	// The ONE bytes-per-pixel table the blocking upload path uses too: a format this answers `0` for
+	// (depth) has no host layout, so a buffer -> image copy of it is meaningless rather than "4 bytes".
+	const std::uint32_t BytesPerPixel = GetFormatBytesPerPixel(Destination.Format);
+	if (BytesPerPixel == 0)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture rejected format {} (not a CPU-copyable colour format)",
+			static_cast<int>(Destination.Format));
+		return;
+	}
+	// `VkBufferImageCopy::bufferOffset` must be a multiple of the texel-block size (== bytes per pixel
+	// for every unpacked format here); a misaligned source would be a record-time validation error.
+	if ((SrcBufferOffset % BytesPerPixel) != 0)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture source offset {} is not a multiple of the {} byte texel block",
+			SrcBufferOffset, BytesPerPixel);
+		return;
+	}
+
+	const std::uint64_t CopyBytes = static_cast<std::uint64_t>(Resolved.Extent.Width)
+		* static_cast<std::uint64_t>(Resolved.Extent.Height)
+		* static_cast<std::uint64_t>(Resolved.Extent.Depth) * BytesPerPixel;
+	if (SrcBufferOffset + CopyBytes > Source.Size)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList",
+			"CopyBufferToTexture range overflow ({} bytes at {} > buffer size {})", CopyBytes,
+			SrcBufferOffset, Source.Size);
+		return;
+	}
+
+	VkBufferImageCopy Copy{};
+	Copy.bufferOffset                    = SrcBufferOffset;
+	Copy.bufferRowLength                 = 0; // 0 == tightly packed rows of `extent.width`
+	Copy.bufferImageHeight               = 0; // 0 == tightly packed `extent.height`
+	Copy.imageSubresource.aspectMask     = Destination.Aspect;
+	Copy.imageSubresource.mipLevel       = Resolved.MipLevel;
+	Copy.imageSubresource.baseArrayLayer = Resolved.BaseArrayLayer;
+	Copy.imageSubresource.layerCount     = Resolved.LayerCount;
+	Copy.imageOffset                     = VkOffset3D{ Resolved.DstOffset.X, Resolved.DstOffset.Y,
+		Resolved.DstOffset.Z };
+	Copy.imageExtent                     = VkExtent3D{ Resolved.Extent.Width, Resolved.Extent.Height,
+		Resolved.Extent.Depth };
+
+	// The destination layout is named here, not transitioned: the caller records
+	// `TransitionTexture(..., TransferDst)` before this call and the state it leaves the image in after
+	// the copy, exactly like `BlitTexture` does.
+	vkCmdCopyBufferToImage(CommandBuffer, Source.Buffer, Destination.Image,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Copy);
 }
 
 void FVulkanCommandList::ResetTimestampQueries(std::uint32_t First, std::uint32_t Count)

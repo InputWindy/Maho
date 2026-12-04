@@ -58,6 +58,8 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case ERHIFormat::R16_SFloat:          return VK_FORMAT_R16_SFLOAT;
 	case ERHIFormat::R32_SFloat:          return VK_FORMAT_R32_SFLOAT;
 	case ERHIFormat::R16G16_SFloat:       return VK_FORMAT_R16G16_SFLOAT;
+	case ERHIFormat::R32_UInt:            return VK_FORMAT_R32_UINT;
+	case ERHIFormat::R32G32_UInt:         return VK_FORMAT_R32G32_UINT;
 	case ERHIFormat::Unknown:             break;
 	}
 	return VK_FORMAT_UNDEFINED;
@@ -80,10 +82,42 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case VK_FORMAT_R16_SFLOAT:          return ERHIFormat::R16_SFloat;
 	case VK_FORMAT_R32_SFLOAT:          return ERHIFormat::R32_SFloat;
 	case VK_FORMAT_R16G16_SFLOAT:       return ERHIFormat::R16G16_SFloat;
+	case VK_FORMAT_R32_UINT:            return ERHIFormat::R32_UInt;
+	case VK_FORMAT_R32G32_UINT:         return ERHIFormat::R32G32_UInt;
 	default:                            break;
 	}
 	return ERHIFormat::Unknown;
 }
+
+/// @brief True for the two UNSIGNED INTEGER colour formats (`R32_UInt` / `R32G32_UInt`).
+///
+/// Two rules hang off this predicate and nowhere else, which is exactly why it lives next to the format
+/// table instead of being re-derived at each call site:
+///   - a Vulkan colour attachment with an integer format may NOT be blended, so `CreateGraphicsPipeline`
+///     forces `blendEnable = VK_FALSE` regardless of what the caller asked for;
+///   - its clear value is the UNION's `uint32` arm, not the `float32` one (see `BeginRendering`).
+///
+/// @note Deliberately NOT "a format whose components are integers": `D24_UNorm_S8_UInt` is a depth
+///       format, and a UNORM format is filtered / blended like a float one.
+[[nodiscard]] inline bool IsIntegerColorFormat(ERHIFormat Format) noexcept
+{
+	return Format == ERHIFormat::R32_UInt || Format == ERHIFormat::R32G32_UInt;
+}
+
+/// @brief Bytes per pixel of the colour formats a CPU-side pixel copy can address (`0` == this format
+///        cannot be filled from / copied to host pixel data at all, e.g. a depth format).
+///
+/// ONE table for BOTH upload paths, which is why it is declared here (a shared format property that
+/// every RHI translation unit already sees) rather than being re-derived at each call site:
+///   - `IRHI::UploadTexture` (blocking one-shot: staging + fence) sizes the pixel span with it;
+///   - `IRHICommandList::CopyBufferToTexture` (frame-recorded, zero WaitIdle) sizes the recorded
+///     `VkBufferImageCopy` and enforces the texel-block alignment of its source offset with it.
+/// The definition lives in `VulkanResources.cpp`, next to the upload machinery that owns the rule.
+///
+/// @note The two integer formats answer `4` / `8` here but are deliberately NOT in
+///       `IsCapturableRgba8Format`: a `R32_UInt` page table copied out as "RGBA8" would hand a caller
+///       four meaningless bytes per entry. Bytes-per-pixel is a SIZE answer, never an "is an image" one.
+[[nodiscard]] std::uint32_t GetFormatBytesPerPixel(ERHIFormat Format) noexcept;
 
 /// @brief True for the two depth formats the RHI exposes.
 [[nodiscard]] inline bool IsDepthFormat(ERHIFormat Format) noexcept

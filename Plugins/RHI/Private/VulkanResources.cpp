@@ -40,11 +40,38 @@ namespace
 	return CreateInfo;
 }
 
-/// @brief Bytes per pixel of the color formats `UploadTexture` accepts (`0` == this format cannot be
-///        uploaded from CPU pixel data at all, e.g. a depth format).
+/// @brief The four formats `ReadbackTexture` may copy out as tightly packed RGBA8 rows.
 ///
-/// Kept local to the upload path instead of `VulkanTypes.h`: it is not part of the state-mapping table,
-/// and the only other thing it could tempt a caller into is sRGB gamma handling.
+/// An EXPLICIT list, never `GetFormatBytesPerPixel(...) == 4`: `R32_SFloat`, `R16G16_SFloat` and
+/// `R32_UInt` are all 4 bytes per pixel, and letting one of them through would hand a caller an
+/// image-shaped blob of float / integer bits instead of rejecting the capture.
+[[nodiscard]] bool IsCapturableRgba8Format(ERHIFormat Format) noexcept
+{
+	switch (Format)
+	{
+	case ERHIFormat::R8G8B8A8_UNorm:
+	case ERHIFormat::R8G8B8A8_SRGB:
+	case ERHIFormat::B8G8R8A8_UNorm:
+	case ERHIFormat::B8G8R8A8_SRGB:
+		return true;
+	default:
+		break;
+	}
+	return false;
+}
+
+} // namespace
+
+/// @brief Bytes per pixel of the color formats a CPU-side pixel copy can address (`0` == this format
+///        cannot be uploaded from / copied to host pixel data at all, e.g. a depth format).
+///
+/// Defined OUTSIDE the anonymous namespace (declared in `VulkanTypes.h`) because the recording path
+/// sizes a `CopyBufferToTexture`'s transfer and enforces the texel-block alignment of its source offset
+/// with the very same table: one answer for both the blocking one-shot upload and the frame-recorded
+/// copy, so the two can never disagree about a format's texel size.
+///
+/// @note The two integer formats are deliberately NOT part of `IsCapturableRgba8Format` above: a
+///       `R32_UInt` page table copied out as "RGBA8" would hand a caller four meaningless bytes per entry.
 [[nodiscard]] std::uint32_t GetFormatBytesPerPixel(ERHIFormat Format) noexcept
 {
 	switch (Format)
@@ -64,6 +91,10 @@ namespace
 		return 4;
 	case ERHIFormat::R16G16_SFloat:
 		return 4;
+	case ERHIFormat::R32_UInt:
+		return 4; // VT page table entry / packed index
+	case ERHIFormat::R32G32_UInt:
+		return 8; // visibility buffer {InstanceId, PackedTri}
 	case ERHIFormat::D32_SFloat:
 	case ERHIFormat::D24_UNorm_S8_UInt:
 	case ERHIFormat::Unknown:
@@ -71,28 +102,6 @@ namespace
 	}
 	return 0;
 }
-
-/// @brief The four formats `ReadbackTexture` may copy out as tightly packed RGBA8 rows.
-///
-/// An EXPLICIT list, never `GetFormatBytesPerPixel(...) == 4`: `R32_SFloat` and `R16G16_SFloat` are also
-/// 4 bytes per pixel, and letting one of them through would hand a caller an image-shaped blob of float
-/// bits instead of rejecting the capture.
-[[nodiscard]] bool IsCapturableRgba8Format(ERHIFormat Format) noexcept
-{
-	switch (Format)
-	{
-	case ERHIFormat::R8G8B8A8_UNorm:
-	case ERHIFormat::R8G8B8A8_SRGB:
-	case ERHIFormat::B8G8R8A8_UNorm:
-	case ERHIFormat::B8G8R8A8_SRGB:
-		return true;
-	default:
-		break;
-	}
-	return false;
-}
-
-} // namespace
 
 FVulkanResourceManager::~FVulkanResourceManager()
 {
@@ -1849,6 +1858,21 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 		break;
+	}
+
+	// An INTEGER colour attachment (`R32_UInt` VT page table / `R32G32_UInt` visibility buffer) cannot be
+	// blended at all: Vulkan has no blend equation for an unsigned-integer format, so `blendEnable =
+	// VK_TRUE` is a pipeline-creation validation error (and a driver fault on hardware that does not
+	// reject it). The blend MODE of a data pass is meaningless, so the request is folded away here
+	// instead of being pushed back onto every caller as "remember not to set BlendMode on this one".
+	// The `One / Zero` factors keep the state obviously equivalent to "blend disabled".
+	if (bHasColor && IsIntegerColorFormat(Desc.ColorFormat))
+	{
+		ColorBlendAttachment.blendEnable         = VK_FALSE;
+		ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+		ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 	}
 
 	VkPipelineColorBlendStateCreateInfo ColorBlend{};

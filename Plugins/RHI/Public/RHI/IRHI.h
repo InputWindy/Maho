@@ -165,6 +165,22 @@ enum class ERHIFormat : std::uint8_t
 	R16_SFloat,    ///< half-resolution linear depth / SSAO (2 bytes per pixel)
 	R32_SFloat,    ///< high-precision linear depth / exposure (4 bytes per pixel)
 	R16G16_SFloat, ///< motion vectors / packed normal XY (4 bytes per pixel)
+
+	// ── Unsigned integer colour formats for DATA textures ────────────────────────────────────
+	//
+	// Appended for exactly the same reason as the block above: every pre-existing enumerator keeps the
+	// value it always had, so no serialized blob / pipeline cache key changes meaning.
+	//
+	// Neither format is a valid `CaptureRgba8` source and neither may be BLENDED (Vulkan forbids
+	// blending on an integer attachment); they are the two carriers a data-driven pass needs:
+	//   - `R32_UInt`    is the virtual-texture PAGE TABLE entry (`PhysTileX/Y | ResidentMip | Valid`)
+	//                   and any other 32-bit packed index table;
+	//   - `R32G32_UInt` is the Nanite-style VISIBILITY BUFFER: `r = InstanceId + 1` (`0` = sky / empty),
+	//                   `g = (MeshRangeId << 16) | PrimitiveId`.
+	// Both are MANDATORY storage-image formats on every Vulkan 1.1 device, so a compute shader can write
+	// them and a `usampler2D` can fetch them back on BOTH device tracks.
+	R32_UInt,      ///< one `uint32` channel: VT page table / packed index (4 bytes per pixel)
+	R32G32_UInt,   ///< two `uint32` channels: visibility buffer `{InstanceId, PackedTri}` (8 bytes per pixel)
 };
 
 /// @brief Texture usage bitmask (`operator|` / `HasFlag` supported).
@@ -814,6 +830,40 @@ public:
 	///        stream completed (the END of a pass); `false` writes it as early as possible (the START).
 	/// @note Silently ignored on a device whose graphics queue family reports `timestampValidBits == 0`.
 	virtual void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) = 0;
+
+	// ── Asynchronous (frame-recorded) buffer -> texture upload ────────────────────────────
+	//
+	// Appended at the END of this class on purpose: inserting a virtual anywhere else would shift the
+	// vtable slot of every method declared after it, and every already-built plugin that holds an
+	// `IRHICommandList*` (RDG / GPUDriven / project features) would then dispatch into the wrong body.
+
+	/// @brief Records `vkCmdCopyBufferToImage` into the frame's command list (NON-BLOCKING, zero WaitIdle).
+	///
+	/// This is the partial-update primitive the virtual-texture / virtual-geometry streaming paths need:
+	/// a `.mvtex` tile or a Nanite page is read from disk into a `CpuToGpu` staging buffer and copied into
+	/// ONE sub-rectangle of one mip of a resident atlas image, entirely inside the frame that wants it.
+	///
+	/// Unlike `IRHI::UploadTexture` (a blocking one-shot: transient staging, submit, fence wait) this call
+	/// ONLY records a transfer command. It never submits, never waits and therefore never increments
+	/// `IRHI::GetBlockingUploadCount()` — the observable a steady-state streaming frame is asserted against.
+	///
+	/// @param Src             Buffer holding the tightly packed source rows. Needs `TransferSrc` usage.
+	/// @param Dst             Destination texture. Needs `TransferDst` usage.
+	/// @param Region          `MipLevel` selects the level; `Extent == {0,0,0}` resolves to the FULL extent
+	///                        of that mip (`max(1, Width >> Mip)` x `max(1, Height >> Mip)` x 1) — never one
+	///                        texel. `DstOffset` places a smaller extent inside the mip.
+	/// @param SrcBufferOffset Byte offset of the first source texel inside `Src` (texel-aligned).
+	///
+	/// @note Caller owns the barriers: the image must already be in `TRANSFER_DST_OPTIMAL`
+	///       (`TransitionTexture(..., ERHITextureState::TransferDst)`) and must be transitioned back to
+	///       the state the next consumer reads it in. A `Src` that a dispatch wrote needs a
+	///       `BufferBarrier(..., ERHIBufferState::TransferSrc)` first.
+	/// @note Must be recorded OUTSIDE a render pass (`vkCmdCopyBufferToImage` is a transfer command).
+	/// @note Rejected (one log line, nothing recorded) on: not recording, inside a render pass, a stale
+	///       handle, a format that is not CPU-copyable (e.g. depth), a mip / extent / offset out of range,
+	///       or `SrcBufferOffset + CopyBytes > Src.Size`.
+	virtual void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) = 0;
 };
 
 // ── Device service ──────────────────────────────────────────────────────────────────────────

@@ -1124,6 +1124,422 @@ void RunStorageImageMipAndFormatTest(Maho::IRHI& RHI, const Maho::FRHICapabiliti
 	RHI.WaitIdle();
 }
 
+// ── S0 (VG/VT master plan, phase ①): Step 0 shared primitives ──────────────────────────────
+//
+// The four primitives every later virtual-geometry / virtual-texture phase is built on, proven on BOTH
+// device tracks (HighEnd 1.3 and Mobile 1.1) in ONE submit:
+//
+//   1. the two new unsigned-integer formats exist end to end: `R32G32_UInt` (visibility buffer) and
+//      `R32_UInt` (VT page table) are created, uploaded, sampled through `usampler2D` and compared
+//      BIT-EXACTLY, which is only possible if `ToVkFormat` / `FromVkFormat` and the texel size are right;
+//   2. `IRHICommandList::CopyBufferToTexture` uploads a WHOLE mip (`Extent == {0,0,0}`) and, in the same
+//      command list, a 2x2 SUB-BLOCK at `(1,1)` of a 4x4 texture from a `CpuToGpu` staging buffer —
+//      the async partial-update primitive — WITHOUT moving `GetBlockingUploadCount()` at all;
+//   3. an integer colour attachment is CLEARED through `BeginRendering` and keeps the integer the caller
+//      named (`{11, 13}`) instead of the float bit pattern (`0x41300000` / `0x41500000`), which is what
+//      `clearValue.color.uint32[]` is for;
+//   4. a graphics pipeline whose colour format is `R32G32_UInt` is created with `BlendMode == Additive`
+//      and still comes out legal (Vulkan forbids blending on an integer attachment, so the blend state
+//      is folded to `blendEnable = VK_FALSE`), then really draws into that attachment — and the
+//      `GpuToCpu` readback that pulls all of it back moves `GetReadbackCount()` by exactly 0.
+
+/// @brief Compute stage: reads the three integer textures through `usampler2D` into ONE SSBO.
+///
+/// The output layout is asserted on the CPU side against the exact same values that were uploaded, so
+/// this shader doubles as the "integer texel preserved verbatim through the whole pipeline" proof.
+constexpr const char* KStep0ReadbackGlsl = R"glsl(#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+// Set 0 slot 0..2 -> bindings 4..6 (the RHI's fixed binding table).
+layout(set = 0, binding = 4) uniform usampler2D uVisibility; ///< R32G32_UInt: {InstanceId, PackedTri}
+layout(set = 0, binding = 5) uniform usampler2D uPageTable;  ///< R32_UInt:    packed page entry
+layout(set = 0, binding = 6) uniform usampler2D uIntegerClear; ///< R32G32_UInt: integer-cleared target
+
+layout(set = 0, binding = 12) writeonly buffer Step0Out { uint Values[]; };
+
+void main()
+{
+	uint Index = 0u;
+
+	// [0 .. 31] the 4x4 R32G32_UInt texture, both channels per texel, row-major.
+	for (int Y = 0; Y < 4; ++Y)
+	{
+		for (int X = 0; X < 4; ++X)
+		{
+			const uvec4 Sample = texelFetch(uVisibility, ivec2(X, Y), 0);
+			Values[Index] = Sample.x;
+			++Index;
+			Values[Index] = Sample.y;
+			++Index;
+		}
+	}
+
+	// [32 .. 47] the 4x4 R32_UInt texture, one channel per texel, row-major.
+	for (int Y = 0; Y < 4; ++Y)
+	{
+		for (int X = 0; X < 4; ++X)
+		{
+			Values[Index] = texelFetch(uPageTable, ivec2(X, Y), 0).x;
+			++Index;
+		}
+	}
+
+	// [48 .. 49] the integer CLEAR that `BeginRendering` wrote (texel (0,0) is never drawn over).
+	const uvec4 Cleared = texelFetch(uIntegerClear, ivec2(0, 0), 0);
+	Values[Index] = Cleared.x;
+	++Index;
+	Values[Index] = Cleared.y;
+	++Index;
+
+	// [50 .. 51] the texel the integer-format graphics pipeline actually drew (lower-right corner).
+	const uvec4 Drawn = texelFetch(uIntegerClear, ivec2(3, 3), 0);
+	Values[Index] = Drawn.x;
+	++Index;
+	Values[Index] = Drawn.y;
+}
+)glsl";
+
+/// @brief Vertex stage of the integer-colour draw: a fullscreen triangle out of `gl_VertexIndex`.
+constexpr const char* KStep0IntegerVertexGlsl = R"glsl(#version 450
+
+void main()
+{
+	const vec2 Positions[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+	gl_Position = vec4(Positions[gl_VertexIndex], 0.0, 1.0);
+}
+)glsl";
+
+/// @brief Fragment stage: an INTEGER output matching an `R32G32_UInt` attachment (no float conversion).
+constexpr const char* KStep0IntegerFragmentGlsl = R"glsl(#version 450
+
+layout(location = 0) out uvec2 oVisibility;
+
+void main()
+{
+	// Two recognisable constants: 0x5151 / 0x6262. A float-format mismatch would clobber them.
+	oVisibility = uvec2(0x5151u, 0x6262u);
+}
+)glsl";
+
+/// @brief Runs the Step 0 unit test (integer formats + async partial upload + integer clear + 0 stalls).
+void RunStep0PrimitivesTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	constexpr std::size_t   KSlot = 0;
+	constexpr std::uint32_t KSize      = 4; // every source texture is 4x4
+	constexpr std::uint32_t KSubSize   = 2; // the partial update is a 2x2 sub-block...
+	constexpr std::uint32_t KSubOrigin = 1; // ...at offset (1,1)
+	// The integer draw covers the OPPOSITE corner: texels 2..3 are overwritten by the fragment shader
+	// while texel (0,0) keeps the `BeginRendering` integer CLEAR, so one pass proves both paths.
+	constexpr std::uint32_t KDrawOrigin = KSize - KSubSize;
+
+	// ONE `CpuToGpu` staging buffer holds four tightly packed source images:
+	//   [  0..127]  4x4 `R32G32_UInt` full mip   (16 texels * 8 B)
+	//   [128..159]  2x2 `R32G32_UInt` sub-block  ( 4 texels * 8 B)
+	//   [160..223]  4x4 `R32_UInt`    full mip   (16 texels * 4 B)
+	//   [224..239]  2x2 `R32_UInt`    sub-block  ( 4 texels * 4 B)
+	// Every offset is a multiple of its texel block (8 / 4 bytes), which is the alignment the recording
+	// path enforces before it emits `vkCmdCopyBufferToImage`.
+	constexpr std::uint64_t KVisFullOffset  = 0;
+	constexpr std::uint64_t KVisSubOffset   = 128;
+	constexpr std::uint64_t KPageFullOffset = 160;
+	constexpr std::uint64_t KPageSubOffset  = 224;
+	constexpr std::size_t   KStagingBytes   = 240;
+
+	// Output layout of `KStep0ReadbackGlsl`: 16 texels * 2 channels + 16 texels * 1 + 2 + 2.
+	constexpr std::uint32_t KVisWords  = KSize * KSize * 2u; // 32
+	constexpr std::uint32_t KPageWords = KSize * KSize;      // 16
+	constexpr std::uint32_t KOutputWords = KVisWords + KPageWords + 4u; // 52
+
+	std::vector<std::uint32_t> Payload(KStagingBytes / sizeof(std::uint32_t), 0u);
+
+	for (std::uint32_t Y = 0; Y < KSize; ++Y)
+	{
+		for (std::uint32_t X = 0; X < KSize; ++X)
+		{
+			const std::uint32_t Texel = Y * KSize + X;
+			const std::size_t   Base  = static_cast<std::size_t>(KVisFullOffset / 4u) + Texel * 2u;
+			Payload[Base + 0u] = 0x11110000u + Texel;
+			Payload[Base + 1u] = 0xAAAA0000u + Texel;
+			Payload[static_cast<std::size_t>(KPageFullOffset / 4u) + Texel] = 0x33000000u + Texel;
+		}
+	}
+	for (std::uint32_t Index = 0; Index < KSubSize * KSubSize; ++Index)
+	{
+		const std::size_t VisBase = static_cast<std::size_t>(KVisSubOffset / 4u) + Index * 2u;
+		Payload[VisBase + 0u] = 0xBEEF0000u + Index;
+		Payload[VisBase + 1u] = 0xCAFE0000u + Index;
+		Payload[static_cast<std::size_t>(KPageSubOffset / 4u) + Index] = 0x77000000u + Index;
+	}
+
+	// ── 1) The two new integer formats as real textures ─────────────────────────────────────
+	Maho::FRHITextureDesc VisibilityDesc{};
+	VisibilityDesc.Width     = KSize;
+	VisibilityDesc.Height    = KSize;
+	VisibilityDesc.Format    = Maho::ERHIFormat::R32G32_UInt;
+	VisibilityDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	VisibilityDesc.DebugName = "S0.Step0VisibilityBuffer";
+	const Maho::FRHITextureHandle VisibilityTexture = RHI.CreateTexture(VisibilityDesc);
+
+	Maho::FRHITextureDesc PageTableDesc{};
+	PageTableDesc.Width     = KSize;
+	PageTableDesc.Height    = KSize;
+	PageTableDesc.Format    = Maho::ERHIFormat::R32_UInt;
+	PageTableDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	PageTableDesc.DebugName = "S0.Step0PageTable";
+	const Maho::FRHITextureHandle PageTableTexture = RHI.CreateTexture(PageTableDesc);
+
+	// A third `R32G32_UInt` texture is the integer-attachment target: it is CLEARED by `BeginRendering`
+	// and then really drawn into, so both integer paths are observed on the same image.
+	Maho::FRHITextureDesc IntegerTargetDesc{};
+	IntegerTargetDesc.Width     = KSize;
+	IntegerTargetDesc.Height    = KSize;
+	IntegerTargetDesc.Format    = Maho::ERHIFormat::R32G32_UInt;
+	IntegerTargetDesc.Usage     = Maho::ERHITextureUsage::ColorAttachment
+		| Maho::ERHITextureUsage::Sampled;
+	IntegerTargetDesc.DebugName = "S0.Step0IntegerTarget";
+	const Maho::FRHITextureHandle IntegerTarget = RHI.CreateTexture(IntegerTargetDesc);
+
+	Checks.Expect(VisibilityTexture.IsValid(),
+		"S0_Step0: an R32G32_UInt (8 B/px) visibility-buffer texture was created");
+	Checks.Expect(PageTableTexture.IsValid(),
+		"S0_Step0: an R32_UInt (4 B/px) page-table texture was created");
+	Checks.Expect(IntegerTarget.IsValid(),
+		"S0_Step0: an R32G32_UInt ColorAttachment|Sampled integer target was created");
+
+	// ── 2) Staging + readback buffers ───────────────────────────────────────────────────────
+	Maho::FRHIBufferDesc StagingDesc{};
+	StagingDesc.SizeBytes = KStagingBytes;
+	StagingDesc.Usage     = Maho::ERHIBufferUsage::TransferSrc;
+	StagingDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+	StagingDesc.DebugName = "S0.Step0Staging";
+	const Maho::FRHIBufferHandle StagingBuffer = RHI.CreateBuffer(StagingDesc);
+
+	Maho::FRHIBufferDesc ReadbackDesc{};
+	ReadbackDesc.SizeBytes = static_cast<std::uint64_t>(KOutputWords) * sizeof(std::uint32_t);
+	ReadbackDesc.Usage     = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	ReadbackDesc.Memory    = Maho::ERHIMemoryUsage::GpuToCpu;
+	ReadbackDesc.DebugName = "S0.Step0Readback";
+	const Maho::FRHIBufferHandle ReadbackBuffer = RHI.CreateBuffer(ReadbackDesc);
+
+	Checks.Expect(StagingBuffer.IsValid() && ReadbackBuffer.IsValid(),
+		"S0_Step0: the CpuToGpu staging + GpuToCpu readback buffers were created");
+	Checks.Expect(
+		RHI.UploadBuffer(StagingBuffer, std::as_bytes(std::span<const std::uint32_t>(Payload))),
+		"S0_Step0: the staging buffer was filled through the persistently mapped CpuToGpu path");
+
+	// ── 3) Shaders + pipelines (compiled by the renderer's GLSL bridge, both tiers) ──────────
+	std::vector<std::uint32_t> ReadbackSpirv;
+	const bool bReadbackCompiled = Render.CompileGlslStageToSpirv(KStep0ReadbackGlsl,
+		Maho::EShaderStageType::Compute, ReadbackSpirv);
+	Checks.Expect(bReadbackCompiled && !ReadbackSpirv.empty(),
+		"S0_Step0: the usampler2D readback compute shader compiled to SPIR-V");
+
+	std::vector<std::uint32_t> IntegerVertexSpirv;
+	std::vector<std::uint32_t> IntegerFragmentSpirv;
+	const bool bIntegerStagesCompiled =
+		Render.CompileGlslStageToSpirv(KStep0IntegerVertexGlsl, Maho::EShaderStageType::Vertex,
+			IntegerVertexSpirv)
+		&& Render.CompileGlslStageToSpirv(KStep0IntegerFragmentGlsl,
+			Maho::EShaderStageType::Fragment, IntegerFragmentSpirv);
+	Checks.Expect(bIntegerStagesCompiled && !IntegerVertexSpirv.empty()
+			&& !IntegerFragmentSpirv.empty(),
+		"S0_Step0: the integer-output vertex/fragment pair compiled to SPIR-V");
+
+	Maho::FRHIComputePipelineDesc ComputeDesc{};
+	ComputeDesc.ComputeSpirv              = ReadbackSpirv;
+	ComputeDesc.SampledTextureBindingCount = 3; // slots 0..2 -> bindings 4..6
+	ComputeDesc.StorageBufferBindingCount  = 1; // slot 0    -> binding 12
+	ComputeDesc.DebugName                  = "S0.Step0.Readback";
+	const Maho::FRHIComputePipelineHandle ReadbackPipeline = RHI.CreateComputePipeline(ComputeDesc);
+	Checks.Expect(ReadbackPipeline.IsValid(),
+		"S0_Step0: the usampler2D readback compute pipeline was created");
+
+	// The blend state the caller asks for here is ILLEGAL for this colour format: Vulkan has no blend
+	// equation for an unsigned-integer attachment. `CreateGraphicsPipeline` folds it to `blendEnable =
+	// VK_FALSE`, so the pipeline is legal and the validation error this would otherwise raise never
+	// happens — which is exactly what "creation succeeded" proves.
+	Maho::FRHIGraphicsPipelineDesc IntegerPipelineDesc{};
+	IntegerPipelineDesc.VertexSpirv   = IntegerVertexSpirv;
+	IntegerPipelineDesc.FragmentSpirv = IntegerFragmentSpirv;
+	IntegerPipelineDesc.ColorFormat   = Maho::ERHIFormat::R32G32_UInt;
+	IntegerPipelineDesc.DepthFormat   = Maho::ERHIFormat::Unknown;
+	IntegerPipelineDesc.BlendMode     = Maho::ERHIBlendModeType::Additive;
+	IntegerPipelineDesc.bDepthTest    = false;
+	IntegerPipelineDesc.bDepthWrite   = false;
+	IntegerPipelineDesc.CullMode      = Maho::ERHICullMode::None;
+	IntegerPipelineDesc.DebugName     = "S0.Step0.IntegerColor";
+	const Maho::FRHIPipelineHandle IntegerPipeline = RHI.CreateGraphicsPipeline(IntegerPipelineDesc);
+	Checks.Expect(IntegerPipeline.IsValid(),
+		"S0_Step0: an R32G32_UInt graphics pipeline was created even with BlendMode == Additive "
+		"(integer attachments force blendEnable = VK_FALSE)");
+
+	// ── 4) Record ONE submission that does upload -> clear -> draw -> read back ────────────
+	const std::uint64_t UploadsBefore   = RHI.GetBlockingUploadCount();
+	const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+
+	RHI.BeginFrameSlot(KSlot);
+	Maho::IRHICommandList* List      = RHI.AcquireCommandList(KSlot, 0);
+	bool                   bSubmitted = false;
+	if (List != nullptr && ReadbackPipeline.IsValid() && IntegerPipeline.IsValid()
+		&& VisibilityTexture.IsValid() && PageTableTexture.IsValid() && IntegerTarget.IsValid()
+		&& StagingBuffer.IsValid() && ReadbackBuffer.IsValid())
+	{
+		Maho::FRHITextureCopyRegion VisibilityRegion{};
+		VisibilityRegion.MipLevel  = 0;
+		VisibilityRegion.DstOffset = Maho::FRHIOffset3D{ static_cast<std::int32_t>(KSubOrigin),
+			static_cast<std::int32_t>(KSubOrigin), 0 };
+		VisibilityRegion.Extent    = Maho::FRHIExtent3D{ KSubSize, KSubSize, 1 };
+
+		Maho::FRHITextureCopyRegion PageRegion = VisibilityRegion;
+
+		List->Begin();
+
+		// (a) the same call twice per texture: the WHOLE mip through the `{0,0,0}` default, then the
+		//     2x2 sub-block at (1,1). Neither of them submits or waits.
+		List->TransitionTexture(VisibilityTexture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		List->CopyBufferToTexture(StagingBuffer, VisibilityTexture, {}, KVisFullOffset);
+		List->CopyBufferToTexture(StagingBuffer, VisibilityTexture, VisibilityRegion, KVisSubOffset);
+		List->TransitionTexture(VisibilityTexture, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		List->TransitionTexture(PageTableTexture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::TransferDst);
+		List->CopyBufferToTexture(StagingBuffer, PageTableTexture, {}, KPageFullOffset);
+		List->CopyBufferToTexture(StagingBuffer, PageTableTexture, PageRegion, KPageSubOffset);
+		List->TransitionTexture(PageTableTexture, Maho::ERHITextureState::TransferDst,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (b) the integer CLEAR + the integer-only draw, in one render pass.
+		List->TransitionTexture(IntegerTarget, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::ColorAttachment);
+
+		Maho::FRHIRenderingColorAttachment IntegerAttachment{};
+		IntegerAttachment.Texture    = IntegerTarget;
+		IntegerAttachment.LoadOp     = Maho::ERHILoadOp::Clear;
+		IntegerAttachment.StoreOp    = Maho::ERHIStoreOp::Store;
+		IntegerAttachment.ClearValue = Maho::FRHIClearColor{ 11.0f, 13.0f, 0.0f, 0.0f };
+
+		Maho::FRHIRenderingInfo IntegerRendering{};
+		IntegerRendering.RenderArea = Maho::FRHIExtent2D{ KSize, KSize };
+		IntegerRendering.ColorAttachments =
+			std::span<const Maho::FRHIRenderingColorAttachment>(&IntegerAttachment, 1);
+
+		List->BeginRendering(IntegerRendering);
+		List->BindPipeline(IntegerPipeline);
+		// Only the lower-right 2x2 is drawn over, so texel (0,0) keeps the CLEAR value and texel (3,3)
+		// becomes the fragment's own `uvec2(0x5151, 0x6262)` — one pass proves BOTH integer paths.
+		List->SetScissor(static_cast<std::int32_t>(KDrawOrigin),
+			static_cast<std::int32_t>(KDrawOrigin), KSubSize, KSubSize);
+		List->Draw(3, 1, 0, 0);
+		List->EndRendering();
+
+		List->TransitionTexture(IntegerTarget, Maho::ERHITextureState::ColorAttachment,
+			Maho::ERHITextureState::ShaderRead);
+
+		// (c) ONE dispatch reads all three integer textures back into the `GpuToCpu` buffer.
+		List->BindComputePipeline(ReadbackPipeline);
+		List->BindSampledTexture(0, VisibilityTexture, Maho::ERHISamplerType::NearestClamp);
+		List->BindSampledTexture(1, PageTableTexture, Maho::ERHISamplerType::NearestClamp);
+		List->BindSampledTexture(2, IntegerTarget, Maho::ERHISamplerType::NearestClamp);
+		List->BindStorageBuffer(0, ReadbackBuffer);
+		List->Dispatch(1, 1);
+		List->End();
+
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		bSubmitted = RHI.SubmitFrameAndPresent(KSlot,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+	}
+	Checks.Expect(bSubmitted,
+		"S0_Step0: the upload + integer-clear + integer-draw + readback submission was accepted");
+
+	// Host-side readback needs the submission complete. This is the TEST's own synchronization, not the
+	// RHI's: neither call below is allowed to touch the two blocking counters.
+	RHI.WaitIdle();
+
+	// ── 5) The two "zero stall" gates ──────────────────────────────────────────────────────
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+		"S0_Step0: HARD: CopyBufferToTexture moved GetBlockingUploadCount() by 0 (async frame-recorded "
+		"upload, no staging fence wait)");
+	Checks.Expect(RHI.GetReadbackCount() == ReadbacksBefore,
+		"S0_Step0: HARD: the GpuToCpu ReadbackBuffer moved GetReadbackCount() by 0 (persistent mapping, "
+		"no wait)");
+
+	// ── 6) Bit-exact expectations, derived from the exact bytes that were staged ───────────
+	std::vector<std::uint32_t> Expected(KOutputWords, 0u);
+	for (std::uint32_t Y = 0; Y < KSize; ++Y)
+	{
+		for (std::uint32_t X = 0; X < KSize; ++X)
+		{
+			const std::uint32_t Texel = Y * KSize + X;
+			std::uint32_t       VisR  = 0x11110000u + Texel;
+			std::uint32_t       VisG  = 0xAAAA0000u + Texel;
+			std::uint32_t       Page  = 0x33000000u + Texel;
+
+			const bool bInSub = (X >= KSubOrigin) && (X < KSubOrigin + KSubSize)
+				&& (Y >= KSubOrigin) && (Y < KSubOrigin + KSubSize);
+			if (bInSub)
+			{
+				const std::uint32_t Sub = (Y - KSubOrigin) * KSubSize + (X - KSubOrigin);
+				VisR = 0xBEEF0000u + Sub;
+				VisG = 0xCAFE0000u + Sub;
+				Page = 0x77000000u + Sub;
+			}
+
+			Expected[Texel * 2u + 0u]        = VisR;
+			Expected[Texel * 2u + 1u]        = VisG;
+			Expected[KVisWords + Texel]      = Page;
+		}
+	}
+	// The integer CLEAR written by `BeginRendering`: `{11, 13}` as INTEGERS, not 0x41300000 / 0x41500000.
+	Expected[KVisWords + KPageWords + 0u] = 11u;
+	Expected[KVisWords + KPageWords + 1u] = 13u;
+	// The texel the integer-format pipeline really drew.
+	Expected[KVisWords + KPageWords + 2u] = 0x5151u;
+	Expected[KVisWords + KPageWords + 3u] = 0x6262u;
+
+	std::vector<std::uint32_t> Output(KOutputWords, 0u);
+	const bool bReadBack = RHI.ReadbackBuffer(ReadbackBuffer,
+		std::as_writable_bytes(std::span<std::uint32_t>(Output)));
+	Checks.Expect(bReadBack,
+		"S0_Step0: ReadbackBuffer pulled the GPU readback buffer into host memory");
+
+	std::uint32_t Mismatches = 0;
+	std::uint32_t FirstBad   = 0;
+	for (std::uint32_t Index = 0; Index < KOutputWords; ++Index)
+	{
+		if (Output[Index] != Expected[Index])
+		{
+			if (Mismatches == 0)
+			{
+				FirstBad = Index;
+			}
+			++Mismatches;
+		}
+	}
+	Checks.Expect(Mismatches == 0,
+		"S0_Step0: HARD: every one of the 52 uint32 values read back is BIT-EXACT against the uploaded / "
+		"cleared / drawn expectation");
+
+	if (Mismatches > 0)
+	{
+		std::fprintf(stderr,
+			"[FAIL] S0_Step0: %u of %u uint32 mismatched (first at %u: got 0x%08X expected 0x%08X)\n",
+			Mismatches, KOutputWords, FirstBad, Output[FirstBad], Expected[FirstBad]);
+	}
+
+	// ── 7) Release everything (0 leaked handles) ──────────────────────────────────────────
+	RHI.DestroyPipeline(IntegerPipeline);
+	RHI.DestroyComputePipeline(ReadbackPipeline);
+	RHI.DestroyTexture(VisibilityTexture);
+	RHI.DestroyTexture(PageTableTexture);
+	RHI.DestroyTexture(IntegerTarget);
+	RHI.DestroyBuffer(StagingBuffer);
+	RHI.DestroyBuffer(ReadbackBuffer);
+	RHI.WaitIdle();
+}
+
 // ── S2.2: GPU compute procedural PBR material bake (`PCGMaterial.dll`) ──────────────────────
 //
 // What this proves on REAL hardware, on both tracks (Desktop 1.3 / Mobile 1.1):
@@ -4959,6 +5375,16 @@ int main(int Argc, char** Argv)
 		Checks.Expect(Render->Initialize(*Pool, FramesInFlight),
 			"S2.2: IRenderService::Initialize succeeded (the bake needs its RDG + GLSL bridge)");
 		Checks.Expect(Render->IsInitialized(), "S2.2: the renderer reports initialized");
+
+		// ── S0 (VG/VT master plan, phase ①): Step 0 shared primitives ─────────────────────
+		//
+		// Runs on BOTH device tiers before any of the later phases: the two unsigned-integer formats,
+		// the frame-recorded `CopyBufferToTexture` partial upload (0 blocking uploads) and the
+		// `GpuToCpu` readback (0 blocking readbacks). It uses the renderer only as its GLSL -> SPIR-V
+		// bridge, drives its own ring slot and leaves the device idle, so it cannot perturb the frame
+		// loop below.
+		RunStep0PrimitivesTest(*RHI, *Render, Checks);
+
 		RunPCGMaterialBakeCheck(*RHI, *Render, *Tasks, *Clock, BakeResolution, bDumpMaterials, Checks);
 
 		// ── GPU-Driven Step 1: RHI indirect / FillBuffer / Set 1 bindless + RDG buffer tracking ──

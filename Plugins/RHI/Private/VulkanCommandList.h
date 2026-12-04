@@ -132,6 +132,14 @@ public:
 		ERHITextureState FinalState   = ERHITextureState::ShaderRead) override;
 	void BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter = true) override;
 
+	/// @brief Frame-recorded `vkCmdCopyBufferToImage` (async partial texture upload, zero WaitIdle).
+	///
+	/// The destination must already be in `TRANSFER_DST_OPTIMAL` (the caller owns the barrier pair) and
+	/// the call must be outside a render pass. `Region.Extent == {0,0,0}` resolves to the whole mip of
+	/// `Region.MipLevel`. Nothing here submits, waits or touches the RHI's blocking-upload counter.
+	void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) override;
+
 	void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) override;
 	void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) override;
 
