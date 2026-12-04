@@ -98,10 +98,28 @@ maho_group_sources(MahoSandbox)
 # `F0 = 0.02` / `F(90) == 1` boundaries, the Vlachos dual-phase weights (sum == 1, continuous across the
 # phase wrap) and the Reverse-Z inverse-projection round trip -- through `Maho::GetWater()`, so
 # `Water.lib` is never linked.
+# `VolumetricCloud` (M3-A) is the same kind of entry: `TestVolumetricCloudPlugin` installs the
+# volumetric-cloud plugin ALONE (no Log, no Platform, no RHI, no Render, no Atmosphere / Terrain / Water /
+# Foliage) and grades the whole CPU half -- the Beer-Powder curve's analytic peak at `ln(3)/2`, the
+# three-octave Wrenninge sum against the test's own closed form (and strictly above single scattering), the
+# dual-lobe Henyey-Greenstein forward/side ratio and its unit sphere integral, the spherical-shell
+# intersection in all four geometries at a 100 km planet radius, the 4x4 Bayer schedule's exact 16-frame
+# bijection, the noise's seamless periodicity (`u == u + 1`), the bake's byte-for-byte determinism and the
+# density chain's clear gaps vs dense cores -- through `Maho::GetVolumetricCloud()`, so `VolumetricCloud.lib`
+# is never linked.
+# `GPUParticles` (M3-B) is the same kind of entry: `TestGPUParticlesPlugin` installs the GPU-particle
+# plugin ALONE (no Log, no Platform, no RHI, no Render, no VoxelSDF) and grades the whole CPU half -- the
+# 3D curl-noise field's numerical divergence (`|div v| < 1e-3`, which is what a discrete `curl(psi)` gives
+# for free because the mixed partials cancel in the same central difference), the lossless spawn-rate
+# accumulator, the lifetime expiry + slot recycling of a 40-frame run, the `GroundPlaneY` bounce
+# (clamped onto the floor, `vel.y` reversed and scaled by `Restitution`, the tangential speed damped by
+# `Friction`, energy strictly lost) and the external SDF resolve (pushed back out to `radius` from the
+# surface, a real upward bounce, zero penetration) -- through `Maho::GetGPUParticles()`, so
+# `GPUParticles.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
 	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture SpatialAccel VoxelSDF
-	SurfaceCache Atmosphere PostProcess Terrain Water Foliage)
+	SurfaceCache Atmosphere PostProcess Terrain Water Foliage VolumetricCloud GPUParticles)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -150,6 +168,15 @@ target_link_libraries(MahoSandbox PRIVATE
 	# one of its filters, the `bend * h*h` wind, the 32-byte blade packing and the interaction field's radial
 	# push / whole-texel re-projection / elastic recovery) is header-only too: include paths only, zero `.lib`.
 	Foliage.Interfaces
+	# `VolumetricCloud/IVolumetricCloud.h` (M3-A grades the Beer-Powder curve, the multiple-scattering octave
+	# sum, the dual-lobe phase, the spherical-shell intersection, the Bayer schedule, the periodic noise and
+	# the density chain) is header-only too: include paths only, zero `.lib`.
+	VolumetricCloud.Interfaces
+	# `GPUParticles/IGPUParticles.h` (M3-B grades the 64 B record layout, the divergence-free curl field, the
+	# spawn-rate accumulator, the lifetime recycling, both collision paths and the Reverse-Z soft-depth
+	# linearisation -- and re-exposes the header-only `KVoxelSdfGlsl` snippet its stages reuse) is header-only
+	# too: include paths only, zero `.lib`. `VoxelSDF.Interfaces` above already supplies the voxel snippet.
+	GPUParticles.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

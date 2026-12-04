@@ -53,3 +53,28 @@ add_subdirectory(Water)
 # this DLL never names `Terrain`, `Water`, `Atmosphere`, `PostProcess`, `VirtualTexture`, `NanoMesh`,
 # `GPUDriven` or `Projects/*`.
 add_subdirectory(Foliage)
+
+# `VolumetricCloud` is the sixth sibling (M3-A): a native `Texture3D` Perlin-Worley / Worley-FBM noise bake
+# (64^3 base shape + 32^3 detail erosion + a 256^2 weather map, every lattice coordinate hashed after
+# `mod(cell, period)` so the assets tile with zero seam), the Schneider Beer-Powder curve, the Wrenninge
+# three-octave multiple-scattering sum with its dual-lobe Henyey-Greenstein silver lining, a `CloudType`
+# driven height envelope, a 4x4 Bayer amortized raymarch with a `PrevViewProj` reprojection clamped to the
+# history's own 3x3 neighbourhood, and a `256^2` `R8_UNorm` ground cloud-shadow map.
+# Its dependency set is Math + RHI.Interfaces / Render.Interfaces / Log.Interfaces and NOTHING else: the
+# opaque scene's Reverse-Z depth arrives as a bare `FRHITextureHandle`, so this DLL never names
+# `Atmosphere`, `PostProcess`, `Terrain`, `Water`, `Foliage`, `GPUParticles`, `VoxelSDF` or `Projects/*`.
+add_subdirectory(VolumetricCloud)
+
+# `GPUParticles` is the seventh sibling (M3-B): a pure-GPU `Emit -> Simulate -> Compact -> DrawIndexedIndirect`
+# loop over a 64 B `std430` record and up to sixteen emitters, whose turbulence is the CURL of a vector
+# potential (a strictly divergence-free velocity field, so petals and fireflies swirl in real vortices instead
+# of clumping), whose collision is a full-scene no-penetration resolve against a `VoxelSDF` sparse brick volume
+# (plus a `GroundPlaneY` fallback) and whose billboards blend Additive (HDR magic dust) or AlphaBlend (petals /
+# water mist) with a Reverse-Z linear-depth soft edge. The Vulkan 1.1 / Mobile track runs the deterministic host
+# mirror of the same three passes and draws the identical sprites through ONE `DrawIndexed`.
+# Its dependency set is Math + RHI.Interfaces + the HEADER-ONLY VoxelSDF.Interfaces / Render.Interfaces /
+# Log.Interfaces and NOTHING else: the SDF arrives as two bare `FRHITextureHandle`s plus a plain CPU callback,
+# so this DLL names no `VolumetricCloud`, `Atmosphere`, `PostProcess`, `Terrain`, `Water`, `Foliage`,
+# `VirtualTexture`, `NanoMesh`, `GPUDriven`, `SurfaceCache` or `Projects/*` symbol -- and it keeps working with
+# `VoxelSDF.dll` absent.
+add_subdirectory(GPUParticles)

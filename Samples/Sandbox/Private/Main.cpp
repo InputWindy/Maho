@@ -53,6 +53,20 @@
 // the density mask, the optional ground colour) is a bare `FRHITextureHandle`, so no sibling plugin is
 // named here either.
 #include <Foliage/IFoliage.h>
+// M3-A: the INDEPENDENT volumetric-cloud plugin (a native `Texture3D` Perlin-Worley / Worley-FBM noise bake
+// + the Schneider Beer-Powder curve + the Wrenninge three-octave multiple-scattering sum with its dual-lobe
+// Henyey-Greenstein silver lining + a `CloudType` driven height envelope + a 4x4 Bayer temporal schedule +
+// a ground `R8_UNorm` cloud-shadow map). Header-only include path -- `VolumetricCloud.dll` is installed by
+// the anonymous module manager and resolved through `Maho::GetVolumetricCloud()`, never linked. Its ONLY
+// external texture is a bare `FRHITextureHandle` (the opaque scene's Reverse-Z depth), so no sibling plugin
+// is named here either.
+#include <VolumetricCloud/IVolumetricCloud.h>
+// M3-B: the INDEPENDENT GPU-particle plugin (64 B std430 records + up to sixteen emitters + a
+// divergence-free 3D curl-noise force + `VoxelSDF` no-penetration collision + Additive / AlphaBlend soft
+// billboards). Header-only include path -- `GPUParticles.dll` is installed by the anonymous module manager
+// and resolved through `Maho::GetGPUParticles()`, never linked. The optional SDF is a pair of bare
+// `FRHITextureHandle`s plus a plain CPU function pointer, so this plugin never names `VoxelSDF` either.
+#include <GPUParticles/IGPUParticles.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -16233,6 +16247,1044 @@ void TestFoliagePlugin()
 		"Foliage: UninstallAll unloaded Foliage.dll and withdrew the IFoliageService");
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M3-A: the INDEPENDENT `VolumetricCloud` plugin (the whole CPU half, no device)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn, verbatim from the plan:
+//   1. the Beer-Powder curve is an ENERGY curve -- exactly 0 at d == 0, ONE peak at d == ln(3)/2, strict
+//      decay afterwards, never negative -- because that peak-then-decay shape IS the powder look;
+//   2. three octaves of Wrenninge multiple scattering are STRICTLY greater than single scattering at every
+//      optical depth, which is the property that removes the dead-black cloud base;
+//   3. the dual-lobe Henyey-Greenstein phase is forward-dominant (the silver lining), integrates to 1 over
+//      the sphere (it is a probability density, not a weight) and keeps a soft back lobe;
+//   4. the spherical-shell intersection is exact in all four geometries (outside, below the deck, inside
+//      the shell, a miss) AND at the plugin's own 100 km planet radius, where the textbook quadratic would
+//      lose hundreds of metres to cancellation;
+//   5. the 4x4 Bayer schedule is a bijection: 16 frames cover all 16 pixels of a tile EXACTLY once;
+//   6. the baked noise really is a periodic tile (a seamless 3D torus, `u == u + 1`) and the bake is
+//      deterministic and byte-identical across calls;
+//   7. the density chain kills a clear texel and both layer boundaries, and the weather map covers the
+//      whole range -- there is a dense core AND a genuine gap inside one 30 km weather tile.
+//
+// Everything below runs with NO RHI / Render / Platform: the plugin is installed completely ALONE.
+void TestVolumetricCloudPlugin()
+{
+	// ── 0) the frozen layouts ─────────────────────────────────────────────────────────────────────────
+	static_assert(sizeof(Maho::FCloudGpuFrame) == 400u, "the cloud frame block is 400 bytes");
+	static_assert(sizeof(Maho::FCloudBakePush) == 16u, "the bake push block is one std430 uvec4 row");
+	static_assert(sizeof(Maho::FCloudShadowPush) == 32u, "the shadow push block is two std430 uvec4 rows");
+	static_assert(Maho::KCloudBaseShapeResolution == 64u && Maho::KCloudDetailResolution == 32u,
+		"the plan's 64^3 base shape and 32^3 detail erosion");
+	static_assert(Maho::KCloudWeatherMapResolution == 256u && Maho::KCloudShadowMapResolution == 256u,
+		"the plan's 256^2 weather map and 256^2 ground shadow map");
+	static_assert(Maho::KCloudBayerSize == 4u && Maho::KCloudBayerTiles == 16u,
+		"the plan's 4x4 Bayer schedule");
+	static_assert(Maho::KCloudMaxMultiScatterOctaves == 3u, "the plan's three scattering octaves");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetVolumetricCloud() == nullptr,
+		"VolumetricCloud: no IVolumetricCloudService exists before the DLL is installed");
+
+	const std::array<std::string_view, 1> Batch{ "VolumetricCloud" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("VolumetricCloud"),
+		"VolumetricCloud: InstallBatch installed VolumetricCloud.dll completely on its own");
+	Expect(Maho::GetRHI() == nullptr && Maho::GetRenderService() == nullptr
+			&& Maho::GetPlatform() == nullptr && Maho::GetAtmosphere() == nullptr
+			&& Maho::GetFoliage() == nullptr && Maho::GetWater() == nullptr,
+		"VolumetricCloud: zero window / GPU / render / ATMOSPHERE / FOLIAGE / WATER dependency -- the only "
+		"external texture is a bare FRHITextureHandle, so a cook process can drive the whole physical model");
+
+	Maho::IVolumetricCloudService* Clouds = Maho::GetVolumetricCloud();
+	Expect(Clouds != nullptr,
+		"VolumetricCloud: GetVolumetricCloud() resolved across the DLL boundary without RTTI");
+	if (Clouds == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 1) The configuration: a legal default, then a broken one that must be REPAIRED, not accepted
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	Maho::FCloudConfig Config{};
+	Expect(Clouds->Initialize(Config),
+		"VolumetricCloud: Initialize resolved the shell and the light model with no device");
+	Expect(Clouds->IsInitialized(), "VolumetricCloud: the service reports initialized");
+	Expect(!Clouds->IsGpuReady(),
+		"VolumetricCloud: with no RHI / Render installed the GPU half is absent (a CPU-only install)");
+	Expect(!Clouds->IsNoiseBaked(), "VolumetricCloud: nothing is baked before the first dispatch runs");
+
+	const Maho::FCloudConfig Defaults = Clouds->GetConfig();
+	std::printf("[VolumetricCloud] shell: %.0f..%.0f m over a %.0f km planet, tiles %.0f / %.0f / %.0f m\n",
+		static_cast<double>(Defaults.LayerBottomY), static_cast<double>(Defaults.LayerTopY),
+		static_cast<double>(Defaults.PlanetRadius / 1000.0f),
+		static_cast<double>(Defaults.BaseShapeTileMetres),
+		static_cast<double>(Defaults.DetailTileMetres), static_cast<double>(Defaults.WeatherTileMetres));
+	Expect(Defaults.LayerTopY > Defaults.LayerBottomY && Defaults.PlanetRadius >= 1000.0f,
+		"VolumetricCloud: the default shell is a positive-thickness layer over a real planet");
+
+	{
+		Maho::FCloudConfig Broken{};
+		Broken.LayerTopY = Broken.LayerBottomY - 500.0f; // an INVERTED layer
+		Broken.BaseShapeTileMetres = 0.0f;
+		Broken.DetailTileMetres = -10.0f;
+		Broken.StepCount = 4000u;
+		Broken.LightStepCount = 0u;
+		Broken.ShadowStepCount = 999u;
+		Broken.MultiScatter.Octaves = 7u;
+		Broken.WindDirection = Maho::FVec2{ 0.0f, 0.0f };
+		Expect(Clouds->Initialize(Broken),
+			"VolumetricCloud: a nonsensical configuration is accepted as a REPAIR, never as a crash");
+		const Maho::FCloudConfig Repaired = Clouds->GetConfig();
+		Expect(Repaired.LayerTopY >= Repaired.LayerBottomY + 50.0f,
+			"VolumetricCloud: HARD: an inverted layer was flipped onto the 50 m floor");
+		Expect(Repaired.BaseShapeTileMetres >= 100.0f && Repaired.DetailTileMetres >= 10.0f,
+			"VolumetricCloud: a zero / negative noise tile was clamped up");
+		Expect(Repaired.StepCount == 256u && Repaired.LightStepCount == 2u
+				&& Repaired.ShadowStepCount == 64u,
+			"VolumetricCloud: HARD: 4000 / 0 / 999 steps were clamped to 256 / 2 / 64");
+		Expect(Repaired.MultiScatter.Octaves == Maho::KCloudMaxMultiScatterOctaves,
+			"VolumetricCloud: seven octaves were clamped to the plan's three");
+		Expect(Repaired.WindDirection.X == 1.0f && Repaired.WindDirection.Y == 0.0f,
+			"VolumetricCloud: a zero wind direction fell back to +X instead of poisoning the advection");
+		Expect(Clouds->Initialize(Config), "VolumetricCloud: the original configuration was restored");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 2) Beer-Powder: 0 at 0, one analytic peak at ln(3)/2, monotone in and out, powder strength
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	const float PowderPeakD = std::log(3.0f) * 0.5f;
+	const float PowderPeak = Maho::EvaluateBeerPowderCpu(PowderPeakD);
+	const float PowderAnalytic = 4.0f / (3.0f * std::sqrt(3.0f));
+	std::printf("[VolumetricCloud] powder: peak %.5f at d=%.5f (analytic %.5f)\n",
+		static_cast<double>(PowderPeak), static_cast<double>(PowderPeakD),
+		static_cast<double>(PowderAnalytic));
+
+	Expect(Maho::EvaluateBeerPowderCpu(0.0f) == 0.0f,
+		"VolumetricCloud: HARD: the powder curve is EXACTLY 0 at d == 0 (a cloud with no density cannot glow)");
+	Expect(Maho::EvaluateBeerPowderCpu(-3.0f) == 0.0f,
+		"VolumetricCloud: a negative density is clamped, so the energy is never negative");
+	Expect(std::fabs(PowderPeak - PowderAnalytic) < 1.0e-5f,
+		"VolumetricCloud: HARD: the curve peaks at exactly 4 / (3 sqrt 3) when d == ln(3) / 2 -- the "
+		"analytic maximum of 2 exp(-d) (1 - exp(-2 d))");
+	{
+		bool bRising = true;
+		bool bFalling = true;
+		for (int Step = 0; Step < 48; ++Step)
+		{
+			const float Ratio = static_cast<float>(Step) / 48.0f;
+			const float A1 = PowderPeakD * Ratio;
+			const float A2 = PowderPeakD * (Ratio + 1.0f / 48.0f);
+			if (!(Maho::EvaluateBeerPowderCpu(A2) > Maho::EvaluateBeerPowderCpu(A1)))
+			{
+				bRising = false;
+			}
+			const float B1 = 1.0f + 3.0f * Ratio;
+			const float B2 = 1.0f + 3.0f * (Ratio + 1.0f / 48.0f);
+			if (!(Maho::EvaluateBeerPowderCpu(B2) < Maho::EvaluateBeerPowderCpu(B1)))
+			{
+				bFalling = false;
+			}
+		}
+		Expect(bRising, "VolumetricCloud: HARD: the curve strictly rises up to the peak (48 sub-steps)");
+		Expect(bFalling,
+			"VolumetricCloud: HARD: and strictly decays after it (4 -> 1.0 is 48 monotonically darker "
+			"steps, which is the thick-core falloff)");
+	}
+	{
+		const float Thin = Maho::EvaluateBeerPowderCpu(0.25f);
+		const float Thick = Maho::EvaluateBeerPowderCpu(8.0f);
+		std::printf("[VolumetricCloud] powder: thin(0.25)=%.4f thick(8)=%.3e\n", static_cast<double>(Thin),
+			static_cast<double>(Thick));
+		Expect(Thin > 0.5f && Thin > Thick * 100.0f,
+			"VolumetricCloud: HARD: a thin rim carries > 0.5 of the powder energy while an optically thick "
+			"core carries a hundred times less -- the sugar-powder contrast");
+		Expect(Thick > 0.0f && Thick < 1.0e-3f, "VolumetricCloud: the thick core is dim but never negative");
+		Expect(Maho::EvaluateBeerPowderCpu(0.5f, 0.0f) == 0.0f,
+			"VolumetricCloud: powder strength 0 disables the term entirely");
+		Expect(Maho::EvaluateBeerPowderCpu(0.5f, 1.0f) > Maho::EvaluateBeerPowderCpu(0.5f, 0.5f),
+			"VolumetricCloud: the strength mix is monotone");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 3) Multiple scattering: strictly > single scattering, matching an independent closed form
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// The TEST's own HG, written here so the assertion cannot inherit the plugin's rounding.
+	const auto OracleHg = [](float Cos, float G) -> float
+	{
+		const float Anisotropy = (G > 0.99f) ? 0.99f : ((G < -0.99f) ? -0.99f : G);
+		const float Safe = 1.0f + Anisotropy * Anisotropy - 2.0f * Anisotropy * Cos;
+		const float Clamped = (Safe > 1.0e-6f) ? Safe : 1.0e-6f;
+		return (1.0f - Anisotropy * Anisotropy) / (4.0f * Maho::KPi * Clamped * std::sqrt(Clamped));
+	};
+
+	Maho::FCloudMultiScatterParams Scatter{};
+	Scatter.Octaves = 1;
+	const float SingleScatter = Maho::EvaluateMultiScatteringCpu(6.0f, 0.35f, Scatter);
+	const float SingleThin = Maho::EvaluateMultiScatteringCpu(0.4f, 0.35f, Scatter);
+	Scatter.Octaves = Maho::KCloudMaxMultiScatterOctaves;
+	const float MultiScatter = Maho::EvaluateMultiScatteringCpu(6.0f, 0.35f, Scatter);
+	const float MultiThin = Maho::EvaluateMultiScatteringCpu(0.4f, 0.35f, Scatter);
+	std::printf("[VolumetricCloud] scattering: d=6 single=%.5f multi=%.5f (x%.2f) | d=0.4 single=%.5f "
+				"multi=%.5f (x%.2f)\n",
+		static_cast<double>(SingleScatter), static_cast<double>(MultiScatter),
+		static_cast<double>(MultiScatter / (SingleScatter > 0.0f ? SingleScatter : 1.0f)),
+		static_cast<double>(SingleThin), static_cast<double>(MultiThin),
+		static_cast<double>(MultiThin / (SingleThin > 0.0f ? SingleThin : 1.0f)));
+	Expect(SingleScatter > 0.0f && MultiScatter > SingleScatter * 2.0f,
+		"VolumetricCloud: HARD: at an optical depth of 6 the three octaves are more than 2x single "
+		"scattering -- the cream-warm cloud base instead of dead black");
+	Expect(MultiThin > SingleThin,
+		"VolumetricCloud: even a thin cloud gains from the higher octaves (every term is positive)");
+
+	{
+		// The independent closed form: sum_{n<3} A^n exp(-d B^n) DualLobeHG(cos, g0 C^n, g1 C^n).
+		float Oracle = 0.0f;
+		float Amplitude = 1.0f;
+		float DepthScale = 1.0f;
+		float PhaseScale = 1.0f;
+		for (std::uint32_t Octave = 0; Octave < Maho::KCloudMaxMultiScatterOctaves; ++Octave)
+		{
+			const float Forward = OracleHg(0.35f, Scatter.ForwardG * PhaseScale);
+			const float Backward = OracleHg(0.35f, Scatter.BackG * PhaseScale);
+			Oracle += Amplitude * std::exp(-6.0f * DepthScale)
+				* (Scatter.ForwardWeight * Forward + (1.0f - Scatter.ForwardWeight) * Backward);
+			Amplitude *= Scatter.A;
+			DepthScale *= Scatter.B;
+			PhaseScale *= Scatter.C;
+		}
+		Expect(std::fabs(MultiScatter - Oracle) < 1.0e-4f,
+			"VolumetricCloud: HARD: the CPU sum matches the test's own closed-form oracle to 1e-4 (the two "
+			"are literally the same sum, so the octave scaling cannot be silently wrong)");
+	}
+	{
+		// The deeper the cloud, the bigger the multiple-scattering win (that is the point of the octaves).
+		Scatter.Octaves = 1;
+		const float DeepSingle = Maho::EvaluateMultiScatteringCpu(20.0f, 0.0f, Scatter);
+		Scatter.Octaves = Maho::KCloudMaxMultiScatterOctaves;
+		const float DeepMulti = Maho::EvaluateMultiScatteringCpu(20.0f, 0.0f, Scatter);
+		Expect(DeepMulti > DeepSingle * 5.0f,
+			"VolumetricCloud: HARD: at d == 20 the octave sum is > 5x single scattering");
+		Scatter.Octaves = 1;
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 4) The dual-lobe phase: forward >> side, a normalised PDF, and a soft back lobe
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	const float PhaseForward = Maho::EvaluateDualLobeHgCpu(1.0f, 0.8f, -0.3f, 0.65f);
+	const float PhaseSide = Maho::EvaluateDualLobeHgCpu(0.0f, 0.8f, -0.3f, 0.65f);
+	const float PhaseBack = Maho::EvaluateDualLobeHgCpu(-1.0f, 0.8f, -0.3f, 0.65f);
+	std::printf("[VolumetricCloud] phase: forward=%.4f side=%.4f back=%.4f (f/s=%.0f)\n",
+		static_cast<double>(PhaseForward), static_cast<double>(PhaseSide), static_cast<double>(PhaseBack),
+		static_cast<double>(PhaseForward / (PhaseSide > 0.0f ? PhaseSide : 1.0f)));
+	Expect(PhaseForward > PhaseSide * 10.0f,
+		"VolumetricCloud: HARD: the forward lobe is more than 10x the side lobe -- that ratio IS the "
+		"silver lining around a back-lit cloud");
+	Expect(PhaseForward > PhaseBack * 3.0f,
+		"VolumetricCloud: and well above the back direction, so the rim wins over the face");
+	Expect(PhaseForward > 2.0f,
+		"VolumetricCloud: the forward value is the sharp g=0.8 peak mixed onto the weak g=-0.3 lobe (2.34), "
+		"not a flattened approximation");
+	{
+		// The sphere integral of a Henyey-Greenstein lobe is EXACTLY 1: `2 pi * integral p(cos) dcos`.
+		const int    Samples = 4096;
+		const double Pi = 3.14159265358979323846;
+		double       Integral = 0.0;
+		for (int Sample = 0; Sample < Samples; ++Sample)
+		{
+			const double Cos = -1.0 + 2.0 * (static_cast<double>(Sample) + 0.5)
+				/ static_cast<double>(Samples);
+			Integral += static_cast<double>(Maho::EvaluateDualLobeHgCpu(static_cast<float>(Cos), 0.8f,
+							 -0.3f, 0.65f))
+				* 2.0 * Pi;
+		}
+		Integral *= 2.0 / static_cast<double>(Samples);
+		std::printf("[VolumetricCloud] phase: sphere integral = %.6f (must be 1)\n", Integral);
+		Expect(std::fabs(Integral - 1.0) < 5.0e-3,
+			"VolumetricCloud: HARD: the dual-lobe phase integrates to 1 over the sphere -- it is a "
+			"normalised phase function, which is what makes the sun radiance physical");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 5) The spherical shell: four geometries, exact, and stable at the plugin's 100 km radius
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	{
+		const Maho::FVec3 Center{ 0.0f, 0.0f, 0.0f };
+		float             T0 = -1.0f;
+		float             T1 = -1.0f;
+
+		const bool bOutside = Maho::ComputeRaySphereShellIntersectionCpu(Maho::FVec3{ 0.0f, 0.0f, -4000.0f },
+			Maho::FVec3{ 0.0f, 0.0f, 1.0f }, Center, 1000.0f, 2000.0f, T0, T1);
+		Expect(bOutside && std::fabs(T0 - 2000.0f) < 1.0e-2f && std::fabs(T1 - 3000.0f) < 1.0e-2f,
+			"VolumetricCloud: HARD: a ray from outside crosses a 1..2 km shell at exactly [2000, 3000]");
+
+		const bool bBelow = Maho::ComputeRaySphereShellIntersectionCpu(Maho::FVec3{ 0.0f, 0.0f, 0.0f },
+			Maho::FVec3{ 1.0f, 0.0f, 0.0f }, Center, 1000.0f, 2000.0f, T0, T1);
+		Expect(bBelow && std::fabs(T0 - 1000.0f) < 1.0e-2f && std::fabs(T1 - 2000.0f) < 1.0e-2f,
+			"VolumetricCloud: HARD: an eye INSIDE the inner sphere starts at the inner exit (below the deck, "
+			"looking up, is the same problem)");
+
+		const bool bInside = Maho::ComputeRaySphereShellIntersectionCpu(Maho::FVec3{ 0.0f, 1500.0f, 0.0f },
+			Maho::FVec3{ 1.0f, 0.0f, 0.0f }, Center, 1000.0f, 2000.0f, T0, T1);
+		const float ExpectedChord = std::sqrt(2000.0f * 2000.0f - 1500.0f * 1500.0f);
+		Expect(bInside && std::fabs(T0) < 1.0e-3f && std::fabs(T1 - ExpectedChord) < 1.0e-2f,
+			"VolumetricCloud: HARD: an eye INSIDE the shell starts at 0 and leaves at the exact chord "
+			"sqrt(R^2 - p^2)");
+
+		Expect(!Maho::ComputeRaySphereShellIntersectionCpu(Maho::FVec3{ 0.0f, 0.0f, -5000.0f },
+				   Maho::FVec3{ 0.0f, 1.0f, 0.0f }, Center, 1000.0f, 2000.0f, T0, T1),
+			"VolumetricCloud: a tangential miss returns false instead of a bogus interval");
+
+		// The plugin's OWN geometry: a 100 km planet with a 1200 m deck, the camera 640 m above its base.
+		const Maho::FVec3 PlanetCenter{ 0.0f, -Defaults.PlanetRadius, 0.0f };
+		const float InnerRadius = Defaults.PlanetRadius + Defaults.LayerBottomY;
+		const float OuterRadius = Defaults.PlanetRadius + Defaults.LayerTopY;
+		const float CameraY = PlanetCenter.Y + InnerRadius + 640.0f;
+		const bool bPlanet = Maho::ComputeRaySphereShellIntersectionCpu(
+			Maho::FVec3{ 0.0f, CameraY, 0.0f }, Maho::FVec3{ 0.0f, 1.0f, 0.0f }, PlanetCenter, InnerRadius,
+			OuterRadius, T0, T1);
+		std::printf("[VolumetricCloud] shell: 100 km planet, camera 640 m above the base -> [%.3f, %.3f]\n",
+			static_cast<double>(T0), static_cast<double>(T1));
+		Expect(bPlanet && std::fabs(T1 - 560.0f) < 0.5f,
+			"VolumetricCloud: HARD: on the plugin's own 100 km shell the camera 640 m above the base has "
+			"EXACTLY 560 m of cloud above it -- the stable cross-product form, not a cancelled quadratic");
+		Expect(std::fabs(T0) < 0.5f || T0 == 0.0f, "VolumetricCloud: and the interval starts at the eye");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 6) The height envelope: flat base, round top, and the three cloud types really differ
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	Expect(Maho::EvaluateCloudHeightProfileCpu(0.0f, 0.5f) == 0.0f
+			&& Maho::EvaluateCloudHeightProfileCpu(1.0f, 0.5f) == 0.0f,
+		"VolumetricCloud: HARD: the envelope is EXACTLY 0 at the layer's base and its top");
+	Expect(Maho::EvaluateCloudHeightProfileCpu(-0.4f, 0.5f) == 0.0f
+			&& Maho::EvaluateCloudHeightProfileCpu(1.4f, 0.5f) == 0.0f,
+		"VolumetricCloud: and outside the layer, so the shell can never leak density");
+	{
+		const float StratusBase = Maho::EvaluateCloudHeightProfileCpu(0.02f, 0.0f);
+		const float CumulusBase = Maho::EvaluateCloudHeightProfileCpu(0.02f, 0.5f);
+		const float StratusTop = Maho::EvaluateCloudHeightProfileCpu(0.90f, 0.0f);
+		const float CumulusTop = Maho::EvaluateCloudHeightProfileCpu(0.90f, 0.5f);
+		const float TowerTop = Maho::EvaluateCloudHeightProfileCpu(0.90f, 1.0f);
+		std::printf("[VolumetricCloud] envelope: base(0.02) stratus=%.3f cumulus=%.3f | top(0.90) "
+					"stratus=%.3f cumulus=%.3f tower=%.3f\n",
+			static_cast<double>(StratusBase), static_cast<double>(CumulusBase),
+			static_cast<double>(StratusTop), static_cast<double>(CumulusTop),
+			static_cast<double>(TowerTop));
+		Expect(StratusBase > 0.05f && CumulusBase > 0.005f,
+			"VolumetricCloud: HARD: the base is FLAT -- 2 % up the layer already carries density");
+		Expect(StratusTop > CumulusTop * 4.0f,
+			"VolumetricCloud: HARD: a stratus keeps its slab to the top while a cumulus has rounded off -- "
+			"the same normalised height, two different shapes");
+		Expect(TowerTop > CumulusTop,
+			"VolumetricCloud: and a cumulonimbus keeps its column even higher than a cumulus");
+		bool bRisesAtBase = true;
+		bool bFallsAtTop = true;
+		for (int Step = 0; Step < 24; ++Step)
+		{
+			// The FOOT: the envelope must not fall in the lower third (that is the flat, solid base).
+			const float A = static_cast<float>(Step) / 80.0f;
+			const float B = static_cast<float>(Step + 1) / 80.0f;
+			if (!(Maho::EvaluateCloudHeightProfileCpu(B, 0.5f)
+					>= Maho::EvaluateCloudHeightProfileCpu(A, 0.5f)))
+			{
+				bRisesAtBase = false;
+			}
+			// The CROWN: and it must not rise in the last few percent (that is the rounded top).
+			const float C = 0.94f + 0.06f * static_cast<float>(Step) / 24.0f;
+			const float D = 0.94f + 0.06f * static_cast<float>(Step + 1) / 24.0f;
+			if (!(Maho::EvaluateCloudHeightProfileCpu(D, 0.5f)
+					<= Maho::EvaluateCloudHeightProfileCpu(C, 0.5f)))
+			{
+				bFallsAtTop = false;
+			}
+		}
+		Expect(bRisesAtBase,
+			"VolumetricCloud: the foot of a cumulus is monotone (a flat, solid base rather than a lens)");
+		Expect(bFallsAtTop, "VolumetricCloud: and its crown is monotone the other way (a rounded top)");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 7) The 4x4 Bayer schedule: 16 frames, 16 pixels, every pixel EXACTLY once
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	{
+		std::array<int, Maho::KCloudBayerTiles> Hits{};
+		bool bRankMatches = true;
+		bool bPeriodic = true;
+		bool bInRange = true;
+		for (std::uint32_t Frame = 0; Frame < Maho::KCloudBayerTiles; ++Frame)
+		{
+			const Maho::FCloudBayerOffset Offset = Maho::ComputeBayer4x4OffsetCpu(Frame);
+			if (Offset.X >= Maho::KCloudBayerSize || Offset.Y >= Maho::KCloudBayerSize)
+			{
+				bInRange = false;
+				continue;
+			}
+			++Hits[Offset.Y * Maho::KCloudBayerSize + Offset.X];
+			// The schedule and the rank must be exact inverses: the shader compares the RANK, the CPU
+			// reports the OFFSET, and the two have to describe the same pixel.
+			bRankMatches = bRankMatches && (Maho::CloudBayerRankCpu(Offset.X, Offset.Y) == Frame);
+			const Maho::FCloudBayerOffset Later = Maho::ComputeBayer4x4OffsetCpu(Frame + 16u * 7u);
+			bPeriodic = bPeriodic && (Later.X == Offset.X && Later.Y == Offset.Y);
+		}
+		int MinHits = std::numeric_limits<int>::max();
+		int MaxHits = 0;
+		for (const int Hit : Hits)
+		{
+			MinHits = (std::min)(MinHits, Hit);
+			MaxHits = (std::max)(MaxHits, Hit);
+		}
+		std::printf("[VolumetricCloud] bayer: 16 frames, hits per tile pixel min=%d max=%d\n", MinHits,
+			MaxHits);
+		Expect(bInRange, "VolumetricCloud: every offset lands inside the 4x4 tile");
+		Expect(MinHits == 1 && MaxHits == 1,
+			"VolumetricCloud: HARD: the 16 frames cover ALL 16 pixels of a tile exactly once -- zero repeats "
+			"and zero holes, which is what makes the amortized march lossless over a cycle");
+		Expect(bRankMatches,
+			"VolumetricCloud: HARD: ComputeBayer4x4OffsetCpu is the exact inverse of CloudBayerRankCpu (the "
+			"CPU report and the shader's comparison describe the same pixel)");
+		Expect(bPeriodic, "VolumetricCloud: the schedule repeats with period 16");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 8) The noise: a seamless periodic torus, deterministic, and not a flat field
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	{
+		float WorstSeam = 0.0f;
+		for (std::uint32_t Asset = 0; Asset < 2u; ++Asset)
+		{
+			for (int Sample = 0; Sample < 96; ++Sample)
+			{
+				const float U = 0.07f + 0.83f * (static_cast<float>(Sample % 17) / 17.0f);
+				const float V = 0.11f + 0.79f * (static_cast<float>((Sample / 17) % 17) / 17.0f);
+				const float W = 0.23f + 0.61f * (static_cast<float>((Sample / 289) % 17) / 17.0f);
+				const Maho::FVec3 Uv{ U, V, W };
+				const Maho::FVec4 A = Clouds->EvaluateNoiseFieldCpu(Asset, Uv);
+				const Maho::FVec4 B = Clouds->EvaluateNoiseFieldCpu(Asset, Maho::FVec3{ U + 1.0f, V, W });
+				const Maho::FVec4 C = Clouds->EvaluateNoiseFieldCpu(Asset, Maho::FVec3{ U, V, W + 1.0f });
+				const float DeltaB = (std::max)((std::max)(std::fabs(A.X - B.X), std::fabs(A.Y - B.Y)),
+					(std::max)(std::fabs(A.Z - B.Z), std::fabs(A.W - B.W)));
+				const float DeltaC = (std::max)((std::max)(std::fabs(A.X - C.X), std::fabs(A.Y - C.Y)),
+					(std::max)(std::fabs(A.Z - C.Z), std::fabs(A.W - C.W)));
+				WorstSeam = (std::max)(WorstSeam, (std::max)(DeltaB, DeltaC));
+			}
+		}
+		std::printf("[VolumetricCloud] noise: worst one-tile seam across 192 probes = %.3e\n",
+			static_cast<double>(WorstSeam));
+		Expect(WorstSeam < 1.0e-4f,
+			"VolumetricCloud: HARD: the baked field is a PERIODIC TILE -- sampling u and u + 1 is the same "
+			"value, so a 6 km noise volume tiles an infinite sky with zero seam");
+
+		{
+			const Maho::FVec4 WeatherA = Clouds->EvaluateNoiseFieldCpu(2u, Maho::FVec3{ 0.31f, 0.77f, 0.0f });
+			const Maho::FVec4 WeatherB = Clouds->EvaluateNoiseFieldCpu(2u,
+				Maho::FVec3{ 1.31f, 0.77f, 0.0f });
+			Expect(std::fabs(WeatherA.X - WeatherB.X) < 1.0e-4f
+					&& std::fabs(WeatherA.Z - WeatherB.Z) < 1.0e-4f,
+				"VolumetricCloud: the weather map is periodic too (the wind can advect it forever)");
+		}
+
+		float MinShape = 2.0f;
+		float MaxShape = -1.0f;
+		float SumShape = 0.0f;
+		int   ShapeCount = 0;
+		for (std::uint32_t Index = 0; Index < 512u; ++Index)
+		{
+			const std::uint32_t X = (Index * 37u + 11u) % Maho::KCloudBaseShapeResolution;
+			const std::uint32_t Y = (Index * 59u + 23u) % Maho::KCloudBaseShapeResolution;
+			const std::uint32_t Z = (Index * 83u + 41u) % Maho::KCloudBaseShapeResolution;
+			const Maho::FVec4 Value = Clouds->EvaluateNoiseTexelCpu(0u, X, Y, Z);
+			MinShape = (std::min)(MinShape, Value.X);
+			MaxShape = (std::max)(MaxShape, Value.X);
+			SumShape += Value.X;
+			++ShapeCount;
+		}
+		std::printf("[VolumetricCloud] noise: base shape R over 512 texels [%.3f, %.3f] mean %.3f\n",
+			static_cast<double>(MinShape), static_cast<double>(MaxShape),
+			static_cast<double>(SumShape / static_cast<float>(ShapeCount)));
+		Expect(MaxShape - MinShape > 0.25f,
+			"VolumetricCloud: HARD: the Perlin-Worley channel is a real field (a 0.25+ spread over the "
+			"Schneider dilate), not a constant that would shade as a flat slab");
+
+		// The bake is deterministic: the same asset twice is byte-identical (the seeds are frozen).
+		const std::size_t DetailBytes = static_cast<std::size_t>(Maho::KCloudDetailResolution)
+			* Maho::KCloudDetailResolution * Maho::KCloudDetailResolution * 4u;
+		std::vector<std::uint8_t> DetailA(DetailBytes, 0u);
+		std::vector<std::uint8_t> DetailB(DetailBytes, 0u);
+		Expect(Clouds->BakeNoiseCpu(1u, DetailA) && Clouds->BakeNoiseCpu(1u, DetailB),
+			"VolumetricCloud: the 32^3 detail erosion volume baked on the CPU");
+		Expect(std::memcmp(DetailA.data(), DetailB.data(), DetailBytes) == 0,
+			"VolumetricCloud: HARD: the bake is BIT-IDENTICAL across calls -- a frozen seed, not a random "
+			"field, so a regression can diff the volume");
+		{
+			std::size_t NonZero = 0u;
+			for (const std::uint8_t Value : DetailA)
+			{
+				if (Value != 0u)
+				{
+					++NonZero;
+				}
+			}
+			Expect(NonZero > DetailBytes / 2u,
+				"VolumetricCloud: the erosion volume is mostly non-zero (it erodes, it does not blank)");
+		}
+		std::vector<std::uint8_t> TooSmall(16u, 0u);
+		Expect(!Clouds->BakeNoiseCpu(0u, TooSmall),
+			"VolumetricCloud: a short output buffer is refused instead of overrun");
+		Expect(!Clouds->BakeNoiseCpu(9u, DetailA), "VolumetricCloud: an unknown asset id is refused");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 9) The density chain: clear gaps, dense cores, dead boundaries, a thicker rainy core
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	{
+		const float MidY = 0.5f * (Defaults.LayerBottomY + Defaults.LayerTopY);
+		Expect(Clouds->EvaluateDensityCpu(Maho::FVec3{ 0.0f, Defaults.LayerBottomY - 60.0f, 0.0f }) == 0.0f,
+			"VolumetricCloud: below the cloud base the density is exactly 0");
+		Expect(Clouds->EvaluateDensityCpu(Maho::FVec3{ 0.0f, Defaults.LayerTopY + 60.0f, 0.0f }) == 0.0f,
+			"VolumetricCloud: above the cloud top the density is exactly 0");
+
+		float MinDensity = 1.0e9f;
+		float MaxDensity = -1.0f;
+		int   DenseSamples = 0;
+		int   ClearSamples = 0;
+		int   TotalSamples = 0;
+		for (int Index = 0; Index < 900; ++Index)
+		{
+			const float X = -14000.0f + 28000.0f * (static_cast<float>(Index % 30) / 29.0f);
+			const float Z = -14000.0f + 28000.0f * (static_cast<float>(Index / 30) / 29.0f);
+			const float Density = Clouds->EvaluateDensityCpu(Maho::FVec3{ X, MidY, Z });
+			MinDensity = (std::min)(MinDensity, Density);
+			MaxDensity = (std::max)(MaxDensity, Density);
+			if (Density > 0.01f)
+			{
+				++DenseSamples;
+			}
+			if (Density == 0.0f)
+			{
+				++ClearSamples;
+			}
+			++TotalSamples;
+		}
+		std::printf("[VolumetricCloud] density: %.2f..%.2f 1/m over a 28 km sweep, dense=%d clear=%d of %d\n",
+			static_cast<double>(MinDensity), static_cast<double>(MaxDensity), DenseSamples, ClearSamples,
+			TotalSamples);
+		Expect(MaxDensity > 0.02f,
+			"VolumetricCloud: HARD: there is a dense core (an extinction above 0.02 /m) inside one weather "
+			"tile -- an opaque cloud exists");
+		Expect(ClearSamples > 0,
+			"VolumetricCloud: HARD: and there is a genuinely CLEAR column (exactly 0) -- the coverage remap "
+			"really opens holes instead of flooding the sky");
+		Expect(ClearSamples < TotalSamples && DenseSamples > TotalSamples / 10,
+			"VolumetricCloud: both classes are populated (a sky, not a slab and not a vacuum)");
+	}
+
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	// 10) The GLSL snippet: every name the shaders rely on is actually declared
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+	{
+		const std::string Source = Maho::BuildVolumetricCloudGlsl("void main() {}\n");
+		Expect(Source.rfind("#version 450", 0u) == 0u,
+			"VolumetricCloud: BuildVolumetricCloudGlsl starts with the version directive");
+		const char* const Required[] = { "CloudHeightProfile", "CloudDualLobeHg", "CloudMultiScattering",
+			"CloudBeerPowder", "CloudShellInterval", "CloudBayerRank", "CloudThresholdRemap",
+			"CloudReconstructWorldPosition", "uMultiScatter", "uPhaseParams", "uReprojectParams" };
+		bool bAllPresent = true;
+		for (const char* Name : Required)
+		{
+			bAllPresent = bAllPresent && (Source.find(Name) != std::string::npos);
+		}
+		Expect(bAllPresent,
+			"VolumetricCloud: the public GLSL snippet declares every function and every uniform member the "
+			"cloud stages (and a consumer) name");
+		const std::string WithDefines = Maho::BuildVolumetricCloudGlsl("void main() {}\n",
+			"#define CLOUD_TEST 1\n");
+		Expect(WithDefines.find("#define CLOUD_TEST 1") != std::string::npos
+				&& WithDefines.find("#define CLOUD_TEST 1") < WithDefines.find("CloudFrame"),
+			"VolumetricCloud: the extra #define block is inserted before the snippet (a variant can be built "
+			"from one source)");
+	}
+
+	Clouds->Shutdown();
+	Expect(!Clouds->IsInitialized(), "VolumetricCloud: Shutdown cleared the configuration");
+	Expect(!Clouds->IsNoiseBaked(), "VolumetricCloud: HARD: no bake survives Shutdown");
+	Expect(!Clouds->GetCloudShadowTexture().IsValid() && !Clouds->GetBaseShapeTexture().IsValid()
+			&& !Clouds->GetCloudHistoryTexture().IsValid(),
+		"VolumetricCloud: HARD: no GPU handle survives a CPU-only Shutdown");
+
+	Modules.UninstallAll();
+	Expect(Maho::GetVolumetricCloud() == nullptr && Modules.InstalledCount() == 0,
+		"VolumetricCloud: UninstallAll unloaded VolumetricCloud.dll and withdrew the service");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// M3-B: the INDEPENDENT `GPUParticles` plugin (the whole CPU half, no device)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn, verbatim from the plan:
+//   1. the 3D turbulence is the CURL of a vector potential, so its numerical divergence is below 1e-3 --
+//      that is what makes a vortex field incompressible instead of a random walk that clumps;
+//   2. a particle is emitted with the emitter's own position / velocity / colour / lifetime / size, the
+//      lifetime really expires, and the expired slot is RECYCLED (a long run emits far more particles than
+//      the capacity without ever exceeding it);
+//   3. the `GroundPlaneY` fallback clamps the particle onto the floor and reverses `vel.y` scaled by
+//      `Restitution` -- the bounce loses energy and the particle never sinks below the surface;
+//   4. the external SDF resolve pushes a penetrating particle back out to `radius` from the surface,
+//      reverses the normal velocity with `Restitution`, damps the tangential one by `Friction`, and the
+//      particle NEVER ends up inside the surface;
+//   5. the curl noise really deflects a particle that was launched perfectly straight, and switching it
+//      off leaves that particle exactly on its axis.
+//
+// Everything below runs with NO RHI / Render / Platform / VoxelSDF: the plugin is installed completely
+// ALONE, and the SDF arrives as a plain CPU function pointer (never `GetVoxelSDF()`).
+void TestGPUParticlesPlugin()
+{
+	// ── 0) the frozen layouts ─────────────────────────────────────────────────────────────────────────
+	static_assert(sizeof(Maho::FGpuParticle) == 64u, "the plan's 64 B std430 particle record");
+	static_assert(sizeof(Maho::FParticleEmitterDesc) == 144u, "one emitter is nine std140 rows");
+	static_assert(sizeof(Maho::FParticleGpuFrame) == 2688u, "the particle frame block is 2688 bytes");
+	static_assert(Maho::KGPUParticlesMaxParticles == 65536u && Maho::KGPUParticlesMaxCapacity == 262144u,
+		"the plan's 64 K default and 256 K ceiling");
+	static_assert(Maho::KGPUParticlesMaxEmitters == 16u, "the plan's sixteen emitters");
+	static_assert(Maho::KGPUParticlesIndexCount == 6u, "a billboard is two triangles");
+
+	Maho::FModuleManager Modules;
+	Modules.SetShadowCopyEnabled(true);
+
+	Expect(Maho::GetGPUParticles() == nullptr,
+		"GPUParticles: no IGPUParticlesService exists before the DLL is installed");
+
+	const std::array<std::string_view, 1> Batch{ "GPUParticles" };
+	Expect(Modules.InstallBatch(Batch) && Modules.IsInstalled("GPUParticles"),
+		"GPUParticles: InstallBatch installed GPUParticles.dll completely on its own");
+	Expect(Maho::GetRHI() == nullptr && Maho::GetRenderService() == nullptr
+			&& Maho::GetPlatform() == nullptr && Maho::GetVoxelSDF() == nullptr
+			&& Maho::GetVolumetricCloud() == nullptr,
+		"GPUParticles: zero window / GPU / render / VOXELSDF / VOLUMETRICCLOUD dependency -- the SDF is two "
+		"bare handles plus a plain function pointer, so a cook process can drive the whole loop");
+
+	Maho::IGPUParticlesService* Particles = Maho::GetGPUParticles();
+	Expect(Particles != nullptr,
+		"GPUParticles: GetGPUParticles() resolved across the DLL boundary without RTTI");
+	if (Particles == nullptr)
+	{
+		Modules.UninstallAll();
+		return;
+	}
+
+	// ── 1) The configuration: a legal default, then a broken one that must be REPAIRED ───────────────
+	Maho::FParticlesConfig Config{};
+	Config.MaxParticles = 128;
+	Config.MaxEmitters = 2;
+	Config.CollisionSubSteps = 1;
+	Expect(Particles->Initialize(Config),
+		"GPUParticles: Initialize resolved the configuration with no device");
+	Expect(Particles->IsInitialized(), "GPUParticles: the service reports initialized");
+	Expect(!Particles->IsGpuReady(),
+		"GPUParticles: with no RHI / Render installed the GPU half is absent (a CPU-only install)");
+	Expect(!Particles->IsGpuSimulationActive()
+			&& Particles->GetSimulationPath() == Maho::EParticleSimulationPath::CpuFallback,
+		"GPUParticles: the CPU-only install reports the deterministic fallback path");
+
+	{
+		Maho::FParticlesConfig Broken{};
+		Broken.MaxParticles = 7u;          // below one workgroup
+		Broken.MaxEmitters = 900u;         // far past the sixteen slots
+		Broken.NearZ = 0.0f;
+		Broken.FarZ = -5.0f;
+		Broken.SoftParticleDistance = 0.0f;
+		Broken.CollisionSubSteps = 99u;
+		Broken.ColorFormat = Maho::ERHIFormat::Unknown;
+		Broken.DepthFormat = Maho::ERHIFormat::Unknown;
+		Expect(Particles->Initialize(Broken),
+			"GPUParticles: a nonsensical configuration is accepted as a REPAIR, never as a crash");
+		const Maho::FParticlesConfig Repaired = Particles->GetConfig();
+		Expect(Repaired.MaxParticles == Maho::KGPUParticlesGroupSize,
+			"GPUParticles: HARD: a 7-particle capacity was rounded UP to one whole workgroup (64)");
+		Expect(Repaired.MaxEmitters == Maho::KGPUParticlesMaxEmitters,
+			"GPUParticles: HARD: 900 emitters were clamped to the plan's sixteen");
+		Expect(Repaired.NearZ > 0.0f && Repaired.FarZ > Repaired.NearZ,
+			"GPUParticles: a zero near plane / inverted far plane were repaired (the Reverse-Z inverse must "
+			"never divide by zero)");
+		Expect(Repaired.SoftParticleDistance > 0.0f && Repaired.CollisionSubSteps == 4u,
+			"GPUParticles: the soft distance and the 99 sub-steps were clamped into their legal ranges");
+		Expect(Repaired.ColorFormat == Maho::ERHIFormat::R8G8B8A8_UNorm
+				&& Repaired.DepthFormat == Maho::ERHIFormat::D32_SFloat,
+			"GPUParticles: an Unknown colour / depth format fell back to the Reverse-Z defaults");
+		Expect(Particles->Initialize(Config), "GPUParticles: the original configuration was restored");
+	}
+
+	// ── 2) The 3D curl noise: strictly divergence-free, and a real field ─────────────────────────────
+	{
+		float WorstDivergence = 0.0f;
+		float SumMagnitude = 0.0f;
+		float MaxMagnitude = 0.0f;
+		int   Samples = 0;
+		for (int Z = 0; Z < 4; ++Z)
+		{
+			for (int Y = 0; Y < 4; ++Y)
+			{
+				for (int X = 0; X < 4; ++X)
+				{
+					const Maho::FVec3 P{ -3.1f + 1.7f * static_cast<float>(X),
+						-2.3f + 1.3f * static_cast<float>(Y), -1.9f + 1.1f * static_cast<float>(Z) };
+					const float Divergence = Maho::ComputeCurlDivergenceCpu(P, 0.75f);
+					WorstDivergence = (std::max)(WorstDivergence, std::fabs(Divergence));
+					const float Magnitude = Maho::ComputeCurlNoise3DCpu(P, 0.75f).Length();
+					SumMagnitude += Magnitude;
+					MaxMagnitude = (std::max)(MaxMagnitude, Magnitude);
+					++Samples;
+				}
+			}
+		}
+		const float MeanMagnitude = SumMagnitude / static_cast<float>(Samples);
+		std::printf("[GPUParticles] curl: |div| <= %.3e over %d probes, |v| mean %.4f max %.4f\n",
+			static_cast<double>(WorstDivergence), Samples, static_cast<double>(MeanMagnitude),
+			static_cast<double>(MaxMagnitude));
+		Expect(WorstDivergence < 1.0e-3f,
+			"GPUParticles: HARD: the 3D curl-noise field is DIVERGENCE-FREE (|div v| < 1e-3 over 64 probes) "
+			"-- the mixed partials cancel in the same central difference, so the turbulence is incompressible "
+			"and particles swirl instead of clumping");
+		Expect(MeanMagnitude > 0.05f && MaxMagnitude > 0.15f,
+			"GPUParticles: HARD: the field is not the zero field -- the vector potential really varies over "
+			"the lattice, so the particles get a real vortex force");
+		{
+			// Two neighbouring probes must differ (the field has spatial structure, not a constant push).
+			const Maho::FVec3 A = Maho::ComputeCurlNoise3DCpu(Maho::FVec3{ 0.4f, 0.7f, -0.2f }, 0.75f);
+			const Maho::FVec3 B = Maho::ComputeCurlNoise3DCpu(Maho::FVec3{ 0.9f, 0.7f, -0.2f }, 0.75f);
+			Expect((A - B).Length() > 1.0e-2f,
+				"GPUParticles: the curl field varies over half a metre (a vortex, not a global wind)");
+		}
+	}
+
+	// ── 3) Emission, lifetime expiry and slot recycling (the whole host frame) ───────────────────────
+	{
+		Maho::FParticleEmitterDesc Emitter{};
+		Emitter.Position = Maho::FVec3{ 1.0f, 2.0f, 3.0f };
+		Emitter.Shape = static_cast<std::uint32_t>(Maho::EParticleEmitterShape::Point);
+		Emitter.Direction = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+		Emitter.ConeAngle = 0.0f;
+		Emitter.ColorStart = Maho::FVec3{ 3.0f, 1.5f, 0.5f };
+		Emitter.ColorEnd = Maho::FVec3{ 0.2f, 0.05f, 0.0f };
+		Emitter.LifetimeMin = 0.4f;
+		Emitter.LifetimeMax = 0.4f;
+		Emitter.SizeStart = 0.2f;
+		Emitter.SizeEnd = 0.05f;
+		Emitter.SpeedMin = 0.0f;
+		Emitter.SpeedMax = 0.0f;
+		Emitter.GravityScale = 0.0f;
+		Emitter.Turbulence = 0.0f;
+		Emitter.Rate = 200.0f;
+
+		const std::array<Maho::FParticleEmitterDesc, 1> Emitters{ Emitter };
+
+		Maho::FParticlesFrameDesc Desc{};
+		Desc.Emitters = std::span<const Maho::FParticleEmitterDesc>(Emitters.data(), Emitters.size());
+		Desc.DeltaSeconds = 0.05f;
+		Desc.TimeSeconds = 0.0f;
+		Desc.Sim.Gravity = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Desc.Sim.GlobalWind = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Desc.Sim.Drag = 0.0f;
+		Desc.Sim.CurlAmplitude = 0.0f;
+		Desc.Sim.RestitutionScale = 1.0f;
+		Desc.Sim.bGroundCollision = false;
+
+		std::uint32_t LastAlive = 0u;
+		std::uint32_t PeakAlive = 0u;
+		for (std::uint32_t Frame = 0u; Frame < 40u; ++Frame)
+		{
+			Desc.TimeSeconds = static_cast<float>(Frame) * 0.05f;
+			LastAlive = Particles->SimulateFrameCpu(Desc);
+			PeakAlive = (std::max)(PeakAlive, LastAlive);
+		}
+		const Maho::FParticlesStats AfterRun = Particles->GetStats();
+		std::printf("[GPUParticles] emit: 40 frames -> emitted=%llu alive=%u peak=%u capacity=%u\n",
+			static_cast<unsigned long long>(AfterRun.TotalEmitted), LastAlive, PeakAlive,
+			Particles->GetParticleCapacity());
+		Expect(AfterRun.TotalEmitted > 300u,
+			"GPUParticles: HARD: 40 frames at 200/s x 0.05 s emitted > 300 particles (the rate accumulator "
+			"is lossless and the dead list handed out real slots)");
+		Expect(LastAlive > 40u && LastAlive <= Particles->GetParticleCapacity(),
+			"GPUParticles: HARD: the live population settled inside the capacity (a 0.4 s lifetime at 10 "
+			"spawns/frame is ~80 alive)");
+		Expect(PeakAlive <= Particles->GetParticleCapacity(),
+			"GPUParticles: HARD: the alive count NEVER exceeded the capacity -- slots are recycled, not "
+			"appended to");
+		Expect(AfterRun.TotalEmitted > Particles->GetParticleCapacity() * 2u,
+			"GPUParticles: HARD: far more particles were emitted than the buffer can hold, which is only "
+			"possible if expired slots come back through the dead list");
+
+		{
+			// The very first live record must carry the emitter's own position (a Point shape) and its
+			// HDR birth colour -- the spawn kernel is what turned the emitter into a particle.
+			const std::span<const Maho::FGpuParticle> Records = Particles->GetCpuParticles();
+			bool  bFound = false;
+			float WorstDistance = 0.0f;
+			for (const Maho::FGpuParticle& Record : Records)
+			{
+				if (!(Record.VelocityAndLife.W > 0.0f))
+				{
+					continue;
+				}
+				const Maho::FVec3 Position{ Record.PositionAndAge.X, Record.PositionAndAge.Y,
+					Record.PositionAndAge.Z };
+				WorstDistance = (Position - Emitter.Position).Length();
+				Expect(Record.Color.X > 2.0f && Record.SizeRotParam.X > 0.1f
+						&& Record.SizeRotParam.W == 0.0f,
+					"GPUParticles: a live record carries the emitter's HDR birth colour, a real size and its "
+					"emitter id");
+				Expect(std::fabs(Record.VelocityAndLife.W - 0.4f) < 1.0e-5f,
+					"GPUParticles: its lifetime is the emitter's own (0.4 s)");
+				bFound = true;
+				break;
+			}
+			Expect(bFound && WorstDistance < 1.0e-4f,
+				"GPUParticles: HARD: a Point emitter spawns exactly at its own position");
+		}
+
+		// Switch the emitter off: one lifetime later every slot must be back in the dead list.
+		Maho::FParticleEmitterDesc Muted = Emitter;
+		Muted.Flags = 0u;
+		const std::array<Maho::FParticleEmitterDesc, 1> MutedSet{ Muted };
+		Desc.Emitters = std::span<const Maho::FParticleEmitterDesc>(MutedSet.data(), MutedSet.size());
+		for (std::uint32_t Frame = 0u; Frame < 12u; ++Frame)
+		{
+			Desc.TimeSeconds = 2.0f + static_cast<float>(Frame) * 0.05f;
+			LastAlive = Particles->SimulateFrameCpu(Desc);
+		}
+		std::printf("[GPUParticles] lifetime: alive=%u after 0.6 s with the emitter muted\n", LastAlive);
+		Expect(LastAlive == 0u,
+			"GPUParticles: HARD: 0.6 s after the emitter was muted every particle outlived its 0.4 s "
+			"lifetime and was recycled (the alive count is exactly 0)");
+		Expect(Particles->GetStats().TotalExpired > 300u,
+			"GPUParticles: the expiry counter recorded every one of them");
+	}
+
+	// ── 4) The `GroundPlaneY` fallback: clamp onto the floor, bounce with Restitution ─────────────────
+	{
+		Maho::FGpuParticle Particle{};
+		Particle.PositionAndAge = Maho::FVec4{ 0.0f, 1.0f, 0.0f, 0.0f };
+		Particle.VelocityAndLife = Maho::FVec4{ 3.0f, -8.0f, 0.0f, 10.0f };
+
+		Maho::FParticleStepContext Context{};
+		Context.Gravity = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Context.GlobalWind = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Context.CurlAmplitude = 0.0f;
+		Context.Drag = 0.0f;
+		Context.GroundPlaneY = 0.0f;
+		Context.ParticleRadius = 0.1f;
+		Context.Restitution = 0.5f;
+		Context.RestitutionScale = 1.0f;
+		Context.Friction = 0.25f;
+		Context.bGroundCollision = true;
+
+		Maho::FParticleStepReport Report{};
+		const bool bAlive = Maho::StepParticleCpu(Particle, Context, 0.5f, 1u, &Report);
+		const Maho::FVec3 Position{ Particle.PositionAndAge.X, Particle.PositionAndAge.Y,
+			Particle.PositionAndAge.Z };
+		const Maho::FVec3 Velocity{ Particle.VelocityAndLife.X, Particle.VelocityAndLife.Y,
+			Particle.VelocityAndLife.Z };
+		std::printf("[GPUParticles] ground: p.y=%.4f (floor %.4f) vy=%.4f vx=%.4f raw=%.1f contacts=%u\n",
+			static_cast<double>(Position.Y), static_cast<double>(Context.GroundPlaneY
+				+ Context.ParticleRadius), static_cast<double>(Velocity.Y),
+			static_cast<double>(Velocity.X), static_cast<double>(-8.0 * 0.5 - 8.0 * 0.5),
+			Report.GroundContacts);
+		Expect(bAlive && Report.GroundContacts == 1u,
+			"GPUParticles: the ground fallback reported exactly one contact (the particle is still alive)");
+		Expect(std::fabs(Position.Y - 0.1f) < 1.0e-5f,
+			"GPUParticles: HARD: the particle was pushed onto the floor (groundY + radius), never below it");
+		Expect(std::fabs(Velocity.Y - 4.0f) < 1.0e-5f,
+			"GPUParticles: HARD: vel.y = -0.5 * -8 == +4 (the reversed normal speed scaled by Restitution)");
+		Expect(std::fabs(Velocity.X - 2.25f) < 1.0e-5f,
+			"GPUParticles: HARD: the tangential speed was damped by Friction (3 * (1 - 0.25) == 2.25)");
+		Expect(Velocity.Length() < 8.0f,
+			"GPUParticles: HARD: the bounce LOST energy (|v| after < |v| before) -- an elastic bounce would "
+			"violate the restitution contract");
+	}
+
+	// ── 5) The external SDF: no penetration, a real bounce, friction, energy loss ─────────────────────
+	{
+		// The world-space sphere the demo builds through `VoxelSDF`: `f(p) = |p| - 2`.
+		const auto SphereSampler = +[](const Maho::FVec3& SamplePosition, void*) -> float
+		{
+			return SamplePosition.Length() - 2.0f;
+		};
+
+		Maho::FParticlesSdfBinding Binding{};
+		Binding.WorldOrigin = Maho::FVec3{ -4.0f, -4.0f, -4.0f };
+		Binding.VoxelSize = 0.25f;
+		Binding.GridDim = Maho::FVec3{ 40.0f, 40.0f, 40.0f };
+		Binding.MaxDistance = 2.0f;
+		Binding.BrickDim = Maho::FVec3{ 7.0f, 7.0f, 7.0f };
+		Binding.CpuSampler = SphereSampler;
+		Expect(!Binding.IsGpuBound() && Binding.IsCpuBound(),
+			"GPUParticles: an SDF with a CPU callback but no textures binds the FALLBACK path only");
+
+		Maho::FGpuParticle Particle{};
+		Particle.PositionAndAge = Maho::FVec4{ 0.0f, 3.0f, 0.0f, 0.0f };
+		Particle.VelocityAndLife = Maho::FVec4{ 2.0f, -6.0f, 0.0f, 10.0f };
+
+		Maho::FParticleStepContext Context{};
+		Context.Gravity = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Context.GlobalWind = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+		Context.CurlAmplitude = 0.0f;
+		Context.Drag = 0.0f;
+		Context.GroundPlaneY = -100.0f; // far away: this test is about the SDF, not the floor
+		Context.ParticleRadius = 0.03f;
+		Context.Restitution = 0.7f;
+		Context.RestitutionScale = 1.0f;
+		Context.Friction = 0.15f;
+		Context.bGroundCollision = false;
+		Context.Sdf = &Binding;
+
+		Maho::FParticleStepReport Report{};
+		const Maho::FVec3 IncomingVelocity{ Particle.VelocityAndLife.X, Particle.VelocityAndLife.Y,
+			Particle.VelocityAndLife.Z };
+		const bool bAlive = Maho::StepParticleCpu(Particle, Context, 0.2f, 1u, &Report);
+		const Maho::FVec3 Position{ Particle.PositionAndAge.X, Particle.PositionAndAge.Y,
+			Particle.PositionAndAge.Z };
+		const Maho::FVec3 Velocity{ Particle.VelocityAndLife.X, Particle.VelocityAndLife.Y,
+			Particle.VelocityAndLife.Z };
+		const float RadiusAfter = Position.Length();
+
+		// The contact normal of a sphere is EXACTLY `normalize(p)`: the push-out is along the gradient, so
+		// the pushed position stays on the same ray. That makes the two invariants below exact rather than
+		// approximate -- and they are stated on the NORMAL / TANGENTIAL split, which is what the shader does
+		// (restitution scales the normal component, friction damps the tangential one).
+		const Maho::FVec3 Normal = Position.Normalized();
+		const float IncomingNormal = IncomingVelocity.Dot(Normal);
+		const Maho::FVec3 IncomingTangent = IncomingVelocity - Normal * IncomingNormal;
+		const float OutgoingNormal = Velocity.Dot(Normal);
+		const Maho::FVec3 OutgoingTangent = Velocity - Normal * OutgoingNormal;
+		std::printf("[GPUParticles] sdf: |p|=%.5f (surface 2 + r 0.03) v=(%.4f, %.4f, %.4f) contacts=%u "
+					"vn %.4f -> %.4f vt %.4f -> %.4f\n",
+			static_cast<double>(RadiusAfter), static_cast<double>(Velocity.X),
+			static_cast<double>(Velocity.Y), static_cast<double>(Velocity.Z), Report.SdfContacts,
+			static_cast<double>(IncomingNormal), static_cast<double>(OutgoingNormal),
+			static_cast<double>(IncomingTangent.Length()),
+			static_cast<double>(OutgoingTangent.Length()));
+		Expect(bAlive && Report.SdfContacts >= 1u,
+			"GPUParticles: the SDF resolve reported a contact");
+		Expect(RadiusAfter >= 2.0f + Context.ParticleRadius - 1.0e-3f,
+			"GPUParticles: HARD: the particle was pushed back OUT to `radius` from the surface -- it is not "
+			"inside the sphere, which is the plan's no-penetration contract");
+		Expect(OutgoingNormal > 0.0f && IncomingNormal < 0.0f,
+			"GPUParticles: HARD: the normal velocity was REVERSED (it was closing on the surface and it is "
+			"now separating from it)");
+		Expect(std::fabs(OutgoingNormal - 0.7f * (-IncomingNormal)) < 0.02f,
+			"GPUParticles: HARD: the reflected normal speed is exactly 0.7x the incoming one (Restitution "
+			"scales ONLY the normal component)");
+		Expect(std::fabs(OutgoingTangent.Length() - 0.85f * IncomingTangent.Length()) < 0.02f,
+			"GPUParticles: HARD: the tangential speed was damped by exactly (1 - Friction) == 0.85 (friction "
+			"applies only to the tangential component)");
+		Expect(Velocity.Length() < IncomingVelocity.Length(),
+			"GPUParticles: HARD: the SDF bounce LOST energy (|v| after < |v| before)");
+		Expect(Velocity.Y > 0.0f,
+			"GPUParticles: and the particle is on its way back UP (vel.y > 0) -- the plan's rebound proof");
+	}
+
+	// ── 6) The curl noise really deflects a straight launch (and `0` amplitude does not) ─────────────
+	{
+		const auto Fly = [](float Amplitude) -> Maho::FVec3
+		{
+			Maho::FGpuParticle Particle{};
+			Particle.PositionAndAge = Maho::FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
+			Particle.VelocityAndLife = Maho::FVec4{ 0.0f, 2.0f, 0.0f, 10.0f };
+
+			Maho::FParticleStepContext Context{};
+			Context.Gravity = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Context.GlobalWind = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Context.CurlFrequency = 0.75f;
+			Context.CurlAmplitude = Amplitude;
+			Context.Turbulence = 1.0f;
+			Context.Drag = 0.0f;
+			Context.bGroundCollision = false;
+
+			for (std::uint32_t Step = 0u; Step < 20u; ++Step)
+			{
+				(void)Maho::StepParticleCpu(Particle, Context, 0.05f, 1u);
+			}
+			return Maho::FVec3{ Particle.PositionAndAge.X, Particle.PositionAndAge.Y,
+				Particle.PositionAndAge.Z };
+		};
+
+		const Maho::FVec3 Straight = Fly(0.0f);
+		const Maho::FVec3 Swirled = Fly(6.0f);
+		const float Lateral = std::sqrt(Swirled.X * Swirled.X + Swirled.Z * Swirled.Z);
+		std::printf("[GPUParticles] turbulence: straight=(%.5f, %.5f, %.5f) swirled=(%.4f, %.4f, %.4f) "
+					"lateral=%.4f\n",
+			static_cast<double>(Straight.X), static_cast<double>(Straight.Y),
+			static_cast<double>(Straight.Z), static_cast<double>(Swirled.X),
+			static_cast<double>(Swirled.Y), static_cast<double>(Swirled.Z),
+			static_cast<double>(Lateral));
+		Expect(std::fabs(Straight.X) < 1.0e-6f && std::fabs(Straight.Z) < 1.0e-6f,
+			"GPUParticles: with the curl amplitude at 0 a straight launch stays exactly on its axis");
+		Expect(Lateral > 1.0e-2f,
+			"GPUParticles: HARD: the curl noise pushed the same launch sideways by more than a centimetre "
+			"-- the vortex force is what makes a burst swirl");
+		Expect(std::fabs(Swirled.Y - Straight.Y) > 1.0e-3f,
+			"GPUParticles: and it perturbed the axial speed too (a 3D field, not a 2D swirl)");
+	}
+
+	// ── 7) The soft-particle Reverse-Z linearisation (the contract the draw pass relies on) ──────────
+	{
+		const float Near = 0.1f;
+		const float Far = 400.0f;
+		const float AtNear = Maho::ParticleLinearDepth(1.0f, Near, Far);
+		const float AtFar = Maho::ParticleLinearDepth(0.0f, Near, Far);
+		const float AtMid = Maho::ParticleLinearDepth(0.5f, Near, Far);
+		std::printf("[GPUParticles] depth: z=1 -> %.4f, z=0.5 -> %.4f, z=0 -> %.4f\n",
+			static_cast<double>(AtNear), static_cast<double>(AtMid), static_cast<double>(AtFar));
+		Expect(std::fabs(AtNear - Near) < 1.0e-4f && std::fabs(AtFar - Far) < 1.0e-2f,
+			"GPUParticles: HARD: the Reverse-Z linearisation is exact at both ends (1 -> near, 0 -> far)");
+		Expect(AtMid > AtNear && AtMid < AtFar,
+			"GPUParticles: and monotone in between, so a sprite's fade never inverts");
+		Expect(Maho::ParticleSoftFadeCpu(0.0f, 0.5f, Near, Far, 0.6f) == 1.0f,
+			"GPUParticles: HARD: a sky depth (0.0) leaves the sprite fully visible");
+		Expect(Maho::ParticleSoftFadeCpu(0.999f, 0.5f, Near, Far, 0.6f) == 0.0f,
+			"GPUParticles: HARD: a sprite behind near-plane geometry fades to exactly 0");
+	}
+
+	// ── 8) The GLSL snippet: every name the stages rely on is actually declared ──────────────────────
+	{
+		const std::string Source = Maho::BuildGPUParticlesGlsl("void main() {}\n");
+		Expect(Source.rfind("#version 450", 0u) == 0u,
+			"GPUParticles: BuildGPUParticlesGlsl starts with the version directive");
+		const char* const Required[] = { "ParticleCurlNoise", "ParticleCurlAt", "ParticleSoftFade",
+			"ParticleLinearDepth", "ParticleSdfCollide", "ParticleSdfDistance", "ParticleEmitCount",
+			"ParticleSizeAt", "ParticleColorAt", "VoxelSdfSampleSparse", "uCurlParams", "uSdfBricks",
+			"uEmitters", "ParticleEmitter" };
+		bool bAllPresent = true;
+		for (const char* Name : Required)
+		{
+			bAllPresent = bAllPresent && (Source.find(Name) != std::string::npos);
+		}
+		Expect(bAllPresent,
+			"GPUParticles: the public GLSL snippet declares every function, uniform member and the reused "
+			"`KVoxelSdfGlsl` sparse sampler the particle stages name");
+		const std::string WithDefines = Maho::BuildGPUParticlesGlsl("void main() {}\n",
+			"#define PARTICLES_BLEND_ADDITIVE 1\n");
+		Expect(WithDefines.find("#define PARTICLES_BLEND_ADDITIVE 1") != std::string::npos
+				&& WithDefines.find("#define PARTICLES_BLEND_ADDITIVE 1") < WithDefines.find("ParticleFrame"),
+			"GPUParticles: the extra #define block is inserted before the snippet (one source, two blends)");
+	}
+
+	Particles->Shutdown();
+	Expect(!Particles->IsInitialized(), "GPUParticles: Shutdown cleared the configuration");
+	Expect(Particles->GetCpuParticles().empty(),
+		"GPUParticles: HARD: no host particle state survives Shutdown");
+	Expect(!Particles->GetParticleBuffer().IsValid() && !Particles->GetIndirectArgsBuffer().IsValid()
+			&& !Particles->GetIndexListBuffer().IsValid(),
+		"GPUParticles: HARD: no GPU handle survives a CPU-only Shutdown");
+
+	Modules.UninstallAll();
+	Expect(Maho::GetGPUParticles() == nullptr && Modules.InstalledCount() == 0,
+		"GPUParticles: UninstallAll unloaded GPUParticles.dll and withdrew the service");
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -16269,6 +17321,8 @@ int main()
 	TestTerrainPlugin();
 	TestWaterPlugin();
 	TestFoliagePlugin();
+	TestVolumetricCloudPlugin();
+	TestGPUParticlesPlugin();
 	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();

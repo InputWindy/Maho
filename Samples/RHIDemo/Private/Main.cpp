@@ -64,6 +64,21 @@
 // `Maho::GetFoliage()`, never linked. `P4.6` hands it a height map, a density mask and a ground-colour map,
 // ALL as bare `FRHITextureHandle`s: that is the entire coupling, and it is why this demo bakes the fixture.
 #include <Foliage/IFoliage.h>
+// M3-A: the INDEPENDENT volumetric-cloud plugin (a native `Texture3D` Perlin-Worley / Worley-FBM GPU bake,
+// the Schneider Beer-Powder curve, the Wrenninge three-octave multiple scattering with its dual-lobe
+// Henyey-Greenstein silver lining, a `CloudType` height envelope, a 4x4 Bayer amortized raymarch with a
+// reprojected history and a ground `R8_UNorm` cloud-shadow map). Header-only include path --
+// `VolumetricCloud.dll` is installed by `StartupModules` and resolved through
+// `Maho::GetVolumetricCloud()`, never linked. `P4.7` hands it ONE bare `FRHITextureHandle` (the opaque
+// scene's Reverse-Z depth): that is the entire coupling, and it is why this demo builds the fixture.
+#include <VolumetricCloud/IVolumetricCloud.h>
+// M3-B: the INDEPENDENT GPU-particle plugin (64 B std430 records, up to sixteen emitters, a
+// divergence-free 3D curl-noise force, full-scene `VoxelSDF` no-penetration collision and Additive /
+// AlphaBlend soft billboards). Header-only include path -- `GPUParticles.dll` is installed by
+// `StartupModules` and resolved through `Maho::GetGPUParticles()`, never linked. `P4.8` builds the collision
+// field through the SEPARATE `VoxelSDF` plugin and hands the particle plugin only TWO bare
+// `FRHITextureHandle`s plus a plain CPU callback, so neither names the other.
+#include <GPUParticles/IGPUParticles.h>
 #include <VirtualTexture/IVirtualTexture.h>
 #include <VirtualTexture/VirtualTextureCodec.h>
 
@@ -12192,6 +12207,1524 @@ void main()
 	RHI.WaitIdle();
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.7: the INDEPENDENT `VolumetricCloud` plugin (native 3D noise bake + Beer-Powder + silver lining +
+//       ground cloud-shadow map + 4x4 temporal reconstruction)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. the GPU COMPUTE bake really produces the three noise assets -- and the texels it produced are graded
+//      against the plugin's own CPU oracle, so "the dispatch did not crash" is not mistaken for a bake;
+//   2. the cloud layer raymarches into a real frame whose coverage is inside (5 %, 95 %) -- not the clear
+//      colour and not a white-out -- with a real spread of luminance;
+//   3. a BACK-LIT frame (the sun towards the camera) is measurably brighter than the same geometry
+//      front-lit: that ratio is the dual-lobe forward scattering, i.e. the silver lining;
+//   4. the ground `CloudShadowMap` (`256^2` `R8_UNorm`) carries a real light / dark pattern:
+//      `min < 0.85 && max > 0.90`;
+//   5. the 4x4 Bayer schedule CONVERGES: sixteen amortized frames reproduce the full-resolution frame;
+//   6. a near-plane depth in front of the layer suppresses every cloud pixel (the Reverse-Z gate);
+//   7. the whole block performs ZERO blocking uploads, records ZERO validation errors and leaks no handle.
+//
+// Every grading number arrives through a compute PROBE that censuses the frame, the shadow map and (once)
+// the baked noise into a persistently mapped `GpuToCpu` buffer -- so even the grading never stalls the GPU.
+
+/// @brief The probe's push block (32 B).
+struct FCloudProbePush
+{
+	std::int32_t ColorWidth = 0;
+	std::int32_t ColorHeight = 0;
+	std::int32_t ShadowResolution = 0;
+	std::int32_t Slot = 0;
+	std::int32_t bSampleNoise = 0;
+	std::int32_t NoiseCount = 0;
+	std::int32_t ThreadCount = 0;
+	std::int32_t Reserved = 0;
+};
+
+/// @brief How many frames one probe buffer can census (one 64 B slot each).
+constexpr std::uint32_t KCloudProbeSlots = 64;
+
+/// @brief How many oracle texels the probe fetches (256 base + 64 detail + 64 weather) and channels each.
+constexpr std::uint32_t KCloudProbeOracleSamples = 384u;
+constexpr std::uint32_t KCloudProbeOracleChannels = KCloudProbeOracleSamples * 4u;
+
+/// @brief The probe's `GpuToCpu` payload: one 16-word census per frame slot + the noise oracle block.
+///
+/// Layout: `Frames[64 * 16]` uints (4096 B, 16-aligned) followed by 384 `vec4` oracle samples (6144 B).
+/// Every slot starts with `0x7F7FFFFF` (a large positive float) in the two "min" words, which is what makes
+/// `atomicMin` on the float BITS a legal minimum for the non-negative luminances and transmittances here.
+struct FCloudProbeGpu
+{
+	std::uint32_t Frames[KCloudProbeSlots * 16] = {};
+	float         Noise[KCloudProbeOracleChannels] = {};
+};
+
+/// @brief One frame's census, decoded out of its 16-word slot.
+struct FCloudProbeFrame
+{
+	std::uint32_t CloudPixels = 0;
+	std::uint32_t TotalPixels = 0;
+	std::uint32_t LumSum = 0;
+	std::uint32_t LeftSum = 0;
+	std::uint32_t LeftCount = 0;
+	std::uint32_t RightSum = 0;
+	std::uint32_t RightCount = 0;
+	std::uint32_t LumMinBits = 0;
+	std::uint32_t LumMaxBits = 0;
+	std::uint32_t ShadowMinBits = 0;
+	std::uint32_t ShadowMaxBits = 0;
+	std::uint32_t ShadowCount = 0;
+	std::uint32_t Reserved[4] = {};
+};
+
+static_assert(sizeof(FCloudProbeFrame) == 64u, "a probe slot is exactly 16 words");
+static_assert(sizeof(FCloudProbeGpu) == 10240u, "the probe payload is 64 slots + 384 oracle samples");
+
+/// @brief The per-frame request of the cloud harness below.
+struct FCloudFrameRequest
+{
+	bool              bFullResolution = false;
+	std::uint32_t     FrameIndex = 0u;
+	Maho::FVec3       SunDirection{ 0.30f, 0.35f, 0.88f };
+	float             SunIntensity = 4.0f;
+	float             TimeSeconds = 0.0f;
+	bool              bRecordShadow = true;
+	bool              bSampleNoise = false;
+	float             DepthClear = 0.0f;
+	bool              bPrimeDepth = false;
+};
+
+/// @brief One depth target + the layout bookkeeping the harness needs.
+struct FCloudDepthTarget
+{
+	Maho::FRHITextureHandle Texture{};
+	Maho::ERHITextureState  State = Maho::ERHITextureState::Undefined;
+	bool                    bPrimed = false;
+};
+
+/// @brief `P4.7`: bakes the noise, renders the cloud layer and grades every number the plan asks for.
+void RunVolumetricCloudTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	Maho::IVolumetricCloudService* Clouds = Maho::GetVolumetricCloud();
+	Checks.Expect(Clouds != nullptr,
+		"P4.7: IVolumetricCloudService resolved anonymously (VolumetricCloud.dll installed by "
+		"StartupModules, zero .lib)");
+	if (Clouds == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent = 320u;
+	const std::uint64_t     ValidationBefore = RHI.GetValidationErrorCount();
+
+	// ── (a) the layer: a 1.2..2.4 km cumulus deck, the plan's light model, the plan's step budget ────
+	Maho::FCloudConfig Config{};
+	Config.LayerBottomY = 1200.0f;
+	Config.LayerTopY = 2400.0f;
+	Config.PlanetRadius = 100000.0f;
+	Config.StepCount = 56u;
+	Config.LightStepCount = 6u;
+	Config.ShadowStepCount = 20u;
+	Config.ShadowWorldSize = 9000.0f;
+	// A 1.2 km deck is optically thick: `0.008 /m` at full density gives ~4.6 optical depths for a 1.15 km
+	// grazing view (opaque) and ~1.6 for a steep one (translucent rim), and a light path from the top of the
+	// deck of ~200 m (tau 0.8) lets the sun, the powder curve and the octaves actually shape the shading.
+	Config.DensityScale = 0.008f;
+	Config.AmbientStrength = 0.22f;
+	Config.Exposure = 1.1f;
+	Checks.Expect(Clouds->Initialize(Config),
+		"P4.7: Initialize created the 64^3 / 32^3 / 256^2 noise assets, the 256^2 shadow map, the history "
+		"pair, four pipelines and the uniform ring");
+	Checks.Expect(Clouds->IsGpuReady(),
+		"P4.7: the GPU half is live (NO scene texture and NO noise asset owned by anyone else)");
+	if (!Clouds->IsGpuReady())
+	{
+		// A device without the half means one of the five stages failed to compile: bail out instead of
+		// recording twenty passes against invalid handles, which would bury the real error in validation
+		// noise (the reason is already in the log).
+		Clouds->Shutdown();
+		return;
+	}
+	Checks.Expect(!Clouds->IsNoiseBaked(), "P4.7: nothing is baked before the first dispatch");
+	Checks.Expect(Clouds->GetStats().bShadowMapSupported,
+		"P4.7: this device supports an R8_UNorm storage image, so the ground shadow map has a real path");
+
+	// ── (b) the fixture: a Reverse-Z depth (cleared to the sky) and the colour target ────────────────
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width = KExtent;
+	DepthDesc.Height = KExtent;
+	DepthDesc.MipLevels = 1;
+	DepthDesc.Format = Maho::ERHIFormat::D32_SFloat;
+	// `Sampled` is what makes the cloud pass read the depth AT ALL: the same image is the opaque pass's
+	// attachment and the cloud pass's sampler.
+	DepthDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment | Maho::ERHITextureUsage::Sampled;
+	DepthDesc.DebugName = "P4.7.SkyDepth";
+	FCloudDepthTarget SkyDepth{};
+	SkyDepth.Texture = RHI.CreateTexture(DepthDesc);
+
+	DepthDesc.DebugName = "P4.7.NearDepth";
+	FCloudDepthTarget NearDepth{};
+	NearDepth.Texture = RHI.CreateTexture(DepthDesc);
+
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width = KExtent;
+	ColorDesc.Height = KExtent;
+	ColorDesc.MipLevels = 1;
+	ColorDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	// `Sampled` is what lets the PROBE census the frame on the GPU instead of stalling a readback.
+	ColorDesc.Usage = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "P4.7.Color";
+	const Maho::FRHITextureHandle ColorTarget = RHI.CreateTexture(ColorDesc);
+
+	Checks.Expect(SkyDepth.Texture.IsValid() && NearDepth.Texture.IsValid() && ColorTarget.IsValid(),
+		"P4.7: the sky depth, the near depth and the 320x320 colour target were created");
+
+	// ── (c) the probe: the frame census + the shadow extrema + the noise oracle ─────────────────────
+	const std::string ProbeGlsl = std::string("#version 450\n") + R"GLSL(
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2D uColor;
+layout(set = 0, binding = 5) uniform sampler2D uShadow;
+layout(set = 0, binding = 6) uniform sampler3D uBaseShape;
+layout(set = 0, binding = 7) uniform sampler3D uDetail;
+layout(set = 0, binding = 8) uniform sampler2D uWeather;
+
+layout(set = 0, binding = 12, std430) buffer CloudProbe
+{
+  uint uFrames[1024];   // 64 slots x 16 words
+  vec4 uNoise[384];     // the noise oracle block (256 base + 64 detail + 64 weather)
+} uOut;
+
+layout(push_constant) uniform CloudProbePush
+{
+  ivec4 uInfo;   // x = colour width, y = colour height, z = shadow resolution, w = slot
+  ivec4 uFlags;  // x = sample noise, y = noise count, z = thread count, w = reserved
+} uPush;
+
+void main()
+{
+  ivec2 Pixel  = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 Extent = ivec2(uPush.uInfo.x, uPush.uInfo.y);
+  uint  Slot   = uint(uPush.uInfo.w) * 16u;
+
+  // The linear thread index: the shadow scan and the noise oracle are strided over it.
+  uint Threads = max(uPush.uFlags.z, 1);
+  uint Thread  = gl_GlobalInvocationID.y * (uint(gl_NumWorkGroups.x) * uint(gl_WorkGroupSize.x))
+    + gl_GlobalInvocationID.x;
+
+  if (Pixel.x < Extent.x && Pixel.y < Extent.y)
+  {
+    vec4  Color = texelFetch(uColor, Pixel, 0);
+    float Lum   = dot(Color.rgb, vec3(0.2126, 0.7152, 0.0722));
+    atomicAdd(uOut.uFrames[Slot + 1u], 1u);
+    // A "cloud pixel" is one the layer actually changed: the target is cleared to black and the composite
+    // is premultiplied, so any luminance above this floor came from the clouds.
+    if (Lum > 0.02)
+    {
+      uint Quantized = uint(clamp(Lum, 0.0, 1.0) * 4096.0);
+      atomicAdd(uOut.uFrames[Slot + 0u], 1u);
+      atomicAdd(uOut.uFrames[Slot + 2u], Quantized);
+      atomicMin(uOut.uFrames[Slot + 7u], floatBitsToUint(Lum));
+      atomicMax(uOut.uFrames[Slot + 8u], floatBitsToUint(Lum));
+      if (Pixel.x < (Extent.x / 2))
+      {
+        atomicAdd(uOut.uFrames[Slot + 3u], Quantized);
+        atomicAdd(uOut.uFrames[Slot + 4u], 1u);
+      }
+      else
+      {
+        atomicAdd(uOut.uFrames[Slot + 5u], Quantized);
+        atomicAdd(uOut.uFrames[Slot + 6u], 1u);
+      }
+    }
+  }
+
+  // The shadow map: every texel, strided so 256x256 costs a handful of taps per thread.
+  int ShadowRes    = uPush.uInfo.z;
+  int ShadowTexels = ShadowRes * ShadowRes;
+  for (int Index = int(Thread); Index < ShadowTexels; Index += int(Threads))
+  {
+    ivec2 Texel = ivec2(Index % ShadowRes, Index / ShadowRes);
+    float Value = texelFetch(uShadow, Texel, 0).r;
+    atomicMin(uOut.uFrames[Slot + 9u], floatBitsToUint(Value));
+    atomicMax(uOut.uFrames[Slot + 10u], floatBitsToUint(Value));
+    atomicAdd(uOut.uFrames[Slot + 11u], 1u);
+  }
+
+  // The noise oracle: 256 base-shape texels, 64 detail texels and 64 weather texels. The coordinate
+  // mapping is duplicated verbatim in the harness below (`NoiseSampleAt`), which is the point: the two
+  // sides must agree on WHICH texel they are talking about before they can agree on its value.
+  if (uPush.uFlags.x != 0 && int(Thread) < uPush.uFlags.y)
+  {
+    uint  Index = Thread;
+    vec4  Value = vec4(0.0);
+    if (Index < 256u)
+    {
+      ivec3 Coord = ivec3(int((Index * 37u + 11u) % 64u), int((Index * 59u + 23u) % 64u),
+                          int((Index * 83u + 41u) % 64u));
+      Value = texelFetch(uBaseShape, Coord, 0);
+    }
+    else if (Index < 320u)
+    {
+      uint  I     = Index - 256u;
+      ivec3 Coord = ivec3(int((I * 37u + 5u) % 32u), int((I * 59u + 13u) % 32u),
+                          int((I * 83u + 3u) % 32u));
+      Value = texelFetch(uDetail, Coord, 0);
+    }
+    else
+    {
+      uint  I     = Index - 320u;
+      ivec2 Coord = ivec2(int((I * 37u + 7u) % 256u), int((I * 59u + 13u) % 256u));
+      Value = texelFetch(uWeather, Coord, 0);
+    }
+    uOut.uNoise[Index] = Value;
+  }
+}
+)GLSL";
+
+	std::vector<std::uint32_t> ProbeSpirv;
+	Checks.Expect(Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute, ProbeSpirv)
+			&& !ProbeSpirv.empty(),
+		"P4.7: the cloud probe (frame census + shadow extrema + noise oracle) compiled to SPIR-V");
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv = ProbeSpirv;
+	ProbeDesc.PushConstantBytes = static_cast<std::uint32_t>(sizeof(FCloudProbePush));
+	ProbeDesc.SampledTextureBindingCount = 5; // 4 = frame, 5 = shadow, 6/7/8 = the noise assets
+	ProbeDesc.StorageBufferBindingCount = 1;  // 12 = the census
+	ProbeDesc.DebugName = "P4.7.Probe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P4.7: the probe compute pipeline was created");
+
+	Maho::FRHIBufferDesc ProbeOutDesc{};
+	ProbeOutDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FCloudProbeGpu));
+	ProbeOutDesc.Usage = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	// `GpuToCpu` is persistently mapped, so reading it is an invalidate + memcpy: NO blocking readback.
+	ProbeOutDesc.Memory = Maho::ERHIMemoryUsage::GpuToCpu;
+	ProbeOutDesc.DebugName = "P4.7.ProbeOut";
+	const Maho::FRHIBufferHandle ProbeOutput = RHI.CreateBuffer(ProbeOutDesc);
+	Checks.Expect(ProbeOutput.IsValid(), "P4.7: the GpuToCpu census buffer was created");
+	{
+		// The zero-fill + the per-slot min sentinels: ONE mapped write at fixture time, before any frame, so
+		// the steady-state window below performs no upload at all.
+		std::vector<std::uint32_t> Init(KCloudProbeSlots * 16u + 4u * 256u, 0u);
+		for (std::uint32_t Slot = 0; Slot < KCloudProbeSlots; ++Slot)
+		{
+			Init[Slot * 16u + 7u] = 0x7F7FFFFFu;  // the luminance minimum
+			Init[Slot * 16u + 9u] = 0x7F7FFFFFu;  // the shadow-map minimum
+		}
+		Checks.Expect(RHI.UploadBuffer(ProbeOutput,
+						 std::as_bytes(std::span<const std::uint32_t>(Init.data(), Init.size()))),
+			"P4.7: the census buffer was initialised through the mapped path");
+	}
+
+	// ── (d) the GPU compute bake (THREE dispatches, zero uploads) ────────────────────────────────────
+	const std::uint64_t UploadsBeforeFrames = RHI.GetBlockingUploadCount();
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		Checks.Expect(List != nullptr, "P4.7: the bake acquired a command list");
+		if (List == nullptr)
+		{
+			RHI.DestroyBuffer(ProbeOutput);
+			RHI.DestroyComputePipeline(ProbePipeline);
+			RHI.DestroyTexture(ColorTarget);
+			RHI.DestroyTexture(SkyDepth.Texture);
+			RHI.DestroyTexture(NearDepth.Texture);
+			Clouds->Shutdown();
+			return;
+		}
+		List->Begin();
+		Checks.Expect(Clouds->RecordNoiseBake(RHI, *List),
+			"P4.7: RecordNoiseBake recorded the 64^3 / 32^3 / 256^2 compute bake");
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		const bool bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+		Checks.Expect(bSubmitted, "P4.7: the bake submit succeeded and the device is idle");
+	}
+	const Maho::FCloudStats AfterBake = Clouds->GetStats();
+	std::printf("[P4.7] bake: dispatches=%llu bytes=%llu shadowSupported=%d\n",
+		static_cast<unsigned long long>(AfterBake.NoiseBakes),
+		static_cast<unsigned long long>(AfterBake.NoiseBytes), AfterBake.bShadowMapSupported ? 1 : 0);
+	Checks.Expect(Clouds->IsNoiseBaked(),
+		"P4.7: HARD: the GPU compute bake really ran (IsNoiseBaked) -- the three volumes hold dispatch "
+		"output, not the initial layout");
+	Checks.Expect(AfterBake.NoiseBakes == 1u
+			&& AfterBake.NoiseBytes
+				== 64ull * 64ull * 64ull * 4ull + 32ull * 32ull * 32ull * 4ull + 256ull * 256ull * 4ull,
+		"P4.7: HARD: the bake wrote exactly the plan's 64^3 + 32^3 + 256^2 texels (1 441 792 bytes)");
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBeforeFrames,
+		"P4.7: HARD: the whole bake moved GetBlockingUploadCount() by 0 -- three dispatches, no staging");
+
+	// ── (e) the harness ─────────────────────────────────────────────────────────────────────────────
+	// The eye sits 200 m ABOVE the cloud top, looking at the horizon: the deck's lit tops fill the lower half
+	// of the frame, the upper half is the sky the fixture cleared to `0.0` (sky depth) -- so the frame really
+	// shows cloud against sky, and the sun (17 degrees up) is visible in the sky half.
+	const Maho::FVec3 EyePos{ 0.0f, 2600.0f, 0.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(EyePos, Maho::FVec3{ 0.0f, 2400.0f, 4000.0f },
+		Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	const Maho::FMat4 Projection = Maho::FMat4::Perspective(58.0f * Maho::KPi / 180.0f, 1.0f, 1.0f,
+		40000.0f);
+	const Maho::FMat4 ViewProjection = Projection * View;
+	Maho::FMat4 InvViewProjection{};
+	Checks.Expect(Maho::CloudInvertMat4(ViewProjection, InvViewProjection),
+		"P4.7: the frame's ViewProj was inverted (the Reverse-Z ray reconstruction needs it)");
+
+	Maho::ERHITextureState ColorState = Maho::ERHITextureState::Undefined;
+	std::uint32_t         NextSlot = 0u;
+
+	struct FCloudFrameResult
+	{
+		bool                                        bSubmitted = false;
+		FCloudProbeFrame                            Probe{};
+		std::array<float, KCloudProbeOracleChannels> Noise{};
+	};
+
+	const auto RunFrame = [&](const FCloudFrameRequest& Request) -> FCloudFrameResult
+	{
+		FCloudFrameResult Result{};
+		if (NextSlot >= KCloudProbeSlots)
+		{
+			return Result;
+		}
+		const std::uint32_t Slot = NextSlot++;
+
+		// The depth the cloud pass samples: primed with a recorded clear (the sky is depth 0.0 under
+		// Reverse-Z, and the gate test needs a near plane, i.e. 1.0).
+		FCloudDepthTarget& Depth = (Request.DepthClear > 0.5f) ? NearDepth : SkyDepth;
+
+		Maho::FCloudRenderDesc Desc{};
+		Desc.ViewProj = ViewProjection;
+		Desc.InvViewProj = InvViewProjection;
+		Desc.PrevViewProj = ViewProjection; // a static camera: the reprojection is an identity
+		Desc.CameraPos = EyePos;
+		Desc.SunDirection = Request.SunDirection;
+		Desc.SunIntensity = Request.SunIntensity;
+		Desc.TimeSeconds = Request.TimeSeconds;
+		Desc.FrameIndex = Request.FrameIndex;
+		Desc.bFullResolutionThisFrame = Request.bFullResolution;
+		Desc.ColorTarget = ColorTarget;
+		Desc.SceneDepthTexture = Depth.Texture;
+		Desc.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+		Desc.ClearColor = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+		Desc.ColorCurrentState = ColorState;
+		Desc.bClearColor = true;
+		Desc.ShadowCenter = Maho::FVec2{ 0.0f, 0.0f };
+
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return Result;
+		}
+		List->Begin();
+
+		if (!Depth.bPrimed)
+		{
+			// A depth-only rendering scope that only clears: `0.0` is the far plane (the whole frame is sky),
+			// `1.0` is the near plane (the cloud layer is entirely behind it -- the Reverse-Z gate test).
+			List->TransitionTexture(Depth.Texture, Maho::ERHITextureState::Undefined,
+				Maho::ERHITextureState::DepthStencilAttachment);
+			Maho::FRHIRenderingDepthAttachment DepthAttachment{};
+			DepthAttachment.Texture = Depth.Texture;
+			DepthAttachment.LoadOp = Maho::ERHILoadOp::Clear;
+			DepthAttachment.StoreOp = Maho::ERHIStoreOp::Store;
+			DepthAttachment.ClearDepth = Request.DepthClear;
+			Maho::FRHIRenderingInfo Info{};
+			Info.RenderArea = Maho::FRHIExtent2D{ KExtent, KExtent };
+			Info.ColorAttachments = std::span<const Maho::FRHIRenderingColorAttachment>();
+			Info.DepthAttachment = &DepthAttachment;
+			List->BeginRendering(Info);
+			List->EndRendering();
+			List->TransitionTexture(Depth.Texture, Maho::ERHITextureState::DepthStencilAttachment,
+				Maho::ERHITextureState::ShaderRead);
+			Depth.State = Maho::ERHITextureState::ShaderRead;
+			Depth.bPrimed = true;
+		}
+
+		if (Request.bRecordShadow)
+		{
+			(void)Clouds->RecordCloudShadowPass(RHI, *List, Desc);
+		}
+
+		const bool bRecorded = Clouds->RecordCloudPass(RHI, *List, Desc);
+		ColorState = Maho::ERHITextureState::ColorAttachment;
+
+		// The probe samples the frame, so the colour target has to become a texture again.
+		List->TransitionTexture(ColorTarget, ColorState, Maho::ERHITextureState::ShaderRead);
+		ColorState = Maho::ERHITextureState::ShaderRead;
+
+		FCloudProbePush ProbePush{};
+		ProbePush.ColorWidth = static_cast<std::int32_t>(KExtent);
+		ProbePush.ColorHeight = static_cast<std::int32_t>(KExtent);
+		ProbePush.ShadowResolution = static_cast<std::int32_t>(Maho::KCloudShadowMapResolution);
+		ProbePush.Slot = static_cast<std::int32_t>(Slot);
+		ProbePush.bSampleNoise = Request.bSampleNoise ? 1 : 0;
+		ProbePush.NoiseCount = 384;
+		ProbePush.ThreadCount = static_cast<std::int32_t>((KExtent / 8u) * (KExtent / 8u) * 64u);
+		List->BindComputePipeline(ProbePipeline);
+		List->BindSampledTexture(0, ColorTarget, Maho::ERHISamplerType::NearestClamp);
+		List->BindSampledTexture(1, Clouds->GetCloudShadowTexture(),
+			Maho::ERHISamplerType::NearestClamp);
+		List->BindSampledTexture(2, Clouds->GetBaseShapeTexture(), Maho::ERHISamplerType::LinearRepeat);
+		List->BindSampledTexture(3, Clouds->GetDetailErosionTexture(),
+			Maho::ERHISamplerType::LinearRepeat);
+		List->BindSampledTexture(4, Clouds->GetWeatherMapTexture(), Maho::ERHISamplerType::LinearRepeat);
+		List->BindStorageBuffer(0, ProbeOutput);
+		List->PushComputeConstants(ProbePipeline, 0u, static_cast<std::uint32_t>(sizeof(ProbePush)),
+			&ProbePush);
+		List->Dispatch((KExtent + 7u) / 8u, (KExtent + 7u) / 8u, 1u);
+
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		Result.bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+
+		FCloudProbeGpu Census{};
+		if (RHI.ReadbackBuffer(ProbeOutput,
+				std::span<std::byte>(reinterpret_cast<std::byte*>(&Census), sizeof(FCloudProbeGpu))))
+		{
+			std::memcpy(&Result.Probe, &Census.Frames[Slot * 16u], sizeof(FCloudProbeFrame));
+			if (Request.bSampleNoise)
+			{
+				std::memcpy(Result.Noise.data(), Census.Noise, sizeof(Result.Noise));
+			}
+		}
+		(void)bRecorded;
+		return Result;
+	};
+
+	const auto MeanOf = [](const FCloudProbeFrame& Frame) -> double
+	{
+		return (Frame.CloudPixels > 0u)
+			? (static_cast<double>(Frame.LumSum) / 4096.0 / static_cast<double>(Frame.CloudPixels))
+			: 0.0;
+	};
+
+	// ── (f) frame 1: the FULL-RESOLUTION reference, with the shadow bake and the noise oracle ────────
+	// FRONT-LIT: the sun is BEHIND the viewer (the view ray points away from it, `cosTheta == -1`), so this
+	// frame only receives the weak back lobe -- it is the dim reference the silver lining is measured against.
+	FCloudFrameRequest FrontRequest{};
+	FrontRequest.bFullResolution = true;
+	FrontRequest.FrameIndex = 0u;
+	FrontRequest.SunDirection = Maho::FVec3{ -0.30f, -0.30f, -0.90f };
+	FrontRequest.SunIntensity = 4.0f;
+	FrontRequest.TimeSeconds = 12.0f;
+	FrontRequest.bRecordShadow = true;
+	FrontRequest.bSampleNoise = true;
+	const FCloudFrameResult Front = RunFrame(FrontRequest);
+	Checks.Expect(Front.bSubmitted,
+		"P4.7: the full-resolution reference frame was recorded and submitted");
+	Checks.Expect(Front.Probe.TotalPixels == KExtent * KExtent,
+		"P4.7: the probe censused every pixel of the frame");
+
+	{
+		const double Coverage = static_cast<double>(Front.Probe.CloudPixels)
+			/ static_cast<double>(KExtent * KExtent);
+		const float LumMin = std::bit_cast<float>(Front.Probe.LumMinBits);
+		const float LumMax = std::bit_cast<float>(Front.Probe.LumMaxBits);
+		std::printf(
+			"[P4.7] frame: cloud=%u/%u (coverage %.1f %%) lum[%.4f, %.4f] mean=%.4f marchPixels=%llu\n",
+			Front.Probe.CloudPixels, KExtent * KExtent, Coverage * 100.0, static_cast<double>(LumMin),
+			static_cast<double>(LumMax), MeanOf(Front.Probe),
+			static_cast<unsigned long long>(Clouds->GetStats().MarchPixelsLastFrame));
+		Checks.Expect(Coverage > 0.05 && Coverage < 0.95,
+			"P4.7: HARD: the sky carries a real cloud layer -- the coverage is inside (5 %, 95 %), so the "
+			"frame is neither the clear colour nor a white-out");
+		Checks.Expect(LumMax > 0.05f && LumMax > LumMin * 1.5f,
+			"P4.7: HARD: the frame has real CONTRAST (the brightest cloud is > 1.5x the dimmest), which is "
+			"what a lit volume with a powder rim looks like");
+		Checks.Expect(Clouds->GetStats().FullResolutionFrames == 1u
+				&& Clouds->GetStats().MarchPixelsLastFrame
+					== static_cast<std::uint64_t>(KExtent) * KExtent,
+			"P4.7: `bFullResolutionThisFrame` really marched every pixel this frame");
+	}
+
+	// ── (g) the noise oracle: the GPU texels against the plugin's own CPU bake ──────────────────────
+	{
+		// The mapping mirrors the probe shader's exactly (see the comment there).
+		std::uint32_t WithinOne = 0u;
+		std::uint32_t WithinTwo = 0u;
+		std::uint32_t Channels = 0u;
+		int           WorstLsb = 0;
+		int           Reported = 0;
+		for (std::uint32_t Index = 0; Index < 384u; ++Index)
+		{
+			std::uint32_t Asset = 0u;
+			std::uint32_t X = 0u;
+			std::uint32_t Y = 0u;
+			std::uint32_t Z = 0u;
+			if (Index < 256u)
+			{
+				Asset = 0u;
+				X = (Index * 37u + 11u) % 64u;
+				Y = (Index * 59u + 23u) % 64u;
+				Z = (Index * 83u + 41u) % 64u;
+			}
+			else if (Index < 320u)
+			{
+				const std::uint32_t Local = Index - 256u;
+				Asset = 1u;
+				X = (Local * 37u + 5u) % 32u;
+				Y = (Local * 59u + 13u) % 32u;
+				Z = (Local * 83u + 3u) % 32u;
+			}
+			else
+			{
+				const std::uint32_t Local = Index - 320u;
+				Asset = 2u;
+				X = (Local * 37u + 7u) % 256u;
+				Y = (Local * 59u + 13u) % 256u;
+			}
+
+			const Maho::FVec4 Cpu = Clouds->EvaluateNoiseTexelCpu(Asset, X, Y, Z);
+			const float        CpuChannels[4] = { Cpu.X, Cpu.Y, Cpu.Z, Cpu.W };
+			for (std::uint32_t Channel = 0u; Channel < 4u; ++Channel)
+			{
+				const float Gpu = Front.Noise[Index * 4u + Channel];
+				const int   GpuLsb = static_cast<int>(Gpu * 255.0f + 0.5f);
+				const int   CpuLsb = static_cast<int>(CpuChannels[Channel] * 255.0f + 0.5f);
+				const int   Delta = (GpuLsb > CpuLsb) ? (GpuLsb - CpuLsb) : (CpuLsb - GpuLsb);
+				WorstLsb = (std::max)(WorstLsb, Delta);
+				if (Delta > 2 && Reported++ < 6)
+				{
+					std::printf("[P4.7] noise mismatch: index=%u asset=%u coord=(%u,%u,%u) channel=%u gpu=%.5f "
+								"cpu=%.5f\n",
+						Index, Asset, X, Y, Z, Channel, static_cast<double>(Gpu),
+						static_cast<double>(CpuChannels[Channel]));
+				}
+				if (Delta <= 1)
+				{
+					++WithinOne;
+				}
+				if (Delta <= 2)
+				{
+					++WithinTwo;
+				}
+				++Channels;
+			}
+		}
+		std::printf("[P4.7] noise: %u channels, <=1 LSB %u, <=2 LSB %u, worst %d LSB\n", Channels,
+			WithinOne, WithinTwo, WorstLsb);
+		Checks.Expect(Channels == 384u * 4u,
+			"P4.7: the probe fetched all 384 oracle texels x 4 channels back off the device");
+		Checks.Expect(WithinTwo == Channels,
+			"P4.7: HARD: every baked channel matches the plugin's CPU oracle within 2 UNORM8 steps -- the "
+			"GPU kernels and `VolumetricCloudMath.h` really are the same expression tree");
+		Checks.Expect(WithinOne * 10u >= Channels * 9u,
+			"P4.7: HARD: at least 90 % of them match to within ONE step (the remaining few are values that "
+			"land exactly on a quantisation boundary)");
+	}
+
+	// ── (h) the ground cloud-shadow map: a real light / dark pattern ─────────────────────────────────
+	{
+		const float ShadowMin = std::bit_cast<float>(Front.Probe.ShadowMinBits);
+		const float ShadowMax = std::bit_cast<float>(Front.Probe.ShadowMaxBits);
+		std::printf("[P4.7] shadow: %u texels, transmittance [%.4f, %.4f]\n", Front.Probe.ShadowCount,
+			static_cast<double>(ShadowMin), static_cast<double>(ShadowMax));
+		Checks.Expect(Front.Probe.ShadowCount == Maho::KCloudShadowMapResolution
+				* Maho::KCloudShadowMapResolution,
+			"P4.7: HARD: the probe scanned every one of the 256x256 shadow texels");
+		Checks.Expect(ShadowMax > 0.90f,
+			"P4.7: HARD: the shadow map has genuinely CLEAR columns (a transmittance above 0.90) -- the "
+			"cloud deck has gaps");
+		Checks.Expect(ShadowMin < 0.85f,
+			"P4.7: HARD: and genuinely SHADOWED ones (below 0.85) -- the deck really blocks the sun, which "
+			"is the whole point of a ground cloud-shadow map");
+		Checks.Expect(ShadowMin >= 0.0f && ShadowMin <= 0.05f,
+			"P4.7: the deck's dense core is a genuinely opaque shadow (a transmittance under 5 %)");
+		Checks.Expect(ShadowMax < 1.01f,
+			"P4.7: and the map is a transmittance (never above 1.0), not an ad-hoc darkening");
+		Checks.Expect(Clouds->GetStats().ShadowPasses >= 1u,
+			"P4.7: the plugin counted the ground shadow pass");
+		Checks.Expect(Clouds->GetShadowWorldSize() > 0.0f && Clouds->GetCloudShadowTexture().IsValid(),
+			"P4.7: the map's world square and texture handle are published for a terrain / water shader");
+	}
+
+	// ── (i) the 4x4 temporal reconstruction converges onto the full-resolution frame ────────────────
+	FCloudFrameResult Converged{};
+	for (std::uint32_t Frame = 0u; Frame < Maho::KCloudBayerTiles; ++Frame)
+	{
+		FCloudFrameRequest Request = FrontRequest;
+		Request.bFullResolution = false;
+		Request.bRecordShadow = false;
+		Request.bSampleNoise = false;
+		Request.FrameIndex = Frame;
+		Converged = RunFrame(Request);
+	}
+	{
+		const double FrontMean = MeanOf(Front.Probe);
+		const double ConvergedMean = MeanOf(Converged.Probe);
+		const double FrontCoverage = static_cast<double>(Front.Probe.CloudPixels)
+			/ static_cast<double>(KExtent * KExtent);
+		const double ConvergedCoverage = static_cast<double>(Converged.Probe.CloudPixels)
+			/ static_cast<double>(KExtent * KExtent);
+		const Maho::FCloudStats Stats = Clouds->GetStats();
+		std::printf("[P4.7] temporal: 16 frames, mean %.4f vs full-res %.4f, coverage %.3f vs %.3f, "
+					"amortized=%llu marchPixels=%llu\n",
+			ConvergedMean, FrontMean, ConvergedCoverage, FrontCoverage,
+			static_cast<unsigned long long>(Stats.AmortizedFrames),
+			static_cast<unsigned long long>(Stats.MarchPixelsLastFrame));
+		Checks.Expect(Stats.AmortizedFrames == Maho::KCloudBayerTiles,
+			"P4.7: the plugin counted all sixteen amortized frames");
+		Checks.Expect(Stats.MarchPixelsLastFrame
+				== static_cast<std::uint64_t>(KExtent) * KExtent / Maho::KCloudBayerTiles,
+			"P4.7: HARD: 1/16 of the pixels marched on the amortized frame (the 4x4 Bayer schedule), so the "
+			"per-frame cost is a sixteenth of the full-resolution march");
+		Checks.Expect(std::fabs(ConvergedMean - FrontMean) <= (std::max)(0.02, 0.10 * FrontMean),
+			"P4.7: HARD: after one 16-frame cycle the reprojected history CONVERGES onto the "
+			"full-resolution frame (the mean luminance agrees within 10 %) -- no ghosting, no blur, no drift");
+		Checks.Expect(std::fabs(ConvergedCoverage - FrontCoverage) <= 0.05,
+			"P4.7: and the cloud coverage agrees within 5 percentage points");
+	}
+
+	// ── (j) the silver lining: the SAME geometry, back-lit, is measurably brighter ──────────────────
+	// BACK-LIT: the sun is now IN FRONT of the viewer (the view ray points at it, `cosTheta == +1`), which is
+	// where the g0 = +0.8 forward lobe turns the rim into a silver lining.
+	FCloudFrameRequest BackRequest = FrontRequest;
+	BackRequest.SunDirection = Maho::FVec3{ 0.30f, 0.30f, 0.90f };
+	BackRequest.bSampleNoise = false;
+	BackRequest.FrameIndex = 0u;
+	const FCloudFrameResult Backlit = RunFrame(BackRequest);
+	{
+		const double FrontMean = MeanOf(Front.Probe);
+		const double BackMean = MeanOf(Backlit.Probe);
+		const float  BackMin = std::bit_cast<float>(Backlit.Probe.LumMinBits);
+		const float  BackMax = std::bit_cast<float>(Backlit.Probe.LumMaxBits);
+		std::printf("[P4.7] silver lining: front-lit mean %.4f, back-lit mean %.4f (x%.2f), back-lit "
+					"lum[%.4f, %.4f]\n",
+			FrontMean, BackMean, BackMean / (FrontMean > 0.0 ? FrontMean : 1.0),
+			static_cast<double>(BackMin), static_cast<double>(BackMax));
+		Checks.Expect(Backlit.bSubmitted, "P4.7: the back-lit frame was recorded and submitted");
+		Checks.Expect(BackMean > FrontMean * 1.25,
+			"P4.7: HARD: with the SAME geometry and the sun TOWARDS the camera the frame is > 1.25x "
+			"brighter -- the dual-lobe forward phase (g0 = +0.8) plus the multiple scattering, i.e. the "
+			"silver lining is a measured property of the light model, not a painted tint");
+		Checks.Expect(BackMax > 0.5f,
+			"P4.7: HARD: the back-lit rim reaches a real highlight (> 0.5), so the effect is a bright edge "
+			"and not a uniform gain");
+	}
+
+	// ── (k) the Reverse-Z gate: a near-plane depth in front of the layer hides every cloud pixel ────
+	FCloudFrameRequest GateRequest = FrontRequest;
+	GateRequest.bSampleNoise = false;
+	GateRequest.bRecordShadow = false;
+	GateRequest.DepthClear = 1.0f; // Reverse-Z: 1.0 == the near plane
+	const FCloudFrameResult Gated = RunFrame(GateRequest);
+	{
+		std::printf("[P4.7] depth gate: %u cloud pixels behind a near-plane depth\n",
+			Gated.Probe.CloudPixels);
+		Checks.Expect(Gated.bSubmitted, "P4.7: the depth-gate frame was recorded and submitted");
+		Checks.Expect(Gated.Probe.CloudPixels == 0u,
+			"P4.7: HARD: a depth of 1.0 (the near plane) in front of the layer suppresses EVERY cloud pixel "
+			"-- the march stops at the scene distance, so a cloud can never draw through geometry");
+	}
+
+	// ── (l) 0 blocking work, 0 validation errors, 0 leaked handles ──────────────────────────────────
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBeforeFrames,
+		"P4.7: HARD: the whole frame window (bake + shadow + cloud + probe) moved "
+		"GetBlockingUploadCount() by 0 -- every asset is produced on the GPU and every per-frame block is a "
+		"mapped memcpy");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.7: HARD: the whole cloud block recorded 0 Vulkan validation errors");
+
+	const Maho::FRHITextureHandle ShadowHandle = Clouds->GetCloudShadowTexture();
+	const Maho::FRHITextureHandle BaseHandle = Clouds->GetBaseShapeTexture();
+	const Maho::FRHITextureHandle HistoryHandle = Clouds->GetCloudHistoryTexture();
+	Checks.Expect(ShadowHandle.IsValid() && BaseHandle.IsValid() && HistoryHandle.IsValid(),
+		"P4.7: the shadow map, the base shape and the history are all live handles before Shutdown");
+
+	// ── (m) teardown ───────────────────────────────────────────────────────────────────────────────
+	RHI.DestroyBuffer(ProbeOutput);
+	RHI.DestroyComputePipeline(ProbePipeline);
+	RHI.DestroyTexture(ColorTarget);
+	RHI.DestroyTexture(SkyDepth.Texture);
+	RHI.DestroyTexture(NearDepth.Texture);
+
+	Clouds->Shutdown();
+	Checks.Expect(!Clouds->IsInitialized() && !Clouds->IsGpuReady(),
+		"P4.7: Shutdown released the three noise volumes, the shadow map, both history targets, four "
+		"pipelines and the uniform ring (0 leaked GPU handles)");
+	Checks.Expect(!Clouds->GetBaseShapeTexture().IsValid() && !Clouds->GetDetailErosionTexture().IsValid()
+			&& !Clouds->GetWeatherMapTexture().IsValid() && !Clouds->GetCloudShadowTexture().IsValid()
+			&& !Clouds->GetCloudHistoryTexture().IsValid(),
+		"P4.7: HARD: no cloud GPU handle survives Shutdown");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.7: HARD: the block ends with 0 Vulkan validation errors");
+	RHI.WaitIdle();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P4.8: the INDEPENDENT `GPUParticles` plugin, REALLY colliding with the INDEPENDENT `VoxelSDF` plugin
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this block has to earn is the plan's, verbatim:
+//   1. a radius-2.0 m sphere SDF is built through `VoxelSDF` and uploaded into its L1 `R32_UInt` / L2
+//      `R8_UNorm` 3D textures with ZERO blocking uploads, and `GPUParticles` consumes those two textures as
+//      bare handles -- neither plugin names the other;
+//   2. an emitter 4 m above the origin fires DOWNWARD under gravity with `Restitution = 0.7`, and over 25
+//      frames of `dt = 0.05 s` the particles really hit the sphere: the GPU readback contains ZERO particles
+//      inside `r < 1.6 m` and at least one particle whose `vel.y > 0` (it bounced);
+//   3. HighEnd simulates on the device and rasterizes through ONE `DrawIndexedIndirect`, while Mobile 1.1
+//      (where the RHI documents `DrawIndexedIndirect` as a no-op stub) runs the deterministic CPU mirror and
+//      draws through ONE `DrawIndexed` -- real rasterization on both tiers, `LitPixels > 100`;
+//   4. the whole block performs ZERO blocking uploads and ZERO blocking readbacks, records ZERO validation
+//      errors and leaks no GPU handle.
+//
+// Every grading number arrives through a compute PROBE that reads the indirect arguments, dumps every
+// particle record and censuses the frame into a persistently mapped `GpuToCpu` buffer -- so even the grading
+// never stalls the GPU.
+
+/// @brief The CPU-side context the particle plugin's SDF callback needs (a plain function pointer).
+struct FParticleSdfCpuContext
+{
+	const Maho::IVoxelSDFService*    Service = nullptr;
+	const Maho::FSparseVoxelVolume*  Volume  = nullptr;
+};
+
+/// @brief The callback `GPUParticles` calls for the deterministic fallback: the SAME volume the GPU samples.
+float SampleParticleSdfCpu(const Maho::FVec3& WorldPos, void* UserData)
+{
+	const auto* Context = static_cast<const FParticleSdfCpuContext*>(UserData);
+	if (Context == nullptr || Context->Service == nullptr || Context->Volume == nullptr)
+	{
+		return 2.0f;
+	}
+	return Context->Service->SampleSparseVolume(*Context->Volume, WorldPos);
+}
+
+/// @brief The probe's `GpuToCpu` payload: two 4-word censuses + every particle's position and velocity.
+///
+/// Layout: `Counters[8]` (two 4-word slots, 32 B) then `MaxParticles` `vec4` position/age rows and
+/// `MaxParticles` `vec4` velocity/life rows. A `GpuToCpu` buffer is persistently mapped, so reading it is an
+/// invalidate + `memcpy`: `IRHI::GetReadbackCount()` never moves.
+struct FParticlesProbeFrame
+{
+	std::uint32_t InstanceCount = 0;
+	std::uint32_t AliveRecords  = 0;
+	std::uint32_t LitPixels     = 0;
+	std::uint32_t TotalPixels   = 0;
+};
+
+struct FParticlesProbeGpu
+{
+	/// @brief Four 4-word census slots (main frame / soft gate / blend + unbound-SDF variant / spare).
+	std::uint32_t Counters[16] = {};
+	float         PositionAge[4096u * 4u] = {};
+	float         VelocityLife[4096u * 4u] = {};
+};
+
+static_assert(sizeof(FParticlesProbeFrame) == 16u, "one probe census is four words");
+
+/// @brief `P4.8`: a real sphere SDF + a real GPU particle system + a real collision, graded end to end.
+void RunGPUParticlesTest(Maho::IRHI& RHI, Maho::IRenderService& Render, FCheckTracker& Checks)
+{
+	Maho::IGPUParticlesService* Particles = Maho::GetGPUParticles();
+	Checks.Expect(Particles != nullptr,
+		"P4.8: IGPUParticlesService resolved anonymously (GPUParticles.dll installed by StartupModules, "
+		"zero .lib)");
+	Maho::IVoxelSDFService* Voxel = Maho::GetVoxelSDF();
+	Checks.Expect(Voxel != nullptr,
+		"P4.8: IVoxelSDFService resolved anonymously (VoxelSDF.dll) -- the collision field is built by the "
+		"OTHER independent plugin");
+	if (Particles == nullptr || Voxel == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KExtent    = 320u;
+	constexpr std::uint32_t KCapacity  = 4096u;
+	constexpr std::uint32_t KFrames    = 25u;
+	constexpr float         KDeltaTime = 0.05f;
+	constexpr float         KSphereRadius = 2.0f;
+
+	const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+
+	// ── (a) the collision field: a radius-2.0 m sphere, built and uploaded by `VoxelSDF` ────────────
+	Maho::FVoxelSdfConfig VoxelConfig;
+	VoxelConfig.BricksX = 7;
+	VoxelConfig.BricksY = 7;
+	VoxelConfig.BricksZ = 7;
+	VoxelConfig.VoxelSize = 0.25f;
+	VoxelConfig.MaxDistance = 2.0f;
+	VoxelConfig.ClipmapResolution = 32;
+	VoxelConfig.ClipmapCascadeCount = Maho::KVoxelSdfClipmapCascades;
+	Checks.Expect(Voxel->Initialize(VoxelConfig),
+		"P4.8: VoxelSDF created the L1 R32_UInt + L2 R8_UNorm 3D textures for the collision field");
+
+	FVoxelSdfSphereField SphereField;
+	SphereField.Radius = KSphereRadius;
+
+	Maho::FSparseVolumeBuildDesc BuildDesc;
+	BuildDesc.WorldOrigin = Maho::FVec3{ -4.0f, -4.0f, -4.0f };
+	BuildDesc.VoxelSize = VoxelConfig.VoxelSize;
+	BuildDesc.GridDimX = 40;
+	BuildDesc.GridDimY = 40;
+	BuildDesc.GridDimZ = 40;
+	BuildDesc.MaxDistance = VoxelConfig.MaxDistance;
+	BuildDesc.Sampler = &SampleVoxelSdfSphere;
+	BuildDesc.UserData = &SphereField;
+
+	Maho::FSparseVoxelVolume SphereVolume;
+	Checks.Expect(Voxel->BuildSparseVolume(BuildDesc, SphereVolume) && SphereVolume.IsValid(),
+		"P4.8: the 40^3 sparse volume of the radius-2.0 m sphere was built on the CPU");
+	std::printf("[P4.8] sdf: bricks=%ux%ux%u grid=%ux%ux%u voxel=%.2f maxDistance=%.2f\n",
+		SphereVolume.BricksX, SphereVolume.BricksY, SphereVolume.BricksZ, SphereVolume.GridDimX,
+		SphereVolume.GridDimY, SphereVolume.GridDimZ, static_cast<double>(SphereVolume.VoxelSize),
+		static_cast<double>(SphereVolume.MaxDistance));
+
+	const std::uint64_t VoxelUploadsBefore = RHI.GetBlockingUploadCount();
+	{
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* UploadList = RHI.AcquireCommandList(0, 0);
+		if (UploadList != nullptr)
+		{
+			UploadList->Begin();
+			Checks.Expect(Voxel->UploadSparseVolumeToGpu(RHI, SphereVolume, *UploadList),
+				"P4.8: UploadSparseVolumeToGpu recorded the two 3D copies (a frame-recorded transfer)");
+			UploadList->End();
+			const Maho::FRHICommandListHandle Handles[1] = { UploadList->GetHandle() };
+			(void)RHI.SubmitFrameAndPresent(0, std::span<const Maho::FRHICommandListHandle>(Handles, 1),
+				Maho::FRHITextureHandle{});
+		}
+	}
+	RHI.WaitIdle();
+	Checks.Expect(RHI.GetBlockingUploadCount() == VoxelUploadsBefore,
+		"P4.8: HARD: the SDF upload moved GetBlockingUploadCount() by 0 (CpuToGpu staging + "
+		"CopyBufferToTexture, no fence wait)");
+
+	// ── (b) the particle system: 4096 records, one emitter, soft particles on ────────────────────────
+	Maho::FParticlesConfig Config{};
+	Config.MaxParticles = KCapacity;
+	Config.MaxEmitters = 1u;
+	Config.ColorFormat = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	Config.DepthFormat = Maho::ERHIFormat::D32_SFloat;
+	Config.NearZ = 0.1f;
+	Config.FarZ = 120.0f;
+	Config.SoftParticleDistance = 0.5f;
+	Config.ParticleRadius = 0.03f;
+	Config.CollisionSubSteps = 2u;
+	Checks.Expect(Particles->Initialize(Config),
+		"P4.8: Initialize created the record / args / index buffers, the 1x1 fallbacks, five pipelines and "
+		"the uniform ring");
+	Checks.Expect(Particles->IsGpuReady(),
+		"P4.8: the GPU half is live (NO SDF volume and NO scene texture is owned by the particle plugin)");
+	if (!Particles->IsGpuReady())
+	{
+		Voxel->Shutdown();
+		Particles->Shutdown();
+		return;
+	}
+	Checks.Expect(Particles->GetParticleCapacity() == KCapacity,
+		"P4.8: the resolved capacity is the requested 4096 records");
+
+	const bool bGpuPath = (RHI.GetFeatureLevel() != Maho::ERHIFeatureLevel::Mobile);
+	std::printf("[P4.8] tier: %s, simulation=%s\n", Maho::ToString(RHI.GetFeatureLevel()),
+		Particles->IsGpuSimulationActive() ? "GPU compute + DrawIndexedIndirect" : "CPU fallback + DrawIndexed");
+	Checks.Expect(Particles->IsGpuSimulationActive() == bGpuPath,
+		"P4.8: HARD: the simulation path matches the tier -- `DrawIndexedIndirect` is a documented no-op "
+		"stub on Vulkan 1.1, so Mobile MUST take the deterministic CPU mirror and draw with `DrawIndexed`");
+
+	// ── (c) the fixture: the colour target, its Reverse-Z depth and the soft-particle scene depth ────
+	Maho::FRHITextureDesc ColorDesc{};
+	ColorDesc.Width = KExtent;
+	ColorDesc.Height = KExtent;
+	ColorDesc.MipLevels = 1;
+	ColorDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	// `Sampled` is what lets the PROBE census the frame on the GPU instead of stalling a readback.
+	ColorDesc.Usage = Maho::ERHITextureUsage::ColorAttachment | Maho::ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "P4.8.Color";
+	const Maho::FRHITextureHandle ColorTarget = RHI.CreateTexture(ColorDesc);
+
+	Maho::FRHITextureDesc DepthDesc{};
+	DepthDesc.Width = KExtent;
+	DepthDesc.Height = KExtent;
+	DepthDesc.MipLevels = 1;
+	DepthDesc.Format = Maho::ERHIFormat::D32_SFloat;
+	DepthDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment;
+	DepthDesc.DebugName = "P4.8.Depth";
+	const Maho::FRHITextureHandle DepthTarget = RHI.CreateTexture(DepthDesc);
+
+	// The opaque scene's Reverse-Z depth the sprites fade against: primed to `0.0` (sky) so the soft edge is
+	// fully "in front", which is the honest state of a pass drawn over an empty background.
+	Maho::FRHITextureDesc SceneDesc = DepthDesc;
+	SceneDesc.Usage = Maho::ERHITextureUsage::DepthStencilAttachment | Maho::ERHITextureUsage::Sampled;
+	SceneDesc.DebugName = "P4.8.SceneDepth";
+	const Maho::FRHITextureHandle SceneDepth = RHI.CreateTexture(SceneDesc);
+
+	// A SECOND scene depth, primed to `1.0` (the NEAR plane under Reverse-Z): it is what proves the
+	// soft-particle fade really gates the sprites, so it must be its own texture (a depth attachment may
+	// never be sampled by the same pass that writes it).
+	SceneDesc.DebugName = "P4.8.NearSceneDepth";
+	const Maho::FRHITextureHandle NearSceneDepth = RHI.CreateTexture(SceneDesc);
+
+	Checks.Expect(ColorTarget.IsValid() && DepthTarget.IsValid() && SceneDepth.IsValid()
+			&& NearSceneDepth.IsValid(),
+		"P4.8: the 320x320 colour target, its Reverse-Z depth, the soft-particle scene depth and the "
+		"near-plane depth were created");
+
+	// ── (d) the probe: the arguments, every record and the frame census, all on the GPU ──────────────
+	const std::string ProbeGlsl = std::string("#version 450\n") + R"GLSL(
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2D uColor;
+
+// ONE `FRHIDrawIndexedIndirectCommand` (20 B) grown to a std430 row + the parity-paired counters.
+layout(set = 0, binding = 12, std430) readonly buffer ParticleArgs
+{
+  uint uIndexCount;
+  uint uInstanceCount;
+  uint uFirstIndex;
+  int  uVertexOffset;
+  uint uFirstInstance;
+  uint uCounters[8];
+} uArgs;
+
+layout(set = 0, binding = 13, std430) readonly buffer ParticleRecords
+{
+  vec4 uRecords[];
+} uParticleData;
+
+layout(set = 0, binding = 14, std430) buffer ParticleProbe
+{
+  uint  uCounters[16];     // four 4-word slots
+  float uPositionAge[16384];
+  float uVelocityLife[16384];
+} uOut;
+
+layout(push_constant) uniform ParticleProbePush
+{
+  ivec4 uInfo;   // x = capacity, y / z = colour extent, w = slot
+  ivec4 uFlags;  // x = dump particles, y = thread count, z / w reserved
+} uPush;
+
+void main()
+{
+  const uint Slot    = uint(uPush.uInfo.w) * 4u;
+  const uint Threads = max(uint(uPush.uFlags.y), 1u);
+  const uint Thread  = gl_GlobalInvocationID.y * (uint(gl_NumWorkGroups.x) * 8u)
+    + gl_GlobalInvocationID.x;
+
+  if (Thread == 0u)
+  {
+    // The indirect argument the draw consumed: the GPU wrote it with an atomicAdd in `Compact`.
+    uOut.uCounters[Slot + 0u] = uArgs.uInstanceCount;
+    uOut.uCounters[Slot + 1u] = 0u;
+    uOut.uCounters[Slot + 2u] = 0u;
+    uOut.uCounters[Slot + 3u] = 0u;
+  }
+
+  // The lit-pixel census, eight texels per axis per invocation (the clear colour is black).
+  int Lit = 0;
+  int Total = 0;
+  for (int Y = 0; Y < 8; ++Y)
+  {
+    for (int X = 0; X < 8; ++X)
+    {
+      ivec2 Pixel = ivec2(gl_GlobalInvocationID) * 8 + ivec2(X, Y);
+      if (Pixel.x >= uPush.uInfo.y || Pixel.y >= uPush.uInfo.z)
+      {
+        continue;
+      }
+      vec3  Color = texelFetch(uColor, Pixel, 0).rgb;
+      float Lum   = dot(Color, vec3(0.2126, 0.7152, 0.0722));
+      ++Total;
+      if (Lum > 0.02)
+      {
+        ++Lit;
+      }
+    }
+  }
+  atomicAdd(uOut.uCounters[Slot + 2u], uint(Lit));
+  atomicAdd(uOut.uCounters[Slot + 3u], uint(Total));
+
+  // Every record's state: this is the "read back the simulated particles" the plan asks for, and it goes
+  // through a persistently mapped buffer, so it is not a blocking readback.
+  if (uPush.uFlags.x != 0)
+  {
+    const uint Capacity = uint(uPush.uInfo.x);
+    for (uint SlotIndex = Thread; SlotIndex < Capacity; SlotIndex += Threads)
+    {
+      vec4 VelocityAndLife = uParticleData.uRecords[SlotIndex * 4u + 1u];
+      if (!(VelocityAndLife.w > 0.0))
+      {
+        continue;
+      }
+      vec4 PositionAndAge = uParticleData.uRecords[SlotIndex * 4u + 0u];
+      uOut.uPositionAge[SlotIndex * 4u + 0u] = PositionAndAge.x;
+      uOut.uPositionAge[SlotIndex * 4u + 1u] = PositionAndAge.y;
+      uOut.uPositionAge[SlotIndex * 4u + 2u] = PositionAndAge.z;
+      uOut.uPositionAge[SlotIndex * 4u + 3u] = PositionAndAge.w;
+      uOut.uVelocityLife[SlotIndex * 4u + 0u] = VelocityAndLife.x;
+      uOut.uVelocityLife[SlotIndex * 4u + 1u] = VelocityAndLife.y;
+      uOut.uVelocityLife[SlotIndex * 4u + 2u] = VelocityAndLife.z;
+      uOut.uVelocityLife[SlotIndex * 4u + 3u] = VelocityAndLife.w;
+      atomicAdd(uOut.uCounters[Slot + 1u], 1u);
+    }
+  }
+}
+)GLSL";
+
+	struct FProbePush
+	{
+		std::int32_t Capacity = 0;
+		std::int32_t Width = 0;
+		std::int32_t Height = 0;
+		std::int32_t Slot = 0;
+		std::int32_t bDumpParticles = 0;
+		std::int32_t ThreadCount = 0;
+		std::int32_t Reserved0 = 0;
+		std::int32_t Reserved1 = 0;
+	};
+	static_assert(sizeof(FProbePush) == 32u, "the probe push block is two std430 ivec4 rows");
+
+	std::vector<std::uint32_t> ProbeSpirv;
+	Checks.Expect(Render.CompileGlslStageToSpirv(ProbeGlsl, Maho::EShaderStageType::Compute, ProbeSpirv)
+			&& !ProbeSpirv.empty(),
+		"P4.8: the particle probe (arguments + record dump + frame census) compiled to SPIR-V");
+
+	Maho::FRHIComputePipelineDesc ProbeDesc{};
+	ProbeDesc.ComputeSpirv = ProbeSpirv;
+	ProbeDesc.PushConstantBytes = static_cast<std::uint32_t>(sizeof(FProbePush));
+	ProbeDesc.SampledTextureBindingCount = 1; // 4 = the frame
+	ProbeDesc.StorageBufferBindingCount = 3;  // 12 = args, 13 = records, 14 = the census
+	ProbeDesc.DebugName = "P4.8.Probe";
+	const Maho::FRHIComputePipelineHandle ProbePipeline = RHI.CreateComputePipeline(ProbeDesc);
+	Checks.Expect(ProbePipeline.IsValid(), "P4.8: the probe compute pipeline was created");
+
+	Maho::FRHIBufferDesc ProbeOutDesc{};
+	ProbeOutDesc.SizeBytes = static_cast<std::uint64_t>(sizeof(FParticlesProbeGpu));
+	ProbeOutDesc.Usage = Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst;
+	// `GpuToCpu` is persistently mapped, so reading it is an invalidate + memcpy: NO blocking readback.
+	ProbeOutDesc.Memory = Maho::ERHIMemoryUsage::GpuToCpu;
+	ProbeOutDesc.DebugName = "P4.8.ProbeOut";
+	const Maho::FRHIBufferHandle ProbeOutput = RHI.CreateBuffer(ProbeOutDesc);
+	Checks.Expect(ProbeOutput.IsValid(), "P4.8: the GpuToCpu census buffer was created");
+	{
+		std::vector<std::uint32_t> Zero(static_cast<std::size_t>(sizeof(FParticlesProbeGpu) / 4u), 0u);
+		Checks.Expect(RHI.UploadBuffer(ProbeOutput,
+						 std::as_bytes(std::span<const std::uint32_t>(Zero.data(), Zero.size()))),
+			"P4.8: the census buffer was zeroed through the mapped path");
+	}
+
+	// ── (e) the emitter: 4 m up, firing DOWN, `Restitution = 0.7` ────────────────────────────────────
+	Maho::FParticleEmitterDesc Emitter{};
+	Emitter.Position = Maho::FVec3{ 0.0f, 4.0f, 0.0f };
+	Emitter.Radius = 0.6f;
+	Emitter.Shape = static_cast<std::uint32_t>(Maho::EParticleEmitterShape::Sphere);
+	Emitter.Direction = Maho::FVec3{ 0.0f, -1.0f, 0.0f };
+	Emitter.ConeAngle = 0.22f;
+	Emitter.ColorStart = Maho::FVec3{ 3.2f, 1.7f, 0.65f }; // HDR amber magic dust
+	Emitter.ColorJitter = 0.2f;
+	Emitter.ColorEnd = Maho::FVec3{ 0.35f, 0.12f, 0.04f };
+	Emitter.LifetimeMin = 3.0f;
+	Emitter.LifetimeMax = 4.0f;
+	Emitter.SizeStart = 0.22f;
+	Emitter.SizeEnd = 0.10f;
+	Emitter.RotationSpeed = 1.5f;
+	Emitter.SpeedMin = 1.5f;
+	Emitter.SpeedMax = 2.5f;
+	Emitter.GravityScale = 1.0f;
+	Emitter.Turbulence = 0.35f;
+	Emitter.Restitution = 0.7f;
+	Emitter.Drag = 0.15f;
+	Emitter.Rate = 800.0f;
+	Emitter.Seed = 0x51ED270Bu;
+
+	const std::array<Maho::FParticleEmitterDesc, 1> Emitters{ Emitter };
+
+	FParticleSdfCpuContext SdfCpuContext;
+	SdfCpuContext.Service = Voxel;
+	SdfCpuContext.Volume = &SphereVolume;
+
+	Maho::FParticlesSdfBinding SdfBinding{};
+	SdfBinding.IndirectionTexture = Voxel->GetIndirectionTexture();
+	SdfBinding.BrickPoolTexture = Voxel->GetBrickPoolTexture();
+	SdfBinding.WorldOrigin = SphereVolume.WorldOrigin;
+	SdfBinding.VoxelSize = SphereVolume.VoxelSize;
+	SdfBinding.GridDim = Maho::FVec3{ static_cast<float>(SphereVolume.GridDimX),
+		static_cast<float>(SphereVolume.GridDimY), static_cast<float>(SphereVolume.GridDimZ) };
+	SdfBinding.MaxDistance = SphereVolume.MaxDistance;
+	SdfBinding.BrickDim = Maho::FVec3{ static_cast<float>(SphereVolume.BricksX),
+		static_cast<float>(SphereVolume.BricksY), static_cast<float>(SphereVolume.BricksZ) };
+	SdfBinding.CpuSampler = &SampleParticleSdfCpu;
+	SdfBinding.CpuUserData = &SdfCpuContext;
+	Checks.Expect(SdfBinding.IsGpuBound() && SdfBinding.IsCpuBound(),
+		"P4.8: HARD: the SDF binding carries BOTH the two GPU textures and the CPU mirror -- one descriptor, "
+		"two independent plugins, zero .lib between them");
+
+	// ── (f) the camera and the frames ────────────────────────────────────────────────────────────────
+	const Maho::FVec3 Eye{ 0.0f, 5.0f, -9.0f };
+	const Maho::FVec3 Target{ 0.0f, 1.2f, 0.0f };
+	const Maho::FMat4 View = Maho::FMat4::LookAt(Eye, Target, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+	const Maho::FMat4 Projection = Maho::FMat4::Perspective(55.0f * Maho::KPi / 180.0f, 1.0f,
+		Config.NearZ, Config.FarZ);
+	const Maho::FMat4 ViewProjection = Projection * View;
+	Maho::FVec3 CameraRight = Maho::FVec3{ View.M[0], View.M[4], View.M[8] }.Normalized();
+	Maho::FVec3 CameraUp = Maho::FVec3{ View.M[1], View.M[5], View.M[9] }.Normalized();
+
+	struct FFramesResult
+	{
+		bool               bSubmitted = false;
+		FParticlesProbeFrame Main{};
+		FParticlesProbeFrame Gated{};
+		FParticlesProbeGpu  Payload{};
+	};
+
+	Maho::ERHITextureState ColorState = Maho::ERHITextureState::Undefined;
+	Maho::ERHITextureState DepthState = Maho::ERHITextureState::Undefined;
+	bool                  bScenePrimed = false;
+	bool                  bNearScenePrimed = false;
+	std::uint32_t         ProbeSlot = 0u;
+
+	// A depth-only scope that only clears: `ClearValue` is the state the soft-particle tap will read.
+	const auto PrimeSceneDepth = [&](Maho::IRHICommandList& List, Maho::FRHITextureHandle Texture,
+		float ClearValue)
+	{
+		List.TransitionTexture(Texture, Maho::ERHITextureState::Undefined,
+			Maho::ERHITextureState::DepthStencilAttachment);
+		Maho::FRHIRenderingDepthAttachment SceneAttachment{};
+		SceneAttachment.Texture = Texture;
+		SceneAttachment.LoadOp = Maho::ERHILoadOp::Clear;
+		SceneAttachment.StoreOp = Maho::ERHIStoreOp::Store;
+		SceneAttachment.ClearDepth = ClearValue;
+		Maho::FRHIRenderingInfo SceneInfo{};
+		SceneInfo.RenderArea = Maho::FRHIExtent2D{ KExtent, KExtent };
+		SceneInfo.ColorAttachments = std::span<const Maho::FRHIRenderingColorAttachment>();
+		SceneInfo.DepthAttachment = &SceneAttachment;
+		List.BeginRendering(SceneInfo);
+		List.EndRendering();
+		List.TransitionTexture(Texture, Maho::ERHITextureState::DepthStencilAttachment,
+			Maho::ERHITextureState::ShaderRead);
+	};
+
+	const auto RunFrame = [&](float TimeSeconds, bool bProbe, bool bGate, bool bAlphaBlend = false,
+		bool bUnboundSdf = false) -> FFramesResult
+	{
+		FFramesResult Result{};
+
+		Maho::FParticlesFrameDesc Desc{};
+		Desc.ViewProj = ViewProjection;
+		Desc.CameraPos = Eye;
+		Desc.CameraRight = CameraRight;
+		Desc.CameraUp = CameraUp;
+		Desc.SunDirection = Maho::FVec3{ 0.35f, 0.55f, -0.75f }.Normalized();
+		Desc.SunIntensity = 1.6f;
+		Desc.TimeSeconds = TimeSeconds;
+		Desc.DeltaSeconds = KDeltaTime;
+		Desc.Emitters = std::span<const Maho::FParticleEmitterDesc>(Emitters.data(), Emitters.size());
+		// An UNBOUND SDF is the zero-dependency path: the module binds its own 1x1x1 "pure air" volume, the
+		// shader skips the sparse fetch entirely and the `GroundPlaneY` fallback becomes the only collision.
+		if (!bUnboundSdf)
+		{
+			Desc.Sdf = SdfBinding;
+		}
+		Desc.ColorTarget = ColorTarget;
+		Desc.DepthTarget = DepthTarget;
+		Desc.SceneDepthTexture = bGate ? NearSceneDepth : SceneDepth;
+		Desc.Extent = Maho::FRHIExtent2D{ KExtent, KExtent };
+		Desc.ClearColor = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+		Desc.ClearDepth = 0.0f; // Reverse-Z: 0.0 == the far plane
+		Desc.ColorCurrentState = ColorState;
+		Desc.DepthCurrentState = DepthState;
+		Desc.BlendMode = bAlphaBlend ? Maho::EParticleBlendMode::AlphaBlend
+									 : Maho::EParticleBlendMode::Additive;
+		Desc.bClearColor = true;
+		Desc.bClearDepth = true;
+
+		Desc.Sim.Gravity = Maho::FVec3{ 0.0f, -9.81f, 0.0f };
+		Desc.Sim.GlobalWind = Maho::FVec3{ 0.6f, 0.0f, 0.25f };
+		Desc.Sim.Drag = 0.15f;
+		Desc.Sim.CurlFrequency = 0.85f;
+		Desc.Sim.CurlAmplitude = 2.4f;
+		Desc.Sim.CurlAdvection = 0.35f;
+		Desc.Sim.GroundPlaneY = -3.0f;
+		Desc.Sim.RestitutionScale = 1.0f;
+		Desc.Sim.Friction = 0.2f;
+		Desc.Sim.ParticleRadius = Config.ParticleRadius;
+		Desc.Sim.CollisionSubSteps = Config.CollisionSubSteps;
+		Desc.Sim.bGroundCollision = true;
+
+		RHI.BeginFrameSlot(0);
+		Maho::IRHICommandList* List = RHI.AcquireCommandList(0, 0);
+		if (List == nullptr)
+		{
+			return Result;
+		}
+		List->Begin();
+
+		if (!bScenePrimed)
+		{
+			// The soft-particle source: a depth-only scope that only clears, `0.0` == sky under Reverse-Z.
+			PrimeSceneDepth(*List, SceneDepth, 0.0f);
+			bScenePrimed = true;
+		}
+		if (bGate && !bNearScenePrimed)
+		{
+			// `1.0` == the NEAR plane: nothing can be in front of it, so every sprite must fade to zero.
+			PrimeSceneDepth(*List, NearSceneDepth, 1.0f);
+			bNearScenePrimed = true;
+		}
+
+		// Emit -> Simulate -> Compact -> Draw, with every barrier between them, in ONE call.
+		const bool bRecorded = Particles->RecordFrame(RHI, *List, Desc);
+		ColorState = Maho::ERHITextureState::ColorAttachment;
+		DepthState = Maho::ERHITextureState::DepthStencilAttachment;
+
+		// The probe samples the frame, so the colour target has to become a texture again.
+		List->TransitionTexture(ColorTarget, ColorState, Maho::ERHITextureState::ShaderRead);
+		ColorState = Maho::ERHITextureState::ShaderRead;
+
+		// The probe's census slot: reserved BEFORE the record block so the readback below can decode it.
+		const std::uint32_t ThisSlot = bProbe ? ProbeSlot++ : 0u;
+		if (bProbe)
+		{
+			FProbePush Push{};
+			Push.Capacity = static_cast<std::int32_t>(KCapacity);
+			Push.Width = static_cast<std::int32_t>(KExtent);
+			Push.Height = static_cast<std::int32_t>(KExtent);
+			Push.Slot = static_cast<std::int32_t>(ThisSlot);
+			Push.bDumpParticles = bGate ? 0 : 1;
+			// The REAL thread count of a `(KExtent / 8)^2` group dispatch: the record dump strides over it,
+			// so a smaller number would visit (and count) a slot more than once.
+			Push.ThreadCount = static_cast<std::int32_t>(((KExtent / 8u) * (KExtent / 8u)) * 64u);
+
+			// The probe reads the arguments the indirect draw (or the CPU draw) just consumed.
+			List->BufferBarrier(Particles->GetIndirectArgsBuffer(), Maho::ERHIBufferState::IndirectRead,
+				Maho::ERHIBufferState::ShaderRead);
+			List->BindComputePipeline(ProbePipeline);
+			List->BindSampledTexture(0, ColorTarget, Maho::ERHISamplerType::NearestClamp);
+			List->BindStorageBuffer(0, Particles->GetIndirectArgsBuffer());
+			List->BindStorageBuffer(1, Particles->GetParticleBuffer());
+			List->BindStorageBuffer(2, ProbeOutput);
+			List->PushComputeConstants(ProbePipeline, 0u, sizeof(FProbePush), &Push);
+			List->Dispatch((KExtent + 7u) / 8u, (KExtent + 7u) / 8u, 1u);
+			List->BufferBarrier(Particles->GetIndirectArgsBuffer(), Maho::ERHIBufferState::ShaderRead,
+				Maho::ERHIBufferState::IndirectRead);
+		}
+
+		List->End();
+		const Maho::FRHICommandListHandle Handles[1] = { List->GetHandle() };
+		Result.bSubmitted = RHI.SubmitFrameAndPresent(0,
+			std::span<const Maho::FRHICommandListHandle>(Handles, 1), Maho::FRHITextureHandle{});
+		RHI.WaitIdle();
+
+		if (bProbe)
+		{
+			(void)RHI.ReadbackBuffer(ProbeOutput,
+				std::span<std::byte>(reinterpret_cast<std::byte*>(&Result.Payload),
+					sizeof(FParticlesProbeGpu)));
+			Result.Main.InstanceCount = Result.Payload.Counters[ThisSlot * 4u + 0u];
+			Result.Main.AliveRecords = Result.Payload.Counters[ThisSlot * 4u + 1u];
+			Result.Main.LitPixels = Result.Payload.Counters[ThisSlot * 4u + 2u];
+			Result.Main.TotalPixels = Result.Payload.Counters[ThisSlot * 4u + 3u];
+		}
+		(void)bRecorded;
+		return Result;
+	};
+
+	// ── (g) 25 frames of `dt = 0.05 s`, then the graded frame ────────────────────────────────────────
+	const std::uint64_t UploadsBeforeWindow = RHI.GetBlockingUploadCount();
+	const std::uint64_t ReadbacksBeforeWindow = RHI.GetReadbackCount();
+
+	FFramesResult Last{};
+	for (std::uint32_t Frame = 0u; Frame < KFrames; ++Frame)
+	{
+		const bool bFinal = (Frame + 1u == KFrames);
+		Last = RunFrame(static_cast<float>(Frame) * KDeltaTime, bFinal, false);
+	}
+
+	Checks.Expect(Last.bSubmitted, "P4.8: the 25 simulation frames were recorded and submitted");
+	Checks.Expect(Last.Main.TotalPixels == KExtent * KExtent,
+		"P4.8: the probe censused every pixel of the final frame");
+
+	const Maho::FParticlesStats Stats = Particles->GetStats();
+	std::printf("[P4.8] frames: emit=%llu simulate=%llu compact=%llu draw=%llu indirect=%llu cpuDraw=%llu\n",
+		static_cast<unsigned long long>(Stats.EmitPasses),
+		static_cast<unsigned long long>(Stats.SimulatePasses),
+		static_cast<unsigned long long>(Stats.CompactPasses),
+		static_cast<unsigned long long>(Stats.DrawPasses),
+		static_cast<unsigned long long>(Stats.IndirectDraws),
+		static_cast<unsigned long long>(Stats.CpuDraws));
+	Checks.Expect(Stats.EmitPasses == KFrames && Stats.SimulatePasses == KFrames
+			&& Stats.CompactPasses == KFrames && Stats.DrawPasses == KFrames,
+		"P4.8: every one of the 25 frames ran the WHOLE Emit -> Simulate -> Compact -> Draw loop");
+	if (bGpuPath)
+	{
+		Checks.Expect(Stats.IndirectDraws == KFrames && Stats.CpuDraws == 0u,
+			"P4.8: HARD (HighEnd): every frame was exactly ONE DrawIndexedIndirect (25 indirect draws, zero "
+			"indexed fallbacks)");
+	}
+	else
+	{
+		Checks.Expect(Stats.CpuDraws == KFrames && Stats.IndirectDraws == 0u,
+			"P4.8: HARD (Mobile 1.1): every frame was exactly ONE DrawIndexed -- `DrawIndexedIndirect` is a "
+			"documented no-op stub on this tier");
+	}
+
+	const std::uint32_t LitPixels = Last.Main.LitPixels;
+	std::printf("[P4.8] probe: instanceCount=%u aliveRecords=%u lit=%u/%u\n", Last.Main.InstanceCount,
+		Last.Main.AliveRecords, LitPixels, Last.Main.TotalPixels);
+	Checks.Expect(LitPixels > 100u,
+		"P4.8: HARD: the particles really rasterized (LitPixels > 100) -- a Reverse-Z depth mismatch, an "
+		"empty instance range or a wrong billboard basis would all leave the frame at the clear colour");
+	if (bGpuPath)
+	{
+		Checks.Expect(Last.Main.InstanceCount > 100u,
+			"P4.8: HARD (HighEnd): the device produced > 100 instances and the count came back OUT of the "
+			"indirect arguments -- `Compact` really incremented them");
+	}
+	else
+	{
+		Checks.Expect(Stats.LastAliveCount > 100u,
+			"P4.8: HARD (Mobile): the deterministic host mirror produced > 100 live particles");
+	}
+	Checks.Expect(Last.Main.AliveRecords == Last.Main.InstanceCount
+			|| (!bGpuPath && Last.Main.AliveRecords == Stats.LastAliveCount),
+		"P4.8: HARD: the alive list the draw instanced and the live records the physics left are the SAME "
+		"population (the compaction and the draw agree)");
+
+	// ── (h) the collision: zero penetrations, and at least one rebound ───────────────────────────────
+	{
+		const float  InnerRadius = 1.6f;
+		std::uint32_t Alive = 0u;
+		std::uint32_t Penetrating = 0u;
+		std::uint32_t Ascending = 0u;
+		std::uint32_t SdfRegion = 0u;
+		float         MinRadius = 1.0e9f;
+		float         MaxUpwardSpeed = 0.0f;
+		std::uint32_t HighestBounceIndex = 0u;
+		for (std::uint32_t Index = 0u; Index < KCapacity; ++Index)
+		{
+			const float* Position = &Last.Payload.PositionAge[Index * 4u];
+			const float* Velocity = &Last.Payload.VelocityLife[Index * 4u];
+			if (!(Velocity[3] > 0.0f))
+			{
+				continue;
+			}
+			++Alive;
+			const float Radius = std::sqrt(Position[0] * Position[0] + Position[1] * Position[1]
+				+ Position[2] * Position[2]);
+			MinRadius = (std::min)(MinRadius, Radius);
+			if (Radius < InnerRadius)
+			{
+				++Penetrating;
+				if (Penetrating <= 4u)
+				{
+					std::fprintf(stderr,
+						"[FAIL] P4.8 particle %u penetrated: p=(%.3f, %.3f, %.3f) |p|=%.3f v=(%.2f, %.2f, "
+						"%.2f)\n",
+						Index, static_cast<double>(Position[0]), static_cast<double>(Position[1]),
+						static_cast<double>(Position[2]), static_cast<double>(Radius),
+						static_cast<double>(Velocity[0]), static_cast<double>(Velocity[1]),
+						static_cast<double>(Velocity[2]));
+				}
+			}
+			if (Velocity[1] > 0.05f)
+			{
+				++Ascending;
+				if (Velocity[1] > MaxUpwardSpeed)
+				{
+					MaxUpwardSpeed = Velocity[1];
+					HighestBounceIndex = Index;
+				}
+			}
+			// A particle that has been near the sphere at all: the collision region of the SDF volume.
+			if (Radius < 3.0f)
+			{
+				++SdfRegion;
+			}
+		}
+		std::printf("[P4.8] collision: alive=%u minRadius=%.4f penetrating(<%.1f)=%u ascending=%u "
+					"(max vy=%.2f on record %u) nearSphere=%u\n",
+			Alive, static_cast<double>(MinRadius), static_cast<double>(InnerRadius), Penetrating,
+			Ascending, static_cast<double>(MaxUpwardSpeed), HighestBounceIndex, SdfRegion);
+		Checks.Expect(Alive > 100u,
+			"P4.8: HARD: the readback really contains the live population (the record dump is not empty)");
+		Checks.Expect(Penetrating == 0u,
+			"P4.8: HARD: ZERO particles are inside `r < 1.6 m` -- the sparse-SDF resolve pushed every one of "
+			"them back out to the surface, which is the plan's no-penetration proof");
+		Checks.Expect(MinRadius >= InnerRadius,
+			"P4.8: HARD: the closest particle to the sphere's CENTRE is still outside 1.6 m");
+		Checks.Expect(Ascending > 0u,
+			"P4.8: HARD: at least one particle has `vel.y > 0` -- it hit the sphere and bounced back UP");
+		Checks.Expect(MaxUpwardSpeed > 0.5f,
+			"P4.8: HARD: and the rebound is a real one (an upward speed above 0.5 m/s, i.e. the restitution "
+			"0.7 reflection of a gravity-driven fall)");
+		Checks.Expect(SdfRegion > 0u,
+			"P4.8: the particles really reached the sphere (some are within 3 m of its centre)");
+	}
+
+	// ── (i) the soft-particle gate: a near-plane scene depth hides EVERY sprite ──────────────────────
+	{
+		const FFramesResult Gated = RunFrame(static_cast<float>(KFrames) * KDeltaTime, true, true);
+		Checks.Expect(Gated.bSubmitted, "P4.8: the soft-particle gate frame was recorded and submitted");
+		std::printf("[P4.8] soft gate: %u lit pixels behind a near-plane scene depth\n",
+			Gated.Main.LitPixels);
+		Checks.Expect(Gated.Main.LitPixels == 0u,
+			"P4.8: HARD: a scene depth of 1.0 (the NEAR plane under Reverse-Z) in front of the sprites "
+			"suppresses EVERY lit pixel -- the soft-particle fade is a measured property of the Reverse-Z "
+			"linearisation, not a decorative tint");
+	}
+
+	// ── (i) the two zero-dependency guarantees: no SDF bound AND the AlphaBlend variant ──────────────
+	{
+		const FFramesResult Variant = RunFrame(static_cast<float>(KFrames) * KDeltaTime, true, false, true,
+			true);
+		Checks.Expect(Variant.bSubmitted,
+			"P4.8: the AlphaBlend-with-no-SDF frame was recorded and submitted");
+		std::printf("[P4.8] variant: AlphaBlend + unbound SDF -> %u lit pixels, %u live records\n",
+			Variant.Main.LitPixels, Variant.Main.AliveRecords);
+		Checks.Expect(Variant.Main.LitPixels > 100u,
+			"P4.8: HARD: with NO SDF bound (the `VoxelSDF.dll`-absent path, where the module binds its own "
+			"1x1x1 air volume and the `GroundPlaneY` fallback is the only collision) the sprites still "
+			"rasterize through the AlphaBlend pipeline -- the mechanism is fully usable without the other "
+			"plugin, in both blend modes");
+	}
+
+	// ── (j) 0 blocking work, 0 validation errors, 0 leaked handles ───────────────────────────────────
+	Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBeforeWindow,
+		"P4.8: HARD: the whole 25-frame window moved GetBlockingUploadCount() by 0 -- the frame block, the "
+		"records and the alive list are all mapped memcpys or dispatches");
+	Checks.Expect(RHI.GetReadbackCount() == ReadbacksBeforeWindow,
+		"P4.8: HARD: and GetReadbackCount() by 0 -- the census, the arguments and the record dump all came "
+		"back through a persistently mapped GpuToCpu buffer");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.8: HARD: the whole particle block recorded 0 Vulkan validation errors");
+
+	const Maho::FRHIBufferHandle RecordsBefore = Particles->GetParticleBuffer();
+	const Maho::FRHIBufferHandle ArgsBefore = Particles->GetIndirectArgsBuffer();
+	Checks.Expect(RecordsBefore.IsValid() && ArgsBefore.IsValid(),
+		"P4.8: the record and argument buffers are live handles before Shutdown");
+
+	// ── (k) teardown ────────────────────────────────────────────────────────────────────────────────
+	RHI.DestroyBuffer(ProbeOutput);
+	RHI.DestroyComputePipeline(ProbePipeline);
+	RHI.DestroyTexture(ColorTarget);
+	RHI.DestroyTexture(DepthTarget);
+	RHI.DestroyTexture(SceneDepth);
+	RHI.DestroyTexture(NearSceneDepth);
+
+	Particles->Shutdown();
+	Checks.Expect(!Particles->IsInitialized() && !Particles->IsGpuReady(),
+		"P4.8: Shutdown released the record / args / index buffers, the two fallback volumes, the fallback "
+		"depth, five pipelines and the uniform ring (0 leaked GPU handles)");
+	Checks.Expect(!Particles->GetParticleBuffer().IsValid()
+			&& !Particles->GetIndirectArgsBuffer().IsValid()
+			&& !Particles->GetIndexListBuffer().IsValid(),
+		"P4.8: HARD: no particle GPU handle survives Shutdown");
+
+	Voxel->Shutdown();
+	Checks.Expect(!Voxel->IsInitialized() && !Voxel->GetIndirectionTexture().IsValid(),
+		"P4.8: VoxelSDF released its L1 / L2 / clipmap volumes as well");
+	Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+		"P4.8: HARD: the block ends with 0 Vulkan validation errors");
+	RHI.WaitIdle();
+}
+
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -12220,7 +13753,8 @@ int main(int Argc, char** Argv)
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
 		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture", "SpatialAccel", "VoxelSDF",
-		"SurfaceCache", "Atmosphere", "PostProcess", "Terrain", "Water", "Foliage" };
+		"SurfaceCache", "Atmosphere", "PostProcess", "Terrain", "Water", "Foliage", "VolumetricCloud",
+		"GPUParticles" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -12559,6 +14093,28 @@ int main(int Argc, char** Argv)
 		// grades the result through a GPU probe that reads the indirect arguments, the interaction field and
 		// the rendered frame -- so the whole block performs ZERO blocking uploads AND ZERO blocking readbacks.
 		RunFoliageTest(*RHI, *Render, Checks);
+
+		// ── P4.7: the INDEPENDENT `VolumetricCloud` plugin (native 3D noise + Beer-Powder + shadow map) ─
+		//
+		// Self-contained: it bakes the 64^3 Perlin-Worley base shape, the 32^3 detail erosion volume and the
+		// 256^2 weather map with THREE compute dispatches (and grades the resulting texels against the
+		// plugin's own CPU oracle), raymarches a 1.2..2.4 km deck with the Beer-Powder + three-octave
+		// multiple-scattering light model, proves a back-lit frame is measurably brighter than the same
+		// geometry front-lit (the silver lining), grades the 256^2 ground shadow map's transmittance range,
+		// converges sixteen amortized 4x4-Bayer frames onto the full-resolution frame and proves a
+		// near-plane depth hides every cloud pixel -- all with ZERO blocking uploads.
+		RunVolumetricCloudTest(*RHI, *Render, Checks);
+
+		// ── P4.8: the INDEPENDENT `GPUParticles` plugin, really colliding with `VoxelSDF` ─────────────
+		//
+		// Self-contained: it builds a radius-2.0 m sphere SDF through the OTHER independent plugin
+		// (`VoxelSDF`), uploads it into the L1 `R32_UInt` / L2 `R8_UNorm` 3D textures with ZERO blocking
+		// uploads, hands those two bare handles to `GPUParticles`, fires an emitter from 4 m above the
+		// origin with `Restitution = 0.7` for 25 frames of `dt = 0.05 s`, and grades the readback: no
+		// particle inside `r < 1.6 m`, at least one rebound with `vel.y > 0`, ONE `DrawIndexedIndirect`
+		// per frame on HighEnd / ONE `DrawIndexed` on Mobile, `LitPixels > 100`, and zero blocking
+		// uploads / readbacks.
+		RunGPUParticlesTest(*RHI, *Render, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{

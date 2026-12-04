@@ -52,8 +52,19 @@ maho_group_sources(MahoRHIDemo)
 # shoreline distance field, hands all four textures to the plugin as bare `FRHITextureHandle`s, and grades
 # the water readback (shallow bank brighter / cyan / foamy, deep basin B > R) -- zero `.lib`, zero
 # `vulkan.h`.
+# `VolumetricCloud` (M3-A) is the same kind of entry: `VolumetricCloud.dll` is installed by
+# `StartupModules` and resolved through `Maho::GetVolumetricCloud()`, so this target names only its
+# header-only `.Interfaces` target. `P4.7` bakes the three noise assets on the GPU, raymarches the cloud
+# deck with the Beer-Powder + multiple-scattering light model, converges sixteen 4x4-Bayer frames and grades
+# the ground shadow map -- zero `.lib`, zero `vulkan.h`.
+# `GPUParticles` (M3-B) is the same kind of entry: `GPUParticles.dll` is installed by `StartupModules` and
+# resolved through `Maho::GetGPUParticles()`, so this target names only its header-only `.Interfaces` target.
+# `P4.8` builds a sphere SDF through the SEPARATE `VoxelSDF` plugin, hands its two 3D textures to the particle
+# plugin as bare handles, runs 25 frames of `Emit -> Simulate -> Compact -> Draw`, and grades the readback
+# (zero penetrations, a real rebound, ONE indirect draw per frame) -- zero `.lib`, zero `vulkan.h`.
 add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
-	VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage)
+	VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage
+	VolumetricCloud GPUParticles)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -101,6 +112,15 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# interaction field, the generated instance count and the rasterized frame through its own compute probe)
 	# is header-only too: include paths only, zero `.lib`.
 	Foliage.Interfaces
+	# `VolumetricCloud/IVolumetricCloud.h` (P4.7 bakes the native 3D noise, raymarches the Beer-Powder +
+	# multiple-scattering cloud layer, converges the 4x4 Bayer reconstruction and imports the public
+	# `KVolumetricCloudGlsl` snippet) is header-only too: include paths only, zero `.lib`.
+	VolumetricCloud.Interfaces
+	# `GPUParticles/IGPUParticles.h` (P4.8 drives the whole particle loop, imports the public
+	# `KParticlesGlsl` snippet -- which itself re-exposes the header-only `KVoxelSdfGlsl` -- and hands the
+	# plugin two bare `VoxelSDF` textures plus a plain CPU callback) is header-only too: include paths only,
+	# zero `.lib`.
+	GPUParticles.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 
