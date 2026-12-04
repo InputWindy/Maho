@@ -166,6 +166,15 @@ struct FNanoMeshBuildOptions
 
 	/// @brief Target triangle reduction per group simplification (`[0.05, 0.95]`, 0.5 == halve).
 	float TargetReduction = 0.5f;
+
+	/// @brief Upper bound on the clusters of one STREAMING page (`[1, 1024]`, default 8).
+	///
+	/// The builder chunks every level from coarse to fine into pages of at most this many clusters, but it
+	/// NEVER splits a simplification group: a group's children must stay one contiguous cluster range, or
+	/// `FNanoClusterGroup::FirstCluster` could no longer describe them. A page may therefore exceed the cap
+	/// by at most one group's width. The Root Page (page 0) is exempt: it always holds every top-level
+	/// cluster, however many there are.
+	std::uint32_t MaxClustersPerPage = 8;
 };
 
 /// @brief A bounding sphere (a center and a non-negative radius).
@@ -224,6 +233,44 @@ struct FNanoClusterGroup
 	float               MaxParentError = 0.0f; ///< The monotone error the children are replaced at.
 };
 
+/// @brief One self-contained streaming page of a Cluster-LOD DAG.
+///
+/// Page 0 is ALWAYS the **Root Page** (coarsest top-level clusters, permanently resident in VRAM so an
+/// object NEVER pops in or leaves a hole). Pages `1..N-1` are **Streaming Pages** (progressively finer
+/// clusters packed by LOD descending -> spatial order), streamed on demand from disk / VFS byte ranges.
+///
+/// The page table partitions the CLUSTER table (and therefore the INDEX array) into disjoint, contiguous,
+/// ascending ranges: `Clusters[FirstCluster .. FirstCluster + ClusterCount)` and
+/// `Indices[FirstIndex .. FirstIndex + IndexCount)`. Both ranges are contiguous BY CONSTRUCTION (the builder
+/// re-packs the asset in page order), which is what makes one page a single `VFS::ReadFileRange` and one
+/// `vkCmdCopyBuffer` / `UploadBuffer` window: no scatter, no per-cluster upload.
+struct FNanoMeshPageDesc
+{
+	std::uint32_t PageIndex    = 0;
+	std::uint32_t FirstCluster = 0;  ///< Offset into `FNanoMeshAsset::Clusters`
+	std::uint32_t ClusterCount = 0;
+	std::uint32_t FirstIndex   = 0;  ///< Offset into `FNanoMeshAsset::Indices`
+	std::uint32_t IndexCount   = 0;
+
+	/// @brief First vertex of this page's GLOBAL vertex span, and how many vertices that span covers.
+	///
+	/// Indices are globally addressed (`FNanoCluster::VertexOffset == 0`), so the asset's vertex streams are
+	/// never repacked: this is the `[first, last]` window of `FNanoMeshAsset::Positions` the page really
+	/// references, i.e. what a vertex-cache-resident renderer would have to keep hot for that page.
+	std::uint32_t FirstVertex  = 0;
+	std::uint32_t VertexCount  = 0;
+
+	std::uint32_t MinLodLevel  = 0;
+	std::uint32_t MaxLodLevel  = 0;
+	std::uint32_t bIsRootPage  = 0;  ///< 1 for Page 0 (permanently resident), 0 for streaming pages
+
+	/// @brief Byte offset of this page's payload inside a paged `.masset` (0 for an in-memory asset).
+	std::uint64_t FileOffset   = 0;
+
+	/// @brief Byte size of this page's payload (`IndexCount * sizeof(std::uint32_t)` for a real page).
+	std::uint64_t ByteSize     = 0;
+};
+
 /// @brief The whole cooked asset: shared vertex streams + cluster-contiguous indices + the DAG tables.
 ///
 /// `Attributes` is the FULL, uniform view of every per-vertex stream the builder produced -- always
@@ -242,6 +289,17 @@ struct FNanoMeshAsset
 
 	std::vector<FNanoCluster>      Clusters;
 	std::vector<FNanoClusterGroup> Groups;
+
+	/// @brief The deterministic streaming page table (`Pages[0]` is the Root Page).
+	///
+	/// The builder emits it, `TAssetCodec<FNanoMeshAsset>` writes it into the `.masset` header, and a
+	/// streaming GPU pool consumes it: `Clusters` / `Indices` are RE-PACKED in page order, so page `p`'s
+	/// cluster run and index run are both contiguous. An asset with an empty table (a hand-built one) is
+	/// still legal: the codec then synthesizes one game-wide Root Page covering every cluster.
+	std::vector<FNanoMeshPageDesc> Pages;
+
+	/// @brief How many pages are permanently resident (`1`: the Root Page is never evicted).
+	std::uint32_t RootPageCount = 0;
 
 	std::uint32_t LodCount = 0; ///< Number of distinct LOD levels actually built (>= 1).
 
@@ -278,6 +336,8 @@ struct FNanoMeshAsset
 		Attributes.clear();
 		Clusters.clear();
 		Groups.clear();
+		Pages.clear();
+		RootPageCount = 0;
 		LodCount   = 0;
 		TotalBounds = FNanoBoundingSphere{};
 	}
@@ -334,7 +394,8 @@ public:
 
 static_assert(std::is_trivially_copyable_v<FNanoBoundingSphere>
 		&& std::is_trivially_copyable_v<FNanoNormalCone> && std::is_trivially_copyable_v<FNanoCluster>
-		&& std::is_trivially_copyable_v<FNanoClusterGroup>,
+		&& std::is_trivially_copyable_v<FNanoClusterGroup>
+		&& std::is_trivially_copyable_v<FNanoMeshPageDesc>,
 	"Every NanoMesh record that crosses the DLL boundary must stay trivially copyable");
 static_assert(std::is_trivially_copyable_v<FNanoMeshBuildInput>
 		&& std::is_trivially_copyable_v<FNanoMeshBuildOptions>

@@ -38,6 +38,12 @@ add_subdirectory(Asset)
 # `.lib`, and `Asset` is probed at run time through `GetAssetService()`.
 add_subdirectory(NanoMesh)
 add_subdirectory(Render)
+# `VirtualTexture` is the SVT + RVT virtual-texturing engine (phase ③). It is configured AFTER `Render`
+# because its sources name `Render.Interfaces` (the `Setup`-stage feature + the flat RDG), and it is
+# deliberately independent of `NanoMesh` / `GPUDriven`: virtual textures and virtual geometry share the
+# engine's mechanisms (`RHI` / `Render` / `VFS` / `Log`) and never each other, so either one installs,
+# hot-reloads and unloads without the other. Its `.Interfaces` target is include paths only.
+add_subdirectory(VirtualTexture)
 # `GPUDriven` builds on the indirect / bindless primitives Step 1 added to `RHI` and on the RDG buffer
 # tracking in `Render`, so it is configured only after both header-only interface targets exist. It is a
 # pure mechanism (mesh ranges + instances + a cull count), never a project concern.

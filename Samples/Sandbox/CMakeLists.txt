@@ -52,9 +52,15 @@ maho_group_sources(MahoSandbox)
 # Cluster-LOD DAG builder ALONE (no Log, no Platform, no RHI, no Render) and drives a real 512-triangle
 # curved mesh through Morton partitioning, boundary-locked QEM edge collapse, monotone error propagation,
 # DAG cut selection, byte-for-byte determinism and a crack-free seam audit.
+#
+# `VirtualTexture` (V3.6) is build-order-only as well AND CPU-only: `TestVirtualTextureCodecAndStreaming`
+# never installs the DLL — it drives the header-only `.mvtex` codec (build -> header/directory parse ->
+# negative corruption rejection) and then reads ONE tile's 73 984 bytes through `VFS::ReadFileRange` from
+# a real memory mount to verify the 4 px protective border pixel by pixel. Linking `VirtualTexture.lib`
+# would defeat the anonymous-plugin model, so only its header-only `.Interfaces` target is named.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio)
+	Physics NanoMesh ScriptBindings PCGGeom PCGTex2D PCGAudio VirtualTexture)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -85,6 +91,7 @@ target_link_libraries(MahoSandbox PRIVATE
 	PCGGeom.Interfaces
 	PCGTex2D.Interfaces
 	PCGAudio.Interfaces
+	VirtualTexture.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

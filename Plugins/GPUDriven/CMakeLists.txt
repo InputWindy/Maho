@@ -16,6 +16,14 @@
 #                                                            vertex factory -- PURE HEADERS, no `.lib`, so the
 #                                                            import table below is unchanged)
 #   PRIVATE_DEPS    RHI.Interfaces Render.Interfaces Log.Interfaces   (header-only)
+#                   VFS.Interfaces                                  (the virtual-geometry page pool streams a
+#                                                                    single page through
+#                                                                    `IVirtualFileSystem::ReadFileRange`, so
+#                                                                    the plugin names the header-only VFS
+#                                                                    interface -- `VFS.dll` is resolved at
+#                                                                    RUN time through `Maho::GetVFS()`, so not
+#                                                                    one byte of `.lib` is linked and the PE
+#                                                                    import table below is unchanged)
 #   => `dumpbin /DEPENDENTS GPUDriven.dll` == MahoCore.dll + CRT + KERNEL32.dll
 #
 # `NanoMesh` is configured BEFORE `GPUDriven` in `Plugins/CMakeLists.txt`, so naming its `.Interfaces` target
@@ -44,4 +52,5 @@ maho_add_plugin(
 		RHI.Interfaces
 		Render.Interfaces
 		Log.Interfaces
+		VFS.Interfaces
 )

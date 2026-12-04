@@ -17,6 +17,9 @@
 #include <Core/Base/TypeToken.h>
 #include <GPUDriven/Hzb.h>
 #include <Log/ILog.h>
+// The page pool's stream-in reads ONE page's bytes through `IVirtualFileSystem::ReadFileRange`. Header-only:
+// `VFS.dll` is resolved at run time through `Maho::GetVFS()`, so the PE import table gains nothing.
+#include <VFS/IVFS.h>
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +38,12 @@ namespace
 /// @brief Bytes reserved on the first pool growth (a few hundred props without a second re-upload).
 constexpr std::size_t KInitialVertexCapacity = 8192;
 constexpr std::size_t KInitialIndexCapacity  = 24576;
+
+/// @brief How many page requests one slot's GPU feedback buffer can hold (word 0 is the count).
+constexpr std::uint32_t KStreamingFeedbackCapacity = 256;
+
+/// @brief Bytes one resident vertex occupies in the physical page pool (position 8 + normal 4 + UV0 4).
+constexpr std::uint64_t KStreamingVertexBytes = 16;
 
 /// @brief Rounds a required size up to the next power-of-two-ish capacity (amortized appends).
 [[nodiscard]] std::size_t GrowCapacity(std::size_t Current, std::size_t Required) noexcept
@@ -500,11 +509,29 @@ bool FGPUDrivenModule::Startup(FModuleContext& Context)
 		return false;
 	}
 
+	// The Visibility-Buffer access surface (P3.5a). A separate service for the same reason as the vertex
+	// factory: it hands out RHI handles so a FOREIGN shading pass can resolve the visibility buffer without
+	// linking -- or naming -- a single `GPUDriven` type. The failure branch withdraws everything above.
+	if (!Context.Services.Register<IGPUDrivenVisibilityAccess>(
+			static_cast<IGPUDrivenVisibilityAccess*>(this)))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the IGPUDrivenVisibilityAccess slot was already taken");
+		(void)Context.Services.Unregister<IGPUDrivenVertexFactoryAccess>(
+			static_cast<IGPUDrivenVertexFactoryAccess*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
+			static_cast<IGPUDrivenMaterialRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenStageRegistry>(
+			static_cast<IGPUDrivenStageRegistry*>(this));
+		(void)Context.Services.Unregister<IGPUDrivenService>(static_cast<IGPUDrivenService*>(this));
+		(void)RenderService->UnregisterFeature(&Feature);
+		return false;
+	}
+
 	MAHO_LOG_INFO("GPUDriven", "installed: Scene3D draw feature + service + stage registry (features={})",
 		RenderService->GetFeatureCount());
 	return true;
 }
-
 void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 {
 	// Every hook's vtable lives in the module that registered it, so the table MUST be empty before this
@@ -527,6 +554,8 @@ void FGPUDrivenModule::Shutdown(FModuleContext& Context)
 	SetVertexFactory(nullptr);
 
 	(void)Context.Services.Unregister<IGPUDrivenHzbProbe>(static_cast<IGPUDrivenHzbProbe*>(this));
+	(void)Context.Services.Unregister<IGPUDrivenVisibilityAccess>(
+		static_cast<IGPUDrivenVisibilityAccess*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenVertexFactoryAccess>(
 		static_cast<IGPUDrivenVertexFactoryAccess*>(this));
 	(void)Context.Services.Unregister<IGPUDrivenMaterialRegistry>(
@@ -595,6 +624,9 @@ bool FGPUDrivenModule::Initialize(std::uint32_t InMaxInstances, std::uint32_t In
 	}
 
 	bResourcesReady = true;
+	StreamingPoolBudgetBytes = (StreamingPoolBudgetBytes == 0u) ? (64ull * 1024ull * 1024ull)
+															   : StreamingPoolBudgetBytes;
+	StreamingStats.PoolBudgetBytes = StreamingPoolBudgetBytes;
 	MAHO_LOG_INFO("GPUDriven",
 		"initialized: maxInstances={} maxMeshRanges={} slots={} indirect={} hooks={} (Draw: {})",
 		MaxInstances, MaxMeshRanges, SlotCount, bIndirectSupported, Hooks.GetTotalCount(),
@@ -666,6 +698,31 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 	if (!CreateSlotBuffers(SlotCount))
 	{
 		return false;
+	}
+
+	// The Visibility-Buffer RESOLVE blocks: one 176 B persistently mapped UBO per (view, slot), exactly like
+	// the cull view block. They are created here (a frame boundary) so no pass ever allocates a buffer.
+	for (std::uint32_t ViewIndex = 0; ViewIndex < KGPUDrivenMaxViews; ++ViewIndex)
+	{
+		for (std::size_t SlotIndex = 0; SlotIndex < SlotCount; ++SlotIndex)
+		{
+			if (VisResolveBuffers[ViewIndex][SlotIndex].IsValid())
+			{
+				continue;
+			}
+			FRHIBufferDesc Desc{};
+			Desc.SizeBytes = KVisResolveViewBytes;
+			Desc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
+			Desc.DebugName = "GPUDriven.VisResolveView";
+			VisResolveBuffers[ViewIndex][SlotIndex] = InRHI.CreateBuffer(Desc);
+			if (!VisResolveBuffers[ViewIndex][SlotIndex].IsValid())
+			{
+				MAHO_LOG_ERROR("GPUDriven", "resolve view buffer creation failed (view={} slot={})",
+					ViewIndex, SlotIndex);
+				return false;
+			}
+		}
 	}
 	return CreatePipelines();
 }
@@ -912,6 +969,64 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	PoolColors.clear();
 	PoolIndices.clear();
 	Ranges.clear();
+
+	// ── The Visibility Buffer + the streaming page pool (P3.5) ───────────────────────────────
+	for (FRHITextureHandle& Texture : VisBufferTextures)
+	{
+		if (Texture.IsValid())
+		{
+			InRHI.DestroyTexture(Texture);
+		}
+		Texture = {};
+	}
+	VisBufferWidths  = {};
+	VisBufferHeights = {};
+	if (VisVertexBuffer.IsValid())
+	{
+		InRHI.DestroyBuffer(VisVertexBuffer);
+	}
+	VisVertexBuffer   = {};
+	VisVertexCapacity = 0;
+	if (IdentityIndexBuffer.IsValid())
+	{
+		InRHI.DestroyBuffer(IdentityIndexBuffer);
+	}
+	IdentityIndexBuffer   = {};
+	IdentityIndexCapacity = 0;
+	VisBufferPipelines.clear();
+	VisResolvePipelines.clear();
+	VisBufferVertexSpirv.clear();
+	VisBufferFragmentSpirv.clear();
+	VisResolveVertexSpirv.clear();
+	VisResolveFragmentSpirv.clear();
+	for (auto& ViewSlots : VisResolveBuffers)
+	{
+		for (FRHIBufferHandle& Buffer : ViewSlots)
+		{
+			if (Buffer.IsValid())
+			{
+				InRHI.DestroyBuffer(Buffer);
+			}
+			Buffer = {};
+		}
+	}
+	for (FRHIBufferHandle& Buffer : StreamingFeedbackBuffers)
+	{
+		if (Buffer.IsValid())
+		{
+			InRHI.DestroyBuffer(Buffer);
+		}
+		Buffer = {};
+	}
+	StreamingFeedbackCapacityBytes = 0;
+	StreamingFeedbackPipeline      = {};
+	StreamingFeedbackSpirv.clear();
+	StreamingAssets.clear();
+	StreamingPoolUsedBytes = 0;
+	StreamingBytesRead     = 0;
+	StreamingStats         = FGPUDrivenStreamingStats{};
+	StreamingStats.PoolBudgetBytes = StreamingPoolBudgetBytes;
+
 	InstanceTable.clear();
 	VertexCapacity = 0;
 	IndexCapacity  = 0;
@@ -1142,6 +1257,25 @@ bool FGPUDrivenModule::UploadPool()
 			PoolPositions.size(), PoolIndices.size());
 		return false;
 	}
+	// The combined visibility stream is a derived view of the three quantized streams: a whole-pool upload
+	// (growth) rebuilds it too, so the resolve can never read a stale vertex.
+	if (VisVertexBuffer.IsValid() && VisVertexCapacity >= VertexCapacity && VertexCapacity > 0u)
+	{
+		std::vector<FGPUDrivenVisVertex> Packed(VertexCapacity);
+		for (std::size_t Index = 0; Index < VertexCapacity; ++Index)
+		{
+			Packed[Index].Position = Index < PoolPositions.size() ? PoolPositions[Index]
+																  : FGPUDrivenQuantizedPosition{};
+			Packed[Index].Normal   = Index < PoolNormals.size() ? PoolNormals[Index]
+																: FGPUDrivenQuantizedNormal{};
+			Packed[Index].UV0      = Index < PoolUV0.size() ? PoolUV0[Index] : 0u;
+		}
+		if (!RHI->UploadBuffer(VisVertexBuffer,
+				std::as_bytes(std::span<const FGPUDrivenVisVertex>(Packed.data(), Packed.size()))))
+		{
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -1185,6 +1319,22 @@ bool FGPUDrivenModule::UploadPoolWindow(std::size_t VertexOffset, std::size_t Ve
 	if (bUploaded && bColorStreamActive && PoolColors.size() >= VertexOffset + VertexCount)
 	{
 		bUploaded = UploadWindow(ColorBuffer, PoolColors, VertexOffset, VertexCount);
+	}
+	// The COMBINED stream the visibility resolve reads is kept in sync by the same window: it is the one
+	// extra 16 B copy per vertex, paid only when a view actually uses the visibility mode.
+	if (bUploaded && VisVertexBuffer.IsValid() && PoolPositions.size() >= VertexOffset + VertexCount)
+	{
+		std::vector<FGPUDrivenVisVertex> Packed(VertexCount);
+		for (std::size_t Index = 0; Index < VertexCount; ++Index)
+		{
+			const std::size_t Source = VertexOffset + Index;
+			Packed[Index].Position = PoolPositions[Source];
+			Packed[Index].Normal   = PoolNormals[Source];
+			Packed[Index].UV0      = PoolUV0[Source];
+		}
+		bUploaded = RHI->UploadBuffer(VisVertexBuffer,
+			std::as_bytes(std::span<const FGPUDrivenVisVertex>(Packed.data(), Packed.size())),
+			static_cast<std::uint64_t>(VertexOffset) * KVisVertexBytes);
 	}
 	return bUploaded;
 }
@@ -1398,6 +1548,12 @@ bool FGPUDrivenModule::PassesClusterLodCutCpu(const FGPUDrivenInstanceGpu& Insta
 		? 1.0e30f
 		: (Range.Extent.W * MaxScale * ProjScale) / ParentDist;
 
+	// Residency fallback: a cluster whose finer pages are still streaming ignores its OWN error bound (they
+	// do not exist on the GPU yet), so it keeps covering the region its children will refine.
+	if ((Range.Flags & KMeshRangeFlagHasUnresidentChildren) != 0u)
+	{
+		return ParentProj > Threshold;
+	}
 	return (SelfProj <= Threshold) && (ParentProj > Threshold);
 }
 
@@ -1564,6 +1720,30 @@ bool FGPUDrivenModule::UnregisterMesh(std::uint32_t MeshId)
 
 void FGPUDrivenModule::ClearMeshes()
 {
+	// The streaming assets own ONE WINDOW PER PAGE, so they go FIRST: rewinding the allocators while a page
+	// still believes it is resident would hand its window to the next registration and leak the rest.
+	for (FStreamingAsset& Asset : StreamingAssets)
+	{
+		if (Asset.bLive)
+		{
+			for (FStreamingPage& Page : Asset.Pages)
+			{
+				if (!Page.bResident)
+				{
+					continue;
+				}
+				VertexAllocator.Free(Page.VertexBase, Page.VertexCount);
+				IndexAllocator.Free(Page.IndexBase, Page.IndexCount);
+				Page.bResident = false;
+			}
+			Asset.Meta.Clear();
+			Asset.Pages.clear();
+			Asset.VirtualPath.clear();
+			Asset.bLive = false;
+		}
+	}
+	StreamingPoolUsedBytes = 0;
+	RefreshStreamingStats();
 	Ranges.clear();
 	RangeLive.clear();
 	RangeVertexCount.clear();
@@ -1837,6 +2017,59 @@ bool FGPUDrivenModule::UnregisterNanoMesh(FGPUDrivenNanoMeshHandle Handle)
 	{
 		return false;
 	}
+
+	// A STREAMING asset owns one window PER PAGE (not one shared window), so it is released here FIRST:
+	// every resident page returns its window, every cluster range dies, and the CPU mirror is dropped.
+	for (FStreamingAsset& Streaming : StreamingAssets)
+	{
+		if (!Streaming.bLive || Streaming.Handle.FirstRangeId != Handle.FirstRangeId)
+		{
+			continue;
+		}
+		for (FStreamingPage& Page : Streaming.Pages)
+		{
+			if (!Page.bResident)
+			{
+				continue;
+			}
+			VertexAllocator.Free(Page.VertexBase, Page.VertexCount);
+			IndexAllocator.Free(Page.IndexBase, Page.IndexCount);
+			Page.bResident = false;
+			StreamingPoolUsedBytes = (StreamingPoolUsedBytes > Page.PoolBytes)
+				? (StreamingPoolUsedBytes - Page.PoolBytes)
+				: 0u;
+		}
+		for (std::uint32_t ClusterIndex = 0; ClusterIndex < Streaming.Handle.ClusterCount; ++ClusterIndex)
+		{
+			const std::size_t Slot = static_cast<std::size_t>(Streaming.Handle.FirstRangeId) + ClusterIndex;
+			if (Slot < Ranges.size())
+			{
+				Ranges[Slot].IndexCount   = 0;
+				Ranges[Slot].Flags        = 0;
+				Ranges[Slot].LocalBounds  = FVec4{};
+				Ranges[Slot].ParentBounds = FVec4{};
+			}
+			if (Slot < RangeLive.size())
+			{
+				RangeLive[Slot] = false;
+			}
+			if (Slot < RangeVertexCount.size())
+			{
+				RangeVertexCount[Slot] = 0;
+			}
+		}
+		Streaming.Meta.Clear();
+		Streaming.Pages.clear();
+		Streaming.VirtualPath.clear();
+		Streaming.bLive = false;
+		(void)UploadMeshRanges();
+		RefreshStreamingStats();
+		LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
+		MAHO_LOG_INFO("GPUDriven", "unregistered a STREAMING NanoMesh at ranges [{}, {})",
+			Handle.FirstRangeId, Handle.FirstRangeId + Handle.ClusterCount);
+		return true;
+	}
+
 	for (FNanoMeshAllocation& Allocation : NanoMeshAllocations)
 	{
 		if (!Allocation.bLive || Allocation.FirstRangeId != Handle.FirstRangeId
@@ -1901,7 +2134,14 @@ void FGPUDrivenModule::AppendNanoMeshInstances(FGPUDrivenNanoMeshHandle Handle,
 		const FGPUDrivenMeshRangeGpu& Range = Ranges[Slot];
 		if (Range.IndexCount == 0u || (Range.Flags & KMeshRangeFlagCluster) == 0u)
 		{
-			continue; // a range that was released (or never a cluster) contributes no instance
+			// A range that was released (or never a cluster) contributes no instance. A NOT-RESIDENT page
+			// still contributes one on purpose: its cluster is what the GPU feedback kernel requests, and
+			// `AppendNanoMeshInstances` must publish exactly the instances the cull / feedback walk.
+			if ((Range.Flags & KMeshRangeFlagNotResident) == 0u
+				|| (Range.Flags & KMeshRangeFlagCluster) == 0u)
+			{
+				continue;
+			}
 		}
 
 		FGPUDrivenInstanceDesc Instance = Template;
@@ -2666,10 +2906,16 @@ FGPUDrivenInstanceGpu FGPUDrivenModule::MakeInstanceGpu(
 	Target.Tint   = Source.Tint;
 	Target.Bounds = FVec4{ Source.BoundsCenter.X, Source.BoundsCenter.Y, Source.BoundsCenter.Z,
 		Source.BoundsRadius };
-	Target.MeshRange = (Source.MeshId < Ranges.size() && Source.MeshId < RangeLive.size()
-						   && RangeLive[Source.MeshId] && Ranges[Source.MeshId].IndexCount > 0)
-		? Source.MeshId
-		: KGPUDrivenInvalidMeshId;
+	// A range stays ADDRESSABLE while it exists, even when its page is NOT resident: the instance is what
+	// the feedback kernel walks to request that page, and the cull skips it by its own flag. Testing
+	// `IndexCount > 0` alone here would silently drop every not-yet-streamed cluster from the GPU scene --
+	// which is exactly the bug that made the feedback buffer stay empty (a not-resident page has no index
+	// window YET, but it is a live range).
+	const bool bAddressable = Source.MeshId < Ranges.size() && Source.MeshId < RangeLive.size()
+		&& RangeLive[Source.MeshId]
+		&& (Ranges[Source.MeshId].IndexCount > 0u
+			|| (Ranges[Source.MeshId].Flags & KMeshRangeFlagNotResident) != 0u);
+	Target.MeshRange = bAddressable ? Source.MeshId : KGPUDrivenInvalidMeshId;
 	Target.UserData  = Source.UserData;
 	Target.Bucket    = (std::min)(Source.Bucket, static_cast<std::uint32_t>(KGPUDrivenBucketCount - 1));
 	Target.MaterialId = (Source.MaterialId < MaterialRecords.size()) ? Source.MaterialId : 0u;
@@ -2790,6 +3036,10 @@ void FGPUDrivenModule::SetView(const FGPUDrivenViewDesc& InView)
 	// The clear policy is part of the view, not of the plugin: a project that already cleared the pair
 	// publishes `false` here and keeps its own backplate colour.
 	Target.bClearTargets = InView.bClearTargets;
+	// `bUseVisibilityBuffer` is a VIEW property, so the single-view path must carry it too: `SetView` and
+	// `SetViews` are two entry points into the same state, and a mode that only one of them honours is a
+	// switch that silently does nothing on the path a game actually uses.
+	Target.bUseVisibilityBuffer = InView.bUseVisibilityBuffer;
 	if (!InView.ColorTargetName.empty())
 	{
 		Target.ColorTargetName.assign(InView.ColorTargetName);
@@ -2825,6 +3075,7 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 		Target.DepthTargetName.assign(Source.DepthTargetName);
 		Target.bDepthOnly = Source.bDepthOnly;
 		Target.bClearTargets = Source.bClearTargets;
+		Target.bUseVisibilityBuffer = Source.bUseVisibilityBuffer;
 		// A `PositionOnly` view owns no colour target: its liveness is the depth target alone.
 		Target.bActive = !Target.DepthTargetName.empty()
 			&& (Target.bDepthOnly || !Target.ColorTargetName.empty());
@@ -2833,17 +3084,22 @@ std::uint32_t FGPUDrivenModule::SetViews(std::span<const FGPUDrivenViewDesc> InV
 		// configured AFTER `Initialize` (which only knows view 0).
 		for (std::size_t Slot = 0; Slot < SlotCount && Slot < KMaxSlots; ++Slot)
 		{
-			if (CountBuffers[Index][Slot].IsValid() || RHI == nullptr)
+			if (RHI == nullptr)
 			{
 				continue;
 			}
-			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u;
-			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
-				| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
-			Desc.Memory    = ERHIMemoryUsage::GpuOnly;
-			Desc.DebugName = "GPUDriven.DrawCount";
-			CountBuffers[Index][Slot] = RHI->CreateBuffer(Desc);
+			if (!CountBuffers[Index][Slot].IsValid())
+			{
+				FRHIBufferDesc Desc{};
+				Desc.SizeBytes = sizeof(std::uint32_t) * KGPUDrivenBucketCount * 2u;
+				Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::Indirect
+					| ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
+				Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+				Desc.DebugName = "GPUDriven.DrawCount";
+				CountBuffers[Index][Slot] = RHI->CreateBuffer(Desc);
+			}
+			// The view block is created INDEPENDENTLY of the counter: the streaming feedback kernel binds it
+			// on a frame where the counter already existed but this view's block had not been created yet.
 			if (!CullViewBuffers[Index][Slot].IsValid())
 			{
 				FRHIBufferDesc ViewDesc{};
@@ -3405,6 +3661,15 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		(SlotCount > 0) ? (SlotCount - 1u) : 0u);
 	LastCullSlot = Slot;
 
+	// ---- The streaming pump runs FIRST: this slot's fence has been waited, so its feedback buffer (which
+	//      the PREVIOUS use of this slot filled) is readable WITHOUT any `WaitIdle`. Reading it, streaming
+	//      pages in and evicting LRU victims all happen before a single pass is recorded, so a page that
+	//      came in this frame is visible to THIS frame's cull.
+	if (HasStreamingWork())
+	{
+		PumpStreaming(Slot);
+	}
+
 	// The stage payload: ONE value that each stage fills a little more and hands to `RecordStageHooks`.
 	//
 	// The RDG transients (`Commands`, `VisibleList`, `Buckets`) are frame-local and have no RHI handle at
@@ -3630,14 +3895,53 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 		const std::uint32_t          ViewStreamMask = View.bDepthOnly ? 0u : StreamMask;
 		const ERHIFormat             ColorFormat =
 			View.bDepthOnly ? ERHIFormat::Unknown : RDG.GetTextureFormat(Color);
-		if (!EnsureDrawPipeline(PoolGeometry, ColorFormat, RDG.GetTextureFormat(Depth), PassType,
-				ViewStreamMask))
+		const ERHIFormat             DepthFormat = RDG.GetTextureFormat(Depth);
+
+		// ── The Visibility-Buffer mode (P3.5a) ────────────────────────────────────────────────
+		//
+		// A view that asked for it gets the two-pass pipeline INSTEAD of the forward draw: the visibility
+		// target becomes Pass 1's colour attachment and the resolve pass is the only writer of `Color`.
+		// Anything the device cannot do (no BDA / no indirect / no bindless) falls back to Forward silently.
+		bool bVisRecording = View.bUseVisibilityBuffer && !View.bDepthOnly && IsVisibilityBufferSupported();
+		FRHIPipelineHandle DrawPipeline{};
+		FRHIPipelineHandle VisBufferPipeline{};
+		FRHIPipelineHandle VisResolvePipeline{};
+		if (bVisRecording)
 		{
-			continue;
+			const FRHIExtent2D VisExtent = RDG.GetTextureExtent(Color);
+			// The identity index buffer and the combined vertex stream track the POOL's capacity, so they are
+			// re-validated every frame a view uses the mode: a pool that grew (a new mesh, a streamed page)
+			// must never leave the pass reading a window the buffer does not have yet.
+			bVisRecording = EnsureVisibilityTargets(VisExtent.Width, VisExtent.Height, ViewIndex)
+				&& EnsureVisibilityStreams() && EnsureVisBufferPipeline(DepthFormat)
+				&& EnsureVisResolvePipeline(ColorFormat);
+			if (!bVisRecording)
+			{
+				MAHO_LOG_WARN("GPUDriven",
+					"view {} asked for the visibility buffer but the device could not build it: falling back "
+					"to the forward draw",
+					ViewIndex);
+			}
+			else
+			{
+				VisBufferPipeline  = FindVisBufferPipeline(DepthFormat);
+				VisResolvePipeline = FindVisResolvePipeline(ColorFormat);
+				bVisRecording      = VisBufferPipeline.IsValid() && VisResolvePipeline.IsValid();
+			}
 		}
-		const FRHIPipelineHandle DrawPipeline =
-			FindDrawPipeline(ColorFormat, RDG.GetTextureFormat(Depth), PassType, ViewStreamMask);
-		if (!DrawPipeline.IsValid() || ActiveFactory == nullptr)
+		if (!bVisRecording)
+		{
+			if (!EnsureDrawPipeline(PoolGeometry, ColorFormat, DepthFormat, PassType, ViewStreamMask))
+			{
+				continue;
+			}
+			DrawPipeline = FindDrawPipeline(ColorFormat, DepthFormat, PassType, ViewStreamMask);
+			if (!DrawPipeline.IsValid())
+			{
+				continue;
+			}
+		}
+		if (ActiveFactory == nullptr)
 		{
 			continue;
 		}
@@ -3769,6 +4073,65 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				};
 			});
 
+		// ── GPU PAGE FEEDBACK (P3.5b) ─────────────────────────────────────────────────────────
+		//
+		// A SEPARATE minimal kernel, not a branch inside the cull: the cull already uses all four Set 0
+		// storage-buffer slots, and a residency request is not a cull decision. One lane per instance means
+		// the frustum test uses that instance's real world bound, so a page is requested only when the object
+		// that owns it is actually on screen. The buffer is `GpuToCpu` and PERSISTENTLY MAPPED, so next
+		// frame's read is an invalidate + memcpy: zero `WaitIdle`, zero staging, zero blocking readback.
+		if (ViewIndex == 0u && bIndirectSupported && HasStreamingWork() && EnsureStreamingResources(Slot))
+		{
+			FRHIBufferDesc FeedbackDesc{};
+			FeedbackDesc.SizeBytes = StreamingFeedbackCapacityBytes;
+			FeedbackDesc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+			FeedbackDesc.DebugName = "GPUDriven.StreamingFeedback";
+			const FRDGBufferHandle FeedbackGraph = RDG.ImportExternalBuffer("GPUDriven.StreamingFeedback",
+				StreamingFeedbackBuffers[Slot], FeedbackDesc, ERHIBufferState::StorageReadWrite);
+			if (FeedbackGraph.IsValid())
+			{
+				const std::uint32_t FeedbackGroups =
+					static_cast<std::uint32_t>((InstanceTable.size() + 63u) / 64u);
+				(void)RDG.AddPass("GPUDriven.StreamingFeedback",
+					[this, Scene, MeshRangesGraph, FeedbackGraph, CullTask, ViewIndex, Slot,
+						FeedbackGroups](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						Pass.GetTaskBuilder().DependsOn(CullTask);
+						Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
+						Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+						Pass.WriteBuffer(FeedbackGraph, ERHIBufferState::StorageReadWrite);
+
+						return [this, Scene, MeshRangesGraph, FeedbackGraph, ViewIndex, Slot,
+								   FeedbackGroups](const FRDGPassContext& Context)
+						{
+							IRHICommandList& List = Context.CommandList;
+							const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
+							const FRHIBufferHandle RangeBuffer    = Context.GetRHIBuffer(MeshRangesGraph);
+							const FRHIBufferHandle FeedbackBuffer = Context.GetRHIBuffer(FeedbackGraph);
+							if (!InstanceBuffer.IsValid() || !RangeBuffer.IsValid()
+								|| !FeedbackBuffer.IsValid() || !StreamingFeedbackPipeline.IsValid()
+								|| FeedbackGroups == 0u)
+							{
+								return;
+							}
+							// Zero the request COUNT (not the ring): the kernel's `atomicAdd` starts from 0.
+							List.BufferBarrier(FeedbackBuffer, ERHIBufferState::StorageReadWrite,
+								ERHIBufferState::TransferDst);
+							List.FillBuffer(FeedbackBuffer, 0u, sizeof(std::uint32_t), 0u);
+							List.BufferBarrier(FeedbackBuffer, ERHIBufferState::TransferDst,
+								ERHIBufferState::StorageReadWrite);
+
+							List.BindComputePipeline(StreamingFeedbackPipeline);
+							List.BindUniformBuffer(0, CullViewBuffers[ViewIndex][Slot]);
+							List.BindStorageBuffer(0, InstanceBuffer);
+							List.BindStorageBuffer(1, RangeBuffer);
+							List.BindStorageBuffer(2, FeedbackBuffer);
+							List.Dispatch(FeedbackGroups, 1u, 1u);
+						};
+					});
+			}
+		}
+
 		FGPUDrivenDrawPush DrawPush{};
 		DrawPush.ViewProj  = View.ViewProj;
 		DrawPush.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
@@ -3801,16 +4164,88 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 				ERHITextureState::ShaderRead);
 		}
 
-		const FTaskHandle Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands,
-			Count, CullTask, DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex],
-			DrawPipeline, PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+		// ── The two-pass VISIBILITY BUFFER, or the single forward draw ────────────────────────
+		FTaskHandle Draw1Task{};
+		if (bVisRecording)
+		{
+			// The visibility target is imported as an EXTERNAL texture: this plugin owns it across frames,
+			// and the RDG only tracks it for this frame's barriers. `Undefined` on entry is deliberate and
+			// always legal: Pass 1 CLEARS the target every frame, so discarding its contents is exactly what
+			// the pass wants -- and it keeps a brand-new texture's first transition valid too.
+			FRHITextureDesc VisDesc{};
+			VisDesc.Width     = Extent.Width;
+			VisDesc.Height    = Extent.Height;
+			VisDesc.MipLevels = 1;
+			VisDesc.Format    = ERHIFormat::R32G32_UInt;
+			VisDesc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled
+				| ERHITextureUsage::Storage;
+			const FRDGTextureHandle VisGraph = RDG.ImportExternalTexture("GPUDriven.VisBuffer",
+				VisBufferTextures[ViewIndex], VisDesc, ERHITextureState::Undefined);
+			if (VisGraph.IsValid())
+			{
+				static constexpr const char* KVisNames[KGPUDrivenMaxViews] = { "GPUDriven.VisBuffer.0",
+					"GPUDriven.VisBuffer.1", "GPUDriven.VisBuffer.2", "GPUDriven.VisBuffer.3" };
+				static constexpr const char* KResolveNames[KGPUDrivenMaxViews] = { "GPUDriven.VisResolve.0",
+					"GPUDriven.VisResolve.1", "GPUDriven.VisResolve.2", "GPUDriven.VisResolve.3" };
+
+				// Pass 1 CLEARS the visibility target and the depth when the view owns its clear; a scene that
+				// cleared them upstream publishes `bClearTargets == false` and the `{0,0}` of the previous
+				// frame would be wrong, so the clear is forced for the DATA attachment (it holds no history).
+				const FTaskHandle VisTask = AddVisBufferPass(RDG, VisGraph, Depth, Scene, MeshRangesGraph,
+					Commands, Count, CullTask, DrawPush, Extent, true, KVisNames[ViewIndex],
+					VisBufferPipeline, PoolGeometry, ActiveFactory);
+
+				// Pass 2's block: the camera matrices + the INLINE material table. The four vertex/index
+				// streams ride the four Set 0 storage slots instead (see `FGPUDrivenVisResolveView`), which is
+				// what keeps this pass inside the engine's fixed descriptor ABI.
+				FGPUDrivenVisResolveView ResolveView{};
+				ResolveView.ViewProj  = View.ViewProj;
+				ResolveView.LightDir  = FVec4{ View.LightDir.X, View.LightDir.Y, View.LightDir.Z, 0.0f };
+				ResolveView.CameraPos = FVec4{ View.CameraPos.X, View.CameraPos.Y, View.CameraPos.Z, 1.0f };
+				ResolveView.ScreenSize = FVec4{ static_cast<float>(Extent.Width),
+					static_cast<float>(Extent.Height),
+					(Extent.Width > 0u) ? 1.0f / static_cast<float>(Extent.Width) : 0.0f,
+					(Extent.Height > 0u) ? 1.0f / static_cast<float>(Extent.Height) : 0.0f };
+				const std::size_t ResolveMaterials = (std::min)(MaterialRecords.size(),
+					static_cast<std::size_t>(KVisResolveMaterialCapacity));
+				ResolveView.MaterialParams = FVec4{ static_cast<float>(ResolveMaterials), 0.0f, 0.0f, 0.0f };
+				for (std::size_t Material = 0; Material < ResolveMaterials; ++Material)
+				{
+					const FGPUDrivenMaterialGpu& Source = MaterialRecords[Material];
+					FGPUDrivenVisMaterial&       Target = ResolveView.Materials[Material];
+					Target.BaseColor = Source.BaseColor;
+					Target.Emissive  = Source.Emissive;
+					Target.Roughness = Source.Roughness;
+					Target.Metalness = Source.Metalness;
+					Target.AlbedoSlot = Source.AlbedoSlot;
+					Target.Flags      = Source.Flags;
+				}
+
+				Draw1Task = AddVisResolvePass(RDG, VisGraph, Color, Scene, VisTask, ResolveView, Extent,
+					Slot, ViewIndex, View.bClearTargets, KResolveNames[ViewIndex], VisResolvePipeline);
+			}
+			else
+			{
+				// The import failed: draw the view with the forward path instead of leaving it black.
+				Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask,
+					DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex], DrawPipeline,
+					PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+			}
+		}
+		else
+		{
+			Draw1Task = AddDrawPass(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count, CullTask,
+				DrawPush, ViewBlock, Extent, View.bClearTargets, KDrawNames[ViewIndex], DrawPipeline,
+				PoolGeometry, PassType, ActiveFactory, View.bDepthOnly);
+		}
 
 		// ---- Draw: the consumer's shading hook, after the engine's minimal draw is recorded ----
 		RecordStageHooks(RDG, EGPUDrivenStageType::Draw, Payload);
 
 		// A depth-only view has no colour attachment, so the two-phase colour loop (depth -> HZB -> Phase-2
-		// recovery -> second colour draw) does not apply to it at all.
-		if (ViewIndex == 0u && !bOccluderExplicit && !View.bDepthOnly)
+		// recovery -> second colour draw) does not apply to it at all. The visibility-buffer mode owns no
+		// deferred set either: Pass 2 shades the FINAL depth, so there is nothing left to recover.
+		if (!bVisRecording && ViewIndex == 0u && !bOccluderExplicit && !View.bDepthOnly)
 		{
 			(void)AddOcclusionChainAndPhase2(RDG, Color, Depth, Scene, MeshRangesGraph, Commands, Count,
 				Draw1Task, PreviousHzbGraph, DrawPush, Extent, ViewBlock, ViewIndex, Slot, ChainParity,
@@ -4027,6 +4462,1077 @@ bool FGPUDrivenModule::AddOcclusionChainAndPhase2(IRDGBuilder& RDG, FRDGTextureH
 	return true;
 }
 
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P3.5a — the VISIBILITY BUFFER: Pass 1 rasterizes two integers, Pass 2 shades each pixel ONCE.
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The two passes are the whole point of the "Nanite terminal form", and each one is a SEPARATE PSO so the
+// cost model is visible in the code: Pass 1 owns a depth attachment and a `PositionOnly` 8 B vertex stream
+// and writes NO material / texture / light; Pass 2 owns no vertex buffer at all, reads the `R32G32_UInt`
+// target with `texelFetch`, and reaches SEVEN pool buffers through buffer-device-address pointers in its
+// uniform block (so it consumes ZERO of the four Set 0 storage-buffer slots).
+
+bool FGPUDrivenModule::IsVisibilityBufferSupported() const noexcept
+{
+	// BDA is NOT required: the resolve consumes its data through the four Set 0 storage slots (see
+	// `KVisResolveMaterialCapacity` for the one closed bound it adds). What the mode does need is a real
+	// indirect draw path and the bindless albedo table the resolve samples.
+	if (!bResourcesReady || !bIndirectSupported || RHI == nullptr || Render == nullptr || !bBindlessMaterials)
+	{
+		return false;
+	}
+	std::size_t LiveMaterials = 0;
+	for (const bool bLive : MaterialLive)
+	{
+		LiveMaterials += bLive ? 1u : 0u;
+	}
+	return LiveMaterials <= KVisResolveMaterialCapacity;
+}
+
+bool FGPUDrivenModule::EnsureVisibilityTargets(std::uint32_t Width, std::uint32_t Height,
+	std::uint32_t ViewIndex)
+{
+	if (RHI == nullptr || Width == 0u || Height == 0u || ViewIndex >= KGPUDrivenMaxViews)
+	{
+		return false;
+	}
+	FRHITextureHandle& Texture = VisBufferTextures[ViewIndex];
+	if (Texture.IsValid() && VisBufferWidths[ViewIndex] == Width
+		&& VisBufferHeights[ViewIndex] == Height)
+	{
+		return true;
+	}
+	if (Texture.IsValid())
+	{
+		RHI->DestroyTexture(Texture);
+	}
+	Texture = {};
+
+	FRHITextureDesc Desc{};
+	Desc.Width     = Width;
+	Desc.Height    = Height;
+	Desc.MipLevels = 1;
+	Desc.Format    = ERHIFormat::R32G32_UInt;
+	// `Storage` is not used by the two passes today, but the usage bit is what lets a CONSUMER (a deferred /
+	// VT shading pass) bind it as a storage image without the plugin having to re-create it.
+	Desc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled
+		| ERHITextureUsage::Storage;
+	Desc.DebugName = "GPUDriven.VisBuffer";
+	Texture        = RHI->CreateTexture(Desc);
+	if (!Texture.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "visibility buffer creation failed ({}x{})", Width, Height);
+		return false;
+	}
+	VisBufferWidths[ViewIndex]  = Width;
+	VisBufferHeights[ViewIndex] = Height;
+	return true;
+}
+
+FRHIPipelineHandle FGPUDrivenModule::FindVisBufferPipeline(ERHIFormat DepthFormat) const noexcept
+{
+	for (const FVisBufferPipelineEntry& Entry : VisBufferPipelines)
+	{
+		if (Entry.DepthFormat == DepthFormat)
+		{
+			return Entry.Pipeline;
+		}
+	}
+	return {};
+}
+
+bool FGPUDrivenModule::EnsureVisBufferPipeline(ERHIFormat DepthFormat)
+{
+	if (Render == nullptr || RHI == nullptr)
+	{
+		return false;
+	}
+	for (const FVisBufferPipelineEntry& Entry : VisBufferPipelines)
+	{
+		if (Entry.DepthFormat == DepthFormat)
+		{
+			return Entry.Pipeline.IsValid();
+		}
+	}
+	const IVertexFactory* const Factory = GetActiveVertexFactory();
+	(void)Factory; // the visibility pass does its own software vertex pull: no vertex input at all
+	const FMeshGeometry Geometry = BuildPoolGeometry();
+	(void)Geometry;
+
+	FVisBufferPipelineEntry Entry{};
+	Entry.DepthFormat = DepthFormat;
+	if (!Render->CompileGlslStageToSpirv(Detail::KVisBufferVertexShader, EShaderStageType::Vertex,
+			VisBufferVertexSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the visibility-buffer vertex stage failed to compile");
+		return false;
+	}
+	if (!Render->CompileGlslStageToSpirv(Detail::KVisBufferFragmentShader, EShaderStageType::Fragment,
+			VisBufferFragmentSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the visibility-buffer fragment stage failed to compile");
+		return false;
+	}
+
+	FRHIGraphicsPipelineDesc Desc{};
+	Desc.VertexSpirv       = std::span<const std::uint32_t>(VisBufferVertexSpirv);
+	Desc.FragmentSpirv     = std::span<const std::uint32_t>(VisBufferFragmentSpirv);
+	// NO vertex bindings and NO attributes: the pass draws an IDENTITY index buffer and pulls every vertex
+	// from the SSBOs, which is what lets it derive the primitive id without `gl_PrimitiveID`.
+	Desc.ColorFormat       = ERHIFormat::R32G32_UInt;
+	Desc.DepthFormat       = DepthFormat;
+	Desc.PushConstantBytes = KDrawPushBytes;
+	Desc.StorageBufferBindingCount = 4; // 12 = instances, 13 = ranges, 14 = indices, 15 = the vertex stream
+	Desc.bDepthTest        = true;
+	Desc.bDepthWrite       = true;
+	Desc.DepthCompareOp    = ERHICompareOp::Less;
+	Desc.CullMode          = ERHICullMode::None;
+	Desc.DebugName         = "GPUDriven.VisBuffer";
+	const FRHIPipelineHandle Created = Render->GetOrCreateGraphicsPipeline(Desc);
+	if (!Created.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the visibility-buffer pipeline could not be created");
+		return false;
+	}
+	Entry.Pipeline = Created;
+	VisBufferPipelines.push_back(Entry);
+	return true;
+}
+
+FRHIPipelineHandle FGPUDrivenModule::FindVisResolvePipeline(ERHIFormat ColorFormat) const noexcept
+{
+	for (const FVisResolvePipelineEntry& Entry : VisResolvePipelines)
+	{
+		if (Entry.ColorFormat == ColorFormat)
+		{
+			return Entry.Pipeline;
+		}
+	}
+	return {};
+}
+
+bool FGPUDrivenModule::EnsureVisResolvePipeline(ERHIFormat ColorFormat)
+{
+	if (Render == nullptr || RHI == nullptr)
+	{
+		return false;
+	}
+	for (const FVisResolvePipelineEntry& Entry : VisResolvePipelines)
+	{
+		if (Entry.ColorFormat == ColorFormat)
+		{
+			return Entry.Pipeline.IsValid();
+		}
+	}
+	if (!bBindlessMaterials)
+	{
+		return false; // the resolve shades through the Set 1 bindless albedo table
+	}
+
+	const std::string FragmentSource = std::string(Detail::KVisResolveFragmentHeader)
+		+ std::string(Detail::KVisResolveFragmentBody);
+	if (!Render->CompileGlslStageToSpirv(Detail::KVisResolveVertexShader, EShaderStageType::Vertex,
+			VisResolveVertexSpirv)
+		|| !Render->CompileGlslStageToSpirv(FragmentSource, EShaderStageType::Fragment,
+			VisResolveFragmentSpirv))
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the visibility RESOLVE stages failed to compile (BDA / int64 / "
+									"descriptor indexing)");
+		return false;
+	}
+
+	FVisResolvePipelineEntry Entry{};
+	Entry.ColorFormat = ColorFormat;
+	FRHIGraphicsPipelineDesc Desc{};
+	Desc.VertexSpirv       = std::span<const std::uint32_t>(VisResolveVertexSpirv);
+	Desc.FragmentSpirv     = std::span<const std::uint32_t>(VisResolveFragmentSpirv);
+	// NO vertex bindings and NO attributes: the pass issues `Draw(3, 1, 0, 0)`.
+	Desc.ColorFormat       = ColorFormat;
+	Desc.DepthFormat       = ERHIFormat::Unknown;
+	Desc.PushConstantBytes = 0;
+	Desc.UniformBindingCount        = 1; // binding 0 = FGPUDrivenVisResolveView (matrices + inline materials)
+	Desc.SampledTextureBindingCount = 1; // binding 4 = the `usampler2D` visibility buffer
+	Desc.StorageBufferBindingCount  = 4; // 12 = instances, 13 = ranges, 14 = indices, 15 = vertices
+	Desc.bUseBindlessSet1  = true;
+	Desc.bDepthTest        = false;
+	Desc.bDepthWrite       = false;
+	Desc.CullMode          = ERHICullMode::None;
+	Desc.DebugName         = "GPUDriven.VisResolve";
+	const FRHIPipelineHandle Created = Render->GetOrCreateGraphicsPipeline(Desc);
+	if (!Created.IsValid())
+	{
+		MAHO_LOG_ERROR("GPUDriven", "the visibility RESOLVE pipeline could not be created");
+		return false;
+	}
+	Entry.Pipeline = Created;
+	VisResolvePipelines.push_back(Entry);
+	return true;
+}
+
+FTaskHandle FGPUDrivenModule::AddVisBufferPass(IRDGBuilder& RDG, FRDGTextureHandle VisTexture,
+	FRDGTextureHandle Depth, FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph,
+	FRDGBufferHandle Commands, FRDGBufferHandle Count, FTaskHandle Dependency,
+	const FGPUDrivenDrawPush& DrawPush, FRHIExtent2D Extent, bool bClear, std::string_view Name,
+	FRHIPipelineHandle Pipeline, const FMeshGeometry& Geometry, const IVertexFactory* Factory)
+{
+	const IVertexFactory* const FactoryPtr = Factory;
+	return RDG.AddPass(Name,
+		[this, VisTexture, Depth, Scene, MeshRangesGraph, Commands, Count, Dependency, DrawPush, Extent,
+			bClear, Pipeline, Geometry, FactoryPtr](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			if (Dependency.IsValid())
+			{
+				Pass.GetTaskBuilder().DependsOn(Dependency);
+			}
+			Pass.ReadBuffer(Commands, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Count, ERHIBufferState::IndirectRead);
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
+			Pass.ReadBuffer(MeshRangesGraph, ERHIBufferState::ShaderRead);
+			Pass.WriteTexture(VisTexture, ERHITextureState::ColorAttachment);
+			Pass.WriteTexture(Depth, ERHITextureState::DepthStencilAttachment);
+
+			return [this, VisTexture, Depth, Scene, MeshRangesGraph, Commands, Count, DrawPush, Extent,
+					   bClear, Pipeline, Geometry, FactoryPtr](const FRDGPassContext& Context)
+			{
+				IRHICommandList& List = Context.CommandList;
+				const FRHIBufferHandle InstanceBuffer = Context.GetRHIBuffer(Scene);
+				const FRHIBufferHandle CommandBuffer  = Context.GetRHIBuffer(Commands);
+				const FRHIBufferHandle CountBuffer    = Context.GetRHIBuffer(Count);
+				const FRHIBufferHandle RangeBuffer    = Context.GetRHIBuffer(MeshRangesGraph);
+				if (!InstanceBuffer.IsValid() || !CommandBuffer.IsValid() || !CountBuffer.IsValid()
+					|| !RangeBuffer.IsValid() || !IndexBuffer.IsValid() || !VisVertexBuffer.IsValid()
+					|| !IdentityIndexBuffer.IsValid() || !Pipeline.IsValid() || FactoryPtr == nullptr
+					|| !bIndirectSupported)
+				{
+					return;
+				}
+
+				FRHIRenderingColorAttachment ColorAttachment{};
+				ColorAttachment.Texture  = Context.GetRHITexture(VisTexture);
+				ColorAttachment.LoadOp   = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
+				ColorAttachment.StoreOp  = ERHIStoreOp::Store;
+				// An INTEGER attachment is cleared with `uint32` words: `{0, 0}` is the documented "no
+				// geometry" encoding the resolve pass tests before shading.
+				ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+				FRHIRenderingDepthAttachment DepthAttachment{};
+				DepthAttachment.Texture    = Context.GetRHITexture(Depth);
+				DepthAttachment.LoadOp     = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
+				DepthAttachment.StoreOp    = ERHIStoreOp::Store;
+				DepthAttachment.ClearDepth = 1.0f;
+
+				FRHIRenderingInfo Info{};
+				Info.RenderArea       = Extent;
+				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				Info.DepthAttachment  = &DepthAttachment;
+				List.BeginRendering(Info);
+				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
+					static_cast<float>(Extent.Height));
+				List.SetScissor(0, 0, Extent.Width, Extent.Height);
+
+				List.BindPipeline(Pipeline);
+				List.BindStorageBuffer(0, InstanceBuffer);
+				List.BindStorageBuffer(1, RangeBuffer);
+				List.BindStorageBuffer(2, IndexBuffer);
+				List.BindStorageBuffer(3, VisVertexBuffer);
+				// The IDENTITY index buffer: `identity[i] == i`, so the vertex stage's `gl_VertexIndex` is
+				// `VertexBase + FirstIndex + corner` and the triangle index falls out with one subtraction
+				// (see `KVisBufferVertexShader`). The REAL indices are read through slot 14.
+				List.BindIndexBuffer(IdentityIndexBuffer, 0, true);
+				List.PushConstants(Pipeline, 0, KDrawPushBytes, &DrawPush);
+				constexpr std::uint32_t KBucketStride =
+					static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand));
+				const std::uint64_t BucketWindowBytes =
+					static_cast<std::uint64_t>(MaxInstances) * KBucketStride;
+				for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
+				{
+					List.DrawIndexedIndirectCount(CommandBuffer, BucketWindowBytes * Bucket, CountBuffer,
+						static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket, MaxInstances,
+						KBucketStride);
+				}
+				List.EndRendering();
+			};
+		});
+}
+
+FTaskHandle FGPUDrivenModule::AddVisResolvePass(IRDGBuilder& RDG, FRDGTextureHandle VisTexture,
+	FRDGTextureHandle Color, FRDGBufferHandle Scene, FTaskHandle Dependency,
+	const FGPUDrivenVisResolveView& ResolveView, FRHIExtent2D Extent, std::size_t Slot,
+	std::uint32_t ViewIndex, bool bClear, std::string_view Name, FRHIPipelineHandle Pipeline)
+{
+	return RDG.AddPass(Name,
+		[this, VisTexture, Color, Scene, Dependency, ResolveView, Extent, Slot, ViewIndex, bClear,
+			Pipeline](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			if (Dependency.IsValid())
+			{
+				Pass.GetTaskBuilder().DependsOn(Dependency);
+			}
+			Pass.ReadTexture(VisTexture, ERHITextureState::ShaderRead);
+			Pass.ReadBuffer(Scene, ERHIBufferState::ShaderRead);
+			Pass.WriteTexture(Color, ERHITextureState::ColorAttachment);
+
+			return [this, VisTexture, Color, Scene, ResolveView, Extent, Slot, ViewIndex, bClear,
+					   Pipeline](const FRDGPassContext& Context)
+			{
+				IRHICommandList& List = Context.CommandList;
+				const FRHITextureHandle VisRhi = Context.GetRHITexture(VisTexture);
+				const FRHITextureHandle ColorRhi = Context.GetRHITexture(Color);
+				const FRHIBufferHandle  SceneBuffer = Context.GetRHIBuffer(Scene);
+				if (!VisRhi.IsValid() || !ColorRhi.IsValid() || !SceneBuffer.IsValid()
+					|| !Pipeline.IsValid() || !VisResolveBuffers[ViewIndex][Slot].IsValid()
+					|| !MeshRangeBuffer.IsValid() || !IndexBuffer.IsValid() || !VisVertexBuffer.IsValid())
+				{
+					return;
+				}
+
+				FRHIRenderingColorAttachment ColorAttachment{};
+				ColorAttachment.Texture  = ColorRhi;
+				ColorAttachment.LoadOp   = bClear ? ERHILoadOp::Clear : ERHILoadOp::Load;
+				ColorAttachment.StoreOp  = ERHIStoreOp::Store;
+				ColorAttachment.ClearValue = FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+				FRHIRenderingInfo Info{};
+				Info.RenderArea       = Extent;
+				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
+				Info.DepthAttachment  = nullptr; // the resolve owns no depth attachment at all
+				List.BeginRendering(Info);
+				List.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
+					static_cast<float>(Extent.Height));
+				List.SetScissor(0, 0, Extent.Width, Extent.Height);
+
+				// The block is persistently mapped, so this is a memcpy + flush: no staging, no wait.
+				if (RHI != nullptr)
+				{
+					(void)RHI->UploadBuffer(VisResolveBuffers[ViewIndex][Slot],
+						std::as_bytes(std::span<const FGPUDrivenVisResolveView>(&ResolveView, 1)));
+				}
+				List.BindPipeline(Pipeline);
+				List.BindUniformBuffer(0, VisResolveBuffers[ViewIndex][Slot]);
+				List.BindSampledTexture(0, VisRhi, ERHISamplerType::NearestClamp);
+				List.BindStorageBuffer(0, SceneBuffer);
+				List.BindStorageBuffer(1, MeshRangeBuffer);
+				List.BindStorageBuffer(2, IndexBuffer);
+				List.BindStorageBuffer(3, VisVertexBuffer);
+				List.Draw(3u, 1u, 0u, 0u);
+				List.EndRendering();
+			};
+		});
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// P3.5b — the VIRTUAL-GEOMETRY PAGE POOL: Root Page resident, GPU feedback, budgeted LRU streaming.
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+bool FGPUDrivenModule::EnsureVisibilityStreams()
+{
+	if (RHI == nullptr || VertexCapacity == 0u || IndexCapacity == 0u)
+	{
+		return false;
+	}
+
+	// The COMBINED 16 B vertex stream (position + normal + UV0) the resolve reads as ONE storage buffer.
+	if (!VisVertexBuffer.IsValid() || VisVertexCapacity < VertexCapacity)
+	{
+		if (VisVertexBuffer.IsValid())
+		{
+			RHI->DestroyBuffer(VisVertexBuffer);
+			VisVertexBuffer = {};
+		}
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = static_cast<std::uint64_t>(VertexCapacity) * KVisVertexBytes;
+		Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+		Desc.DebugName = "GPUDriven.VisVertices";
+		VisVertexBuffer   = RHI->CreateBuffer(Desc);
+		VisVertexCapacity = static_cast<std::uint32_t>(VertexCapacity);
+		if (!VisVertexBuffer.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the combined visibility vertex stream could not be created");
+			return false;
+		}
+		// A full fill is only ever needed at (re)creation: the window uploads below keep it in sync.
+		std::vector<FGPUDrivenVisVertex> Packed(VertexCapacity);
+		for (std::size_t Index = 0; Index < VertexCapacity; ++Index)
+		{
+			Packed[Index].Position = Index < PoolPositions.size() ? PoolPositions[Index]
+																  : FGPUDrivenQuantizedPosition{};
+			Packed[Index].Normal   = Index < PoolNormals.size() ? PoolNormals[Index]
+																: FGPUDrivenQuantizedNormal{};
+			Packed[Index].UV0      = Index < PoolUV0.size() ? PoolUV0[Index] : 0u;
+		}
+		if (!RHI->UploadBuffer(VisVertexBuffer,
+				std::as_bytes(std::span<const FGPUDrivenVisVertex>(Packed.data(), Packed.size()))))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the combined visibility vertex stream upload failed");
+			return false;
+		}
+	}
+
+	// The IDENTITY index buffer the visibility pass draws with: `identity[i] == i`.
+	if (!IdentityIndexBuffer.IsValid() || IdentityIndexCapacity < IndexCapacity)
+	{
+		if (IdentityIndexBuffer.IsValid())
+		{
+			RHI->DestroyBuffer(IdentityIndexBuffer);
+			IdentityIndexBuffer = {};
+		}
+		FRHIBufferDesc Desc{};
+		Desc.SizeBytes = static_cast<std::uint64_t>(IndexCapacity) * sizeof(std::uint32_t);
+		Desc.Usage     = ERHIBufferUsage::Index | ERHIBufferUsage::TransferDst;
+		Desc.Memory    = ERHIMemoryUsage::GpuOnly;
+		Desc.DebugName = "GPUDriven.IdentityIndices";
+		IdentityIndexBuffer   = RHI->CreateBuffer(Desc);
+		IdentityIndexCapacity = static_cast<std::uint32_t>(IndexCapacity);
+		if (!IdentityIndexBuffer.IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the identity index buffer could not be created");
+			return false;
+		}
+		std::vector<std::uint32_t> Identity(IndexCapacity);
+		for (std::size_t Index = 0; Index < IndexCapacity; ++Index)
+		{
+			Identity[Index] = static_cast<std::uint32_t>(Index);
+		}
+		if (!RHI->UploadBuffer(IdentityIndexBuffer,
+				std::as_bytes(std::span<const std::uint32_t>(Identity.data(), Identity.size()))))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the identity index buffer upload failed");
+			return false;
+		}
+	}
+	return true;
+}
+
+void FGPUDrivenModule::SetGeometryPoolBudgetBytes(std::uint64_t MaxBytes)
+{
+	StreamingPoolBudgetBytes = MaxBytes;
+	StreamingStats.PoolBudgetBytes = MaxBytes;
+}
+
+bool FGPUDrivenModule::HasStreamingWork() const noexcept
+{
+	for (const FStreamingAsset& Asset : StreamingAssets)
+	{
+		if (Asset.bLive)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void FGPUDrivenModule::RefreshStreamingStats() noexcept
+{
+	StreamingStats.ResidentPages   = 0;
+	StreamingStats.TotalPages      = 0;
+	StreamingStats.PoolUsedBytes   = 0;
+	StreamingStats.PoolBudgetBytes = StreamingPoolBudgetBytes;
+	for (const FStreamingAsset& Asset : StreamingAssets)
+	{
+		if (!Asset.bLive)
+		{
+			continue;
+		}
+		for (const FStreamingPage& Page : Asset.Pages)
+		{
+			StreamingStats.TotalPages += 1u;
+			if (Page.bResident)
+			{
+				StreamingStats.ResidentPages += 1u;
+				StreamingStats.PoolUsedBytes += Page.PoolBytes;
+			}
+		}
+	}
+}
+
+std::uint32_t FGPUDrivenModule::FindPageOfCluster(const FStreamingAsset& Asset,
+	std::uint32_t ClusterIndex) noexcept
+{
+	for (std::uint32_t Page = 0; Page < Asset.Pages.size(); ++Page)
+	{
+		const FStreamingPage& Record = Asset.Pages[Page];
+		if (ClusterIndex >= Record.FirstCluster
+			&& ClusterIndex < Record.FirstCluster + Record.ClusterCount)
+		{
+			return Page;
+		}
+	}
+	return KGPUDrivenInvalidMeshId;
+}
+
+bool FGPUDrivenModule::EnsureStreamingResources(std::size_t Slot)
+{
+	if (RHI == nullptr || Render == nullptr || Slot >= KMaxSlots)
+	{
+		return false;
+	}
+	if (!StreamingFeedbackPipeline.IsValid())
+	{
+		if (!Render->CompileGlslStageToSpirv(Detail::KStreamingFeedbackShader, EShaderStageType::Compute,
+				StreamingFeedbackSpirv))
+		{
+			MAHO_LOG_ERROR("GPUDriven", "the streaming feedback kernel failed to compile");
+			return false;
+		}
+		FRHIComputePipelineDesc Desc{};
+		Desc.ComputeSpirv             = StreamingFeedbackSpirv;
+		Desc.PushConstantBytes        = 0;
+		Desc.UniformBindingCount      = 1; // binding 0 = the view block (planes + counts)
+		Desc.StorageBufferBindingCount = 3; // 12 = instances, 13 = ranges, 14 = the feedback ring
+		Desc.DebugName                = "GPUDriven.StreamingFeedback";
+		StreamingFeedbackPipeline     = Render->GetOrCreateComputePipeline(Desc);
+		if (!StreamingFeedbackPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!StreamingFeedbackBuffers[Slot].IsValid())
+	{
+		FRHIBufferDesc Desc{};
+		// word 0 = request count, words 1.. = `(AssetId << 16) | PageIndex`.
+		Desc.SizeBytes = static_cast<std::uint64_t>(KStreamingFeedbackCapacity + 1u) * sizeof(std::uint32_t);
+		Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+		// `GpuToCpu` is PERSISTENTLY MAPPED: the CPU read-back is an invalidate + memcpy with zero device
+		// transfer, which is exactly why the whole pipeline never needs a `WaitIdle` or a staging buffer.
+		Desc.Memory    = ERHIMemoryUsage::GpuToCpu;
+		Desc.DebugName = "GPUDriven.StreamingFeedback";
+		StreamingFeedbackBuffers[Slot] = RHI->CreateBuffer(Desc);
+		if (!StreamingFeedbackBuffers[Slot].IsValid())
+		{
+			MAHO_LOG_ERROR("GPUDriven", "streaming feedback buffer creation failed (slot={})", Slot);
+			return false;
+		}
+		StreamingFeedbackCapacityBytes = Desc.SizeBytes;
+	}
+	return true;
+}
+
+bool FGPUDrivenModule::UploadStreamingRanges(std::uint32_t FirstRangeId, std::uint32_t Count)
+{
+	if (RHI == nullptr || !MeshRangeBuffer.IsValid() || Count == 0u)
+	{
+		return false;
+	}
+	if (static_cast<std::uint64_t>(FirstRangeId) + Count > Ranges.size())
+	{
+		return false;
+	}
+	return RHI->UploadBuffer(MeshRangeBuffer,
+		std::as_bytes(std::span<const FGPUDrivenMeshRangeGpu>(Ranges.data() + FirstRangeId, Count)),
+		static_cast<std::uint64_t>(FirstRangeId) * sizeof(FGPUDrivenMeshRangeGpu));
+}
+
+void FGPUDrivenModule::RefreshStreamingRangeFlags(FStreamingAsset& Asset)
+{
+	if (!Asset.Handle.IsValid() || Asset.Handle.FirstRangeId >= Ranges.size())
+	{
+		return;
+	}
+	const FNanoMeshAsset& Meta = Asset.Meta;
+	for (std::uint32_t ClusterIndex = 0; ClusterIndex < Meta.Clusters.size(); ++ClusterIndex)
+	{
+		const std::size_t Slot = static_cast<std::size_t>(Asset.Handle.FirstRangeId) + ClusterIndex;
+		if (Slot >= Ranges.size())
+		{
+			break;
+		}
+		const std::uint32_t PageIndex = FindPageOfCluster(Asset, ClusterIndex);
+		if (PageIndex == KGPUDrivenInvalidMeshId || PageIndex >= Asset.Pages.size())
+		{
+			continue;
+		}
+		const FStreamingPage& Page = Asset.Pages[PageIndex];
+		FGPUDrivenMeshRangeGpu& Range = Ranges[Slot];
+		std::uint32_t Flags = KMeshRangeFlagCluster | ((PageIndex & 0xFFFFu) << 8u)
+			| ((Asset.AssetId & 0xFFu) << 24u);
+		if (!Page.bResident)
+		{
+			Flags |= KMeshRangeFlagNotResident;
+			// A range whose page is out of the pool must never be drawn: a zero index count makes the
+			// indirect command a no-op even if a future kernel forgot to test the flag.
+			Range.IndexCount = 0u;
+			Range.VertexBase = 0u;
+		}
+		else
+		{
+			const FNanoCluster& Cluster = Meta.Clusters[ClusterIndex];
+			Range.FirstIndex = Page.IndexBase + (Cluster.FirstIndex - Page.FirstIndex);
+			Range.IndexCount = Cluster.IndexCount;
+			Range.VertexBase = Page.VertexBase;
+		}
+
+		// The hole-free fallback: a cluster whose finer clusters are still streaming keeps covering them.
+		const FNanoCluster& Cluster = Meta.Clusters[ClusterIndex];
+		if (Cluster.GeneratingGroupId != KNanoMeshInvalidGroup
+			&& Cluster.GeneratingGroupId < Meta.Groups.size())
+		{
+			const FNanoClusterGroup& Group = Meta.Groups[Cluster.GeneratingGroupId];
+			for (std::uint32_t Member = 0; Member < Group.ClusterCount; ++Member)
+			{
+				const std::uint32_t Child = Group.FirstCluster + Member;
+				const std::uint32_t ChildPage = FindPageOfCluster(Asset, Child);
+				if (ChildPage == KGPUDrivenInvalidMeshId || ChildPage >= Asset.Pages.size()
+					|| !Asset.Pages[ChildPage].bResident)
+				{
+					Flags |= KMeshRangeFlagHasUnresidentChildren;
+					break;
+				}
+			}
+		}
+		Range.Flags = Flags;
+	}
+	(void)UploadStreamingRanges(Asset.Handle.FirstRangeId, Asset.Handle.ClusterCount);
+}
+
+bool FGPUDrivenModule::StreamPageIn(FStreamingAsset& Asset, FStreamingPage& Page)
+{
+	if (RHI == nullptr || Page.bResident || Page.VertexCount == 0u || Page.IndexCount == 0u)
+	{
+		return false;
+	}
+
+	// 1) The page's INDEX bytes come from its own file range when the asset has a VFS path -- the whole
+	//    streaming contract is "one page == one `ReadFileRange`", never a whole-file load. The page payload
+	//    is a bare little-endian `uint32` array (that is what `DecodeSinglePageIndices` decodes), and this
+	//    plugin deliberately does NOT include `<NanoMesh/NanoMeshCodec.h>`: that header is the persistence
+	//    adapter and pulls `<Asset/AssetContainer.h>` in, while `GPUDriven` must stay inside its own
+	//    header-only dependency boundary. The decode is therefore the same three lines, inlined.
+	std::vector<std::uint32_t> PageIndices;
+	if (!Asset.VirtualPath.empty() && Page.ByteSize > 0u)
+	{
+		if (Maho::IVirtualFileSystem* Vfs = Maho::GetVFS())
+		{
+			std::vector<std::byte> Bytes;
+			if (Vfs->ReadFileRange(Asset.VirtualPath, Page.FileOffset,
+					static_cast<std::size_t>(Page.ByteSize), Bytes)
+				&& !Bytes.empty() && (Bytes.size() % sizeof(std::uint32_t)) == 0u)
+			{
+				PageIndices.resize(Bytes.size() / sizeof(std::uint32_t));
+				std::memcpy(PageIndices.data(), Bytes.data(), Bytes.size());
+				StreamingBytesRead += Bytes.size();
+			}
+			else
+			{
+				PageIndices.clear();
+			}
+		}
+	}
+	if (PageIndices.empty())
+	{
+		// In-memory asset (no VFS path) or a failed range read: the CPU mirror is the fallback source.
+		PageIndices.assign(Asset.Meta.Indices.begin() + Page.FirstIndex,
+			Asset.Meta.Indices.begin() + Page.FirstIndex + Page.IndexCount);
+	}
+	if (PageIndices.size() != Page.IndexCount)
+	{
+		MAHO_LOG_WARN("GPUDriven", "streaming page {} of '{}' decoded {} indices, expected {}", Page.PageIndex,
+			Asset.VirtualPath, PageIndices.size(), Page.IndexCount);
+		return false;
+	}
+
+	// 2) The physical window.
+	std::size_t VertexBase = 0;
+	std::size_t IndexBase  = 0;
+	if (!AcquirePoolWindow(Page.VertexCount, Page.IndexCount, VertexBase, IndexBase))
+	{
+		return false;
+	}
+
+	// 3) Quantize the page's vertex span with the ASSET's AABB (the same `(Min, Extent)` every cluster range
+	//    carries), so a vertex that two pages share encodes to the SAME 8 bytes.
+	const bool bHasNormals = Asset.Meta.Normals.size() == Asset.Meta.Positions.size();
+	const bool bHasUV0     = Asset.Meta.UV0.size() == Asset.Meta.Positions.size();
+	for (std::uint32_t Local = 0; Local < Page.VertexCount; ++Local)
+	{
+		const std::size_t Source = static_cast<std::size_t>(Page.FirstVertex) + Local;
+		if (Source >= Asset.Meta.Positions.size())
+		{
+			VertexAllocator.Free(VertexBase, Page.VertexCount);
+			IndexAllocator.Free(IndexBase, Page.IndexCount);
+			return false;
+		}
+		PoolPositions[VertexBase + Local] = QuantizePosition(Asset.Meta.Positions[Source], Asset.MeshMin,
+			Asset.MeshExtent);
+		PoolNormals[VertexBase + Local] = EncodeOctahedralNormal(
+			bHasNormals ? Asset.Meta.Normals[Source] : FVec3{ 0.0f, 0.0f, 1.0f });
+		PoolUV0[VertexBase + Local] = PackUV(bHasUV0 ? Asset.Meta.UV0[Source] : FVec2{});
+		if (bTangentStreamActive && VertexBase + Local < PoolTangents.size())
+		{
+			PoolTangents[VertexBase + Local] = KDefaultTangent;
+		}
+		if (bColorStreamActive && VertexBase + Local < PoolColors.size())
+		{
+			PoolColors[VertexBase + Local] = KDefaultColor;
+		}
+	}
+
+	// 4) REBASE the indices into the page's own vertex window: the indirect draw adds `VertexBase` to each
+	//    one, which is what makes a page a self-contained island (`FirstVertex` is asset-global).
+	for (std::uint32_t Local = 0; Local < Page.IndexCount; ++Local)
+	{
+		const std::uint32_t Global = PageIndices[Local];
+		if (Global < Page.FirstVertex || Global - Page.FirstVertex >= Page.VertexCount)
+		{
+			MAHO_LOG_WARN("GPUDriven", "streaming page {} has an index outside its own vertex span",
+				Page.PageIndex);
+			VertexAllocator.Free(VertexBase, Page.VertexCount);
+			IndexAllocator.Free(IndexBase, Page.IndexCount);
+			return false;
+		}
+		PoolIndices[IndexBase + Local] = Global - Page.FirstVertex;
+	}
+
+	if (!UploadPoolWindow(VertexBase, Page.VertexCount, IndexBase, Page.IndexCount))
+	{
+		VertexAllocator.Free(VertexBase, Page.VertexCount);
+		IndexAllocator.Free(IndexBase, Page.IndexCount);
+		return false;
+	}
+
+	Page.VertexBase   = static_cast<std::uint32_t>(VertexBase);
+	Page.IndexBase    = static_cast<std::uint32_t>(IndexBase);
+	Page.bResident    = true;
+	Page.LastUsedFrame = FrameCounter;
+	StreamingPoolUsedBytes += Page.PoolBytes;
+	StreamingStats.StreamedInPages += 1u;
+	RefreshStreamingRangeFlags(Asset);
+	RefreshStreamingStats();
+	return true;
+}
+
+void FGPUDrivenModule::EvictPage(FStreamingAsset& Asset, FStreamingPage& Page)
+{
+	if (!Page.bResident)
+	{
+		return;
+	}
+	VertexAllocator.Free(Page.VertexBase, Page.VertexCount);
+	IndexAllocator.Free(Page.IndexBase, Page.IndexCount);
+	Page.bResident = false;
+	StreamingPoolUsedBytes = (StreamingPoolUsedBytes > Page.PoolBytes)
+		? (StreamingPoolUsedBytes - Page.PoolBytes)
+		: 0u;
+	// `PageBytes` is kept on purpose: it is a property of the PAGE (its window size), not of its residency,
+	// so re-streaming it costs exactly what the first upload did.
+	StreamingStats.EvictedPages += 1u;
+	RefreshStreamingRangeFlags(Asset);
+	RefreshStreamingStats();
+}
+
+void FGPUDrivenModule::PumpStreaming(std::size_t Slot)
+{
+	if (!HasStreamingWork() || RHI == nullptr || !bResourcesReady)
+	{
+		return;
+	}
+
+	// ── 1) NON-BLOCKING feedback read: the buffer is `GpuToCpu` + persistently mapped, so this is an
+	//       invalidate + memcpy. NO `WaitIdle`, NO staging buffer, NO `BlockingReadbackCounter` increment.
+	std::vector<std::uint32_t> Requests;
+	if (StreamingFeedbackBuffers[Slot].IsValid())
+	{
+		std::vector<std::byte> Bytes(
+			static_cast<std::size_t>(KStreamingFeedbackCapacity + 1u) * sizeof(std::uint32_t));
+		if (RHI->ReadbackBuffer(StreamingFeedbackBuffers[Slot], Bytes))
+		{
+			std::uint32_t Count = 0;
+			std::memcpy(&Count, Bytes.data(), sizeof(Count));
+			Count = (std::min)(Count, KStreamingFeedbackCapacity);
+			if (Count > 0u)
+			{
+				Requests.resize(Count);
+				std::memcpy(Requests.data(), Bytes.data() + sizeof(std::uint32_t),
+					static_cast<std::size_t>(Count) * sizeof(std::uint32_t));
+			}
+		}
+	}
+
+	// ── 2) Resolve the requests to (asset, page), deduplicated, and mark the hit as recently used.
+	struct FPageRequest
+	{
+		FStreamingAsset* Asset = nullptr;
+		FStreamingPage*  Page  = nullptr;
+	};
+	std::vector<FPageRequest> Pending;
+	for (const std::uint32_t Packed : Requests)
+	{
+		const std::uint32_t AssetId   = (Packed >> 16u) & 0xFFu;
+		const std::uint32_t PageIndex = Packed & 0xFFFFu;
+		StreamingStats.FeedbackRequestsTotal += 1u;
+		for (FStreamingAsset& Asset : StreamingAssets)
+		{
+			if (!Asset.bLive || Asset.AssetId != AssetId || PageIndex >= Asset.Pages.size())
+			{
+				continue;
+			}
+			FStreamingPage& Page = Asset.Pages[PageIndex];
+			Page.LastUsedFrame  = FrameCounter;
+			Asset.LastUsedFrame = FrameCounter;
+			if (!Page.bResident)
+			{
+				bool bKnown = false;
+				for (const FPageRequest& Existing : Pending)
+				{
+					bKnown = bKnown || (Existing.Page == &Page);
+				}
+				if (!bKnown)
+				{
+					Pending.push_back(FPageRequest{ &Asset, &Page });
+				}
+			}
+			break;
+		}
+	}
+
+	// ── 3) Stream in, respecting the per-frame budget and the pool budget (LRU eviction makes room).
+	std::uint32_t Uploaded = 0;
+	for (const FPageRequest& Request : Pending)
+	{
+		FStreamingAsset& Asset = *Request.Asset;
+		FStreamingPage&  Page  = *Request.Page;
+		if (Page.bResident || Uploaded >= StreamingPagesPerFrame)
+		{
+			continue;
+		}
+		while (StreamingPoolUsedBytes + Page.PoolBytes > StreamingPoolBudgetBytes)
+		{
+			// LRU: the least recently USED resident NON-root page goes first. A Root Page is never evicted,
+			// which is the invariant that keeps every object's coarse shell resident forever.
+			FStreamingAsset* VictimAsset = nullptr;
+			FStreamingPage*  VictimPage  = nullptr;
+			std::uint64_t    Oldest      = ~0ull;
+			for (FStreamingAsset& CandidateAsset : StreamingAssets)
+			{
+				if (!CandidateAsset.bLive)
+				{
+					continue;
+				}
+				for (FStreamingPage& CandidatePage : CandidateAsset.Pages)
+				{
+					if (!CandidatePage.bResident || CandidatePage.bIsRootPage)
+					{
+						continue;
+					}
+					if (CandidatePage.LastUsedFrame < Oldest)
+					{
+						Oldest      = CandidatePage.LastUsedFrame;
+						VictimAsset = &CandidateAsset;
+						VictimPage  = &CandidatePage;
+					}
+				}
+			}
+			if (VictimPage == nullptr)
+			{
+				break; // only Root Pages are resident: this page simply does not fit
+			}
+			EvictPage(*VictimAsset, *VictimPage);
+		}
+		if (StreamingPoolUsedBytes + Page.PoolBytes > StreamingPoolBudgetBytes)
+		{
+			continue;
+		}
+		if (StreamPageIn(Asset, Page))
+		{
+			++Uploaded;
+		}
+	}
+	if (Uploaded > 0u)
+	{
+		RefreshStreamingStats();
+	}
+}
+
+FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterStreamingNanoMesh(const FNanoMeshAsset& Asset,
+	std::string_view VirtualPath)
+{
+	FGPUDrivenNanoMeshHandle Handle{};
+	if (!bResourcesReady)
+	{
+		MAHO_LOG_ERROR("GPUDriven", "RegisterStreamingNanoMesh before Initialize");
+		return Handle;
+	}
+	if (!Asset.IsValid() || Asset.Pages.empty() || Asset.RootPageCount == 0u)
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterStreamingNanoMesh rejected an asset with no page table");
+		return Handle;
+	}
+	const bool bStreamsAgree = (Asset.Indices.size() % 3u) == 0u
+		&& (Asset.Normals.empty() || Asset.Normals.size() == Asset.Positions.size())
+		&& (Asset.UV0.empty() || Asset.UV0.size() == Asset.Positions.size());
+	if (!bStreamsAgree)
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterStreamingNanoMesh rejected an asset whose streams disagree");
+		return Handle;
+	}
+	for (const std::uint32_t Index : Asset.Indices)
+	{
+		if (static_cast<std::size_t>(Index) >= Asset.Positions.size())
+		{
+			MAHO_LOG_WARN("GPUDriven", "RegisterStreamingNanoMesh rejected an out-of-range index");
+			return Handle;
+		}
+	}
+	// A dense 8-bit asset id travels inside `Flags` bits 24..31 for the feedback kernel.
+	std::uint32_t AssetId = 0u;
+	for (std::uint32_t Candidate = 1u; Candidate < 256u && AssetId == 0u; ++Candidate)
+	{
+		bool bTaken = false;
+		for (const FStreamingAsset& Existing : StreamingAssets)
+		{
+			bTaken = bTaken || (Existing.bLive && Existing.AssetId == Candidate);
+		}
+		if (!bTaken)
+		{
+			AssetId = Candidate;
+		}
+	}
+	if (AssetId == 0u)
+	{
+		MAHO_LOG_WARN("GPUDriven", "RegisterStreamingNanoMesh rejected the 256th live asset id");
+		return Handle;
+	}
+
+	const std::uint32_t ClusterCount = static_cast<std::uint32_t>(Asset.Clusters.size());
+	std::uint32_t       FirstRangeId = KGPUDrivenInvalidMeshId;
+	if (!FindRangeRun(ClusterCount, FirstRangeId))
+	{
+		MAHO_LOG_WARN("GPUDriven",
+			"RegisterStreamingNanoMesh rejected {} clusters: the range table has no contiguous run",
+			ClusterCount);
+		return Handle;
+	}
+
+	// The CPU mirror is COPIED, so the caller may drop its asset the moment this call returns.
+	FStreamingAsset State;
+	State.Meta        = Asset;
+	State.VirtualPath = std::string(VirtualPath);
+	State.AssetId     = AssetId;
+	State.bLive       = true;
+	State.LastUsedFrame = FrameCounter;
+	ComputeExtent(Asset.Positions, State.MeshMin, State.MeshExtent);
+
+	for (const FNanoMeshPageDesc& Descriptor : Asset.Pages)
+	{
+		FStreamingPage Page;
+		Page.PageIndex    = Descriptor.PageIndex;
+		Page.FirstCluster = Descriptor.FirstCluster;
+		Page.ClusterCount = Descriptor.ClusterCount;
+		Page.FirstIndex   = Descriptor.FirstIndex;
+		Page.IndexCount   = Descriptor.IndexCount;
+		Page.FirstVertex  = Descriptor.FirstVertex;
+		Page.VertexCount  = Descriptor.VertexCount;
+		Page.FileOffset   = Descriptor.FileOffset;
+		Page.ByteSize     = Descriptor.ByteSize;
+		Page.bIsRootPage  = Descriptor.bIsRootPage != 0u;
+		Page.PoolBytes    = static_cast<std::uint64_t>(Descriptor.VertexCount) * KStreamingVertexBytes
+			+ static_cast<std::uint64_t>(Descriptor.IndexCount) * sizeof(std::uint32_t);
+		State.Pages.push_back(Page);
+	}
+
+	// Every cluster starts with a valid RANGE (flags + spheres) but NO index window: a non-resident page is
+	// `NotResident` and its zero index count makes any stray draw a no-op.
+	for (std::uint32_t ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
+	{
+		const FNanoCluster& Cluster = Asset.Clusters[ClusterIndex];
+		const std::uint32_t PageIndex = FindPageOfCluster(State, ClusterIndex);
+		FGPUDrivenMeshRangeGpu Range{};
+		Range.FirstIndex  = 0u;
+		Range.IndexCount  = 0u;
+		Range.VertexBase  = 0u;
+		Range.Flags       = KMeshRangeFlagCluster | KMeshRangeFlagNotResident
+			| ((PageIndex & 0xFFFFu) << 8u) | ((AssetId & 0xFFu) << 24u);
+		Range.Min         = FVec4{ State.MeshMin.X, State.MeshMin.Y, State.MeshMin.Z, Cluster.SelfError };
+		Range.Extent      = FVec4{ State.MeshExtent.X, State.MeshExtent.Y, State.MeshExtent.Z,
+			Cluster.ParentError };
+		Range.LocalBounds = FVec4{ Cluster.Bounds.Center.X, Cluster.Bounds.Center.Y,
+			Cluster.Bounds.Center.Z, Cluster.Bounds.Radius };
+		Range.ParentBounds = FVec4{ Cluster.ParentBounds.Center.X, Cluster.ParentBounds.Center.Y,
+			Cluster.ParentBounds.Center.Z, Cluster.ParentBounds.Radius };
+		const std::size_t Slot = static_cast<std::size_t>(FirstRangeId) + ClusterIndex;
+		if (Slot < Ranges.size())
+		{
+			Ranges[Slot]           = Range;
+			RangeLive[Slot]        = true;
+			RangeVertexCount[Slot] = 0;
+		}
+		else
+		{
+			Ranges.push_back(Range);
+			RangeLive.push_back(true);
+			RangeVertexCount.push_back(0);
+		}
+	}
+
+	State.Handle = FGPUDrivenNanoMeshHandle{ FirstRangeId, ClusterCount };
+	bool bStored = false;
+	for (FStreamingAsset& Existing : StreamingAssets)
+	{
+		if (!Existing.bLive)
+		{
+			Existing = std::move(State);
+			bStored  = true;
+			break;
+		}
+	}
+	if (!bStored)
+	{
+		StreamingAssets.push_back(std::move(State));
+	}
+
+	// Page 0 (the Root Page) is uploaded NOW; every other page stays `NotResident` until the GPU asks for it.
+	for (FStreamingAsset& Candidate : StreamingAssets)
+	{
+		if (!Candidate.bLive || Candidate.Handle.FirstRangeId != FirstRangeId)
+		{
+			continue;
+		}
+		for (FStreamingPage& Page : Candidate.Pages)
+		{
+			if (Page.bIsRootPage)
+			{
+				(void)StreamPageIn(Candidate, Page);
+			}
+		}
+		RefreshStreamingRangeFlags(Candidate);
+		break;
+	}
+	RefreshStreamingStats();
+	LastStats.MeshRanges = static_cast<std::uint32_t>(Ranges.size());
+	Handle.FirstRangeId  = FirstRangeId;
+	Handle.ClusterCount  = ClusterCount;
+	MAHO_LOG_INFO("GPUDriven",
+		"registered a STREAMING NanoMesh: {} clusters / {} pages at ranges [{}, {}), root resident={}",
+		ClusterCount, Asset.Pages.size(), FirstRangeId, FirstRangeId + ClusterCount,
+		StreamingStats.ResidentPages);
+	return Handle;
+}
+
+FGPUDrivenStreamingStats FGPUDrivenModule::GetStreamingStats() const noexcept
+{
+	return StreamingStats;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// IGPUDrivenVisibilityAccess
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+FRHITextureHandle FGPUDrivenModule::GetVisibilityTexture(std::uint32_t ViewIndex) const noexcept
+{
+	return (ViewIndex < KGPUDrivenMaxViews) ? VisBufferTextures[ViewIndex] : FRHITextureHandle{};
+}
+
+FRHIBufferHandle FGPUDrivenModule::GetPoolPositionBuffer() const noexcept { return PositionBuffer; }
+FRHIBufferHandle FGPUDrivenModule::GetPoolNormalBuffer() const noexcept { return NormalBuffer; }
+FRHIBufferHandle FGPUDrivenModule::GetPoolUV0Buffer() const noexcept { return UVBuffer; }
+FRHIBufferHandle FGPUDrivenModule::GetPoolIndexBuffer() const noexcept { return IndexBuffer; }
+FRHIBufferHandle FGPUDrivenModule::GetMeshRangeBuffer() const noexcept { return MeshRangeBuffer; }
+
+FRHIBufferHandle FGPUDrivenModule::GetInstanceBuffer(std::size_t Slot) const noexcept
+{
+	return (Slot < SceneBuffers.size()) ? SceneBuffers[Slot] : FRHIBufferHandle{};
+}
 
 } // namespace Maho::GPUDriven
 

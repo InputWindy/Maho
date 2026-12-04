@@ -336,6 +336,58 @@ public:
 	return GetService<IGPUDrivenVertexFactoryAccess>();
 }
 
+/// @brief Read-only access to the Visibility Buffer and to the exact pool buffers a shader needs to resolve
+///        it (implemented by `GPUDriven.dll`, resolved anonymously).
+///
+/// Why this is a SEPARATE, GPU-handle-only interface: the visibility buffer is only useful if a module that
+/// does NOT depend on `GPUDriven` can shade it. Pass 2 of the built-in pipeline (`GPUDriven.VisResolve`) is
+/// one consumer; a project's deferred / PBR / virtual-texture pass is another. Handing out the texture and
+/// the six read-only pool buffers is the whole contract, so such a consumer links the header-only
+/// `GPUDriven.Interfaces` target, resolves this service at run time, and never names a `GPUDriven` type.
+///
+/// Every handle is a plain 8-byte RHI value and stays valid until the pool grows or the module shuts down
+/// (both are frame-boundary events), so a consumer must QUERY it per frame rather than cache it forever.
+///
+/// @note `GPUDriven` itself still knows zero about any shading module: this header names no VT / deferred /
+///       game symbol, and the visibility texture is created and destroyed by `GPUDriven` alone.
+class IGPUDrivenVisibilityAccess
+{
+public:
+	virtual ~IGPUDrivenVisibilityAccess() = default;
+
+	/// @brief The current frame's `R32G32_UInt` Visibility Buffer for `ViewIndex` (invalid when the view is
+	///        not drawing with `bUseVisibilityBuffer` or the device cannot support the mode).
+	///
+	/// Encoding: `r = InstanceId + 1` (`0` = no geometry: sky / background), `g = (MeshRangeId << 16) |
+	/// (gl_PrimitiveID & 0xFFFF)`. A consumer that only wants coverage tests `r != 0`.
+	[[nodiscard]] virtual FRHITextureHandle GetVisibilityTexture(std::uint32_t ViewIndex = 0)
+		const noexcept = 0;
+
+	/// @brief The quantized object-space position pool (`FGPUDrivenQuantizedPosition`, 8 B per vertex).
+	[[nodiscard]] virtual FRHIBufferHandle GetPoolPositionBuffer() const noexcept = 0;
+
+	/// @brief The octahedral unit-normal pool (`FGPUDrivenQuantizedNormal`, 4 B per vertex).
+	[[nodiscard]] virtual FRHIBufferHandle GetPoolNormalBuffer() const noexcept = 0;
+
+	/// @brief The packed `UNORM16` x2 UV0 pool (4 B per vertex).
+	[[nodiscard]] virtual FRHIBufferHandle GetPoolUV0Buffer() const noexcept = 0;
+
+	/// @brief The shared 32-bit index pool (page / cluster windows are addressed by `FGPUDrivenMeshRangeGpu`).
+	[[nodiscard]] virtual FRHIBufferHandle GetPoolIndexBuffer() const noexcept = 0;
+
+	/// @brief The 80 B `FGPUDrivenMeshRangeGpu` table (per-cluster window + LOD errors + spheres).
+	[[nodiscard]] virtual FRHIBufferHandle GetMeshRangeBuffer() const noexcept = 0;
+
+	/// @brief One ring slot's 112 B `FGPUDrivenInstanceGpu` table (`Slot >= 16` answers an invalid handle).
+	[[nodiscard]] virtual FRHIBufferHandle GetInstanceBuffer(std::size_t Slot) const noexcept = 0;
+};
+
+/// @brief Anonymous cross-DLL lookup of the Visibility Buffer access surface (`nullptr` when not installed).
+[[nodiscard]] inline IGPUDrivenVisibilityAccess* GetGPUDrivenVisibilityAccess() noexcept
+{
+	return GetService<IGPUDrivenVisibilityAccess>();
+}
+
 /// @brief A frame-boundary DEBUG probe for the HZB pyramid (implemented by `GPUDriven.dll`).
 ///
 /// Separate from the production service on purpose: it BLOCKS (build + readback) and its only caller is the

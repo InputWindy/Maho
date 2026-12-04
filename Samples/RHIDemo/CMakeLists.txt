@@ -16,7 +16,14 @@ maho_group_sources(MahoRHIDemo)
 # Build-order only: guarantees the DLLs land next to the executable before it is run. `NanoMesh` is a
 # START-ORDER / file-presence dependency only: the demo resolves `INanoMeshService` at run time through
 # `Maho::GetNanoMesh()`, so it names the header-only `NanoMesh.Interfaces` target and never `NanoMesh.lib`.
-add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh)
+#
+# `VirtualTexture` is the same kind of entry: `VirtualTexture.dll` is installed by the process's own
+# `StartupModules` list and its service is resolved through `Maho::GetVirtualTexture()`, so this target
+# names only the header-only `VirtualTexture.Interfaces` target. That is what keeps the demo's PE import
+# table free of `VirtualTexture.dll` and proves the plugin is an INDEPENDENT module (P3.6a / P3.6b drive a
+# 2048x2048 `.mvtex` stream and an RVT bake through it without linking it).
+add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial GPUDriven NanoMesh VFS
+	VirtualTexture)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -30,6 +37,14 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	PCGMaterial.Interfaces
 	GPUDriven.Interfaces
 	NanoMesh.Interfaces
+	# `NanoMesh/NanoMeshCodec.h` (P3.5b writes a PAGED `.masset` and decodes its page directory) is the
+	# persistence adapter, and it names `<Asset/AssetContainer.h>`. That is INCLUDE PATHS ONLY: no
+	# `Asset.lib` is linked and no `Asset.dll` import appears -- the demo never resolves the asset hub.
+	Asset.Interfaces
+	VFS.Interfaces
+	# `VirtualTexture/VirtualTextureCodec.h` (P3.6a cooks a 2048x2048 `.mvtex`) is header-only, and the
+	# service is reached through `GetVirtualTexture()` -- include paths only, zero `.lib`.
+	VirtualTexture.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

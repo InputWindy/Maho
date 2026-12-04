@@ -19,6 +19,7 @@
 #include <Physics/IPhysics.h>
 #include <NanoMesh/INanoMesh.h>
 #include <NanoMesh/NanoMeshCodec.h>
+#include <VirtualTexture/VirtualTextureCodec.h>
 #include <PCGGeom/IPCGGeom.h>
 #include <PCGTex2D/IPCGTex2D.h>
 #include <PCGAudio/IPCGAudio.h>
@@ -9393,10 +9394,28 @@ struct FNanoMeshTestMesh
 		|| Left.Clusters.size() != Right.Clusters.size()
 		|| Left.Groups.size() != Right.Groups.size()
 		|| Left.Attributes.size() != Right.Attributes.size()
+		|| Left.Pages.size() != Right.Pages.size() || Left.RootPageCount != Right.RootPageCount
 		|| !SameBytes(Left.Positions, Right.Positions) || !SameBytes(Left.Normals, Right.Normals)
 		|| !SameBytes(Left.UV0, Right.UV0) || Left.Indices != Right.Indices)
 	{
 		return false;
+	}
+
+	for (std::size_t Index = 0; Index < Left.Pages.size(); ++Index)
+	{
+		const Maho::FNanoMeshPageDesc& A = Left.Pages[Index];
+		const Maho::FNanoMeshPageDesc& B = Right.Pages[Index];
+		if (A.PageIndex != B.PageIndex || A.FirstCluster != B.FirstCluster
+			|| A.ClusterCount != B.ClusterCount || A.FirstIndex != B.FirstIndex
+			|| A.IndexCount != B.IndexCount || A.FirstVertex != B.FirstVertex
+			|| A.VertexCount != B.VertexCount || A.MinLodLevel != B.MinLodLevel
+			|| A.MaxLodLevel != B.MaxLodLevel || A.bIsRootPage != B.bIsRootPage
+			|| A.ByteSize != B.ByteSize)
+		{
+			// `FileOffset` is deliberately NOT compared: it is a property of the FILE (the codec fills it),
+			// so an in-memory asset's `0` and a loaded asset's real offset are both correct.
+			return false;
+		}
 	}
 
 	for (std::size_t Index = 0; Index < Left.Clusters.size(); ++Index)
@@ -9634,6 +9653,104 @@ void TestNanoMeshPlugin()
 	Expect(Asset.Groups.size() >= 1u, "NanoMesh: at least one simplification group was formed");
 	Expect(Asset.TotalBounds.Radius > 0.5f && std::isfinite(Asset.TotalBounds.Radius),
 		"NanoMesh: TotalBounds covers the mesh");
+
+	// ── Part A2: the deterministic STREAMING page table (Root Page + Streaming Pages) ───────────
+	//
+	// The table is the difference between "a cooked DAG" and "a streamable asset": it has to partition
+	// the cluster AND index arrays into disjoint contiguous runs, page 0 has to be the ROOT page (the
+	// coarsest level, permanently resident), every page's index run has to be one contiguous byte range
+	// (that is what makes one page one `VFS::ReadFileRange`), and no page may ever split a simplification
+	// group (or `FNanoClusterGroup::FirstCluster` would stop describing its children).
+	{
+		Expect(Asset.RootPageCount == 1u && !Asset.Pages.empty()
+				&& Asset.Pages[0].bIsRootPage == 1u,
+			"NanoMesh pages: page 0 exists, is marked as the Root Page, and is the only root page");
+		Expect(Options.MaxClustersPerPage == 8u,
+			"NanoMesh pages: the documented default page size is 8 clusters");
+
+		std::uint32_t PageClusters = 0;
+		std::uint32_t PageIndices  = 0;
+		std::uint32_t RootClusters = 0;
+		std::uint32_t CoarseLevel  = Asset.LodCount - 1u;
+		bool          bTiling      = true;
+		bool          bGrouped     = true;
+		bool          bOneCoarse   = true;
+		bool          bStreamPages = false;
+		std::vector<std::uint32_t> PageOfCluster(Asset.Clusters.size(), 0xFFFFFFFFu);
+		for (std::uint32_t Slot = 0; Slot < Asset.Pages.size(); ++Slot)
+		{
+			const Maho::FNanoMeshPageDesc& Page = Asset.Pages[Slot];
+			bTiling = bTiling && Page.PageIndex == Slot && Page.FirstCluster == PageClusters
+				&& Page.FirstIndex == PageIndices && Page.ClusterCount > 0u && Page.IndexCount > 0u
+				&& (Page.IndexCount % 3u) == 0u;
+			// The index run of a page must be exactly the union of its clusters' ranges, in order.
+			std::uint32_t Cursor = Page.FirstIndex;
+			for (std::uint32_t Member = 0; Member < Page.ClusterCount; ++Member)
+			{
+				const Maho::FNanoCluster& Cluster = Asset.Clusters[Page.FirstCluster + Member];
+				bTiling = bTiling && Cluster.FirstIndex == Cursor
+					&& Cluster.LodLevel >= Page.MinLodLevel && Cluster.LodLevel <= Page.MaxLodLevel;
+				PageOfCluster[Page.FirstCluster + Member] = Slot;
+				Cursor += Cluster.IndexCount;
+			}
+			bTiling = bTiling && Cursor == Page.FirstIndex + Page.IndexCount;
+			PageClusters += Page.ClusterCount;
+			PageIndices += Page.IndexCount;
+			if (Page.bIsRootPage != 0u)
+			{
+				RootClusters += Page.ClusterCount;
+				bOneCoarse = bOneCoarse && Page.MinLodLevel == CoarseLevel
+					&& Page.MaxLodLevel == CoarseLevel;
+			}
+			else
+			{
+				bStreamPages = true;
+			}
+		}
+		// A page may never split a group: every child of a group must live inside ONE page, or
+		// `FNanoClusterGroup::FirstCluster` would stop describing its own children.
+		for (const Maho::FNanoClusterGroup& Group : Asset.Groups)
+		{
+			if (Group.ClusterCount == 0u)
+			{
+				continue;
+			}
+			const std::uint32_t GroupPage = PageOfCluster[Group.FirstCluster];
+			for (std::uint32_t Member = 0; Member < Group.ClusterCount; ++Member)
+			{
+				bGrouped = bGrouped && PageOfCluster[Group.FirstCluster + Member] == GroupPage;
+			}
+		}
+
+		Expect(bTiling,
+			"NanoMesh pages: every page is a contiguous, gap-free cluster run AND index run (one upload "
+			"window, no scatter)");
+		Expect(PageClusters == Asset.Clusters.size() && PageIndices == Asset.Indices.size(),
+			"NanoMesh pages: the table tiles the WHOLE cluster table and the WHOLE index array (no hole, "
+			"no overlap)");
+		Expect(RootClusters == static_cast<std::uint32_t>(std::count_if(Asset.Clusters.begin(),
+				   Asset.Clusters.end(),
+				   [CoarseLevel](const Maho::FNanoCluster& Cluster)
+				   { return Cluster.LodLevel == CoarseLevel; })),
+			"NanoMesh pages: the Root Page holds EVERY top-level cluster (nothing coarse is streamed)");
+		Expect(bOneCoarse, "NanoMesh pages: the Root Page is exactly the coarsest LOD level");
+		Expect(bGrouped, "NanoMesh pages: no page boundary ever splits a simplification group");
+		Expect(bStreamPages, "NanoMesh pages: the finer levels really became streaming pages");
+		Expect(Asset.Pages.size() > 1u,
+			"NanoMesh pages: a multi-level DAG yields more than the Root Page alone");
+
+		// A coarser page must come BEFORE a finer one: page order IS the streaming priority order.
+		bool bCoarseToFine = true;
+		for (std::uint32_t Slot = 1; Slot + 1u < Asset.Pages.size(); ++Slot)
+		{
+			bCoarseToFine = bCoarseToFine
+				&& Asset.Pages[Slot].MinLodLevel >= Asset.Pages[Slot + 1u].MinLodLevel;
+		}
+		Expect(bCoarseToFine, "NanoMesh pages: streaming pages are ordered coarse -> fine");
+
+		std::printf("[NanoMesh] pages=%zu rootClusters=%u lodCount=%u streamPages=%zu\n",
+			Asset.Pages.size(), RootClusters, Asset.LodCount, Asset.Pages.size() - 1u);
+	}
 
 	// Cluster shape rules: legal size, legal indices, sequential ranges in one contiguous array.
 	{
@@ -10447,10 +10564,13 @@ void TestNanoMeshPlugin()
 		};
 
 		// The offsets this test pokes are the DOCUMENTED layout constants, not magic numbers.
-		const std::size_t HeaderBytes   = static_cast<std::size_t>(
+		const std::size_t HeaderBytes = static_cast<std::size_t>(
 			Maho::NanoMeshCodecDetail::KPayloadHeaderBytes);
-		const std::size_t PositionBytes = PersistAsset.Positions.size() * sizeof(Maho::FVec3);
-		const std::size_t StreamsStart  = HeaderBytes + PositionBytes
+		const std::size_t PageDirectoryBytes = PersistAsset.Pages.size()
+			* static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KPageRecordBytes);
+		const std::size_t PositionsStart = HeaderBytes + PageDirectoryBytes;
+		const std::size_t PositionBytes  = PersistAsset.Positions.size() * sizeof(Maho::FVec3);
+		const std::size_t StreamsStart  = PositionsStart + PositionBytes
 			+ PersistAsset.Indices.size() * sizeof(std::uint32_t)
 			+ PersistAsset.Clusters.size()
 				* static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KClusterRecordBytes)
@@ -10466,9 +10586,18 @@ void TestNanoMeshPlugin()
 		ExpectRejected(Tampered, "NanoMesh persist: a corrupted payload magic is refused");
 
 		Tampered = Payload;
-		PokeU32(Tampered, 4u, 2u);
+		PokeU32(Tampered, 4u, 3u);
 		ExpectRejected(Tampered,
 			"NanoMesh persist: a future payload version is refused (never a silent misinterpretation)");
+
+		Tampered = Payload;
+		PokeU32(Tampered, 48u, 0u); // PageCount
+		ExpectRejected(Tampered,
+			"NanoMesh persist: a payload without a page directory is refused (an object could leave a hole)");
+
+		Tampered = Payload;
+		PokeU32(Tampered, 56u, 1u); // the reserved word after RootPageCount
+		ExpectRejected(Tampered, "NanoMesh persist: a non-zero page-directory reserved word is refused");
 
 		Tampered = Payload;
 		PokeU32(Tampered, 8u, 0u);
@@ -10480,7 +10609,7 @@ void TestNanoMeshPlugin()
 			"NanoMesh persist: a 4 G-vertex count in a small file is refused BEFORE any resize (no OOM)");
 
 		Tampered = Payload;
-		PokeU32(Tampered, HeaderBytes + PositionBytes, 0xFFFFFFFFu);
+		PokeU32(Tampered, PositionsStart + PositionBytes, 0xFFFFFFFFu);
 		ExpectRejected(Tampered, "NanoMesh persist: an out-of-range index is refused");
 
 		Tampered               = Payload;
@@ -10524,6 +10653,148 @@ void TestNanoMeshPlugin()
 						RejectedBytes)
 					&& RejectedBytes.empty(),
 				"NanoMesh persist: EncodePayload refuses a cluster range that leaves the index array");
+		}
+	}
+
+	// ── Part B2: streaming a SINGLE page through `VFS::ReadFileRange` (no whole-file load) ───────
+	//
+	// The page directory only pays off if a loader can: (1) read the DIRECTORY from the first few hundred
+	// bytes, (2) read ONE page's index bytes from its absolute file offset, and (3) decode those bytes with
+	// no knowledge of the rest of the file. This block proves exactly that against a REAL VFS mount, and it
+	// asserts the byte counts so "we did not just read the whole file" is a measurement, not a claim.
+	{
+		Expect(Modules.Install("VFS") && Maho::GetVFS() != nullptr,
+			"NanoMesh pages: VFS.dll installed next to NanoMesh for the range-read test");
+		if (Maho::IVirtualFileSystem* Vfs = Maho::GetVFS())
+		{
+			const Maho::FVFSMountHandle Mount = Vfs->MountMemory("/NanoPages", 0);
+			Expect(Mount.IsValid(), "NanoMesh pages: an in-memory mount holds the paged .masset");
+
+			std::vector<std::byte> PagedPayload;
+			Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::EncodePayload(PersistAsset, PagedPayload)
+					&& !PagedPayload.empty(),
+				"NanoMesh pages: the paged payload was encoded");
+			Expect(Vfs->WriteFile("/NanoPages/SM_Paged.masset",
+					std::span<const std::byte>(PagedPayload.data(), PagedPayload.size())),
+				"NanoMesh pages: the payload was written through VFS");
+
+			Maho::FVFSFileInfo Info;
+			Expect(Vfs->GetFileInfo("/NanoPages/SM_Paged.masset", Info)
+					&& Info.SizeBytes == PagedPayload.size(),
+				"NanoMesh pages: VFS reports the exact byte size of the paged asset");
+
+			// (1) The directory alone, out of a PREFIX that is a few hundred bytes.
+			const std::size_t HeaderBytes = static_cast<std::size_t>(
+				Maho::NanoMeshCodecDetail::KPayloadHeaderBytes);
+			{
+				std::vector<std::byte> Probe;
+				Expect(Vfs->ReadFileRange("/NanoPages/SM_Paged.masset", 0u, HeaderBytes, Probe)
+						&& Probe.size() == HeaderBytes,
+					"NanoMesh pages: the fixed payload header is one range read");
+
+				std::vector<std::byte> DirectoryPrefix;
+				const std::size_t      ProbeBytes = HeaderBytes
+					+ static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KPageRecordBytes) * 64u;
+				Expect(Vfs->ReadFileRange("/NanoPages/SM_Paged.masset", 0u, ProbeBytes, DirectoryPrefix)
+						&& DirectoryPrefix.size() == ProbeBytes,
+					"NanoMesh pages: a header-sized PREFIX is enough to read the directory");
+
+				std::vector<Maho::FNanoMeshPageDesc> Pages;
+				Expect(Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodePageDirectory(DirectoryPrefix, Pages),
+					"NanoMesh pages: DecodePageDirectory answered from the header PREFIX alone");
+				Expect(Pages.size() == PersistAsset.Pages.size() && !Pages.empty(),
+					"NanoMesh pages: the decoded directory has one entry per page");
+				const std::size_t DirectoryBytes = Pages.size()
+					* static_cast<std::size_t>(Maho::NanoMeshCodecDetail::KPageRecordBytes);
+				Expect(DirectoryPrefix.size() < PagedPayload.size(),
+					"NanoMesh pages: the residency plan was read WITHOUT reading the geometry");
+
+				bool          bOffsetsExact = true;
+				std::uint64_t PageBytesTotal = 0;
+				for (std::size_t Slot = 0; Slot < Pages.size(); ++Slot)
+				{
+					bOffsetsExact = bOffsetsExact && Pages[Slot].PageIndex == Slot
+						&& Pages[Slot].FirstCluster == PersistAsset.Pages[Slot].FirstCluster
+						&& Pages[Slot].ClusterCount == PersistAsset.Pages[Slot].ClusterCount
+						&& Pages[Slot].FirstIndex == PersistAsset.Pages[Slot].FirstIndex
+						&& Pages[Slot].IndexCount == PersistAsset.Pages[Slot].IndexCount
+						&& Pages[Slot].bIsRootPage == PersistAsset.Pages[Slot].bIsRootPage
+						&& Pages[Slot].ByteSize
+							== static_cast<std::uint64_t>(Pages[Slot].IndexCount) * 4u
+						&& Pages[Slot].FileOffset
+							== static_cast<std::uint64_t>(HeaderBytes + DirectoryBytes)
+								+ static_cast<std::uint64_t>(PersistAsset.Positions.size())
+									* sizeof(Maho::FVec3)
+								+ static_cast<std::uint64_t>(Pages[Slot].FirstIndex) * 4u;
+					PageBytesTotal += Pages[Slot].ByteSize;
+				}
+				Expect(bOffsetsExact,
+					"NanoMesh pages: every FileOffset is the EXACT absolute payload offset of its index run");
+				Expect(PageBytesTotal < PagedPayload.size(),
+					"NanoMesh pages: the page payloads are a strict subset of the file (clusters / groups / "
+					"streams are metadata, not page data)");
+
+				// (2)+(3) ONE page at a time, decoded with no other bytes.
+				bool          bPagesMatch = true;
+				std::uint64_t BytesRead   = 0;
+				for (const Maho::FNanoMeshPageDesc& Page : Pages)
+				{
+					std::vector<std::byte> PageBytes;
+					if (!Vfs->ReadFileRange("/NanoPages/SM_Paged.masset", Page.FileOffset,
+							static_cast<std::size_t>(Page.ByteSize), PageBytes)
+						|| PageBytes.size() != Page.ByteSize)
+					{
+						bPagesMatch = false;
+						break;
+					}
+					BytesRead += PageBytes.size();
+
+					std::vector<std::uint32_t> PageIndices;
+					if (!Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodeSinglePageIndices(PageBytes,
+							PageIndices)
+						|| PageIndices.size() != Page.IndexCount)
+					{
+						bPagesMatch = false;
+						break;
+					}
+					// Byte-for-byte against the asset's own slice: the page really IS that index run.
+					bPagesMatch = bPagesMatch
+						&& std::memcmp(PageIndices.data(), PersistAsset.Indices.data() + Page.FirstIndex,
+							   Page.IndexCount * sizeof(std::uint32_t))
+							== 0;
+				}
+				Expect(bPagesMatch,
+					"NanoMesh pages: EVERY page was read by range and decoded to its exact index run");
+				Expect(BytesRead == PageBytesTotal,
+					"NanoMesh pages: reading every page touched exactly the pages' bytes, nothing else");
+
+				// A page read is a FRACTION of the file's cost, never a whole-file load.
+				const Maho::FNanoMeshPageDesc& RootPage = Pages[0];
+				std::vector<std::byte>         RootBytes;
+				Expect(Vfs->ReadFileRange("/NanoPages/SM_Paged.masset", RootPage.FileOffset,
+							static_cast<std::size_t>(RootPage.ByteSize), RootBytes)
+						&& RootBytes.size() == RootPage.ByteSize
+						&& RootBytes.size() < PagedPayload.size(),
+					"NanoMesh pages: the Root Page is ONE small range read (never a whole-file load)");
+				std::printf("[NanoMesh] VFS page reads: %zu pages / %llu of %zu payload bytes\n",
+					Pages.size(), static_cast<unsigned long long>(PageBytesTotal), PagedPayload.size());
+			}
+
+			// A truncated / hostile page payload is refused instead of decoded.
+			{
+				std::vector<std::uint32_t> RejectedIndices;
+				const std::byte            Odd[3] = { std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 } };
+				Expect(!Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodeSinglePageIndices(
+							std::span<const std::byte>(Odd, 3u), RejectedIndices)
+						&& RejectedIndices.empty(),
+					"NanoMesh pages: a page whose byte count is not a multiple of 4 is refused");
+			}
+
+			Expect(Vfs->DeleteFile("/NanoPages/SM_Paged.masset"),
+				"NanoMesh pages: the paged asset was deleted through VFS");
+			Expect(Vfs->Unmount(Mount), "NanoMesh pages: the in-memory mount was released");
+			Expect(Modules.Uninstall("VFS") && Maho::GetVFS() == nullptr,
+				"NanoMesh pages: VFS.dll unloaded cleanly");
 		}
 	}
 
@@ -10664,6 +10935,488 @@ void TestNanoMeshPlugin()
 	}
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// V3.6: the `.mvtex` STREAMING VIRTUAL TEXTURE container (pure CPU — `VirtualTexture` is NOT installed)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// The claim this half of the phase-③ acceptance has to prove is narrow and load-bearing: a virtual
+// texture is never opened as an image. It is opened as a 64-byte header, then as a tile directory, and
+// from then on ONE PAGE == ONE `VFS::ReadFileRange`. Everything below is therefore about the BYTES:
+//   - the builder emits a complete, deterministic, fully mipped archive;
+//   - the parser validates the header AND every directory record (a hostile offset can never reach a
+//     `ReadFileRange`), and refuses every corruption instead of guessing;
+//   - a single tile read out of a memory mount carries the page's real texels plus a correct 4 px
+//     protective ring, which is the whole reason the physical tile is 136 and not 128.
+// Helper shared by both halves below: verifies ONE streamed tile buffer against the page it came from,
+// texel by texel, clamp border included.
+[[nodiscard]] bool VerifyVirtualTextureTileBuffer(const std::vector<std::byte>& TileBytes,
+	std::uint32_t Mip, std::uint32_t PageX, std::uint32_t PageY,
+	const std::function<void(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+		std::uint8_t*)>& InteriorColor)
+{
+	constexpr std::uint32_t KPageEdge = Maho::VirtualTextureCodec::KRequiredPageSize;
+	constexpr std::uint32_t KTileEdge = KPageEdge + 2u * Maho::VirtualTextureCodec::KRequiredBorder;
+	if (TileBytes.size() != static_cast<std::size_t>(KTileEdge) * KTileEdge * 4u)
+	{
+		return false;
+	}
+	const auto* const Base = reinterpret_cast<const std::uint8_t*>(TileBytes.data());
+	for (std::uint32_t Ty = 0; Ty < KTileEdge; ++Ty)
+	{
+		for (std::uint32_t Tx = 0; Tx < KTileEdge; ++Tx)
+		{
+			const std::int32_t SourceX = static_cast<std::int32_t>(Tx)
+				- static_cast<std::int32_t>(Maho::VirtualTextureCodec::KRequiredBorder);
+			const std::int32_t SourceY = static_cast<std::int32_t>(Ty)
+				- static_cast<std::int32_t>(Maho::VirtualTextureCodec::KRequiredBorder);
+			const std::uint32_t SampleX = static_cast<std::uint32_t>((std::clamp)(SourceX, 0,
+				static_cast<std::int32_t>(KPageEdge) - 1));
+			const std::uint32_t SampleY = static_cast<std::uint32_t>((std::clamp)(SourceY, 0,
+				static_cast<std::int32_t>(KPageEdge) - 1));
+			std::uint8_t Expected[4];
+			InteriorColor(Mip, PageX, PageY, SampleX, SampleY, Expected);
+			const std::size_t Offset = (static_cast<std::size_t>(Ty) * KTileEdge + Tx) * 4u;
+			for (std::size_t Channel = 0; Channel < 4u; ++Channel)
+			{
+				if (Base[Offset + Channel] != Expected[Channel])
+				{
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+void TestVirtualTextureCodecAndStreaming()
+{
+	namespace VT = Maho::VirtualTextureCodec;
+
+	constexpr std::uint32_t KVirtualEdge = 512; // 4 x 4 pages at mip 0
+	constexpr std::uint32_t KPageEdge    = VT::KRequiredPageSize;
+	constexpr std::uint32_t KMipCount    = 3; // 4x4 -> 2x2 -> 1x1
+	constexpr std::uint32_t KTileCount   = 16u + 4u + 1u;
+	constexpr std::uint32_t KTileEdge    = KPageEdge + 2u * VT::KRequiredBorder; // 136
+	constexpr std::uint64_t KTileBytes   = static_cast<std::uint64_t>(KTileEdge) * KTileEdge * 4ull;
+
+	// The interior is a real 2D gradient, NOT a flat colour: a flat page would make every border assertion
+	// vacuous (the ring would equal the interior anyway), while a ramp makes each of the four border sides
+	// distinguishable from the row / column it is supposed to replicate.
+	const auto InteriorColor = [](std::uint32_t Mip, std::uint32_t PageX, std::uint32_t PageY,
+		std::uint32_t X, std::uint32_t Y, std::uint8_t* Out)
+	{
+		Out[0] = static_cast<std::uint8_t>((X * 2u) & 0xFFu); // 0 .. 254 across the page
+		Out[1] = static_cast<std::uint8_t>((Y * 2u) & 0xFFu); // 0 .. 254 down the page
+		Out[2] = static_cast<std::uint8_t>((Mip * 79u + PageX * 17u + PageY * 5u) & 0xFFu);
+		Out[3] = 0xFFu;
+	};
+
+	const auto Generator = [&InteriorColor](std::uint32_t Mip, std::uint32_t PageX,
+								std::uint32_t PageY,
+								std::span<std::uint8_t> OutInterior)
+	{
+		if (OutInterior.size() != static_cast<std::size_t>(KPageEdge) * KPageEdge * 4u)
+		{
+			return false;
+		}
+		for (std::uint32_t Y = 0; Y < KPageEdge; ++Y)
+		{
+			for (std::uint32_t X = 0; X < KPageEdge; ++X)
+			{
+				std::uint8_t Color[4];
+				InteriorColor(Mip, PageX, PageY, X, Y, Color);
+				const std::size_t Offset =
+					(static_cast<std::size_t>(Y) * KPageEdge + X) * 4u;
+				OutInterior[Offset + 0u] = Color[0];
+				OutInterior[Offset + 1u] = Color[1];
+				OutInterior[Offset + 2u] = Color[2];
+				OutInterior[Offset + 3u] = Color[3];
+			}
+		}
+		return true;
+	};
+
+	// ── 1) The build ──────────────────────────────────────────────────────────────────────────
+	std::vector<std::byte> Archive;
+	Expect(VT::BuildVirtualTextureBytes(KVirtualEdge, KVirtualEdge, Generator, Archive),
+		"VirtualTexture: a 512x512 virtual texture was cooked into `.mvtex` bytes");
+	Expect(!Archive.empty() && VT::IsVirtualTextureBytes(Archive),
+		"VirtualTexture: the cooked archive carries the 'MVTX' magic + version 1");
+	const std::uint64_t DirectoryEnd =
+		static_cast<std::uint64_t>(VT::KHeaderBytes) + KTileCount * VT::KTileRecordBytes;
+	Expect(Archive.size() == DirectoryEnd + KTileCount * KTileBytes,
+		"VirtualTexture: the archive is header + one 32-byte record per page + one 73 984-byte tile per "
+		"page (nothing implied, nothing compressed)");
+	Expect(VT::ComputeMipCount(4u, 4u) == KMipCount && VT::ComputeTileCount(4u, 4u, KMipCount) == KTileCount,
+		"VirtualTexture: 4x4 pages mipped to 1x1 is 3 mips / 21 tiles (the geometry the runtime derives)");
+
+	// ── 2) Header + directory parse (the full archive, and the two-window VFS open) ─────────────
+	VT::FVirtualTextureFileHeader Header;
+	Expect(VT::DecodeVirtualTextureHeader(std::span<const std::byte>(Archive.data(), Archive.size()),
+			   Header),
+		"VirtualTexture: DecodeVirtualTextureHeader accepted the cooked archive");
+	Expect(Header.VirtualWidth == KVirtualEdge && Header.VirtualHeight == KVirtualEdge
+			&& Header.PageSize == KPageEdge && Header.Border == VT::KRequiredBorder
+			&& Header.MipCount == KMipCount && Header.TileCount == KTileCount
+			&& Header.PageCountX == 4u && Header.PageCountY == 4u
+			&& Header.PayloadBytes == KTileCount * KTileBytes,
+		"VirtualTexture: the header reports the exact geometry, border and payload size");
+	Expect(Header.Tiles.size() == KTileCount,
+		"VirtualTexture: the directory holds exactly one record per page of the whole mip chain");
+
+	{
+		// Window 1: 64 bytes only (what a streamer reads first to learn how many records follow).
+		VT::FVirtualTextureFileHeader Probe;
+		const std::span<const std::byte> HeaderWindow(Archive.data(), VT::KHeaderBytes);
+		Expect(VT::DecodeVirtualTextureHeader(HeaderWindow, Probe,
+				   static_cast<std::uint64_t>(Archive.size()))
+				&& Probe.TileCount == KTileCount && Probe.Tiles.empty(),
+			"VirtualTexture: a 64-byte header-only read parses the geometry and NOTHING else");
+		// Window 2: header + the whole directory, still without the payload.
+		const std::size_t DirectoryBytes = static_cast<std::size_t>(DirectoryEnd);
+		VT::FVirtualTextureFileHeader Directory;
+		Expect(VT::DecodeVirtualTextureHeader(
+				   std::span<const std::byte>(Archive.data(), DirectoryBytes), Directory,
+				   static_cast<std::uint64_t>(Archive.size()))
+				&& Directory.Tiles.size() == KTileCount,
+			"VirtualTexture: the directory alone parses into 21 addressable tile ranges (the payload is "
+			"never touched)");
+	}
+
+	// ── 3) The directory is a complete, contiguous tiling of the mip chain ──────────────────────
+	{
+		bool bOrdered  = true;
+		bool bComplete = true;
+		bool bNoOverlap = true;
+		std::uint32_t RecordIndex = 0;
+		std::uint64_t Cursor      = DirectoryEnd;
+		for (std::uint32_t Mip = 0; Mip < KMipCount; ++Mip)
+		{
+			std::uint32_t Width  = 0;
+			std::uint32_t Height = 0;
+			VT::GetMipPageCounts(4u, 4u, Mip, Width, Height);
+			for (std::uint32_t Y = 0; Y < Height; ++Y)
+			{
+				for (std::uint32_t X = 0; X < Width; ++X)
+				{
+					const VT::FVirtualTextureTile& Tile = Header.Tiles[RecordIndex];
+					bOrdered = bOrdered && Tile.Mip == Mip && Tile.PageX == X && Tile.PageY == Y;
+					bNoOverlap = bNoOverlap && Tile.FileOffset == Cursor && Tile.ByteSize == KTileBytes;
+					Cursor += KTileBytes;
+					++RecordIndex;
+				}
+			}
+		}
+		bComplete = (RecordIndex == KTileCount) && (Cursor == Archive.size());
+		Expect(bOrdered,
+			"VirtualTexture: the directory is emitted coarse-to-fine, page (0,0) first -- the streaming "
+			"priority order is the file order");
+		Expect(bNoOverlap && bComplete,
+			"VirtualTexture: every tile's byte range is contiguous and the whole archive is accounted for "
+			"(no gap, no overlap, no orphan payload)");
+	}
+
+	// ── 4) The 4 px protective border, verified texel by texel out of ONE tile ─────────────────
+	//
+	// This is the assertion that makes `136` and not `128` a requirement: for EVERY texel of the tile the
+	// expected value is derived from the virtual page by clamping the coordinate into `[0, 128)`, so a ring
+	// that repeats the wrong row / column (or a stride bug) fails immediately.
+	{
+		const auto ExpectedTexel = [&InteriorColor](std::uint32_t Tx, std::uint32_t Ty, bool bWrap,
+									  std::uint32_t Mip, std::uint32_t PageX, std::uint32_t PageY,
+									  std::uint8_t* Out)
+		{
+			const std::int32_t SourceX = static_cast<std::int32_t>(Tx)
+				- static_cast<std::int32_t>(VT::KRequiredBorder);
+			const std::int32_t SourceY = static_cast<std::int32_t>(Ty)
+				- static_cast<std::int32_t>(VT::KRequiredBorder);
+			std::uint32_t SampleX = 0;
+			std::uint32_t SampleY = 0;
+			if (bWrap)
+			{
+				const auto Wrap = [](std::int32_t Value)
+				{
+					const std::int32_t Modulo = static_cast<std::int32_t>(KPageEdge);
+					std::int32_t       Result = Value % Modulo;
+					return static_cast<std::uint32_t>((Result < 0) ? (Result + Modulo) : Result);
+				};
+				SampleX = Wrap(SourceX);
+				SampleY = Wrap(SourceY);
+			}
+			else
+			{
+				SampleX = static_cast<std::uint32_t>((std::clamp)(SourceX, 0,
+					static_cast<std::int32_t>(KPageEdge) - 1));
+				SampleY = static_cast<std::uint32_t>((std::clamp)(SourceY, 0,
+					static_cast<std::int32_t>(KPageEdge) - 1));
+			}
+			InteriorColor(Mip, PageX, PageY, SampleX, SampleY, Out);
+		};
+
+		const auto VerifyTile = [&](const VT::FVirtualTextureFileHeader& InHeader,
+									const std::vector<std::byte>& Bytes, std::uint32_t Mip,
+									std::uint32_t PageX, std::uint32_t PageY, bool bWrap) -> bool
+		{
+			const VT::FVirtualTextureTile* Tile = VT::FindTile(InHeader, Mip, PageX, PageY);
+			if (Tile == nullptr || Tile->ByteSize != KTileBytes
+				|| Tile->FileOffset + Tile->ByteSize > Bytes.size())
+			{
+				return false;
+			}
+			const auto* const Base = reinterpret_cast<const std::uint8_t*>(Bytes.data()
+				+ static_cast<std::size_t>(Tile->FileOffset));
+			for (std::uint32_t Ty = 0; Ty < KTileEdge; ++Ty)
+			{
+				for (std::uint32_t Tx = 0; Tx < KTileEdge; ++Tx)
+				{
+					std::uint8_t Expected[4];
+					ExpectedTexel(Tx, Ty, bWrap, Mip, PageX, PageY, Expected);
+					const std::size_t Offset =
+						(static_cast<std::size_t>(Ty) * KTileEdge + Tx) * 4u;
+					for (std::size_t Channel = 0; Channel < 4u; ++Channel)
+					{
+						if (Base[Offset + Channel] != Expected[Channel])
+						{
+							return false;
+						}
+					}
+				}
+			}
+			return true;
+		};
+
+		Expect(VerifyTile(Header, Archive, 0u, 0u, 0u, false),
+			"VirtualTexture: EVERY texel of tile (mip 0, page 0,0) -- interior AND all four 4 px clamp "
+			"border rings -- matches the virtual page it was cut from");
+		Expect(VerifyTile(Header, Archive, 0u, 3u, 2u, false),
+			"VirtualTexture: tile (mip 0, page 3,2) is bordered identically (the ring is derived per page, "
+			"not copied from a neighbour)");
+		Expect(VerifyTile(Header, Archive, 1u, 1u, 0u, false),
+			"VirtualTexture: a COARSER mip's tile (mip 1, page 1,0) carries its own interior and its own "
+			"border (the chain is not a resample of mip 0's file bytes)");
+
+		// Wrap mode on a tiny 128x128 texture: the ring must repeat the OPPOSITE edge, not the near one.
+		std::vector<std::byte> Wrapped;
+		Expect(VT::BuildVirtualTextureBytes(KPageEdge, KPageEdge, Generator, Wrapped,
+				   VT::EVirtualTextureBorderMode::Wrap),
+			"VirtualTexture: a single-page texture cooks in WRAP border mode");
+		VT::FVirtualTextureFileHeader WrappedHeader;
+		Expect(VT::DecodeVirtualTextureHeader(
+				   std::span<const std::byte>(Wrapped.data(), Wrapped.size()), WrappedHeader)
+				&& WrappedHeader.TileCount == 1u,
+			"VirtualTexture: the wrap-mode archive parses as one tile / one mip");
+		Expect(VerifyTile(WrappedHeader, Wrapped, 0u, 0u, 0u, true),
+			"VirtualTexture: every texel of the wrap-mode tile repeats the OPPOSITE edge (a tiling texture "
+			"never shows a seam at its own boundary)");
+		Expect(!VerifyTile(WrappedHeader, Wrapped, 0u, 0u, 0u, false),
+			"VirtualTexture: the same tile does NOT satisfy the clamp rule (the two border modes really "
+			"produce different bytes)");
+	}
+
+	// ── 5) `VFS::ReadFileRange`: one page == one range read out of a real mount ─────────────────
+	{
+		Maho::FModuleManager Modules;
+		Modules.SetShadowCopyEnabled(true);
+		Expect(Maho::GetVFS() == nullptr,
+			"VirtualTexture: no IVirtualFileSystem exists before VFS.dll is installed");
+		Expect(Modules.Install("VFS"), "VirtualTexture: VFS.dll installed as a standalone plugin");
+		Maho::IVirtualFileSystem* Vfs = Maho::GetVFS();
+		Expect(Vfs != nullptr, "VirtualTexture: GetVFS() resolved across the DLL boundary");
+		if (Vfs != nullptr)
+		{
+			const Maho::FVFSMountHandle Mount = Vfs->MountMemory("/VTSandbox", 0);
+			Expect(Mount.IsValid(), "VirtualTexture: the in-memory archive mount was created");
+			Expect(Vfs->WriteFile("/VTSandbox/Page512.mvtex",
+					   std::span<const std::byte>(Archive.data(), Archive.size())),
+				"VirtualTexture: the cooked archive was published through the VFS");
+
+			Maho::FVFSFileInfo Info;
+			Expect(Vfs->GetFileInfo("/VTSandbox/Page512.mvtex", Info)
+					&& Info.SizeBytes == Archive.size(),
+				"VirtualTexture: the VFS reports the archive's exact size (what a streamer uses to refuse "
+				"a truncated file)");
+
+			// The header window the runtime actually reads first.
+			std::vector<std::byte> HeaderWindow;
+			Expect(Vfs->ReadFileRange("/VTSandbox/Page512.mvtex", 0u, VT::KHeaderBytes, HeaderWindow)
+					&& HeaderWindow.size() == VT::KHeaderBytes
+					&& std::memcmp(HeaderWindow.data(), Archive.data(), VT::KHeaderBytes) == 0,
+				"VirtualTexture: a 64-byte ReadFileRange returns the header verbatim");
+
+			// ONE tile, at its directory offset: the whole streaming contract in one call.
+			const VT::FVirtualTextureTile* Tile = VT::FindTile(Header, 0u, 3u, 2u);
+			Expect(Tile != nullptr && Tile->ByteSize == KTileBytes,
+				"VirtualTexture: the directory knows where page (mip 0, 3,2) lives");
+			if (Tile != nullptr)
+			{
+				std::vector<std::byte> TileBytes;
+				const bool bRead = Vfs->ReadFileRange("/VTSandbox/Page512.mvtex", Tile->FileOffset,
+					static_cast<std::size_t>(Tile->ByteSize), TileBytes);
+				Expect(bRead && TileBytes.size() == KTileBytes,
+					"VirtualTexture: ONE ReadFileRange fetched exactly one 73 984-byte physical tile "
+					"(never the 1.6 MB archive)");
+				Expect(bRead && !TileBytes.empty()
+						&& std::memcmp(TileBytes.data(),
+							   Archive.data() + static_cast<std::size_t>(Tile->FileOffset),
+							   static_cast<std::size_t>(KTileBytes))
+							== 0,
+					"VirtualTexture: the streamed tile is byte-identical to the cooked one");
+				Expect(VerifyVirtualTextureTileBuffer(TileBytes, 0u, 3u, 2u, InteriorColor),
+					"VirtualTexture: the streamed tile still carries the page's gradient AND its clamp "
+					"border (the read did not shift a stride)");
+
+				// A range read must clamp to the file end instead of fabricating bytes.
+				std::vector<std::byte> Tail;
+				Expect(Vfs->ReadFileRange("/VTSandbox/Page512.mvtex",
+						   static_cast<std::uint64_t>(Archive.size()) - 16u, 4096u, Tail)
+						&& Tail.size() == 16u,
+					"VirtualTexture: a ReadFileRange that runs past the end returns only the bytes that "
+					"exist (a truncated tile is detectable, never silently zero-filled by the VFS)");
+			}
+
+			Vfs->DeleteFile("/VTSandbox/Page512.mvtex");
+			Vfs->Unmount(Mount);
+		}
+		Modules.UninstallAll();
+		Expect(Maho::GetVFS() == nullptr && Modules.InstalledCount() == 0,
+			"VirtualTexture: UninstallAll released the VFS cleanly");
+	}
+
+	// ── 6) Negative: every corrupt / hostile archive is REFUSED, never reinterpreted ────────────
+	{
+		const auto PokeU32 = [](std::vector<std::byte>& Bytes, std::size_t Offset, std::uint32_t Value)
+		{
+			for (int Shift = 0; Shift < 32; Shift += 8)
+			{
+				Bytes[Offset + static_cast<std::size_t>(Shift / 8)] =
+					static_cast<std::byte>((Value >> Shift) & 0xFFu);
+			}
+		};
+		const auto PokeU64 = [&PokeU32](std::vector<std::byte>& Bytes, std::size_t Offset,
+								 std::uint64_t Value)
+		{
+			PokeU32(Bytes, Offset, static_cast<std::uint32_t>(Value & 0xFFFFFFFFull));
+			PokeU32(Bytes, Offset + 4u, static_cast<std::uint32_t>(Value >> 32u));
+		};
+		const auto ExpectRejected = [](std::span<const std::byte> Bytes, std::uint64_t ArchiveBytes,
+									   const char* Label)
+		{
+			VT::FVirtualTextureFileHeader Rejected;
+			Rejected.VirtualWidth = 7u;
+			Rejected.Tiles.resize(3u);
+			const bool bRejected = !VT::DecodeVirtualTextureHeader(Bytes, Rejected, ArchiveBytes)
+				&& Rejected.VirtualWidth == 0u && Rejected.Tiles.empty()
+				&& Rejected.TileCount == 0u;
+			Expect(bRejected, Label);
+		};
+
+		std::vector<std::byte> Tampered;
+
+		Tampered    = Archive;
+		Tampered[0] = std::byte{ 'X' };
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a corrupted magic is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 4u, 2u);
+		ExpectRejected(Tampered, 0u,
+			"VirtualTexture: a future format version is refused (never a silent misinterpretation)");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 16u, 64u); // PageSize
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a page size other than 128 is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 20u, 0u); // Border
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a border width other than 4 is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 24u, 4u); // MipCount
+		ExpectRejected(Tampered, 0u,
+			"VirtualTexture: a mip count that does not match the page grid is refused (the chain must "
+			"reach one page)");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 28u, 0u); // TileCount
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a directory with zero tiles is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, 28u, KTileCount - 1u);
+		ExpectRejected(Tampered, 0u,
+			"VirtualTexture: a directory that is one page short is refused (a hole is not addressable)");
+
+		Tampered = Archive;
+		PokeU64(Tampered, 48u, KTileCount * KTileBytes - KTileBytes); // PayloadBytes
+		ExpectRejected(Tampered, 0u, "VirtualTexture: an inconsistent payload size is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, VT::KHeaderBytes + 12u, 1u); // a directory record's reserved word
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a non-zero record reserved word is refused");
+
+		Tampered = Archive;
+		PokeU64(Tampered, VT::KHeaderBytes + 16u,
+			DirectoryEnd + static_cast<std::uint64_t>(KTileBytes)); // record 0 offset: skips one tile
+		ExpectRejected(Tampered, 0u,
+			"VirtualTexture: a directory whose byte ranges GAP or OVERLAP is refused");
+
+		Tampered = Archive;
+		PokeU64(Tampered, VT::KHeaderBytes + 24u, KTileBytes - 4u); // record 0 size
+		ExpectRejected(Tampered, 0u, "VirtualTexture: a record whose tile size is not 136*136*4 is refused");
+
+		Tampered = Archive;
+		PokeU32(Tampered, VT::KHeaderBytes + VT::KTileRecordBytes * 1u + 4u, 0u); // page X of record 1
+		ExpectRejected(Tampered, 0u,
+			"VirtualTexture: a DUPLICATED page in the directory is refused (two tiles would alias one "
+			"virtual page)");
+
+		ExpectRejected(std::span<const std::byte>(Archive.data(), 32u), 0u,
+			"VirtualTexture: a 32-byte header is refused");
+		ExpectRejected(std::span<const std::byte>(Archive.data(), Archive.size() - 6u), 0u,
+			"VirtualTexture: an archive cut by 6 bytes is refused");
+		ExpectRejected(std::span<const std::byte>(Archive.data(), Archive.size() / 2u), 0u,
+			"VirtualTexture: a half-truncated archive is refused");
+		// A truncated ARCHIVE reported by the VFS must be refused even when the byte window looks whole.
+		ExpectRejected(
+			std::span<const std::byte>(Archive.data(), static_cast<std::size_t>(DirectoryEnd)),
+			static_cast<std::uint64_t>(Archive.size()) - 8u,
+			"VirtualTexture: a directory that fits the window but not the FILE is refused");
+
+		// ── the builder's own guards ──────────────────────────────────────────────────────────
+		{
+			std::vector<std::byte> Out = Archive;
+			Expect(!VT::BuildVirtualTextureBytes(0u, KVirtualEdge, Generator, Out) && Out.empty(),
+				"VirtualTexture: a zero-sized virtual texture is refused and the output is cleared");
+
+			Out = Archive;
+			Expect(!VT::BuildVirtualTextureBytes(KVirtualEdge + 1u, KVirtualEdge, Generator, Out)
+					&& Out.empty(),
+				"VirtualTexture: a size that is not a multiple of the page size is refused (the last "
+				"page would address texels that do not exist)");
+
+			Out = Archive;
+			Expect(!VT::BuildVirtualTextureBytes(KVirtualEdge, KVirtualEdge, VT::FVirtualTexturePageGenerator{},
+					   Out)
+					&& Out.empty(),
+				"VirtualTexture: a null page generator is refused");
+
+			Out = Archive;
+			const VT::FVirtualTexturePageGenerator Aborting =
+				[](std::uint32_t, std::uint32_t, std::uint32_t, std::span<std::uint8_t>)
+			{
+				return false;
+			};
+			Expect(!VT::BuildVirtualTextureBytes(KVirtualEdge, KVirtualEdge, Aborting, Out) && Out.empty(),
+				"VirtualTexture: a generator that aborts mid-cook clears the archive (a caller can never "
+				"stream a half-built file)");
+
+			Out = Archive;
+			Expect(!VT::BuildVirtualTextureBytes(VT::KMaxVirtualEdge + VT::KRequiredPageSize, KVirtualEdge,
+					   Generator, Out)
+					&& Out.empty(),
+				"VirtualTexture: a virtual texture beyond the 16 384 edge the format documents is refused");
+		}
+	}
+}
+
 int main()
 {
 	Maho::InstallFatalHandlers();
@@ -10692,6 +11445,7 @@ int main()
 	TestPlatformCursorLockHeadless();
 	TestPhysicsPlugin();
 	TestNanoMeshPlugin();
+	TestVirtualTextureCodecAndStreaming();
 	TestPCGGeomPlugin();
 	TestPCGTex2DAndAudioPlugins();
 	TestScriptBindingsAndVfsRequire();

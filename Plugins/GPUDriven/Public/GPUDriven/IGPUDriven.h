@@ -343,6 +343,32 @@ struct FGPUDrivenViewDesc
 	/// blue-grey backdrop survives the geometry pass -- which is what makes "the frame is the backdrop
 	/// plus the scene" observable from a captured image.
 	bool bClearTargets = true;
+
+	/// @brief `true` enables the Nanite-style Visibility Buffer pipeline for this view.
+	///
+	///   Pass 1 (`GPUDriven.VisBuffer`): rasterizes visible clusters into an `R32G32_UInt` Visibility Buffer
+	///     (`r = InstanceId + 1`, where `0` = sky/empty; `g = (MeshRangeId << 16) | (TriangleId & 0xFFFF)`)
+	///     with hardware depth testing — ZERO material / texture / lighting work during rasterization. The
+	///     pass does its own software vertex pull (four Set 0 storage buffers) and draws an IDENTITY index
+	///     buffer, which is how it derives the triangle index without `gl_PrimitiveID` (that builtin declares
+	///     the SPIR-V `Geometry` capability, which a Vulkan device without the `geometryShader` feature must
+	///     reject — the engine's RHI does not enable it, and this plugin may not change the RHI).
+	///   Pass 2 (`GPUDriven.VisResolve`): a full-screen GRAPHICS pass (`Draw(3, 1, 0, 0)`) that reads the
+	///     visibility buffer with `texelFetch`, fetches the three indices and the three quantized vertices
+	///     from the pool buffers, computes exact perspective-correct barycentrics plus the ANALYTICAL
+	///     screen-space `dUV/dx, dUV/dy`, and shades each visible pixel ONCE (zero 2x2 quad overdraw!). It is
+	///     a graphics pass — not a compute pass — because the colour target is not guaranteed to carry the
+	///     `Storage` usage bit.
+	///
+	/// The mode is only honoured on a device that really executes indirect draws and exposes the bindless
+	/// albedo table (HighEnd / Desktop), and only while the live material count fits the resolve's inline
+	/// block (32); anywhere else the view falls back to the existing Forward path silently, so the same scene
+	/// description renders on both tracks.
+	///
+	/// Note: `GPUDriven` still knows ZERO about `VirtualTexture` — the Visibility Buffer texture and the pool
+	/// buffers are also exposed through `IGPUDrivenVisibilityAccess`, so ANY external shading pass can consume
+	/// them directly without linking a single `GPUDriven` type.
+	bool bUseVisibilityBuffer = false;
 };
 
 /// @brief One in-place instance update: the slot to overwrite plus the new value.
@@ -362,8 +388,7 @@ struct FGPUDrivenInstanceUpdate
 
 /// @brief What the GPU actually did last frame (the observable that proves culling ran).
 struct FGPUDrivenFrameStats
-{
-	/// @brief Instances published by `SetInstances`.
+{	/// @brief Instances published by `SetInstances`.
 	std::uint32_t Instances = 0;
 
 	/// @brief Mesh ranges registered in the pool.
@@ -380,6 +405,36 @@ struct FGPUDrivenFrameStats
 	/// The observable behind the "delta, not full re-upload" claim: a steady-state frame that only moves ten
 	/// objects must report `10`, and a frame with no change must report `0` (and record no scatter pass).
 	std::uint32_t Scattered = 0;
+};
+
+/// @brief The virtual-geometry page pool's counters (the observable that proves streaming ran).
+///
+/// Every number is a direct counter of the resident pool, never a re-derivation: `ResidentPages` counts
+/// the pages whose windows are live RIGHT NOW (the Root Page of every asset included, because it is never
+/// evicted), and `StreamedInPages` / `EvictedPages` are monotone totals, so a test can assert that a page
+/// really went in and later really went out.
+struct FGPUDrivenStreamingStats
+{
+	/// @brief Pages whose geometry is in the physical pool right now (never more than `TotalPages`).
+	std::uint32_t ResidentPages = 0;
+
+	/// @brief Pages registered by every live `RegisterStreamingNanoMesh` asset.
+	std::uint32_t TotalPages = 0;
+
+	/// @brief Monotone total of pages that were streamed IN from their `VFS` byte range.
+	std::uint64_t StreamedInPages = 0;
+
+	/// @brief Monotone total of pages LRU-evicted out of the physical pool.
+	std::uint64_t EvictedPages = 0;
+
+	/// @brief Monotone total of GPU feedback requests the CPU consumed.
+	std::uint64_t FeedbackRequestsTotal = 0;
+
+	/// @brief Bytes the resident pages occupy in the physical pool.
+	std::uint64_t PoolUsedBytes = 0;
+
+	/// @brief The budget `SetGeometryPoolBudgetBytes` was set to.
+	std::uint64_t PoolBudgetBytes = 0;
 };
 
 /// @brief The GPU-driven geometry mechanism (implemented by the anonymous `GPUDriven.dll` plugin).
@@ -497,6 +552,36 @@ public:
 	/// @brief The current Cluster-LOD screen-space error budget (see `SetLodErrorThreshold`).
 	[[nodiscard]] virtual float GetLodErrorThreshold() const noexcept = 0;
 
+	// ── Virtual-geometry streaming (fixed physical page pool + GPU feedback + LRU) ─────────
+
+	/// @brief Sets the byte budget of the fixed physical page pool (default 64 MiB).
+	///
+	/// The pool is bounded on purpose: a scene with gigabytes of cooked geometry must render from a
+	/// working set that fits, so a page that does not fit is either never streamed or evicted. A budget
+	/// BELOW the resident Root Pages is allowed (the Root Page is never evicted): the pool then simply
+	/// never grows a streaming page.
+	virtual void SetGeometryPoolBudgetBytes(std::uint64_t MaxBytes) = 0;
+
+	/// @brief Registers a PAGED NanoMesh: only Page 0 (the Root Page) is uploaded immediately.
+	///
+	/// Every other page starts `NotResident`: its clusters carry `KMeshRangeFlagNotResident`, are skipped by
+	/// the GPU cull, and are requested through the GPU feedback buffer once an instance of the asset is on
+	/// screen. Until a streaming page arrives, its PARENT cluster keeps being drawn (`SelfProj` is ignored
+	/// for a cluster with unresident children), which is what makes the coarse level a hole-free fallback.
+	///
+	/// @param RootAndMeta The cooked asset (its `Pages` table is the streaming plan; the vertex / normal /
+	///                    UV0 streams are kept as the CPU mirror a page upload quantizes from).
+	/// @param VirtualPath The `VFS` path the page index bytes are read back from with
+	///                    `ReadFileRange(Path, Page.FileOffset, Page.ByteSize, ...)`. An EMPTY path means
+	///                    "in-memory only": pages still stream (from the CPU mirror) but do not touch VFS.
+	/// @return A handle whose `ClusterCount` is `asset.Clusters.size()`, or an invalid one when the asset is
+	///         not paged / not valid / the range table cannot hold its clusters.
+	virtual FGPUDrivenNanoMeshHandle RegisterStreamingNanoMesh(const FNanoMeshAsset& RootAndMeta,
+		std::string_view VirtualPath) = 0;
+
+	/// @brief The page pool's counters (never blocks, never touches the GPU).
+	[[nodiscard]] virtual FGPUDrivenStreamingStats GetStreamingStats() const noexcept = 0;
+
 	// ── The GPU scene ──────────────────────────────────────────────────────────────────────
 
 	/// @brief Publishes this frame's instances (copied, so the caller keeps ownership of its array).
@@ -580,7 +665,8 @@ public:
 
 static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceDesc>
 		&& std::is_trivially_copyable_v<FGPUDrivenViewDesc>
-		&& std::is_trivially_copyable_v<FGPUDrivenFrameStats>,
+		&& std::is_trivially_copyable_v<FGPUDrivenFrameStats>
+		&& std::is_trivially_copyable_v<FGPUDrivenStreamingStats>,
 	"Every value that crosses the DLL boundary must stay trivially copyable");
 
 static_assert(!std::is_polymorphic_v<FGPUDrivenInstanceDesc>

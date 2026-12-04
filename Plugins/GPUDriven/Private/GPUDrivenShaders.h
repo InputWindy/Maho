@@ -23,7 +23,6 @@ namespace Maho::GPUDriven::Detail
 inline constexpr std::string_view KScatterShader = R"GLSL(#version 450
 
 layout(local_size_x = 64) in;
-
 // Mirrors `FGPUDrivenInstanceGpu` (112 B) and `FGPUDrivenScatterEntry` (128 B), byte for byte.
 struct Instance
 {
@@ -206,6 +205,15 @@ bool PassesClusterLodCut(Instance Inst, MeshRange Range)
     ? 1.0e30
     : (Range.Extent.w * MaxScale * ProjScale) / ParentDist;
 
+  // A cluster whose finer pages are not resident yet is the FINEST representation available: its own error
+  // bound must not exclude it, or that region would simply vanish (a hole). The PARENT's bound still
+  // applies, so the fallback stops exactly at the level the budget asks for -- and the moment the missing
+  // page streams in the flag clears and the normal cut resumes.
+  if ((Range.Range.w & 4u) != 0u)
+  {
+    return ParentProj > Threshold;
+  }
+
   return (SelfProj <= Threshold) && (ParentProj > Threshold);
 }
 
@@ -315,6 +323,13 @@ void main()
   }
 
   const MeshRange RangeData = uRanges[RangeIndex];
+
+  // A page that is not resident has NO geometry in the physical pool: never draw it. Its parent cluster
+  // carries the fallback (see `PassesClusterLodCut`), and the feedback kernel is what requests the page.
+  if ((RangeData.Range.w & 2u) != 0u)
+  {
+    return;
+  }
 
   // The Cluster-LOD cut sits BETWEEN the frustum and the occlusion test, in the SAME order Phase 1
   // evaluates it: a cluster outside the current LOD cut was never a Phase-1 candidate, so it can never be a
@@ -510,6 +525,15 @@ bool PassesClusterLodCut(Instance Inst, MeshRange Range)
     ? 1.0e30
     : (Range.Extent.w * MaxScale * ProjScale) / ParentDist;
 
+  // Residency fallback: while this cluster's finer pages are still being streamed, IT is the finest
+  // representation that exists, so its own error bound must not exclude it (that would be a visible hole
+  // exactly where the budget asked for more detail). The parent's bound still applies, so the fallback is
+  // bounded by the same budget and disappears the frame the page arrives.
+  if ((Range.Range.w & 4u) != 0u)
+  {
+    return ParentProj > Threshold;
+  }
+
   return (SelfProj <= Threshold) && (ParentProj > Threshold);
 }
 
@@ -606,6 +630,13 @@ void main()
     return; // a stale MeshId: never draw it with another mesh's range
   }
   const MeshRange Range = uRanges[RangeIndex];
+
+  // A page that is not resident has no geometry in the physical pool: the cull must skip it (never emit a
+  // draw against a window that was evicted) and let its parent cluster cover the region.
+  if ((Range.Range.w & 2u) != 0u)
+  {
+    return;
+  }
 
   const float Radius = Inst.Bounds.w;
   if (Radius > 0.0)
@@ -938,6 +969,437 @@ inline constexpr std::string_view KFragmentShaderHeaderBindless = R"GLSL(#versio
 #extension GL_EXT_nonuniform_qualifier : enable
 #define GD_BINDLESS_MATERIALS 1
 layout(set = 1, binding = 0) uniform sampler2D uAlbedo[];
+)GLSL";
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
+// NANITE-TERMINAL VISIBILITY BUFFER (Pass 1: rasterize, Pass 2: full-screen resolve)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief Pass 1's VERTEX stage: the `PositionOnly` 8 B stream, the instance transform, nothing else.
+///
+/// This is the whole thesis of a visibility buffer: rasterization writes TWO integers and no material,
+/// texture or lighting term ever runs per fragment. The vertex stage is the SAME dequantization the forward
+/// pass uses (`Min + unorm16 * Extent`, then `Model`, then `ViewProj`), so Pass 2 can reconstruct the exact
+/// triangle that the rasterizer saw.
+///
+/// It consumes ONE vertex input (`location = 0`), the `FGPUDrivenVertexFactory`'s `PositionOnly` layout, and
+/// the same two SSBOs the forward vertex stage reads (instances / mesh ranges).
+inline constexpr std::string_view KVisBufferVertexShader = R"GLSL(#version 450
+
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;
+  uvec4 Meta;
+};
+
+struct MeshRange
+{
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags
+  vec4  Min;          // xyz = object-space AABB minimum, w = SelfError
+  vec4  Extent;       // xyz = object-space AABB extent, w = ParentError
+  vec4  LocalBounds;
+  vec4  ParentBounds;
+};
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+// The REAL index pool (read through the identity draw below) and the combined 16 B vertex stream.
+layout(set = 0, binding = 14) readonly buffer IndexPool { uint uIndices[]; };
+layout(set = 0, binding = 15) readonly buffer VisVertexPool { uvec4 uVertices[]; };
+
+layout(push_constant) uniform Push
+{
+  mat4 uViewProj;
+  vec4 uLightDir;
+  vec4 uCameraPos;
+} pc;
+
+// FLAT on purpose: the identity of the instance, its cluster and its TRIANGLE must reach the fragment stage
+// unchanged (interpolating them would be a bug, not a precision loss).
+layout(location = 0) flat out uint vInstanceId;
+layout(location = 1) flat out uint vRangeId;
+layout(location = 2) flat out uint vTriangleId;
+
+vec3 DecodePosition(uvec2 Quantized, vec3 Min, vec3 Extent)
+{
+  const vec3 Unit = vec3(float(Quantized.x & 0xFFFFu), float(Quantized.x >> 16u),
+                         float(Quantized.y & 0xFFFFu)) * (1.0 / 65535.0);
+  return Min + Unit * Extent;
+}
+
+void main()
+{
+  const Instance Inst = uInstances[gl_InstanceIndex];
+  const MeshRange Range = uRanges[Inst.Meta.x];
+
+  // THE identity-draw trick: the draw's index buffer is `identity[i] == i`, so the rasterizer's
+  // `gl_VertexIndex` is `VertexBase + FirstIndex + corner` and the corner index falls out with one
+  // subtraction. `corner / 3` IS the primitive id, computed here instead of read from `gl_PrimitiveID`
+  // (which Vulkan only allows with the `geometryShader` feature enabled).
+  const uint Corner = uint(gl_VertexIndex) - (Range.Range.z + Range.Range.x);
+  const uint Vertex = uIndices[Range.Range.x + Corner];
+  const vec3 Local  = DecodePosition(uVertices[Range.Range.z + Vertex].xy, Range.Min.xyz,
+                                     Range.Extent.xyz);
+
+  vInstanceId = uint(gl_InstanceIndex);
+  vRangeId    = Inst.Meta.x;
+  vTriangleId = Corner / 3u;
+  gl_Position = pc.uViewProj * (Inst.Model * vec4(Local, 1.0));
+}
+)GLSL";
+
+/// @brief Pass 1's FRAGMENT stage: write `{InstanceId + 1, (RangeId << 16) | PrimitiveId}` and NOTHING else.
+///
+/// `r == 0` is the reserved "no geometry" value, which is what a full-screen resolve tests before shading, so
+/// the background is preserved with a `discard` instead of a special-case colour. `g` packs the mesh range
+/// (the cluster) in the high half and the triangle index in the low half, which is exactly what Pass 2 needs
+/// to fetch three indices and three vertices with no depth reverse-lookup at all.
+inline constexpr std::string_view KVisBufferFragmentShader = R"GLSL(#version 450
+
+layout(location = 0) flat in uint vInstanceId;
+layout(location = 1) flat in uint vRangeId;
+layout(location = 2) flat in uint vTriangleId;
+
+// R32G32_UInt: `uvec2` is the ONLY legal fragment output for a two-channel unsigned-integer attachment.
+layout(location = 0) out uvec2 oVis;
+
+void main()
+{
+  oVis = uvec2(vInstanceId + 1u, ((vRangeId & 0xFFFFu) << 16u) | (vTriangleId & 0xFFFFu));
+}
+)GLSL";
+
+/// @brief Pass 2's VERTEX stage: a single full-screen triangle with NO vertex buffer at all.
+///
+/// Three vertices, no attributes, no instance table: `gl_VertexIndex` 0/1/2 maps to (-1,-1) / (3,-1) /
+/// (-1,3), which covers the whole viewport with ONE triangle (no diagonal seam, no quad overdraw at the edge).
+inline constexpr std::string_view KVisResolveVertexShader = R"GLSL(#version 450
+
+void main()
+{
+  const vec2 Corner = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+  gl_Position = vec4(Corner * 2.0 - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+/// @brief Pass 2's FRAGMENT header: the bindless albedo table and the `usampler2D` visibility buffer.
+///
+/// `GL_EXT_nonuniform_qualifier` is what the descriptor-indexing path needs (and what the shader compiler
+/// recognises for its Vulkan 1.2 retry). The resolve deliberately consumes its data through FOUR Set 0
+/// storage buffers + one inline material block instead of buffer-device-address pointers: this device does
+/// not enable `shaderInt64` (VUID-VkShaderModuleCreateInfo-pCode-08740), so a `buffer_reference` stage would
+/// be rejected by the validation layer, and the four storage slots are exactly enough once the vertex
+/// streams are interleaved.
+inline constexpr std::string_view KVisResolveFragmentHeader = R"GLSL(#version 450
+#extension GL_EXT_nonuniform_qualifier : enable
+#define GD_BINDLESS_MATERIALS 1
+layout(set = 1, binding = 0) uniform sampler2D uAlbedo[];
+
+layout(set = 0, binding = 4) uniform usampler2D uVisBuffer;
+)GLSL";
+
+/// @brief Pass 2's FRAGMENT body: fetch, reconstruct, shade ONCE per pixel.
+///
+/// The math, in order:
+///   1. `texelFetch` the visibility buffer; `r == 0` means background -> `discard` (the colour target keeps
+///      whatever the scene clear wrote, so a skybox / backdrop is never overwritten);
+///   2. decode `InstanceId`, `RangeId`, `TriangleId` and fetch the three indices + the three quantized
+///      vertices from the four SSBOs (instances / ranges / indices / the combined vertex stream);
+///   3. project the three WORLD vertices with the same `ViewProj` the rasterizer used, so the screen-space
+///      triangle matches the one that wrote the pixel;
+///   4. solve the perspective-correct barycentrics at `gl_FragCoord` and the ANALYTICAL gradients
+///      `dUV/dx, dUV/dy` (a full-screen pass has no `dFdx` of the interpolated UV, so `textureGrad` with
+///      these gradients is what keeps the mip level honest);
+///   5. shade with the SAME Lambert + material + bindless albedo + tint expression the forward fragment
+///      stage uses, so a visibility-buffer frame and a forward frame agree.
+inline constexpr std::string_view KVisResolveFragmentBody = R"GLSL(
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;
+  uvec4 Meta;
+};
+
+struct MeshRange
+{
+  uvec4 Range;
+  vec4  Min;
+  vec4  Extent;
+  vec4  LocalBounds;
+  vec4  ParentBounds;
+};
+
+struct Material
+{
+  vec4  BaseColor;
+  vec4  Emissive;
+  float Roughness;
+  float Metalness;
+  uint  AlbedoSlot;
+  uint  Flags;
+  vec4  Reserved;
+};
+
+// The FOUR Set 0 storage-buffer slots, all of them read-only: instances (12), ranges (13), the index pool
+// (14) and the COMBINED 16 B vertex stream (15, position + normal + UV0 interleaved).
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+layout(set = 0, binding = 14) readonly buffer IndexPool { uint uIndices[]; };
+layout(set = 0, binding = 15) readonly buffer VisVertexPool { uvec4 uVertices[]; };
+
+layout(set = 0, binding = 0) uniform ResolveView
+{
+  mat4 uViewProj;
+  vec4 uLightDir;
+  vec4 uCameraPos;
+  vec4 uScreen;          // xy = viewport size in pixels, zw = 1 / size
+  vec4 uReserved;
+  vec4 uMaterialParams;  // x = live material count
+  Material uMaterials[32];
+} uResolve;
+
+layout(location = 0) out vec4 oColor;
+
+vec3 DecodePosition(uvec2 Quantized, vec3 Min, vec3 Extent)
+{
+  const vec3 Unit = vec3(float(Quantized.x & 0xFFFFu), float(Quantized.x >> 16u),
+                         float(Quantized.y & 0xFFFFu)) * (1.0 / 65535.0);
+  return Min + Unit * Extent;
+}
+
+vec3 DecodeOctahedral(uint Packed)
+{
+  int RawX = int(Packed & 0xFFFFu);
+  int RawY = int(Packed >> 16u);
+  RawX = (RawX >= 32768) ? (RawX - 65536) : RawX;
+  RawY = (RawY >= 32768) ? (RawY - 65536) : RawY;
+  const vec2 Encoded = vec2(float(RawX), float(RawY)) * (1.0 / 32767.0);
+  vec3 N = vec3(Encoded, 1.0 - abs(Encoded.x) - abs(Encoded.y));
+  if (N.z < 0.0)
+  {
+    N.x = (1.0 - abs(Encoded.y)) * (Encoded.x >= 0.0 ? 1.0 : -1.0);
+    N.y = (1.0 - abs(Encoded.x)) * (Encoded.y >= 0.0 ? 1.0 : -1.0);
+  }
+  return normalize(N);
+}
+
+vec2 DecodeUV(uint Packed)
+{
+  return vec2(float(Packed & 0xFFFFu), float(Packed >> 16u)) * (1.0 / 65535.0);
+}
+
+// Clip -> FRAMEBUFFER pixel coordinates, i.e. the same mapping `gl_FragCoord` uses (Vulkan's Y points down).
+vec2 ToScreen(vec4 Clip)
+{
+  const vec2 Ndc = Clip.xy / max(Clip.w, 1.0e-7);
+  return vec2((Ndc.x * 0.5 + 0.5) * uResolve.uScreen.x, (0.5 - Ndc.y * 0.5) * uResolve.uScreen.y);
+}
+
+void main()
+{
+  const ivec2 Pixel = ivec2(gl_FragCoord.xy);
+  const uvec2 Vis = texelFetch(uVisBuffer, Pixel, 0).rg;
+  if (Vis.x == 0u)
+  {
+    discard; // sky / background: the cleared colour target is the answer
+  }
+
+  const uint InstId  = Vis.x - 1u;
+  const uint RangeId = Vis.y >> 16u;
+  const uint TriId   = Vis.y & 0xFFFFu;
+  if (RangeId >= 4096u)
+  {
+    discard; // a corrupt range id is never dereferenced
+  }
+
+  const Instance  Inst  = uInstances[InstId];
+  const MeshRange Range = uRanges[RangeId];
+  const uint      Base  = Range.Range.x + TriId * 3u;
+  const uint      VertexBase = Range.Range.z;
+  const uint      Index0 = uIndices[Base + 0u];
+  const uint      Index1 = uIndices[Base + 1u];
+  const uint      Index2 = uIndices[Base + 2u];
+
+  const uvec4 V0 = uVertices[VertexBase + Index0];
+  const uvec4 V1 = uVertices[VertexBase + Index1];
+  const uvec4 V2 = uVertices[VertexBase + Index2];
+
+  const vec3 P0 = (Inst.Model * vec4(DecodePosition(V0.xy, Range.Min.xyz, Range.Extent.xyz), 1.0)).xyz;
+  const vec3 P1 = (Inst.Model * vec4(DecodePosition(V1.xy, Range.Min.xyz, Range.Extent.xyz), 1.0)).xyz;
+  const vec3 P2 = (Inst.Model * vec4(DecodePosition(V2.xy, Range.Min.xyz, Range.Extent.xyz), 1.0)).xyz;
+
+  const mat3 NormalBasis = mat3(Inst.Model);
+  const vec3 N0 = normalize(NormalBasis * DecodeOctahedral(V0.z));
+  const vec3 N1 = normalize(NormalBasis * DecodeOctahedral(V1.z));
+  const vec3 N2 = normalize(NormalBasis * DecodeOctahedral(V2.z));
+
+  const vec2 UV0 = DecodeUV(V0.w);
+  const vec2 UV1 = DecodeUV(V1.w);
+  const vec2 UV2 = DecodeUV(V2.w);
+
+  const vec4 Clip0 = uResolve.uViewProj * vec4(P0, 1.0);
+  const vec4 Clip1 = uResolve.uViewProj * vec4(P1, 1.0);
+  const vec4 Clip2 = uResolve.uViewProj * vec4(P2, 1.0);
+
+  const vec2 S0 = ToScreen(Clip0);
+  const vec2 S1 = ToScreen(Clip1);
+  const vec2 S2 = ToScreen(Clip2);
+  const vec2 P  = gl_FragCoord.xy;
+
+  // Screen-space barycentrics of this pixel: `D` is twice the signed area, so it is the exact inverse of the
+  // affine map from the triangle to the barycentric simplex.
+  const float D = (S1.y - S2.y) * (S0.x - S2.x) + (S2.x - S1.x) * (S0.y - S2.y);
+  if (abs(D) < 1.0e-9)
+  {
+    discard; // a degenerate triangle covers no pixel; never divide by it
+  }
+  const vec2  G0 = vec2(S1.y - S2.y, S2.x - S1.x) / D;
+  const vec2  G1 = vec2(S2.y - S0.y, S0.x - S2.x) / D;
+  const vec2  G2 = -G0 - G1;
+  const float B0 = dot(G0, P - S2);
+  const float B1 = dot(G1, P - S2);
+  const float B2 = 1.0 - B0 - B1;
+
+  // Perspective correction: `b_i / w_i` normalized by their sum is the exact 1/w-weighted interpolation.
+  const float W0 = 1.0 / max(Clip0.w, 1.0e-7);
+  const float W1 = 1.0 / max(Clip1.w, 1.0e-7);
+  const float W2 = 1.0 / max(Clip2.w, 1.0e-7);
+  const float Sum = B0 * W0 + B1 * W1 + B2 * W2;
+  if (Sum <= 0.0)
+  {
+    discard;
+  }
+  const float A0 = B0 * W0 / Sum;
+  const float A1 = B1 * W1 / Sum;
+  const float A2 = B2 * W2 / Sum;
+
+  const vec3 N     = normalize(N0 * A0 + N1 * A1 + N2 * A2);
+  const vec2 UV    = UV0 * A0 + UV1 * A1 + UV2 * A2;
+
+  // ANALYTICAL screen-space derivatives. For A(p) = n(p) / d(p) with n = sum(b_i a_i), d = sum(b_i w_i):
+  //   dA/dp = (dn * d - n * dd) / d^2,  dn = sum(g_i a_i),  dd = sum(g_i w_i)
+  // where `g_i` are the CONSTANT gradients of the screen-space barycentrics. This is exact for the
+  // perspective-correct interpolation, which a `dFdx(UV)` in a full-screen pass can never be.
+  const vec2  GradientN = G0 * (UV0.x * W0) + G1 * (UV1.x * W1) + G2 * (UV2.x * W2);
+  const vec2  GradientD = G0 * W0 + G1 * W1 + G2 * W2;
+  const float Nx        = UV0.x * W0 * B0 + UV1.x * W1 * B1 + UV2.x * W2 * B2;
+  const vec2  DuvDx     = (GradientN * Sum - Nx * GradientD) / (Sum * Sum);
+  const vec2  GradientNy = G0 * (UV0.y * W0) + G1 * (UV1.y * W1) + G2 * (UV2.y * W2);
+  const float Ny        = UV0.y * W0 * B0 + UV1.y * W1 * B1 + UV2.y * W2 * B2;
+  const vec2  DuvDy     = (GradientNy * Sum - Ny * GradientD) / (Sum * Sum);
+
+  // The inline material table: `Inst.Meta.w` is the registered `MaterialId`, and the CPU uploads only the
+  // live prefix (a scene with more materials than the block holds never reaches this pass).
+  const uint MaterialIndex = min(Inst.Meta.w, uint(31));
+  const Material Mat = uResolve.uMaterials[MaterialIndex];
+  vec3 Albedo = vec3(1.0);
+#ifdef GD_BINDLESS_MATERIALS
+  // EXACT unsigned compare: the "no texture" sentinel is 0xFFFFFFFFu, which a float could not carry.
+  if (Mat.AlbedoSlot != 0xFFFFFFFFu)
+  {
+    Albedo = textureGrad(uAlbedo[nonuniformEXT(Mat.AlbedoSlot)], UV, DuvDx, DuvDy).rgb;
+  }
+#endif
+
+  const vec3 L = normalize(uResolve.uLightDir.xyz);
+  const float NdotL = max(dot(N, L), 0.0);
+  const vec3 Linear = Mat.BaseColor.rgb * Albedo * Inst.Tint.rgb * (0.22 + 0.78 * NdotL)
+                    + Mat.Emissive.rgb * Mat.Emissive.a;
+  oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)),
+    clamp(Inst.Tint.a, 0.0, 1.0));
+}
+)GLSL";
+
+/// @brief The virtual-geometry FEEDBACK kernel: one lane per instance, one request per unresident cluster.
+///
+/// It is a SEPARATE pass (not a branch inside the cull) on purpose: the cull already uses all four Set 0
+/// storage-buffer slots, and a feedback write is not a cull decision -- it is a residency REQUEST. One lane
+/// per instance means the frustum test uses that instance's real world bound, so a page is only requested
+/// when the object that owns it is actually on screen.
+///
+/// The buffer is `GpuToCpu | Storage` and persistently mapped, so the CPU reads it next frame with an
+/// invalidate + memcpy: zero `vkDeviceWaitIdle`, zero blocking readback, zero staging transfer.
+inline constexpr std::string_view KStreamingFeedbackShader = R"GLSL(#version 450
+
+layout(local_size_x = 64) in;
+
+struct Instance
+{
+  mat4 Model;
+  vec4 Tint;
+  vec4 Bounds;
+  uvec4 Meta;
+};
+
+struct MeshRange
+{
+  uvec4 Range;        // x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags
+  vec4  Min;
+  vec4  Extent;
+  vec4  LocalBounds;
+  vec4  ParentBounds;
+};
+
+layout(set = 0, binding = 12) readonly buffer InstanceTable { Instance uInstances[]; };
+layout(set = 0, binding = 13) readonly buffer MeshRanges { MeshRange uRanges[]; };
+// word 0 = request count, words 1.. = packed `(AssetId << 16) | PageIndex`.
+layout(set = 0, binding = 14) buffer StreamingFeedback { uint uFeedback[]; };
+
+layout(set = 0, binding = 0) uniform FeedbackView
+{
+  vec4 uPlanes[6];
+  mat4 uViewProj;
+  vec4 uCameraPos;
+  vec4 uParams; // x = instance count, y = request capacity, z = range count, w = reserved
+} uView;
+
+void main()
+{
+  const uint Id = gl_GlobalInvocationID.x;
+  if (Id >= uint(uView.uParams.x))
+  {
+    return;
+  }
+
+  const Instance Inst = uInstances[Id];
+  const uint RangeIndex = Inst.Meta.x;
+  if (RangeIndex == 0xFFFFFFFFu || RangeIndex >= uint(uView.uParams.z))
+  {
+    return;
+  }
+  const MeshRange Range = uRanges[RangeIndex];
+  if ((Range.Range.w & 2u) == 0u)
+  {
+    return; // this cluster is resident: nothing to request
+  }
+
+  // The frustum test, exactly like the cull: a page behind the camera is not worth a disk read.
+  const float Radius = Inst.Bounds.w;
+  if (Radius > 0.0)
+  {
+    for (int Plane = 0; Plane < 6; ++Plane)
+    {
+      if (dot(uView.uPlanes[Plane].xyz, Inst.Bounds.xyz) + uView.uPlanes[Plane].w < -Radius)
+      {
+        return;
+      }
+    }
+  }
+
+  // Flags bits 8..23 carry the page index and bits 24..31 the asset slot, so a request is
+  // `(AssetId << 16) | PageIndex` -- the exact encoding `GetStreamingStats` / the pool resolve.
+  const uint AssetId   = (Range.Range.w >> 24u) & 0xFFu;
+  const uint PageIndex = (Range.Range.w >> 8u) & 0xFFFFu;
+  const uint Slot      = atomicAdd(uFeedback[0], 1u);
+  if (Slot >= uint(uView.uParams.y))
+  {
+    return;
+  }
+  uFeedback[1u + Slot] = (AssetId << 16u) | PageIndex;
+}
 )GLSL";
 
 } // namespace Maho::GPUDriven::Detail

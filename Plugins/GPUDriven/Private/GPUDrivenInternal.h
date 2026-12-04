@@ -8,7 +8,7 @@
 /// so std430 needs no padding decision) is the only thing that keeps a silently-misaligned instance
 /// table from producing a wrong image with ZERO validation errors.
 ///
-/// Set 0 groups this plugin uses (fixed by `IRHI.h` §KMax*Bindings, never overlapping):
+/// Set 0 groups this plugin uses (fixed by `IRHI.h` 搂KMax*Bindings, never overlapping):
 ///   StorageBuffer  binding 12 = instances   13 = mesh ranges   14 = draw commands   15 = draw count
 #pragma once
 
@@ -30,7 +30,7 @@
 namespace Maho::GPUDriven
 {
 
-// ── Set 0 storage-buffer slots (the four fixed groups of `IRHI.h`) ───────────────────────────
+// 鈹€鈹€ Set 0 storage-buffer slots (the four fixed groups of `IRHI.h`) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 inline constexpr std::uint32_t KInstanceBinding = KStorageBufferBindingBase + 0; ///< 12
 inline constexpr std::uint32_t KMeshRangeBinding = KStorageBufferBindingBase + 1; ///< 13
@@ -40,7 +40,7 @@ inline constexpr std::uint32_t KCountBinding     = KStorageBufferBindingBase + 3
 /// @brief How many Set 0 storage buffers every pipeline here declares (so one layout serves all).
 inline constexpr std::uint32_t KGPUDrivenStorageBufferCount = 4;
 
-// ── The optional multi-stream bits the draw pipeline keys on ───────────────────────────────
+// 鈹€鈹€ The optional multi-stream bits the draw pipeline keys on 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief `FDrawPipelineKey::StreamMask` bit 0: the pool's geometry carries a `Tangent` element.
 inline constexpr std::uint32_t KStreamMaskTangent = 1u;
@@ -55,7 +55,7 @@ inline constexpr std::uint32_t KStreamMaskColor = 2u;
 inline constexpr FVec4 KDefaultTangent{ 1.0f, 0.0f, 0.0f, 1.0f };
 inline constexpr FVec4 KDefaultColor{ 1.0f, 1.0f, 1.0f, 1.0f };
 
-// ── `DrawPipeline`'s cache key ──────────────────────────────────────────────────────────────
+// 鈹€鈹€ `DrawPipeline`'s cache key 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief One PSO of the draw stage: the exact input contract it was compiled for.
 ///
@@ -88,7 +88,7 @@ struct FDrawPipelineEntry
 	std::vector<std::uint32_t> FragmentSpirv; ///< Empty for `PositionOnly` (no fragment stage at all).
 };
 
-// ── `binding = 13`: one mesh range (std430, 80 B stride) ────────────────────────────────────
+// 鈹€鈹€ `binding = 13`: one mesh range (std430, 80 B stride) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief One window of the mega pool: the exact fields a `VkDrawIndexedIndirectCommand` addresses.
 ///
@@ -132,12 +132,26 @@ struct FGPUDrivenMeshRangeGpu
 
 inline constexpr std::uint32_t KMeshRangeBytes = 80;
 inline constexpr std::uint32_t KMeshRangeFlagCluster = 1u;
+
+/// @brief `Flags` bit 1: this cluster's page is NOT in the physical page pool (it must not be drawn).
+///
+/// The cull skips such a range -- a draw against an evicted window would read another asset's geometry --
+/// and the feedback kernel requests the page instead. The bit is CLEARED the frame the page streams in, so
+/// the very next cull emits the draw with no CPU-side draw list to rebuild.
+inline constexpr std::uint32_t KMeshRangeFlagNotResident = 1u << 1;
+
+/// @brief `Flags` bit 2: this cluster's finer clusters are still streaming (it is the hole-free fallback).
+///
+/// Such a cluster ignores its OWN error bound in the Cluster-LOD cut (its children do not exist yet), so it
+/// keeps covering the region its children will refine. It reverts to the plain cut the moment the children
+/// arrive, because the flag is recomputed from the page table on every residency change.
+inline constexpr std::uint32_t KMeshRangeFlagHasUnresidentChildren = 1u << 2;
 static_assert(sizeof(FGPUDrivenMeshRangeGpu) == KMeshRangeBytes,
 	"FGPUDrivenMeshRangeGpu must stay exactly 80 B (uvec4 + vec4 x4)");
 static_assert(offsetof(FGPUDrivenMeshRangeGpu, LocalBounds) == 48,
 	"the LOD spheres must sit at byte 48: a shifted offset makes every cluster project the wrong sphere");
 
-// ── `binding = 12`: one instance (std430, 112 B stride) ─────────────────────────────────────
+// 鈹€鈹€ `binding = 12`: one instance (std430, 112 B stride) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief The GPU mirror of `FGPUDrivenInstanceDesc` (vec4-quantized so a `memcpy` is std430-legal).
 struct FGPUDrivenInstanceGpu
@@ -164,7 +178,14 @@ static_assert(sizeof(FGPUDrivenInstanceGpu) == KInstanceBytes,
 static_assert(std::is_trivially_copyable_v<FGPUDrivenInstanceGpu>,
 	"the instance table is one raw memcpy / UploadBuffer");
 
-// ── Push constants ───────────────────────────────────────────────────────────────────────────
+/// @brief Ring slots (one per frame in flight) every per-slot GPU table is indexed by.
+///
+/// It is a NAMESPACE constant (not a class member) on purpose: the visibility-buffer and streaming tables are
+/// declared before the class reaches its own `KMaxSlots`, and a data-member declaration cannot see a member
+/// declared later.
+inline constexpr std::size_t KGPUDrivenRingSlots = 16;
+
+// 鈹€鈹€ Push constants 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief The cull kernel's per-frame VIEW block, bound as a uniform buffer (binding 0).
 ///
@@ -226,7 +247,84 @@ inline constexpr std::uint32_t KDrawPushBytes = 96;
 static_assert(sizeof(FGPUDrivenDrawPush) == KDrawPushBytes,
 	"FGPUDrivenDrawPush must stay exactly 96 B (mat4 + vec4 x2)");
 
-// ── The stage-hook table ────────────────────────────────────────────────────────────────────
+/// @brief The Visibility-Buffer RESOLVE block (uniform buffer, binding 0 of `GPUDriven.VisResolve`).
+///
+/// Why the material table rides HERE and not in a storage buffer: a Set 0 descriptor set has exactly FOUR
+/// storage-buffer slots (`KStorageBufferBindingBase .. +3`), and the resolve already spends all four on the
+/// instance table, the mesh-range table, the index pool and the combined vertex stream. The material table
+/// is small, closed and per-frame (it is rebuilt whenever a material is registered), so a bounded inline
+/// array costs one 4 KB uniform block and keeps the four SSBO slots for the data that is actually unbounded.
+///
+/// `KVisResolveMaterialCapacity` is therefore a HARD contract: a scene with more live materials than this
+/// falls back to the forward path instead of shading with a truncated table (see `IsVisibilityBufferUsable`).
+inline constexpr std::uint32_t KVisResolveMaterialCapacity = 32;
+
+/// @brief One material record INSIDE the resolve block (identical to `FGPUDrivenMaterialGpu`, 64 B).
+///
+/// It is spelled as its own type because the resolve block is declared before the module's material table
+/// (`FGPUDrivenMaterialGpu` lives with the module), and the two are filled field by field from each other.
+/// The `static_assert` below is what keeps them byte-identical: a `std140` struct is `vec4 x3 + 2 float +
+/// 2 uint` here, exactly like the SSBO record the forward path uploads.
+struct FGPUDrivenVisMaterial
+{
+	FVec4 BaseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+	FVec4 Emissive{ 0.0f, 0.0f, 0.0f, 0.0f };
+	float Roughness = 0.5f;
+	float Metalness = 0.0f;
+	std::uint32_t AlbedoSlot = KInvalidBindlessIndex;
+	std::uint32_t Flags = 0;
+	FVec4 Reserved{};
+};
+
+static_assert(sizeof(FGPUDrivenVisMaterial) == 64u,
+	"an inline resolve material must be exactly 64 B, like the forward path's SSBO record");
+
+struct FGPUDrivenVisResolveView
+{
+	FMat4 ViewProj;
+	FVec4 LightDir{ 0.35f, 0.86f, 0.36f, 0.0f };
+	FVec4 CameraPos{};
+
+	/// @brief `xy` = viewport size in pixels, `zw` = `1 / xy`.
+	FVec4 ScreenSize{};
+
+	/// @brief Reserved tail of the matrix block (keeps the layout 16-byte aligned throughout).
+	FVec4 Reserved{};
+
+	/// @brief The material table: `x` = how many entries of `Materials` are live.
+	FVec4 MaterialParams{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+	/// @brief The inline material records (`std140`-compatible: vec4 x3 + 2 float + 2 uint == 64 B).
+	FGPUDrivenVisMaterial Materials[KVisResolveMaterialCapacity]{};
+};
+
+inline constexpr std::uint32_t KVisResolveViewBytes = 144u + 64u * KVisResolveMaterialCapacity;
+static_assert(sizeof(FGPUDrivenVisResolveView) == KVisResolveViewBytes,
+	"FGPUDrivenVisResolveView must mirror the resolve shader's block byte for byte");
+static_assert(offsetof(FGPUDrivenVisResolveView, MaterialParams) == 128,
+	"the material count sits at byte 128, immediately before the inline records");
+static_assert(offsetof(FGPUDrivenVisResolveView, Materials) == 144,
+	"the inline material records start at byte 144 (16-byte aligned, like std140 demands)");
+
+/// @brief One vertex of the COMBINED stream the visibility resolve reads (`16 B`, one SSBO).
+///
+/// Why a combined stream exists at all: the resolve needs position, normal and UV0 for the SAME vertex, and
+/// a Set 0 layout only has four storage-buffer slots. Interleaving the three into one 16 B record turns
+/// "three buffers" into one, which is what makes the whole resolve fit in its descriptor set -- at exactly
+/// the same 16 B/vertex the three separate streams already cost. It is created LAZILY (the first frame a
+/// view asks for the mode), so a process that never uses it pays zero bytes.
+struct FGPUDrivenVisVertex
+{
+	FGPUDrivenQuantizedPosition Position; ///< 8 B (UNORM16 xyz inside the mesh AABB + pad)
+	FGPUDrivenQuantizedNormal   Normal;   ///< 4 B (octahedral SNORM16)
+	std::uint32_t               UV0 = 0;  ///< 4 B (UNORM16 x2)
+};
+
+inline constexpr std::uint32_t KVisVertexBytes = 16;
+static_assert(sizeof(FGPUDrivenVisVertex) == KVisVertexBytes,
+	"FGPUDrivenVisVertex must stay exactly 16 B (8 + 4 + 4): the resolve shader reads uvec4 strides");
+
+// 鈹€鈹€ The stage-hook table 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief The fixed-slot hook table: one `std::array` per stage, so insertion never has to sort.
 ///
@@ -348,7 +446,7 @@ struct FGPUDrivenScatterPush
 };
 static_assert(sizeof(FGPUDrivenScatterPush) == 16, "the scatter push block is one vec4");
 
-// ── The mega-pool sub-allocator ─────────────────────────────────────────────────────────────
+// 鈹€鈹€ The mega-pool sub-allocator 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief A first-fit free-list allocator over one flat element space (the vertex or the index stream).
 ///
@@ -494,9 +592,12 @@ struct FGPUDrivenViewState
 	/// A game pipeline that cleared the pair in its own `Setup` stage publishes `false`, so the deep
 	/// blue-grey backplate survives the geometry pass instead of being replaced by opaque black.
 	bool        bClearTargets = true;
+
+	/// @brief `true` when this view renders through the two-pass Visibility-Buffer pipeline (P3.5a).
+	bool        bUseVisibilityBuffer = false;
 };
 
-// ── The built-in vertex factory (`IVertexFactory`) ──────────────────────────────────────────
+// 鈹€鈹€ The built-in vertex factory (`IVertexFactory`) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief The pool's built-in vertex-binding policy: `Default` = every live stream, `PositionOnly` = one.
 ///
@@ -534,7 +635,7 @@ public:
 		EVertexFactoryPassType PassType, std::span<EVertexAttributeType> OutAttributes) noexcept;
 };
 
-// ── The module ───────────────────────────────────────────────────────────────────────────────
+// 鈹€鈹€ The module 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 /// @brief One material on the GPU (std430, 64 B).
 ///
@@ -602,6 +703,7 @@ class FGPUDrivenModule final
 	, public Maho::IGPUDrivenMaterialRegistry
 	, public Maho::IGPUDrivenHzbProbe
 	, public Maho::IGPUDrivenVertexFactoryAccess
+	, public Maho::IGPUDrivenVisibilityAccess
 {
 public:
 	FGPUDrivenModule();
@@ -610,11 +712,11 @@ public:
 	FGPUDrivenModule(const FGPUDrivenModule&)            = delete;
 	FGPUDrivenModule& operator=(const FGPUDrivenModule&) = delete;
 
-	// ── IModule ───────────────────────────────────────────────────────────────────────────
+	// 鈹€鈹€ IModule 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	bool Startup(FModuleContext& Context) override;
 	void Shutdown(FModuleContext& Context) override;
 
-	// ── IGPUDrivenService ─────────────────────────────────────────────────────────────────
+	// 鈹€鈹€ IGPUDrivenService 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	bool Initialize(std::uint32_t InMaxInstances = 65536,
 		std::uint32_t InMaxMeshRanges = 4096) override;
 	void Shutdown() override;
@@ -652,7 +754,7 @@ public:
 	bool GetGpuBucketCounts(std::uint32_t ViewIndex,
 		std::uint32_t (&OutCounts)[KGPUDrivenBucketCount]) override;
 
-	// ── IGPUDrivenStageRegistry ───────────────────────────────────────────────────────────
+	// 鈹€鈹€ IGPUDrivenStageRegistry 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	[[nodiscard]] bool IsRegistryReady() const noexcept override;
 	[[nodiscard]] EGPUDrivenHookResult RegisterHook(IGPUDrivenStageHook& Hook) override;
 	[[nodiscard]] EGPUDrivenHookResult UnregisterHook(IGPUDrivenStageHook& Hook) override;
@@ -670,10 +772,25 @@ public:
 	/// @brief Pushes the material table to the GPU (creating / growing the SSBO when needed).
 	bool UploadMaterials();
 
-	// ── IGPUDrivenVertexFactoryAccess (P3.4: the pool AS a standard `FMeshGeometry`) ─────
+	// 鈹€鈹€ IGPUDrivenVertexFactoryAccess (P3.4: the pool AS a standard `FMeshGeometry`) 鈹€鈹€鈹€鈹€鈹€
 	[[nodiscard]] FMeshGeometry GetPoolGeometry() const noexcept override;
 	[[nodiscard]] const IVertexFactory* GetActiveVertexFactory() const noexcept override;
 	void SetVertexFactory(const IVertexFactory* CustomFactory) override;
+
+	// 鈹€鈹€ IGPUDrivenVisibilityAccess (P3.5a: the VisBuffer as a zero-coupling product) 鈹€鈹€鈹€鈹€鈹€
+	[[nodiscard]] FRHITextureHandle GetVisibilityTexture(std::uint32_t ViewIndex = 0) const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetPoolPositionBuffer() const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetPoolNormalBuffer() const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetPoolUV0Buffer() const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetPoolIndexBuffer() const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetMeshRangeBuffer() const noexcept override;
+	[[nodiscard]] FRHIBufferHandle GetInstanceBuffer(std::size_t Slot) const noexcept override;
+
+	// 鈹€鈹€ Virtual-geometry streaming (P3.5b) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+	void SetGeometryPoolBudgetBytes(std::uint64_t MaxBytes) override;
+	FGPUDrivenNanoMeshHandle RegisterStreamingNanoMesh(const FNanoMeshAsset& RootAndMeta,
+		std::string_view VirtualPath) override;
+	[[nodiscard]] FGPUDrivenStreamingStats GetStreamingStats() const noexcept override;
 
 	/// @brief Rebuilds `FGPUDrivenGeometry`-shaped value: every LIVE pool stream + the shared index buffer.
 	///
@@ -743,7 +860,7 @@ public:
 	[[nodiscard]] bool GetBuiltLevel(std::uint32_t Level, FRHITextureHandle& OutTexture,
 		std::uint32_t& OutWidth, std::uint32_t& OutHeight) const noexcept override;
 
-	// ── Called by the draw feature ────────────────────────────────────────────────────────
+	// 鈹€鈹€ Called by the draw feature 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	bool EnsureGpuResources(IRenderService& InRender, IRHI& InRHI);
 	void ReleaseGpuResources(IRHI& InRHI);
 	void SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance& Adv);
@@ -848,14 +965,14 @@ private:
 
 	FGPUDrivenDrawFeature Feature;
 
-	// ── Configuration / lifetime ─────────────────────────────────────────────────────────
+	// 鈹€鈹€ Configuration / lifetime 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	std::uint32_t MaxInstances  = 0;
 	std::uint32_t MaxMeshRanges = 0;
 	std::size_t   SlotCount     = 0;
 	bool          bResourcesReady   = false;
 	bool          bIndirectSupported = false;
 
-	// ── The mega pool (CPU mirror + the shared GPU buffers) ─────────────────────────────
+	// 鈹€鈹€ The mega pool (CPU mirror + the shared GPU buffers) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	//
 	// FIVE SoA streams: the three quantized ones every mesh has (Position / Normal / UV0) and two OPTIONAL
 	// float4 streams (Tangent / Color). The optional pair is allocated and uploaded LAZILY -- only once a
@@ -919,6 +1036,167 @@ private:
 	FRHIBufferHandle UVBuffer{};
 	FRHIBufferHandle IndexBuffer{};
 
+	// 鈹€鈹€ Visibility Buffer (the Nanite terminal form: rasterize TWO integers, shade ONCE) 鈹€鈹€鈹€鈹€
+	/// @brief Per-view `R32G32_UInt` visibility targets (`ColorAttachment | Sampled | Storage`).
+	///
+	/// `LiveVisibilityBufferMask` is what `GetVisibilityTexture` answers from, so a caller can never be handed
+	/// a texture from a view that is not in the mode. Both die with the device in `ReleaseGpuResources`.
+	std::array<FRHITextureHandle, KGPUDrivenMaxViews> VisBufferTextures{};
+
+	/// @brief The extent each view's visibility target was created for (`0` = not created yet).
+	std::array<std::uint32_t, KGPUDrivenMaxViews> VisBufferWidths{};
+	std::array<std::uint32_t, KGPUDrivenMaxViews> VisBufferHeights{};
+
+	/// @brief Pass 1's PSOs: keyed by the attachment formats (the shade contract is fixed per mode).
+	struct FVisBufferPipelineEntry
+	{
+		ERHIFormat       DepthFormat = ERHIFormat::Unknown;
+		FRHIPipelineHandle Pipeline{};
+	};
+	std::vector<FVisBufferPipelineEntry> VisBufferPipelines;
+
+	/// @brief Pass 2's PSOs: keyed by the destination colour format.
+	struct FVisResolvePipelineEntry
+	{
+		ERHIFormat       ColorFormat = ERHIFormat::Unknown;
+		FRHIPipelineHandle Pipeline{};
+	};
+	std::vector<FVisResolvePipelineEntry> VisResolvePipelines;
+
+	/// @brief Per-view, per-slot resolve uniform block (persistently mapped, like the cull view).
+	std::array<std::array<FRHIBufferHandle, KGPUDrivenRingSlots>, KGPUDrivenMaxViews> VisResolveBuffers{};
+
+	/// @brief The COMBINED 16 B vertex stream the resolve reads (position + normal + UV0 in one SSBO).
+	///
+	/// Created lazily the first frame a view asks for the visibility mode, sized to the pool's vertex
+	/// capacity and re-created when the pool grows. A process that never uses the mode pays zero bytes.
+	FRHIBufferHandle VisVertexBuffer{};
+	std::uint32_t    VisVertexCapacity = 0;
+
+	/// @brief The IDENTITY index buffer the visibility pass draws with (`identity[i] == i`).
+	///
+	/// The pass needs `gl_PrimitiveID`, which Vulkan only allows with the `geometryShader` feature enabled
+	/// (SPIR-V 1.3 declares the `Geometry` capability for it). Rather than depend on a device feature the RHI
+	/// does not enable, the pass draws through an identity index buffer and derives the triangle index from
+	/// `gl_VertexIndex` -- `corner = gl_VertexIndex - (VertexBase + FirstIndex)`, exactly the rasterizer's own
+	/// ordering, with no extra capability. The real index pool is then read as an SSBO, which is the same
+	/// software vertex pull a modern visibility pass performs anyway.
+	FRHIBufferHandle IdentityIndexBuffer{};
+	std::uint32_t    IdentityIndexCapacity = 0;
+
+	/// @brief Creates / grows the two streams above and fills them from the pool mirrors.
+	bool EnsureVisibilityStreams();
+
+	std::vector<std::uint32_t> VisBufferVertexSpirv;
+	std::vector<std::uint32_t> VisBufferFragmentSpirv;
+	std::vector<std::uint32_t> VisResolveVertexSpirv;
+	std::vector<std::uint32_t> VisResolveFragmentSpirv;
+
+	/// @brief `true` when this device really executes the two-pass visibility pipeline.
+	[[nodiscard]] bool IsVisibilityBufferSupported() const noexcept;
+
+	/// @brief Creates (or re-creates on an extent change) ONE view's visibility target.
+	bool EnsureVisibilityTargets(std::uint32_t Width, std::uint32_t Height, std::uint32_t ViewIndex);
+
+	/// @brief Compiles/creates Pass 1's PSO for `DepthFormat` (idempotent).
+	bool EnsureVisBufferPipeline(ERHIFormat DepthFormat);
+	[[nodiscard]] FRHIPipelineHandle FindVisBufferPipeline(ERHIFormat DepthFormat) const noexcept;
+
+	/// @brief Compiles/creates Pass 2's PSO for `ColorFormat` (idempotent).
+	bool EnsureVisResolvePipeline(ERHIFormat ColorFormat);
+	[[nodiscard]] FRHIPipelineHandle FindVisResolvePipeline(ERHIFormat ColorFormat) const noexcept;
+
+	/// @brief Records Pass 1: ONE `DrawIndexedIndirectCount` per bucket into the visibility target + depth.
+	FTaskHandle AddVisBufferPass(IRDGBuilder& RDG, FRDGTextureHandle VisTexture, FRDGTextureHandle Depth,
+		FRDGBufferHandle Scene, FRDGBufferHandle MeshRangesGraph, FRDGBufferHandle Commands,
+		FRDGBufferHandle Count, FTaskHandle Dependency, const FGPUDrivenDrawPush& DrawPush,
+		FRHIExtent2D Extent, bool bClear, std::string_view Name, FRHIPipelineHandle Pipeline,
+		const FMeshGeometry& Geometry, const IVertexFactory* Factory);
+
+	/// @brief Records Pass 2: the full-screen triangle that reads the visibility target and writes `Color`.
+	FTaskHandle AddVisResolvePass(IRDGBuilder& RDG, FRDGTextureHandle VisTexture, FRDGTextureHandle Color,
+		FRDGBufferHandle Scene, FTaskHandle Dependency, const FGPUDrivenVisResolveView& ResolveView,
+		FRHIExtent2D Extent, std::size_t Slot, std::uint32_t ViewIndex, bool bClear,
+		std::string_view Name, FRHIPipelineHandle Pipeline);
+
+	// 鈹€鈹€ The virtual-geometry page pool (P3.5b) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+	/// @brief One page's residency record (the GPU ranges are derived from it, never the other way round).
+	struct FStreamingPage
+	{
+		std::uint32_t PageIndex    = 0;
+		std::uint32_t FirstCluster = 0; ///< Offset into the asset's cluster / range run.
+		std::uint32_t ClusterCount = 0;
+		std::uint32_t FirstIndex   = 0; ///< Offset of this page's index run inside the ASSET's index array.
+		std::uint32_t FirstVertex  = 0; ///< Asset-global vertex span of this page.
+		std::uint32_t VertexCount  = 0;
+		std::uint32_t VertexBase   = 0; ///< Pool window (valid only while resident).
+		std::uint32_t IndexBase    = 0;
+		std::uint32_t IndexCount   = 0;
+		std::uint64_t FileOffset   = 0;
+		std::uint64_t ByteSize     = 0;
+		std::uint64_t PoolBytes    = 0; ///< What this page costs the budget while resident.
+		std::uint64_t LastUsedFrame = 0;
+		bool          bResident    = false;
+		bool          bIsRootPage  = false;
+	};
+
+	/// @brief One `RegisterStreamingNanoMesh` asset: the CPU mirror, its plan and its residency.
+	struct FStreamingAsset
+	{
+		FNanoMeshAsset              Meta; ///< positions / normals / UV0 / clusters (the quantization source)
+		std::string                 VirtualPath;
+		FGPUDrivenNanoMeshHandle    Handle{};
+		std::uint32_t               AssetId = 0; ///< The 8-bit id packed into `Flags` for the feedback kernel.
+		FVec3                       MeshMin{};
+		FVec3                       MeshExtent{};
+		std::vector<FStreamingPage> Pages;
+		std::uint64_t               LastUsedFrame = 0;
+		bool                        bLive = false;
+	};
+
+	std::vector<FStreamingAsset> StreamingAssets;
+	std::uint64_t                StreamingPoolBudgetBytes = 64ull * 1024ull * 1024ull;
+	std::uint64_t                StreamingPoolUsedBytes   = 0;
+	FGPUDrivenStreamingStats     StreamingStats{};
+	std::array<FRHIBufferHandle, KGPUDrivenRingSlots> StreamingFeedbackBuffers{};
+	std::uint64_t                StreamingFeedbackCapacityBytes = 0;
+	FRHIComputePipelineHandle    StreamingFeedbackPipeline{};
+	std::vector<std::uint32_t>   StreamingFeedbackSpirv;
+
+	/// @brief How many pages one frame may stream in (the upload budget).
+	std::uint32_t StreamingPagesPerFrame = 4;
+
+	/// @brief `true` once at least one streaming asset is registered (the feedback pass then records).
+	[[nodiscard]] bool HasStreamingWork() const noexcept;
+
+	/// @brief Recomputes `StreamingStats` from the live residency table (never blocks, never touches the GPU).
+	void RefreshStreamingStats() noexcept;
+
+	/// @brief The page index that owns cluster `ClusterIndex` of `Asset` (`0xFFFFFFFFu` when none).
+	[[nodiscard]] static std::uint32_t FindPageOfCluster(const FStreamingAsset& Asset,
+		std::uint32_t ClusterIndex) noexcept;
+
+	/// @brief Compiles the feedback kernel and creates this slot's `GpuToCpu` feedback buffer (idempotent).
+	bool EnsureStreamingResources(std::size_t Slot);
+
+	/// @brief Reads this slot's feedback WITHOUT blocking, streams pages in under the budget, evicts LRU.
+	void PumpStreaming(std::size_t Slot);
+
+	/// @brief Streams ONE page in (allocates its pool window, quantizes it, uploads it, clears its flags).
+	bool StreamPageIn(FStreamingAsset& Asset, FStreamingPage& Page);
+
+	/// @brief Returns ONE page's window and marks its clusters `NotResident`.
+	void EvictPage(FStreamingAsset& Asset, FStreamingPage& Page);
+
+	/// @brief Recomputes `KMeshRangeFlagHasUnresidentChildren` + the residency bits of one asset's ranges.
+	void RefreshStreamingRangeFlags(FStreamingAsset& Asset);
+
+	/// @brief Uploads `Count` range records starting at `FirstRangeId` (a delta, never the whole table).
+	bool UploadStreamingRanges(std::uint32_t FirstRangeId, std::uint32_t Count);
+
+	/// @brief One record of the CPU's `ReadFileRange` page cache (diagnostics: proves only pages were read).
+	std::uint64_t StreamingBytesRead = 0;
+
 	/// @brief The OPTIONAL extension streams (`Float4` each). Created only by `EnableExtensionStreams`.
 	FRHIBufferHandle TangentBuffer{};
 	FRHIBufferHandle ColorBuffer{};
@@ -930,7 +1208,7 @@ private:
 	std::size_t VertexCapacity = 0;
 	std::size_t IndexCapacity  = 0;
 
-	// ── The GPU scene ────────────────────────────────────────────────────────────────────
+	// 鈹€鈹€ The GPU scene 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	static constexpr std::size_t KMaxSlots = 16;
 
 	/// @brief The RESIDENT scene the cull pass reads (`GpuOnly`, `Storage|TransferDst`).
@@ -954,7 +1232,7 @@ private:
 	/// @brief The last few batches, so a slot that was not the most recent one can CATCH UP.
 	///
 	/// The GPU scene is per ring slot, but a delta is produced by the frame that emitted it. A slot used
-	/// again K frames later would otherwise hold a scene from K frames ago — the stale-scene bug this log
+	/// again K frames later would otherwise hold a scene from K frames ago 鈥?the stale-scene bug this log
 	/// exists to prevent. Each entry is one frame's batch plus the global sequence it produced.
 	struct FScatterBatch
 	{
@@ -988,7 +1266,7 @@ private:
 	/// @brief This frame's indirect command list (an RDG transient: reused across frames by descriptor).
 	FRDGBufferHandle FrameCommandBuffer{};
 
-	// ── Pipelines / shader blobs ─────────────────────────────────────────────────────────
+	// 鈹€鈹€ Pipelines / shader blobs 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	FRHIComputePipelineHandle CullPipeline{};
 	FRHIComputePipelineHandle ScatterPipeline{};
 
@@ -1003,7 +1281,7 @@ private:
 	std::vector<std::uint32_t> ScatterSpirv;
 	bool                       bPipelinesReady = false;
 
-	// ── The vertex factory (P3.4) ────────────────────────────────────────────────────────
+	// 鈹€鈹€ The vertex factory (P3.4) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	/// @brief The built-in policy: `Default` binds every live stream, `PositionOnly` binds position only.
 	FGPUDrivenVertexFactory BuiltinVertexFactory;
 

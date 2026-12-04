@@ -20,11 +20,15 @@
 #include <GPUDriven/IGPUDrivenStage.h>
 #include <Log/ILog.h>
 #include <NanoMesh/INanoMesh.h>
+#include <NanoMesh/NanoMeshCodec.h>
 #include <Platform/IPlatform.h>
 #include <PCGMaterial/IPCGMaterial.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <Runtime/EngineRuntime.h>
+#include <VFS/IVFS.h>
+#include <VirtualTexture/IVirtualTexture.h>
+#include <VirtualTexture/VirtualTextureCodec.h>
 
 #include <algorithm>
 #include <array>
@@ -5103,6 +5107,495 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 			}
 		}
 
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		// P3.5a: the VISIBILITY BUFFER — Pass 1 rasterizes TWO integers, Pass 2 shades ONCE
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		//
+		// The claim the whole mode exists for: rasterization never touches a material, a texture or a light,
+		// and every visible pixel is shaded exactly once by a full-screen resolve that reconstructs the
+		// triangle from the pool buffers through buffer-device-address pointers. The observable is the
+		// COLOUR TARGET: it can only contain geometry if Pass 1 really rasterized and Pass 2 really resolved
+		// — and it can only contain BOTH albedo colours if the resolve really sampled the bindless table.
+		{
+			Maho::IGPUDrivenVisibilityAccess* const VisAccess = Maho::GetGPUDrivenVisibilityAccess();
+			Checks.Expect(VisAccess != nullptr,
+				"P3.5a: IGPUDrivenVisibilityAccess resolved anonymously (a zero-coupling VisBuffer product)");
+			const bool bVisCapable = RHI.GetCapabilities().bMultiDrawIndirect
+				&& RHI.GetCapabilities().bBindless;
+			if (!bVisCapable)
+			{
+				// The graceful fallback is a CONTRACT, not a hope: a device without the two capabilities
+				// never creates a visibility target, so `GetVisibilityTexture` must answer an invalid handle
+				// and the view renders through the ordinary forward path.
+				Checks.Expect(VisAccess == nullptr || !VisAccess->GetVisibilityTexture(0u).IsValid(),
+					"P3.5a (fallback): without indirect + bindless the view falls back, and NO visibility "
+					"target exists");
+			}
+
+			if (VisAccess != nullptr && bVisCapable)
+			{
+				const auto MakeSolidAlbedo = [&RHI](const char* Name, bool bRed)
+				{
+					Maho::FRHITextureDesc Desc{};
+					Desc.Width     = 4;
+					Desc.Height    = 4;
+					Desc.MipLevels = 1;
+					Desc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+					Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+					Desc.DebugName = Name;
+					const Maho::FRHITextureHandle Texture = RHI.CreateTexture(Desc);
+					std::vector<std::byte>         Pixels(4u * 4u * 4u, std::byte{ 0 });
+					for (std::size_t Offset = 0; Offset + 4u <= Pixels.size(); Offset += 4u)
+					{
+						Pixels[Offset + (bRed ? 0u : 1u)] = std::byte{ 0xFF };
+						Pixels[Offset + 3u]               = std::byte{ 0xFF };
+					}
+					if (Texture.IsValid())
+					{
+						(void)RHI.UploadTexture(Texture, Pixels);
+					}
+					return Texture;
+				};
+
+				const Maho::FRHITextureHandle VisRedAlbedo   = MakeSolidAlbedo("P3.5a.Red", true);
+				const Maho::FRHITextureHandle VisGreenAlbedo = MakeSolidAlbedo("P3.5a.Green", false);
+				Maho::FGPUDrivenMaterialDesc  VisRedDesc{};
+				VisRedDesc.BaseColor = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+				VisRedDesc.Albedo    = VisRedAlbedo;
+				VisRedDesc.Sampler   = Maho::ERHISamplerType::NearestClamp;
+				Maho::FGPUDrivenMaterialDesc VisGreenDesc{};
+				VisGreenDesc.BaseColor = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+				VisGreenDesc.Albedo    = VisGreenAlbedo;
+				VisGreenDesc.Sampler   = Maho::ERHISamplerType::NearestClamp;
+
+				std::uint32_t VisRed   = 0;
+				std::uint32_t VisGreen = 0;
+				if (Maho::IGPUDrivenMaterialRegistry* Materials = Maho::GetGPUDrivenMaterialRegistry())
+				{
+					VisRed   = Materials->RegisterMaterial(VisRedDesc);
+					VisGreen = Materials->RegisterMaterial(VisGreenDesc);
+				}
+				Checks.Expect(VisRed != Maho::KGPUDrivenInvalidMaterialId
+						&& VisGreen != Maho::KGPUDrivenInvalidMaterialId,
+					"P3.5a: the two bindless albedo materials registered");
+
+				// 48 cubes, in front of the camera, alternating the two materials.
+				std::vector<Maho::FGPUDrivenInstanceDesc> VisScene(48);
+				for (std::size_t Index = 0; Index < VisScene.size(); ++Index)
+				{
+					VisScene[Index].MeshId       = (Index % 2u == 0u) ? MeshA : MeshB;
+					VisScene[Index].BoundsRadius = 0.5f;
+					VisScene[Index].BoundsCenter = Maho::FVec3{
+						(static_cast<float>(Index % 8u) - 3.5f) * 0.45f,
+						(static_cast<float>((Index / 8u) % 3u) - 1.0f) * 0.45f, 0.0f };
+					VisScene[Index].Model      = Maho::FMat4::Translation(VisScene[Index].BoundsCenter);
+					VisScene[Index].Tint       = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+					VisScene[Index].MaterialId = (Index % 2u == 0u) ? VisRed : VisGreen;
+				}
+				Driven->SetInstances(VisScene);
+
+				Maho::FGPUDrivenViewDesc VisView = View;
+				VisView.bUseVisibilityBuffer = true;
+				VisView.bClearTargets        = true;
+				Driven->SetView(VisView);
+				Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+
+				const std::uint64_t VisValidationBefore = RHI.GetValidationErrorCount();
+				const std::uint64_t VisReadbacksBefore  = RHI.GetReadbackCount();
+				std::uint64_t       VisFrame            = 230u;
+				const auto          RunVisFrame         = [&]()
+				{
+					const Maho::FFrameAdvance VisAdv = Tasks.Advance(BaseFrame + VisFrame);
+					++VisFrame;
+					Render.BuildFrame(Tasks, VisAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+					RHI.WaitIdle();
+				};
+				RunVisFrame();
+				RunVisFrame();
+				RunVisFrame();
+
+				Checks.Expect(VisAccess->GetVisibilityTexture(0u).IsValid(),
+					"P3.5a: the view's R32G32_UInt Visibility Buffer exists after a frame");
+				Checks.Expect(VisAccess->GetPoolPositionBuffer().IsValid()
+						&& VisAccess->GetPoolNormalBuffer().IsValid()
+						&& VisAccess->GetPoolUV0Buffer().IsValid()
+						&& VisAccess->GetPoolIndexBuffer().IsValid()
+						&& VisAccess->GetMeshRangeBuffer().IsValid()
+						&& VisAccess->GetInstanceBuffer(0u).IsValid(),
+					"P3.5a: every read-only pool handle a foreign resolve pass needs is exposed");
+				Checks.Expect(RHI.GetValidationErrorCount() == VisValidationBefore,
+					"P3.5a: the two-pass visibility frame recorded ZERO new validation errors");
+				Checks.Expect(RHI.GetReadbackCount() == VisReadbacksBefore,
+					"P3.5a: the two-pass visibility frame performed ZERO blocking readbacks");
+
+				std::uint32_t            VisWidth  = 0;
+				std::uint32_t            VisHeight = 0;
+				std::vector<std::byte>   VisPixels;
+				std::size_t              VisLit   = 0;
+				std::size_t              VisRedPx = 0;
+				std::size_t              VisGrnPx = 0;
+				const Maho::FRHITextureHandle VisColor =
+					Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+				if (VisColor.IsValid()
+					&& RHI.ReadbackTexture(VisColor, VisWidth, VisHeight, VisPixels,
+						Maho::ERHITextureState::ColorAttachment))
+				{
+					for (std::size_t Index = 0; Index + 3u < VisPixels.size(); Index += 4u)
+					{
+						const int R = std::to_integer<int>(VisPixels[Index + 0u]);
+						const int G = std::to_integer<int>(VisPixels[Index + 1u]);
+						const int B = std::to_integer<int>(VisPixels[Index + 2u]);
+						if (R > 10 || G > 10 || B > 10)
+						{
+							++VisLit;
+						}
+						if (R > 40 && R > G * 2 && R > B * 2)
+						{
+							++VisRedPx;
+						}
+						else if (G > 40 && G > R * 2 && G > B * 2)
+						{
+							++VisGrnPx;
+						}
+					}
+				}
+				std::printf("[P3.5a] lit=%zu red=%zu green=%zu (%ux%u)\n", VisLit, VisRedPx, VisGrnPx,
+					VisWidth, VisHeight);
+				Checks.Expect(VisLit > 100u,
+					"P3.5a: the resolve pass really shaded the visible pixels (the visbuffer frame is not "
+					"empty)");
+				Checks.Expect(VisRedPx > 20u && VisGrnPx > 20u,
+					"P3.5a: BOTH bindless albedo colours reached the resolve pixels (the full-screen pass "
+					"sampled the Set 1 table through a nonuniform index)");
+
+				// Restore the forward mode and the shared scene, then release the two probe materials.
+				Maho::FGPUDrivenViewDesc ForwardView = View;
+				ForwardView.bUseVisibilityBuffer = false;
+				Driven->SetView(ForwardView);
+				Driven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+				if (Maho::IGPUDrivenMaterialRegistry* Materials = Maho::GetGPUDrivenMaterialRegistry())
+				{
+					Materials->UnregisterMaterial(VisRed);
+					Materials->UnregisterMaterial(VisGreen);
+				}
+				if (VisRedAlbedo.IsValid())
+				{
+					RHI.DestroyTexture(VisRedAlbedo);
+				}
+				if (VisGreenAlbedo.IsValid())
+				{
+					RHI.DestroyTexture(VisGreenAlbedo);
+				}
+			}
+		}
+
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		// P3.5b: the VIRTUAL-GEOMETRY PAGE POOL — Root Page resident, GPU feedback, LRU streaming
+		// ══════════════════════════════════════════════════════════════════════════════════════
+		//
+		// Two PAGED `.masset` assets are written through a VFS memory mount, the budget is squeezed to the
+		// two Root Pages plus a couple of streaming pages, and the camera is moved close enough that the
+		// cluster cut asks for the fine pages. From then on the STREAMING is entirely GPU-driven: the
+		// feedback kernel appends the missing pages, the CPU reads them with a zero-blocking mapped read,
+		// `VFS::ReadFileRange` fetches exactly one page's bytes, and the budget forces a real LRU eviction.
+		{
+			Maho::INanoMeshService* const      NanoMesh = Maho::GetNanoMesh();
+			Maho::IVirtualFileSystem* const    Vfs      = Maho::GetVFS();
+			Maho::IGPUDrivenService* const     StreamDriven = Driven;
+			Checks.Expect(NanoMesh != nullptr && Vfs != nullptr,
+				"P3.5b: NanoMesh + VFS resolved anonymously (neither is a link dependency of GPUDriven)");
+
+			if (NanoMesh != nullptr && Vfs != nullptr && RHI.GetCapabilities().bMultiDrawIndirect)
+			{
+				const Maho::FVFSMountHandle StreamMount = Vfs->MountMemory("/GPUDrivenStream", 0);
+				Checks.Expect(StreamMount.IsValid(), "P3.5b: the in-memory page mount was created");
+
+				// ── Two deterministic wavy surfaces, each far more geometry than one page ─────────
+				const auto BuildPagedSurface = [&](std::uint32_t Side, float Amplitude,
+												   Maho::FNanoMeshAsset& OutAsset)
+				{
+					std::vector<Maho::FVec3>   Positions;
+					std::vector<Maho::FVec3>   Normals;
+					std::vector<Maho::FVec2>   UVs;
+					std::vector<std::uint32_t> Indices;
+					const std::uint32_t        VertexSide = Side + 1u;
+					for (std::uint32_t Row = 0; Row < VertexSide; ++Row)
+					{
+						for (std::uint32_t Column = 0; Column < VertexSide; ++Column)
+						{
+							const float U = static_cast<float>(Column) / static_cast<float>(Side);
+							const float V = static_cast<float>(Row) / static_cast<float>(Side);
+							Positions.push_back(Maho::FVec3{ (U * 2.0f - 1.0f) * 2.0f,
+								(V * 2.0f - 1.0f) * 2.0f,
+								Amplitude * std::sin(3.14159265f * U) * std::cos(3.14159265f * V) });
+							UVs.push_back(Maho::FVec2{ U, V });
+						}
+					}
+					for (std::uint32_t Row = 0; Row < Side; ++Row)
+					{
+						for (std::uint32_t Column = 0; Column < Side; ++Column)
+						{
+							const std::uint32_t TopLeft     = Row * VertexSide + Column;
+							const std::uint32_t TopRight    = TopLeft + 1u;
+							const std::uint32_t BottomLeft  = TopLeft + VertexSide;
+							const std::uint32_t BottomRight = BottomLeft + 1u;
+							Indices.insert(Indices.end(), { TopLeft, BottomLeft, TopRight, TopRight,
+								BottomLeft, BottomRight });
+						}
+					}
+					Normals.assign(Positions.size(), Maho::FVec3{ 0.0f, 0.0f, 0.0f });
+					for (std::size_t Corner = 0; Corner + 2u < Indices.size(); Corner += 3u)
+					{
+						const Maho::FVec3 Face = (Positions[Indices[Corner + 1u]]
+													 - Positions[Indices[Corner + 0u]])
+							.Cross(Positions[Indices[Corner + 2u]] - Positions[Indices[Corner + 0u]]);
+						for (std::uint32_t K = 0; K < 3u; ++K)
+						{
+							Normals[Indices[Corner + K]] = Normals[Indices[Corner + K]] + Face;
+						}
+					}
+					for (Maho::FVec3& Normal : Normals)
+					{
+						const Maho::FVec3 Unit = Normal.Normalized();
+						Normal = (Unit.LengthSq() > 0.0f) ? Unit : Maho::FVec3{ 0.0f, 0.0f, 1.0f };
+					}
+
+					Maho::FNanoMeshBuildInput Input{};
+					Input.Positions = Positions;
+					Input.Normals   = Normals;
+					Input.UV0       = UVs;
+					Input.Indices   = Indices;
+					Input.DebugName = "P3.5b.Surface";
+					Maho::FNanoMeshBuildOptions Options{};
+					Options.MaxClusterTriangles = 64;
+					Options.MaxClusterVertices  = 128;
+					Options.MaxLodLevels        = 5;
+					Options.TargetReduction     = 0.5f;
+					Options.MaxClustersPerPage  = 4;
+					return NanoMesh->BuildClusterHierarchy(Input, Options, OutAsset);
+				};
+
+				Maho::FNanoMeshAsset SurfaceA;
+				Maho::FNanoMeshAsset SurfaceB;
+				const bool bBuiltA = BuildPagedSurface(24u, 0.30f, SurfaceA);
+				const bool bBuiltB = BuildPagedSurface(20u, 0.22f, SurfaceB);
+				Checks.Expect(bBuiltA && bBuiltB && SurfaceA.Pages.size() > 1u
+						&& SurfaceB.Pages.size() > 1u,
+					"P3.5b: two MULTI-PAGE assets were cooked (a Root Page plus streaming pages)");
+
+				// ── Publish each asset through VFS and put the FILE offsets into its page table ───
+				const auto PublishPagedAsset = [&](Maho::FNanoMeshAsset& Asset, std::string_view Path)
+				{
+					std::vector<std::byte> Payload;
+					if (!Maho::TAssetCodec<Maho::FNanoMeshAsset>::EncodePayload(Asset, Payload))
+					{
+						return false;
+					}
+					std::vector<Maho::FNanoMeshPageDesc> Pages;
+					if (!Maho::TAssetCodec<Maho::FNanoMeshAsset>::DecodePageDirectory(Payload, Pages))
+					{
+						return false;
+					}
+					Asset.Pages = Pages;
+					return Vfs->WriteFile(Path,
+						std::span<const std::byte>(Payload.data(), Payload.size()));
+				};
+				const bool bPublishedA = PublishPagedAsset(SurfaceA, "/GPUDrivenStream/SurfaceA.masset");
+				const bool bPublishedB = PublishPagedAsset(SurfaceB, "/GPUDrivenStream/SurfaceB.masset");
+				Checks.Expect(bPublishedA && bPublishedB,
+					"P3.5b: both paged assets were written through VFS (a real `.masset` byte image per "
+					"asset)");
+				if (!bPublishedA || !bPublishedB)
+				{
+					Vfs->Unmount(StreamMount);
+					return;
+				}
+
+				// ── The squeezed budget: the two Root Pages plus ONE streaming page each ──────────
+				const auto PageBytes = [](const Maho::FNanoMeshPageDesc& Page)
+				{
+					return static_cast<std::uint64_t>(Page.VertexCount) * 16u
+						+ static_cast<std::uint64_t>(Page.IndexCount) * 4u;
+				};
+				std::uint64_t RootBytes   = 0;
+				std::uint64_t MaxPageSize = 0;
+				for (const Maho::FNanoMeshAsset* Asset : { &SurfaceA, &SurfaceB })
+				{
+					for (const Maho::FNanoMeshPageDesc& Page : Asset->Pages)
+					{
+						MaxPageSize = (std::max)(MaxPageSize, PageBytes(Page));
+						if (Page.bIsRootPage != 0u)
+						{
+							RootBytes += PageBytes(Page);
+						}
+					}
+				}
+				StreamDriven->SetGeometryPoolBudgetBytes(RootBytes + MaxPageSize * 2u);
+				Checks.Expect(StreamDriven->GetStreamingStats().PoolBudgetBytes
+						== RootBytes + MaxPageSize * 2u,
+					"P3.5b: the page pool budget was published (root pages + two streaming pages)");
+
+				const std::size_t PoolVerticesBeforeStream = StreamDriven->GetPoolVertexCount();
+				const Maho::FGPUDrivenNanoMeshHandle HandleA = StreamDriven->RegisterStreamingNanoMesh(
+					SurfaceA, "/GPUDrivenStream/SurfaceA.masset");
+				const Maho::FGPUDrivenNanoMeshHandle HandleB = StreamDriven->RegisterStreamingNanoMesh(
+					SurfaceB, "/GPUDrivenStream/SurfaceB.masset");
+				Checks.Expect(HandleA.IsValid() && HandleB.IsValid(),
+					"P3.5b: both streaming NanoMeshes registered");
+				Maho::FGPUDrivenStreamingStats StreamStats = StreamDriven->GetStreamingStats();
+				const std::uint32_t TotalPagesA = static_cast<std::uint32_t>(SurfaceA.Pages.size());
+				const std::uint32_t TotalPagesB = static_cast<std::uint32_t>(SurfaceB.Pages.size());
+				Checks.Expect(StreamStats.TotalPages == TotalPagesA + TotalPagesB,
+					"P3.5b: the page table of both assets is registered");
+				Checks.Expect(StreamStats.ResidentPages == 2u,
+					"P3.5b: ONLY the two Root Pages are resident after registration");
+				Checks.Expect(StreamStats.StreamedInPages == 2u,
+					"P3.5b: the Root Pages were streamed in at registration (no lazy hole)");
+
+				// ── Publish the object: one instance per cluster, close enough to want the fine cut ──
+				Maho::FGPUDrivenInstanceDesc StreamTemplate{};
+				StreamTemplate.Model      = Maho::FMat4::Identity();
+				StreamTemplate.Tint       = Maho::FVec4{ 0.95f, 0.95f, 0.95f, 1.0f };
+				StreamTemplate.MaterialId = 0;
+				std::vector<Maho::FGPUDrivenInstanceDesc> StreamInstances;
+				StreamDriven->AppendNanoMeshInstances(HandleA, StreamTemplate, StreamInstances);
+				StreamDriven->AppendNanoMeshInstances(HandleB, StreamTemplate, StreamInstances);
+				Checks.Expect(StreamInstances.size()
+						== SurfaceA.Clusters.size() + SurfaceB.Clusters.size(),
+					"P3.5b: ONE instance per cluster was published, NotResident clusters included (that is "
+					"what the feedback kernel walks)");
+				StreamDriven->SetInstances(StreamInstances);
+				StreamDriven->SetLodErrorThreshold(0.02f);
+
+				const auto MakeStreamView = [](bool bNear)
+				{
+					Maho::FGPUDrivenViewDesc Desc{};
+					const Maho::FMat4 Projection = Maho::FMat4::Perspective(1.0471976f, 1.0f, 0.1f, 200.0f);
+					const Maho::FMat4 ViewMatrix = Maho::FMat4::LookAt(
+						Maho::FVec3{ 0.0f, 0.0f, bNear ? 2.5f : 40.0f },
+						Maho::FVec3{ 0.0f, 0.0f, 0.0f }, Maho::FVec3{ 0.0f, 1.0f, 0.0f });
+					Desc.ViewProj  = Projection * ViewMatrix;
+					Desc.CameraPos = Maho::FVec3{ 0.0f, 0.0f, bNear ? 2.5f : 40.0f };
+					ExtractFrustumPlanes(Desc.ViewProj, Desc.FrustumPlanes);
+					return Desc;
+				};
+
+				StreamDriven->SetView(MakeStreamView(true));
+				StreamDriven->SetRenderTargets("GPUDrivenTestColor", "GPUDrivenTestDepth");
+
+				const std::uint64_t StreamReadbacksBefore = RHI.GetReadbackCount();
+				const std::uint64_t StreamValidation     = RHI.GetValidationErrorCount();
+				std::uint64_t       StreamFrame          = 240u;
+				const auto          RunStreamFrame       = [&]()
+				{
+					const Maho::FFrameAdvance StreamAdv = Tasks.Advance(BaseFrame + StreamFrame);
+					++StreamFrame;
+					Render.BuildFrame(Tasks, StreamAdv);
+					Tasks.Wait(Render.GetLastSubmitTaskHandle());
+					RHI.WaitIdle();
+				};
+
+				// ── NEAR: the GPU asks for the fine pages, the pool streams them in ──────────────
+				for (int NearFrame = 0; NearFrame < 6; ++NearFrame)
+				{
+					RunStreamFrame();
+				}
+				// The G1 window closes HERE: the pixel readback below is the TEST's own blocking read, and it
+				// is not part of "did the streaming pipeline block". Measuring across it would blame the
+				// engine for an assertion.
+				const std::uint64_t StreamReadbacksAfterFrames = RHI.GetReadbackCount();
+				Checks.Expect(StreamReadbacksAfterFrames == StreamReadbacksBefore,
+					"P3.5b (G1): the six GPU-feedback-driven streaming frames performed ZERO blocking device "
+					"readbacks (the feedback buffer is persistently mapped)");
+				StreamStats = StreamDriven->GetStreamingStats();
+				std::printf("[P3.5b] near: resident=%u/%u streamedIn=%llu evicted=%llu requests=%llu used=%llu/%llu\n",
+					StreamStats.ResidentPages, StreamStats.TotalPages,
+					static_cast<unsigned long long>(StreamStats.StreamedInPages),
+					static_cast<unsigned long long>(StreamStats.EvictedPages),
+					static_cast<unsigned long long>(StreamStats.FeedbackRequestsTotal),
+					static_cast<unsigned long long>(StreamStats.PoolUsedBytes),
+					static_cast<unsigned long long>(StreamStats.PoolBudgetBytes));
+				Checks.Expect(StreamStats.FeedbackRequestsTotal > 0u,
+					"P3.5b: the GPU feedback kernel requested the missing pages (the request count is real)");
+				Checks.Expect(StreamStats.StreamedInPages > 2u,
+					"P3.5b: GPU feedback DROVE real page stream-ins (more than the two Root Pages)");
+				Checks.Expect(StreamStats.PoolUsedBytes <= StreamStats.PoolBudgetBytes,
+					"P3.5b: the physical page pool never exceeds its budget");
+				Checks.Expect(StreamStats.ResidentPages > 2u,
+					"P3.5b: streaming pages really became resident");
+
+				// The coarse Root Page is the hole-free fallback, so a close camera still sees geometry.
+				std::size_t            StreamLit = 0;
+				std::uint32_t          StreamW   = 0;
+				std::uint32_t          StreamH   = 0;
+				std::vector<std::byte> StreamPixels;
+				const Maho::FRHITextureHandle StreamTarget =
+					Render.GetRenderTargetTexture("GPUDrivenTestColor", 0);
+				if (StreamTarget.IsValid()
+					&& RHI.ReadbackTexture(StreamTarget, StreamW, StreamH, StreamPixels,
+						Maho::ERHITextureState::ColorAttachment))
+				{
+					for (std::size_t Index = 0; Index + 3u < StreamPixels.size(); Index += 4u)
+					{
+						if (std::to_integer<int>(StreamPixels[Index + 0u]) > 10
+							|| std::to_integer<int>(StreamPixels[Index + 1u]) > 10
+							|| std::to_integer<int>(StreamPixels[Index + 2u]) > 10)
+						{
+							++StreamLit;
+						}
+					}
+				}
+				Checks.Expect(StreamLit > 100u,
+					"P3.5b: the streamed set really rasterized (no hole while pages were still arriving)");
+
+				// ── FAR then NEAR again: the squeezed budget forces a real LRU eviction ─────────
+				const std::uint64_t EvictReadbacksBefore = RHI.GetReadbackCount();
+				StreamDriven->SetView(MakeStreamView(false));
+				for (int FarFrame = 0; FarFrame < 3; ++FarFrame)
+				{
+					RunStreamFrame();
+				}
+				StreamDriven->SetLodErrorThreshold(0.005f);
+				StreamDriven->SetView(MakeStreamView(true));
+				for (int EvictFrame = 0; EvictFrame < 6; ++EvictFrame)
+				{
+					RunStreamFrame();
+				}
+				StreamStats = StreamDriven->GetStreamingStats();
+				std::printf("[P3.5b] evict: resident=%u/%u streamedIn=%llu evicted=%llu requests=%llu used=%llu/%llu\n",
+					StreamStats.ResidentPages, StreamStats.TotalPages,
+					static_cast<unsigned long long>(StreamStats.StreamedInPages),
+					static_cast<unsigned long long>(StreamStats.EvictedPages),
+					static_cast<unsigned long long>(StreamStats.FeedbackRequestsTotal),
+					static_cast<unsigned long long>(StreamStats.PoolUsedBytes),
+					static_cast<unsigned long long>(StreamStats.PoolBudgetBytes));
+				Checks.Expect(StreamStats.EvictedPages > 0u,
+					"P3.5b: the budget squeezed real LRU evictions (a page really left the pool)");
+				Checks.Expect(StreamStats.PoolUsedBytes <= StreamStats.PoolBudgetBytes,
+					"P3.5b: the pool stayed inside its budget through the eviction cycle");
+				Checks.Expect(RHI.GetReadbackCount() == EvictReadbacksBefore,
+					"P3.5b (G1): the EVICTION cycle performed ZERO blocking device readbacks too (the feedback "
+					"buffer is persistently mapped)");
+				Checks.Expect(RHI.GetValidationErrorCount() == StreamValidation,
+					"P3.5b: the streaming frames recorded ZERO new validation errors");
+
+				// ── Release everything: every page window goes back (zero leak) ─────────────────
+				Checks.Expect(StreamDriven->UnregisterNanoMesh(HandleA)
+						&& StreamDriven->UnregisterNanoMesh(HandleB),
+					"P3.5b: both streaming assets released their pages and ranges");
+				Checks.Expect(StreamDriven->GetStreamingStats().ResidentPages == 0u,
+					"P3.5b: no page is resident after the release");
+				Checks.Expect(StreamDriven->GetPoolVertexCount() == PoolVerticesBeforeStream,
+					"P3.5b: the pool footprint is EXACTLY where it started (zero leak)");
+				StreamDriven->SetLodErrorThreshold(0.005f);
+
+				Vfs->DeleteFile("/GPUDrivenStream/SurfaceA.masset");
+				Vfs->DeleteFile("/GPUDrivenStream/SurfaceB.masset");
+				Vfs->Unmount(StreamMount);
+			}
+		}
+
 		(void)Render.DestroyRenderTarget("GPUDrivenTestColor");
 		(void)Render.DestroyRenderTarget("GPUDrivenTestDepth");
 	}
@@ -5111,6 +5604,772 @@ void RunGPUDrivenPoolTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::F
 	Checks.Expect(Driven->GetMeshRangeCount() == 0u, "S2a: ClearMeshes drops every range");
 	Driven->Shutdown();
 	Checks.Expect(!Driven->IsInitialized(), "S2a: Shutdown releases the pool and the instance buffers");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// P3.6a / P3.6b: the INDEPENDENT `VirtualTexture` plugin — SVT disk streaming + RVT runtime bake
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+//
+// What has to be true on a real device, on BOTH tiers:
+//   - a 2048x2048 `.mvtex` (16x16 pages, 5 mips, 341 pages) streams into a 4x4 = 16-tile pool through
+//     `VFS::ReadFileRange` + `CopyBufferToTexture`, i.e. with 400x more virtual pages than physical ones;
+//   - frame ONE is never black: the root page (the coarsest mip, permanently resident) is already there,
+//     and the sampled pixels are ITS colour, not the clear colour;
+//   - the GPU feedback ring — not the CPU — is what asks for the fine page, and two frames later the
+//     sampled pixel is EXACTLY the fine page's colour;
+//   - sweeping more pages than the pool can hold forces real LRU evictions while the fallback keeps the
+//     image hole-free;
+//   - an RVT page is produced by a compute bake callback, re-produced on `MarkRegionDirty`, and the
+//     sampled pixel follows the new colour;
+//   - the whole streaming window performs ZERO blocking uploads and ZERO blocking readbacks.
+
+/// @brief The probe kernel's push block (must match `KVTProbePush` in the GLSL byte for byte).
+struct FVTProbePush
+{
+	std::uint32_t Width           = 0;
+	std::uint32_t Height          = 0;
+	std::uint32_t VtId            = 0;
+	std::uint32_t MipLevel        = 0;
+	std::uint32_t PageX           = 0;
+	std::uint32_t PageY           = 0;
+	std::uint32_t RequestCapacity = 0;
+	std::uint32_t Reserved        = 0;
+};
+static_assert(sizeof(FVTProbePush) == 32, "the probe push block must stay 32 B (8 uints)");
+
+/// @brief Builds the probe kernel: the plugin's standard snippet + a one-page sampling dispatch.
+[[nodiscard]] std::string MakeVirtualTextureProbeGlsl()
+{
+	std::string Source = R"GLSL(#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// The three resources the standard snippet reads / writes, at the engine's fixed Set 0 slots.
+layout(set = 0, binding = 4)  uniform usampler2D uPageTable;
+layout(set = 0, binding = 5)  uniform sampler2D  uPhysicalAtlas;
+layout(set = 0, binding = 16, rgba8) uniform image2D uOutColor;
+
+layout(push_constant) uniform VTProbePush
+{
+	uint uWidth;
+	uint uHeight;
+	uint uVtId;
+	uint uMip;
+	uint uPageX;
+	uint uPageY;
+	uint uCapacity;
+	uint uReserved;
+} uPush;
+
+)GLSL";
+	// The plugin's own GLSL: page-table fetch + decode + 4 px border mapping + feedback atomic.
+	Source += Maho::KVirtualTextureSampleGlsl;
+	Source += R"GLSL(
+
+void main()
+{
+	const ivec2 Pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (Pixel.x >= int(uPush.uWidth) || Pixel.y >= int(uPush.uHeight))
+	{
+		return;
+	}
+
+	// Sample the MIDDLE of one requested page, at the requested mip, so the UV a material would build
+	// from its own virtual coordinates is reproduced exactly.
+	const ivec2 TableSize0  = textureSize(uPageTable, 0);
+	const vec2  VirtualSize = vec2(TableSize0) * float(KVTPageSizeGLSL);
+	const vec2  MipTexels   = VirtualSize / exp2(float(uPush.uMip));
+	const vec2  Local = (vec2(Pixel) + vec2(0.5))
+		/ vec2(float(uPush.uWidth), float(uPush.uHeight)) * float(KVTPageSizeGLSL);
+	const vec2  Texel = vec2(float(uPush.uPageX), float(uPush.uPageY)) * float(KVTPageSizeGLSL) + Local;
+	const vec2  UV    = Texel / MipTexels;
+
+	imageStore(uOutColor, Pixel, VTSampleVirtualTexture(UV, uPush.uMip, uPush.uVtId, uPush.uCapacity));
+}
+)GLSL";
+	return Source;
+}
+
+/// @brief The RVT bake callback: a compute dispatch that paints one `136 x 136` tile.
+///
+/// A real terrain / splat baker would evaluate its material graph here; the shape of the call is
+/// identical, which is the whole point of `IVirtualTextureBakeProvider`.
+class FDemoBakeProvider final : public Maho::IVirtualTextureBakeProvider
+{
+public:
+	Maho::FRHIComputePipelineHandle Pipeline{};
+	Maho::FVec4                     BaseColor{ 0.2f, 0.8f, 0.4f, 1.0f };
+	std::uint32_t                   BakeCount = 0;
+
+	void OnBakeVirtualPage(Maho::IRHICommandList& List, Maho::FRHITextureHandle PhysicalAtlas,
+		const Maho::FRHIOffset3D& DstOffset, std::uint32_t TileSizeWithBorder, std::uint32_t PageX,
+		std::uint32_t PageY, std::uint32_t MipLevel) override
+	{
+		if (!Pipeline.IsValid() || !PhysicalAtlas.IsValid() || TileSizeWithBorder == 0u)
+		{
+			return;
+		}
+		// std430 layout: `vec4` first (offset 0), then the ivec2 (16) and four ints (24..39).
+		struct FPush
+		{
+			float         R = 0.0f;
+			float         G = 0.0f;
+			float         B = 0.0f;
+			float         A = 1.0f;
+			std::int32_t  DstX = 0;
+			std::int32_t  DstY = 0;
+			std::int32_t  TileSize = 0;
+			std::int32_t  MipLevel = 0;
+			std::int32_t  PageX = 0;
+			std::int32_t  PageY = 0;
+		};
+		FPush Params{};
+		Params.R        = BaseColor.X;
+		Params.G        = BaseColor.Y;
+		Params.B        = BaseColor.Z;
+		Params.A        = BaseColor.W;
+		Params.DstX     = DstOffset.X;
+		Params.DstY     = DstOffset.Y;
+		Params.TileSize = static_cast<std::int32_t>(TileSizeWithBorder);
+		Params.MipLevel = static_cast<std::int32_t>(MipLevel);
+		Params.PageX    = static_cast<std::int32_t>(PageX);
+		Params.PageY    = static_cast<std::int32_t>(PageY);
+
+		const std::uint32_t Groups = (TileSizeWithBorder + 7u) / 8u;
+		List.BindComputePipeline(Pipeline);
+		List.BindStorageTexture(0, PhysicalAtlas);
+		List.PushComputeConstants(Pipeline, 0u, static_cast<std::uint32_t>(sizeof(Params)), &Params);
+		List.Dispatch(Groups, Groups, 1u);
+		++BakeCount;
+	}
+};
+
+/// @brief The probe CONSUMER: a `Scene3D` pass that samples the virtual texture like any other material.
+///
+/// This lives in the DEMO, not in the plugin: the plugin knows nothing about who samples it, which is
+/// exactly what "independent module" means. The feature imports the plugin's atlas / page table /
+/// feedback ring by handle and dispatches one compute pass.
+class FVirtualTextureProbeFeature final : public Maho::IRenderFeature
+{
+public:
+	[[nodiscard]] std::string_view GetName() const noexcept override
+	{
+		return "Demo.VirtualTextureProbe";
+	}
+	[[nodiscard]] Maho::ERenderFeatureStage GetStage() const noexcept override
+	{
+		return Maho::ERenderFeatureStage::Scene3D;
+	}
+
+	bool InitializeResources(Maho::IRenderService& Render, Maho::IRHI& RHI) override
+	{
+		(void)Render;
+		(void)RHI;
+		return true;
+	}
+	void ReleaseResources(Maho::IRHI& RHI) override { (void)RHI; }
+
+	void SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv) override
+	{
+		if (!bEnabled || !Pipeline.IsValid() || !ColorTarget.IsValid() || !PageTable.IsValid()
+			|| !Atlas.IsValid())
+		{
+			return;
+		}
+		const Maho::FRHIBufferHandle Feedback = Service->GetFeedbackBuffer(Adv.Slot);
+		if (!Feedback.IsValid())
+		{
+			return;
+		}
+
+		Maho::FRHITextureDesc ColorDesc{};
+		ColorDesc.Width  = Extent.Width;
+		ColorDesc.Height = Extent.Height;
+		ColorDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		ColorDesc.Usage  = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::TransferSrc;
+
+		Maho::FRHITextureDesc TableDesc{};
+		TableDesc.Width     = PageTableExtent.Width;
+		TableDesc.Height    = PageTableExtent.Height;
+		TableDesc.MipLevels = PageTableMips;
+		TableDesc.Format    = Maho::ERHIFormat::R32_UInt;
+		TableDesc.Usage     = Maho::ERHITextureUsage::Sampled;
+
+		Maho::FRHITextureDesc AtlasDesc{};
+		AtlasDesc.Width  = AtlasExtent.Width;
+		AtlasDesc.Height = AtlasExtent.Height;
+		AtlasDesc.Format = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		AtlasDesc.Usage  = Maho::ERHITextureUsage::Sampled;
+
+		Maho::FRHIBufferDesc FeedbackDesc{};
+		FeedbackDesc.SizeBytes = (Maho::KVTMaxFeedbackRequests + 1u) * sizeof(std::uint32_t);
+		FeedbackDesc.Usage     = Maho::ERHIBufferUsage::Storage;
+
+		const Maho::FRDGTextureHandle ColorGraph = RDG.ImportExternalTexture("Demo.VTProbeColor",
+			ColorTarget, ColorDesc,
+			bColorInitialized ? Maho::ERHITextureState::StorageWrite
+							  : Maho::ERHITextureState::Undefined);
+		const Maho::FRDGTextureHandle TableGraph = RDG.ImportExternalTexture("Demo.VTPageTable",
+			PageTable, TableDesc, Maho::ERHITextureState::ShaderRead);
+		const Maho::FRDGTextureHandle AtlasGraph = RDG.ImportExternalTexture("Demo.VTAtlas",
+			Atlas, AtlasDesc, Maho::ERHITextureState::ShaderRead);
+		const Maho::FRDGBufferHandle FeedbackGraph = RDG.ImportExternalBuffer("Demo.VTFeedback",
+			Feedback, FeedbackDesc, Maho::ERHIBufferState::StorageReadWrite);
+		if (!ColorGraph.IsValid() || !TableGraph.IsValid() || !AtlasGraph.IsValid()
+			|| !FeedbackGraph.IsValid())
+		{
+			return;
+		}
+
+		const FVTProbePush Probe = Push;
+		const std::uint32_t GroupsX = (Extent.Width + 7u) / 8u;
+		const std::uint32_t GroupsY = (Extent.Height + 7u) / 8u;
+		const Maho::FRHIComputePipelineHandle PipelineHandle = Pipeline;
+		(void)RDG.AddPass("Demo.VirtualTextureProbe",
+			[ColorGraph, TableGraph, AtlasGraph, FeedbackGraph, Probe, GroupsX, GroupsY,
+				PipelineHandle](Maho::IRDGPassBuilder& Pass) -> Maho::FRDGExecuteFn
+			{
+				Pass.ReadTexture(TableGraph, Maho::ERHITextureState::ShaderRead);
+				Pass.ReadTexture(AtlasGraph, Maho::ERHITextureState::ShaderRead);
+				Pass.WriteTexture(ColorGraph, Maho::ERHITextureState::StorageWrite);
+				Pass.WriteBuffer(FeedbackGraph, Maho::ERHIBufferState::StorageReadWrite);
+
+				return [ColorGraph, TableGraph, AtlasGraph, FeedbackGraph, Probe, GroupsX, GroupsY,
+						   PipelineHandle](const Maho::FRDGPassContext& Context)
+				{
+					const Maho::FRHITextureHandle Table = Context.GetRHITexture(TableGraph);
+					const Maho::FRHITextureHandle AtlasTexture = Context.GetRHITexture(AtlasGraph);
+					const Maho::FRHITextureHandle Color = Context.GetRHITexture(ColorGraph);
+					const Maho::FRHIBufferHandle FeedbackBuffer = Context.GetRHIBuffer(FeedbackGraph);
+					if (!Table.IsValid() || !AtlasTexture.IsValid() || !Color.IsValid()
+						|| !FeedbackBuffer.IsValid())
+					{
+						return;
+					}
+					Maho::IRHICommandList& List = Context.CommandList;
+					List.BindComputePipeline(PipelineHandle);
+					List.BindSampledTexture(0, Table, Maho::ERHISamplerType::NearestClamp);
+					List.BindSampledTexture(1, AtlasTexture, Maho::ERHISamplerType::LinearClamp);
+					List.BindStorageBuffer(0, FeedbackBuffer);
+					List.BindStorageTexture(0, Color);
+					List.PushComputeConstants(PipelineHandle, 0u,
+						static_cast<std::uint32_t>(sizeof(Probe)), &Probe);
+					List.Dispatch(GroupsX, GroupsY, 1u);
+				};
+			});
+		bColorInitialized = true;
+	}
+
+	Maho::IVirtualTextureService*   Service = nullptr;
+	Maho::FRHITextureHandle         PageTable{};
+	Maho::FRHITextureHandle         Atlas{};
+	Maho::FRHITextureHandle         ColorTarget{};
+	Maho::FRHIComputePipelineHandle Pipeline{};
+	Maho::FRHIExtent2D              Extent{ 64, 64 };
+	Maho::FRHIExtent2D              PageTableExtent{};
+	Maho::FRHIExtent2D              AtlasExtent{};
+	std::uint32_t                   PageTableMips = 1;
+	FVTProbePush                    Push{};
+	bool                            bEnabled = false;
+	bool                            bColorInitialized = false;
+};
+
+/// @brief What one probe readback shows.
+struct FVTProbeSample
+{
+	bool          bRead  = false;
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+	std::size_t   Pixels = 0;
+	std::size_t   Match  = 0;
+	std::uint8_t  FirstR = 0;
+	std::uint8_t  FirstG = 0;
+	std::uint8_t  FirstB = 0;
+};
+
+void RunVirtualTextureTest(Maho::IRHI& RHI, Maho::IRenderService& Render, Maho::FTaskSystem& Tasks,
+	FCheckTracker& Checks)
+{
+	namespace VT = Maho::VirtualTextureCodec;
+
+	// ── 1) The services, resolved anonymously ────────────────────────────────────────────────────
+	Maho::IVirtualTextureService* VTService = Maho::GetVirtualTexture();
+	Checks.Expect(VTService != nullptr,
+		"P3.6a: IVirtualTextureService resolved anonymously (VirtualTexture.dll)");
+	Maho::IVirtualFileSystem* const Vfs = Maho::GetVFS();
+	Checks.Expect(Vfs != nullptr, "P3.6a: the VFS service is installed (an SVT streams through it)");
+	if (VTService == nullptr || Vfs == nullptr)
+	{
+		return;
+	}
+
+	constexpr std::uint32_t KVirtualEdge    = 2048;
+	constexpr std::uint32_t KPagesPerAxis   = KVirtualEdge / Maho::KVTPageSize; // 16
+	constexpr std::uint32_t KVTMipCount     = 5;                                // 16x16 -> 1x1
+	constexpr std::uint32_t KVTTileCount    = 256u + 64u + 16u + 4u + 1u;       // 341
+	constexpr std::uint32_t KPoolTiles      = 4;                                // 4 x 4 == 16 slots
+	constexpr std::uint32_t KProbeEdge      = 64;
+	constexpr std::uint32_t KBudgetPerFrame = 8;
+
+	// A page's colour is a pure function of (mip, x, y) and every page is SOLID, so a bilinear tap
+	// anywhere inside it returns exactly this colour: the pixel assertion can be an equality.
+	const auto PageColor = [](std::uint32_t Mip, std::uint32_t X, std::uint32_t Y, std::uint8_t* Out)
+	{
+		Out[0] = static_cast<std::uint8_t>(24u + Mip * 40u); // 24 at mip 0 .. 184 at the root mip
+		Out[1] = static_cast<std::uint8_t>(16u + X * 14u);
+		Out[2] = static_cast<std::uint8_t>(16u + Y * 14u);
+		Out[3] = 0xFFu;
+	};
+
+	// ── 2) The `.mvtex` archive, published through a VFS memory mount ────────────────────────────
+	const Maho::FVFSMountHandle Mount = Vfs->MountMemory("/VTStream", 0);
+	Checks.Expect(Mount.IsValid(), "P3.6a: the in-memory archive mount was created");
+	std::string ArchivePath = "/VTStream/Page2048.mvtex";
+	{
+		const VT::FVirtualTexturePageGenerator Generator =
+			[&PageColor](std::uint32_t Mip, std::uint32_t PageX, std::uint32_t PageY,
+				std::span<std::uint8_t> Interior)
+		{
+			std::uint8_t Color[4];
+			PageColor(Mip, PageX, PageY, Color);
+			for (std::size_t Offset = 0; Offset + 3u < Interior.size(); Offset += 4u)
+			{
+				Interior[Offset + 0u] = Color[0];
+				Interior[Offset + 1u] = Color[1];
+				Interior[Offset + 2u] = Color[2];
+				Interior[Offset + 3u] = Color[3];
+			}
+			return true;
+		};
+
+		std::vector<std::byte> Archive;
+		const bool bBuilt = VT::BuildVirtualTextureBytes(KVirtualEdge, KVirtualEdge, Generator, Archive);
+		Checks.Expect(bBuilt && VT::IsVirtualTextureBytes(Archive),
+			"P3.6a: a 2048x2048 / 5-mip `.mvtex` archive was cooked in memory");
+
+		VT::FVirtualTextureFileHeader Header;
+		const bool bDecoded = VT::DecodeVirtualTextureHeader(
+			std::span<const std::byte>(Archive.data(), Archive.size()), Header);
+		Checks.Expect(bDecoded && Header.TileCount == KVTTileCount && Header.MipCount == KVTMipCount
+				&& Header.PageCountX == KPagesPerAxis && Header.PageCountY == KPagesPerAxis,
+			"P3.6a: the archive directory describes 341 pages over 5 mips of a 16x16 page grid");
+		Checks.Expect(Archive.size()
+				== VT::KHeaderBytes + static_cast<std::uint64_t>(KVTTileCount) * VT::KTileRecordBytes
+					+ static_cast<std::uint64_t>(KVTTileCount) * Maho::KVTTileBytes,
+			"P3.6a: the archive is header + 341 records + 341 tiles (25 MB of addressable pages)");
+
+		if (bBuilt)
+		{
+			Checks.Expect(Vfs->WriteFile(ArchivePath,
+					std::span<const std::byte>(Archive.data(), Archive.size())),
+				"P3.6a: the archive was published through the VFS");
+			// ONE page read at the directory's own offset: the streaming contract, proven up front.
+			const VT::FVirtualTextureTile* Tile = VT::FindTile(Header, 0u, 3u, 3u);
+			std::vector<std::byte>         TileBytes;
+			Checks.Expect(Tile != nullptr && Tile->ByteSize == Maho::KVTTileBytes
+					&& Vfs->ReadFileRange(ArchivePath, Tile->FileOffset,
+						   static_cast<std::size_t>(Tile->ByteSize), TileBytes)
+					&& TileBytes.size() == Maho::KVTTileBytes,
+				"P3.6a: ONE ReadFileRange fetched exactly one 73 984-byte tile of page (mip 0, 3,3)");
+		}
+	}
+
+	// ── 3) The pinned pool + the SVT registration ───────────────────────────────────────────────
+	Maho::FVirtualTextureConfig Config{};
+	Config.PhysicalTilesX          = KPoolTiles;
+	Config.PhysicalTilesY          = KPoolTiles;
+	Config.MaxPagesUploadedPerFrame = KBudgetPerFrame;
+	Config.LayerCount              = 1;
+	Checks.Expect(VTService->Initialize(Config), "P3.6a: the physical pool was initialized");
+	Checks.Expect(VTService->IsInitialized(), "P3.6a: the service reports initialized");
+	Maho::FVirtualTextureStats Stats = VTService->GetStats();
+	Checks.Expect(Stats.PhysicalCapacityPages == KPoolTiles * KPoolTiles,
+		"P3.6a: the pool holds 16 physical tiles -- 1/21st of the 341 virtual pages it must serve");
+	Checks.Expect(VTService->GetPhysicalAtlasTexture(0).IsValid(),
+		"P3.6a: the physical atlas texture exists");
+	Checks.Expect(VTService->GetFeedbackBuffer(0).IsValid(),
+		"P3.6a: the GPU feedback ring of slot 0 exists");
+
+	Maho::FVirtualTextureDesc SvTDesc{};
+	SvTDesc.VirtualWidth    = KVirtualEdge;
+	SvTDesc.VirtualHeight   = KVirtualEdge;
+	SvTDesc.SourceType      = Maho::EVirtualTextureSourceType::StreamingFile;
+	SvTDesc.VirtualFilePath = ArchivePath;
+	SvTDesc.DebugName       = "P3.6a.SVT";
+	const Maho::FVirtualTextureId SvT = VTService->RegisterVirtualTexture(SvTDesc);
+	Checks.Expect(SvT.IsValid(), "P3.6a: the SVT registered against the `.mvtex` archive");
+	Checks.Expect(VTService->GetPageTableTexture(SvT).IsValid(),
+		"P3.6a: the R32_UInt multi-mip page table was created for it");
+	Stats = VTService->GetStats();
+	Checks.Expect(Stats.ResidentPages == 0u && Stats.StreamedInPages == 0u,
+		"P3.6a: registration allocates NO physical tile yet (the root page is queued, not uploaded "
+		"blockingly)");
+
+	// A descriptor that is not page aligned must be refused, and must not disturb the pool.
+	{
+		Maho::FVirtualTextureDesc Broken = SvTDesc;
+		Broken.VirtualWidth              = KVirtualEdge + 1u;
+		Broken.DebugName                 = "P3.6a.Broken";
+		Checks.Expect(!VTService->RegisterVirtualTexture(Broken).IsValid(),
+			"P3.6a: a virtual texture whose size is not a multiple of the page size is refused");
+		Maho::FVirtualTextureDesc MissingFile = SvTDesc;
+		MissingFile.VirtualFilePath           = "/VTStream/NotThere.mvtex";
+		MissingFile.DebugName                 = "P3.6a.Missing";
+		Checks.Expect(!VTService->RegisterVirtualTexture(MissingFile).IsValid(),
+			"P3.6a: an SVT whose archive does not exist is refused");
+	}
+
+	// ── 4) The probe consumer (a `Scene3D` feature owned by the DEMO) ───────────────────────────
+	FVirtualTextureProbeFeature Probe;
+	Probe.Service         = VTService;
+	Probe.PageTable       = VTService->GetPageTableTexture(SvT);
+	Probe.Atlas           = VTService->GetPhysicalAtlasTexture(0);
+	Probe.PageTableExtent = Maho::FRHIExtent2D{ KPagesPerAxis, KPagesPerAxis };
+	Probe.PageTableMips   = KVTMipCount;
+	Probe.AtlasExtent     = Maho::FRHIExtent2D{ KPoolTiles * Maho::KVTPhysicalTileSize,
+		KPoolTiles * Maho::KVTPhysicalTileSize };
+	Probe.Extent          = Maho::FRHIExtent2D{ KProbeEdge, KProbeEdge };
+	Probe.Push.Width           = KProbeEdge;
+	Probe.Push.Height          = KProbeEdge;
+	Probe.Push.VtId            = SvT.Id;
+	Probe.Push.MipLevel        = 0u;
+	Probe.Push.PageX           = 3u;
+	Probe.Push.PageY           = 3u;
+	Probe.Push.RequestCapacity = Maho::KVTMaxFeedbackRequests;
+
+	Maho::FRHITextureDesc ProbeColorDesc{};
+	ProbeColorDesc.Width     = KProbeEdge;
+	ProbeColorDesc.Height    = KProbeEdge;
+	ProbeColorDesc.MipLevels = 1;
+	ProbeColorDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
+	ProbeColorDesc.Usage     = Maho::ERHITextureUsage::Storage | Maho::ERHITextureUsage::TransferSrc;
+	ProbeColorDesc.DebugName = "Demo.VTProbeColor";
+	Probe.ColorTarget        = RHI.CreateTexture(ProbeColorDesc);
+	Checks.Expect(Probe.ColorTarget.IsValid(), "P3.6a: the probe's 64x64 storage-image target exists");
+
+	std::vector<std::uint32_t> ProbeSpirv;
+	{
+		const std::string Shader = MakeVirtualTextureProbeGlsl();
+		Checks.Expect(Render.CompileGlslStageToSpirv(Shader, Maho::EShaderStageType::Compute, ProbeSpirv)
+				&& !ProbeSpirv.empty(),
+			"P3.6a: the probe kernel (KVirtualTextureSampleGlsl + a page fetch) compiled to SPIR-V");
+		Maho::FRHIComputePipelineDesc PipelineDesc{};
+		PipelineDesc.ComputeSpirv              = ProbeSpirv;
+		PipelineDesc.PushConstantBytes         = static_cast<std::uint32_t>(sizeof(FVTProbePush));
+		PipelineDesc.SampledTextureBindingCount = 2; // binding 4 = page table, 5 = atlas
+		PipelineDesc.StorageBufferBindingCount  = 1; // binding 12 = the feedback ring
+		PipelineDesc.StorageImageBindingCount   = 1; // binding 16 = the probe's colour target
+		PipelineDesc.DebugName                  = "Demo.VTProbe";
+		Probe.Pipeline = RHI.CreateComputePipeline(PipelineDesc);
+		Checks.Expect(Probe.Pipeline.IsValid(),
+			"P3.6a: the probe compute pipeline was created (usampler2D + sampler2D + SSBO + storage "
+			"image)");
+	}
+
+	Checks.Expect(Render.RegisterFeature(&Probe), "P3.6a: the probe feature registered at Scene3D");
+	Probe.bEnabled = true;
+
+	const auto ReadProbe = [&RHI, &Probe](std::uint8_t ExpectR, std::uint8_t ExpectG,
+							   std::uint8_t ExpectB) -> FVTProbeSample
+	{
+		FVTProbeSample Sample;
+		std::vector<std::byte> Pixels;
+		Sample.bRead = RHI.ReadbackTexture(Probe.ColorTarget, Sample.Width, Sample.Height, Pixels,
+			Maho::ERHITextureState::StorageWrite);
+		if (!Sample.bRead)
+		{
+			return Sample;
+		}
+		const std::size_t Count = Pixels.size() / 4u;
+		Sample.Pixels           = Count;
+		for (std::size_t Index = 0; Index < Count; ++Index)
+		{
+			const int R = std::to_integer<int>(Pixels[Index * 4u + 0u]);
+			const int G = std::to_integer<int>(Pixels[Index * 4u + 1u]);
+			const int B = std::to_integer<int>(Pixels[Index * 4u + 2u]);
+			if (Index == 0u)
+			{
+				Sample.FirstR = static_cast<std::uint8_t>(R);
+				Sample.FirstG = static_cast<std::uint8_t>(G);
+				Sample.FirstB = static_cast<std::uint8_t>(B);
+			}
+			if (R == static_cast<int>(ExpectR) && G == static_cast<int>(ExpectG)
+				&& B == static_cast<int>(ExpectB))
+			{
+				++Sample.Match;
+			}
+		}
+		return Sample;
+	};
+
+	const std::uint64_t BaseFrame = Tasks.Frame();
+	std::uint64_t       Frame     = 0u;
+	const auto          RunFrame  = [&]()
+	{
+		const Maho::FFrameAdvance Adv = Tasks.Advance(BaseFrame + (++Frame));
+		Render.BuildFrame(Tasks, Adv);
+		Tasks.Wait(Render.GetLastSubmitTaskHandle());
+		RHI.WaitIdle();
+	};
+
+	// ── 5) Frame ONE must already show the ROOT page, not a hole ────────────────────────────────
+	//
+	// The measured window contains NO `ReadbackTexture`: the counters below are the engine's own, and the
+	// whole streamer has to stay at zero on both of them.
+	std::uint8_t RootColor[4];
+	PageColor(KVTMipCount - 1u, 0u, 0u, RootColor);
+	std::uint8_t FineColor[4];
+	PageColor(0u, 3u, 3u, FineColor);
+
+	{
+		const std::uint64_t UploadsBefore   = RHI.GetBlockingUploadCount();
+		const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+		const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+
+		RunFrame();
+		FVTProbeSample First = ReadProbe(RootColor[0], RootColor[1], RootColor[2]);
+		Checks.Expect(First.bRead && First.Width == KProbeEdge && First.Height == KProbeEdge,
+			"P3.6a: the probe's 64x64 image was read back after the first frame");
+		Checks.Expect(First.Match == First.Pixels,
+			"P3.6a: HARD: frame ONE samples the ROOT page colour everywhere -- the virtual texture is "
+			"never a black hole, even before its first fine page arrives");
+		std::printf("[P3.6a] first frame: root=(%u,%u,%u) sampled=(%u,%u,%u) match=%zu/%zu\n",
+			RootColor[0], RootColor[1], RootColor[2], First.FirstR, First.FirstG, First.FirstB,
+			First.Match, First.Pixels);
+		Checks.Expect(First.FirstR != FineColor[0] || First.FirstG != FineColor[1]
+				|| First.FirstB != FineColor[2],
+			"P3.6a: the first frame is NOT the fine colour yet (the fine page had not been streamed in, "
+			"which is what makes the root fallback the only reason the image is not empty)");
+
+		// The GPU feedback the first frame wrote must now drive the fine page in.
+		for (int Extra = 0; Extra < 6; ++Extra)
+		{
+			RunFrame();
+		}
+		FVTProbeSample Fine = ReadProbe(FineColor[0], FineColor[1], FineColor[2]);
+		Checks.Expect(Fine.Match == Fine.Pixels,
+			"P3.6a: HARD: after the GPU-feedback frames every pixel is EXACTLY the fine page's colour "
+			"(the shader asked, the pool streamed, the page table followed)");
+		std::printf("[P3.6a] fine frame: fine=(%u,%u,%u) sampled=(%u,%u,%u) match=%zu/%zu\n",
+			FineColor[0], FineColor[1], FineColor[2], Fine.FirstR, Fine.FirstG, Fine.FirstB,
+			Fine.Match, Fine.Pixels);
+
+		Stats = VTService->GetStats();
+		std::printf("[P3.6a] stream: resident=%u/%u streamedIn=%llu evicted=%llu baked=%llu "
+					"feedback=%llu\n",
+			Stats.ResidentPages, Stats.PhysicalCapacityPages,
+			static_cast<unsigned long long>(Stats.StreamedInPages),
+			static_cast<unsigned long long>(Stats.EvictedPages),
+			static_cast<unsigned long long>(Stats.RvtBakedPages),
+			static_cast<unsigned long long>(Stats.FeedbackRequests));
+		Checks.Expect(Stats.FeedbackRequests > 0u,
+			"P3.6a: the GPU feedback ring really delivered page requests (the shader is the driver)");
+		Checks.Expect(Stats.StreamedInPages > 1u,
+			"P3.6a: more than the root page was streamed in (the fine page came from the archive)");
+		Checks.Expect(Stats.ResidentPages >= 2u && Stats.ResidentPages <= Stats.PhysicalCapacityPages,
+			"P3.6a: the resident set grew inside the pinned pool");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+			"P3.6a: HARD (G0): the streaming window performed ZERO blocking uploads "
+			"(ReadFileRange -> staged memcpy -> CopyBufferToTexture, never a fence wait)");
+		Checks.Expect(RHI.GetReadbackCount() != ReadbacksBefore,
+			"P3.6a: the probe's own ReadbackTexture is a real blocking read (its counter DID move, so "
+			"the G0 window above is meaningful)");
+		Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+			"P3.6a: the streaming frames recorded ZERO new validation errors");
+	}
+
+	// ── 6) Sweep far more pages than the pool holds -> real LRU evictions ────────────────────────
+	{
+		const std::uint64_t UploadsBefore   = RHI.GetBlockingUploadCount();
+		const std::uint64_t ReadbacksBefore = RHI.GetReadbackCount();
+		const std::uint64_t ValidationBefore = RHI.GetValidationErrorCount();
+
+		for (std::uint32_t Step = 0; Step < 26u; ++Step)
+		{
+			Probe.Push.PageX = (Step * 5u + 1u) % KPagesPerAxis;
+			Probe.Push.PageY = (Step * 3u + 2u) % KPagesPerAxis;
+			RunFrame();
+		}
+		Stats = VTService->GetStats();
+		std::printf("[P3.6a] sweep: resident=%u/%u streamedIn=%llu evicted=%llu feedback=%llu\n",
+			Stats.ResidentPages, Stats.PhysicalCapacityPages,
+			static_cast<unsigned long long>(Stats.StreamedInPages),
+			static_cast<unsigned long long>(Stats.EvictedPages),
+			static_cast<unsigned long long>(Stats.FeedbackRequests));
+		Checks.Expect(Stats.EvictedPages > 0u,
+			"P3.6a: HARD: sweeping more pages than the pool holds forced REAL LRU evictions");
+		Checks.Expect(Stats.StreamedInPages > static_cast<std::uint64_t>(Stats.PhysicalCapacityPages),
+			"P3.6a: far more pages were streamed in than the pool can hold at once");
+		Checks.Expect(Stats.ResidentPages <= Stats.PhysicalCapacityPages,
+			"P3.6a: the resident set never exceeded the pinned pool");
+		Checks.Expect(RHI.GetBlockingUploadCount() == UploadsBefore,
+			"P3.6a: HARD (G0): the EVICTION window performed ZERO blocking uploads too");
+		Checks.Expect(RHI.GetReadbackCount() == ReadbacksBefore,
+			"P3.6a: HARD (G0): the eviction window performed ZERO blocking readbacks");
+		Checks.Expect(RHI.GetValidationErrorCount() == ValidationBefore,
+			"P3.6a: the eviction window recorded ZERO new validation errors");
+
+		// Back to the fine page: after eviction pressure the fallback must still be hole-free.
+		Probe.Push.PageX = 3u;
+		Probe.Push.PageY = 3u;
+		for (int Settle = 0; Settle < 4; ++Settle)
+		{
+			RunFrame();
+		}
+		const FVTProbeSample Again = ReadProbe(FineColor[0], FineColor[1], FineColor[2]);
+		Checks.Expect(Again.Match == Again.Pixels,
+			"P3.6a: after the eviction sweep the fine page streams back in and the pixels are exact "
+			"again (no stale slot, no torn page table)");
+	}
+
+	// ── 7) P3.6b: the RVT — runtime bake, dirty region, live refresh ────────────────────────────
+	{
+		Checks.Expect(VTService->UnregisterVirtualTexture(SvT),
+			"P3.6b: the SVT was unregistered before the RVT took the pool");
+		Stats = VTService->GetStats();
+		Checks.Expect(Stats.ResidentPages == 0u,
+			"P3.6b: unregistering the SVT returned every physical tile it held (zero leak)");
+
+		FDemoBakeProvider Baker;
+		{
+			const std::string BakeGlsl = R"GLSL(#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 16, rgba8) uniform image2D uAtlas;
+
+layout(push_constant) uniform BakePush
+{
+	vec4  uColor;
+	ivec2 uDstOrigin;
+	int   uTileSize;
+	int   uMipLevel;
+	int   uPageX;
+	int   uPageY;
+} uPush;
+
+void main()
+{
+	const ivec2 Local = ivec2(gl_GlobalInvocationID.xy);
+	if (Local.x >= uPush.uTileSize || Local.y >= uPush.uTileSize)
+	{
+		return;
+	}
+	// The whole 136x136 slot, border included: a solid page is seam-free under bilinear filtering.
+	// The per-mip shade makes the ROOT page visibly darker, so a pixel that matches the base colour
+	// provably came from the mip-0 page and not from its fallback.
+	const float Shade = 1.0 - 0.25 * float(uPush.uMipLevel);
+	imageStore(uAtlas, uPush.uDstOrigin + Local, vec4(uPush.uColor.rgb * Shade, uPush.uColor.a));
+}
+)GLSL";
+			std::vector<std::uint32_t> BakeSpirv;
+			Checks.Expect(Render.CompileGlslStageToSpirv(BakeGlsl, Maho::EShaderStageType::Compute,
+					BakeSpirv)
+					&& !BakeSpirv.empty(),
+				"P3.6b: the RVT bake kernel compiled to SPIR-V");
+			Maho::FRHIComputePipelineDesc BakeDesc{};
+			BakeDesc.ComputeSpirv             = BakeSpirv;
+			// std430: vec4 (0) + ivec2 (16) + 4 ints (24..39) == 40 B, padded to 48 by the vec4's
+			// 16-byte base alignment.
+			BakeDesc.PushConstantBytes        = 48u;
+			BakeDesc.StorageImageBindingCount = 1; // binding 16 = the pool's atlas
+			BakeDesc.DebugName                = "P3.6b.Bake";
+			Baker.Pipeline = RHI.CreateComputePipeline(BakeDesc);
+			Checks.Expect(Baker.Pipeline.IsValid(), "P3.6b: the bake compute pipeline was created");
+		}
+
+		Maho::FVirtualTextureDesc RvtDesc{};
+		RvtDesc.VirtualWidth  = 512;
+		RvtDesc.VirtualHeight = 512;
+		RvtDesc.SourceType    = Maho::EVirtualTextureSourceType::RuntimeBake;
+		RvtDesc.BakeProvider  = &Baker;
+		RvtDesc.DebugName     = "P3.6b.RVT";
+		const Maho::FVirtualTextureId Rvt = VTService->RegisterVirtualTexture(RvtDesc);
+		Checks.Expect(Rvt.IsValid(), "P3.6b: a 512x512 RVT registered with a compute bake provider");
+		Checks.Expect(VTService->GetPageTableTexture(Rvt).IsValid(),
+			"P3.6b: the RVT owns its own R32_UInt page table");
+
+		// Re-point the probe at the RVT, on the page the assertions use.
+		Probe.PageTable       = VTService->GetPageTableTexture(Rvt);
+		Probe.PageTableExtent = Maho::FRHIExtent2D{ 4u, 4u };
+		Probe.PageTableMips   = 3u;
+		Probe.Push.VtId       = Rvt.Id;
+		Probe.Push.MipLevel   = 0u;
+		Probe.Push.PageX      = 1u;
+		Probe.Push.PageY      = 2u;
+
+		const std::uint8_t RvtAR = 51u;  // 0.2
+		const std::uint8_t RvtAG = 204u; // 0.8
+		const std::uint8_t RvtAB = 102u; // 0.4
+		for (int Warm = 0; Warm < 8; ++Warm)
+		{
+			RunFrame();
+		}
+		FVTProbeSample Baked = ReadProbe(RvtAR, RvtAG, RvtAB);
+		std::printf("[P3.6b] bake A: sampled=(%u,%u,%u) expected=(%u,%u,%u) match=%zu/%zu bakes=%u\n",
+			Baked.FirstR, Baked.FirstG, Baked.FirstB, RvtAR, RvtAG, RvtAB, Baked.Match, Baked.Pixels,
+			Baker.BakeCount);
+		Checks.Expect(Baked.Match == Baked.Pixels,
+			"P3.6b: HARD: the sampled pixel is EXACTLY the RVT page's baked colour (the compute bake "
+			"wrote the mip-0 page, not its darker root fallback)");
+		Stats = VTService->GetStats();
+		Checks.Expect(Stats.RvtBakedPages >= 2u,
+			"P3.6b: at least two pages were produced by the bake callback (the root page + the mip-0 "
+			"page)");
+		Checks.Expect(Baker.BakeCount >= 2u, "P3.6b: the provider itself observed both bakes");
+
+		// ── The dirty region: a new colour, an explicit re-bake, and the pixels FOLLOW ──────────
+		const std::uint8_t RvtBR = 204u; // 0.8
+		const std::uint8_t RvtBG = 51u;  // 0.2
+		const std::uint8_t RvtBB = 153u; // 0.6
+		Baker.BaseColor = Maho::FVec4{ 0.8f, 0.2f, 0.6f, 1.0f };
+		VTService->MarkRegionDirty(Rvt, 1u, 2u, 1u, 2u, 0u);
+		const std::uint32_t BakesBeforeDirty = Baker.BakeCount;
+		for (int Refresh = 0; Refresh < 3; ++Refresh)
+		{
+			RunFrame();
+		}
+		const FVTProbeSample Refreshed = ReadProbe(RvtBR, RvtBG, RvtBB);
+		std::printf("[P3.6b] dirty: sampled=(%u,%u,%u) expected=(%u,%u,%u) match=%zu/%zu bakes=%u\n",
+			Refreshed.FirstR, Refreshed.FirstG, Refreshed.FirstB, RvtBR, RvtBG, RvtBB,
+			Refreshed.Match, Refreshed.Pixels, Baker.BakeCount);
+		Checks.Expect(Baker.BakeCount > BakesBeforeDirty,
+			"P3.6b: MarkRegionDirty really re-ran the bake callback");
+		Checks.Expect(Refreshed.Match == Refreshed.Pixels,
+			"P3.6b: HARD: after the dirty region the sampled pixel is the NEW baked colour -- the RVT "
+			"cache refreshed live, with no re-registration");
+		Stats = VTService->GetStats();
+		Checks.Expect(Stats.RvtBakedPages >= 3u,
+			"P3.6b: the pool counted the initial bakes AND the re-bake");
+
+		Checks.Expect(VTService->UnregisterVirtualTexture(Rvt),
+			"P3.6b: the RVT was unregistered");
+		Stats = VTService->GetStats();
+		Checks.Expect(Stats.ResidentPages == 0u,
+			"P3.6b: no page is resident after the RVT release (zero leak)");
+		if (Baker.Pipeline.IsValid())
+		{
+			RHI.DestroyComputePipeline(Baker.Pipeline);
+			Baker.Pipeline = {};
+		}
+	}
+
+	// ── 8) Teardown: feature, pool, archive ─────────────────────────────────────────────────────
+	Probe.bEnabled = false;
+	Checks.Expect(Render.UnregisterFeature(&Probe), "P3.6a: the probe feature unregistered");
+	if (Probe.Pipeline.IsValid())
+	{
+		RHI.DestroyComputePipeline(Probe.Pipeline);
+	}
+	if (Probe.ColorTarget.IsValid())
+	{
+		RHI.DestroyTexture(Probe.ColorTarget);
+	}
+	VTService->Shutdown();
+	Checks.Expect(!VTService->IsInitialized(),
+		"P3.6a: the pool released the atlas, the page tables and both rings");
+	Vfs->DeleteFile(ArchivePath);
+	Vfs->Unmount(Mount);
 }
 
 } // namespace
@@ -5140,7 +6399,7 @@ int main(int Argc, char** Argv)
 	// `PCGMaterial` declares `Render` as a runtime dependency (it compiles its GLSL through the
 	// renderer's bridge and registers a `Setup`-stage feature), so the batch must sort it AFTER `Render`.
 	Config.StartupModules = { "RHI", "Log", "Platform", "Config", "Name", "Paths", "PCGMaterial",
-		"Render", "GPUDriven", "NanoMesh" };
+		"Render", "GPUDriven", "NanoMesh", "VFS", "VirtualTexture" };
 	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) { return ResolveFramesInFlightFromCVars(); };
 	Config.MaxFrames      = 0;     // `--frames=N` is parsed by FEngineRuntime itself.
 
@@ -5401,6 +6660,13 @@ int main(int Argc, char** Argv)
 		// clock has to catch up with `FTaskSystem::Frame()` afterwards (the loop's `Advance` requires
 		// strictly increasing frame numbers).
 		RunGPUDrivenPoolTest(*RHI, *Render, *Tasks, Checks);
+
+		// ── P3.6a / P3.6b: the INDEPENDENT `VirtualTexture` plugin (SVT + RVT) ─────────────
+		//
+		// Last, and self-contained: it installs its own pinned pool, streams a real `.mvtex` through the
+		// VFS with a real probe kernel, then swaps the pool over to an RVT and re-bakes a dirty page. It
+		// depends on NOTHING the geometry plugins own — the probe feature lives in this demo.
+		RunVirtualTextureTest(*RHI, *Render, *Tasks, Checks);
 
 		while (Clock->GetFrameNumber() < Tasks->Frame())
 		{

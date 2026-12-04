@@ -92,6 +92,9 @@ inline constexpr std::uint32_t KMinGroupTriangles = 4;
 /// @brief Maximum clusters the greedy adjacency grouper puts into one group.
 inline constexpr std::size_t KMaxClustersPerGroup = 4;
 
+/// @brief Hard cap on `FNanoMeshBuildOptions::MaxClustersPerPage` (the builder clamps the option to it).
+inline constexpr std::uint32_t KMaxClustersPerPage = 1024;
+
 /// @brief The sentinel used by the local index tables (never a real index).
 inline constexpr std::uint32_t KInvalidIndex = 0xFFFFFFFFu;
 
@@ -639,6 +642,9 @@ public:
 		BuildLevelZero(Input.Indices);
 		BuildHierarchy();
 		Finalize(Input.Positions);
+		// The page table is derived from the FINISHED DAG (it needs `LodCount` and the contiguous group
+		// runs), and it RE-PACKS `Clusters` / `Indices` in page order -- so it has to be the last step.
+		BuildPageTable(ClampU32(Options.MaxClustersPerPage, 1u, KMaxClustersPerPage));
 
 		const bool bValid = OutAsset.IsValid();
 		if (!bValid)
@@ -2040,6 +2046,238 @@ private:
 		const float Applied = SurvivorVertex.Quadric.Evaluate(Target);
 		OutCost             = (Applied > 0.0f) ? Applied : 0.0f;
 		return true;
+	}
+
+	// ── the streaming page table ────────────────────────────────────────────────────────────────
+
+	/// @brief Re-packs `Clusters` / `Indices` into the deterministic page order and emits `Pages`.
+	///
+	/// The page table is what turns a cooked DAG into a STREAMABLE asset, and it has exactly one hard
+	/// constraint: a simplification GROUP may never be split across two pages. `FNanoClusterGroup` describes
+	/// its children as ONE contiguous `[FirstCluster, FirstCluster + ClusterCount)` run, so a page boundary
+	/// inside a group would leave the group's range naming another page's clusters. The chunker therefore
+	/// counts in GROUPS, not in clusters: it starts a new page only at a group boundary, which is why a page
+	/// may exceed `MaxClustersPerPage` by at most one group's width.
+	///
+	/// Order: page 0 is the Root Page (every top-level cluster), then pages from `LodCount - 2` down to 0,
+	/// i.e. coarse to fine. Within a level the clusters keep their spatial (Morton) order.
+	void BuildPageTable(std::uint32_t MaxClustersPerPage)
+	{
+		Asset->Pages.clear();
+		Asset->RootPageCount = 0;
+		if (Asset->Clusters.empty() || Asset->Indices.empty() || Asset->LodCount == 0u)
+		{
+			return;
+		}
+
+		const std::uint32_t                      LodCount = Asset->LodCount;
+		std::vector<std::vector<std::uint32_t>>  PageClusters;
+
+		// ── Page 0: the Root Page -- EVERY top-level cluster, however many there are ──────────
+		{
+			std::vector<std::uint32_t> Root;
+			for (std::uint32_t Index = 0; Index < Asset->Clusters.size(); ++Index)
+			{
+				if (Asset->Clusters[Index].LodLevel + 1u >= LodCount)
+				{
+					Root.push_back(Index);
+				}
+			}
+			if (Root.empty())
+			{
+				// Defensive: a cooked DAG always has a top-level cluster, but never break the "a Root Page
+				// always exists" invariant -- promoting the coarsest cluster keeps the object pop-free.
+				std::uint32_t Coarsest = 0;
+				for (std::uint32_t Index = 1; Index < Asset->Clusters.size(); ++Index)
+				{
+					if (Asset->Clusters[Index].LodLevel > Asset->Clusters[Coarsest].LodLevel)
+					{
+						Coarsest = Index;
+					}
+				}
+				Root.push_back(Coarsest);
+			}
+			PageClusters.push_back(std::move(Root));
+		}
+
+		// ── Pages 1..N-1: coarse -> fine, chunked at GROUP boundaries ─────────────────────────
+		for (std::uint32_t LevelPlusOne = LodCount - 1u; LevelPlusOne-- > 0u;)
+		{
+			const std::uint32_t PageLodLevel = LevelPlusOne;
+
+			std::vector<std::vector<std::uint32_t>> Runs;
+			std::uint32_t                            LastGroup = KNanoMeshInvalidGroup;
+			for (std::uint32_t Index = 0; Index < Asset->Clusters.size(); ++Index)
+			{
+				const FNanoCluster& Cluster = Asset->Clusters[Index];
+				if (Cluster.LodLevel != PageLodLevel)
+				{
+					continue;
+				}
+				const bool bContinueRun = !Runs.empty() && Cluster.GroupId != KNanoMeshInvalidGroup
+					&& Cluster.GroupId == LastGroup;
+				if (!bContinueRun)
+				{
+					Runs.emplace_back();
+				}
+				Runs.back().push_back(Index);
+				LastGroup = Cluster.GroupId;
+			}
+
+			std::vector<std::uint32_t> Current;
+			for (const std::vector<std::uint32_t>& Run : Runs)
+			{
+				if (!Current.empty() && Current.size() + Run.size() > MaxClustersPerPage)
+				{
+					PageClusters.push_back(std::move(Current));
+					Current = std::vector<std::uint32_t>{};
+				}
+				Current.insert(Current.end(), Run.begin(), Run.end());
+			}
+			if (!Current.empty())
+			{
+				PageClusters.push_back(std::move(Current));
+			}
+		}
+
+		// ── The permutation, validated BEFORE a single byte is written ────────────────────────
+		std::vector<std::uint32_t> OldToNew(Asset->Clusters.size(), KInvalidIndex);
+		{
+			std::uint32_t NewIndex = 0;
+			for (const std::vector<std::uint32_t>& Page : PageClusters)
+			{
+				for (const std::uint32_t Old : Page)
+				{
+					OldToNew[Old] = NewIndex++;
+				}
+			}
+			if (NewIndex != Asset->Clusters.size())
+			{
+				return; // a page table that lost a cluster would be a silent hole: keep the flat asset
+			}
+			for (const FNanoClusterGroup& Group : Asset->Groups)
+			{
+				std::uint32_t First = KInvalidIndex;
+				std::uint32_t Last  = 0;
+				for (std::uint32_t Member = 0; Member < Group.ClusterCount; ++Member)
+				{
+					const std::uint32_t Mapped = OldToNew[Group.FirstCluster + Member];
+					if (Mapped == KInvalidIndex)
+					{
+						return;
+					}
+					First = std::min(First, Mapped);
+					Last  = std::max(Last, Mapped);
+				}
+				if (First != KInvalidIndex && Last - First + 1u != Group.ClusterCount)
+				{
+					return; // a SPLIT group: do not repack at all, the flat asset stays correct
+				}
+			}
+		}
+
+		// ── Re-pack the cluster table and the index array in page order ──────────────────────
+		std::vector<FNanoCluster>  NewClusters;
+		std::vector<std::uint32_t> NewIndices;
+		NewClusters.reserve(Asset->Clusters.size());
+		NewIndices.reserve(Asset->Indices.size());
+
+		std::uint32_t NextFirstCluster = 0;
+		for (const std::vector<std::uint32_t>& Page : PageClusters)
+		{
+			FNanoMeshPageDesc Descriptor;
+			Descriptor.PageIndex    = static_cast<std::uint32_t>(Asset->Pages.size());
+			Descriptor.FirstCluster = NextFirstCluster;
+			Descriptor.ClusterCount = static_cast<std::uint32_t>(Page.size());
+			Descriptor.bIsRootPage  = (Descriptor.PageIndex == 0u) ? 1u : 0u;
+			Descriptor.MinLodLevel  = KInvalidIndex;
+
+			std::uint32_t MinVertex = KInvalidIndex;
+			std::uint32_t MaxVertex = 0;
+			for (const std::uint32_t Old : Page)
+			{
+				FNanoCluster Cluster = Asset->Clusters[Old];
+				const std::uint32_t SourceFirst = Cluster.FirstIndex;
+				const std::uint32_t SourceCount = Cluster.IndexCount;
+
+				Cluster.FirstIndex = static_cast<std::uint32_t>(NewIndices.size());
+				NewIndices.insert(NewIndices.end(),
+					Asset->Indices.begin() + static_cast<std::ptrdiff_t>(SourceFirst),
+					Asset->Indices.begin() + static_cast<std::ptrdiff_t>(SourceFirst + SourceCount));
+				for (std::uint32_t Corner = 0; Corner < SourceCount; ++Corner)
+				{
+					const std::uint32_t Vertex = Asset->Indices[SourceFirst + Corner];
+					MinVertex = std::min(MinVertex, Vertex);
+					MaxVertex = std::max(MaxVertex, Vertex);
+				}
+
+				Descriptor.MinLodLevel = std::min(Descriptor.MinLodLevel, Cluster.LodLevel);
+				Descriptor.MaxLodLevel = std::max(Descriptor.MaxLodLevel, Cluster.LodLevel);
+				NewClusters.push_back(Cluster);
+			}
+
+			if (Descriptor.ClusterCount > 0u)
+			{
+				const FNanoCluster& First = NewClusters[Descriptor.FirstCluster];
+				const FNanoCluster& Last  = NewClusters[Descriptor.FirstCluster + Descriptor.ClusterCount - 1u];
+				Descriptor.FirstIndex = First.FirstIndex;
+				Descriptor.IndexCount = (Last.FirstIndex + Last.IndexCount) - First.FirstIndex;
+			}
+			if (Descriptor.ClusterCount == 0u || Descriptor.IndexCount == 0u
+				|| MinVertex == KInvalidIndex)
+			{
+				return; // an EMPTY page is not a page: keep the flat asset rather than emit a hole
+			}
+			Descriptor.FirstVertex = MinVertex;
+			Descriptor.VertexCount = (MaxVertex - MinVertex) + 1u;
+			Descriptor.MinLodLevel = (Descriptor.MinLodLevel == KInvalidIndex) ? 0u
+																			  : Descriptor.MinLodLevel;
+			// `FileOffset` / `ByteSize` are the CODEC's business: an in-memory asset has no file bytes.
+			Descriptor.FileOffset = 0;
+			Descriptor.ByteSize   = static_cast<std::uint64_t>(Descriptor.IndexCount) * sizeof(std::uint32_t);
+			Asset->Pages.push_back(Descriptor);
+			NextFirstCluster += Descriptor.ClusterCount;
+		}
+
+		// ── Commit: the tiling invariants must hold exactly, or nothing is repacked ──────────
+		{
+			std::uint64_t TotalClusters = 0;
+			std::uint64_t TotalIndices  = 0;
+			for (std::uint32_t Slot = 0; Slot < Asset->Pages.size(); ++Slot)
+			{
+				const FNanoMeshPageDesc& Page = Asset->Pages[Slot];
+				if (Page.FirstCluster != TotalClusters)
+				{
+					Asset->Pages.clear();
+					return;
+				}
+				TotalClusters += Page.ClusterCount;
+				TotalIndices += Page.IndexCount;
+				if (Slot > 0u && Page.FirstIndex != TotalIndices - Page.IndexCount)
+				{
+					Asset->Pages.clear();
+					return;
+				}
+			}
+			if (TotalClusters != NewClusters.size() || TotalIndices != NewIndices.size())
+			{
+				Asset->Pages.clear();
+				return;
+			}
+		}
+
+		Asset->Clusters = std::move(NewClusters);
+		Asset->Indices  = std::move(NewIndices);
+		for (FNanoClusterGroup& Group : Asset->Groups)
+		{
+			if (Group.ClusterCount == 0u)
+			{
+				continue;
+			}
+			// Validated above: every member maps into one contiguous run, in order.
+			Group.FirstCluster = OldToNew[Group.FirstCluster];
+		}
+		Asset->RootPageCount = 1;
 	}
 
 	// ── final bookkeeping ────────────────────────────────────────────────────────────────────────
