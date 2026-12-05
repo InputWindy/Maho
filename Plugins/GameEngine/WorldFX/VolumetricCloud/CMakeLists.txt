@@ -37,7 +37,7 @@
 #   => MahoCore.dll + CRT + KERNEL32.dll, and NOTHING else.
 #
 # Independence red line: this target names NO `Atmosphere` / `PostProcess` / `Terrain` / `Water` / `Foliage`
-# / `GPUParticles` / `VoxelSDF` / `NanoMesh` / `GPUDriven` / `VirtualTexture` / `SurfaceCache` /
+# / `VoxelSDF` / `NanoMesh` / `GPUDriven` / `VirtualTexture` / `SurfaceCache` /
 # `Projects/*` symbol and its sources include no such header. The ONLY external texture the mechanism
 # consumes is the opaque scene's Reverse-Z depth, and it arrives as a bare `FRHITextureHandle` in
 # `FCloudRenderDesc`. A consumer links only the header-only `VolumetricCloud.Interfaces` target and resolves

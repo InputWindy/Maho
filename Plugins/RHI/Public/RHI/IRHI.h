@@ -73,25 +73,19 @@ static_assert(std::is_trivially_copyable_v<FRHIBufferHandle> && std::is_triviall
 ///        decides which Vulkan mechanism to use from it.
 enum class ERHIFeatureLevel : std::uint8_t
 {
-	/// @brief Vulkan 1.1 baseline: the backend internally manages `VkRenderPass` / `VkFramebuffer`
-	///        caches + legacy `vkCmdPipelineBarrier` + transient `VkDescriptorPool`.
-	Mobile = 0,
+	/// @brief Vulkan 1.3 Core baseline: Dynamic Rendering + Synchronization2 + MDI + DrawIndirectCount.
+	Desktop = 0,
 
-	/// @brief Vulkan 1.3 Core baseline: native Dynamic Rendering + Synchronization2 + transient
-	///        `VkDescriptorPool`.
-	Desktop = 1,
-
-	/// @brief Vulkan 1.3 + high-end extensions: probes and reports Bindless / BDA / RayTracing /
-	///        MeshShader capabilities on top of Desktop.
-	HighEnd = 2,
+	/// @brief Vulkan 1.3 Core + high-end extensions: probes and reports Bindless /
+	///        `descriptor_indexing` + BDA (+ optional RayTracing / MeshShader) on top of Desktop.
+	HighEnd = 1,
 };
 
-/// @brief Human-readable feature-level name (`"Mobile"` / `"Desktop"` / `"HighEnd"`).
+/// @brief Human-readable feature-level name (`"Desktop"` / `"HighEnd"`).
 [[nodiscard]] constexpr const char* ToString(ERHIFeatureLevel Level) noexcept
 {
 	switch (Level)
 	{
-	case ERHIFeatureLevel::Mobile:  return "Mobile";
 	case ERHIFeatureLevel::Desktop: return "Desktop";
 	case ERHIFeatureLevel::HighEnd: return "HighEnd";
 	}
@@ -102,9 +96,9 @@ enum class ERHIFeatureLevel : std::uint8_t
 ///        real hardware probe and the `r.RHI.MaxFeatureLevel` ceiling.
 struct FRHICapabilities
 {
-	ERHIFeatureLevel FeatureLevel         = ERHIFeatureLevel::Mobile;
-	bool             bDynamicRendering     = false; // true = Desktop/HighEnd use vkCmdBeginRendering
-	bool             bSynchronization2     = false; // true = vkCmdPipelineBarrier2, false = legacy
+	ERHIFeatureLevel FeatureLevel         = ERHIFeatureLevel::Desktop;
+	bool             bDynamicRendering     = false; // always true on the Vulkan 1.3 baseline
+	bool             bSynchronization2     = false; // always true on the Vulkan 1.3 baseline
 	bool             bBindless             = false; // descriptor_indexing (HighEnd probe)
 	bool             bBufferDeviceAddress  = false; // BDA (HighEnd probe)
 	bool             bRayTracing           = false; // acceleration_structure + ray_query/pipeline
@@ -280,9 +274,9 @@ enum class ERHITextureState : std::uint8_t
 
 	/// @brief Shader READ + WRITE access in `VK_IMAGE_LAYOUT_GENERAL` (`ERHITextureUsage::Storage`).
 	///
-	/// This is the only state a storage image may be bound in, on BOTH tiers: a compute shader that
+	/// This is the only state a storage image may be bound in: a compute shader that
 	/// writes `imageStore(...)` needs GENERAL, and the barrier that reaches it must synchronize against
-	/// `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` (Synchronization2 or the legacy 1.1 spelling, exactly as
+	/// `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` (the Synchronization2 spelling, exactly as
 	/// every other state in the table).
 	StorageWrite,
 };
@@ -291,8 +285,8 @@ enum class ERHITextureState : std::uint8_t
 ///
 /// Buffers have no layout, but they DO need a stage/access dependency: a compute shader that wrote an
 /// SSBO must be synchronized against the `vkCmdCopyBuffer` that reads it, or the copy may observe stale
-/// bytes on tile-based hardware. Every entry carries both the Synchronization2 and the legacy Vulkan
-/// 1.1 spelling, so `BufferBarrier` is one call on both tiers.
+/// bytes on tile-based hardware. Every entry carries the Vulkan 1.3 Synchronization2
+/// stage/access spelling, so `BufferBarrier` is a single unconditional call.
 enum class ERHIBufferState : std::uint8_t
 {
 	Undefined        = 0,
@@ -477,7 +471,7 @@ struct FRHIVertexBinding
 /// All tiers share this single convention: a worker-local transient `VkDescriptorPool` allocates and
 /// binds the set, so the upper layer never touches a descriptor-set / layout / pool triple. It exists
 /// because a 3D draw's `ViewProj + Model + BaseColor + LightDir` exceeds the 128-byte push-constant
-/// floor that Mobile-class hardware guarantees.
+/// floor that Vulkan 1.3 Core hardware guarantees.
 inline constexpr std::uint32_t KMaxUniformBindings = 4;
 
 /// @brief Number of Set 0 sampled-texture slots (`binding = KMaxUniformBindings + 0 .. + 7`, i.e. 4..11).
@@ -488,7 +482,7 @@ inline constexpr std::uint32_t KMaxUniformBindings = 4;
 /// `0 .. KMaxSampledTextureBindings - 1` slot index, NOT the raw GLSL binding.
 /// @note Eight slots (not four) because a modern lit surface needs albedo + normal + ORM + emissive +
 ///       a shadow map + an SSAO / linear-depth pair + one spare, and the whole Set 0 table still fits
-///       inside the Vulkan 1.1 guaranteed `maxPerStageDescriptorSamplers` floor of 16.
+///       inside the Vulkan 1.3 guaranteed `maxPerStageDescriptorSamplers` floor of 16.
 inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;
 
 /// @brief Number of Set 0 STORAGE-BUFFER slots (`binding = 12 .. 15`).
@@ -702,7 +696,7 @@ public:
 	virtual void BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t Offset = 0, bool bIndex32 = true) = 0;
 
 	/// @brief Binds the Set 0 uniform buffer at `Binding` (`Range == 0` = from `Offset` to the end).
-	/// @note Every tier (Mobile / Desktop / HighEnd) allocates and binds it from this recording
+	/// @note Every tier (Desktop / HighEnd) allocates and binds it from this recording
 	///       worker's transient `VkDescriptorPool` with zero locks, effective for the following
 	///       `Draw` / `DrawIndexed`; the next `BeginFrameSlot` resets the pool for reuse.
 	virtual void BindUniformBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
@@ -727,12 +721,12 @@ public:
 	virtual void DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstIndex = 0, std::int32_t VertexOffset = 0, std::uint32_t FirstInstance = 0) = 0;
 
-	/// @brief GPU-driven indexed draw (`vkCmdDrawIndexedIndirect`). No-op stub on Mobile 1.1.
+	/// @brief GPU-driven indexed draw (`vkCmdDrawIndexedIndirect`).
 	/// @param Stride Byte stride between consecutive `FRHIDrawIndexedIndirectCommand` entries (default 20).
 	virtual void DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
 		std::uint32_t DrawCount, std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
 
-	/// @brief GPU-driven variable-count indexed draw (`vkCmdDrawIndexedIndirectCount`). No-op stub on Mobile 1.1.
+	/// @brief GPU-driven variable-count indexed draw (`vkCmdDrawIndexedIndirectCount`).
 	/// @param CountBuffer Buffer holding one `uint32_t` draw count at `CountOffset` (must have `Indirect` usage).
 	virtual void DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
 		FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
@@ -783,7 +777,7 @@ public:
 	virtual void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) = 0;
 
-	/// @brief GPU-driven indirect compute dispatch (`vkCmdDispatchIndirect`). No-op stub on Mobile 1.1.
+	/// @brief GPU-driven indirect compute dispatch (`vkCmdDispatchIndirect`).
 	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
 
 	// ── Explicit buffer synchronization / copies ───────────────────────────────────────────
@@ -791,9 +785,8 @@ public:
 	/// @brief Records one buffer stage/access dependency (`OldState -> NewState`).
 	///
 	/// Buffers carry no image layout, so the ONLY thing this records is the execution+memory dependency:
-	/// Synchronization2 (`VkBufferMemoryBarrier2` + `vkCmdPipelineBarrier2`) on Desktop/HighEnd, the
-	/// legacy `vkCmdPipelineBarrier` on Mobile. Both spellings come from ONE state table, so a compute
-	/// write followed by a transfer read is correct on both tiers with the same call.
+	/// Synchronization2 (`VkBufferMemoryBarrier2` + `vkCmdPipelineBarrier2`), always. One state table
+	/// feeds it, so a compute write followed by a transfer read is correct with the same call.
 	virtual void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 		ERHIBufferState NewState) = 0;
 
@@ -806,7 +799,6 @@ public:
 	/// @brief `vkCmdFillBuffer(Dst, Offset, SizeBytes, Data)` — fills a 4-byte-aligned range with `Data`.
 	/// @param SizeBytes `0` means `VK_WHOLE_SIZE` (from `Offset` to the end of `Dst`).
 	/// @note Must be recorded OUTSIDE a render pass; `Dst` needs `TransferDst` usage and barrier.
-	///       No-op stub on Mobile 1.1.
 	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
 		std::uint32_t Data) = 0;
 
@@ -829,7 +821,7 @@ public:
 	/// @param FinalState   The layout EVERY mip is left in on return.
 	/// @note The texture must have been created with `TransferSrc | TransferDst` and `MipLevels > 1`.
 	///       A `MipLevels <= 1` texture only gets one `CurrentState -> FinalState` transition.
-	/// @note Tiers: Synchronization2 barriers on Desktop/HighEnd, legacy `vkCmdPipelineBarrier` on Mobile.
+	/// @note Barriers are always Synchronization2 (`vkCmdPipelineBarrier2`).
 	virtual void GenerateMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState = ERHITextureState::TransferDst,
 		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
@@ -846,9 +838,9 @@ public:
 
 	/// @brief `vkCmdResetQueryPool` on the CURRENT slot's timestamp pool (`First .. First+Count-1`).
 	///
-	/// @warning This is the ONLY legal way to recycle a query pool on the Mobile (Vulkan 1.1) track:
-	///          the host-side `vkResetQueryPool` entry point does not exist before 1.2 (it needs the
-	///          `hostQueryReset` feature). Recording the reset inside a command buffer works on both.
+	/// @warning The reset is recorded into the command buffer (`vkCmdResetQueryPool`) rather than issued
+	///          from the host, so it is ordered with the frame's other work and needs no extra host
+	///          synchronization.
 	/// @note Must be recorded OUTSIDE a render pass (it is: the RDG writes it at the head of the frame's
 	///       first command list, before any dynamic-rendering scope is opened).
 	virtual void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) = 0;
@@ -933,8 +925,8 @@ public:
 	/// BVH nodes, visible lists and material table without consuming a descriptor slot each.
 	///
 	/// @return The `VkDeviceAddress`, or `0` when the device does not enable
-	///         `IRHI::GetCapabilities().bBufferDeviceAddress` (the Vulkan 1.1 Mobile tier), when the handle
-	///         is stale, or when the device predates `vkGetBufferDeviceAddress`.
+	///         `IRHI::GetCapabilities().bBufferDeviceAddress` (the Desktop tier), when the handle
+	///         is stale, or when the device did not report the feature.
 	/// @note Buffers created while BDA is available are automatically created with
 	///       `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, so no extra descriptor flag is needed at the call
 	///       site. An address is stable for the buffer's lifetime.
@@ -986,11 +978,11 @@ public:
 
 	/// @brief Registers `Texture` + `Sampler` into the global Set 1 Bindless sampled-texture table.
 	/// @return Dense slot index (`0 .. MaxBindlessTextures - 1`), or `KInvalidBindlessIndex` when
-	///         Bindless is unavailable (Mobile / Desktop), the table is full, or the handle is invalid.
+	///         Bindless is unavailable (Desktop), the table is full, or the handle is invalid.
 	[[nodiscard]] virtual std::uint32_t RegisterBindlessTexture(FRHITextureHandle Texture,
 		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
 
-	/// @brief Releases a slot previously returned by `RegisterBindlessTexture` (safe no-op on Mobile).
+	/// @brief Releases a slot previously returned by `RegisterBindlessTexture` (safe no-op when Bindless is off).
 	virtual void UnregisterBindlessTexture(std::uint32_t BindlessIndex) = 0;
 
 	// ── Compute pipelines / GPU readback ───────────────────────────────────────────────────

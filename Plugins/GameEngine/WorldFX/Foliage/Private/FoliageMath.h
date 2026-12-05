@@ -1,6 +1,6 @@
 /// @file
 /// @brief The meadow mechanism's private arithmetic: configuration clamping, the resolved density-layer
-///        plan and the CPU placement generator the Vulkan 1.1 fallback draws.
+///        plan and the CPU placement reference generator.
 ///
 /// Kept separate from `Public/Foliage/IFoliage.h` on purpose: the public header carries the value math a
 /// consumer needs (the placement kernel, the wind, the interaction stepper, the packing, the frustum), while
@@ -286,7 +286,7 @@ namespace Maho::FoliageDetail
 
 /// @brief Walks the whole layer plan on the CPU and appends the surviving blades to `Out`.
 ///
-/// This is the Vulkan 1.1 fallback's generator AND the oracle the GPU path is cross-checked against: it
+/// This is the CPU reference generator AND the oracle the GPU path is cross-checked against: it
 /// calls `FoliageEvaluateBladePlacementCpu` cell for cell, so the only difference to `Foliage.Generate` is
 /// where the arithmetic runs.
 /// @return The number of blades written (`<= Out.size()`).

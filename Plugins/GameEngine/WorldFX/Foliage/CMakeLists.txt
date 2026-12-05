@@ -5,12 +5,8 @@
 #      caller's `R32_SFloat` height map (steep slope => no grass), samples the caller's density / ecology
 #      mask, sphere-tests the six frustum planes, applies a distance fade-out and `atomicAdd`s the
 #      survivors into a 32 B `FFoliageBladeGpu` compact list while bumping the indirect command's
-#      `instanceCount`. The whole sea is then ONE `DrawIndexedIndirect`.
-#      Mobile (Vulkan 1.1) has no indirect path at all -- `IRHICommandList::DrawIndexedIndirect` is a
-#      documented no-op stub there -- so the plugin switches to a CPU-side DETERMINISTIC placement pass
-#      over the same layer plan (same hash, same filters), uploads the identical 32 B records through the
-#      mapped ring and issues ONE `DrawIndexed`. The grass is genuinely rasterized on BOTH tiers; only
-#      the generator differs.
+#      `instanceCount`. The whole sea is then ONE `DrawIndexedIndirect`. The Vulkan 1.3 Core baseline
+#      always exposes that path, so GPU Compute is the ONLY generator: there is no CPU-emitted draw path.
 #
 #   2. **Multi-frequency rolling wind + a 128x128 `R16G16_SFloat` interaction field.**
 #      The wind is a travelling gust wave plus a flutter octave plus a lateral sway, and the vertex stage

@@ -1,13 +1,13 @@
 /// @file
 /// @brief Pure interface for the ECOLOGY SCATTER + OFFLINE PCG ASSET BAKERY mechanism
 ///        (`IPCGScatterService`): a deterministic Bridson blue-noise scatter engine over a caller-supplied
-///        height field, and the `FPCGMeshData -> NanoMesh Cluster-LOD DAG + MeshSDF -> .masset` production
-///        pipeline.
+///        height field, and the `FScatterSourceMesh -> NanoMesh Cluster-LOD DAG + MeshSDF -> .masset`
+///        production pipeline.
 ///
 /// Design red lines this header encodes (each one is a build-level guarantee, not a convention):
 ///   - **ZERO RHI / ZERO Render / ZERO WorldFX / ZERO GPUDriven / ZERO VirtualTexture.** The header
-///     includes `Math`, the three pure value headers (`PCGGeom/IPCGGeom.h`, `NanoMesh/INanoMesh.h`,
-///     `VoxelSDF/IVoxelSDF.h`) and the `.masset` container header -- nothing else. There is no texture
+///     includes `Math`, the two pure value headers (`NanoMesh/INanoMesh.h`, `VoxelSDF/IVoxelSDF.h`) and
+///     the `.masset` container header -- nothing else. There is no texture
 ///     handle, no pipeline, no command list and no Vulkan type anywhere in the ABI, so `PCGScatter.dll`
 ///     installs in a CLI / cooker / server process and its PE import table stays
 ///     `MahoCore.dll + CRT + KERNEL32.dll`.
@@ -43,7 +43,6 @@
 #include <Core/Module/ServiceRegistry.h>
 #include <Math/IMath.h>
 #include <NanoMesh/INanoMesh.h>
-#include <PCGGeom/IPCGGeom.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -150,14 +149,14 @@ struct FPCGScatterSurfaceSample
 /// @brief Which of the four offline-baked fantasy assets a layer instantiates.
 ///
 /// The ordinals are FROZEN because they are written into `FPCGScatterInstance::ArchetypeId` and travel
-/// into a cooked layout file. They match the order `PCGGeom` grew them in for M4-A, so a layer's
-/// archetype id is also the index of the generator that produces its mesh.
+/// into a cooked layout file. `AssetArchetypeId` selects the mesh a producer supplies for the bake; the
+/// scatter plugin itself only carries the id.
 enum class EPCGScatterArchetypeType : std::uint8_t
 {
-	Tree          = 0, ///< `MakeTree` -- the ancient tree / conifer / cherry.
-	Rock          = 1, ///< `MakeRock` -- the boulder, the cliff block, the floating island.
-	FantasyArch   = 2, ///< `MakeFantasyArch` -- the ruin portal / bridge arch.
-	FantasyTower  = 3, ///< `MakeFantasyTower` -- the spire / mill / castle lookout.
+	Tree          = 0, ///< The ancient tree / conifer / cherry.
+	Rock          = 1, ///< The boulder, the cliff block, the floating island.
+	FantasyArch   = 2, ///< The ruin portal / bridge arch.
+	FantasyTower  = 3, ///< The spire / mill / castle lookout.
 };
 
 /// @brief One ecology layer: what to place, how densely, where it may go and how it is transformed.
@@ -330,17 +329,97 @@ struct FPCGScatterStats
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// 3) The offline PCG asset bakery (`PCGGeom -> NanoMesh + MeshSDF -> .masset`)
+// 3) The offline PCG asset bakery (`FScatterSourceMesh -> NanoMesh + MeshSDF -> .masset`)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The lightweight, dependency-free mesh INPUT of the bake.
+///
+/// This is a pure value type the plugin owns, so the bakery can consume ANY mesh producer without
+/// linking (or even knowing) a geometry plugin: an external Assimp-imported `FStaticMeshAsset` can be
+/// copied in field by field, a procedural generator can fill it, and a unit test can spell one out
+/// literally. The required core is `Positions` + `Indices` + `Normals` + `UV0`; `Tangents` / `Colors` /
+/// the skin streams are optional and must be either empty or exactly parallel to `Positions`.
+struct FScatterSourceMesh
+{
+	/// @brief Object-space vertex positions (one per vertex).
+	std::vector<FVec3> Positions;
+
+	/// @brief Unit outward vertex normals, parallel to `Positions`.
+	std::vector<FVec3> Normals;
+
+	/// @brief Orthogonal unit tangents: `xyz` = tangent, `w` = handedness (`+1` or `-1`).
+	std::vector<FVec4> Tangents;
+
+	/// @brief World-scale UV set 0 (`1` unit == `1` metre of surface), parallel to `Positions`.
+	std::vector<FVec2> UV0;
+
+	/// @brief Linear RGBA vertex colours (`1, 1, 1, 1` when present but never authored).
+	std::vector<FVec4> Colors;
+
+	/// @brief Packed `4 x uint8` bone indices per vertex (low byte = influence 0).
+	std::vector<std::uint32_t> BoneIndices;
+
+	/// @brief Four skin weights per vertex, summing to `1` (only when `BoneIndices` is present).
+	std::vector<FVec4> BoneWeights;
+
+	/// @brief 32-bit triangle list (three indices per triangle).
+	std::vector<std::uint32_t> Indices;
+
+	/// @brief `true` when the required core is self-consistent and every index addresses a vertex.
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		if (Positions.empty() || Indices.empty() || (Indices.size() % 3u) != 0u)
+		{
+			return false;
+		}
+		if (Normals.size() != Positions.size() || UV0.size() != Positions.size())
+		{
+			return false;
+		}
+		if (!Tangents.empty() && Tangents.size() != Positions.size())
+		{
+			return false;
+		}
+		if (!Colors.empty() && Colors.size() != Positions.size())
+		{
+			return false;
+		}
+		if (!BoneWeights.empty() && BoneWeights.size() != Positions.size())
+		{
+			return false;
+		}
+		for (const std::uint32_t Index : Indices)
+		{
+			if (static_cast<std::size_t>(Index) >= Positions.size())
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/// @brief `true` when a per-vertex RGBA colour stream is present.
+	[[nodiscard]] bool HasColors() const noexcept
+	{
+		return Colors.size() == Positions.size() && !Colors.empty();
+	}
+
+	/// @brief `true` when both skin attribute streams are present.
+	[[nodiscard]] bool HasSkinning() const noexcept
+	{
+		return BoneIndices.size() == Positions.size() && BoneWeights.size() == Positions.size()
+			&& !BoneIndices.empty();
+	}
+};
 
 /// @brief One bake job: a procedural mesh, where to write it and the two cook knobs.
 ///
-/// The source mesh is a `PCGGeom` value, so the caller does:
+/// The source mesh is a plain `FScatterSourceMesh` value, so the caller does:
 /// @code
 /// FPCGBakeRequest Request;
-/// Request.SourceMesh     = Geom->MakeTree(TreeDesc);
+/// Request.SourceMesh       = MyMeshProducer();      // any positions/normals/uv0/indices producer
 /// Request.VirtualOutputDir = "/Game/PCG/Fantasy";
-/// Request.AssetBaseName  = "AncientTree";
+/// Request.AssetBaseName    = "AncientTree";
 /// FPCGBakeResult Result;
 /// Scatter->BakePcgMeshToDisk(Request, Result);
 /// @endcode
@@ -349,7 +428,7 @@ struct FPCGScatterStats
 struct FPCGBakeRequest
 {
 	/// @brief The procedural mesh (positions / normals / UV0 / indices, plus optional tangents + colours).
-	FPCGMeshData SourceMesh;
+	FScatterSourceMesh SourceMesh;
 
 	/// @brief Canonical virtual directory (`"/Game/PCG"`), no trailing `/`.
 	std::string VirtualOutputDir = "/Game/PCG";
@@ -448,7 +527,7 @@ public:
 	/// @brief Bakes ONE procedural mesh into a paged NanoMesh `.masset` AND a MeshSDF `.masset`.
 	///
 	/// The steps are the plan's "zero external DCC" workflow:
-	///   1. `FPCGMeshData` (positions / normals / UV0 / indices, plus the optional `Tangents` and
+	///   1. `FScatterSourceMesh` (positions / normals / UV0 / indices, plus the optional `Tangents` and
 	///      `Colors` streams) becomes an `FNanoMeshBuildInput` whose `ExtraAttributes` carry
 	///      `ENanoAttributeType::Tangent` (4 floats, `TangentVec4`) and `ENanoAttributeType::Color`
 	///      (4 floats, `Linear`);

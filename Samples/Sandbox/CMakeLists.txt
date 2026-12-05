@@ -39,14 +39,10 @@ maho_group_sources(MahoSandbox)
 # a VFS and runs the WHOLE `World.*` / `Input.*` / `Physics.*` / `UI.*` surface from a Lua chunk loaded by
 # a VFS `require`, then proves the bindings withdraw cleanly on unload.
 #
-# `PCGGeom` (S2.1) is the same kind of build-order-only entry: `TestPCGGeomPlugin` installs the engine's
-# procedural geometry plugin ALONE (no Log, no Platform, no RHI, no Render) and drives every primitive,
-# the polygon triangulator, the vertex weathering, the batcher, the rig and the analytic 2-bone IK.
-#
-# `PCGTex2D` / `PCGAudio` (S2.3) are build-order-only as well: `TestPCGTex2DAndAudioPlugins` installs each
-# one ALONE and drives the whole CPU bake / synthesis surface. `PCGAudio` is started in its SILENT mode, so
-# the sandbox asserts on the REAL software mixer output (`MixFramesForTest`) on a machine with no sound
-# card at all -- no device, no audio thread, no test-only mock.
+# `PCGScatter` (S2.2) is build-order-only as well: `TestPCGScatterPlugin` installs the ecology-scatter +
+# offline-bake plugin ALONE first (proving it needs nothing at load time), installs `VFS` / `NanoMesh` /
+# `VoxelSDF` afterwards to prove the per-call resolution, and then bakes a closed `FScatterSourceMesh`
+# through `BakePcgMeshToDisk` into a paged NanoMesh + MeshSDF `.masset` pair.
 #
 # `NanoMesh` (S2.4) is the same kind of build-order-only entry: `TestNanoMeshPlugin` installs the pure-CPU
 # Cluster-LOD DAG builder ALONE (no Log, no Platform, no RHI, no Render) and drives a real 512-triangle
@@ -107,19 +103,10 @@ maho_group_sources(MahoSandbox)
 # bijection, the noise's seamless periodicity (`u == u + 1`), the bake's byte-for-byte determinism and the
 # density chain's clear gaps vs dense cores -- through `Maho::GetVolumetricCloud()`, so `VolumetricCloud.lib`
 # is never linked.
-# `GPUParticles` (M3-B) is the same kind of entry: `TestGPUParticlesPlugin` installs the GPU-particle
-# plugin ALONE (no Log, no Platform, no RHI, no Render, no VoxelSDF) and grades the whole CPU half -- the
-# 3D curl-noise field's numerical divergence (`|div v| < 1e-3`, which is what a discrete `curl(psi)` gives
-# for free because the mixed partials cancel in the same central difference), the lossless spawn-rate
-# accumulator, the lifetime expiry + slot recycling of a 40-frame run, the `GroundPlaneY` bounce
-# (clamped onto the floor, `vel.y` reversed and scaled by `Restitution`, the tangential speed damped by
-# `Friction`, energy strictly lost) and the external SDF resolve (pushed back out to `radius` from the
-# surface, a real upward bounce, zero penetration) -- through `Maho::GetGPUParticles()`, so
-# `GPUParticles.lib` is never linked.
 add_dependencies(MahoSandbox SandboxPlugin Paths Config Log ECS GameWorld SceneMirror UI Asset
 	StandardAssets RenderKit Script LuaScript VFS Reflect Archive Transaction FileWatch Platform
-	Physics NanoMesh ScriptBindings PCGGeom PCGScatter PCGTex2D PCGAudio VirtualTexture SpatialAccel
-	VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage VolumetricCloud GPUParticles)
+	Physics NanoMesh ScriptBindings PCGScatter VirtualTexture SpatialAccel
+	VoxelSDF SurfaceCache Atmosphere PostProcess Terrain Water Foliage VolumetricCloud)
 
 # Header-only interface targets ONLY: include paths, zero plugin .lib imports.
 target_link_libraries(MahoSandbox PRIVATE
@@ -147,16 +134,13 @@ target_link_libraries(MahoSandbox PRIVATE
 	Physics.Interfaces
 	NanoMesh.Interfaces
 	ScriptBindings.Interfaces
-	PCGGeom.Interfaces
 	# `PCGScatter/IPCGScatter.h` (M4-B installs the plugin ALONE first -- proving it has no runtime
 	# dependency at all -- scatters a three-layer ecology over a real height field, audits every spacing /
-	# suppression / spline / filter rule, and then drives the whole `PCGGeom -> NanoMesh + MeshSDF ->
-	# `.masset` -> VFS -> decode` production loop) is header-only too: include paths only, zero `.lib`.
-	# Its `NanoMesh.Interfaces` / `VoxelSDF.Interfaces` / `Asset.Interfaces` dependencies are the same
-	# headers this target already names transitively.
+	# suppression / spline / filter rule, and then drives the whole `FScatterSourceMesh -> NanoMesh +
+	# MeshSDF -> `.masset` -> VFS -> decode` production loop) is header-only too: include paths only, zero
+	# `.lib`. Its `NanoMesh.Interfaces` / `VoxelSDF.Interfaces` / `Asset.Interfaces` dependencies are the
+	# same headers this target already names transitively.
 	PCGScatter.Interfaces
-	PCGTex2D.Interfaces
-	PCGAudio.Interfaces
 	VirtualTexture.Interfaces
 	SpatialAccel.Interfaces
 	VoxelSDF.Interfaces
@@ -179,11 +163,6 @@ target_link_libraries(MahoSandbox PRIVATE
 	# sum, the dual-lobe phase, the spherical-shell intersection, the Bayer schedule, the periodic noise and
 	# the density chain) is header-only too: include paths only, zero `.lib`.
 	VolumetricCloud.Interfaces
-	# `GPUParticles/IGPUParticles.h` (M3-B grades the 64 B record layout, the divergence-free curl field, the
-	# spawn-rate accumulator, the lifetime recycling, both collision paths and the Reverse-Z soft-depth
-	# linearisation -- and re-exposes the header-only `KVoxelSdfGlsl` snippet its stages reuse) is header-only
-	# too: include paths only, zero `.lib`. `VoxelSDF.Interfaces` above already supplies the voxel snippet.
-	GPUParticles.Interfaces
 )
 target_include_directories(MahoSandbox PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/Public"

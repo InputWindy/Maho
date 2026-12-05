@@ -33,7 +33,7 @@
 ///      EXACTLY once: a reprojected pixel always inherits a value that was marched one cycle ago at most.
 ///
 /// @note This header is PURE MECHANISM: `Math` + the header-only `RHI.Interfaces`. It names no
-///       `Atmosphere` / `PostProcess` / `Terrain` / `Water` / `Foliage` / `GPUParticles` / `VoxelSDF` /
+///       `Atmosphere` / `PostProcess` / `Terrain` / `Water` / `Foliage` / `VoxelSDF` /
 ///       `NanoMesh` / `GPUDriven` / `VirtualTexture` / `Projects/*` symbol -- every external texture the
 ///       pass consumes (the opaque scene's Reverse-Z depth) is a bare `FRHITextureHandle` supplied by the
 ///       caller. `VolumetricCloud.dll` therefore imports nothing but `MahoCore.dll + CRT + KERNEL32.dll`

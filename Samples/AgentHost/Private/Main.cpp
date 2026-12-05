@@ -12,7 +12,7 @@
 /// docking, no menu bar, no panel framework and no second GUI context anywhere in this process -- the
 /// UI stack here is a single-context game renderer (`Scene3DColor` -> `GameCompositeColor`).
 ///
-/// Automated switches (every one of them works headless AND on a real window, Desktop and Mobile alike):
+/// Automated switches (every one of them works headless AND on a real window, Desktop and HighEnd alike):
 ///   - `--test-assets`: writes a REAL `.png` / `.obj` / `.gltf` / `.tga` into `<exe>/Saved/AgentHostTest/`,
 ///     round-trips the first two through the asset plugin, hands the `.gltf` + `.tga` to
 ///     `IAssimpImporterService` (which produces `T_*` / `M_*` / `SM_*` / `PF_*` `.masset` files), indexes
@@ -35,7 +35,7 @@
 ///     AND the per-frame submission order (`MeshFeature.DrawMeshes` strictly before `UIFeature.DrawUI`,
 ///     because the UI composite SAMPLES the image the mesh pass wrote);
 ///   - `--frames=N` runs N frames and then asserts 0 validation errors / 0 failures (0 = interactive);
-///   - `--headless`, `--feature-level=desktop|mobile|highend`.
+///   - `--headless`, `--feature-level=desktop|highend`.
 ///
 /// M3 of the AI-Native MCP route turned this host into the REAL transport endpoint of the route:
 ///   - `--mcp-stdio` mounts the engine as an MCP CHILD PROCESS. `MAHO_LOG_STDERR=1` is exported BEFORE
@@ -383,10 +383,6 @@ bool RenderOneFrameForCapture(void* UserData)
 
 [[nodiscard]] Maho::ERHIFeatureLevel ParseFeatureLevel(std::string_view Text) noexcept
 {
-	if (EqualsIgnoreCase(Text, "mobile"))
-	{
-		return Maho::ERHIFeatureLevel::Mobile;
-	}
 	if (EqualsIgnoreCase(Text, "desktop"))
 	{
 		return Maho::ERHIFeatureLevel::Desktop;
@@ -3363,7 +3359,13 @@ return Actor
 		}
 
 		// ── `--test-capture`: the AI EYE ───────────────────────────────────────────────────────
-		if (bTestCapture && Frame == KFrameCapture && !bCaptureVerified)
+		//
+		// The capture frame is `KFrameCapture` UNLESS the hot-reload script is also enabled: that script
+		// unplugs `MeshFeature` at frame 10 and replugs it at 15, so frame 11 would capture a frame with no
+		// mesh feature registered at all (a flat backdrop, which is exactly what the assertions below
+		// reject). It therefore waits one frame past the replug, so both scripts keep their own contract.
+		const std::uint64_t CaptureFrame = bTestHotReload ? (KFrameHotReplugMesh + 1u) : KFrameCapture;
+		if (bTestCapture && Frame == CaptureFrame && !bCaptureVerified)
 		{
 			bCaptureVerified = true;
 			const std::size_t CaptureSlot =

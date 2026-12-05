@@ -1,10 +1,9 @@
 /// @file
-/// @brief Command-list recording (both tiers) and the `PerSlot x PerWorker` pool manager.
+/// @brief Command-list recording and the `PerSlot x PerWorker` pool manager.
 
 #include "VulkanCommandList.h"
 
 #include "VulkanContext.h"
-#include "VulkanRenderPassCache.h"
 
 #include <Core/Base/Fatal.h>
 #include <Log/ILog.h>
@@ -35,11 +34,10 @@ constexpr std::uint32_t KStorageDescriptorsPerPool  = 1024;
 } // namespace
 
 FVulkanCommandList::FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
-	FVulkanRenderPassCache& InRenderPassCache, FWorkerCommandBucket& InBucket,
+	FWorkerCommandBucket& InBucket,
 	VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle)
 	: Context(InContext)
 	, Resources(InResources)
-	, RenderPassCache(InRenderPassCache)
 	, Bucket(InBucket)
 	, CommandBuffer(InCommandBuffer)
 	, Handle(InHandle)
@@ -135,8 +133,7 @@ void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextur
 		return;
 	}
 
-	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState,
-		Context.Capabilities().bSynchronization2);
+	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState);
 }
 
 void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
@@ -148,8 +145,6 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 
 	std::uint32_t                                              ColorCount = 0;
 	std::array<VkRenderingAttachmentInfo, KMaxColorAttachments> ColorAttachments{};
-	std::array<VkImageView, KMaxColorAttachments + 1>           Views{};
-	std::array<VkFormat, KMaxColorAttachments>                  ColorFormats{};
 
 	for (const FRHIRenderingColorAttachment& Attachment : Info.ColorAttachments)
 	{
@@ -177,8 +172,6 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 		// table then reads `0x3F800000` where it asked for `1`. `FRHIClearColor` stays the interface (it
 		// carries no format), so the integer arm is selected from the texture's own format and the value
 		// is the one the caller spelled (e.g. `{7, 9, 0, 0}` -> `{7u, 9u, 0u, 0u}`).
-		// @note The same union is what the Mobile path copies into `VkClearValue`, so one branch covers
-		//       both tiers: dynamic rendering reads it directly, the cached `VkRenderPass` via `pClearValues`.
 		if (IsIntegerColorFormat(Resolved.Format))
 		{
 			Out.clearValue.color.uint32[0] = static_cast<std::uint32_t>(Attachment.ClearValue.R);
@@ -191,15 +184,11 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			Out.clearValue.color = VkClearColorValue{ { Attachment.ClearValue.R,
 				Attachment.ClearValue.G, Attachment.ClearValue.B, Attachment.ClearValue.A } };
 		}
-		Views[ColorCount] = Resolved.View;
-		ColorFormats[ColorCount] = Resolved.VkFormat;
 		++ColorCount;
 	}
 
 	bool                      bHasDepth       = false;
 	VkRenderingAttachmentInfo DepthAttachment{};
-	VkImageView               DepthView      = VK_NULL_HANDLE;
-	VkFormat                  DepthFormat    = VK_FORMAT_UNDEFINED;
 
 	if (Info.DepthAttachment != nullptr)
 	{
@@ -216,92 +205,27 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 		DepthAttachment.storeOp       = ToVkStoreOp(Info.DepthAttachment->StoreOp);
 		DepthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{
 			Info.DepthAttachment->ClearDepth, 0 };
-		DepthView   = Resolved.View;
-		DepthFormat = Resolved.VkFormat;
-		bHasDepth   = true;
+		bHasDepth = true;
 	}
 
 	const VkExtent2D Area{ Info.RenderArea.Width, Info.RenderArea.Height };
 
-	if (Context.Capabilities().bDynamicRendering)
-	{
-		// Desktop / HighEnd: no render pass, no framebuffer, no attachment objects at all.
-		VkRenderingInfo Rendering{};
-		Rendering.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
-		Rendering.renderArea           = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
-		Rendering.layerCount           = 1;
-		Rendering.colorAttachmentCount = ColorCount;
-		Rendering.pColorAttachments    = ColorCount > 0 ? ColorAttachments.data() : nullptr;
-		Rendering.pDepthAttachment     = bHasDepth ? &DepthAttachment : nullptr;
+	// Dynamic Rendering: no render pass, no framebuffer, no attachment objects at all.
+	VkRenderingInfo Rendering{};
+	Rendering.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	Rendering.renderArea           = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
+	Rendering.layerCount           = 1;
+	Rendering.colorAttachmentCount = ColorCount;
+	Rendering.pColorAttachments    = ColorCount > 0 ? ColorAttachments.data() : nullptr;
+	Rendering.pDepthAttachment     = bHasDepth ? &DepthAttachment : nullptr;
 
-		vkCmdBeginRendering(CommandBuffer, &Rendering);
-		bRendering = true;
-	}
-	else
-	{
-		// Mobile: synthesise the legacy objects the caller never has to know about.
-		FVulkanRenderPassKey Key{};
-		Key.ColorCount = ColorCount;
-		for (std::uint32_t Index = 0; Index < ColorCount; ++Index)
-		{
-			Key.ColorFormats[Index]  = ColorFormats[Index];
-			Key.ColorLoadOps[Index]  = ColorAttachments[Index].loadOp;
-			Key.ColorStoreOps[Index] = ColorAttachments[Index].storeOp;
-		}
-		Key.bHasDepth    = bHasDepth;
-		Key.DepthFormat  = DepthFormat;
-		Key.DepthLoadOp  = DepthAttachment.loadOp;
-		Key.DepthStoreOp = DepthAttachment.storeOp;
-
-		const VkRenderPass RenderPass = RenderPassCache.GetOrCreateRenderPass(Key);
-		if (RenderPass == VK_NULL_HANDLE)
-		{
-			MAHO_LOG_ERROR("RHI.CommandList", "mobile BeginRendering could not build a VkRenderPass");
-			return;
-		}
-
-		if (bHasDepth)
-		{
-			Views[ColorCount] = DepthView;
-		}
-		const std::span<const VkImageView> ViewSpan(Views.data(), ColorCount + (bHasDepth ? 1u : 0u));
-		const VkFramebuffer Framebuffer = RenderPassCache.GetOrCreateFramebuffer(RenderPass, ViewSpan,
-			Area.width, Area.height);
-		if (Framebuffer == VK_NULL_HANDLE)
-		{
-			MAHO_LOG_ERROR("RHI.CommandList", "mobile BeginRendering could not build a VkFramebuffer");
-			return;
-		}
-
-		std::array<VkClearValue, KMaxColorAttachments + 1> ClearValues{};
-		std::uint32_t                                      ClearCount = 0;
-		for (std::uint32_t Index = 0; Index < ColorCount; ++Index)
-		{
-			ClearValues[ClearCount].color = ColorAttachments[Index].clearValue.color;
-			++ClearCount;
-		}
-		if (bHasDepth)
-		{
-			ClearValues[ClearCount].depthStencil = DepthAttachment.clearValue.depthStencil;
-			++ClearCount;
-		}
-
-		VkRenderPassBeginInfo BeginInfo{};
-		BeginInfo.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		BeginInfo.renderPass      = RenderPass;
-		BeginInfo.framebuffer     = Framebuffer;
-		BeginInfo.renderArea      = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
-		BeginInfo.clearValueCount = ClearCount;
-		BeginInfo.pClearValues    = ClearValues.data();
-
-		vkCmdBeginRenderPass(CommandBuffer, &BeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-		bRendering = true;
-	}
+	vkCmdBeginRendering(CommandBuffer, &Rendering);
+	bRendering = true;
 
 	if (Area.width > 0 && Area.height > 0)
 	{
-		// Both tiers use dynamic viewport/scissor; seeding them from the render area means an upper
-		// layer that forgets to set them still records a valid draw instead of undefined state.
+		// Dynamic viewport/scissor; seeding them from the render area means an upper layer that forgets
+		// to set them still records a valid draw instead of undefined state.
 		SetViewport(0.0f, 0.0f, static_cast<float>(Area.width), static_cast<float>(Area.height));
 		SetScissor(0, 0, Area.width, Area.height);
 	}
@@ -314,14 +238,7 @@ void FVulkanCommandList::EndRendering()
 		return;
 	}
 
-	if (Context.Capabilities().bDynamicRendering)
-	{
-		vkCmdEndRendering(CommandBuffer);
-	}
-	else
-	{
-		vkCmdEndRenderPass(CommandBuffer);
-	}
+	vkCmdEndRendering(CommandBuffer);
 	bRendering = false;
 }
 
@@ -862,11 +779,6 @@ void FVulkanCommandList::DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint6
 	{
 		return;
 	}
-	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
-	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
-	{
-		return;
-	}
 
 	FVulkanBuffer Resolved;
 	if (!Resources.GetBuffer(ArgBuffer, Resolved))
@@ -901,8 +813,7 @@ void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState 
 		return;
 	}
 
-	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState,
-		Context.Capabilities().bSynchronization2);
+	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState);
 }
 
 void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
@@ -938,10 +849,6 @@ void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
 	std::uint64_t SizeBytes, std::uint32_t Data)
 {
 	if (!bRecording)
-	{
-		return;
-	}
-	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
 	{
 		return;
 	}
@@ -1002,12 +909,11 @@ void FVulkanCommandList::GenerateMipmaps(FRHITextureHandle Texture, ERHITextureS
 		return;
 	}
 
-	// The ONE shared chain recorder (see `RecordMipmapChain`): per-level barriers, linear blits, and the
-	// Synchronization2 / legacy split all live there so the command-list path and the one-shot
-	// `IRHI::GenerateTextureMipmaps` path cannot drift apart.
+	// The ONE shared chain recorder (see `RecordMipmapChain`): per-level barriers and linear blits all
+	// live there so the command-list path and the one-shot `IRHI::GenerateTextureMipmaps` path cannot
+	// drift apart.
 	(void)RecordMipmapChain(CommandBuffer, Resolved.Image, Resolved.Aspect, Resolved.Width,
-		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState,
-		Context.Capabilities().bSynchronization2);
+		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState);
 }
 
 void FVulkanCommandList::BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter)
@@ -1219,10 +1125,8 @@ void FVulkanCommandList::ResetTimestampQueries(std::uint32_t First, std::uint32_
 		return;
 	}
 
-	// The Mobile (Vulkan 1.1) track has no host-side reset at all — `vkResetQueryPool` needs the 1.2
-	// `hostQueryReset` feature — so the reset is ALWAYS recorded into the command stream. That single
-	// spelling is legal on both tiers, and it keeps the "reset before any write in this frame" ordering
-	// inside the same submission as the writes it protects.
+	// The reset is recorded into the command stream so it stays ordered with the writes it protects,
+	// inside the same submission, and needs no extra host-side synchronization.
 	vkCmdResetQueryPool(CommandBuffer, Bucket.TimestampQueryPool, First, Count);
 }
 
@@ -1286,11 +1190,6 @@ void FVulkanCommandList::DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::ui
 	{
 		return;
 	}
-	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
-	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
-	{
-		return;
-	}
 	if (DrawCount > 1 && !Context.Capabilities().bMultiDrawIndirect)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
@@ -1333,15 +1232,10 @@ void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, st
 	{
 		return;
 	}
-	// Mobile 1.1: GPU-driven indirect path intentionally left as a safe no-op stub.
-	if (Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile)
-	{
-		return;
-	}
 	if (!Context.Capabilities().bDrawIndirectCount)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
-			"DrawIndexedIndirectCount requires Vulkan 1.2 drawIndirectCount");
+			"DrawIndexedIndirectCount requires the Vulkan 1.2 drawIndirectCount feature");
 		return;
 	}
 
@@ -1387,14 +1281,13 @@ FVulkanCommandListManager::~FVulkanCommandListManager()
 }
 
 void FVulkanCommandListManager::Initialize(FVulkanContext& InContext,
-	FVulkanResourceManager& InResources, FVulkanRenderPassCache& InRenderPassCache,
-	std::size_t InFramesInFlight, std::size_t InParallelWorkerSlots)
+	FVulkanResourceManager& InResources, std::size_t InFramesInFlight,
+	std::size_t InParallelWorkerSlots)
 {
 	Shutdown();
 
 	Context         = &InContext;
 	Resources       = &InResources;
-	RenderPassCache = &InRenderPassCache;
 	FramesInFlight  = (std::max)(std::size_t{ 1 }, InFramesInFlight);
 	WorkerSlots     = (std::max)(std::size_t{ 1 }, InParallelWorkerSlots);
 
@@ -1463,7 +1356,6 @@ void FVulkanCommandListManager::Shutdown()
 	SlotGenerations.clear();
 	Context         = nullptr;
 	Resources       = nullptr;
-	RenderPassCache = nullptr;
 	FramesInFlight  = 0;
 	WorkerSlots     = 0;
 }
@@ -1551,7 +1443,7 @@ IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
 		const FRHICommandListHandle Handle{ EncodedIndex, SlotGenerations[Slot] };
 
 		Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
-			*RenderPassCache, Bucket, CommandBuffer, Handle));
+			Bucket, CommandBuffer, Handle));
 	}
 
 	FVulkanCommandList& Acquired = *Bucket.Lists[Bucket.NextFreeIndex++];

@@ -27,7 +27,6 @@
 
 #include "VulkanCommandList.h"
 #include "VulkanContext.h"
-#include "VulkanRenderPassCache.h"
 #include "VulkanResources.h"
 #include "VulkanSwapchain.h"
 
@@ -77,10 +76,6 @@ constexpr const char* KValidationCVar      = "r.RHI.Validation";
 [[nodiscard]] ERHIFeatureLevel ParseFeatureLevel(std::string_view Text,
 	ERHIFeatureLevel Fallback) noexcept
 {
-	if (EqualsIgnoreCase(Text, "Mobile"))
-	{
-		return ERHIFeatureLevel::Mobile;
-	}
 	if (EqualsIgnoreCase(Text, "Desktop"))
 	{
 		return ERHIFeatureLevel::Desktop;
@@ -231,7 +226,6 @@ private:
 
 	FThreadedServer           Server{ "RHI" };
 	FVulkanContext            Context;
-	FVulkanRenderPassCache    RenderPassCache;
 	FVulkanResourceManager    Resources;
 	FVulkanCommandListManager CommandLists;
 	FVulkanSwapchain          Swapchain;
@@ -294,7 +288,7 @@ bool FVulkanRHIModule::Startup(FModuleContext& ModuleContext)
 		(void)CVars->RegisterInt(KVSyncCVar, 1,
 			"0 = mailbox/immediate present (no vsync), 1 = FIFO vsync.", ECVarFlags::Shipping);
 		(void)CVars->RegisterString(KFeatureLevelCVar, "HighEnd",
-			"Highest allowed RHI feature level: Mobile | Desktop | HighEnd.",
+			"Highest allowed RHI feature level: Desktop | HighEnd.",
 			ECVarFlags::Shipping);
 #if MAHO_DO_CHECK
 		(void)CVars->RegisterInt(KValidationCVar, 1,
@@ -451,9 +445,8 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 		return false;
 	}
 
-	RenderPassCache.Initialize(Context.GetDevice());
-	Resources.Initialize(Context, RenderPassCache, FramesInFlight);
-	CommandLists.Initialize(Context, Resources, RenderPassCache, FramesInFlight, WorkerSlots);
+	Resources.Initialize(Context, FramesInFlight);
+	CommandLists.Initialize(Context, Resources, FramesInFlight, WorkerSlots);
 
 	if (!bHeadlessMode)
 	{
@@ -793,8 +786,6 @@ void FVulkanRHIModule::ShutdownOnServer()
 	Context.WaitDeviceIdle();
 
 	CommandLists.Shutdown();
-	// Framebuffers must go before the image views they reference, and the swapchain before the device.
-	RenderPassCache.Shutdown();
 	Resources.Shutdown();
 	Swapchain.Shutdown();
 	DestroyFrameSyncObjects();
@@ -972,7 +963,6 @@ std::uint32_t FVulkanRHIModule::RegisterBindlessTexture(FRHITextureHandle Textur
 	ERHISamplerType Sampler)
 {
 	if (!bInitialized.load(std::memory_order_acquire)
-		|| Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile
 		|| !Context.Capabilities().bBindless)
 	{
 		return KInvalidBindlessIndex;
@@ -986,7 +976,6 @@ std::uint32_t FVulkanRHIModule::RegisterBindlessTexture(FRHITextureHandle Textur
 void FVulkanRHIModule::UnregisterBindlessTexture(std::uint32_t BindlessIndex)
 {
 	if (!bInitialized.load(std::memory_order_acquire)
-		|| Context.Capabilities().FeatureLevel == ERHIFeatureLevel::Mobile
 		|| !Context.Capabilities().bBindless)
 	{
 		return;
@@ -1158,7 +1147,6 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 	}
 
 	const VkCommandBuffer CommandBuffer = PresentCommandBuffers[Slot];
-	const bool            bUseSync2     = Context.Capabilities().bSynchronization2;
 
 	VkCommandBufferBeginInfo BeginInfo{};
 	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1178,7 +1166,7 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 	if (bBlit)
 	{
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::Undefined, ERHITextureState::TransferDst, bUseSync2);
+			ERHITextureState::Undefined, ERHITextureState::TransferDst);
 
 		VkImageBlit Blit{};
 		Blit.srcSubresource = VkImageSubresourceLayers{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -1194,13 +1182,13 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 			SwapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Blit, VK_FILTER_LINEAR);
 
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::TransferDst, ERHITextureState::Present, bUseSync2);
+			ERHITextureState::TransferDst, ERHITextureState::Present);
 	}
 	else
 	{
 		// No usable source texture: still hand the image over to the presentation engine legally.
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::Undefined, ERHITextureState::Present, bUseSync2);
+			ERHITextureState::Undefined, ERHITextureState::Present);
 	}
 
 	if (vkEndCommandBuffer(CommandBuffer) != VK_SUCCESS)

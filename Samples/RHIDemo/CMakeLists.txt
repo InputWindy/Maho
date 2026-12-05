@@ -1,10 +1,10 @@
 # End-to-end verification executable for the Step 2.2 RHI plugin (plus the S1.1 / S2.2 render + GPU
-# material slices it now covers).
+# baseline slices it now covers).
 #
 # It links NO plugin DLL: only the anonymous-host runtime (`MahoRuntime`) and header-only interface
-# targets. `RHI` / `Platform` / `Config` / `Log` / `Render` / `PCGMaterial` reach it exclusively through
+# targets. `RHI` / `Platform` / `Config` / `Log` / `Render` reach it exclusively through
 # `Maho::GetService<T>()` at runtime, so the PE import table of MahoRHIDemo.exe can never contain
-# RHI.dll, Render.dll or PCGMaterial.dll (verified with `dumpbin /DEPENDENTS`).
+# RHI.dll or Render.dll (verified with `dumpbin /DEPENDENTS`).
 add_executable(MahoRHIDemo
 	Private/Main.cpp
 )
@@ -57,14 +57,9 @@ maho_group_sources(MahoRHIDemo)
 # header-only `.Interfaces` target. `P4.7` bakes the three noise assets on the GPU, raymarches the cloud
 # deck with the Beer-Powder + multiple-scattering light model, converges sixteen 4x4-Bayer frames and grades
 # the ground shadow map -- zero `.lib`, zero `vulkan.h`.
-# `GPUParticles` (M3-B) is the same kind of entry: `GPUParticles.dll` is installed by `StartupModules` and
-# resolved through `Maho::GetGPUParticles()`, so this target names only its header-only `.Interfaces` target.
-# `P4.8` builds a sphere SDF through the SEPARATE `VoxelSDF` plugin, hands its two 3D textures to the particle
-# plugin as bare handles, runs 25 frames of `Emit -> Simulate -> Compact -> Draw`, and grades the readback
-# (zero penetrations, a real rebound, ONE indirect draw per frame) -- zero `.lib`, zero `vulkan.h`.
-add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render PCGMaterial PCGGeom PCGScatter
+add_dependencies(MahoRHIDemo Paths Name Config Log Platform RHI Render
 	GPUDriven NanoMesh VFS VirtualTexture SpatialAccel VoxelSDF SurfaceCache Atmosphere PostProcess
-	Terrain Water Foliage VolumetricCloud GPUParticles)
+	Terrain Water Foliage VolumetricCloud)
 
 target_link_libraries(MahoRHIDemo PRIVATE
 	MahoRuntime
@@ -75,14 +70,12 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	Platform.Interfaces
 	RHI.Interfaces
 	Render.Interfaces
-	PCGMaterial.Interfaces
-	# `PCGGeom/IPCGGeom.h` (M4-A's four fantasy generators) and `PCGScatter/IPCGScatter.h` (M4-B's
-	# blue-noise scatter + the `PCGGeom -> NanoMesh + MeshSDF -> .masset` bakery) are header-only too:
-	# `P4.9` drives both through `Maho::GetPCGGeomService()` / `Maho::GetPCGScatter()` and never links a
-	# `.lib`, so the demo's PE import table stays free of both DLLs. Their `NanoMesh.Interfaces` /
+	# `PCGScatter/IPCGScatter.h` (M4-B's blue-noise scatter + the
+	# `FScatterSourceMesh -> NanoMesh + MeshSDF -> .masset` bakery) is header-only too:
+	# the demo drives it through `Maho::GetPCGScatter()` and never links a
+	# `.lib`, so the demo's PE import table stays free of the DLL. Its `NanoMesh.Interfaces` /
 	# `VoxelSDF.Interfaces` / `Asset.Interfaces` / `VFS.Interfaces` dependencies are the same headers this
 	# target already names transitively.
-	PCGGeom.Interfaces
 	PCGScatter.Interfaces
 	GPUDriven.Interfaces
 	NanoMesh.Interfaces
@@ -124,11 +117,6 @@ target_link_libraries(MahoRHIDemo PRIVATE
 	# multiple-scattering cloud layer, converges the 4x4 Bayer reconstruction and imports the public
 	# `KVolumetricCloudGlsl` snippet) is header-only too: include paths only, zero `.lib`.
 	VolumetricCloud.Interfaces
-	# `GPUParticles/IGPUParticles.h` (P4.8 drives the whole particle loop, imports the public
-	# `KParticlesGlsl` snippet -- which itself re-exposes the header-only `KVoxelSdfGlsl` -- and hands the
-	# plugin two bare `VoxelSDF` textures plus a plain CPU callback) is header-only too: include paths only,
-	# zero `.lib`.
-	GPUParticles.Interfaces
 )
 target_compile_features(MahoRHIDemo PRIVATE cxx_std_20)
 

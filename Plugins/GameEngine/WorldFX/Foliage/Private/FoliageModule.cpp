@@ -1,6 +1,6 @@
 /// @file
 /// @brief Anonymous `Foliage.dll`: the GPU grass-sea generator, the elastic interaction field, the
-///        multi-frequency wind and the two draw paths (indirect on HighEnd, indexed on Mobile 1.1).
+///        multi-frequency wind and the single `DrawIndexedIndirect` draw path.
 ///
 /// Structure (why it is shaped this way):
 ///   - **The CPU half installs with NO device.** The placement kernel, the wind, the interaction stepper,
@@ -11,9 +11,9 @@
 ///     colour all arrive as plain `FRHITextureHandle`s in `FFoliageDrawDesc`, and the only geometry this
 ///     module owns is the static 10-vertex / 24-index blade strip, built once in `Initialize`.
 ///   - **Nothing on the draw path blocks.** The per-frame block is `CpuToGpu` (a `memcpy`), the blades are
-///     produced by a compute dispatch (HighEnd) or by a `memcpy` into the mapped blade buffer (Mobile), and
-///     the field is written by another dispatch. The only blocking uploads in the whole module are the
-///     INIT-time blade strip and the field's zero-fill.
+///     produced by a compute dispatch into a `GpuOnly` blade buffer, and the field is written by another
+///     dispatch. The only blocking uploads in the whole module are the INIT-time blade strip and the
+///     field's zero-fill.
 ///   - **The reset that makes the atomic append safe lives in the interaction pass.** `Foliage.Interaction`
 ///     is the frame's first dispatch, so it can reset `instanceCount` without racing the generator's
 ///     `atomicAdd`s -- a reset inside the appending dispatch would be a data race, and a reset in a separate
@@ -84,7 +84,7 @@ public:
 	void Shutdown() override;
 	[[nodiscard]] bool IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] bool IsGpuReady() const noexcept override { return bGpuReady; }
-	[[nodiscard]] bool IsGpuGenerationActive() const noexcept override { return bGpuGenerate; }
+	[[nodiscard]] bool IsGpuGenerationActive() const noexcept override { return bGpuReady; }
 	[[nodiscard]] FFoliageConfig GetConfig() const noexcept override { return Config; }
 	[[nodiscard]] std::span<const FFoliageLayerPlan> GetLayerPlan() const noexcept override
 	{
@@ -154,7 +154,6 @@ private:
 
 	bool bInitialized   = false;
 	bool bGpuReady      = false;
-	bool bGpuGenerate   = false;
 	bool bGpuInteraction = false;
 
 	// Geometry / buffers
@@ -303,7 +302,7 @@ bool FFoliageModule::Initialize(const FFoliageConfig& InConfig)
 		static_cast<double>(Config.SlopeThreshold),
 		static_cast<double>(Config.Wind.GustAmplitude),
 		static_cast<double>(Config.Wind.GustFrequency),
-		bGpuReady ? "ready" : "absent", bGpuGenerate ? "GPU" : "CPU",
+		bGpuReady ? "ready" : "absent", bGpuReady ? "GPU" : "CPU",
 		bGpuInteraction ? "GPU" : "CPU");
 	return true;
 }
@@ -496,12 +495,11 @@ bool FFoliageModule::EnsureGpuResources()
 	IRHI& Rhi = *RHI;
 
 	// ── 0) Which path is available? ───────────────────────────────────────────────────────────────
-	// `IRHICommandList::DrawIndexedIndirect` is a documented no-op stub on the Vulkan 1.1 / Mobile track,
-	// so the GPU generator is only the authority when the device is NOT on that track. The interaction
-	// field needs `shaderStorageImageExtendedFormats` (R16G16_SFloat is not a mandatory storage format);
-	// without it the field stays CPU-side and the meadow simply has no footprints.
+	// The Vulkan 1.3 Core baseline always exposes `DrawIndexedIndirect`, so GPU Compute is the ONLY
+	// generator. The interaction field additionally needs `shaderStorageImageExtendedFormats`
+	// (R16G16_SFloat is not a mandatory storage format); without it the field stays CPU-side and the
+	// meadow simply has no footprints.
 	const FRHICapabilities& Caps = Rhi.GetCapabilities();
-	bGpuGenerate = (Caps.FeatureLevel != ERHIFeatureLevel::Mobile);
 	bGpuInteraction = Caps.bExtendedStorageImageFormats && Config.Interaction.bEnabled;
 
 	if (!CreateBladeMesh(Rhi))
@@ -510,15 +508,13 @@ bool FFoliageModule::EnsureGpuResources()
 	}
 
 	// ── 1) The compact blade buffer ───────────────────────────────────────────────────────────────
-	// On the GPU path it is device-local and only the compute pass writes it; on the CPU path it has to be
-	// host-visible because the fallback generator memcpy's the identical records into it (still a
-	// non-blocking mapped write, so `GetBlockingUploadCount()` does not move either way).
+	// Device-local and only ever written by the compute pass; the host never touches the blade records.
 	const std::uint64_t BladeBytes =
 		static_cast<std::uint64_t>(Config.MaxVisibleBlades) * KFoliageBladeGpuBytes;
 	FRHIBufferDesc BladeDesc{};
 	BladeDesc.SizeBytes = BladeBytes;
 	BladeDesc.Usage = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
-	BladeDesc.Memory = bGpuGenerate ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu;
+	BladeDesc.Memory = ERHIMemoryUsage::GpuOnly;
 	BladeDesc.DebugName = "Foliage.VisibleBlades";
 	BladeBuffer = Rhi.CreateBuffer(BladeDesc);
 	if (!BladeBuffer.IsValid())
@@ -710,7 +706,7 @@ bool FFoliageModule::EnsureGpuResources()
 				* Config.Interaction.Resolution, FVec2{ 0.0f, 0.0f });
 	}
 
-	Stats.bGpuGeneration = bGpuGenerate;
+	Stats.bGpuGeneration = true;
 	Stats.bGpuInteraction = bGpuInteraction;
 	Stats.MaxVisibleBlades = Config.MaxVisibleBlades;
 	bGpuReady = true;
@@ -780,7 +776,6 @@ void FFoliageModule::ReleaseGpuResources()
 	InteractionTexture = FRHITextureHandle{};
 	FieldTextureState = ERHITextureState::ShaderRead;
 	bInteractionRecorded = false;
-	bGpuGenerate = false;
 	bGpuInteraction = false;
 	Stats.bGpuGeneration = false;
 	Stats.bGpuInteraction = false;
@@ -935,7 +930,7 @@ bool FFoliageModule::RecordInteractionPass(IRHI& Rhi, IRHICommandList& List,
 		FFoliageInteractionPush Push{};
 		Push.Resolution = static_cast<std::int32_t>(Next.Resolution);
 		Push.InteractorCount = static_cast<std::int32_t>(ActiveInteractors.size());
-		Push.ResetArgs = bGpuGenerate ? 1 : 0;
+		Push.ResetArgs = 1;
 		Push.DeltaSeconds = Desc.DeltaSeconds;
 		Push.RecoverySpeed = Config.Interaction.RecoverySpeed;
 		Push.FieldWorldSize = Next.WorldSize;
@@ -998,25 +993,6 @@ bool FFoliageModule::RecordGeneratePass(IRHI& Rhi, IRHICommandList& List,
 	const std::uint32_t LayerCount = ResolvePlan(Desc.CameraPos,
 		std::span<FFoliageLayerPlan>(Plans.data(), Plans.size()));
 
-	if (!bGpuGenerate)
-	{
-		// ── The Vulkan 1.1 fallback: the SAME plan, the SAME hash, the SAME filters, on the CPU ────────
-		const std::uint32_t Count = PlaceBladesCpu(Desc,
-			std::span<FFoliageBladeGpu>(ScratchBlades.data(), ScratchBlades.size()));
-		Stats.CpuGeneratedBlades = Count;
-		if (Count > 0u)
-		{
-			// `CpuToGpu` + `UploadBuffer` is a memcpy: the fallback costs zero blocking uploads as well.
-			if (!Rhi.UploadBuffer(BladeBuffer, std::as_bytes(std::span<const FFoliageBladeGpu>(
-					ScratchBlades.data(), Count))))
-			{
-				MAHO_LOG_ERROR("Foliage", "the CPU fallback could not upload {} blades",
-					static_cast<unsigned long long>(Count));
-				return false;
-			}
-		}
-	}
-	else
 	{
 		// The previous frame's vertex stage read this buffer; this frame's dispatch overwrites it.
 		List.BufferBarrier(BladeBuffer, ERHIBufferState::ShaderRead,
@@ -1178,18 +1154,9 @@ bool FFoliageModule::RecordFoliagePass(IRHI& Rhi, IRHICommandList& List,
 		static_cast<float>(Desc.Extent.Height));
 	List.SetScissor(0, 0, Desc.Extent.Width, Desc.Extent.Height);
 
-	if (bGpuGenerate)
-	{
-		// ONE draw for the whole sea: the instance count was decided on the GPU.
-		List.DrawIndexedIndirect(IndirectArgs, 0ull, 1u);
-		++Stats.IndirectDraws;
-	}
-	else
-	{
-		// ONE draw for the whole sea, counted on the CPU. Same shaders, same records, same pixels.
-		List.DrawIndexed(KFoliageBladeIndexCount, Stats.CpuGeneratedBlades);
-		++Stats.CpuDraws;
-	}
+	// ONE draw for the whole sea: the instance count was decided on the GPU.
+	List.DrawIndexedIndirect(IndirectArgs, 0ull, 1u);
+	++Stats.IndirectDraws;
 	List.EndRendering();
 
 	++Stats.FoliagePasses;

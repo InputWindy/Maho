@@ -281,9 +281,9 @@ public:
 	/// @brief How many materials are live right now.
 	[[nodiscard]] virtual std::size_t GetMaterialCount() const noexcept = 0;
 
-	/// @brief `true` when the device really samples the bindless albedo table (HighEnd / Desktop).
+	/// @brief `true` when the device really samples the bindless albedo table (HighEnd).
 	///
-	/// `false` on Mobile (Vulkan 1.1), where the Set 1 descriptor-indexing table does not exist: a material
+	/// `false` on a `Desktop` device, where the Set 1 descriptor-indexing table does not exist: a material
 	/// registered there keeps its `BaseColor` and simply carries no albedo slot, so a caller can branch on
 	/// this instead of guessing from the feature level.
 	[[nodiscard]] virtual bool IsBindlessMaterialsSupported() const noexcept = 0;

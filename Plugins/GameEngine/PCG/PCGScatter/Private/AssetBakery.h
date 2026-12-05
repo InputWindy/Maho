@@ -3,7 +3,7 @@
 ///
 /// The production chain, in one call:
 /// @code
-///   FPCGMeshData (PCGGeom::MakeTree / MakeRock / MakeFantasyArch / MakeFantasyTower)
+///   FScatterSourceMesh (any positions/normals/UV0/indices producer)
 ///        |                                   |
 ///        +--> FNanoMeshBuildInput            +--> FMeshSdfInput
 ///             (Position/Normal/UV0 +               (Position + Index,
@@ -199,7 +199,7 @@ inline constexpr std::uint32_t KMaxBakeSdfResolution = 256u;
 
 	if (!Request.SourceMesh.IsValid())
 	{
-		MAHO_LOG_ERROR("PCGScatter", "bake refused: the source mesh is not a valid FPCGMeshData");
+		MAHO_LOG_ERROR("PCGScatter", "bake refused: the source mesh is not a valid FScatterSourceMesh");
 		return false;
 	}
 
@@ -216,7 +216,7 @@ inline constexpr std::uint32_t KMaxBakeSdfResolution = 256u;
 		return false;
 	}
 
-	const FPCGMeshData& Mesh = Request.SourceMesh;
+	const FScatterSourceMesh& Mesh = Request.SourceMesh;
 	const std::string  Directory = NormalizeVirtualDirectory(Request.VirtualOutputDir);
 	const std::string  BaseName = SanitizeAssetBaseName(Request.AssetBaseName);
 

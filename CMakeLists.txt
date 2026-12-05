@@ -49,19 +49,10 @@ add_subdirectory(Plugins)
 # header-only `.Interfaces` targets (never a `.lib`), so it is configured after them.
 add_subdirectory(Projects/DefaultGame)
 
-# 《几猫》: a SECOND, independent game project. It is configured after `DefaultGame` for the same
-# header-only-interface reason, but it shares nothing with it -- `JimaoRender.dll` owns its own vertex
-# factory, render targets and material table, and imports no `DefaultGame` target in any form.
-add_subdirectory(Projects/JimaoGame)
-
-add_subdirectory(Projects/FantasyWorld)
-
 if(MAHO_BUILD_SAMPLES)
 	add_subdirectory(Samples/SandboxPlugin)
 	add_subdirectory(Samples/Sandbox)
-	add_subdirectory(Samples/WindowDemo)
 	add_subdirectory(Samples/RHIDemo)
-	add_subdirectory(Samples/Scene3DDemo)
 	# The AI-native agent host (`MahoAgentHost.exe`). Its own CMakeLists returns immediately unless
 	# MAHO_TARGET_TYPE == Editor, so a Runtime configure generates no extra target at all (and therefore
 	# never produces a `*AgentHost*` artefact in build/runtime/bin).

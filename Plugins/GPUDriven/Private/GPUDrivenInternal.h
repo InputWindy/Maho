@@ -932,8 +932,7 @@ public:
 	///
 	/// @return The pass's task handle, so the caller can chain the depth / HZB / Phase-2 passes AFTER the
 	///         first draw (an unparented chain reads a pyramid the frame never ordered against the draw).
-	/// @param ViewBlock The view uniform block: the CPU fallback (Mobile 1.1) replays the SAME frustum the
-	///                  cull kernel would have tested, so it must not re-derive one.
+	/// @param ViewBlock The view uniform block uploaded for this pass, so the draw never re-derives it.
 	/// @param Pipeline  The PSO this draw uses (derived from `Geometry` + `PassType` + `StreamMask`).
 	/// @param Geometry  The pool snapshot the factory derives the vertex bindings from.
 	/// @param Factory   The vertex factory that binds the streams (never `nullptr`; the caller owns it).
@@ -1026,7 +1025,7 @@ private:
 	/// contiguous by definition. `false` when neither fits inside `MaxMeshRanges`.
 	[[nodiscard]] bool FindRangeRun(std::uint32_t Count, std::uint32_t& OutFirstRangeId) const noexcept;
 
-	/// @brief The CPU twin of the shaders' `PassesClusterLodCut` (Mobile 1.1 has no indirect path).
+	/// @brief The CPU twin of the shaders' `PassesClusterLodCut`, kept as an offline reference oracle.
 	[[nodiscard]] static bool PassesClusterLodCutCpu(const FGPUDrivenInstanceGpu& Instance,
 		const FGPUDrivenMeshRangeGpu& Range, const FGPUDrivenCullView& View) noexcept;
 

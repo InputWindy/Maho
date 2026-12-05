@@ -1,4 +1,6 @@
-# Anonymous RHI plugin: Vulkan 1.3 (Desktop / HighEnd) + Vulkan 1.1 (Mobile) backend.
+# Anonymous RHI plugin: a single Vulkan 1.3 Core backend (Desktop / HighEnd feature levels).
+# The hardware baseline is Vulkan 1.3 Core with Dynamic Rendering + Synchronization2 available
+# unconditionally; there is no legacy render-pass or Vulkan 1.1 compatibility path.
 #
 # Third-party isolation is a build-level guarantee here, not a convention:
 #   - `Vulkan::Vulkan` is linked PRIVATE, so no consumer inherits the import library;
@@ -15,7 +17,6 @@ maho_add_plugin(
 		Public/RHI/IRHI.h
 	SOURCES
 		Private/VulkanContext.cpp
-		Private/VulkanRenderPassCache.cpp
 		Private/VulkanSwapchain.cpp
 		Private/VulkanResources.cpp
 		Private/VulkanCommandList.cpp

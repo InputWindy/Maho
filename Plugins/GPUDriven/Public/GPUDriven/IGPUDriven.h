@@ -20,9 +20,9 @@
 ///     `DrawIndexedIndirectCount`. `GetLastFrameStats()` reports what the GPU actually chose.
 ///   - **Every category enum / field is called `Type`**, never `Kind`.
 ///
-/// @note Mobile (Vulkan 1.1) contract: the RHI's indirect entry points are SAFE no-ops there, so this
-///       plugin initializes, accepts meshes and instances, and simply draws nothing. A caller detects it
-///       through `IsIndirectSupported()` instead of probing the device itself.
+/// @note Vulkan 1.3 baseline contract: `multiDrawIndirect` + `drawIndirectCount` are core, so the GPU
+///       cull pass is always the authority. `IsIndirectSupported()` still reports the probed state so a
+///       caller never has to probe the device itself.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
@@ -397,12 +397,12 @@ struct FGPUDrivenViewDesc
 	/// which is the "the whole image looks like it is behind a sheet of milk" symptom).
 	///
 	/// When this is `true` the fragment stage:
-	///   - sRGB-DECODES a bindless albedo texture (`pow(Albedo, 2.2)`), because `IPCGMaterial`'s albedo is
-	///     authored gamma-encoded;
+	///   - sRGB-DECODES a bindless albedo texture (`pow(Albedo, 2.2)`), because the material ABI authors
+	///     its albedo gamma-encoded;
 	///   - lights with a PHYSICAL HEMISPHERE sky model (a 0.10 ground / 0.14 sky ambient, i.e. 8-10x darker
 	///     than the direct sun) instead of the flat `0.22 + 0.78 * NdotL` grey wash;
 	///   - writes `max(Color, 0)` with NO `pow` and NO upper clamp, so a real HDR value survives.
-	/// Default `false` keeps `RHIDemo` / `Scene3DDemo` / `AgentHost` pixel-for-pixel unchanged.
+	/// Default `false` keeps `RHIDemo` / `AgentHost` pixel-for-pixel unchanged.
 	bool bLinearOutput = false;
 
 	/// @brief `true` makes a depth-only view use a STANDARD `[0, 1]` depth range (`LessOrEqual`).
@@ -580,10 +580,8 @@ public:
 
 	[[nodiscard]] virtual bool IsInitialized() const noexcept = 0;
 
-	/// @brief `true` when the device really executes indirect draws (Desktop / HighEnd).
-	///
-	/// `false` on Mobile (Vulkan 1.1), where the RHI's indirect entry points are safe no-ops: this plugin
-	/// then uploads and culls normally but issues no visible geometry.
+	/// @brief `true` when the device really executes indirect draws (`multiDrawIndirect` +
+	///        `drawIndirectCount`), which is the case on every Vulkan 1.3 baseline device.
 	[[nodiscard]] virtual bool IsIndirectSupported() const noexcept = 0;
 
 	// ── The mega geometry pool ─────────────────────────────────────────────────────────────

@@ -4,10 +4,9 @@
 /// @note This header is PRIVATE to the plugin. It is the one place `vulkan/vulkan.h` is pulled in for
 ///       the mapping layer, and it never leaks across the module boundary (`Public/RHI/IRHI.h` is the
 ///       only header a consumer sees).
-/// @note The two tiers never diverge semantically: `FVulkanStateMapping` carries BOTH the
-///       Synchronization2 (`VkPipelineStageFlags2` / `VkAccessFlags2`) and the legacy Vulkan 1.1
-///       (`VkPipelineStageFlags` / `VkAccessFlags`) spelling of every `ERHITextureState`, so the
-///       Mobile path can be proven to touch no 1.3 structure or entry point at run time.
+/// @note The mappings carry the single Vulkan 1.3 Synchronization2 (`VkPipelineStageFlags2` /
+///        `VkAccessFlags2`) spelling of every `ERHITextureState` / `ERHIBufferState`; there is no
+///        second dialect to keep in sync.
 #pragma once
 
 #if defined(_MSC_VER)
@@ -280,40 +279,32 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 
 // ----------------------------------------------------------------------------------------------
 
-/// @brief One `ERHITextureState` expressed in BOTH synchronization dialects plus its image layout.
+/// @brief One `ERHITextureState` expressed in the Vulkan 1.3 Synchronization2 dialect plus its layout.
 struct FVulkanStateMapping
 {
-	VkPipelineStageFlags  LegacyStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-	VkAccessFlags         LegacyAccess = 0;
 	VkPipelineStageFlags2 Stage2       = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 	VkAccessFlags2        Access2      = 0;
 	VkImageLayout         Layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
 /// @brief Maps all 8 `ERHITextureState` values. `Undefined` is deliberately a `TOP_OF_PIPE` /
-///        zero-access superset, so "discard whatever was there" stays legal on both tiers.
+///        zero-access superset, so "discard whatever was there" stays legal.
 [[nodiscard]] inline FVulkanStateMapping MapTextureState(ERHITextureState State) noexcept
 {
 	FVulkanStateMapping Mapping{};
 	switch (State)
 	{
 	case ERHITextureState::Undefined:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-		Mapping.LegacyAccess = 0;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 		Mapping.Access2      = 0;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 		break;
 	case ERHITextureState::ColorAttachment:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 		Mapping.Access2      = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		break;
 	case ERHITextureState::DepthStencilAttachment:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 		Mapping.Access2      = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -321,34 +312,24 @@ struct FVulkanStateMapping
 	case ERHITextureState::ShaderRead:
 		// COMPUTE is part of the read stage on purpose: SSAO, volumetrics, bloom and the half-resolution
 		// linear-depth pass all SAMPLE `Scene3DDepth` / `ShadowMap` from a dispatch. A mapping that only
-		// named the vertex + fragment stages leaves the compute read unordered against the pass that
-  // ----------------------------------------------------------------------------------------------
-		// tile-based GPU it is a real read of stale contents.
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-			| VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_SHADER_READ_BIT;
+		// named the vertex + fragment stages would leave the compute read unordered against the pass
+		// that wrote the texture, and on a tile-based GPU that is a real read of stale contents.
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		break;
 	case ERHITextureState::TransferSrc:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TRANSFER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_TRANSFER_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_TRANSFER_READ_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 		break;
 	case ERHITextureState::TransferDst:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TRANSFER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_TRANSFER_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 		break;
 	case ERHITextureState::Present:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-		Mapping.LegacyAccess = 0;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
 		Mapping.Access2      = 0;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -356,8 +337,6 @@ struct FVulkanStateMapping
 	case ERHITextureState::StorageWrite:
 		// A storage image is ALWAYS in GENERAL: a shader may read what it just wrote, so the access mask
 		// has to carry READ too, and the stage is the compute (and fragment) shader that touches it.
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_GENERAL;
@@ -366,78 +345,55 @@ struct FVulkanStateMapping
 	return Mapping;
 }
 
-/// @brief One `ERHIBufferState` in BOTH synchronization dialects (buffers have no image layout).
+/// @brief One `ERHIBufferState` in the Synchronization2 dialect (buffers have no image layout).
 struct FVulkanBufferStateMapping
 {
-	VkPipelineStageFlags  LegacyStage  = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-	VkAccessFlags         LegacyAccess = 0;
 	VkPipelineStageFlags2 Stage2       = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 	VkAccessFlags2        Access2      = 0;
 };
 
-/// @brief Maps all 8 `ERHIBufferState` values to both dialects.
+/// @brief Maps all 8 `ERHIBufferState` values.
 [[nodiscard]] inline FVulkanBufferStateMapping MapBufferState(ERHIBufferState State) noexcept
 {
 	FVulkanBufferStateMapping Mapping{};
 	switch (State)
 	{
 	case ERHIBufferState::Undefined:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-		Mapping.LegacyAccess = 0;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 		Mapping.Access2      = 0;
 		break;
 	case ERHIBufferState::TransferDst:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TRANSFER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_TRANSFER_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 		break;
 	case ERHIBufferState::TransferSrc:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_TRANSFER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_TRANSFER_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_TRANSFER_READ_BIT;
 		break;
 	case ERHIBufferState::ShaderRead:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_SHADER_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT;
 		break;
 	case ERHIBufferState::StorageReadWrite:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		break;
 	case ERHIBufferState::VertexInput:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
 		Mapping.Access2      = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
 		break;
 	case ERHIBufferState::IndexInput:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_INDEX_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
 		Mapping.Access2      = VK_ACCESS_2_INDEX_READ_BIT;
 		break;
 	case ERHIBufferState::UniformRead:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_UNIFORM_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_UNIFORM_READ_BIT;
 		break;
 	case ERHIBufferState::IndirectRead:
-		Mapping.LegacyStage  = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-		Mapping.LegacyAccess = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
 		Mapping.Access2      = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
 		break;
@@ -445,17 +401,14 @@ struct FVulkanBufferStateMapping
 	return Mapping;
 }
 
-/// @brief Records one image layout transition in the dialect the current tier speaks.
+/// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
 ///
-/// @param bUseSync2  `true`  -> `vkCmdPipelineBarrier2` (Desktop / HighEnd),
-///                   `false` -> `vkCmdPipelineBarrier` (Mobile: no Synchronization2 structure or
-///                   entry point is touched at all).
 /// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
 ///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
 ///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
-// ----------------------------------------------------------------------------------------------
+///        same blit.
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
-	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState, bool bUseSync2,
+	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
 	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS)
 {
@@ -467,53 +420,33 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	const FVulkanStateMapping Source      = MapTextureState(OldState);
 	const FVulkanStateMapping Destination = MapTextureState(NewState);
 
-	if (bUseSync2)
-	{
-		VkImageMemoryBarrier2 Barrier{};
-		Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-		Barrier.pNext               = nullptr;
-		Barrier.srcStageMask        = Source.Stage2;
-		Barrier.srcAccessMask       = Source.Access2;
-		Barrier.dstStageMask        = Destination.Stage2;
-		Barrier.dstAccessMask       = Destination.Access2;
-		Barrier.oldLayout           = Source.Layout;
-		Barrier.newLayout           = Destination.Layout;
-		Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		Barrier.image               = Image;
-		// EVERY mip / array layer the image owns, not just mip 0 layer 0: a barrier that covers only
-		// one subresource leaves the rest in their previous layout, and the resulting validation error
-		// ("image layout does not match") appears only once an upper layer starts using mips > 0.
-		// `LayerCount` defaults to `VK_REMAINING_ARRAY_LAYERS`, which is what makes a 6-face CUBE
-		// texture transition EVERY face instead of silently leaving faces 1..5 undefined.
-		Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
-			BaseArrayLayer, LayerCount };
-
-		VkDependencyInfo Dependency{};
-		Dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-		Dependency.pNext                   = nullptr;
-		Dependency.dependencyFlags         = 0;
-		Dependency.imageMemoryBarrierCount = 1;
-		Dependency.pImageMemoryBarriers    = &Barrier;
-		vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
-		return true;
-	}
-
-	VkImageMemoryBarrier Barrier{};
-	Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	VkImageMemoryBarrier2 Barrier{};
+	Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	Barrier.pNext               = nullptr;
-	Barrier.srcAccessMask       = Source.LegacyAccess;
-	Barrier.dstAccessMask       = Destination.LegacyAccess;
+	Barrier.srcStageMask        = Source.Stage2;
+	Barrier.srcAccessMask       = Source.Access2;
+	Barrier.dstStageMask        = Destination.Stage2;
+	Barrier.dstAccessMask       = Destination.Access2;
 	Barrier.oldLayout           = Source.Layout;
 	Barrier.newLayout           = Destination.Layout;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.image               = Image;
+	// EVERY mip / array layer the image owns, not just mip 0 layer 0: a barrier that covers only
+	// one subresource leaves the rest in their previous layout, and the resulting validation error
+	// ("image layout does not match") appears only once an upper layer starts using mips > 0.
+	// `LayerCount` defaults to `VK_REMAINING_ARRAY_LAYERS`, which is what makes a 6-face CUBE
+	// texture transition EVERY face instead of silently leaving faces 1..5 undefined.
 	Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
 		BaseArrayLayer, LayerCount };
 
-	vkCmdPipelineBarrier(CommandBuffer, Source.LegacyStage, Destination.LegacyStage, 0,
-		0, nullptr, 0, nullptr, 1, &Barrier);
+	VkDependencyInfo Dependency{};
+	Dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	Dependency.pNext                   = nullptr;
+	Dependency.dependencyFlags         = 0;
+	Dependency.imageMemoryBarrierCount = 1;
+	Dependency.pImageMemoryBarriers    = &Barrier;
+	vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
 	return true;
 }
 
@@ -529,7 +462,7 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 ///       covering both at once would be a layout mismatch.
 inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, std::uint32_t Width, std::uint32_t Height, std::uint32_t MipLevels,
-	ERHITextureState CurrentState, ERHITextureState FinalState, bool bUseSync2)
+	ERHITextureState CurrentState, ERHITextureState FinalState)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE || Width == 0 || Height == 0)
 	{
@@ -541,7 +474,7 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	{
 		if (CurrentState != FinalState)
 		{
-			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState, bUseSync2);
+			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState);
 		}
 		return true;
 	}
@@ -551,12 +484,12 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	if (CurrentState != ERHITextureState::TransferDst)
 	{
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState,
-			ERHITextureState::TransferDst, bUseSync2, 0, 1);
+			ERHITextureState::TransferDst, 0, 1);
 	}
 	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
 	{
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::Undefined,
-			ERHITextureState::TransferDst, bUseSync2, Mip, 1);
+			ERHITextureState::TransferDst, Mip, 1);
 	}
 
 	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
@@ -567,7 +500,7 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 		const std::uint32_t DestHeight   = (std::max)(1u, Height >> Mip);
 
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst,
-			ERHITextureState::TransferSrc, bUseSync2, Mip - 1u, 1);
+			ERHITextureState::TransferSrc, Mip - 1u, 1);
 
 		VkImageBlit Blit{};
 		Blit.srcSubresource = VkImageSubresourceLayers{ Aspect, Mip - 1u, 0, 1 };
@@ -583,12 +516,12 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 
 		// mip i-1 is finished: nothing will read it as a transfer source again.
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferSrc, FinalState,
-			bUseSync2, Mip - 1u, 1);
+			Mip - 1u, 1);
 	}
 
 	// The last level was only ever a destination, and no source read follows it.
 	(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst, FinalState,
-		bUseSync2, Levels - 1u, 1);
+		Levels - 1u, 1);
 	return true;
 }
 
@@ -623,14 +556,14 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 	return true;
 }
 
-/// @brief Records one BUFFER stage/access dependency in the dialect the current tier speaks.
+/// @brief Records one BUFFER stage/access dependency with Vulkan 1.3 Synchronization2.
 ///
 /// The single difference to `RecordImageBarrier` is the struct and the missing layout: a buffer barrier
 /// only orders execution and makes writes visible, which is exactly what an SSBO -> `vkCmdCopyBuffer`
 /// hand-off needs. `Offset == 0 && Size == VK_WHOLE_SIZE` covers the whole buffer, so the caller never
 /// has to pass a size it may not know.
 inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
-	ERHIBufferState OldState, ERHIBufferState NewState, bool bUseSync2)
+	ERHIBufferState OldState, ERHIBufferState NewState)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Buffer == VK_NULL_HANDLE)
 	{
@@ -640,44 +573,26 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 	const FVulkanBufferStateMapping Source      = MapBufferState(OldState);
 	const FVulkanBufferStateMapping Destination = MapBufferState(NewState);
 
-	if (bUseSync2)
-	{
-		VkBufferMemoryBarrier2 Barrier{};
-		Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-		Barrier.pNext               = nullptr;
-		Barrier.srcStageMask        = Source.Stage2;
-		Barrier.srcAccessMask       = Source.Access2;
-		Barrier.dstStageMask        = Destination.Stage2;
-		Barrier.dstAccessMask       = Destination.Access2;
-		Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		Barrier.buffer              = Buffer;
-		Barrier.offset              = 0;
-		Barrier.size                = VK_WHOLE_SIZE;
-
-		VkDependencyInfo Dependency{};
-		Dependency.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-		Dependency.pNext                    = nullptr;
-		Dependency.dependencyFlags          = 0;
-		Dependency.bufferMemoryBarrierCount = 1;
-		Dependency.pBufferMemoryBarriers    = &Barrier;
-		vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
-		return true;
-	}
-
-	VkBufferMemoryBarrier Barrier{};
-	Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+	VkBufferMemoryBarrier2 Barrier{};
+	Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
 	Barrier.pNext               = nullptr;
-	Barrier.srcAccessMask       = Source.LegacyAccess;
-	Barrier.dstAccessMask       = Destination.LegacyAccess;
+	Barrier.srcStageMask        = Source.Stage2;
+	Barrier.srcAccessMask       = Source.Access2;
+	Barrier.dstStageMask        = Destination.Stage2;
+	Barrier.dstAccessMask       = Destination.Access2;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.buffer              = Buffer;
 	Barrier.offset              = 0;
 	Barrier.size                = VK_WHOLE_SIZE;
 
-	vkCmdPipelineBarrier(CommandBuffer, Source.LegacyStage, Destination.LegacyStage, 0,
-		0, nullptr, 1, &Barrier, 0, nullptr);
+	VkDependencyInfo Dependency{};
+	Dependency.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	Dependency.pNext                    = nullptr;
+	Dependency.dependencyFlags          = 0;
+	Dependency.bufferMemoryBarrierCount = 1;
+	Dependency.pBufferMemoryBarriers    = &Barrier;
+	vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
 	return true;
 }
 

@@ -4,8 +4,8 @@
 /// @note PRIVATE to `RHI.dll`. A bucket is touched by exactly one worker thread at a time, so the whole
 ///       recording hot path takes no lock at all; the only synchronization is the per-slot GPU fence
 ///       that `BeginFrameSlot` waits on before resetting the pools.
-/// @note The tier split lives in `BeginRendering`: Dynamic Rendering on Desktop/HighEnd, and a cached
-///       `VkRenderPass` + `VkFramebuffer` on Mobile. Everything above this line is identical.
+/// @note `BeginRendering` / `EndRendering` always use Dynamic Rendering (`vkCmdBeginRendering` /
+///       `vkCmdEndRendering`): there is no cached `VkRenderPass` / `VkFramebuffer` path.
 #pragma once
 
 #include "VulkanResources.h"
@@ -23,7 +23,6 @@ namespace Maho::RHI
 {
 
 class FVulkanContext;
-class FVulkanRenderPassCache;
 
 /// @brief Per `(slot, worker)` recording bucket. `DescriptorPool` grows by retiring a full pool and
 ///        opening a new one; every pool is reset (or destroyed) once per slot cycle.
@@ -52,7 +51,7 @@ class FVulkanCommandList final : public IRHICommandList
 {
 public:
 	FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
-		FVulkanRenderPassCache& InRenderPassCache, FWorkerCommandBucket& InBucket,
+		FWorkerCommandBucket& InBucket,
 		VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle);
 	~FVulkanCommandList() override = default;
 
@@ -187,7 +186,6 @@ private:
 
 	FVulkanContext&         Context;
 	FVulkanResourceManager& Resources;
-	FVulkanRenderPassCache& RenderPassCache;
 	FWorkerCommandBucket&   Bucket;
 
 	VkCommandBuffer       CommandBuffer = VK_NULL_HANDLE;
@@ -217,8 +215,7 @@ public:
 	FVulkanCommandListManager& operator=(const FVulkanCommandListManager&) = delete;
 
 	void Initialize(FVulkanContext& InContext, FVulkanResourceManager& InResources,
-		FVulkanRenderPassCache& InRenderPassCache, std::size_t FramesInFlight,
-		std::size_t ParallelWorkerSlots);
+		std::size_t FramesInFlight, std::size_t ParallelWorkerSlots);
 	/// @brief Destroys every pool. The caller must have made the device idle first.
 	void Shutdown();
 
@@ -252,7 +249,6 @@ public:
 private:
 	FVulkanContext*         Context         = nullptr;
 	FVulkanResourceManager* Resources       = nullptr;
-	FVulkanRenderPassCache* RenderPassCache = nullptr;
 
 	std::size_t FramesInFlight = 0;
 	std::size_t WorkerSlots    = 0;

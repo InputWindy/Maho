@@ -1,6 +1,6 @@
 /// @file
 /// @brief The INDEPENDENT GPU grass-sea mechanism (`IFoliageService`): compute-generated blades with zero
-///        CPU storage, one `DrawIndexedIndirect` (Mobile: a deterministic CPU fallback + `DrawIndexed`),
+///        CPU storage, one `DrawIndexedIndirect`,
 ///        a multi-frequency rolling wind, a `128x128` `R16G16_SFloat` interaction bend field with elastic
 ///        recovery, a ground-colour seam and a back-lit subsurface term.
 ///
@@ -15,12 +15,10 @@
 ///      The bound is enforced at PLAN time (the dispatch itself can never emit more survivors than the
 ///      buffer holds), which is what makes the atomic counter safe without a second clamp pass.
 ///
-///   2. **The CPU fallback is the SAME sea, not a lower quality mode.** `IRHICommandList::
-///      DrawIndexedIndirect` is a documented no-op stub on the Vulkan 1.1 / Mobile track, so the plugin
-///      places the blades on the CPU with the SAME hash, the SAME jitter, the SAME filters and the SAME
-///      packing (`FoliageEvaluateBladePlacementCpu` is the shared kernel), uploads the identical 32 B
-///      records and issues one `DrawIndexed`. `Stats::bGpuGeneration` says which path ran; nothing about
-///      the vertex stage, the wind or the shading changes.
+///   2. **The CPU placement kernel is a reference, not a rendering path.** `FoliageEvaluateBladePlacementCpu`
+///      applies the SAME hash, the SAME jitter and the SAME filters as the compute kernel, so an offline
+///      test can grade the GPU result blade by blade. The plugin itself only ever renders through GPU
+///      Compute + `DrawIndexedIndirect`: there is no CPU-emitted draw path to fall back to.
 ///
 ///   3. **The wind is `bend * h*h`, and the root is pinned to the ground.** The quadratic is applied as
 ///      the LAST operation of `FoliageWindBendCpu`, so `h == 0` returns exactly `(0, 0, 0)` in floating
@@ -587,10 +585,11 @@ struct FFoliageStats
 	/// @brief `DrawIndexedIndirect` calls issued (HighEnd).
 	std::uint64_t IndirectDraws = 0;
 
-	/// @brief `DrawIndexed` calls issued by the CPU fallback (Mobile 1.1).
+	/// @brief `DrawIndexed` calls issued by a CPU fallback. Always `0` on the GPU-only baseline; the field
+	///        is kept so a consumer that inspects the stats does not have to special-case its absence.
 	std::uint64_t CpuDraws = 0;
 
-	/// @brief Blades the CPU fallback placed on the last frame (`0` on the GPU path).
+	/// @brief Blades a CPU fallback placed on the last frame (always `0`).
 	std::uint32_t CpuGeneratedBlades = 0;
 
 	/// @brief Blades the CPU CROSS-CHECK plan placed when `bCpuPlanCrossCheck` was set.
@@ -1338,13 +1337,13 @@ struct FFoliageDrawDesc
 	bool bCullBackFaces = false;
 };
 
-/// @brief The caller's CPU copy of the height field, used by the Mobile (Vulkan 1.1) fallback.
+/// @brief The caller's CPU copy of the height field, used by the offline CPU reference plan.
 ///
-/// The GPU path never needs it -- the height map arrives as a texture handle. The CPU generator, however,
-/// has to SAMPLE the same field, and a `R32_SFloat` texture cannot be read back through
-/// `IRHI::ReadbackTexture` (which is deliberately limited to the four RGBA8 formats). Handing the
-/// generator the host-side copy it already owns is therefore the only honest way to make the fallback
-/// produce the SAME meadow the GPU would have produced.
+/// The GPU path never needs it -- the height map arrives as a texture handle. The CPU reference kernel,
+/// however, has to SAMPLE the same field to be a usable oracle, and a `R32_SFloat` texture cannot be read
+/// back through `IRHI::ReadbackTexture` (which is deliberately limited to the four RGBA8 formats). Handing
+/// the reference kernel the host-side copy the caller already owns is therefore the only honest way to
+/// cross-check the GPU result against a CPU run of the same meadow.
 struct FFoliageCpuTerrainSource
 {
 	/// @brief `Resolution * Resolution` heights, row-major (Z rows of X texels), in metres.
@@ -1403,9 +1402,8 @@ public:
 
 	/// @brief `true` when `Foliage.Generate` (compute + `DrawIndexedIndirect`) is the authority.
 	///
-	/// `false` means the CPU deterministic fallback is: the meadow is identical, the draw is one
-	/// `DrawIndexed`. On the Vulkan 1.1 / Mobile track this is always `false`, because the RHI documents
-	/// `DrawIndexedIndirect` as a no-op stub there.
+	/// GPU Compute + `DrawIndexedIndirect` is the ONLY generation/rendering path, so this is `true` as
+	/// soon as `IsGpuReady()` returns `true`.
 	[[nodiscard]] virtual bool IsGpuGenerationActive() const noexcept = 0;
 
 	/// @brief The CLAMPED configuration the meadow runs with.
@@ -1436,8 +1434,8 @@ public:
 
 	/// @brief Places the whole meadow on the CPU into `Out` and returns the blade count.
 	///
-	/// This is the fallback the Mobile track draws AND the oracle the GPU path is cross-checked against:
-	/// it uses `FoliageEvaluateBladePlacementCpu` cell for cell, so the only difference to
+	/// This is the pure-math ORACLE the GPU path is cross-checked against (the Sandbox grades it
+	/// offline): it uses `FoliageEvaluateBladePlacementCpu` cell for cell, so the only difference to
 	/// `Foliage.Generate` is where the arithmetic runs.
 	[[nodiscard]] virtual std::uint32_t PlaceBladesCpu(const FFoliageDrawDesc& Desc,
 		std::span<FFoliageBladeGpu> Out) const = 0;
@@ -1445,18 +1443,18 @@ public:
 	// ── GPU half ─────────────────────────────────────────────────────────────────────────────
 
 	/// @brief Records `Foliage.Interaction`: the elastic decay, the radial pushes, the whole-texel
-	///        re-projection and (on the GPU path) the indirect-argument reset.
+	///        re-projection and the indirect-argument reset.
 	///
 	/// Must be the frame's FIRST meadow dispatch; the reset lives here precisely so it can never race the
 	/// atomic append that `RecordFoliagePass` performs afterwards.
 	[[nodiscard]] virtual bool RecordInteractionPass(IRHI& Rhi, IRHICommandList& List,
 		const FFoliageDrawDesc& Desc) = 0;
 
-	/// @brief Records `Foliage.Generate` (one dispatch per live layer) OR the CPU fallback's upload.
+	/// @brief Records `Foliage.Generate` (one compute dispatch per live layer).
 	[[nodiscard]] virtual bool RecordGeneratePass(IRHI& Rhi, IRHICommandList& List,
 		const FFoliageDrawDesc& Desc) = 0;
 
-	/// @brief Records the ONE draw (indirect on HighEnd, indexed on Mobile) into `Desc`'s targets.
+	/// @brief Records the ONE `DrawIndexedIndirect` into `Desc`'s targets.
 	///
 	/// When the interaction pass has not been recorded for this frame, it is recorded FIRST by this call,
 	/// so a host that only ever calls `RecordFoliagePass` still gets a correctly reset accumulator.

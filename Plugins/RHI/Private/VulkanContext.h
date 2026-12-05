@@ -1,12 +1,12 @@
 /// @file
 /// @brief Vulkan instance / physical-device / logical-device / VMA ownership (`FVulkanContext`),
-///        including the real two-tier hardware probe that decides `Mobile` vs `Desktop` vs `HighEnd`.
+///        including the hardware probe that decides `Desktop` vs `HighEnd`.
 /// @note PRIVATE to `RHI.dll`. This is one of only two TUs that ever sees `vulkan.h` types, and the
 ///       ONLY TU that defines `VMA_IMPLEMENTATION`.
 /// @note The probe is deliberately staged: a throw-away 1.3 instance is used to interrogate the
-///       hardware BEFORE the real instance is created, because the instance's `apiVersion` is itself a
-///       consequence of the hardware tier (`Mobile` really is a Vulkan 1.1 instance — that is what
-///       makes the Validation Layer able to prove the Mobile path never touches a 1.3 entry point).
+///       hardware BEFORE the real instance is created. The baseline is Vulkan 1.3 Core, so the
+///       instance's `apiVersion` is fixed at `VK_API_VERSION_1_3` and a loader / device that cannot
+///       provide it is rejected outright.
 #pragma once
 
 #if defined(_MSC_VER)
@@ -31,7 +31,7 @@ namespace Maho::RHI
 /// @brief What the physical device itself can do, independent of the requested ceiling.
 struct FVulkanDeviceSupport
 {
-	ERHIFeatureLevel HardwareLevel        = ERHIFeatureLevel::Mobile;
+	ERHIFeatureLevel HardwareLevel        = ERHIFeatureLevel::Desktop;
 	bool             bDynamicRendering    = false;
 	bool             bSynchronization2    = false;
 	bool             bBindless            = false;
@@ -52,7 +52,7 @@ struct FVulkanDeviceSupport
 	bool             bDrawIndirectCount           = false;
 	std::uint32_t    MaxPushConstantBytes         = 128;
 	std::uint32_t    MaxTextureDimension2D = 4096;
-	std::uint32_t    ApiVersion           = VK_API_VERSION_1_1;
+	std::uint32_t    ApiVersion           = VK_API_VERSION_1_3;
 };
 
 class FVulkanContext
@@ -107,7 +107,7 @@ private:
 	/// @brief One candidate produced by the hardware probe (before a surface exists).
 	struct FProbeCandidate
 	{
-		ERHIFeatureLevel    HardwareLevel = ERHIFeatureLevel::Mobile;
+		ERHIFeatureLevel    HardwareLevel = ERHIFeatureLevel::Desktop;
 		FVulkanDeviceSupport Support{};
 		std::string         AdapterName;
 		std::uint32_t       VendorId    = 0;
@@ -172,7 +172,7 @@ private:
 	VkSurfaceKHR             Surface           = VK_NULL_HANDLE;
 	std::uint32_t            GraphicsFamily    = UINT32_MAX;
 	VmaAllocator             Allocator         = VK_NULL_HANDLE;
-	std::uint32_t            ApiVersion        = VK_API_VERSION_1_1;
+	std::uint32_t            ApiVersion        = VK_API_VERSION_1_3;
 	bool                     bHeadless         = false;
 	bool                     bValidationEnabled = false;
 	std::size_t              FramesInFlight     = 0;

@@ -680,8 +680,11 @@ bool FGPUDrivenModule::EnsureGpuResources(IRenderService& InRender, IRHI& InRHI)
 	Render = &InRender;
 	RHI    = &InRHI;
 
-	bIndirectSupported = InRHI.GetCapabilities().bMultiDrawIndirect;
-	// P2.1b: the Set 1 bindless albedo table only exists where descriptor indexing does (HighEnd / Desktop).
+	// Both GPU-driven indirect entry points are core on the Vulkan 1.3 baseline, so the cull pass is
+	// always the authority for what is drawn.
+	bIndirectSupported = InRHI.GetCapabilities().bMultiDrawIndirect
+		&& InRHI.GetCapabilities().bDrawIndirectCount;
+	// P2.1b: the Set 1 bindless albedo table only exists where descriptor indexing does (HighEnd).
 	bBindlessMaterials = InRHI.GetCapabilities().bBindless;
 
 	// The all-far fallback the cull binds when no occluder is armed: the layout ALWAYS declares the sampled
@@ -1571,9 +1574,9 @@ bool FGPUDrivenModule::FindRangeRun(std::uint32_t Count, std::uint32_t& OutFirst
 bool FGPUDrivenModule::PassesClusterLodCutCpu(const FGPUDrivenInstanceGpu& Instance,
 	const FGPUDrivenMeshRangeGpu& Range, const FGPUDrivenCullView& View) noexcept
 {
-	// The CPU twin of `PassesClusterLodCut` in `GPUDrivenShaders.h`. It MUST stay the twin: on Mobile 1.1
-	// the indirect entry points are no-ops, so this branch is the only thing that decides what the CPU
-	// submits -- and a divergence between the two would show up as a tier-specific visible set.
+	// The CPU twin of `PassesClusterLodCut` in `GPUDrivenShaders.h`, kept as the reference the shader's
+	// predicate can be cross-checked against offline. It MUST stay the twin: a divergence between the two
+	// would show up as a visibility set that depends on which side evaluated the cut.
 	if ((Range.Flags & KMeshRangeFlagCluster) == 0u)
 	{
 		return true;
@@ -2308,7 +2311,7 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 	Record.Flags      = 0;
 
 	// P2.1b: the albedo goes into the Set 1 bindless table and the MATERIAL keeps the exact `uint32` slot.
-	// A device without descriptor indexing (Mobile 1.1) simply has no table: the material keeps its
+	// A `Desktop` device without descriptor indexing simply has no table: the material keeps its
 	// `BaseColor` and carries the sentinel, which the fragment stage tests before sampling.
 	std::uint32_t BindlessSlot = KInvalidBindlessIndex;
 	if (bBindlessMaterials && Desc.Albedo.IsValid() && RHI != nullptr)
@@ -2588,7 +2591,7 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 				Info.RenderArea = Extent;
 				// ZERO colour attachments for a depth-only pass: the pipeline was created with
 				// `ColorFormat == Unknown`, and an attachment array of one against that is a validation
-				// error on Desktop / a render-pass mismatch on Mobile.
+				// error.
 				Info.ColorAttachments = bDepthOnly
 					? std::span<const FRHIRenderingColorAttachment>{}
 					: std::span<const FRHIRenderingColorAttachment>(&ColorAttachment, 1);
@@ -2638,81 +2641,13 @@ FTaskHandle FGPUDrivenModule::AddDrawPass(IRDGBuilder& Rdg, FRDGTextureHandle Co
 					static_cast<std::uint32_t>(sizeof(FRHIDrawIndexedIndirectCommand));
 				const std::uint64_t BucketWindowBytes =
 					static_cast<std::uint64_t>(MaxInstances) * KBucketStride;
-				if (bIndirectSupported)
+				// ONE `DrawIndexedIndirectCount` per bucket: the GPU cull pass wrote every count, so the CPU
+				// issues a fixed number of calls and never re-derives the visible set itself.
+				for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
 				{
-					for (std::uint32_t Bucket = 0; Bucket < KGPUDrivenBucketCount; ++Bucket)
-					{
-						List.DrawIndexedIndirectCount(CommandBuffer, BucketWindowBytes * Bucket,
-							CountBuffer, static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket,
-							MaxInstances, KBucketStride);
-					}
-				}
-				else
-				{
-					// MOBILE (Vulkan 1.1) CPU fallback (P2.3).
-					//
-					// Both indirect entry points are documented no-ops on that tier, so nothing the cull
-					// kernel wrote is ever executed: the plugin has to submit the visible set itself. The
-					// predicate is the SAME one `KCullShader` evaluates -- the six published planes against
-					// the world bound sphere -- and `DrawIndexed`'s `FirstInstance` becomes
-					// `gl_InstanceIndex`, so the vertex stage still reads `uInstances[InstanceIndex]` and
-					// the material/tint lookup is unchanged.
-					//
-					// No extra buffer is allocated: the loop walks the CPU mirror (`InstanceTable`) and the
-					// range table, both of which the plugin already keeps resident.
-					std::uint32_t VisibleCount  = 0;
-					std::uint32_t DrawCallCount = 0;
-					for (std::size_t Index = 0; Index < InstanceTable.size(); ++Index)
-					{
-						const FGPUDrivenInstanceGpu& Instance = InstanceTable[Index];
-						if (Instance.MeshRange >= Ranges.size())
-						{
-							continue; // a stale / dead range is never drawn
-						}
-						const FGPUDrivenMeshRangeGpu& Range = Ranges[Instance.MeshRange];
-						if (Range.IndexCount == 0u)
-						{
-							continue;
-						}
-						const float Radius = Instance.Bounds.W;
-						if (Radius > 0.0f)
-						{
-							bool bOutside = false;
-							for (std::uint32_t Plane = 0; Plane < KGPUDrivenFrustumPlaneCount; ++Plane)
-							{
-								const FVec4& P = ViewBlock.Planes[Plane];
-								if (P.X * Instance.Bounds.X + P.Y * Instance.Bounds.Y
-										+ P.Z * Instance.Bounds.Z + P.W < -Radius)
-								{
-									bOutside = true;
-									break;
-								}
-							}
-							if (bOutside)
-							{
-								continue;
-							}
-						}
-						// The SAME Cluster-LOD cut the cull kernel evaluates, applied on the CPU because this
-						// tier never executes what the kernel wrote. Without it the Mobile fallback would draw
-						// every LOD of every asset at once -- the exact double-draw the cut exists to prevent.
-						if (!PassesClusterLodCutCpu(Instance, Range, ViewBlock))
-						{
-							continue;
-						}
-						List.DrawIndexed(Range.IndexCount, 1u, Range.FirstIndex,
-							static_cast<std::int32_t>(Range.VertexBase),
-							static_cast<std::uint32_t>(Index));
-						++VisibleCount;
-						++DrawCallCount;
-					}
-					// Reported only for a single-view frame: two views record in PARALLEL, and the second
-					// writer would make the counter meaningless instead of merely stale.
-					if (ViewCount <= 1u)
-					{
-						LastStats.Visible   = VisibleCount;
-						LastStats.DrawCalls = DrawCallCount;
-					}
+					List.DrawIndexedIndirectCount(CommandBuffer, BucketWindowBytes * Bucket,
+						CountBuffer, static_cast<std::uint64_t>(sizeof(std::uint32_t)) * Bucket,
+						MaxInstances, KBucketStride);
 				}
 				List.EndRendering();
 			};

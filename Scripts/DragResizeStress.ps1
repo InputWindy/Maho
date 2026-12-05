@@ -43,7 +43,7 @@
 
 .EXAMPLE
     pwsh -File Scripts\DragResizeStress.ps1
-    pwsh -File Scripts\DragResizeStress.ps1 -Exe build\runtime\bin\Debug\MahoScene3DDemo.exe -NoModalDrag
+    pwsh -File Scripts\DragResizeStress.ps1 -Exe build\runtime\bin\Debug\MahoAgentHost.exe -NoModalDrag
 #>
 [CmdletBinding()]
 param(

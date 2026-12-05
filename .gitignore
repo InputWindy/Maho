@@ -81,6 +81,8 @@ MinSizeRel/
 Saved/
 !Saved/Scenes/
 !Saved/Scenes/*.mscene
+# Historical build logs (a `cmake --build` redirect lives at the repository root).
+build*.log
 *.trace.json
 imgui.ini
 *.dmp

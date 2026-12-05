@@ -1,12 +1,10 @@
 /// @file
-/// @brief Vulkan device bring-up for `RHI.dll`: staged hardware probe, two-tier instance/device
-///        creation, Validation Layer + `VK_EXT_debug_utils` wiring, and VMA ownership.
+/// @brief Vulkan device bring-up for `RHI.dll`: staged hardware probe, instance/device creation,
+///        Validation Layer + `VK_EXT_debug_utils` wiring, and VMA ownership.
 ///
-/// The probe runs on a throw-away instance so the REAL instance's `apiVersion` can be a consequence of
-/// the resolved tier:
-///   - `Mobile`           -> `VK_API_VERSION_1_1`, no 1.3 feature struct in the device chain at all;
-///   - `Desktop/HighEnd`  -> `VK_API_VERSION_1_3` + `dynamicRendering` / `synchronization2`.
-/// That is the mechanism that lets the Validation Layer prove the Mobile path is 100% Vulkan 1.1.
+/// The baseline is Vulkan 1.3 Core. The probe runs on a throw-away instance and the REAL instance is
+/// created with `VK_API_VERSION_1_3` + `dynamicRendering` / `synchronization2` requested
+/// unconditionally; a loader or device that cannot provide Vulkan 1.3 is rejected outright.
 
 #define VMA_IMPLEMENTATION
 #if defined(_MSC_VER)
@@ -279,14 +277,13 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 			|| DeviceHasExtension(Physical, "VK_KHR_ray_tracing_pipeline"));
 	Support.bMeshShaders = DeviceHasExtension(Physical, "VK_EXT_mesh_shader");
 
-	Support.HardwareLevel = ERHIFeatureLevel::Mobile;
-	if (Support.bDynamicRendering && Support.bSynchronization2)
+	// The baseline is Vulkan 1.3 Core: only a device that offers 1.3 with Dynamic Rendering and
+	// Synchronization2 is a legal candidate. `HardwareLevel` therefore never falls back below
+	// `Desktop`; `HighEnd` merely adds Bindless + BDA on top of it.
+	Support.HardwareLevel = ERHIFeatureLevel::Desktop;
+	if (Support.bBindless && Support.bBufferDeviceAddress)
 	{
-		Support.HardwareLevel = ERHIFeatureLevel::Desktop;
-		if (Support.bBindless && Support.bBufferDeviceAddress)
-		{
-			Support.HardwareLevel = ERHIFeatureLevel::HighEnd;
-		}
+		Support.HardwareLevel = ERHIFeatureLevel::HighEnd;
 	}
 	return Support;
 }
@@ -301,10 +298,10 @@ bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance) const
 		MAHO_LOG_ERROR("RHI", "vkEnumerateInstanceVersion failed; the Vulkan loader is unusable");
 		return false;
 	}
-	// A Vulkan 1.1 loader is the floor: it is the Mobile baseline.
-	if (LoaderVersion < VK_API_VERSION_1_1)
+	// Vulkan 1.3 Core is the floor: Dynamic Rendering + Synchronization2 are required unconditionally.
+	if (LoaderVersion < VK_API_VERSION_1_3)
 	{
-		MAHO_LOG_ERROR("RHI", "Vulkan loader only supports {}.{}, RHI needs at least 1.1",
+		MAHO_LOG_ERROR("RHI", "Vulkan loader only supports {}.{}, RHI needs at least 1.3",
 			VK_API_VERSION_MAJOR(LoaderVersion), VK_API_VERSION_MINOR(LoaderVersion));
 		return false;
 	}
@@ -374,6 +371,18 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 		vkGetPhysicalDeviceProperties(Candidate, &Properties);
 
 		const FVulkanDeviceSupport Support = QueryDeviceSupport(Candidate, ProbeVersion);
+		// Vulkan 1.3 Core is the baseline: a device that cannot expose Dynamic Rendering AND
+		// Synchronization2 is not a legal target and is skipped with a diagnostic.
+		if (Properties.apiVersion < VK_API_VERSION_1_3 || !Support.bDynamicRendering
+			|| !Support.bSynchronization2)
+		{
+			MAHO_LOG_ERROR("RHI",
+				"skipping adapter '{}' (api {}.{}): Vulkan 1.3 Core with Dynamic Rendering + "
+				"Synchronization2 is required",
+				Properties.deviceName, VK_API_VERSION_MAJOR(Properties.apiVersion),
+				VK_API_VERSION_MINOR(Properties.apiVersion));
+			continue;
+		}
 		const std::int32_t         Score   = ScorePhysicalDevice(Properties);
 		if (Best.bFound && Score <= Best.Score)
 		{
@@ -523,8 +532,7 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
 
 	if (Best.Device == VK_NULL_HANDLE)
 	{
-		MAHO_LOG_ERROR("RHI", "no physical device satisfies tier {} + {}",
-			ToString(ApiVersion >= VK_API_VERSION_1_3 ? ERHIFeatureLevel::Desktop : ERHIFeatureLevel::Mobile),
+		MAHO_LOG_ERROR("RHI", "no physical device satisfies Vulkan 1.3 Core + {}",
 			bHeadless ? "headless compute" : "swapchain present");
 		return false;
 	}
@@ -558,35 +566,32 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 
 	void* FeatureChain = nullptr;
-	if (EffectiveLevel >= ERHIFeatureLevel::Desktop)
-	{
-		// Desktop / HighEnd: the ONLY branch that ever enables 1.2/1.3 mechanisms.
-		Features13.dynamicRendering = VK_TRUE;
-		Features13.synchronization2 = VK_TRUE;
-		FeatureChain                = &Features13;
+	// Vulkan 1.3 Core is unconditional: Dynamic Rendering + Synchronization2 are always enabled.
+	Features13.dynamicRendering = VK_TRUE;
+	Features13.synchronization2 = VK_TRUE;
+	FeatureChain                = &Features13;
 
-		bool bNeedFeatures12 = false;
-		if (HardwareSupport.bDrawIndirectCount)
-		{
-			Features12.drawIndirectCount = VK_TRUE;
-			bNeedFeatures12              = true;
-		}
-		if (EffectiveLevel == ERHIFeatureLevel::HighEnd
-			&& HardwareSupport.bBindless && HardwareSupport.bBufferDeviceAddress)
-		{
-			Features12.descriptorIndexing                                = VK_TRUE;
-			Features12.shaderSampledImageArrayNonUniformIndexing         = VK_TRUE;
-			Features12.runtimeDescriptorArray                            = VK_TRUE;
-			Features12.descriptorBindingPartiallyBound                   = VK_TRUE;
-			Features12.descriptorBindingSampledImageUpdateAfterBind      = VK_TRUE;
-			Features12.bufferDeviceAddress                               = VK_TRUE;
-			bNeedFeatures12                                              = true;
-		}
-		if (bNeedFeatures12)
-		{
-			Features12.pNext = &Features13;
-			FeatureChain     = &Features12;
-		}
+	bool bNeedFeatures12 = false;
+	if (HardwareSupport.bDrawIndirectCount)
+	{
+		Features12.drawIndirectCount = VK_TRUE;
+		bNeedFeatures12              = true;
+	}
+	if (EffectiveLevel == ERHIFeatureLevel::HighEnd
+		&& HardwareSupport.bBindless && HardwareSupport.bBufferDeviceAddress)
+	{
+		Features12.descriptorIndexing                                = VK_TRUE;
+		Features12.shaderSampledImageArrayNonUniformIndexing         = VK_TRUE;
+		Features12.runtimeDescriptorArray                            = VK_TRUE;
+		Features12.descriptorBindingPartiallyBound                   = VK_TRUE;
+		Features12.descriptorBindingSampledImageUpdateAfterBind      = VK_TRUE;
+		Features12.bufferDeviceAddress                               = VK_TRUE;
+		bNeedFeatures12                                              = true;
+	}
+	if (bNeedFeatures12)
+	{
+		Features12.pNext = &Features13;
+		FeatureChain     = &Features12;
 	}
 
 	VkDeviceCreateInfo CreateInfo{};
@@ -598,12 +603,12 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	CreateInfo.ppEnabledExtensionNames = DeviceExtensions.empty() ? nullptr : DeviceExtensions.data();
 
 	// Core 1.0 features stay disabled EXCEPT `samplerAnisotropy` / `shaderStorageImageExtendedFormats`
-	// and (on Desktop/HighEnd) `multiDrawIndirect` + `drawIndirectFirstInstance`.
+	// and `multiDrawIndirect` + `drawIndirectFirstInstance`.
 	VkPhysicalDeviceFeatures CoreFeatures{};
 	CoreFeatures.samplerAnisotropy = HardwareSupport.bSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 	CoreFeatures.shaderStorageImageExtendedFormats =
 		HardwareSupport.bExtendedStorageImageFormats ? VK_TRUE : VK_FALSE;
-	if (EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bMultiDrawIndirect)
+	if (HardwareSupport.bMultiDrawIndirect)
 	{
 		CoreFeatures.multiDrawIndirect         = VK_TRUE;
 		CoreFeatures.drawIndirectFirstInstance = VK_TRUE;
@@ -649,15 +654,15 @@ void FVulkanContext::FillCapabilities(ERHIFeatureLevel EffectiveLevel)
 {
 	Caps                       = FRHICapabilities{};
 	Caps.FeatureLevel          = EffectiveLevel;
-	Caps.bDynamicRendering     = EffectiveLevel != ERHIFeatureLevel::Mobile;
-	Caps.bSynchronization2     = EffectiveLevel != ERHIFeatureLevel::Mobile;
+	Caps.bDynamicRendering     = true;
+	Caps.bSynchronization2     = true;
 	Caps.bBindless             = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bBindless;
 	Caps.bBufferDeviceAddress  = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bBufferDeviceAddress;
 	Caps.bRayTracing           = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bRayTracing;
 	Caps.bMeshShaders          = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bMeshShaders;
 	Caps.bExtendedStorageImageFormats = HardwareSupport.bExtendedStorageImageFormats;
-	Caps.bMultiDrawIndirect    = EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bMultiDrawIndirect;
-	Caps.bDrawIndirectCount    = EffectiveLevel >= ERHIFeatureLevel::Desktop && HardwareSupport.bDrawIndirectCount;
+	Caps.bMultiDrawIndirect    = HardwareSupport.bMultiDrawIndirect;
+	Caps.bDrawIndirectCount    = HardwareSupport.bDrawIndirectCount;
 	Caps.MaxBindlessTextures   = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes  = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D = HardwareSupport.MaxTextureDimension2D;
@@ -689,9 +694,8 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMa
 		(std::min)(static_cast<std::uint8_t>(RequestedMaxLevel),
 			static_cast<std::uint8_t>(Probe.HardwareLevel)));
 
-	ApiVersion = (EffectiveLevel == ERHIFeatureLevel::Mobile)
-		? static_cast<std::uint32_t>(VK_API_VERSION_1_1)
-		: static_cast<std::uint32_t>(VK_API_VERSION_1_3);
+	// The instance API version is fixed: the baseline is Vulkan 1.3 Core.
+	ApiVersion = static_cast<std::uint32_t>(VK_API_VERSION_1_3);
 
 	// 3. Validation: `MAHO_DO_CHECK` builds only, and only when the layer is actually installed.
 	bool bUseValidation = false;

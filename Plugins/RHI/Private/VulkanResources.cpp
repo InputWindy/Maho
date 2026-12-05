@@ -5,7 +5,6 @@
 #include "VulkanResources.h"
 
 #include "VulkanContext.h"
-#include "VulkanRenderPassCache.h"
 
 #include <Core/Base/Fatal.h>
 #include <Log/ILog.h>
@@ -108,13 +107,11 @@ FVulkanResourceManager::~FVulkanResourceManager()
 	Shutdown();
 }
 
-void FVulkanResourceManager::Initialize(FVulkanContext& InContext,
-	FVulkanRenderPassCache& InRenderPassCache, std::size_t FramesInFlight)
+void FVulkanResourceManager::Initialize(FVulkanContext& InContext, std::size_t FramesInFlight)
 {
 	Shutdown();
 
 	Context         = &InContext;
-	RenderPassCache = &InRenderPassCache;
 	Device          = InContext.GetDevice();
 	Allocator       = InContext.GetAllocator();
 
@@ -635,7 +632,6 @@ void FVulkanResourceManager::Shutdown()
 	Quarantine.clear();
 
 	Context         = nullptr;
-	RenderPassCache = nullptr;
 	Device          = VK_NULL_HANDLE;
 	Allocator       = VK_NULL_HANDLE;
 }
@@ -1086,8 +1082,6 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
 		if (vkAllocateCommandBuffers(Device, &CommandAllocateInfo, &CommandBuffer) == VK_SUCCESS)
 		{
-			const bool bUseSync2 = Context->Capabilities().bSynchronization2;
-
 			VkCommandBufferBeginInfo BeginInfo{};
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1101,7 +1095,7 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 				if (CurrentState != ERHITextureState::TransferSrc)
 				{
 					(void)RecordImageBarrier(CommandBuffer, Entry.Image, Entry.Aspect, CurrentState,
-						ERHITextureState::TransferSrc, bUseSync2);
+						ERHITextureState::TransferSrc);
 				}
 
 				VkBufferImageCopy Copy{};
@@ -1122,7 +1116,7 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 				if (CurrentState != ERHITextureState::TransferSrc)
 				{
 					(void)RecordImageBarrier(CommandBuffer, Entry.Image, Entry.Aspect,
-						ERHITextureState::TransferSrc, CurrentState, bUseSync2);
+						ERHITextureState::TransferSrc, CurrentState);
 				}
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
@@ -1416,8 +1410,6 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
 		if (vkAllocateCommandBuffers(Device, &CommandAllocateInfo, &CommandBuffer) == VK_SUCCESS)
 		{
-			const bool bUseSync2 = Context->Capabilities().bSynchronization2;
-
 			VkCommandBufferBeginInfo BeginInfo{};
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1427,7 +1419,7 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 				// The image was created with `initialLayout = UNDEFINED` and nothing has recorded against
 				// it yet, so "discard whatever was there" is the correct source state.
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::Undefined, ERHITextureState::TransferDst, bUseSync2);
+					ERHITextureState::Undefined, ERHITextureState::TransferDst);
 
 				VkBufferImageCopy Copy{};
 				Copy.bufferOffset                    = 0;
@@ -1447,7 +1439,7 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Copy);
 
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::TransferDst, FinalState, bUseSync2);
+					ERHITextureState::TransferDst, FinalState);
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
@@ -1635,7 +1627,7 @@ bool FVulkanResourceManager::GenerateTextureMipmaps(FRHITextureHandle Handle,
 	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
 	{
 		(void)RecordMipmapChain(CommandBuffer, Entry.Image, Entry.Aspect, Entry.Width, Entry.Height,
-			Entry.MipLevels, CurrentState, FinalState, Context->Capabilities().bSynchronization2);
+			Entry.MipLevels, CurrentState, FinalState);
 
 		if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 		{
@@ -1941,7 +1933,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	ColorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	// A depth-only pipeline has NO color attachment, so the blend state must be empty too: a
 	// `attachmentCount` of 1 against a zero colorAttachmentCount in the pipeline-rendering info is a
-	// validation error on Desktop and a render-pass-compatibility mismatch on Mobile.
+	// validation error.
 	ColorBlend.attachmentCount = bHasColor ? 1u : 0u;
 	ColorBlend.pAttachments    = bHasColor ? &ColorBlendAttachment : nullptr;
 
@@ -1954,15 +1946,12 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	DynamicState.dynamicStateCount = static_cast<std::uint32_t>(DynamicStates.size());
 	DynamicState.pDynamicStates    = DynamicStates.data();
 
-	// Tier split #1: Dynamic Rendering describes the attachments in the pipeline itself; Mobile needs a
-	// format-compatible VkRenderPass instead (load/store ops do not affect compatibility).
-	// These two live in the enclosing scope on purpose: `RenderingCreateInfo` points at them and must
-	// stay valid until `vkCreateGraphicsPipelines` runs.
+	// Dynamic Rendering describes the attachments in the pipeline itself: `VkPipelineRenderingCreateInfo`
+	// is always used, so no `VkRenderPass` compatibility object is needed.
 	const VkFormat ColorFormatValue = bHasColor ? ToVkFormat(Desc.ColorFormat) : VK_FORMAT_UNDEFINED;
 	const VkFormat DepthFormatValue = bHasDepth ? ToVkFormat(Desc.DepthFormat) : VK_FORMAT_UNDEFINED;
 
 	VkPipelineRenderingCreateInfo RenderingCreateInfo{};
-	VkRenderPass                  CompatibleRenderPass = VK_NULL_HANDLE;
 
 	VkGraphicsPipelineCreateInfo PipelineInfo{};
 	PipelineInfo.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1978,33 +1967,14 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	PipelineInfo.pDynamicState       = &DynamicState;
 	PipelineInfo.layout              = PipelineLayout;
 
-	if (Context->Capabilities().bDynamicRendering)
-	{
-		RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-		// Depth-only: zero color attachments and a NULL format array (not a one-entry array holding
-		// VK_FORMAT_UNDEFINED, which the layer rejects).
-		RenderingCreateInfo.colorAttachmentCount    = bHasColor ? 1u : 0u;
-		RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? &ColorFormatValue : nullptr;
-		RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
-		PipelineInfo.pNext                          = &RenderingCreateInfo;
-		PipelineInfo.renderPass                     = VK_NULL_HANDLE;
-	}
-	else
-	{
-		// Mobile: the cache already accepts `VK_FORMAT_UNDEFINED` as "zero color attachments", which is
-		// exactly the depth-only render pass this pipeline has to be compatible with.
-		CompatibleRenderPass = RenderPassCache->GetOrCreateCompatibleRenderPass(
-			ColorFormatValue, DepthFormatValue);
-		if (CompatibleRenderPass == VK_NULL_HANDLE)
-		{
-			MAHO_LOG_ERROR("RHI.Resources", "mobile pipeline needs a compatible VkRenderPass");
-			vkDestroyPipelineLayout(Device, PipelineLayout, nullptr);
-			ReleaseModules();
-			return {};
-		}
-		PipelineInfo.renderPass = CompatibleRenderPass;
-		PipelineInfo.subpass    = 0;
-	}
+	RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+	// Depth-only: zero color attachments and a NULL format array (not a one-entry array holding
+	// VK_FORMAT_UNDEFINED, which the layer rejects).
+	RenderingCreateInfo.colorAttachmentCount    = bHasColor ? 1u : 0u;
+	RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? &ColorFormatValue : nullptr;
+	RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
+	PipelineInfo.pNext                          = &RenderingCreateInfo;
+	PipelineInfo.renderPass                     = VK_NULL_HANDLE;
 
 	VkPipeline Pipeline = VK_NULL_HANDLE;
 	const VkResult Result = vkCreateGraphicsPipelines(Device, VK_NULL_HANDLE, 1, &PipelineInfo,
@@ -2217,12 +2187,6 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 	case EDeferredType::Texture:
 		if (Entry.Texture.View != VK_NULL_HANDLE)
 		{
-			// Also done on Desktop: a cached framebuffer could only exist on the Mobile tier, but the
-			// invalidation is harmless and keeps the cache honest if that ever changes.
-			if (RenderPassCache != nullptr)
-			{
-				RenderPassCache->InvalidateImageView(Entry.Texture.View);
-			}
 			vkDestroyImageView(Device, Entry.Texture.View, nullptr);
 		}
 		// The per-level storage views are owned by the texture, so they die with it — a leaked

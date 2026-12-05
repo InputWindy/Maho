@@ -38,7 +38,6 @@ namespace Maho::RHI
 {
 
 class FVulkanContext;
-class FVulkanRenderPassCache;
 
 /// @brief Hard ceiling for one texture's mip chain (`CreateTexture` clamps to it).
 ///
@@ -276,8 +275,7 @@ public:
 	FVulkanResourceManager(const FVulkanResourceManager&)            = delete;
 	FVulkanResourceManager& operator=(const FVulkanResourceManager&) = delete;
 
-	void Initialize(FVulkanContext& InContext, FVulkanRenderPassCache& InRenderPassCache,
-		std::size_t FramesInFlight);
+	void Initialize(FVulkanContext& InContext, std::size_t FramesInFlight);
 	/// @brief Frees every deferred object. The caller must have made the device idle first.
 	void Shutdown();
 
@@ -413,7 +411,6 @@ private:
 		ERHITextureState FinalState);
 
 	FVulkanContext*         Context          = nullptr;
-	FVulkanRenderPassCache* RenderPassCache  = nullptr;
 	VkDevice                Device           = VK_NULL_HANDLE;
 	VmaAllocator            Allocator        = VK_NULL_HANDLE;
 

@@ -1110,7 +1110,7 @@ void main()
   // ── PHYSICAL LINEAR HDR (the mode a tone-mapping caller asks for) ────────────────────────────
   //
   // Three things differ from the legacy path, and each one is a root cause of the grey-film frame:
-  //   1. a bindless albedo is sRGB-GAMMA ENCODED (see `IPCGMaterial.h`), so treating it as linear
+  //   1. a bindless albedo is sRGB-GAMMA ENCODED (the material ABI says so), so treating it as linear
   //      multiplies in a value that was already tone-mapped once; `pow(x, 2.2)` decodes it;
   //   2. the ambient is a PHYSICAL HEMISPHERE (a 0.10 ground bounce blended into a 0.12..0.14 sky), i.e.
   //      8-10x darker than the direct sun, instead of a flat 0.22 that lights a back-facing wall to a
@@ -1119,7 +1119,7 @@ void main()
   //      the transfer function exactly once.
   vec3 AlbedoLinear = Albedo;
 #ifdef GD_BINDLESS_MATERIALS
-  // The sRGB -> LINEAR decode. `IPCGMaterial.h` states that an albedo texture is authored gamma-encoded,
+  // The sRGB -> LINEAR decode. The material ABI states that an albedo texture is authored gamma-encoded,
   // so feeding it straight into a linear BRDF multiplies in an already-brightened value.
   AlbedoLinear = pow(clamp(Albedo, 0.0, 1.0), vec3(2.2));
 #endif
@@ -1147,7 +1147,7 @@ void main()
 }
 )GLSL";
 
-/// @brief The non-bindless fragment source (Mobile 1.1 / a device without descriptor indexing).
+/// @brief The non-bindless fragment source (a `Desktop` device without descriptor indexing).
 ///
 /// `#version 450` is the FIRST line by construction: the header is a separate literal, so no caller can
 /// prepend anything to it.

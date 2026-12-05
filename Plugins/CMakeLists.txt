@@ -78,8 +78,9 @@ add_subdirectory(UI)
 add_subdirectory(Script)
 add_subdirectory(LuaScript)
 
-# `GameEngine/` holds the ENGINE-side content mechanisms (`PCG/PCGGeom`, ...). It is configured LAST on
-# purpose: every one of those plugins names `Math` (and, for its Private sources, `Log.Interfaces`) in
-# its dependency list, so those header-only `.Interfaces` targets must already exist. Nothing here
-# depends on `Projects/DefaultGame/`, and no project-side target may be reachable from this directory.
+# `GameEngine/` holds the ENGINE-side content mechanisms (`PCG/PCGScatter`, `WorldFX/*`, ...). It is
+# configured LAST on purpose: every one of those plugins names `Math` (and, for its Private sources,
+# `Log.Interfaces`) in its dependency list, so those header-only `.Interfaces` targets must already
+# exist. Nothing here depends on `Projects/DefaultGame/`, and no project-side target may be reachable
+# from this directory.
 add_subdirectory(GameEngine)

@@ -13,7 +13,7 @@
         * HARD ASSERTION: every single line the child writes to `stdout` is a legal JSON-RPC 2.0
           response (0 bytes of log noise, which is what `Log::SetConsoleStream` + `MAHO_LOG_STDERR`
           exist for);
-        * `tools/list` advertises exactly 26 tools; `resources/list` exactly 6 resources;
+        * `tools/list` advertises exactly 27 tools; `resources/list` exactly 6 resources;
         * an AI builds a scene from zero (ground + three coloured boxes), patches a component,
           undoes / redoes it, runs Lua, takes TWO pictures from TWO different camera poses,
           saves the scene and shuts the engine down with `engine.shutdown`.
@@ -367,7 +367,7 @@ function Invoke-AgentScenario {
 	Check $true ("{0}: notifications/initialized was sent (a notification is never answered)" -f $Tag) -Quiet
 
 	Write-Host ""
-	Write-Host ("--- [{0}] tools/list == 26 and resources/list == 6 ---" -f $Tag)
+	Write-Host ("--- [{0}] tools/list == 27 and resources/list == 6 ---" -f $Tag)
 
 	$tools = & $Rpc "tools/list" @{}
 	Check ($null -ne $tools) ("{0}: tools/list was answered" -f $Tag)
@@ -377,16 +377,17 @@ function Invoke-AgentScenario {
 		"asset.import_dcc", "asset.import_image", "asset.scan_content", "asset.list_registry",
 		"asset.reload", "script.exec_lua", "script.reload_file", "sim.enter_play", "sim.exit_play",
 		"sim.step_frames", "inspect.capture_frame", "inspect.gpu_timings", "inspect.memory_snapshot",
-		"inspect.recent_logs", "history.undo", "history.redo", "history.list", "engine.shutdown"
+		"inspect.recent_logs", "inspect.gpu_driven", "history.undo", "history.redo", "history.list",
+		"engine.shutdown"
 	)
 	if ($null -ne $tools) {
 		$names = @($tools.result.tools | ForEach-Object { $_.name })
-		Check ($names.Count -eq 26) ("{0}: HARD: tools/list advertises EXACTLY 26 tools (got {1})" -f $Tag, $names.Count)
+		Check ($names.Count -eq 27) ("{0}: HARD: tools/list advertises EXACTLY 27 tools (got {1})" -f $Tag, $names.Count)
 		foreach ($name in $expectedTools) {
 			Check ($names -contains $name) ("{0}: tools/list contains {1}" -f $Tag, $name) -Quiet
 		}
 		$missing = @($expectedTools | Where-Object { $names -notcontains $_ })
-		Check ($missing.Count -eq 0) ("{0}: every one of the 26 documented tools is present" -f $Tag)
+		Check ($missing.Count -eq 0) ("{0}: every one of the 27 documented tools is present" -f $Tag)
 		$schemas = @($tools.result.tools | Where-Object { $null -eq $_.inputSchema })
 		Check ($schemas.Count -eq 0) ("{0}: every tool carries a JSON Schema inputSchema" -f $Tag)
 	}

@@ -7,7 +7,7 @@
 # publishes a snapshot of whatever container is active this frame.
 #
 # `maho_add_plugin` auto-creates the header-only `SceneMirror.Interfaces` target for `Public/`, so
-# consumers (Sandbox / Scene3DDemo / MeshFeature) include `ISceneMirror.h` while importing NO .lib.
+# consumers (Sandbox / MeshFeature) include `ISceneMirror.h` while importing NO .lib.
 maho_add_plugin(
 	NAME SceneMirror
 	TYPE Runtime
