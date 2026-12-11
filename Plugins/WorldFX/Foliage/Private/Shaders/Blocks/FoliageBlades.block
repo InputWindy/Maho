@@ -1,5 +1,6 @@
 # =============================================================================================
-# FoliageBlades.block -- THE single source of truth for the compact blade list (Set 0, `binding 12`).
+# FoliageBlades.block -- THE single source of truth for the compact blade list (Set 0, `binding 12`), in its
+#                       READ-WRITE view: `Foliage.Generate` is the pass that appends into it.
 #
 # `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageBlades.block)` turns this
 # file, at BUILD time, into
@@ -21,10 +22,14 @@
 # `IFoliage.h` are the C++ mirror of those eight words, and the header pins
 # `KFoliageBladeGpuBytes == 8 * sizeof(std::uint32_t)`.
 #
-# ACCESS: no `readonly` / `writeonly` clause -- the SAME declaration is spliced into the vertex stage
-# (which only reads it) and into `Foliage.Generate` (which only appends through `atomicAdd`). The
-# generated text is a plain `buffer`, which both stages may use; a fixed qualifier could not be, and
-# duplicating the declaration per stage would be the second source of truth this file removes.
+# ACCESS: no `readonly` / `writeonly` clause, because `Foliage.Generate` is the pass that APPENDS into this
+# buffer through `atomicAdd` -- a `readonly` declaration would turn the kernel's own write into a compile
+# error. The two blade VERTEX stages, which only READ the list, declare the SAME buffer through the twin
+# `FoliageBladesReadOnly.block` (`buffer readonly`, `set 0 binding 12`, identical member), because a storage
+# block without an access qualifier is WRITABLE and a writable SSBO is ILLEGAL at `VK_SHADER_STAGE_VERTEX_BIT`
+# unless `vertexPipelineStoresAndAtomics` is enabled -- a feature this engine deliberately does not enable
+# (`VUID-RuntimeSpirv-NonWritable-06341`). One buffer, two views, and `Private/FoliageShaders.h` pins them
+# equal (same set, same binding, same byte count, same member offset) so ONLY the qualifier can differ.
 # =============================================================================================
 block FoliageBlades as uBladeBuffer buffer set 0 binding 12 cppprefix FoliageBlades;
 

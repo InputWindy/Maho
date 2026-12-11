@@ -275,8 +275,21 @@ inline constexpr float KGPUDrivenDepthBiasSlope    = 2.25f;
 ///
 /// A tangent's `w` is the handedness (+1), never 0 (a 0 handedness makes a TBN frame degenerate); a vertex
 /// colour's neutral value is opaque WHITE, which is the multiplicative identity of the shading term.
-inline constexpr FVec4 KDefaultTangent{ 1.0f, 0.0f, 0.0f, 1.0f };
-inline constexpr FVec4 KDefaultColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+/// @brief The neutral fills the slot layer used to spell as two loose constants.
+///
+/// Kept as a PIN rather than as data: `GetGpuDrivenAuxSlotDefault` (`<GPUDriven/IGPUDriven.h>`) is the ONE
+/// place a slot's neutral value is decided, and these two names are the historical spellings of its slot 0
+/// and slot 2 answers. A `static_assert` is what keeps the two from drifting now that the pool indexes
+/// slots instead of naming streams.
+inline constexpr FVec4 KDefaultAuxSlotTangent = GetGpuDrivenAuxSlotDefault(0u);
+inline constexpr FVec4 KDefaultAuxSlotColor   = GetGpuDrivenAuxSlotDefault(2u);
+static_assert(KDefaultAuxSlotTangent.X == 1.0f && KDefaultAuxSlotTangent.Y == 0.0f
+		&& KDefaultAuxSlotTangent.Z == 0.0f && KDefaultAuxSlotTangent.W == 1.0f,
+	"`AuxSlot0`'s neutral fill is the tangent basis `{1,0,0,1}`: `xyz` is a usable axis and `w = +1` is the "
+	"handedness, so a normal map on a mesh that never authored a tangent still builds a valid frame");
+static_assert(KDefaultAuxSlotColor.X == 1.0f && KDefaultAuxSlotColor.Y == 1.0f
+		&& KDefaultAuxSlotColor.Z == 1.0f && KDefaultAuxSlotColor.W == 1.0f,
+	"`AuxSlot2`'s neutral fill is opaque white: the multiplicative identity a vertex-tint term needs");
 
 // -- `DrawPipeline`'s cache key --------------------------------------------------------------
 
@@ -944,6 +957,41 @@ static_assert(sizeof(FGPUDrivenMaterialExtra) == 16u,
 	"the APPENDED emissive tail is one `uvec4` (16 B): a different size moves the record stride the shader "
 	"derives from its own `struct Material`");
 
+/// @brief The GLSL `uvec4 AuxExtra` tail of one material record (Wave 2 / E3), spelled as four words.
+///
+/// WHY A SECOND `uvec4` AND NOT A FREE WORD IN `EmissiveExtra`: all four words of `EmissiveExtra` are
+/// LOAD-BEARING (`x` = the emissive map's bindless slot, `y` = the engine material's shading bin, `z` = its
+/// instance index, `w` = that instance's generation) -- `x` is read by the fragment stage and `yzw` by the
+/// `Material` bridge. Squeezing the ramp slot into one of them would either lose the emissive map or lose
+/// the instance handle, so the record grows by one 16 B row instead: 112 B -> 128 B, which std430 and
+/// std140 both keep as a legal stride (a multiple of 16) and which the ONE `.block` generator re-derives
+/// for the resolve block's inline table at the same time.
+struct FGPUDrivenMaterialAuxExtra
+{
+	/// @brief `.x` -- the bindless Set 1 slot of this material's TOON RAMP LUT, or the invalid sentinel.
+	///
+	/// `0xFFFFFFFFu` is the "no ramp" answer and is exactly the arm the shader takes for the pre-ramp
+	/// `smoothstep(-0.08, 0.22, NdotL)` banding, so a material that never authors one is byte-identical.
+	std::uint32_t RampSlot = KInvalidBindlessIndex;
+
+	/// @brief `.y` -- the three generic vertex-slot bindings, packed by `PackGpuDrivenSlotBindings`.
+	///
+	/// `[0..3]` = `TangentSlot`, `[4..7]` = `VertexTintSlot`, `[8..11]` = `OutlineNormalSlot`, each a 3-bit
+	/// field whose value `>= 4` means "unbound". The AUTHORITATIVE `uint8` values stay on the CPU
+	/// descriptor; this word exists so a consumer that only has the GPU record (the shading resolve, an
+	/// `OutlinePass`, a debug view) can still tell which slot carries what without a second CPU table.
+	std::uint32_t SlotBindingsPacked = 0;
+
+	/// @brief `.z` -- reserved `0` (keeps the row 16 B and the record a multiple of 16).
+	std::uint32_t ReservedZ = 0;
+
+	/// @brief `.w` -- reserved `0`.
+	std::uint32_t ReservedW = 0;
+};
+
+static_assert(sizeof(FGPUDrivenMaterialAuxExtra) == 16u,
+	"the APPENDED aux tail is one `uvec4` (16 B): the record's stride is 128 B only while this holds");
+
 struct FGPUDrivenVisMaterial
 {
 	FVec4 BaseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
@@ -973,11 +1021,19 @@ struct FGPUDrivenVisMaterial
 	/// 16 B alignment of its largest member: spelling the tail as one `uvec4` makes the C++ `sizeof` and the
 	/// GLSL stride agree without a second `static_assert` on the rounding rule.
 	FGPUDrivenMaterialExtra EmissiveExtra{}; ///< APPENDED at byte 96; `.EmissiveSlot` == `KInvalidBindlessIndex`.
+
+	/// @brief `x` = the bindless slot of the toon RAMP LUT (or the sentinel), `y` = the packed slot
+	///        bindings, `zw` reserved `0` (APPENDED at byte 112).
+	FGPUDrivenMaterialAuxExtra AuxExtra{}; ///< APPENDED at byte 112; `.RampSlot` == `KInvalidBindlessIndex`.
 };
 
 static_assert(sizeof(FGPUDrivenVisMaterial) == Detail::KResolveStructBytes_Materials,
 	"an inline resolve material must be exactly `struct Material` of `Shaders/Blocks/ResolveView.block` -- "
-	"112 B, like the forward path's SSBO record");
+	"128 B, like the forward path's SSBO record");
+static_assert(offsetof(FGPUDrivenVisMaterial, AuxExtra) == Detail::KResolveOffset_Materials_AuxExtra
+		- Detail::KResolveOffset_Materials,
+	"the APPENDED AuxExtra must sit at record offset 112 -- the first byte after the 3A-3 emissive row -- in "
+	"the forward SSBO and in this inline resolve record alike");
 static_assert(Detail::KResolveStride_Materials == Detail::KResolveStructBytes_Materials,
 	"the resolve material array's std140 stride must equal the record size: a record that is not a multiple "
 	"of 16 B would stride differently from `sizeof(FGPUDrivenVisMaterial)` and the second record would be "
@@ -2157,19 +2213,23 @@ struct FGPUDrivenMaterialGpu
 
 	/// @brief `x` = the emissive bindless slot, `yzw` reserved `0` (APPENDED, byte 96).
 	FGPUDrivenMaterialExtra EmissiveExtra{};
+
+	/// @brief `x` = the toon RAMP LUT bindless slot, `y` = the packed slot bindings, `zw` reserved
+	///        `0` (APPENDED, byte 112).
+	FGPUDrivenMaterialAuxExtra AuxExtra{};
 };
 
-/// @brief Bytes of ONE `FGPUDrivenMaterialGpu` -- `sizeof`, with the frozen 112 B pinned below.
+/// @brief Bytes of ONE `FGPUDrivenMaterialGpu` -- `sizeof`, with the frozen 128 B pinned below.
 ///
 /// The same number is the GLSL `struct Material` record size, and `ResolveView.block` carries it too: the
 /// `Detail::KResolveStructBytes_Materials * KVisResolveMaterialCapacity` assert above proves the resolve
 /// block's inline table uses it, so this constant is now only the CPU record's own size.
 inline constexpr std::uint32_t KMaterialRecordBytes =
 	static_cast<std::uint32_t>(sizeof(FGPUDrivenMaterialGpu));
-static_assert(KMaterialRecordBytes == 112u,
-	"FGPUDrivenMaterialGpu must stay exactly 112 B (vec4 x4 + 2 floats + 6 uints + vec2 + uvec4): the two "
-	"trailing vec4s are the APPENDED 3A-2 shading-model surface and the final uvec4 is the APPENDED 3A-3 "
-	"emissive-map slot");
+static_assert(KMaterialRecordBytes == 128u,
+	"FGPUDrivenMaterialGpu must stay exactly 128 B (vec4 x5 + 2 floats + 6 uints + vec2 + uvec4 x2): the "
+	"three trailing rows are the APPENDED 3A-2 shading-model surface, the 3A-3 emissive-map slot and the "
+	"Wave-2 aux tail (toon ramp LUT + the packed generic-slot bindings)");
 static_assert(offsetof(FGPUDrivenMaterialGpu, AlbedoSlot) == 40,
 	"the albedo slot sits at byte 40 in the GLSL `struct Material` too: a shifted offset reads Flags as a slot");
 static_assert(offsetof(FGPUDrivenMaterialGpu, NormalSlot) == 48
@@ -2190,6 +2250,10 @@ static_assert(offsetof(FGPUDrivenMaterialGpu, EmissiveExtra) == 96,
 	"and `Shaders/Blocks/ResolveView.block`'s)");
 static_assert(sizeof(FGPUDrivenMaterialGpu) == sizeof(FGPUDrivenVisMaterial),
 	"the forward SSBO record and the resolve's inline record are the SAME bytes: one shader reads both");
+static_assert(offsetof(FGPUDrivenMaterialGpu, AuxExtra) == 112,
+	"the APPENDED aux `uvec4` must sit at byte 112: the first byte after the 3A-3 emissive row, in this "
+	"SSBO record, in `FGPUDrivenVisMaterial` and in both GLSL `struct Material` definitions (the forward "
+	"stage's and `Shaders/Blocks/ResolveView.block`'s)");
 
 /// @brief `FGPUDrivenMaterialGpu::Flags` bit 0: the material owns a bindless NORMAL map.
 inline constexpr std::uint32_t KMaterialFlagNormalMap = 1u;
@@ -2242,12 +2306,31 @@ inline constexpr std::uint32_t KMaterialFlagEmissiveSrgb = 16u;
 /// `static_assert` moved, and a caller that never sets it is byte-identical to the pre-Gap-#1 record.
 inline constexpr std::uint32_t KMaterialFlagTwoSided = 32u;
 
-/// @brief The FOUR bindless Set 1 slots ONE material owns (`KInvalidBindlessIndex` when unbound).
+/// @brief `FGPUDrivenMaterialGpu::Flags` bit 6: the fragment stage must IGNORE the vertex-colour varying.
+///
+/// The derived half of `FGPUDrivenMaterialDesc::VertexTintSlot`: set exactly when the material binds NO slot
+/// as its vertex tint (`VertexTintSlot == KGPUDrivenUnboundSlot`). Before this bit existed the fragment
+/// stage multiplied `COLOR_0` into `BaseLinear` UNCONDITIONALLY, which is what dyed every mesh whose
+/// `COLOR_0` really carried baked `[Curvature, AO, UpMask, Ground]` semantic masks: a dark crevice read as
+/// near-black albedo, a flat up-facing surface read as pure white.
+///
+/// @note The VALUE and the derivation live in `IGPUDrivenStage.h` (next to the descriptor field a producer
+///       writes); this is the record-side NAME, an alias of one constant, never a second literal.
+inline constexpr std::uint32_t KMaterialFlagIgnoreVertexColor =
+	KGPUDrivenMaterialFlagIgnoreVertexColor;
+
+/// @brief `FGPUDrivenMaterialGpu::Flags` bit 7: the toon RAMP LUT is a HARDWARE `R8G8B8A8_SRGB` image.
+///
+/// The ramp half of the albedo / emissive sRGB pair, for exactly the same double-gamma reason. Aliased from
+/// `IGPUDrivenStage.h` like bit 6.
+inline constexpr std::uint32_t KMaterialFlagRampSrgb = KGPUDrivenMaterialFlagRampSrgb;
+
+/// @brief The bindless Set 1 slots ONE material owns (`KInvalidBindlessIndex` when unbound).
 ///
 /// Kept beside the record rather than inside it for the reason the single albedo slot always was: this is the
 /// OWNERSHIP ledger `UnregisterMaterial` hands back to the RHI, while the record is the GPU mirror that gets
-/// rewritten on every upload. A material that owns four textures therefore has to hand back four slots, or
-/// a register/unregister cycle leaks three of them per material -- the exact class of leak the single-slot
+/// rewritten on every upload. A material that owns five textures therefore has to hand back five slots, or
+/// a register/unregister cycle leaks four of them per material -- the exact class of leak the single-slot
 /// ledger was introduced to end.
 struct FMaterialBindlessSlots
 {
@@ -2256,10 +2339,14 @@ struct FMaterialBindlessSlots
 	std::uint32_t Orm     = KInvalidBindlessIndex;
 	std::uint32_t Emissive = KInvalidBindlessIndex;
 
+	/// @brief Wave 2 / E3: the STYLISED TOON ramp LUT this material owns (`0xFFFFFFFF` when none).
+	std::uint32_t Ramp    = KInvalidBindlessIndex;
+
 	[[nodiscard]] bool HasAny() const noexcept
 	{
 		return Albedo != KInvalidBindlessIndex || Normal != KInvalidBindlessIndex
-			|| Orm != KInvalidBindlessIndex || Emissive != KInvalidBindlessIndex;
+			|| Orm != KInvalidBindlessIndex || Emissive != KInvalidBindlessIndex
+			|| Ramp != KInvalidBindlessIndex;
 	}
 };
 
@@ -3129,14 +3216,18 @@ private:
 		return Mask;
 	}
 
-	/// @brief Lazily creates the optional `Tangent` / `Color` pool buffers and back-fills every resident
-	///        vertex with the neutral default (`Tangent = {1,0,0,1}`, `Color = {1,1,1,1}`).
+	/// @brief Lazily creates the auxiliary slot buffers `SlotMask` asks for and back-fills every resident
+	///        vertex of each new slot with that slot's neutral default (`GetGpuDrivenAuxSlotDefault`).
 	///
-	/// The lazy half is a hard requirement: until the first registration that carries one of those streams
-	/// the pool allocates nothing and uploads nothing for it, so a scene that never uses them pays ZERO
+	/// The lazy half is a hard requirement: until the first registration that carries a slot the pool
+	/// allocates nothing and uploads nothing for it, so a scene that never uses the slot layer pays ZERO
 	/// bytes -- which is what keeps P1.2's exact `272 B per cube` assertion true. The back-fill half is the
-	/// other requirement: enabling the stream must not change what an already-registered mesh renders.
-	bool EnableExtensionStreams(bool bTangent, bool bColor);
+	/// other requirement: enabling a slot must not change what an already-registered mesh renders.
+	///
+	/// `SlotMask` is expected to be already restricted to `KGPUDrivenBindableAuxSlotMask`; a bit outside it
+	/// (a slot the vertex interface cannot expose yet) is IGNORED here rather than turned into a buffer
+	/// nothing ever binds.
+	bool EnableAuxSlots(std::uint32_t SlotMask);
 
 	/// @brief Pushes the mesh range table to the GPU (called after a successful `RegisterMesh`).
 	bool UploadMeshRanges();
@@ -3158,15 +3249,16 @@ private:
 
 	// -- The mega pool (CPU mirror + the shared GPU buffers) -----------------------------
 	//
-	// FIVE SoA streams: the three quantized ones every mesh has (Position / Normal / UV0) and two OPTIONAL
-	// float4 streams (Tangent / Color). The optional pair is allocated and uploaded LAZILY -- only once a
-	// registration carries the stream -- so a pool that never uses them pays 0 B of memory and 0 B of
-	// upload, which is exactly the shape P1.2's byte counter asserts.
+	// THREE quantized streams every mesh has (Position / Normal / UV0) plus the FOUR generic auxiliary
+	// `Float4` streams (`AuxSlot0..3`, bound at `location = 3..6`). The slot layer is allocated and uploaded
+	// LAZILY -- only once a registration carries the slot -- so a pool that never uses it pays 0 B of memory
+	// and 0 B of upload, which is exactly the shape P1.2's byte counter asserts.
 	std::vector<FGPUDrivenQuantizedPosition> PoolPositions;
 	std::vector<FGPUDrivenQuantizedNormal>   PoolNormals;
 	std::vector<std::uint32_t>               PoolUV0;   ///< packed UNORM16 x2
-	std::vector<FVec4>                       PoolTangents; ///< EMPTY until the tangent stream is enabled
-	std::vector<FVec4>                       PoolColors;   ///< EMPTY until the colour stream is enabled
+
+	/// @brief The FOUR generic auxiliary slot mirrors: `16 B per vertex`, EMPTY until the slot is enabled.
+	std::array<std::vector<FVec4>, KGPUDrivenMaxAuxSlots> PoolAuxSlots;
 	std::vector<std::uint32_t>               PoolIndices;
 	std::vector<FGPUDrivenMeshRangeGpu> Ranges;
 
@@ -3510,9 +3602,16 @@ private:
 	/// @brief One record of the CPU's `ReadFileRange` page cache (diagnostics: proves only pages were read).
 	std::uint64_t StreamingBytesRead = 0;
 
-	/// @brief The OPTIONAL extension streams (`Float4` each). Created only by `EnableExtensionStreams`.
-	FRHIBufferHandle TangentBuffer{};
-	FRHIBufferHandle ColorBuffer{};
+	/// @brief The FOUR generic auxiliary slot streams (`Float4` each), index == `AuxSlot0..3`.
+	///
+	/// Created only by `EnableAuxSlots`, one buffer per slot the pool has really seen a mesh for. A pool
+	/// that never carries `AuxSlot{i}` has an INVALID handle there and `AuxSlotActive[i] == false`, so it
+	/// pays zero bytes of VRAM and zero bytes of bandwidth for it -- which is what keeps the "a mesh with
+	/// three streams costs exactly its three streams" assertion true while the slot layer grows underneath.
+	std::array<FRHIBufferHandle, KGPUDrivenMaxAuxSlots> AuxSlotBuffers{};
+
+	/// @brief `true` once `AuxSlotBuffers[i]` exists and `PoolAuxSlots[i]` is back-filled.
+	std::array<bool, KGPUDrivenMaxAuxSlots> AuxSlotActive{};
 
 	/// @brief `true` once a registration carried a tangent / colour stream (and the buffer exists).
 	bool bTangentStreamActive = false;

@@ -76,7 +76,9 @@
   const vec3 AlbedoLinear = ((Mat.Flags & 8u) != 0u)
     ? clamp(AlbedoSample, 0.0, 1.0)
     : pow(clamp(AlbedoSample, 0.0, 1.0), vec3(2.2));
-  const vec3 BaseLinear = Mat.BaseColor.rgb * vTint.rgb * VertexColor * AlbedoLinear;
+  // `EffectiveVertexColor` (defined once, in the shading prologue) is the SLOT-DRIVEN vertex tint: the
+  // identity when the material binds no tint slot (`Mat.Flags & 64u`), the interpolated `COLOR_0` otherwise.
+  const vec3 BaseLinear = Mat.BaseColor.rgb * vTint.rgb * EffectiveVertexColor * AlbedoLinear;
 
   // The ORM map is the Unreal packing (`R` = AO, `G` = roughness, `B` = metalness), so an imported UE
   // material feeds straight in with no channel swizzle. Both scalars MULTIPLY the map, so `1.0` is the

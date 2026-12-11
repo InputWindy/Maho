@@ -34,27 +34,117 @@
 namespace Maho
 {
 
+// ── The generic vertex-slot contract (declared HERE, above the PODs that default to it) ──────────
+//
+// These two numbers are read by a DEFAULT MEMBER INITIALIZER (`FProjectMaterialDesc::VertexTintSlot`),
+// so they have to be visible before the structs -- which is the only reason this namespace is opened
+// twice. The rest of the importer's tuning constants stay at the bottom of this header.
+
+namespace ProjectImport
+{
+
+/// @brief How many generic auxiliary vertex slots a mesh may carry (`AuxSlot0..3`).
+///
+/// The renderer's authority is `Maho::KMaxAuxVertexSlots` (`<Render/VertexFactory.h>`) and the asset
+/// layer mirrors it as `Maho::KStaticMeshMaxAuxSlots` (`<StandardAssets/StandardAssets.h>`); this is the
+/// THIRD spelling of the same 4, and it exists because a game-side header must not include a render or
+/// asset plugin just for one integer. A binding outside `[0, KVertexAuxSlotCount)` is not a slot and is
+/// refused by the parser.
+inline constexpr std::uint8_t KVertexAuxSlotCount = 4u;
+
+/// @brief The "this material does not bind that generic slot" sentinel.
+///
+/// Every slot field carries it as its default, because "no slot" and "slot 0" are completely different
+/// statements: a material with `VertexTintSlot = 0` MUST have its albedo multiplied by `AuxSlot0.rgb`,
+/// while one with `0xFF` must not be touched at all.
+inline constexpr std::uint8_t KUnboundVertexAuxSlot = 0xFFu;
+
+/// @brief The most collision-proxy boxes ONE mesh may declare.
+///
+/// A convex decomposition of a real object is a handful of boxes (an L-shaped console is 2, a forklift
+/// with its mast is 4-6); a physics authoring tool's simple-collision element list is small for the same
+/// reason. The ceiling exists so a corrupted or hostile manifest cannot turn one mesh into a million
+/// colliders (a million boxes is 240 MB of physics storage and a load that never finishes), and it is
+/// deliberately generous: 64 boxes already describe a shape far more intricate than anything a level
+/// author draws as simple collision.
+inline constexpr std::size_t KMaxCollisionProxiesPerMesh = 64u;
+
+} // namespace ProjectImport
+
 // ── The manifest, parsed into exactly the fields the importer consumes ───────────────────────────
 
-/// @brief The collision surface the AUTHOR authored for one mesh — UE's `ECollisionTraceFlag`.
+/// @brief The collision surface the AUTHOR authored for one mesh — the compiled scene's trace flag.
 ///
-/// Ordinals are the UE enum's own (`Engine/Source/Runtime/PhysicsCore/Public/BodySetupEnums.h:10-21`:
-/// `CTF_UseDefault` / `CTF_UseSimpleAndComplex` / `CTF_UseSimpleAsComplex` / `CTF_UseComplexAsSimple`),
-/// so the converter writes `BodySetup::GetCollisionTraceFlag()`'s name and nothing here is invented.
-/// `NoCollision` is the absence of a `UBodySetup` on the mesh asset — UE's own answer for "this mesh
-/// has no collision body at all", which is why the bake treats it as "never collide" instead of
-/// inventing a collider for a sky dome.
+/// The four spellings are the compiled scene package's own collision-trace names
+/// (`SimpleAndComplex` / `SimpleAsComplex` / `ComplexAsSimple` / `NoCollision`), so the compiler writes the
+/// name of its own model and nothing here is invented or re-derived. `NoCollision` is the absence of a
+/// collision body on the mesh, i.e. the compiler's own answer for "this mesh never collides at all", which
+/// is why the bake treats it as "never collide" instead of inventing a collider for a sky dome.
 ///
 /// Why this enum replaced 29 name substrings: whether a mesh is a floor or a barrel is DATA the artist
-/// already authored in the mesh editor. A substring table in the importer could only ever approximate
-/// it, and it silently mis-classified every asset whose name did not contain one of the words.
+/// already authored. A substring table in the importer could only ever approximate it, and it silently
+/// mis-classified every asset whose name did not contain one of the words.
 enum class EProjectCollisionType : std::uint8_t
 {
-	Default          = 0, ///< `CTF_UseDefault` / absent field: the PROJECT default (`SimpleAndComplex`).
-	NoCollision      = 1, ///< no `UBodySetup`: this mesh never becomes collision.
-	SimpleAndComplex = 2, ///< `CTF_UseSimpleAndComplex`: simple primitives for queries + a trimesh.
-	SimpleAsComplex  = 3, ///< `CTF_UseSimpleAsComplex`: simple primitives are the ONLY shape.
-	ComplexAsSimple  = 4, ///< `CTF_UseComplexAsSimple`: the triangle soup is the ONLY shape.
+	Default          = 0, ///< absent field: the PROJECT default (`SimpleAndComplex`).
+	NoCollision      = 1, ///< no collision body: this mesh never becomes collision.
+	SimpleAndComplex = 2, ///< simple primitives for queries + a trimesh.
+	SimpleAsComplex  = 3, ///< simple primitives are the ONLY shape.
+	ComplexAsSimple  = 4, ///< the triangle soup is the ONLY shape.
+};
+
+/// @brief ONE authored collision proxy of one mesh: an axis-aligned box in the mesh's OWN local space.
+///
+/// This is the DCC's own answer to "how does this object collide" (`MahoStudio`'s
+/// `op.mesh.build_collision_proxies`), transported verbatim: a list of boxes the compiler fitted to the
+/// authored geometry, each one an `(Min, Max)` corner pair in the mesh's local frame. The importer
+/// transforms them by the instance's own transform, so a machine placed at 40 m with a 90 degrees yaw
+/// collides where it is DRAWN instead of where a name-based guess thought it was.
+///
+/// Why a LIST and not one box: a real object is not a box (an L-shaped console, a forklift with a mast,
+/// a stair with a landing). A multi-box convex decomposition is the standard answer to that -- it is what
+/// a physics authoring tool's "simple collision" element list carries for exactly the same reason -- and
+/// it is the cheapest representation that keeps a player from walking through the gap of an L.
+struct FProjectBoxProxy
+{
+	/// @brief The box's negative corner, in the mesh's local space (metres).
+	Maho::FVec3 Min{ 0.0f, 0.0f, 0.0f };
+
+	/// @brief The box's positive corner, in the mesh's local space (metres).
+	Maho::FVec3 Max{ 0.0f, 0.0f, 0.0f };
+};
+
+/// @brief One `meshes[].vertexSlotBindings[]` entry: which glTF attribute feeds which generic `AuxSlot`.
+///
+/// The asset layer's generic slots (`AuxSlot0..3`) carry NO business name -- the DCC declares one here,
+/// per mesh, and the importer is the boundary that turns a declaration into physical metadata:
+///   - `GltfAttribute`  the `.glb` attribute that carries the data (`TANGENT`, `COLOR_0`, `TEXCOORD_1`,
+///                      ...). This is the only field the byte-level reader needs to find the stream;
+///   - `RoleType`       the DCC's own semantic label (`Color0SemanticMasks`, `SmoothOutlineNormal`,
+///                      `Tangent`, ...). Recorded, never interpreted: a business name must not decide how
+///                      the value is transformed or interpolated;
+///   - `InterpolationType` / `TransformType` the PHYSICAL metadata (`Linear` / `NormalizedDirection` /
+///                      `TangentVec4` / `Discrete`, `None` / `Direction` / `Tangent4`), i.e. what a QEM
+///                      simplification and an object transform must do to the value.
+///
+/// An absent declaration means the DEFAULT mapping (`AuxSlot0 = TANGENT`, `AuxSlot1 = COLOR_0`,
+/// `AuxSlot2 = TEXCOORD_1`), which is what a bundle predating the field means.
+struct FProjectVertexSlotBinding
+{
+	/// @brief The generic slot this binding feeds (`0 .. 3`; see `ProjectImport::KVertexAuxSlotCount`).
+	std::uint8_t SlotIndex = 0;
+
+	/// @brief The glTF `attributes` key that carries the stream (`"TANGENT"`, `"COLOR_0"`, ...).
+	std::string GltfAttribute;
+
+	/// @brief The DCC's semantic label for the slot (recorded for diagnostics; never interpreted here).
+	std::string RoleType;
+
+	/// @brief The QEM interpolation the slot needs (empty == derive it from `GltfAttribute`).
+	std::string InterpolationType;
+
+	/// @brief How the slot follows the object transform (empty == derive it from `GltfAttribute`).
+	std::string TransformType;
 };
 
 /// @brief One `meshes[]` entry.
@@ -69,23 +159,40 @@ struct FProjectMeshDesc
 	// `Default` + `0` + `false` reproduce the pre-field behaviour exactly: the bake still collides
 	// with the mesh, it just has no authored simple-collision information to prioritise it with.
 
-	/// @brief UE's collision trace flag for this mesh (`BodySetupEnums.h:10-21`).
+	/// @brief The compiled scene's collision trace flag for this mesh (see `EProjectCollisionType`).
 	EProjectCollisionType CollisionType = EProjectCollisionType::Default;
 
-	/// @brief `BodySetup::AggGeom` element count (`ConvexElems + BoxElems`) the author drew.
+	/// @brief How many hand-authored SIMPLE collision primitives this mesh carries.
 	///
-	/// This is UE's own "how many hand-authored simple shapes does this mesh carry" number, and it is
-	/// the ONLY thing that decides the bake's Tier 0: a mesh whose author drew simple collision is
-	/// architecture (a floor / wall / stair the artist expected the player to walk on), while a mesh
-	/// that only has a triangle soup is a prop. `0` means "the bundle did not report it".
+	/// It is the compiler's own "how many simple shapes does this mesh have" number, and it is the ONLY
+	/// thing that decides the bake's Tier 0: a mesh whose author drew simple collision is architecture (a
+	/// floor / wall / stair the artist expected the player to walk on), while a mesh that only has a
+	/// triangle soup is a prop. `0` means "the bundle did not report it".
 	std::uint32_t CollisionPrimitiveCount = 0;
 
-	/// @brief `UBodySetup::bNeverNeedsCookedCollisionData` (`BodySetup.h:199-205`): the author states
-	///        this mesh NEVER uses convex / trimesh shapes, i.e. it must never become collision.
+	/// @brief `true` when the author states this mesh NEVER becomes collision.
 	///
 	/// This is the data source that replaces the `sky` / `cloud` / `backdrop` name substrings: a sky
-	/// dome, a cloud shell or a world-sized matte painting is exactly what an artist ticks that flag on.
+	/// dome, a cloud shell or a world-sized matte painting is exactly what an artist marks that way.
 	bool bBackdrop = false;
+
+	// ── The DCC's own SIMPLE COLLISION + generic VERTEX SLOT declarations (APPENDED) ─────────────
+	//
+	// Both default to EMPTY, and empty means exactly the pre-field behaviour: a mesh with no proxies is
+	// collided from its triangle soup (the two-tier bake), and a mesh with no bindings is loaded through
+	// the DEFAULT generic-slot mapping. Neither field is a guess: they are the compiler's declarations.
+
+	/// @brief The authored convex-box decomposition of this mesh, in its local space (see `FProjectBoxProxy`).
+	///
+	/// Non-empty REPLACES the triangle-soup bake for every instance of this mesh: the author stated the
+	/// collision shape, so the importer must use it instead of re-deriving one from 120 000 triangles. The
+	/// one exception is a mesh whose `CollisionType` says `ComplexAsSimple` -- that flag states the simple
+	/// shapes are IGNORED, and honouring the proxies there would overrule the author with the author's own
+	/// other field.
+	std::vector<FProjectBoxProxy> CollisionProxies;
+
+	/// @brief The declared mapping from `.glb` attributes to the renderer's generic `AuxSlot0..3`.
+	std::vector<FProjectVertexSlotBinding> VertexSlotBindings;
 };
 
 /// @brief One `textures[]` entry.
@@ -172,7 +279,7 @@ struct FProjectMaterialDesc
 	/// @brief UE decal-master `OpacityLevel` (a multiplier on the authored coverage; `1.0` = as authored).
 	float OpacityLevel = 1.0f;
 
-	/// @brief `true` when `blendModeType == "Modulate"` (UE `BLEND_Modulate`, a multiplicative ABSORPTION).
+	/// @brief `true` when `blendModeType == "Modulate"` (the engine's multiplicative decal blend).
 	///
 	/// This is NOT one of the five `EGPUDrivenBlendModeType` ordinals: a modulate decal is still a
 	/// translucent surface, but it must be drawn with `ERHIBlendModeType::Modulate` (`DstColor / Zero`)
@@ -216,6 +323,49 @@ struct FProjectMaterialDesc
 	// importer simply registers no material-service entry for that surface (the GPUDriven path is unchanged).
 	std::string MmatPath;
 	std::string MmatInstPath;
+
+	// ── The DCC's own SURFACE + generic vertex-slot semantics (APPENDED, every default == "nothing declared") ──
+	//
+	// THE DEFECT THIS CLOSES. Everything below used to be GUESSED from the material's NAME: a
+	// vendor-prefixed instance name chose the collision surface, a shading-model spelling chose the
+	// shading model, and a "does the name contain metal" table decided the impact sound. That is a
+	// substring table approximating data the artist already authored -- and it silently mis-classified
+	// every asset whose name happened not to carry one of the words. The compiler now writes these
+	// fields explicitly, so this header only has to carry them.
+	//
+	// Every default is the pre-field value: an empty name means "the material declares no semantic
+	// surface" (the surface then comes from the shading model / the PBR channel, as it always did), and a
+	// slot bound to `0xFF` means "this material does not read that generic slot".
+
+	/// @brief The authored semantic surface (`Concrete`, `PaintedMetal`, `BareMetal`, `Wood`, `Stone`,
+	///        `Glass`, `Fabric`, `Foliage`, `Terrain`, `Water`, `Emissive`, `Plastic`, `Decal`).
+	///
+	/// It is the DCC's closed vocabulary (`MahoStudio`'s `SEMANTIC_SURFACE_TYPES`), carried as text so a
+	/// project may add a surface without a C++ enum change. `WorldCollision.cpp` maps it onto the engine's
+	/// seven `ESurfaceType` ordinals; nothing else in this plugin interprets it.
+	std::string SemanticSurfaceType;
+
+	/// @brief The toon ramp LUT this material samples (`""` == the shading model builds no ramp).
+	///
+	/// A ramp is a TEXTURE the DCC baked (look-dev), not a shader constant: two materials of the same
+	/// `StylizedToon` model but different ramp LUTs must shade differently, which is only expressible if
+	/// the id travels with the material.
+	std::string RampTextureId;
+
+	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for NONE (the default).
+	///
+	/// `0xFF` is the important half of this field: the pre-slot pipeline multiplied `COLOR_0` into every
+	/// surface unconditionally, which is what dyed every mesh whose COLOR_0 actually carried baked
+	/// `[Curvature, AO, UpMask, Ground]` semantic masks. A material that wants a vertex tint says so; one
+	/// that does not says nothing and gets its albedo untouched.
+	std::uint8_t VertexTintSlot = ProjectImport::KUnboundVertexAuxSlot;
+
+	/// @brief The generic slot that carries this surface's TANGENT (`0xFF` == derive the basis from
+	///        screen-space derivatives of the UVs).
+	std::uint8_t TangentSlot = 0u;
+
+	/// @brief The generic slot that carries the baked SMOOTH OUTLINE normal, or `0xFF` for none.
+	std::uint8_t OutlineNormalSlot = ProjectImport::KUnboundVertexAuxSlot;
 };
 
 /// @brief One `instances[]` entry.
@@ -253,7 +403,7 @@ struct FProjectInstanceDesc
 	/// @brief The collision trace flag to bake with (the mesh's value, overridden by the instance's).
 	EProjectCollisionType CollisionType = EProjectCollisionType::Default;
 
-	/// @brief `BodySetup::AggGeom` element count of the instance's mesh (`0` = none reported).
+	/// @brief The simple-collision primitive count of the instance's mesh (`0` = none reported).
 	std::uint32_t CollisionPrimitiveCount = 0;
 
 	/// @brief `true` when this instance must never become collision (nor be drawn as world geometry).
@@ -555,12 +705,35 @@ struct FProjectSurface
 
 	// ── Round 4: the DECAL-surface fields inherited from the material (`materials[]`) ────────────────
 	//
-	// See `FProjectMaterialDesc::UvSubRect`: the converted manifest authors the atlas cell and the decal
+	// See `FProjectMaterialDesc::UvSubRect`: the manifest authors the atlas cell and the decal
 	// strength on the MATERIAL, so every `FRenderDecal` that wears this surface inherits them unless the
-	// decal node carries its own override. `bModulate` selects UE's `BLEND_Modulate` multiply recipe.
+	// decal node carries its own override. `bModulate` selects the engine's multiply blend recipe
+	// (`ERHIBlendModeType::Modulate`).
 	Maho::FVec4 UvSubRect{ 0.0f, 0.0f, 1.0f, 1.0f };
 	float       OpacityLevel = 1.0f;
 	bool        bModulate    = false;
+
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP LUT (APPENDED) ─────────────────
+	//
+	// The manifest's own `vertexSlotBindings` / `rampTextureId`, resolved into the surface the spawner hands
+	// the ECS component. Every default is the pre-slot behaviour: no ramp LUT (`smoothstep` banding stays),
+	// no vertex tint (`0xFF` -- a baked `COLOR_0` semantic mask is NOT multiplied into the albedo),
+	// `TangentSlot == 0` (`AuxSlot0`, the `location = 3` stream where a tangent has always lived).
+
+	/// @brief The toon ramp LUT (`RampTextureId` resolved through the uploaded-texture map).
+	Maho::FRHITextureHandle RampTexture{};
+
+	/// @brief `true` when `RampTexture` was uploaded as a hardware `R8G8B8A8_SRGB` image.
+	bool bRampSrgb = false;
+
+	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for none.
+	std::uint8_t VertexTintSlot = ProjectImport::KUnboundVertexAuxSlot;
+
+	/// @brief The generic slot that carries this surface's tangent (`0` == `AuxSlot0`), or `0xFF`.
+	std::uint8_t TangentSlot = 0u;
+
+	/// @brief The generic slot that carries the baked smooth outline normal, or `0xFF` for none.
+	std::uint8_t OutlineNormalSlot = ProjectImport::KUnboundVertexAuxSlot;
 };
 
 /// @brief ONE uploaded material slot of one `.glb`: the glTF slot index + the GPU mesh drawing it.
@@ -701,6 +874,10 @@ struct FProjectSupplementLight
 };
 
 // ── Tuning constants (metres / seconds / radians: the engine's physical units) ───────────────────
+//
+// The two generic vertex-slot constants (`KVertexAuxSlotCount` / `KUnboundVertexAuxSlot`) are declared at
+// the TOP of this header instead: a POD above this point defaults a member to the sentinel, and a default
+// member initializer cannot name a constant that has not been declared yet.
 
 namespace ProjectImport
 {

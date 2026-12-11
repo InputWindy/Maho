@@ -41,6 +41,7 @@
 #include <Math/IMath.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -107,6 +108,71 @@ struct FTexture2DAsset
 	}
 };
 
+/// @brief How many generic auxiliary vertex slots one static mesh may carry (`AuxSlot0..3`).
+///
+/// The SAME number the renderer's `KMaxAuxVertexSlots` (`<Render/VertexFactory.h>`) declares, and it is
+/// spelled out here ON PURPOSE: `StandardAssets` is an asset-layer plugin whose only dependencies are
+/// `Asset.Interfaces` + `Math` (see `CMakeLists.txt`), so it must NOT include the RHI / Render headers just
+/// to share one integer. The layer edge is the invariant; the count is a contract both sides document.
+inline constexpr std::uint32_t KStaticMeshMaxAuxSlots = 4u;
+
+/// @brief How one auxiliary slot is carried through a geometric simplification (a QEM edge collapse).
+///
+/// Mirrors `ENanoInterpolationType` (`<NanoMesh/INanoMesh.h>`) and `EAuxSlotInterpolationType`
+/// (`<Render/VertexFactory.h>`) value for value, so every hop of the asset -> cook -> GPU chain is a
+/// value-preserving `static_cast` instead of a translation table that silently drifts.
+enum class EStaticMeshAuxSlotInterpolationType : std::uint8_t
+{
+	/// @brief Component-wise lerp (UVs, masks, arbitrary scalars).
+	Linear              = 0,
+	/// @brief Lerp the vector part then re-normalize (normals, baked outline normals).
+	NormalizedDirection = 1,
+	/// @brief Lerp `xyz` then re-normalize; keep the dominant endpoint's `w` (tangent handedness).
+	TangentVec4         = 2,
+	/// @brief Copy from the dominant endpoint without blending (ids, enums, packed indices).
+	Discrete            = 3,
+};
+
+/// @brief How one auxiliary slot follows the instance's object -> world transform.
+enum class EStaticMeshAuxSlotTransformType : std::uint8_t
+{
+	/// @brief Pass the value through untouched (masks, UVs, ids, packed data).
+	None      = 0,
+	/// @brief Transform `xyz` by the inverse-transpose (normal) matrix: a direction.
+	Direction = 1,
+	/// @brief Transform `xyz` by the basis matrix and multiply `w` by the mirror sign: a tangent frame.
+	Tangent4  = 2,
+};
+
+/// @brief One populated generic auxiliary vertex slot of a static mesh (SoA, one `FVec4` per vertex).
+///
+/// Why a `std::vector<FVec4>` instead of a named `Colors` / `UV1` array: the asset layer must transport
+/// whatever the DCC operator pipeline emits (`COLOR_0`, `TEXCOORD_1`, baked `[Curvature, AO, UpMask,
+/// Ground]` masks, baked smooth outline normals) without inventing a field per artist convention, and the
+/// MEANING of a slot is declared by the material, never by the asset. What the asset does carry is the
+/// physical metadata a consumer needs to handle the data correctly: how to interpolate it under a
+/// simplification and how it follows the object transform.
+///
+/// `Values.size()` is either `0` (slot unused, zero bytes stored) or exactly `Positions.size()` -- never a
+/// truncated run. `IsValid()` of the mesh enforces that, and the codec refuses a payload that breaks it.
+struct FStaticMeshAuxSlot
+{
+	/// @brief One `FVec4` per vertex (`ComponentCount` of the four components are meaningful).
+	std::vector<FVec4> Values;
+
+	/// @brief The interpolation a simplification must apply to this slot.
+	EStaticMeshAuxSlotInterpolationType InterpolationType = EStaticMeshAuxSlotInterpolationType::Linear;
+
+	/// @brief How the slot follows the object transform.
+	EStaticMeshAuxSlotTransformType TransformType = EStaticMeshAuxSlotTransformType::None;
+
+	/// @brief How many of the four floats are meaningful (`1..4`); the rest are padding.
+	std::uint8_t ComponentCount = 4;
+
+	/// @brief `true` when this slot carries data (an unpopulated slot costs zero storage).
+	[[nodiscard]] bool IsPopulated() const noexcept { return !Values.empty(); }
+};
+
 /// @brief A decoded static mesh in STRUCTURE-OF-ARRAYS form: four parallel vertex streams + indices.
 ///
 /// Why SoA instead of an interleaved `struct { Position; Normal; UV; }` vertex (the pre-Step-4.1
@@ -122,9 +188,16 @@ struct FTexture2DAsset
 ///   - `Tangents`   optional, but when present `Tangents.size() == Positions.size()` (16 B: xyz +
 ///                  handedness `w` == +/-1);
 ///   - `UV0`        optional, but when present `UV0.size() == Positions.size()` (8 B);
+///   - `AuxSlots[i]` optional, but when populated `AuxSlots[i].Values.size() == Positions.size()`
+///                  (16 B per vertex: one `FVec4`), `i` in `[0, KStaticMeshMaxAuxSlots)`;
 ///   - `Indices`    REQUIRED, 32-bit, three per triangle.
 /// An absent optional stream is legal here and is filled by the RENDERER at upload time (an orthogonal
 /// default tangent, derived normals, zero UVs), so `Asset.dll` stays a pure format layer.
+///
+/// The four historical streams above stay EXACTLY as they were (full backward compatibility for every
+/// existing `.masset`, every importer and every unit test); `AuxSlots` is the generic extension layer that
+/// carries what has no fixed name -- a tangent from a DCC that declares its slot binding, a `COLOR_0`
+/// vertex tint, `TEXCOORD_1`, baked semantic masks, baked smooth outline normals.
 struct FStaticMeshAsset
 {
 	std::vector<FVec3>         Positions;
@@ -132,6 +205,13 @@ struct FStaticMeshAsset
 	std::vector<FVec4>         Tangents;
 	std::vector<FVec2>         UV0;
 	std::vector<std::uint32_t> Indices;
+
+	/// @brief The generic `AuxSlot0..3` layer (`location = 3..6`); every entry is empty by default.
+	///
+	/// `AuxSlots` (not a named member per channel) is what keeps the asset layer from growing a field per
+	/// DCC convention, and it is what the renderer forwards into the Cluster-LOD builder's
+	/// `ExtraAttributes` so a QEM edge collapse preserves every slot with its declared interpolation.
+	std::array<FStaticMeshAuxSlot, KStaticMeshMaxAuxSlots> AuxSlots{};
 
 	/// @brief Local-space bounds (the AABB the importer computed; `{0,0,0}` when never filled).
 	///
@@ -148,6 +228,13 @@ struct FStaticMeshAsset
 	[[nodiscard]] std::size_t GetVertexCount() const noexcept { return Positions.size(); }
 
 	/// @brief Whether the required streams exist and every optional stream is either absent or matching.
+	///
+	/// The `AuxSlots` rule is the same "absent or exactly parallel, never truncated" rule the named streams
+	/// follow, plus the one invariant a slot's declared metadata must satisfy to be interpretable at all:
+	/// a slot that claims `NormalizedDirection` needs at least three components, and one that claims
+	/// `TangentVec4` needs exactly four (a tangent's `w` is its handedness -- there is no three-component
+	/// tangent frame). A malformed slot is a hard `false`, never silently re-interpreted, so every consumer
+	/// downstream may trust the metadata.
 	[[nodiscard]] bool IsValid() const noexcept
 	{
 		if (Positions.empty() || Indices.empty())
@@ -165,6 +252,33 @@ struct FStaticMeshAsset
 		if (!UV0.empty() && UV0.size() != Positions.size())
 		{
 			return false;
+		}
+		for (const FStaticMeshAuxSlot& Slot : AuxSlots)
+		{
+			// An EMPTY slot contributes nothing and its metadata is irrelevant (a producer may leave the
+			// defaults); only a POPULATED one is held to the parallel-stream + interpretable-metadata rule.
+			if (!Slot.IsPopulated())
+			{
+				continue;
+			}
+			if (Slot.Values.size() != Positions.size())
+			{
+				return false;
+			}
+			if (Slot.ComponentCount < 1u || Slot.ComponentCount > 4u)
+			{
+				return false;
+			}
+			if (Slot.InterpolationType == EStaticMeshAuxSlotInterpolationType::NormalizedDirection
+				&& Slot.ComponentCount < 3u)
+			{
+				return false;
+			}
+			if (Slot.InterpolationType == EStaticMeshAuxSlotInterpolationType::TangentVec4
+				&& Slot.ComponentCount != 4u)
+			{
+				return false;
+			}
 		}
 		return true;
 	}
@@ -311,13 +425,25 @@ struct TAssetCodec<FStaticMeshAsset>
 	/// trio only; the native `.masset` payload (below) is the one that preserves `Tangents`.
 	static constexpr std::size_t KFloatsPerVertex = 8;
 
-	/// @brief The mesh payload version this build writes (and the only one it accepts).
+	/// @brief The LEGACY mesh payload version: the SoA stream block with NO auxiliary-slot tail.
 	///
-	/// Version 2 is the SoA stream layout: `[version][counts x5][AABB][material guid][positions]
-	/// [normals][tangents][uv0][indices]`, each array a contiguous run of its own element type. Version
-	/// 1 was the interleaved 32-byte vertex array; it is rejected because no shipped content carries it
-	/// (every `.masset` in this repo is regenerated by the importer / the test suite).
-	static constexpr std::uint32_t KMeshPayloadVersion = 2;
+	/// Layout: `[version][counts x5][AABB][material guid][positions][normals][tangents][uv0][indices]`,
+	/// each array a contiguous run of its own element type. Every `.masset` written before the generic
+	/// `AuxSlot` layer existed is exactly this, so the decoder still accepts it and an asset with no
+	/// populated slot is still WRITTEN as this -- an untouched mesh therefore round-trips byte for byte,
+	/// and no existing content is invalidated by the new layer. (Version 1 was the pre-SoA interleaved
+	/// 32-byte vertex array; it stays rejected because no shipped content carries it.)
+	static constexpr std::uint32_t KMeshPayloadVersionLegacy = 2;
+
+	/// @brief The payload version written WHEN at least one `AuxSlots[i]` is populated.
+	///
+	/// Everything of version 2 is unchanged and comes first; the aux-slot block is APPENDED after the index
+	/// array, so a version-2 reader that only understands the fixed prefix could still parse the head of the
+	/// file, and a version-3 reader parses the tail only when it is there. Block layout:
+	/// `[populatedCount u32]` then per populated slot, in ASCENDING slot index:
+	/// `[slotIndex u32][vertexCount u32][interpolationType u32][transformType u32][componentCount u32]`
+	/// followed by `vertexCount * sizeof(FVec4)` bytes of raw values.
+	static constexpr std::uint32_t KMeshPayloadVersion = 3;
 
 	static bool Decode(std::span<const std::byte> Bytes, FStaticMeshAsset& Out)
 	{
@@ -339,7 +465,8 @@ struct TAssetCodec<FStaticMeshAsset>
 			std::uint32_t                     TangentCount  = 0;
 			std::uint32_t                     Uv0Count      = 0;
 			std::uint32_t                     IndexCount    = 0;
-			if (!Reader.ReadU32(Version) || Version != KMeshPayloadVersion
+			if (!Reader.ReadU32(Version)
+				|| (Version != KMeshPayloadVersion && Version != KMeshPayloadVersionLegacy)
 				|| !Reader.ReadU32(PositionCount) || !Reader.ReadU32(NormalCount)
 				|| !Reader.ReadU32(TangentCount) || !Reader.ReadU32(Uv0Count)
 				|| !Reader.ReadU32(IndexCount))
@@ -406,6 +533,78 @@ struct TAssetCodec<FStaticMeshAsset>
 
 			Out.Indices.resize(IndexCount);
 			std::memcpy(Out.Indices.data(), Cursor, IndexBytes);
+
+			// ── The APPENDED aux-slot tail block (version 3 only) ─────────────────────────────────
+			//
+			// Absent tail bytes mean "no auxiliary slot", which is BOTH the version-2 payload and the
+			// state every mesh written before this layer existed is in -- so the absence is the documented
+			// empty state, never a truncation. A block that starts but does not finish is a hard `false`:
+			// a half-read slot would silently shift every following entry.
+			if (Version == KMeshPayloadVersion)
+			{
+				const std::span<const std::byte> Tail =
+					Payload.subspan(Reader.GetCursor() + TotalBytes);
+				AssetContainerDetail::FByteReader TailReader(Tail);
+				std::uint32_t                     PopulatedCount = 0;
+				if (TailReader.ReadU32(PopulatedCount))
+				{
+					if (PopulatedCount > KStaticMeshMaxAuxSlots)
+					{
+						return false;
+					}
+					std::uint32_t PreviousSlotIndex = 0;
+					for (std::uint32_t Entry = 0; Entry < PopulatedCount; ++Entry)
+					{
+						std::uint32_t SlotIndex     = 0;
+						std::uint32_t ValueCount    = 0;
+						std::uint32_t Interpolation = 0;
+						std::uint32_t Transform     = 0;
+						std::uint32_t Components    = 0;
+						if (!TailReader.ReadU32(SlotIndex) || !TailReader.ReadU32(ValueCount)
+							|| !TailReader.ReadU32(Interpolation) || !TailReader.ReadU32(Transform)
+							|| !TailReader.ReadU32(Components))
+						{
+							return false;
+						}
+						// Ascending, unique, in range, exactly one value per vertex, and metadata the
+						// `IsValid()` rule below can trust.
+						const std::uint32_t MaxInterpolation = static_cast<std::uint32_t>(
+							EStaticMeshAuxSlotInterpolationType::Discrete);
+						const std::uint32_t MaxTransform =
+							static_cast<std::uint32_t>(EStaticMeshAuxSlotTransformType::Tangent4);
+						if (SlotIndex >= KStaticMeshMaxAuxSlots
+							|| (Entry > 0u && SlotIndex <= PreviousSlotIndex)
+							|| ValueCount != PositionCount || Interpolation > MaxInterpolation
+							|| Transform > MaxTransform || Components < 1u || Components > 4u)
+						{
+							return false;
+						}
+
+						const std::size_t ValueBytes =
+							static_cast<std::size_t>(ValueCount) * sizeof(FVec4);
+						if (!TailReader.Has(ValueBytes))
+						{
+							return false;
+						}
+						FStaticMeshAuxSlot& Slot = Out.AuxSlots[SlotIndex];
+						Slot.InterpolationType =
+							static_cast<EStaticMeshAuxSlotInterpolationType>(Interpolation);
+						Slot.TransformType  = static_cast<EStaticMeshAuxSlotTransformType>(Transform);
+						Slot.ComponentCount = static_cast<std::uint8_t>(Components);
+						Slot.Values.resize(ValueCount);
+						if (ValueBytes > 0)
+						{
+							std::memcpy(Slot.Values.data(),
+								Tail.data() + TailReader.GetCursor(), ValueBytes);
+						}
+						if (!TailReader.Skip(ValueBytes))
+						{
+							return false;
+						}
+						PreviousSlotIndex = SlotIndex;
+					}
+				}
+			}
 			return Out.IsValid();
 		}
 
@@ -448,7 +647,8 @@ struct TAssetCodec<FStaticMeshAsset>
 	///
 	/// The SoA streams are re-interleaved into the OBJ codec's `Pos(3) + Norm(3) + UV(2)` stream here
 	/// (an absent normal / uv stream is written as `(0,1,0)` / `(0,0)`), and `Tangents` is deliberately
-	/// NOT part of the text format -- only the native `.masset` payload preserves it.
+	/// NOT part of the text format -- only the native `.masset` payload preserves it, together with the
+	/// generic `AuxSlots`. A text format is a human-inspectable export, not a lossless archive.
 	static bool Encode(const FStaticMeshAsset& Asset, std::vector<std::byte>& Out)
 	{
 		Out.clear();
@@ -480,6 +680,10 @@ struct TAssetCodec<FStaticMeshAsset>
 	}
 
 	/// @brief The NATIVE `.masset` payload: versioned SoA stream block (see `KMeshPayloadVersion`).
+	///
+	/// A mesh whose generic slot layer is EMPTY is written as the legacy version-2 payload, byte for byte,
+	/// so the layer costs nothing on the content that does not use it; only a mesh that really carries an
+	/// `AuxSlot` is promoted to version 3 and grows the appended block.
 	static bool EncodePayload(const FStaticMeshAsset& Asset, std::vector<std::byte>& Out)
 	{
 		Out.clear();
@@ -488,7 +692,11 @@ struct TAssetCodec<FStaticMeshAsset>
 			return false;
 		}
 
-		AssetContainerDetail::AppendU32(Out, KMeshPayloadVersion);
+		const bool bHasAuxSlots = std::any_of(Asset.AuxSlots.begin(), Asset.AuxSlots.end(),
+			[](const FStaticMeshAuxSlot& Slot) { return Slot.IsPopulated(); });
+
+		AssetContainerDetail::AppendU32(Out,
+			bHasAuxSlots ? KMeshPayloadVersion : KMeshPayloadVersionLegacy);
 		AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Asset.Positions.size()));
 		AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Asset.Normals.size()));
 		AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Asset.Tangents.size()));
@@ -517,6 +725,35 @@ struct TAssetCodec<FStaticMeshAsset>
 		AppendArray(Asset.Tangents);
 		AppendArray(Asset.UV0);
 		AppendArray(Asset.Indices);
+
+		// The APPENDED generic slot block: one header word, then one self-describing record per populated
+		// slot in ascending index, each followed by its own `FVec4` run. A reader that only knows version 2
+		// never reaches it; a reader that knows version 3 walks it without a lookup table, and an
+		// unpresent slot costs no bytes at all.
+		if (bHasAuxSlots)
+		{
+			std::uint32_t PopulatedCount = 0;
+			for (const FStaticMeshAuxSlot& Slot : Asset.AuxSlots)
+			{
+				PopulatedCount += Slot.IsPopulated() ? 1u : 0u;
+			}
+			AssetContainerDetail::AppendU32(Out, PopulatedCount);
+			for (std::uint32_t SlotIndex = 0; SlotIndex < KStaticMeshMaxAuxSlots; ++SlotIndex)
+			{
+				const FStaticMeshAuxSlot& Slot = Asset.AuxSlots[SlotIndex];
+				if (!Slot.IsPopulated())
+				{
+					continue;
+				}
+				AssetContainerDetail::AppendU32(Out, SlotIndex);
+				AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Slot.Values.size()));
+				AssetContainerDetail::AppendU32(Out,
+					static_cast<std::uint32_t>(Slot.InterpolationType));
+				AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Slot.TransformType));
+				AssetContainerDetail::AppendU32(Out, static_cast<std::uint32_t>(Slot.ComponentCount));
+				AppendArray(Slot.Values);
+			}
+		}
 		return true;
 	}
 };

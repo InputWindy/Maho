@@ -31,6 +31,11 @@
 ///       (position, normal, tangent, uv0) or the uploader generated the missing ones, so a standard
 ///       factory's `Default` always produces exactly 4 bindings and 4 attributes matching a VS's
 ///       `location = 0..3`.
+/// @note Beyond those four, the pipeline has a GENERIC extension layer: `KMaxAuxVertexSlots` auxiliary
+///       slots (`AuxSlot0..3`) bound at `location = 3..6`, described by `FAuxVertexSlotDesc` -- physical
+///       metadata only (`EAuxSlotInterpolationType` / `EAuxSlotTransformType`), never a business name.
+///       A factory that does not know about them keeps binding the four `Default` streams unchanged, so
+///       the layer is additive: what a slot MEANS is declared by the material that reads it.
 #pragma once
 
 #include <RHI/IRHI.h>
@@ -152,6 +157,95 @@ struct FVertexStream
 	case EVertexAttributeType::PreviousPosition: return 9;
 	}
 	return 0;
+}
+
+// ── The GENERIC auxiliary vertex slot layer (`AuxSlot0..3`, `location = 3..6`) ────────────────────
+//
+// The historical `EVertexAttributeType` above is a CLOSED, semantically named set: every time a content
+// pipeline wanted one more per-vertex channel it had to invent another enumerator AND another hard-coded
+// meaning here (`UV1`, `Color`, ...). That is the wrong axis of extension -- a DCC operator pipeline emits
+// `COLOR_0`, `TEXCOORD_1`, baked semantic masks (`[Curvature, AO, UpMask, Ground]`) and baked smooth
+// outline normals from ONE generic mechanism, and the engine must not grow an enumerator per artist
+// convention.
+//
+// So the extension strategy is inverted: FOUR generic slots whose PHYSICAL metadata is all the renderer
+// knows --
+//   * `EAuxSlotInterpolationType` -- the math a cluster-LOD (QEM) edge collapse must use, mirroring
+//     `ENanoInterpolationType` in `<NanoMesh/INanoMesh.h>` 1:1, so the simplification of a mesh preserves
+//     every slot with the correct rule instead of averaging unit vectors / discrete ids;
+//   * `EAuxSlotTransformType` -- how the slot follows the object transform (`None` = a plain
+//     scalar/mask/UV passthrough, `Direction` = by the normal matrix, `Tangent4` = `xyz` by the basis
+//     matrix plus `w` times the mirror sign).
+// The BUSINESS meaning (which slot is the tangent, which one is a vertex tint, which one is a semantic
+// mask) is declared by the MATERIAL, never here: that is what stops a baked semantic mask from being
+// silently multiplied into `BaseLinear` as if it were an RGB vertex colour.
+//
+// Physical format: a slot is ONE `Float4` stream per vertex (SoA). The fixed base layers
+// (`location = 0..2`: position / normal / uv0) are unaffected, and the slots are lazily allocated
+// downstream, so a mesh that uses no slot costs zero bytes of stream and zero bytes of bandwidth.
+
+/// @brief How many generic auxiliary vertex slots a mesh may carry (`location = 3..6`).
+inline constexpr std::uint32_t KMaxAuxVertexSlots = 4u;
+
+/// @brief How one auxiliary slot is carried through a geometric simplification (a QEM edge collapse).
+///
+/// The ordinals are deliberately identical to `ENanoInterpolationType` (`<NanoMesh/INanoMesh.h>`), so the
+/// mapping between the two headers is a value-preserving `static_cast` instead of a translation table that
+/// can drift. `Render.dll` still does not depend on `NanoMesh`.
+enum class EAuxSlotInterpolationType : std::uint8_t
+{
+	/// @brief Component-wise lerp (UVs, masks, arbitrary scalars).
+	Linear              = 0,
+	/// @brief Lerp the vector part then re-normalize (a DIRECTION: normals, outline normals).
+	NormalizedDirection = 1,
+	/// @brief Lerp `xyz` then re-normalize; keep the dominant endpoint's `w` (a tangent's handedness).
+	TangentVec4         = 2,
+	/// @brief Copy from the dominant endpoint without blending (ids, enums, packed indices).
+	Discrete            = 3,
+};
+
+/// @brief How one auxiliary slot follows the instance's object -> world transform.
+enum class EAuxSlotTransformType : std::uint8_t
+{
+	/// @brief Pass the value through untouched (masks, UVs, ids, packed data).
+	None      = 0,
+	/// @brief Transform the `xyz` part by the inverse-transpose (normal) matrix: a direction.
+	Direction = 1,
+	/// @brief Transform `xyz` by the basis matrix and multiply `w` by the mirror sign: a tangent frame.
+	Tangent4  = 2,
+};
+
+/// @brief The physical description of one generic auxiliary slot: WHICH slot it is and HOW to handle it.
+///
+/// This is metadata only -- it carries no payload, because the payload is a GPU stream
+/// (`FVertexStream` / `FVertexStreamUploadDesc`, one `Float4` stream per slot). A caller fills one struct per
+/// populated slot and hands it alongside the geometry, so a pass that wants to read `aSlot{i}` knows the
+/// location (`GetAuxSlotLocation`) and the CPU-side producer knows nothing about shaders.
+struct FAuxVertexSlotDesc
+{
+	/// @brief The slot index in `[0, KMaxAuxVertexSlots)`; `location = 3 + SlotIndex`.
+	std::uint8_t SlotIndex = 0;
+
+	/// @brief The interpolation a simplification must apply to this slot.
+	EAuxSlotInterpolationType InterpolationType = EAuxSlotInterpolationType::Linear;
+
+	/// @brief How the slot follows the object transform.
+	EAuxSlotTransformType TransformType = EAuxSlotTransformType::None;
+
+	/// @brief How many of the four floats are meaningful (`1..4`); the rest are padding.
+	std::uint8_t ComponentCount = 4;
+};
+
+/// @brief The shader input location an auxiliary slot index feeds: `AuxSlot0..3` -> `location = 3..6`.
+///
+/// The base layer is fixed and dense (`0` = position, `1` = normal, `2` = uv0), so the slots start right
+/// after it and a shader can declare `layout(location = 3 + SLOT)` with a compile-time constant. `3` is
+/// also where `EVertexAttributeType::Tangent` has always lived, which is not a coincidence: the tangent IS
+/// `AuxSlot0`, and keeping the two mappings identical is what lets today's four-stream shaders keep working
+/// while the slot layer grows underneath them.
+[[nodiscard]] constexpr std::uint32_t GetAuxSlotLocation(std::uint32_t SlotIndex) noexcept
+{
+	return 3u + SlotIndex;
 }
 
 /// @brief One attribute of a mesh: which stream supplies it, how it is formatted and where.

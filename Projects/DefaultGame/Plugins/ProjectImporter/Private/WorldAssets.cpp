@@ -48,6 +48,29 @@ using Maho::ProjectImport::KMaxWorldEntities;
 using Maho::ProjectImport::PathFromText;
 using Maho::ProjectImport::ReadBinaryFile;
 
+/// @brief The byte reader's view of one mesh's declared `vertexSlotBindings[]`.
+///
+/// `GlbLoader.h` is the importer's PRIVATE glTF reader and deliberately knows nothing about the manifest's
+/// PODs, so the declaration is reduced at this boundary to the four things a byte reader needs: the slot,
+/// the glTF attribute that feeds it, and the DCC's optional physical metadata. A binding the manifest parser
+/// already refused (a slot outside `[0, 4)`, an empty attribute) never reaches here.
+[[nodiscard]] std::vector<MahoProjectImportGlb::FGlbAuxSlotBinding> ToGlbAuxBindings(
+	const Maho::FProjectMeshDesc& Mesh)
+{
+	std::vector<MahoProjectImportGlb::FGlbAuxSlotBinding> Bindings;
+	Bindings.reserve(Mesh.VertexSlotBindings.size());
+	for (const Maho::FProjectVertexSlotBinding& Declared : Mesh.VertexSlotBindings)
+	{
+		MahoProjectImportGlb::FGlbAuxSlotBinding Binding;
+		Binding.SlotIndex         = Declared.SlotIndex;
+		Binding.GltfAttribute     = Declared.GltfAttribute;
+		Binding.InterpolationType = Declared.InterpolationType;
+		Binding.TransformType     = Declared.TransformType;
+		Bindings.push_back(std::move(Binding));
+	}
+	return Bindings;
+}
+
 /// @brief One manifest-relative path resolved against the bundle's own directory.
 [[nodiscard]] std::filesystem::path ResolveProjectPath(const std::string& ProjectDir,
 	std::string_view Relative)
@@ -189,6 +212,10 @@ void FProjectImporterModule::LoadTextures()
 		MarkRoles(Material.EmissiveTextureId, true);
 		MarkRoles(Material.NormalTextureId, false);
 		MarkRoles(Material.OrmTextureId, false);
+		// Wave 2 / E3: the stylised TOON RAMP LUT is a COLOUR map (its sampled `.rgb` IS the ramp), so it is
+		// marked as a colour role here -- otherwise the loader applies its data-map default and every ramp
+		// arrives linear, i.e. visibly darker than the look-dev baked it.
+		MarkRoles(Material.RampTextureId, true);
 		MarkRoles(Material.RoughnessTextureId, false);
 		MarkRoles(Material.MetallicTextureId, false);
 		MarkRoles(Material.AmbientOcclusionTextureId, false);
@@ -211,6 +238,13 @@ void FProjectImporterModule::LoadTextures()
 		if (!Material.EmissiveTextureId.empty())
 		{
 			Referenced.insert(Material.EmissiveTextureId);
+		}
+		// Wave 2 / E3: the TOON RAMP LUT is a referenced texture too. Without this line the decoder skips it,
+		// `Result.Textures` has no handle for it, and `BuildMaterials` resolves the material back to "no ramp"
+		// -- which silently collapses every stylised surface onto the analytic `smoothstep` banding.
+		if (!Material.RampTextureId.empty())
+		{
+			Referenced.insert(Material.RampTextureId);
 		}
 		// Gap #1 / 1.2: the SEPARATE R / M / AO maps are referenced too, even though they are never uploaded
 		// on their own: they are the INPUTS of the synthesised ORM texture below, so skipping them here would
@@ -553,6 +587,12 @@ void FProjectImporterModule::LoadMeshes()
 	// explodes into >1.4M CPU instances. Every level therefore keeps the real Cluster-LOD geometry.
 	Result.bWholeMeshWorld = false;
 	std::uint64_t Triangles = 0;
+	// The generic vertex-slot census: how many auxiliary attribute streams the loaded files really
+	// carried, and how many slots had to be dropped because they were not parallel to `POSITION`. Two
+	// numbers, because "the DCC declared COLOR_0 and nothing arrived" and "the stream was partial and got
+	// dropped" are completely different defects and a picture can show neither.
+	std::uint32_t AuxSlotStreams  = 0;
+	std::uint32_t DroppedAuxSlots = 0;
 	for (const Maho::FProjectMeshDesc& Mesh : Manifest.Meshes)
 	{
 		if (!Referenced.empty() && Referenced.find(Mesh.MeshId) == Referenced.end())
@@ -565,10 +605,15 @@ void FProjectImporterModule::LoadMeshes()
 		std::vector<MahoProjectImportGlb::FGlbSubMesh> SubMeshes;
 		MahoProjectImportGlb::FGlbLoadStats           GlbStats;
 		std::string                                   GlbError;
-		if (!MahoProjectImportGlb::LoadGlbFileSubMeshes(Path, SubMeshes, &GlbStats, &GlbError))
+		// The declared attribute -> generic-slot mapping (an empty list means the DEFAULT mapping, which
+		// is what a bundle that predates `vertexSlotBindings` means).
+		const std::vector<MahoProjectImportGlb::FGlbAuxSlotBinding> AuxBindings = ToGlbAuxBindings(Mesh);
+		if (!MahoProjectImportGlb::LoadGlbFileSubMeshes(Path, SubMeshes, &GlbStats, &GlbError, AuxBindings))
 		{
 			continue;
 		}
+		AuxSlotStreams += GlbStats.AuxSlotStreamCount;
+		DroppedAuxSlots += GlbStats.DroppedAuxSlotCount;
 		const bool bMultiSlot = SubMeshes.size() > 1u;
 		std::vector<Maho::FProjectMeshSlot> Slots;
 		Slots.reserve(SubMeshes.size());
@@ -640,7 +685,13 @@ void FProjectImporterModule::LoadMeshes()
 			+ std::to_string(Stats.SubMeshCount) + " slot meshes, "
 			+ std::to_string(Stats.MultiSlotMeshCount) + " multi-material files, widest "
 			+ std::to_string(Stats.MaxMaterialSlots) + " slots, "
-			+ std::to_string(static_cast<unsigned long long>(Triangles)) + " triangles)" });
+			+ std::to_string(static_cast<unsigned long long>(Triangles)) + " triangles, "
+			+ std::to_string(AuxSlotStreams) + " generic vertex-slot streams"
+			+ ((DroppedAuxSlots > 0u)
+					? (", " + std::to_string(DroppedAuxSlots)
+						+ " slot(s) dropped as not parallel to POSITION")
+					: std::string())
+			+ ")" });
 	// The geometry path is a first-class, reported fact: an acceptance run must be able to say WHICH
 	// representation drew the level, because "the far half is missing" is a different bug on each.
 	Checks.push_back(Maho::FProjectCheck{ true,
@@ -757,13 +808,27 @@ void FProjectImporterModule::BuildMaterials()
 		}
 		// An `Unlit` material with no authored emission still has to READ as its base colour, and the
 		// unlit branch does that from `BaseColor` -- so no fabricated emission is added here.
+		// ── Wave 2 / E3: the TOON RAMP LUT + the GENERIC VERTEX-SLOT bindings ───────────────────────────
+		//
+		// `VertexTintSlot` is the field that ends "every surface is dyed by its own `COLOR_0`": the native
+		// manifest defaults it to `0xFF` ("this material reads no tint slot"), so a MahoStudio mesh whose
+		// `COLOR_0` really holds `[Curvature, AO, UpMask, Ground]` keeps its authored albedo. All four are
+		// pure passthrough of the parsed declaration -- nothing here re-derives a binding.
+		if (const auto Ramp = Textures.find(Desc.RampTextureId); Ramp != Textures.end())
+		{
+			Surface.RampTexture = Ramp->second;
+			Surface.bRampSrgb   = SrgbTextureIds.find(Desc.RampTextureId) != SrgbTextureIds.end();
+		}
+		Surface.VertexTintSlot    = Desc.VertexTintSlot;
+		Surface.TangentSlot       = Desc.TangentSlot;
+		Surface.OutlineNormalSlot = Desc.OutlineNormalSlot;
 		Surface.bBlockoutMaterial = Desc.bBlockoutMaterial;
 		// ── W3-R3-R1 (round 4): the DECAL-surface fields inherited from `materials[]` ──────────────────
-		// The exporter authors the atlas cell / decal strength / `BLEND_Modulate` on the MATERIAL, and the
-		// decal path reads them from the resolved surface (`WorldEnvironment.cpp`). Copying them here is
-		// what makes the 75 sub-rect materials and the `M_DecalMap_Puddles` multiply recipe reachable at
-		// all -- the previous loader parsed neither, so every decal sampled the whole atlas at strength 1
-		// and every puddle was drawn as an `AlphaBlend` white card.
+		// The compiler authors the atlas cell / decal strength / multiplicative blend on the MATERIAL, and
+		// the decal path reads them from the resolved surface (`WorldEnvironment.cpp`). Copying them here is
+		// what makes the 75 sub-rect materials and the multiply recipe reachable at all -- the previous
+		// loader parsed neither, so every decal sampled the whole atlas at strength 1 and every puddle was
+		// drawn as an `AlphaBlend` white card.
 		Surface.UvSubRect    = Desc.UvSubRect;
 		Surface.OpacityLevel = Desc.OpacityLevel;
 		Surface.bModulate    = Desc.bModulate;
@@ -1231,8 +1296,8 @@ void FProjectImporterModule::SpawnInstances()
 		// from the environment (sun angle + Rayleigh-ish gradient + haze), and a converted backdrop
 		// mesh would occlude it with a flat, unlit, world-sized sphere.
 		//
-		// The answer comes from the manifest's AUTHORED flag (`UBodySetup::bNeverNeedsCookedCollisionData`
-		// / the actor's own collision profile, resolved per instance by `ManifestParser.cpp`), never from
+		// The answer comes from the manifest's AUTHORED flag (the mesh / instance
+		// `isBackdrop`, resolved per instance by `ManifestParser.cpp`), never from
 		// the mesh's NAME: a substring table could not tell a `SM_SkySphere` from a `SM_SkyLight_Rig`.
 		if (Instance.bBackdrop)
 		{
@@ -1359,6 +1424,15 @@ void FProjectImporterModule::SpawnInstances()
 				// absent or the bundle shipped no `.mmatinst`). `SceneRenderer` publishes it to `SurfaceCache` and
 				// `GPUDriven`, which is what makes the MaterialBin / MaterialParamSSBO indexes real.
 				Mesh.PrimaryMaterialInstanceId = Surface->MaterialInstanceId;
+				// Wave 2 / E3: the TOON RAMP LUT + the three GENERIC VERTEX-SLOT bindings, straight from the
+				// resolved surface. `VertexTintSlot == 0xFF` is what makes the GPU record carry
+				// `KMaterialFlagIgnoreVertexColor`, i.e. what stops a baked semantic mask from dyeing the
+				// albedo -- and `RampTexture` invalid keeps the analytic toon banding untouched.
+				Mesh.RampTexture           = Surface->RampTexture;
+				Mesh.bRampSrgb             = Surface->bRampSrgb;
+				Mesh.VertexTintSlot        = Surface->VertexTintSlot;
+				Mesh.TangentSlot           = Surface->TangentSlot;
+				Mesh.OutlineNormalSlot     = Surface->OutlineNormalSlot;
 				// The ENTITY-side census, and the one that matters: `BaseColor.W` must reach the
 				// component UNCHANGED (it is the manifest's `baseColorFactor[3]`), because that value is
 				// what `SceneRenderer` reads to route the entity into the transparent bucket. A `1.0f`

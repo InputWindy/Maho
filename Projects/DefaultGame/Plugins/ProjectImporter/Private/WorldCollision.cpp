@@ -19,10 +19,11 @@
 /// (`floor`, `wall`, `stair`, ...) decided "structural" and 3 (`sky`, `cloud`, `backdrop`) decided "never
 /// collide". That is a guess about data the artist already authored, and it was wrong for every asset
 /// whose name happened not to contain one of the words (`SM_MezzanineRail_02` collided like a barrel,
-/// a `SM_SkySphere` renamed by a localisation pass became solid). The manifest now carries the AUTHORED
-/// collision surface per mesh / per instance -- UE's `ECollisionTraceFlag`, its `BodySetup::AggGeom`
-/// element count and `bNeverNeedsCookedCollisionData` -- so this file only READS FLAGS. The single
-/// geometric fallback left is the world-sized-extent test on a bundle that predates the flags.
+/// a `SM_SkySphere` renamed by a localisation pass became solid). The compiled scene now carries the
+/// AUTHORED collision surface per mesh / per instance -- a collision-trace flag, a simple-primitive count,
+/// a `isBackdrop` statement and, when the compiler fitted one, a convex-box PROXY LIST -- so this file
+/// only READS DECLARATIONS. The single geometric fallback left is the world-sized-extent test on a bundle
+/// that predates the flags.
 #include "ProjectImporterInternal.h"
 
 #include <algorithm>
@@ -48,10 +49,10 @@ using Maho::ProjectImport::KMinPhysicsExtent;
 namespace
 {
 
-/// @brief Case-insensitive substring test (`Haystack` is searched for `Needle`, both ASCII).
-[[nodiscard]] bool ContainsNoCase(std::string_view Haystack, std::string_view Needle) noexcept
+/// @brief Case-insensitive ASCII equality (both sides are a short, closed vocabulary).
+[[nodiscard]] bool EqualsNoCase(std::string_view Left, std::string_view Right) noexcept
 {
-	if (Needle.empty() || Needle.size() > Haystack.size())
+	if (Left.size() != Right.size())
 	{
 		return false;
 	}
@@ -59,19 +60,14 @@ namespace
 	{
 		return static_cast<char>(std::tolower(static_cast<unsigned char>(Character)));
 	};
-	for (std::size_t Start = 0; Start + Needle.size() <= Haystack.size(); ++Start)
+	for (std::size_t Index = 0; Index < Left.size(); ++Index)
 	{
-		std::size_t Offset = 0;
-		while (Offset < Needle.size() && Lower(Haystack[Start + Offset]) == Lower(Needle[Offset]))
+		if (Lower(Left[Index]) != Lower(Right[Index]))
 		{
-			++Offset;
-		}
-		if (Offset == Needle.size())
-		{
-			return true;
+			return false;
 		}
 	}
-	return false;
+	return true;
 }
 
 /// @brief The ONE geometric fallback the bake keeps: a mesh larger than the streaming world itself.
@@ -90,15 +86,118 @@ namespace
 	return static_cast<double>(Widest) > Maho::KWorldPartitionMaxRelativeOffset;
 }
 
-/// @brief The physics surface the material's AUTHORED semantics imply (default: `Concrete`).
+/// @brief The 12 triangles of a box built from its 8 corner points (CCW front, the engine's winding).
+///
+/// Corner `i` is `(x: i & 1, y: i & 2, z: i & 4)`, i.e. `0` is `(min, min, min)` and `7` is `(max, max,
+/// max)`. The ONE table is shared by the authored-proxy bake and the high-poly AABB proxy, so the two
+/// collider shapes can never drift apart.
+constexpr std::uint32_t KBoxProxyIndices[36] = {
+	0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 2, 6, 0, 6, 4,
+	1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6 };
+
+/// @brief Appends the 8 world-space corners of a LOCAL box transformed by `Model`.
+///
+/// The corners are transformed one by one rather than the AABB transform, because a rotated instance
+/// needs the box's ORIENTED volume: transforming `min` / `max` alone would give the axis-aligned bound of
+/// the rotated box, which over-covers a 45 degrees placed crate by up to sqrt(3) on every axis. This is
+/// the exact shape the author declared, rotated exactly as the mesh is drawn.
+inline void AppendTransformedBoxCorners(const Maho::FMat4& Model, const Maho::FVec3& LocalMin,
+	const Maho::FVec3& LocalMax, std::vector<Maho::FVec3>& Out)
+{
+	for (std::uint32_t Corner = 0; Corner < 8u; ++Corner)
+	{
+		const Maho::FVec3 Local{ (Corner & 1u) ? LocalMax.X : LocalMin.X,
+			(Corner & 2u) ? LocalMax.Y : LocalMin.Y,
+			(Corner & 4u) ? LocalMax.Z : LocalMin.Z };
+		Out.push_back(Maho::FVec3{
+			Model.At(0, 0) * Local.X + Model.At(1, 0) * Local.Y + Model.At(2, 0) * Local.Z + Model.At(3, 0),
+			Model.At(0, 1) * Local.X + Model.At(1, 1) * Local.Y + Model.At(2, 1) * Local.Z + Model.At(3, 1),
+			Model.At(0, 2) * Local.X + Model.At(1, 2) * Local.Y + Model.At(2, 2) * Local.Z + Model.At(3, 2) });
+	}
+}
+
+/// @brief `true` when this instance must be collided from its AUTHORED proxy boxes.
+///
+/// Two declarations must agree for that: the mesh has to CARRY proxies (the compiler fitted a convex box
+/// decomposition), and its collision trace flag must not say the triangle soup is what queries use. A
+/// mesh declared `ComplexAsSimple` explicitly states that its simple shapes are IGNORED, so honouring its
+/// proxies would be the importer overruling the author with the author's own other field.
+[[nodiscard]] bool HasUsableAuthoredProxies(const Maho::FProjectInstanceDesc& Instance,
+	const Maho::FProjectMeshDesc* MeshDesc) noexcept
+{
+	return (MeshDesc != nullptr) && !MeshDesc->CollisionProxies.empty()
+		&& Instance.CollisionType != Maho::EProjectCollisionType::ComplexAsSimple;
+}
+
+/// @brief Maps the compiler's `semanticSurfaceType` onto the engine's seven physical surface families.
+///
+/// One table, one rule: an exact (case-insensitive) match against the DCC's closed vocabulary
+/// (`SEMANTIC_SURFACE_TYPES`: `Concrete`, `PaintedMetal`, `BareMetal`, `Wood`, `Stone`, `Glass`,
+/// `Fabric`, `Foliage`, `Terrain`, `Water`, `Emissive`, `Plastic`, `Decal`). It is the author's own
+/// statement about the surface, so it is consulted BEFORE every derived signal.
+///
+/// Three collapses are deliberate and they are the whole distance between a 13-value authoring vocabulary
+/// and the seven families this engine's physics owns (`ESurfaceType`):
+///   - `PaintedMetal` / `BareMetal` are both `Metal` -- paint does not change what an impact sounds like;
+///   - `Stone` is `Concrete` -- the engine has one masonry family, and inventing a second ordinal would
+///     change a FROZEN ABI for a footstep nuance;
+///   - `Foliage` / `Terrain` are `Dirt` -- the engine has no foliage family; both are "the ground you walk
+///     on", which is exactly the family `Dirt` names;
+///   - `Fabric` / `Emissive` / `Plastic` / `Decal` are `Concrete` -- cloth, a lamp lens, a plastic shell and
+///     a painted marking have no specialised impact response here, and `Concrete` is the engine's neutral
+///     default (the same answer every unannotated surface has always received).
+///
+/// @return `false` when the name is empty or outside the vocabulary (the caller then falls back).
+[[nodiscard]] bool TrySurfaceTypeFromSemanticName(std::string_view Name, ESurfaceType& Out) noexcept
+{
+	if (Name.empty())
+	{
+		return false;
+	}
+	struct FSemanticSurfaceMapping
+	{
+		std::string_view Name;
+		ESurfaceType     SurfaceType;
+	};
+	static constexpr FSemanticSurfaceMapping KMapping[] = {
+		{ "concrete", ESurfaceType::Concrete },
+		{ "paintedmetal", ESurfaceType::Metal },
+		{ "baremetal", ESurfaceType::Metal },
+		{ "wood", ESurfaceType::Wood },
+		{ "stone", ESurfaceType::Concrete },
+		{ "glass", ESurfaceType::Glass },
+		{ "fabric", ESurfaceType::Concrete },
+		{ "foliage", ESurfaceType::Dirt },
+		{ "terrain", ESurfaceType::Dirt },
+		{ "water", ESurfaceType::Water },
+		{ "emissive", ESurfaceType::Concrete },
+		{ "plastic", ESurfaceType::Concrete },
+		{ "decal", ESurfaceType::Concrete },
+	};
+	for (const FSemanticSurfaceMapping& Entry : KMapping)
+	{
+		if (EqualsNoCase(Name, Entry.Name))
+		{
+			Out = Entry.SurfaceType;
+			return true;
+		}
+	}
+	return false;
+}
+
+/// @brief The physics surface a resolved material implies (default: `Concrete`).
 ///
 /// The bake used to stamp `ESurfaceType::Concrete` on every triangle mesh, i.e. the whole factory --
 /// steel gantries, window glass, the water surface -- behaved as concrete: one footstep, one impact
-/// decal, one friction value, and a river a bullet sparks off. The material the artist assigned already
-/// answers the question, so this reads it in order of how strongly it speaks:
-///   1. the SHADING MODEL (a `Water` model IS water, a `SubsurfaceFoliage` model is ground),
-///   2. the MATERIAL NAME (the exporter carries UE's names, which are semantic: `M_Glass_*`,
-///      `M_MetalRailing`, `M_WoodPlank`, ...),
+/// decal, one friction value, and a river a bullet sparks off. It then swung to the opposite failure and
+/// GUESSED the surface from the material's NAME (a vendor prefix, a `window` substring, "does it contain
+/// metal"), which is a substring table approximating data the author already wrote and which
+/// mis-classified every asset whose name did not happen to carry one of the words.
+///
+/// The resolution order below is now strictly "declared data first, derived data second":
+///   1. the compiler's EXPLICIT `semanticSurfaceType` (see `TrySurfaceTypeFromSemanticName`);
+///   2. the SHADING MODEL, which is engine-native author data rather than a name (a `WaterOptical` surface
+///      IS water, an explicitly authored `TranslucentGlass` surface IS glass);
 ///   3. the PBR METALLIC channel (a `>= 0.6` metalness is a metal surface whatever it is called).
 /// Anything that says nothing stays `Concrete`, which is the engine's own default.
 [[nodiscard]] ESurfaceType SurfaceTypeFromMaterial(const FProjectMaterialDesc* Material) noexcept
@@ -108,9 +207,15 @@ namespace
 		return ESurfaceType::Concrete;
 	}
 
-	// 1. The shading model. The ordinals are `EShadingModelType` / `EGPUDrivenShadingModelType` and were
-	//    REALIGNED by Gap #1 / 1.1: `WaterOptical` is `3` (it was `4` when `GPUDriven` used a private 5-value
-	//    numbering), `TranslucentGlass` is `4` and `Unlit` is `5`.
+	// 1. The DECLARED semantic surface. This is the author's statement and nothing overrides it.
+	if (ESurfaceType DeclaredSurface{}; TrySurfaceTypeFromSemanticName(Material->SemanticSurfaceType,
+			DeclaredSurface))
+	{
+		return DeclaredSurface;
+	}
+
+	// 2. The shading model. The ordinals are `EShadingModelType` / `EGPUDrivenShadingModelType`, realigned
+	//    by Gap #1 / 1.1: `WaterOptical` is `3`, `TranslucentGlass` is `4` and `Unlit` is `5`.
 	if (Material->ShadingModelType == 3u) // `WaterOptical`
 	{
 		return ESurfaceType::Water;
@@ -124,39 +229,6 @@ namespace
 	{
 		// An unlit blended surface is a pane of glass far more often than it is anything else.
 		return ESurfaceType::Glass;
-	}
-
-	// 2. The name.
-	const std::string_view Name = Material->Name;
-	if (ContainsNoCase(Name, "glass") || ContainsNoCase(Name, "window") || ContainsNoCase(Name, "glazing"))
-	{
-		return ESurfaceType::Glass;
-	}
-	if (ContainsNoCase(Name, "water") || ContainsNoCase(Name, "river") || ContainsNoCase(Name, "pool")
-		|| ContainsNoCase(Name, "ocean") || ContainsNoCase(Name, "lake"))
-	{
-		return ESurfaceType::Water;
-	}
-	if (ContainsNoCase(Name, "wood") || ContainsNoCase(Name, "plank") || ContainsNoCase(Name, "timber")
-		|| ContainsNoCase(Name, "bamboo") || ContainsNoCase(Name, "board"))
-	{
-		return ESurfaceType::Wood;
-	}
-	if (ContainsNoCase(Name, "rubber") || ContainsNoCase(Name, "tire") || ContainsNoCase(Name, "tyre"))
-	{
-		return ESurfaceType::Rubber;
-	}
-	if (ContainsNoCase(Name, "metal") || ContainsNoCase(Name, "steel") || ContainsNoCase(Name, "iron")
-		|| ContainsNoCase(Name, "chrome") || ContainsNoCase(Name, "alumin") || ContainsNoCase(Name, "brass")
-		|| ContainsNoCase(Name, "copper"))
-	{
-		return ESurfaceType::Metal;
-	}
-	if (ContainsNoCase(Name, "dirt") || ContainsNoCase(Name, "soil") || ContainsNoCase(Name, "sand")
-		|| ContainsNoCase(Name, "ground") || ContainsNoCase(Name, "grass") || ContainsNoCase(Name, "mud")
-		|| ContainsNoCase(Name, "gravel"))
-	{
-		return ESurfaceType::Dirt;
 	}
 
 	// 3. The PBR channel: a genuinely metallic surface is a metal.
@@ -230,10 +302,8 @@ void FProjectImporterModule::BakePhysics()
 	// ── ONE classification pass: does this instance become collision AT ALL? ─────────────────────
 	//
 	// Four reasons to skip, each of them a FLAG or a cost bound -- no asset name is consulted:
-	//   1. `bBackdrop` -- the author states this mesh/instance never needs collision
-	//      (`UBodySetup::bNeverNeedsCookedCollisionData` / the actor's own NoCollision profile);
-	//   2. `CollisionType == NoCollision` -- the mesh asset carries no `UBodySetup` at all
-	//      (UE's own answer for "this mesh has no collision body", `BodySetupEnums.h:10-21`);
+	//   1. `bBackdrop` -- the author states this mesh/instance never needs collision;
+	//   2. `CollisionType == NoCollision` -- the compiled mesh carries no collision body at all;
 	//   3. the leftover EDITOR white box (an existing data flag, unchanged);
 	//   4. the one geometric fallback, see `IsWorldSizedBackdrop`.
 	//
@@ -296,6 +366,27 @@ void FProjectImporterModule::BakePhysics()
 		return ESurfaceType::Concrete;
 	};
 
+	// ── The mesh records the authored-proxy lookup reads (built ONCE, not per instance) ────────────
+	//
+	// `manifests[].meshes[].collisionProxies` is the compiler's convex-box decomposition. The bake needs
+	// it per INSTANCE, and an 8k-instance level must not re-scan 500 mesh records for every one of them.
+	std::unordered_map<std::string, const Maho::FProjectMeshDesc*> MeshesById;
+	MeshesById.reserve(Manifest.Meshes.size() * 2u + 1u);
+	for (const Maho::FProjectMeshDesc& Mesh : Manifest.Meshes)
+	{
+		MeshesById.emplace(Mesh.MeshId, &Mesh);
+	}
+	const auto FindMeshDesc = [&MeshesById](const std::string& MeshId) noexcept
+		-> const Maho::FProjectMeshDesc*
+	{
+		const auto It = MeshesById.find(MeshId);
+		return (It != MeshesById.end()) ? It->second : nullptr;
+	};
+	// How many instances were collided from their AUTHORED proxies instead of their triangle soup. It is
+	// reported, because "the author declared simple collision and the bake ignored it" is a defect that a
+	// frame can only hint at.
+	std::size_t ProxiedInstances = 0;
+
 	const auto BakeInstance = [&](std::size_t OrderIdx, bool bProxy) -> bool
 	{
 		const Maho::FProjectInstanceDesc& Instance = Manifest.Instances[OrderIdx];
@@ -312,6 +403,52 @@ void FProjectImporterModule::BakePhysics()
 		const Maho::FMat4 Model = Maho::FMat4::MakeTRS(Instance.Position, Instance.RotationEuler,
 			Instance.Scale);
 
+		// ── The AUTHORED collision proxies, when the compiler declared any ────────────────────────────
+		//
+		// This is the ONE case where the importer must NOT derive a collider: the author fitted a convex
+		// box decomposition to this mesh (`op.mesh.build_collision_proxies`), and re-deriving one from the
+		// triangle soup would replace an authored, cheap, gameplay-correct shape with a 120 000-triangle
+		// BVH that stops the capsule in different places. So the proxies REPLACE the soup for every
+		// instance of this mesh.
+		//
+		// ALL boxes of one instance go into ONE triangle mesh, not one mesh per box: they share a surface
+		// type and a transform, three BVH roots for three boxes of the same crate would triple the
+		// service's mesh count for nothing, and "one instance = one collider" is what a query result
+		// should report. Each box is still EXACT (see `AppendTransformedBoxCorners`): its own 8 corners
+		// transformed by the instance matrix, so a rotated instance collides as its ORIENTED volume
+		// instead of the axis-aligned bound of it.
+		if (const Maho::FProjectMeshDesc* const MeshDesc = FindMeshDesc(Instance.MeshId);
+			HasUsableAuthoredProxies(Instance, MeshDesc))
+		{
+			std::vector<Maho::FVec3>   ProxyPositions;
+			std::vector<std::uint32_t> ProxyIndices;
+			ProxyPositions.reserve(MeshDesc->CollisionProxies.size() * 8u);
+			ProxyIndices.reserve(MeshDesc->CollisionProxies.size() * 36u);
+			for (const Maho::FProjectBoxProxy& Proxy : MeshDesc->CollisionProxies)
+			{
+				const std::uint32_t BaseVertex = static_cast<std::uint32_t>(ProxyPositions.size());
+				AppendTransformedBoxCorners(Model, Proxy.Min, Proxy.Max, ProxyPositions);
+				for (const std::uint32_t Corner : KBoxProxyIndices)
+				{
+					ProxyIndices.push_back(BaseVertex + Corner);
+				}
+			}
+			Maho::FPhysicsTriangleMeshDesc Desc;
+			Desc.WorldPositions = std::span<const Maho::FVec3>(ProxyPositions.data(), ProxyPositions.size());
+			Desc.Indices        = std::span<const std::uint32_t>(ProxyIndices.data(), ProxyIndices.size());
+			Desc.SurfaceType    = SurfaceTypeOf(Instance);
+			const Maho::FPhysicsMeshHandle Handle = Services.Physics->AddStaticTriangleMesh(Desc);
+			if (!Handle.IsValid())
+			{
+				return false;
+			}
+			OwnedPhysicsMeshes.push_back(Handle);
+			++Registered;
+			++ProxiedInstances;
+			BakedTriangles += static_cast<std::uint64_t>(ProxyIndices.size() / 3u);
+			return true;
+		}
+
 		std::vector<Maho::FVec3>   ProxyPositions;
 		std::vector<std::uint32_t> ProxyIndices;
 		std::span<const Maho::FVec3>       Positions;
@@ -321,23 +458,8 @@ void FProjectImporterModule::BakePhysics()
 			// The instance's exact world-space ORIENTED box: the asset AABB transformed by the
 			// instance matrix. Eight corners + 12 triangles replace the whole high-poly mesh.
 			ProxyPositions.reserve(8);
-			for (std::uint32_t Corner = 0; Corner < 8u; ++Corner)
-			{
-				const Maho::FVec3 Local{ (Corner & 1u) ? Asset.BoundsMax.X : Asset.BoundsMin.X,
-					(Corner & 2u) ? Asset.BoundsMax.Y : Asset.BoundsMin.Y,
-					(Corner & 4u) ? Asset.BoundsMax.Z : Asset.BoundsMin.Z };
-				ProxyPositions.push_back(Maho::FVec3{
-					Model.At(0, 0) * Local.X + Model.At(1, 0) * Local.Y + Model.At(2, 0) * Local.Z
-						+ Model.At(3, 0),
-					Model.At(0, 1) * Local.X + Model.At(1, 1) * Local.Y + Model.At(2, 1) * Local.Z
-						+ Model.At(3, 1),
-					Model.At(0, 2) * Local.X + Model.At(1, 2) * Local.Y + Model.At(2, 2) * Local.Z
-						+ Model.At(3, 2) });
-			}
-			static constexpr std::uint32_t KBoxIndices[36] = {
-				0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 2, 6, 0, 6, 4,
-				1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6 };
-			ProxyIndices.assign(std::begin(KBoxIndices), std::end(KBoxIndices));
+			AppendTransformedBoxCorners(Model, Asset.BoundsMin, Asset.BoundsMax, ProxyPositions);
+			ProxyIndices.assign(std::begin(KBoxProxyIndices), std::end(KBoxProxyIndices));
 			Positions = std::span<const Maho::FVec3>(ProxyPositions.data(), ProxyPositions.size());
 			Indices   = std::span<const std::uint32_t>(ProxyIndices.data(), ProxyIndices.size());
 		}
@@ -378,6 +500,10 @@ void FProjectImporterModule::BakePhysics()
 	};
 
 	// Tier 0: structural surfaces first, at ANY distance, and never budget-skipped.
+	//
+	// An instance whose mesh declares AUTHORED collision proxies belongs here unconditionally: the proxies
+	// are the author's own simple collision, they cost 12 triangles each, and they are the shapes a player
+	// is supposed to be stopped by -- so a budget has no business deciding whether they exist.
 	for (const std::size_t OrderIdx : BakeOrder)
 	{
 		if (bHasCollision[OrderIdx] == 0)
@@ -390,7 +516,9 @@ void FProjectImporterModule::BakePhysics()
 		{
 			continue;
 		}
-		if (!IsStructuralInstance(Instance, MeshIt->second))
+		const Maho::FProjectMeshDesc* const MeshDesc = FindMeshDesc(Instance.MeshId);
+		if (!HasUsableAuthoredProxies(Instance, MeshDesc)
+			&& !IsStructuralInstance(Instance, MeshIt->second))
 		{
 			continue;
 		}
@@ -442,8 +570,16 @@ void FProjectImporterModule::BakePhysics()
 	(void)Registered;
 	// Every skip is REPORTED with its own reason, so "my floor has no collision" is answerable from the
 	// check row instead of from a screenshot: `backdrop` = the author said never collide (or the mesh is
-	// larger than the streamable world), `noCollision` = the mesh has no `UBodySetup`, `blockout` = the
-	// leftover editor volume, `tiny` = below the decorative cut.
+	// larger than the streamable world), `noCollision` = the compiled mesh has no collision body,
+	// `blockout` = the leftover editor volume, `tiny` = below the decorative cut. `proxied` is the opposite
+	// statement -- how many instances the bake collided from the author's OWN proxy boxes -- and it is
+	// printed on its own line so a bundle that ships proxies and a bundle that ships none are
+	// distinguishable without reading the manifest by hand.
+	MAHO_LOG_INFO("ProjectImporter",
+		"collision: {} physics mesh(es) registered ({} instance(s) from AUTHORED proxy boxes, {} from "
+		"triangulated geometry), {} triangle(s)",
+		Stats.PhysicsMeshCount, ProxiedInstances, Registered - ProxiedInstances,
+		static_cast<unsigned long long>(Stats.PhysicsTriangleCount));
 	if (SkippedTiny > 0u || SkippedBudget > 0u || SkippedBackdrop > 0u || SkippedNoCollision > 0u
 		|| SkippedBlockout > 0u)
 	{
@@ -454,18 +590,22 @@ void FProjectImporterModule::BakePhysics()
 				+ std::to_string(KMaxPhysicsTriangles) + "-triangle budget, "
 				+ std::to_string(SkippedBackdrop) + " authored backdrop(s) skipped, "
 				+ std::to_string(SkippedNoCollision) + " mesh(es) with no collision body, "
-				+ std::to_string(SkippedBlockout) + " editor blockout volume(s)" });
+				+ std::to_string(SkippedBlockout) + " editor blockout volume(s), "
+				+ std::to_string(ProxiedInstances) + " instance(s) baked from authored collision proxies" });
 	}
 }
 
-/// @brief Tier 0 test: UE's own collision authoring says this mesh carries SIMPLE collision.
+/// @brief Tier 0 test: the compiler's own simple-collision declaration says this mesh is architecture.
 ///
 /// This replaces the 29-substring name table AND the ">= 2 m span" guess that used to define Tier 0. The
 /// question the bake is really asking is "did the author expect the player to walk on / bump into this as
-/// architecture?", and UE answers it in data: an `UBodySetup` whose `AggGeom` holds boxes / convexes is a
-/// mesh whose AUTHOR drew simple collision, and `GetCollisionTraceFlag()` decides whether those simple
-/// shapes are what queries use (`BodySetupEnums.h:10-21`; `CTF_UseComplexAsSimple` explicitly says the
-/// simple shapes are IGNORED, which makes such a mesh a prop by the author's own statement).
+/// architecture?", and the compiled scene answers it in data: a mesh that declares simple-collision
+/// primitives is one whose AUTHOR drew them, and its collision-trace flag decides whether those shapes are
+/// what queries use (`ComplexAsSimple` says the simple shapes are IGNORED, which makes such a mesh a prop by
+/// the author's own statement).
+///
+/// An instance whose mesh declares explicit `collisionProxies` never reaches this test: it is baked from
+/// those boxes in Tier 0 unconditionally (see `BakePhysics`).
 ///
 /// The triangle ceiling is a COST bound and stays: a Tier 0 mesh is never evicted by the physics triangle
 /// budget, so one that cannot fit that budget keeps its Tier 1 OBB proxy instead of being baked whole.

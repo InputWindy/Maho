@@ -18,10 +18,12 @@
 /// error for a bundle a renderer-less process cannot draw.
 #include "ProjectImporterInternal.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -253,115 +255,277 @@ using Maho::ProjectImport::ToUtf8Text;
 	return EUnit::Lumens;
 }
 
-/// @brief Maps a manifest `shadingModelType` string onto the renderer's shading-model ordinal.
+/// @brief Maps a native `shadingModelType` name onto the renderer's shading-model ordinal.
 ///
 /// The ordinals are NOT this file's private numbering: they are `Maho::EShadingModelType` (the
-/// `Plugins/Rendering/Material` authority, `MaterialTypes.h:106-116`), which `EGPUDrivenShadingModelType` mirrors
-/// value for value and `Private/GPUDrivenMaterialBridge.h` pins with a `static_assert`. Gap #1 / 1.1
-/// restored `TranslucentGlass` (4) and `CustomLighting` (6) and renumbered `WaterOptical` to 3 / `Unlit` to
-/// 5, exactly as the authority spells them.
+/// `Plugins/Rendering/Material` authority, `MaterialTypes.h:106-116`), which `EGPUDrivenShadingModelType`
+/// mirrors value for value and `Private/GPUDrivenMaterialBridge.h` pins with a `static_assert`.
 ///
-/// ORDER of the tests is load-bearing:
+/// WHY THIS IS AN EXACT NAME TABLE AND NOT A SUBSTRING LADDER. `MahoStudio` -- the only asset source this
+/// engine consumes -- writes the ENGINE's OWN enum spellings into `materials[].shadingModelType`, because
+/// it compiles against the same schema this engine defines. The vendor-specific spellings an upstream
+/// converter used to emit are gone, and with them every reason for a `find(...)` ladder: a substring table
+/// is a second, drifting implementation of a closed enumeration, and it mis-labelled exactly the material
+/// it was written for (one name contained another's keyword, which is how 421 materials turned into flat
+/// emissive plates). An unrecognised spelling now falls back to `DefaultLit` -- the safe, physical model --
+/// instead of being guessed into something else.
 ///
-///   - `GLASS` first, because `MSM_TRANSLUCENT_GLASS` / `mi_glass` must become the PHYSICAL glass model and
-///     neither string contains a keyword it should lose to;
-///   - `FOLIAGE` next, because `MSM_STYLIZE_FOLIAGE` / `MSM_TWOSIDED_FOLIAGE` must become the subsurface
-///     model and neither string contains a model keyword it should lose to;
-///   - the TOON names (`STYLIZE_UNLIT`, `STYLIZEDTOON`, `StylizeLit`, ...) BEFORE the plain `UNLIT` test
-///     -- `STYLIZE_UNLIT` literally contains `UNLIT`, and treating it as `Unlit` is the exact defect that
-///     turned 421 of 453 materials into flat emissive plates;
-///   - the CUSTOM-LIGHTING names before the fallback, so a `MSM_CUSTOMLIGHTING` surface is at least
-///     LABELLED correctly (the shipped fragment stage falls back to the physical arm, by design);
-///   - `WATER` before the plain `UNLIT` test;
-///   - `MSM_SUBSURFACE` deliberately falls through to `DefaultLit`: it is a PHYSICAL subsurface material,
-///     not a foliage card, and the plan maps it that way.
-///
-/// @return `EGPUDrivenShadingModelType` ordinal (`0` = `DefaultLit`, the safe fallback).
-[[nodiscard]] std::uint32_t ParseShadingModelType(std::string_view Name) noexcept
+/// @return `EShadingModelType` ordinal (`0` = `DefaultLit`, the safe fallback).
+[[nodiscard]] std::uint32_t ParseShadingModelType(std::string_view Name)
 {
 	const std::string Lower = ToLowerAscii(Name);
-	const auto Contains = [&Lower](std::string_view Needle)
+	if (Lower == "defaultlit")
 	{
-		return Lower.find(Needle) != std::string::npos;
-	};
-	// 4 = TranslucentGlass. Checked FIRST: "glass" is the most specific noun a UE shading model or a material
-	// instance name can carry, and every other test below would mis-classify `MI_Glass_Window` as nothing.
-	if (Contains("glass"))
-	{
-		return 4u; // TranslucentGlass
+		return 0u; // DefaultLit
 	}
-	if (Contains("foliage"))
+	if (Lower == "stylizedtoon")
+	{
+		return 1u; // StylizedToon
+	}
+	if (Lower == "subsurfacefoliage")
 	{
 		return 2u; // SubsurfaceFoliage
 	}
-	if (Contains("stylize") || Contains("stylized") || Contains("toon"))
-	{
-		// Every `MSM_STYLIZE*` family member is the project's stylised LIT model. `STYLIZE_UNLIT` is a
-		// confusingly named LIT material (it has `ShadowColor` / `DirectLightScale`), never an unlit one.
-		return 1u; // StylizedToon
-	}
-	if (Contains("water"))
+	if (Lower == "wateroptical")
 	{
 		return 3u; // WaterOptical
 	}
-	if (Contains("customlight") || Contains("custom_light"))
+	if (Lower == "translucentglass")
 	{
-		return 6u; // CustomLighting (the shipped stage shades it with the physical fallback arm)
+		return 4u; // TranslucentGlass
 	}
-	if (Contains("unlit"))
+	if (Lower == "unlit")
 	{
 		return 5u; // Unlit
 	}
-	return 0u; // DefaultLit (including `MSM_DEFAULT_LIT` / `MSM_SUBSURFACE`)
+	if (Lower == "customlighting")
+	{
+		return 6u; // CustomLighting
+	}
+	return 0u; // DefaultLit
 }
 
-/// @brief Normalises a manifest `blendModeType` string onto the authority's five ordinals.
+/// @brief Maps a native `blendModeType` name onto the authority's five ordinals.
 ///
-/// Gap #1 / 1.1: `Additive` (3) and `PremultipliedAlpha` (4) are FIRST-CLASS again. The pre-fix parser folded
-/// `additive` onto `Translucent`, which threw away the one fact the draw stage needs: an additive card
-/// ACCUMULATES onto the frame (`SrcAlpha + One`) while a translucent one occludes it
-/// (`SrcAlpha + OneMinusSrcAlpha`). Rendering a light shaft as straight alpha darkens everything behind it.
-/// `ERHIBlendModeType` has shipped both recipes all along, so the information was lost in the PARSER, not in
-/// the renderer.
+/// Same rule as `ParseShadingModelType`: exact, case-insensitive equality against the ENGINE's own five
+/// `EMaterialBlendModeType` / `EGPUDrivenBlendModeType` names, never a substring search. The retired
+/// ladder mapped `additive` onto `Translucent` and caught `premultipliedalpha` with an `alpha` test,
+/// which threw away the one fact the draw stage needs: an additive card ACCUMULATES onto the frame
+/// (`SrcAlpha + One`) while a translucent one occludes it (`SrcAlpha + OneMinusSrcAlpha`).
+///
+/// `Modulate` is the one extra name, and it is a first-class engine recipe rather than a UE leftover: it
+/// is `ERHIBlendModeType::Modulate` (`DstColor / Zero`, `<RHI/IRHI.h>`), the multiply blend a projected
+/// decal uses. On the MATERIAL axis it is still a blended surface, so it keeps the `Translucent` ordinal
+/// and the fact that distinguishes it travels as `FProjectMaterialDesc::bModulate`.
 ///
 /// @return `0 Opaque / 1 Masked / 2 Translucent / 3 Additive / 4 PremultipliedAlpha`.
-[[nodiscard]] std::uint32_t ParseBlendModeType(std::string_view Name) noexcept
+[[nodiscard]] std::uint32_t ParseBlendModeType(std::string_view Name)
 {
 	const std::string Lower = ToLowerAscii(Name);
-	// `modulate` is UE's BLEND_Modulate. It is a MULTIPLICATIVE recipe (`DstColor / Zero`), but on the
-	// MATERIAL axis it is still a blended surface (a decal), so it keeps the `Translucent` ordinal; the
-	// fact that distinguishes it travels as `FProjectMaterialDesc::bModulate`.
-	if (Lower.find("modulate") != std::string::npos)
-	{
-		return 2u; // Translucent (the blend RECIPE is carried separately, see `bModulate`)
-	}
-	// PREMULTIPLIED before ADDITIVE before the generic `alpha` catch-all: `premultipliedalpha` contains
-	// neither `addit` nor `trans`, but `additivealpha` would otherwise be caught by the `alpha` test.
-	if (Lower.find("premultipl") != std::string::npos)
-	{
-		return 4u;
-	}
-	if (Lower.find("addit") != std::string::npos)
-	{
-		return 3u;
-	}
-	if (Lower.find("mask") != std::string::npos || Lower.find("clip") != std::string::npos)
+	if (Lower == "masked")
 	{
 		return 1u;
 	}
-	if (Lower.find("trans") != std::string::npos || Lower.find("alpha") != std::string::npos)
+	if (Lower == "translucent")
 	{
 		return 2u;
 	}
-	return 0u;
+	if (Lower == "additive")
+	{
+		return 3u;
+	}
+	if (Lower == "premultipliedalpha")
+	{
+		return 4u;
+	}
+	if (Lower == "modulate")
+	{
+		return 2u; // Translucent (the multiply RECIPE is carried separately, see `bModulate`)
+	}
+	return 0u; // Opaque
 }
 
-/// @brief UE's `ECollisionTraceFlag` name (`BodySetupEnums.h:10-21`) -> this importer's ordinal.
+/// @brief `true` when the authored blend name is the multiplicative (`DstColor / Zero`) decal recipe.
+[[nodiscard]] bool IsModulateBlendName(std::string_view Name)
+{
+	return ToLowerAscii(Name) == "modulate";
+}
+
+/// @brief Reads one `[x,y,z]` corner of a collision proxy (`false` when it is not a usable triple).
+[[nodiscard]] bool ReadProxyCorner(const MahoProjectImportJson::FJsonValue* Node, Maho::FVec3& Out)
+{
+	if (Node == nullptr || !Node->IsArray() || Node->Items.size() < 3)
+	{
+		return false;
+	}
+	if (!Node->Items[0].IsNumber() || !Node->Items[1].IsNumber() || !Node->Items[2].IsNumber())
+	{
+		return false;
+	}
+	const Maho::FVec3 Corners = ReadVectorArray(Node);
+	if (!std::isfinite(Corners.X) || !std::isfinite(Corners.Y) || !std::isfinite(Corners.Z))
+	{
+		return false;
+	}
+	Out = Corners;
+	return true;
+}
+
+/// @brief Normalises one authored proxy box so `Min < Max` on every axis (`false` when it has no volume).
 ///
-/// The converter writes the enum's OWN name (`BodySetup::GetCollisionTraceFlag()`), so the three
-/// spellings that appear in a bundle (`"SimpleAndComplex"`, `"SimpleAsComplex"`, `"ComplexAsSimple"`)
-/// are matched literally and an unknown spelling stays `Default` (= the project default), never a
-/// guessed collision mode. `"NoCollision"` is the mesh asset having no `UBodySetup` at all.
+/// The DCC fits a box with a `min` / `max` pair, and a purely axis-order mistake (a writer that emits the
+/// far corner first) must not turn a real collider into a rejected one -- `FPhysicsBoxDesc` normalises its
+/// corners for the same reason. A box that is genuinely flat on an axis (a decal plane, a paper sheet) is
+/// REFUSED here: a zero-thickness collider stops nothing, and baking one only costs a BVH node.
+[[nodiscard]] bool NormalizeProxyBox(Maho::FProjectBoxProxy& Proxy)
+{
+	const auto FixAxis = [](float& Low, float& High) noexcept
+	{
+		if (Low > High)
+		{
+			const float Swap = Low;
+			Low               = High;
+			High              = Swap;
+		}
+		return (High - Low) > 1.0e-5f;
+	};
+	const bool bX = FixAxis(Proxy.Min.X, Proxy.Max.X);
+	const bool bY = FixAxis(Proxy.Min.Y, Proxy.Max.Y);
+	const bool bZ = FixAxis(Proxy.Min.Z, Proxy.Max.Z);
+	return bX && bY && bZ;
+}
+
+/// @brief Parses `meshes[].collisionProxies[]` into `Out` (an absent / empty array parses to nothing).
+void ParseCollisionProxies(const MahoProjectImportJson::FJsonValue& MeshNode,
+	std::vector<Maho::FProjectBoxProxy>& Out)
+{
+	const MahoProjectImportJson::FJsonValue* Proxies = MeshNode.Find("collisionProxies");
+	if (Proxies == nullptr || !Proxies->IsArray())
+	{
+		return;
+	}
+	Out.reserve(Proxies->Items.size());
+	for (const MahoProjectImportJson::FJsonValue& Node : Proxies->Items)
+	{
+		if (Out.size() >= Maho::ProjectImport::KMaxCollisionProxiesPerMesh)
+		{
+			break; // see `KMaxCollisionProxiesPerMesh`: a real decomposition is a handful of boxes
+		}
+		if (!Node.IsObject())
+		{
+			continue;
+		}
+		Maho::FProjectBoxProxy Proxy;
+		// `min` / `max` is the compiler's own spelling; the two aliases are the ones a hand-authored or
+		// re-exported bundle has shipped under, and a box is unambiguous under either name.
+		if (!ReadProxyCorner(Node.FindAny({ "min", "localMin", "boundsMin" }), Proxy.Min)
+			|| !ReadProxyCorner(Node.FindAny({ "max", "localMax", "boundsMax" }), Proxy.Max))
+		{
+			continue;
+		}
+		if (!NormalizeProxyBox(Proxy))
+		{
+			continue;
+		}
+		Out.push_back(Proxy);
+	}
+}
+
+/// @brief Parses `meshes[].vertexSlotBindings[]` into `Out` (an absent / empty array parses to nothing).
+///
+/// A binding is only kept when it names a slot INSIDE the engine's `[0, KVertexAuxSlotCount)` range and a
+/// glTF attribute: a declaration outside the range addresses a slot the asset layer does not have, and one
+/// without an attribute binds nothing at all. A duplicated slot keeps its FIRST declaration, so the result
+/// never depends on the order a bundle happens to serialise its members in.
+void ParseVertexSlotBindings(const MahoProjectImportJson::FJsonValue& MeshNode,
+	std::vector<Maho::FProjectVertexSlotBinding>& Out)
+{
+	const MahoProjectImportJson::FJsonValue* Bindings = MeshNode.Find("vertexSlotBindings");
+	if (Bindings == nullptr || !Bindings->IsArray())
+	{
+		return;
+	}
+	Out.reserve(Bindings->Items.size());
+	for (const MahoProjectImportJson::FJsonValue& Node : Bindings->Items)
+	{
+		if (!Node.IsObject())
+		{
+			continue;
+		}
+		double     SlotNumber = 0.0;
+		const bool bHasSlot   = Node.GetNumber("slotIndex", SlotNumber)
+			|| Node.GetNumber("slot", SlotNumber);
+		if (!bHasSlot || !(SlotNumber >= 0.0)
+			|| SlotNumber >= static_cast<double>(Maho::ProjectImport::KVertexAuxSlotCount))
+		{
+			continue;
+		}
+		Maho::FProjectVertexSlotBinding Binding;
+		Binding.SlotIndex = static_cast<std::uint8_t>(SlotNumber);
+		(void)Node.GetStringAny({ "gltfAttribute", "attribute", "gltfAttributeName" }, Binding.GltfAttribute);
+		if (Binding.GltfAttribute.empty())
+		{
+			continue;
+		}
+		(void)Node.GetStringAny({ "roleType", "role", "semantic" }, Binding.RoleType);
+		(void)Node.GetStringAny({ "interpolationType", "interpolation" }, Binding.InterpolationType);
+		(void)Node.GetStringAny({ "transformType", "transform" }, Binding.TransformType);
+		bool bAlreadyBound = false;
+		for (const Maho::FProjectVertexSlotBinding& Existing : Out)
+		{
+			if (Existing.SlotIndex == Binding.SlotIndex)
+			{
+				bAlreadyBound = true;
+				break;
+			}
+		}
+		if (bAlreadyBound)
+		{
+			continue;
+		}
+		Out.push_back(std::move(Binding));
+	}
+}
+
+/// @brief Reads one material `uint8` generic-slot binding in the domain `0..3` plus the `0xFF` sentinel.
+///
+/// Anything else (negative, non-integral, past the last slot) is NOT clamped into range: it falls back to
+/// the field's own default, because "slot 7 of a 4-slot asset" is a compiler bug the importer must not turn
+/// into a silent alias for slot 3.
+[[nodiscard]] std::uint8_t ReadAuxSlotBinding(const MahoProjectImportJson::FJsonValue& Node,
+	std::initializer_list<std::string_view> Keys, std::uint8_t DefaultValue)
+{
+	double     SlotNumber = 0.0;
+	bool       bHasSlot   = false;
+	for (const std::string_view Key : Keys)
+	{
+		if (Node.GetNumber(Key, SlotNumber))
+		{
+			bHasSlot = true;
+			break;
+		}
+	}
+	if (!bHasSlot || !std::isfinite(SlotNumber) || SlotNumber < 0.0)
+	{
+		return DefaultValue;
+	}
+	if (SlotNumber == static_cast<double>(Maho::ProjectImport::KUnboundVertexAuxSlot))
+	{
+		return Maho::ProjectImport::KUnboundVertexAuxSlot;
+	}
+	if (SlotNumber < static_cast<double>(Maho::ProjectImport::KVertexAuxSlotCount))
+	{
+		return static_cast<std::uint8_t>(SlotNumber);
+	}
+	return DefaultValue;
+}
+
+/// @brief The compiled scene's collision-trace name -> this importer's ordinal.
+///
+/// The compiler writes the SAME four spellings its own collision model uses (`"SimpleAndComplex"`,
+/// `"SimpleAsComplex"`, `"ComplexAsSimple"`, `"NoCollision"`), so they are matched literally and an unknown
+/// spelling stays `Default` (= the project default), never a guessed collision mode. `"NoCollision"` means
+/// the mesh was compiled without a collision body at all.
 [[nodiscard]] Maho::EProjectCollisionType ParseCollisionType(std::string_view Text) noexcept
 {
 	if (Text == "NoCollision")
@@ -548,10 +712,11 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			(void)Node.GetStringAny({ "meshName", "name" }, Mesh.Name);
 			// ── The AUTHORED collision surface (see `FProjectMeshDesc`) ──────────────────────────
 			//
-			// `collisionType` is `UBodySetup::GetCollisionTraceFlag()`'s own name and
-			// `collisionPrimitiveCount` is `AggGeom`'s element count; `isBackdrop` is
-			// `UBodySetup::bNeverNeedsCookedCollisionData`. A bundle that predates them leaves every
-			// default in place, i.e. the mesh keeps colliding exactly as it did before the fields existed.
+			// `collisionType` is the compiled scene's own collision-trace declaration (its names are the
+			// four trace-flag spellings the compiler writes), `collisionPrimitiveCount` is how many simple
+			// primitives the author drew, and `isBackdrop` states "this mesh never becomes collision". A
+			// bundle that predates them leaves every default in place, i.e. the mesh keeps colliding
+			// exactly as it did before the fields existed.
 			std::string CollisionType;
 			if (Node.GetStringAny({ "collisionType", "collisionTraceType" }, CollisionType))
 			{
@@ -561,8 +726,8 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			if (Node.GetNumber("collisionPrimitiveCount", CollisionPrimitiveCount)
 				&& CollisionPrimitiveCount > 0.0)
 			{
-				// Domain guard only (a `BodySetup::AggGeom` element count is an `int32`): a hostile value must
-				// not become an out-of-range `uint32_t` cast, which would be undefined behaviour.
+				// Domain guard only (a simple-collision element count is an `int32`): a hostile value must not
+				// become an out-of-range `uint32_t` cast, which would be undefined behaviour.
 				const double MaxCount = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
 				const double Saturated = (CollisionPrimitiveCount > MaxCount) ? MaxCount : CollisionPrimitiveCount;
 				Mesh.CollisionPrimitiveCount = static_cast<std::uint32_t>(Saturated);
@@ -572,6 +737,14 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			{
 				Mesh.bBackdrop = bBackdrop;
 			}
+			// ── The compiler's TWO structural declarations (both optional, both carried verbatim) ─────
+			//
+			// `collisionProxies[]` is the authored convex-box decomposition and `vertexSlotBindings[]` is
+			// the attribute -> generic-slot mapping. Neither is derived here: one is the collision shape the
+			// author approved and the other is the physical metadata (interpolation / transform) a QEM and
+			// an object transform must apply. See `FProjectBoxProxy` / `FProjectVertexSlotBinding`.
+			ParseCollisionProxies(Node, Mesh.CollisionProxies);
+			ParseVertexSlotBindings(Node, Mesh.VertexSlotBindings);
 			if (!Mesh.MeshId.empty() && !Mesh.GlbPath.empty())
 			{
 				Out.Meshes.push_back(std::move(Mesh));
@@ -651,11 +824,26 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			if (Node.GetStringAny({ "blendModeType", "blendMode" }, BlendMode))
 			{
 				Material.BlendModeType = ParseBlendModeType(BlendMode);
-				// `BLEND_Modulate` / `Modulate` (UE's multiplicative decal blend). Kept as a FLAG in
-				// addition to the translucency ordinal: the decal pass picks `ERHIBlendModeType::Modulate`
-				// and the `GD_DECAL_MODULATE` fragment variant from it.
-				Material.bModulate = ToLowerAscii(BlendMode).find("modulate") != std::string::npos;
+				// The multiplicative decal recipe (`ERHIBlendModeType::Modulate`, `DstColor / Zero`). Kept as a
+				// FLAG in addition to the translucency ordinal: the decal pass picks that PSO and the
+				// `GD_DECAL_MODULATE` fragment variant from it.
+				Material.bModulate = IsModulateBlendName(BlendMode);
 			}
+			// ── The compiler's OWN surface semantics + generic slot bindings (native fields) ───────────────
+			//
+			// These replace three name-based guess tables: `semanticSurfaceType` is the surface the author
+			// chose (it decides the collision material / impact response), `rampTextureId` is the toon LUT
+			// the look-dev pass baked, and the three slot indices say which generic vertex stream this
+			// material reads -- `0xFF` meaning NONE, which is what stops `COLOR_0` semantic masks from being
+			// multiplied into every albedo. An absent field keeps the field's own default, i.e. a bundle that
+			// predates them reads exactly as before.
+			(void)Node.GetStringAny({ "semanticSurfaceType" }, Material.SemanticSurfaceType);
+			(void)Node.GetStringAny({ "rampTextureId", "rampLutTextureId" }, Material.RampTextureId);
+			Material.VertexTintSlot = ReadAuxSlotBinding(Node, { "vertexTintSlot", "vertexColorSlot" },
+				Material.VertexTintSlot);
+			Material.TangentSlot = ReadAuxSlotBinding(Node, { "tangentSlot" }, Material.TangentSlot);
+			Material.OutlineNormalSlot = ReadAuxSlotBinding(Node, { "outlineNormalSlot" },
+				Material.OutlineNormalSlot);
 			(void)Node.GetFloat("alphaCutoff", Material.AlphaCutoff);
 			// ── W3-R3-R1 (round 4): the DECAL-surface fields live on the MATERIAL ─────────────────────
 			//

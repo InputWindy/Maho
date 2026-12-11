@@ -103,6 +103,17 @@ void CopyMeshSurface(const Maho::FMeshRenderComponent& Mesh, Maho::FRenderPrimit
 	// Gap #1 / 1.3: the REAL `IMaterialService` instance identity, so the mesh feature can publish it to
 	// `SurfaceCache` and `GPUDriven` without re-resolving anything.
 	Primitive.PrimaryMaterialInstanceId = Mesh.PrimaryMaterialInstanceId;
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP LUT ────────────────────────────
+	//
+	// Same pure passthrough as every surface channel above, and the same "never drop what the importer
+	// already knew" rule. These four fields are what turn a baked `COLOR_0` semantic mask from "an RGB
+	// vertex tint multiplied into the albedo" into what it really is: the manifest's `vertexTintSlot`
+	// decides, and its native default is `0xFF` ("this material reads no tint slot").
+	Primitive.RampTexture           = Mesh.RampTexture;
+	Primitive.bRampSrgb             = Mesh.bRampSrgb;
+	Primitive.VertexTintSlot        = Mesh.VertexTintSlot;
+	Primitive.TangentSlot           = Mesh.TangentSlot;
+	Primitive.OutlineNormalSlot     = Mesh.OutlineNormalSlot;
 }
 
 /// @brief The entity indices of every entity that carries `FSkeletalMeshComponent`, sorted and unique.

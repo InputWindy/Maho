@@ -9,7 +9,7 @@
 #ifdef GD_BINDLESS_MATERIALS
   AlbedoLinear = pow(clamp(Albedo, 0.0, 1.0), vec3(2.2));
 #endif
-  vec3 LinearAlbedo = Mat.BaseColor.rgb * vTint.rgb * VertexColor * AlbedoLinear;
+  vec3 LinearAlbedo = Mat.BaseColor.rgb * vTint.rgb * EffectiveVertexColor * AlbedoLinear;
   const float Shadow = GDShadowFactor(vWorld, N);
   const float AmbientLift = GDShadowAmbientLift();
   const vec3 GroundSky = mix(vec3(0.10, 0.09, 0.075), vec3(0.12, 0.14, 0.18), N.y * 0.5 + 0.5);
@@ -23,7 +23,7 @@
   // published, so a caller that never asks for shadows is bit-identical), but keeps its exact formula,
   // gamma and clamp: every existing demo is graded on these pixels.
   const float Shadow = GDShadowFactor(vWorld, N);
-  const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * VertexColor
+  const vec3 Linear = Mat.BaseColor.rgb * Albedo * vTint.rgb * EffectiveVertexColor
                     * (0.22 + 0.78 * NdotL * Shadow)
                     + Mat.Emissive.rgb * Mat.Emissive.a;
   oColor = vec4(pow(clamp(Linear, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), clamp(vTint.a, 0.0, 1.0));

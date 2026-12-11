@@ -105,6 +105,52 @@ std::uint32_t FSceneRendererModule::ResolveWholeMesh(std::uint32_t MeshId)
 	{
 		Desc.Tangents = std::span<const Maho::FVec4>(Geometry->Tangents);
 	}
+	else
+	{
+		// The generic `AuxSlot0` IS the tangent slot: `location = 3` is where `Tangent` has always lived, and
+		// a mesh produced by a pipeline that declares its own slot bindings carries its authored tangent
+		// there and nowhere else. Registering this path with "no tangent" would throw away the authored
+		// direction AND its handedness (`w`), i.e. shade every normal-mapped surface with the wrong basis --
+		// so the slot is promoted to the tangent stream here, exactly like `RenderKit` does on upload.
+		const Maho::FStaticMeshAuxSlot& TangentSlot = Geometry->AuxSlots[0];
+		if (TangentSlot.IsPopulated() && TangentSlot.Values.size() == Geometry->Positions.size()
+			&& TangentSlot.TransformType == Maho::EStaticMeshAuxSlotTransformType::Tangent4)
+		{
+			Desc.Tangents = std::span<const Maho::FVec4>(TangentSlot.Values);
+		}
+	}
+	// ── The generic auxiliary slots (`AuxSlot0..3`) ─────────────────────────────────────────────────
+	//
+	// `AuxSlot{i}` is bound at `location = 3 + i`, so `AuxSlots[0]` IS the historical tangent (location 3)
+	// and `AuxSlots[2]` IS the historical colour (location 5) -- which is why forwarding the whole array
+	// keeps every pre-slot shader and test working while the layer grows underneath them.
+	//
+	// A slot is forwarded only when it is POPULATED and exactly parallel to `Positions`: a truncated stream
+	// is refused here rather than registered, because the pool would otherwise index past its end.
+	//
+	// The FORWARDING IS NOT A FALLBACK: a baked semantic mask (`[Curvature, AO, UpMask, Ground]`) in
+	// `AuxSlot2` is NOT promoted into `Desc.Colors`, because `Colors` is the vertex TINT stream the shading
+	// path multiplies into `BaseLinear` -- routing a mask through it is exactly the defect the slot layer
+	// exists to end. A material declares `VertexTintSlot` for that, and its MahoStudio default is "none".
+	for (std::uint32_t Slot = 0u; Slot < Maho::KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		const Maho::FStaticMeshAuxSlot& Source = Geometry->AuxSlots[Slot];
+		if (Source.IsPopulated() && Source.Values.size() == Geometry->Positions.size())
+		{
+			Desc.AuxSlots[Slot] = std::span<const Maho::FVec4>(Source.Values);
+		}
+	}
+	// The LEGACY views stay populated from the same data, so `Desc.Tangents` / `Desc.Colors` keep meaning
+	// exactly what they meant before this wave and the promotion rule in
+	// `Maho::ResolveGpuDrivenAuxSlots` never has to invent a slot.
+	if (!Desc.AuxSlots[0].empty() && Desc.Tangents.empty())
+	{
+		Desc.Tangents = Desc.AuxSlots[0];
+	}
+	if (!Desc.AuxSlots[2].empty() && Desc.Colors.empty())
+	{
+		Desc.Colors = Desc.AuxSlots[2];
+	}
 	Desc.Indices   = std::span<const std::uint32_t>(Geometry->Indices);
 	Desc.DebugName = "SceneRenderer.WholeMesh";
 
@@ -750,6 +796,18 @@ std::uint32_t FSceneRendererModule::ResolveSurfaceMaterial(const Maho::FRenderPr
 	Key.TwoSided               = Primitive.bTwoSided;
 	// Gap #1 / 1.3: the packed engine-material instance identity travels with the surface.
 	Key.MaterialInstanceId     = Primitive.PrimaryMaterialInstanceId;
+	// ── Wave 2 / E3: the TOON RAMP LUT + the GENERIC VERTEX-SLOT bindings ───────────────────────────
+	//
+	// All five are part of the surface's IDENTITY, not decoration: the ramp LUT is a texture whose sampled
+	// colour IS the stylised ramp (two LUTs must shade differently), and the three slot bindings decide
+	// whether `COLOR_0` tints the albedo at all. Leaving them out of the key would merge a MahoStudio
+	// material that refuses the tint (`VertexTintSlot == 0xFF`) with a legacy one that wants it, and the
+	// ordered map would hand one of the two the other's record.
+	Key.RampTextureKey         = TextureCacheKey(Primitive.RampTexture);
+	Key.RampSrgb               = Primitive.bRampSrgb;
+	Key.VertexTintSlot         = Primitive.VertexTintSlot;
+	Key.TangentSlot            = Primitive.TangentSlot;
+	Key.OutlineNormalSlot      = Primitive.OutlineNormalSlot;
 
 	if (const auto Existing = SurfaceMaterialCache.find(Key); Existing != SurfaceMaterialCache.end())
 	{
@@ -787,6 +845,18 @@ std::uint32_t FSceneRendererModule::ResolveSurfaceMaterial(const Maho::FRenderPr
 	Desc.bAlbedoSrgb            = Key.AlbedoSrgb;
 	Desc.bEmissiveSrgb          = Key.EmissiveSrgb;
 	Desc.bTwoSided              = Key.TwoSided;
+	// ── Wave 2 / E3: the toon ramp LUT + the slot bindings reach the GPU material record ─────────────
+	//
+	// `Desc.VertexTintSlot` is the ONE field that ends the "every surface is dyed by its own COLOR_0
+	// semantic mask" defect: `0xFF` makes `RegisterMaterial` set `KMaterialFlagIgnoreVertexColor`, and the
+	// fragment stage then multiplies the identity instead of the interpolated vertex colour. The ramp's
+	// bindless slot travels as `AuxExtra.x`; an unauthored (`0xFF`) binding keeps the analytic
+	// `smoothstep(-0.08, 0.22, NdotL)` banding byte for byte.
+	Desc.RampTexture            = Primitive.RampTexture;
+	Desc.bRampSrgb              = Key.RampSrgb;
+	Desc.VertexTintSlot         = Key.VertexTintSlot;
+	Desc.TangentSlot            = Key.TangentSlot;
+	Desc.OutlineNormalSlot      = Key.OutlineNormalSlot;
 	// ── Gap #1 / 1.3: the REAL engine-material binding ────────────────────────────────────────────────
 	//
 	// `Key.MaterialInstanceId` is `PackMaterialInstanceId(Index, Generation)` of the `.mmatinst` the importer

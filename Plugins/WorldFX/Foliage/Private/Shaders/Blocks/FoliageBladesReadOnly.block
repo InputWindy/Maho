@@ -1,0 +1,52 @@
+# =============================================================================================
+# FoliageBladesReadOnly.block -- THE read-only view of the compact blade list (Set 0, `binding 12`):
+#                                 the blade VERTEX stage declares the buffer through THIS file.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageBladesReadOnly.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageBladesReadOnly.generated.h
+#     KFoliageBladesReadOnlyBlockBytes    the FIXED header of the block (0: the runtime-sized array starts at byte 0)
+#     KFoliageBladesReadOnlyOffset_Blades (0) / KFoliageBladesReadOnlySpan_Blades (0 -- unbounded)
+#     KFoliageBladesReadOnlyBinding / KFoliageBladesReadOnlySet   the `binding = 12` / `set = 0` the GLSL declares
+#     KFoliageBladesReadOnlyBlockGlsl     the GLSL declaration, the member carrying `layout(offset = N)`
+#
+# from ONE std430 pass, exactly like its read-write twin.
+#
+# WHY A SECOND FILE -- the Vulkan rule this file exists for
+#   `VUID-RuntimeSpirv-NonWritable-06341`: a storage block declared WITHOUT `readonly` / `writeonly` is
+#   WRITABLE, and a writable storage buffer (or storage image) is ILLEGAL in a vertex stage unless the
+#   `vertexPipelineStoresAndAtomics` feature is enabled. Maho does not enable that feature -- no vertex stage
+#   anywhere in the engine writes SSBO memory -- so a vertex stage that reads a buffer must SAY it only reads
+#   it, with the `readonly` qualifier. That qualifier is part of the DECLARATION, not a hint.
+#
+# WHY NOT JUST ADD `readonly` TO FoliageBlades.block
+#   `Foliage.Generate` is the pass that APPENDS the surviving blades into this very buffer through
+#   `atomicAdd`, so ITS declaration may not be read-only. ONE `.block` emits ONE declaration, so the same
+#   physical buffer needs one declaration per ACCESS PATTERN -- the shape `StreamingCore`
+#   (`StreamingProduceOutput` writeonly / `StreamingHashInput` readonly) and `VoxelSDF` (`SdfCulledObjects` /
+#   `SdfCulledObjectsReadOnly`) already use. `Private/FoliageShaders.h` pins the pair against itself:
+#
+#     static_assert(KFoliageBladesReadOnlySet        == KFoliageBladesSet);
+#     static_assert(KFoliageBladesReadOnlyBinding    == KFoliageBladesBinding);
+#     static_assert(KFoliageBladesReadOnlyBlockBytes == KFoliageBladesBlockBytes);
+#
+#   so only the QUALIFIER may differ: one buffer, one descriptor slot (`BindStorageBuffer(0u, ...)` both
+#   times), two views. `Foliage.Generate` keeps splicing `FoliageBlades.block`; the two blade VERTEX stages
+#   (`Foliage.BladeVertex` / `Foliage.BladeVertexGround`) splice THIS file.
+#
+# WHY THE NAMES ARE IDENTICAL TO THE READ-WRITE TWIN
+#   The block INSTANCE (`uBladeBuffer`) and its MEMBER (`uBlades`) are what the vertex body spells
+#   (`uBladeBuffer.uBlades[Base + n]`), and that body is byte-frozen -- it must not learn which declaration it
+#   was spliced with. Keeping the same instance and member names makes the two declarations interchangeable in
+#   the source, so switching a stage from one to the other changes the SPIR-V decoration and NOTHING else.
+#   Only the block NAME (`FoliageBladesReadOnly`) differs, which is what lets GLSL keep two declarations of
+#   one buffer apart.
+#
+# The array is RUNTIME-SIZED (`[]`) and `uint` for the two reasons `FoliageBlades.block` documents at length:
+# a `buffer` block may carry an unsized array only as its LAST member, and a `vec4` / record declaration would
+# carry the packed yaw/scale word through a float register, where a driver may canonicalise a signalling NaN.
+# =============================================================================================
+block FoliageBladesReadOnly as uBladeBuffer buffer readonly set 0 binding 12 cppprefix FoliageBladesReadOnly;
+
+uint Blades[] as uBlades;   # eight words per blade: world XZ / height / packed yaw-scale / tint / bend

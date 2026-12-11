@@ -435,7 +435,120 @@ struct FGPUDrivenMaterialDesc
 	/// An instance index is RECYCLED by the material service, so an index alone can address a stranger's
 	/// parameters after a destroy / create cycle. The generation is what makes the pair a real handle.
 	std::uint32_t MaterialInstanceGeneration = 0;
+
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the toon RAMP LUT (APPENDED) ───────────────
+	//
+	// A slot is PHYSICAL data (`AuxSlot0..3`, one `Float4` stream at `location = 3..6`); what it MEANS is
+	// declared HERE, by the material that reads it. That inversion is the whole point of the layer: the
+	// renderer no longer knows that `location = 5` "is a vertex colour", so a DCC pipeline that bakes
+	// `[Curvature, AO, UpMask, Ground]` into `COLOR_0` stops dyeing every surface with its curvature.
+	//
+	// Every field below is APPENDED and defaults to the PRE-SLOT behaviour, so a caller that never sets
+	// one registers a byte-identical record. `VertexTintSlot` in particular defaults to `2` -- `AuxSlot2`,
+	// i.e. the historical `Color` / `location = 5` stream that the fragment stage has always multiplied
+	// into `BaseLinear` -- which is what keeps every existing sample and unit test on exactly the pixels it
+	// had. `ProjectImporter` states its OWN default (`0xFF`, "no tint") from the native manifest, so a
+	// MahoStudio mesh never has a semantic mask multiplied into its albedo.
+
+	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `KGPUDrivenUnboundSlot` for NONE.
+	///
+	/// @see `KGPUDrivenMaterialFlagIgnoreVertexColor` -- the GPU record's derived bit, which is what the
+	///      fragment stage actually tests (a shader cannot read a `std::uint8_t` descriptor field).
+	std::uint8_t VertexTintSlot = 2u;
+
+	/// @brief The generic slot that carries this surface's TANGENT, or `KGPUDrivenUnboundSlot` to build the
+	///        tangent frame from the screen-space derivatives of the world position and `UV0`.
+	///
+	/// `0` is `AuxSlot0`, the `location = 3` stream, i.e. where `EVertexAttributeType::Tangent` has always
+	/// been bound -- so a mesh registered through the legacy `Tangents` view keeps its authored basis.
+	std::uint8_t TangentSlot = 0u;
+
+	/// @brief The generic slot that carries the baked SMOOTH OUTLINE normal, or `KGPUDrivenUnboundSlot`.
+	///
+	/// `OutlinePass` consumes it (Cigolle 2014's smoothed normal, baked by the DCC's
+	/// `op.vertex.bake_smooth_outline_normals`); the forward shading stage does not read it. Carried on the
+	/// descriptor so the material table is the ONE statement of what every slot means for this surface.
+	std::uint8_t OutlineNormalSlot = KGPUDrivenUnboundSlot;
+
+	/// @brief Optional STYLISED TOON ramp LUT, sampled through the Set 1 bindless table (`RampSlot`).
+	///
+	/// An INVALID handle (the default) keeps the exact pre-ramp arm -- `smoothstep(-0.08, 0.22, NdotL)` x
+	/// the CSM factor -- so every existing stylised material renders byte-identically. A VALID handle is
+	/// claimed exactly like the four surface maps, and the `StylizedToon` arm then samples the LUT at
+	/// `(clamp(NdotL * 0.5 + 0.5, 0.01, 0.99), 0.5)` and uses the sampled colour as its ramp, which is what
+	/// makes two materials of the SAME shading model but different ramp LUTs shade differently.
+	/// @note The texture must outlive the material registration, exactly like `Albedo`.
+	FRHITextureHandle RampTexture{};
+
+	/// @brief `true` when `RampTexture` is a HARDWARE `R8G8B8A8_SRGB` image (the usual upload).
+	///
+	/// The same DOUBLE GAMMA rule the albedo / emissive maps get: an sRGB-format image is decoded by the
+	/// sampler, so the shader must not apply `pow(2.2)` on top of it. `false` (the default) keeps the
+	/// historical decode, i.e. a `..._UNorm` ramp is decoded by the shader itself.
+	/// @see `KGPUDrivenMaterialFlagRampSrgb`
+	bool bRampSrgb = false;
 };
+
+// ── The DERIVED policy bits the GPU record carries ────────────────────────────────────────────────
+//
+// These live here, next to the descriptor fields that produce them, because the descriptor is the public
+// ABI: a producer states `VertexTintSlot`, and the bit below is the one thing the fragment stage can
+// actually test. `Private/GPUDrivenInternal.h` aliases them as `KMaterialFlagIgnoreVertexColor` /
+// `KMaterialFlagRampSrgb` so the record side keeps one name and no literal is ever written twice.
+
+/// @brief `FGPUDrivenMaterialGpu::Flags` bit 6: the fragment stage must IGNORE the vertex-colour varying.
+///
+/// Set exactly when `VertexTintSlot == KGPUDrivenUnboundSlot`. It is a POLICY bit and carries no slot, so
+/// it rides in the existing `Flags` word (`bits 0..5` are the four maps' presence and the two sRGB
+/// transfers, bit 5 the two-sided flip): no new field, no new binding, and a caller that never sets
+/// `VertexTintSlot` keeps bit 6 clear, i.e. byte-identical shading.
+inline constexpr std::uint32_t KGPUDrivenMaterialFlagIgnoreVertexColor = 64u;
+
+/// @brief `FGPUDrivenMaterialGpu::Flags` bit 7: the RAMP LUT is a HARDWARE `R8G8B8A8_SRGB` image.
+inline constexpr std::uint32_t KGPUDrivenMaterialFlagRampSrgb = 128u;
+
+/// @brief `true` when a material with this binding must NOT multiply the vertex-colour varying in.
+[[nodiscard]] constexpr bool IsGpuDrivenVertexTintUnbound(std::uint8_t VertexTintSlot) noexcept
+{
+	return VertexTintSlot == KGPUDrivenUnboundSlot;
+}
+
+/// @brief `true` when `Slot` is a real generic slot index (`0..KGPUDrivenMaxAuxSlots-1`).
+[[nodiscard]] constexpr bool IsGpuDrivenAuxSlotBound(std::uint8_t Slot) noexcept
+{
+	return Slot != KGPUDrivenUnboundSlot && static_cast<std::uint32_t>(Slot) < KGPUDrivenMaxAuxSlots;
+}
+
+// THE cross-header pin: this is the ONE translation-unit-visible place where the pool's slot count
+// (`<GPUDriven/IGPUDriven.h>`) and the vertex ABI's (`<Render/VertexFactory.h>`) meet, so it is the place
+// that proves they are the same four slots at `location = 3..6`.
+static_assert(KGPUDrivenMaxAuxSlots == KMaxAuxVertexSlots,
+	"the pool's auxiliary slot count must equal the engine's `KMaxAuxVertexSlots`: `AuxSlot{i}` is bound at "
+	"`GetAuxSlotLocation(i) == 3 + i`, so a different count would bind a location no shader declares");
+static_assert(GetAuxSlotLocation(0u) == 3u && GetAuxSlotLocation(KGPUDrivenMaxAuxSlots - 1u) == 6u,
+	"`AuxSlot0..3` must map onto `location = 3..6`: 3 is the historical tangent and 5 the historical "
+	"colour, which is what keeps every pre-slot shader working unchanged");
+
+/// @brief Packs the three slot bindings into the GPU record's `AuxExtra.y` word.
+///
+/// `[0..3]` = `TangentSlot`, `[4..7]` = `VertexTintSlot > 3 ? 4 : VertexTintSlot`,
+/// `[8..11]` = `OutlineNormalSlot > 3 ? 4 : OutlineNormalSlot`, `[12..31]` reserved `0`.
+///
+/// The 3-bit fields encode "unbound" as `4` because `0xFF` does not fit; a consumer must read
+/// `>= 4` as unbound. That is deliberate: it keeps the whole binding statement inside one `uint32`, so the
+/// record needs no second word, and the authoritative per-slot values stay on the CPU descriptor.
+[[nodiscard]] constexpr std::uint32_t PackGpuDrivenSlotBindings(std::uint8_t TangentSlot,
+	std::uint8_t VertexTintSlot, std::uint8_t OutlineNormalSlot) noexcept
+{
+	const auto Narrow = [](std::uint8_t Slot) -> std::uint32_t
+	{
+		return IsGpuDrivenAuxSlotBound(Slot) ? static_cast<std::uint32_t>(Slot)
+											: static_cast<std::uint32_t>(KGPUDrivenMaxAuxSlots);
+	};
+	return (Narrow(TangentSlot) & 0x7u)
+		| ((Narrow(VertexTintSlot) & 0x7u) << 3u)
+		| ((Narrow(OutlineNormalSlot) & 0x7u) << 6u);
+}
 
 /// @brief The material table (implemented by `GPUDriven.dll`, resolved anonymously).
 class IGPUDrivenMaterialRegistry

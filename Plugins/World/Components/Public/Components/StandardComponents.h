@@ -252,6 +252,39 @@ struct FMeshRenderComponent
 	FAssetGuid OrmAssetGuid{};
 
 	FAssetGuid EmissiveAssetGuid{};
+
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP LUT (APPENDED) ─────────────────
+	//
+	// A generic auxiliary vertex slot (`AuxSlot0..3`, one `Float4` stream bound at `location = 3..6`) is
+	// PHYSICAL data: what it MEANS is this material's declaration. Before the layer existed the fragment
+	// stage multiplied `COLOR_0` into the albedo unconditionally, so a DCC pipeline that baked
+	// `[Curvature, AO, UpMask, Ground]` into `COLOR_0` dyed every surface with its own curvature.
+	//
+	// Every field is APPENDED with the pre-slot default, so an existing `.mscene` loads unchanged (the
+	// reflection codec matches by NAME and leaves an absent field at its default) and a spawn site that
+	// never touches them renders exactly what it rendered before.
+
+	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for NONE (the default).
+	///
+	/// `0xFF` is the MahoStudio default and the important half of the field: a material that wants a vertex
+	/// tint says so, and one that does not says nothing and gets its authored albedo untouched. Pushed onto
+	/// `FGPUDrivenMaterialDesc::VertexTintSlot`, whose derived GPU bit (`Flags` bit 6) is what the fragment
+	/// stage tests.
+	std::uint8_t VertexTintSlot = 0xFFu;
+
+	/// @brief The generic slot that carries this surface's TANGENT (`0` == `AuxSlot0`), or `0xFF` to build
+	///        the tangent frame from screen-space derivatives of the world position and `UV0`.
+	std::uint8_t TangentSlot = 0u;
+
+	/// @brief The generic slot that carries the baked SMOOTH OUTLINE normal, or `0xFF` for none.
+	std::uint8_t OutlineNormalSlot = 0xFFu;
+
+	/// @brief `true` when `RampTexture` is a hardware `R8G8B8A8_SRGB` image.
+	bool bRampSrgb = false;
+
+	/// @brief Optional STYLISED TOON ramp LUT (invalid == keep the analytic `smoothstep` banding).
+	/// @note RUNTIME handle: never serialized (marked `bTransient`), exactly like `AlbedoTexture`.
+	FRHITextureHandle RampTexture{};
 };
 
 /// @brief Packs one `FMaterialInstanceHandle` into `FMeshRenderComponent::PrimaryMaterialInstanceId`.

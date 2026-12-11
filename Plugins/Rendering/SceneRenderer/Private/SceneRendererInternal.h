@@ -456,6 +456,19 @@ struct FMaterialSurfaceKey
 	/// multiply the registry.
 	std::uint32_t MaterialInstanceId = 0u;
 
+	// ── Wave 2 / E3: the TOON RAMP LUT + the GENERIC VERTEX-SLOT bindings (part of the IDENTITY) ─────
+	//
+	// The ramp LUT is a TEXTURE whose sampled colour IS the stylised ramp, and the three slot bindings
+	// decide whether `COLOR_0` tints the albedo at all -- so two surfaces that agree about every other field
+	// but differ in one of these are two DIFFERENT materials. Leaving them out of the key would let the
+	// ordered map hand the stylised roofs ONE ramp LUT (the "all the toon surfaces share one ramp" defect) or
+	// silently re-admit the multiply a MahoStudio material explicitly refused.
+	std::uint64_t RampTextureKey = 0;
+	std::uint8_t  VertexTintSlot = 0xFFu;
+	std::uint8_t  TangentSlot = 0u;
+	std::uint8_t  OutlineNormalSlot = 0xFFu;
+	bool          RampSrgb = false;
+
 	[[nodiscard]] bool operator<(const FMaterialSurfaceKey& Rhs) const noexcept
 	{
 		if (Albedo != Rhs.Albedo)
@@ -509,11 +522,13 @@ private:
 	{
 		return std::tie(ShadingModel, BlendMode, AlphaCutoff, ShadowTint.X, ShadowTint.Y, ShadowTint.Z,
 				   DirectLightScale, ShadowDirectLightScale, ToonRampHardness, UvTiling.X, UvTiling.Y,
-				   AlbedoSrgb, EmissiveSrgb, TwoSided, MaterialInstanceId)
+				   AlbedoSrgb, EmissiveSrgb, TwoSided, MaterialInstanceId, RampTextureKey, VertexTintSlot,
+				   TangentSlot, OutlineNormalSlot, RampSrgb)
 			< std::tie(Rhs.ShadingModel, Rhs.BlendMode, Rhs.AlphaCutoff, Rhs.ShadowTint.X,
 				Rhs.ShadowTint.Y, Rhs.ShadowTint.Z, Rhs.DirectLightScale, Rhs.ShadowDirectLightScale,
 				Rhs.ToonRampHardness, Rhs.UvTiling.X, Rhs.UvTiling.Y, Rhs.AlbedoSrgb, Rhs.EmissiveSrgb,
-				Rhs.TwoSided, Rhs.MaterialInstanceId);
+				Rhs.TwoSided, Rhs.MaterialInstanceId, Rhs.RampTextureKey, Rhs.VertexTintSlot,
+				Rhs.TangentSlot, Rhs.OutlineNormalSlot, Rhs.RampSrgb);
 	}
 };
 

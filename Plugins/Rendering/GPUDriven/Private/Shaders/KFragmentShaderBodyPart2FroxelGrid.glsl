@@ -161,6 +161,20 @@ void main()
 #else
   const vec3 VertexColor = vec3(1.0);
 #endif
+  // ── THE SLOT-DRIVEN VERTEX TINT (Wave 2 / E3) ─────────────────────────────────────────────────
+  //
+  // `VertexColor` is whatever the mesh's `COLOR_0` stream holds, and before this gate the shading term
+  // multiplied it into `BaseLinear` UNCONDITIONALLY. That is only correct when the slot's meaning really is
+  // "an RGB vertex tint": a DCC pipeline that bakes `[Curvature, AO, UpMask, Ground]` into `COLOR_0` -- the
+  // standard way to hand a shader its baked masks -- thereby dyed every surface with its own curvature, and
+  // a crevice read as near-black albedo while a flat up-facing wall read as pure white.
+  //
+  // What a slot MEANS is the MATERIAL's declaration (`FGPUDrivenMaterialDesc::VertexTintSlot`), and the one
+  // bit the shader can test is `KMaterialFlagIgnoreVertexColor` (bit 6), which the producer sets exactly
+  // when the material binds NO tint slot. With it set the multiply is the identity, so the surface keeps
+  // its authored albedo; with it clear the historical behaviour is preserved bit for bit, which is why every
+  // pre-slot material (its default tint slot is `AuxSlot2`) renders exactly the pixels it always did.
+  const vec3 EffectiveVertexColor = ((Mat.Flags & 64u) != 0u) ? vec3(1.0) : VertexColor;
 
 #ifdef GD_LINEAR_OUTPUT
 #ifdef GD_ENVIRONMENT

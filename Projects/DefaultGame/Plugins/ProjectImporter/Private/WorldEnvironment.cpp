@@ -356,9 +356,9 @@ void FProjectImporterModule::BuildEnvironment()
 	Environment.Decals.clear();
 	Environment.Decals.reserve(Manifest.Decals.size());
 	std::uint32_t DecalsWithoutSurface = 0;
-	// Round 4 observables: how many decals really got a sub-rect (not the whole atlas) and how many are
-	// UE `BLEND_Modulate`. Both are logged once per load, because "the atlas is still ignored" and "the
-	// puddle still uses the alpha PSO" are otherwise invisible in a frame.
+	// Round 4 observables: how many decals really got a sub-rect (not the whole atlas) and how many use
+	// the engine's multiplicative (`DstColor / Zero`) blend. Both are logged once per load, because "the
+	// atlas is still ignored" and "the puddle still uses the alpha PSO" are otherwise invisible in a frame.
 	std::uint32_t DecalsWithSubRect = 0;
 	std::uint32_t DecalsModulate    = 0;
 	for (const Maho::FProjectDecalDesc& Source : Manifest.Decals)
@@ -458,10 +458,10 @@ void FProjectImporterModule::BuildEnvironment()
 			Decal.bAlbedoSrgb   = Surface->second.bAlbedoSrgb;
 			Decal.BaseColor     = Maho::FVec4{ Surface->second.BaseColor.X, Surface->second.BaseColor.Y,
                 Surface->second.BaseColor.Z, 1.0f };
-			// `M_DecalMap_Puddles` is UE `BLEND_Modulate`: a multiplicative ABSORPTION, drawn with the
-			// `DstColor / Zero` PSO and the `GD_DECAL_MODULATE` fragment variant. Straight alpha blending
-			// it (the pre-round-4 behaviour) LERPed the frame toward the 0.7 grey, which is what turned
-			// every wet-floor puddle into a white powder patch that buried the yellow lane lines.
+			// A `Modulate` material is a multiplicative ABSORPTION, drawn with the `DstColor / Zero` PSO and the
+			// `GD_DECAL_MODULATE` fragment variant. Straight alpha blending it (the pre-round-4 behaviour)
+			// LERPed the frame toward the 0.7 grey, which is what turned every wet-floor puddle into a white
+			// powder patch that buried the yellow lane lines.
 			Decal.bModulate = Surface->second.bModulate;
 			if (Decal.bModulate)
 			{

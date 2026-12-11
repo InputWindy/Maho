@@ -47,14 +47,14 @@
 /// `MakeMarkedProgramParts` turns that marker into a part INDEX once, at COMPILE time, and the marker itself
 /// never reaches an assembled source.
 ///
-/// ## The five variants, and the two slots of ONE block
+/// ## The five variants, the two slots of ONE block, and the two views of the OTHER
 ///
 ///   | desc | stage | blocks (besides the snippet's frame block) |
 ///   |---|---|---|
-///   | `KFoliageGenerateProgramDesc`      | Compute  | blades (`binding 12`), args (`13`), generate push |
+///   | `KFoliageGenerateProgramDesc`      | Compute  | blades **read-write** (`binding 12`), args (`13`), generate push |
 ///   | `KFoliageInteractionProgramDesc`   | Compute  | args (`12`), interaction push |
-///   | `KFoliageVertexNoGroundProgramDesc`| Vertex   | blades (`binding 12`) |
-///   | `KFoliageVertexGroundProgramDesc`  | Vertex   | blades (`binding 12`) |
+///   | `KFoliageVertexNoGroundProgramDesc`| Vertex   | blades **readonly** (`binding 12`) |
+///   | `KFoliageVertexGroundProgramDesc`  | Vertex   | blades **readonly** (`binding 12`) |
 ///   | `KFoliageFragmentProgramDesc`      | Fragment | blade push constant |
 ///
 /// `FoliageArgs` is the ONE block declared by TWO kernels at TWO different Set 0 storage slots (slot 0 in
@@ -62,6 +62,17 @@
 /// `FOLIAGE_ARGS_BINDING` and each desc supplies the token `KStorageBufferBindingBase + slot` ("12" / "13")
 /// through `BlockPartWithMacro`. The number is therefore derived from the RHI's own base plus the pass's own
 /// slot index, and no shader text and no part table carries a hand-written Vulkan binding.
+///
+/// ## ... and the two VIEWS of the OTHER block (`FoliageBlades`)
+///
+/// `FoliageBlades` is the second block with two declarations, for the opposite reason: not two slots, but two
+/// ACCESS QUALIFIERS, because GLSL's qualifier is part of the declaration. `Foliage.Generate` appends the
+/// survivors into the list with `atomicAdd` (`FoliageBlades.block`, no qualifier), while the two blade VERTEX
+/// stages only read it (`FoliageBladesReadOnly.block`, `readonly`). That second file exists because of
+/// `VUID-RuntimeSpirv-NonWritable-06341`: a storage block without `readonly` / `writeonly` is WRITABLE, and a
+/// writable SSBO is illegal in a vertex stage unless `vertexPipelineStoresAndAtomics` is enabled -- which this
+/// engine deliberately does not enable, since no vertex stage writes SSBO memory. The pair is pinned below
+/// (same set, same binding, same byte count, same member offset), so only the qualifier may differ.
 #pragma once
 
 #include <Foliage/IFoliage.h>
@@ -78,8 +89,99 @@
 #include <string>
 #include <string_view>
 
+// ── The blade list's SECOND declaration: the `readonly` view the blade VERTEX stages splice ──────
+//
+// `Public/Foliage/IFoliage.h` includes the SIX generated block headers whose C++ mirrors it owns. The
+// read-only twin of the compact blade list is the SEVENTH, and it is included HERE because this header is the
+// only place that consumes it: the two blade vertex descs splice it, every other stage keeps the read-write
+// `FoliageBlades` declaration (`Foliage.Generate` appends into the list with `atomicAdd`).
+//
+// WHY THE VERTEX STAGE MUST NOT DECLARE THE READ-WRITE TEXT: a storage block without `readonly` / `writeonly`
+// is WRITABLE, and `VUID-RuntimeSpirv-NonWritable-06341` forbids a writable storage buffer in a VERTEX stage
+// unless the `vertexPipelineStoresAndAtomics` feature is enabled. This engine does not enable it (no vertex
+// stage writes SSBO memory), and it must not be enabled to make a false declaration legal, so the vertex
+// stage's declaration says what the stage does: `readonly`.
+//
+// The generated header is expanded inside `namespace FoliageDetail` (the plugin's ONE `Detail` namespace,
+// where the other six blocks' constants already live), so the pair is named alike and can be pinned against
+// itself immediately below. It carries no `#include` of its own -- the `<cstdint>` above is what makes its
+// `std::uint32_t` visible, exactly like the six in `IFoliage.h`.
+namespace Maho::FoliageDetail
+{
+#include "FoliageBladesReadOnly.generated.h"
+} // namespace Maho::FoliageDetail
+
 namespace Maho::FoliageShaders
 {
+
+// ── The read-write / read-only pair is ONE buffer, ONE slot, ONE layout ───────────────────────────
+//
+// Two `.block` files, one buffer: `Foliage.Generate` appends the survivors into it and the blade vertex stages
+// read it back. GLSL's access qualifier is part of the DECLARATION, so the split is unavoidable -- and this
+// is what makes it safe. Only the QUALIFIER may differ; every number below is pinned to be equal, so an edit
+// to one half (a moved binding, a member inserted in front of the array) fails this build instead of sending
+// the vertex stage at a descriptor the compute pass never wrote.
+static_assert(FoliageDetail::KFoliageBladesReadOnlySet == FoliageDetail::KFoliageBladesSet,
+	"the read-write and read-only declarations of the blade list must live in the SAME descriptor set: they "
+	"are one buffer, bound once per pipeline -- a different set would mean the vertex stage reads a different "
+	"descriptor set than `Foliage.Generate` writes");
+static_assert(FoliageDetail::KFoliageBladesReadOnlyBinding == FoliageDetail::KFoliageBladesBinding,
+	"the two declarations of the blade list must name the SAME binding: `IRHICommandList::BindStorageBuffer` "
+	"takes ONE slot index and both passes pass it, so a generated binding that moved would make the meadow "
+	"read the neighbour's descriptor");
+static_assert(FoliageDetail::KFoliageBladesReadOnlyBinding == KStorageBufferBindingBase,
+	"the blade list is Set 0 storage slot 0, i.e. GLSL `binding 12` (`KStorageBufferBindingBase`): "
+	"`FoliageModule` declares `StorageBufferBindingCount = 1` for the blade draw and `2` for the generate "
+	"kernel, and both bind the list into slot 0");
+static_assert(FoliageDetail::KFoliageBladesReadOnlyBlockBytes == FoliageDetail::KFoliageBladesBlockBytes,
+	"the read-only view must describe the SAME fixed header as the read-write one (0 B: the runtime-sized "
+	"array starts at byte 0). A different header would mean the vertex stage decodes blade word 0 at an "
+	"offset the generator never wrote");
+static_assert(FoliageDetail::KFoliageBladesReadOnlyOffset_Blades == FoliageDetail::KFoliageBladesOffset_Blades
+		&& FoliageDetail::KFoliageBladesReadOnlySpan_Blades == FoliageDetail::KFoliageBladesSpan_Blades,
+	"`uBlades` must start at the same byte and span the same bytes in both views: the vertex body's "
+	"`uBladeBuffer.uBlades[Base + n]` is byte-frozen and must decode exactly the words `Foliage.Generate` "
+	"appended");
+
+/// @brief Does the generated declaration of `Glsl` carry the SSBO access qualifier `Qualifier`?
+///
+/// `constexpr` on purpose: "the vertex stage's block says `readonly` and the compute kernel's does not" is a
+/// BUILD-time fact about two generated literals, so it is asserted rather than reviewed. It is the ONE
+/// difference the two `.block` files are allowed to have, and the two asserts below are what stop a
+/// copy-paste of `FoliageBlades.block` into `FoliageBladesReadOnly.block` (which would silently restore
+/// `VUID-RuntimeSpirv-NonWritable-06341` on the next frame) from compiling.
+/// @param Glsl the whole generated declaration, `layout(...) [qualifier ]buffer <Name>` included.
+/// @param Qualifier `"readonly"` / `"writeonly"` -- matched as `<Qualifier> buffer`, the emitted spelling.
+///
+/// A declared qualifier is emitted exactly ONCE, in the `layout(...)` line, so the first occurrence is the one
+/// that matters; a trailing member comment that happens to contain the word can therefore only make this
+/// function return `false`, which fails the assert below (a loud build failure) and never a silent pass.
+[[nodiscard]] constexpr bool HasBufferAccessQualifier(std::string_view Glsl,
+	std::string_view Qualifier) noexcept
+{
+	const std::size_t At = Glsl.find(Qualifier);
+	if (At == std::string_view::npos)
+	{
+		return false;
+	}
+	// The qualifier is only an access qualifier when the STORAGE qualifier follows it: `buffer readonly` is a
+	// comment, `readonly buffer` is the declaration.
+	return Glsl.substr(At + Qualifier.size()).starts_with(" buffer");
+}
+
+static_assert(HasBufferAccessQualifier(FoliageDetail::KFoliageBladesReadOnlyBlockGlsl, "readonly"),
+	"`FoliageBladesReadOnly.block` MUST emit `readonly buffer`: that qualifier (the NonWritable decoration in "
+	"SPIR-V) is the whole reason the second `.block` exists -- without it the blade vertex stage declares a "
+	"writable SSBO, which `VUID-RuntimeSpirv-NonWritable-06341` forbids at `VK_SHADER_STAGE_VERTEX_BIT` while "
+	"`vertexPipelineStoresAndAtomics` is off");
+static_assert(!HasBufferAccessQualifier(FoliageDetail::KFoliageBladesBlockGlsl, "readonly"),
+	"`FoliageBlades.block` must NOT be `readonly`: `Foliage.Generate` appends into that buffer through "
+	"`atomicAdd`, and a `readonly` declaration would make the kernel's own write a compile error (glslang) "
+	"instead of the generated declaration the pass needs");
+static_assert(std::string_view(FoliageDetail::KFoliageBladesReadOnlyBlockGlsl)
+		!= std::string_view(FoliageDetail::KFoliageBladesBlockGlsl),
+	"the two views must be DIFFERENT declarations: identical text would mean the second `.block` was copied "
+	"from the first and the access qualifier was lost");
 
 // ── The two `FoliageArgs` slots, and the tokens they resolve to ──────────────────────────────────
 //
@@ -114,14 +216,17 @@ static_assert(FoliageDetail::KFoliageArgsBindingMacro == "FOLIAGE_ARGS_BINDING",
 // ── The DIAGNOSTIC-ONLY block manifests (the `...Legacy()` oracle's input) ────────────────────────
 //
 // `Private/Shaders/Blocks/*.block` are the ONLY declaration of every parameter block this plugin splices --
-// the frame block (`FoliageFrame.block`, inside the PUBLIC snippet), the two Set 0 storage blocks
-// (`FoliageBlades.block`, `FoliageArgs.block`) and the three push constants
+// the frame block (`FoliageFrame.block`, inside the PUBLIC snippet), the four Set 0 storage declarations
+// (`FoliageBlades.block` for the generate kernel, `FoliageBladesReadOnly.block` for the two blade vertex
+// stages, `FoliageArgs.block` for the two compute kernels) and the three push constants
 // (`FoliageGeneratePush.block`, `FoliageInteractionPush.block`, `FoliageBladePush.block`).
 //
 // The four tables below are what the pre-F2 `BuildFoliageGlsl` consumed. The PRODUCTION path no longer
 // reads them: each desc spells its own `BlockDeclaration` parts (below), and the manifests survive as the
 // input of the `...Legacy()` builders so `Samples/Sandbox/Private/B4_FoliageTests.h` can reconcile the two
-// paths byte for byte. They are kept in marker order, exactly as they were.
+// paths byte for byte. They are kept in marker order, exactly as they were -- with the one substitution of this
+// batch: a VERTEX body's manifest carries the READ-ONLY view of the blade list, because the declaration is
+// part of what is being reconciled and the writable one is illegal at `VK_SHADER_STAGE_VERTEX_BIT`.
 /// @brief **DIAGNOSTIC-ONLY** -- the blocks `KFoliageGenerateStageGlsl` declares, in marker order.
 inline constexpr std::array<FoliageDetail::FFoliageKernelBlock, 3> KFoliageGenerateStageBlocks = {{
 	{ FoliageDetail::KFoliageBladesBlockGlsl, FoliageDetail::KFoliageNoArgsSlot },
@@ -136,8 +241,13 @@ inline constexpr std::array<FoliageDetail::FFoliageKernelBlock, 2> KFoliageInter
 }};
 
 /// @brief **DIAGNOSTIC-ONLY** -- the block `KFoliageVertexStageGlsl` declares, in marker order.
+///
+/// The READ-ONLY view of the blade list, because this is a VERTEX body: the declaration a vertex stage splices
+/// may not be writable (`VUID-RuntimeSpirv-NonWritable-06341`). It is the same buffer, slot and layout as
+/// `Foliage.Generate`'s read-write declaration -- pinned by the `static_assert`s at the top of this header --
+/// so the retained oracle reconciles against the very text the two vertex descs splice.
 inline constexpr std::array<FoliageDetail::FFoliageKernelBlock, 1> KFoliageVertexStageBlocks = {{
-	{ FoliageDetail::KFoliageBladesBlockGlsl, FoliageDetail::KFoliageNoArgsSlot },
+	{ FoliageDetail::KFoliageBladesReadOnlyBlockGlsl, FoliageDetail::KFoliageNoArgsSlot },
 }};
 
 /// @brief **DIAGNOSTIC-ONLY** -- the block `KFoliageFragmentStageGlsl` declares, in marker order.
@@ -303,10 +413,39 @@ static_assert(KFoliageVertexNoGroundPreamble
 	"the two preambles must be exactly the bytes the pre-desc `BuildVertexGlsl(bool)` produced: "
 	"'#version 450\\n' + ('#define FOLIAGE_GROUND_COLOR 0\\n' | '... 1\\n')");
 
-/// @brief The block every blade vertex stage declares: the compact blade list (`binding 12`).
+/// @brief The block every blade vertex stage declares: the compact blade list (`binding 12`), **read-only**.
+///
+/// The READ-ONLY file, not the read-write one, and that is a Vulkan requirement rather than a preference: a
+/// storage block whose declaration carries no `readonly` / `writeonly` is WRITABLE, and a writable SSBO in a
+/// VERTEX stage is `VUID-RuntimeSpirv-NonWritable-06341` unless `vertexPipelineStoresAndAtomics` is enabled --
+/// a feature this engine never asks for, because no vertex stage writes SSBO memory. The blade list is the
+/// vertex stage's INPUT (the generator filled it), so the declaration says `readonly` and the SPIR-V gains the
+/// `NonWritable` decoration.
+///
+/// The instance (`uBladeBuffer`) and the member (`uBlades`) are the SAME strings the read-write file declares,
+/// so the body below is untouched by the substitution: only the qualifier differs, and the two views' set /
+/// binding / byte count / member offsets are pinned equal at the top of this header.
 inline constexpr std::array<FShaderProgramPart, 1u> KFoliageVertexBodyBlocks = { {
-	BlockPart(FoliageDetail::KFoliageBladesBlockGlsl),
+	BlockPart(FoliageDetail::KFoliageBladesReadOnlyBlockGlsl),
 } };
+
+// The substitution above is the ONE fact a reader cannot see from the list itself: WHICH generated text each
+// stage's part table carries. A copy-paste that put the read-write text back into a vertex list would compile,
+// assemble and draw -- and would silently restore the VUID on the next frame. These two asserts make the split
+// a property of the tables: the blade VERTEX list carries the READ-ONLY text, and the generate kernel's list
+// keeps the READ-WRITE one. The retained vertex oracle (`KFoliageVertexStageBlocks`, below) carries the
+// read-only text as well, because it is reconciled byte for byte against `BuildVertexGlsl` and must therefore
+// splice exactly what the two vertex descs splice.
+static_assert(KFoliageVertexBodyBlocks[0u].Type == EShaderProgramPartType::BlockDeclaration
+		&& KFoliageVertexBodyBlocks[0u].Text
+			== std::string_view(FoliageDetail::KFoliageBladesReadOnlyBlockGlsl),
+	"the blade vertex stage splices the READ-ONLY declaration of the blade list: a writable SSBO at "
+	"`VK_SHADER_STAGE_VERTEX_BIT` is `VUID-RuntimeSpirv-NonWritable-06341`, and `vertexPipelineStoresAndAtomics` "
+	"stays off");
+static_assert(KFoliageGenerateBodyBlocks[0u].Text == std::string_view(FoliageDetail::KFoliageBladesBlockGlsl),
+	"`Foliage.Generate` keeps the READ-WRITE declaration: it appends the survivors into this very buffer with "
+	"`atomicAdd`, so its block may not be `readonly` -- one buffer, two views, and each pass gets the one its "
+	"stage is allowed to declare");
 
 /// @brief The parts of `Foliage.BladeVertex` without the ground seam (7).
 inline constexpr auto KFoliageVertexNoGroundProgramParts = JoinProgramParts(
@@ -346,7 +485,8 @@ static_assert(KFoliageVertexNoGroundProgramParts[0].Text != KFoliageVertexGround
 	"the two descs must differ in EXACTLY one place: the `Preamble`. A body that carried the define would "
 	"be a `#define` after the first statement, i.e. a variant that silently stopped differing");
 static_assert(KFoliageVertexBodyBlocks.size() == KFoliageVertexStageBlocks.size(),
-	"the blade vertex desc declares one block per marker of its body: the blade list at `binding 12`");
+	"the blade vertex desc declares one block per marker of its body: the READ-ONLY blade list at "
+	"`binding 12`");
 
 // ── F4b — the BLADE VERTEX variant domain: `GroundColor { Off, On }` = 2 legal variants ──────────
 //

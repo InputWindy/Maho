@@ -4,9 +4,13 @@ layout(set = 0, binding = 4) uniform sampler2D uField;
 layout(set = 0, binding = 5) uniform sampler2D uGroundColor;
 #endif
 
-// The compact blade list (`FoliageBlades`, Set 0 binding 12) is GENERATED from
-// `Private/Shaders/Blocks/FoliageBlades.block` (`maho_generate_ubo_layout`) and spliced at this marker by
-// `Maho::BuildVertexGlsl`: eight `uint` words per blade, decoded by `FoliageDecodeBlade`.
+// The compact blade list (Set 0 binding 12) is GENERATED from
+// `Private/Shaders/Blocks/FoliageBladesReadOnly.block` (`maho_generate_ubo_layout`) and spliced at this marker
+// by `Maho::BuildVertexGlsl`: eight `uint` words per blade, decoded by `FoliageDecodeBlade`. It is the
+// `readonly` decl of the very buffer `Foliage.Generate` appends into (`FoliageBlades.block`) because a VERTEX
+// stage may not declare a WRITABLE storage buffer: `VUID-RuntimeSpirv-NonWritable-06341`, with
+// `vertexPipelineStoresAndAtomics` off. Instance (`uBladeBuffer`) and member (`uBlades`) are identical in both
+// decls, so this body is the same text under either one.
 //@MAHO_UBO_BLOCK@
 
 layout(location = 0) in vec2 aBladeCorner;

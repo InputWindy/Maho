@@ -700,16 +700,28 @@ FMeshGeometry FGPUDrivenModule::BuildPoolGeometry() const noexcept
 	Append(EVertexAttributeType::UV0, UVBuffer, static_cast<std::uint32_t>(sizeof(std::uint32_t)),
 		ERHIVertexFormat::Half2);
 
-	// The optional pair, only while the lazy policy has actually created them. A pool that never saw a
-	// tangent / colour therefore reports 3 streams -- and allocated / uploaded nothing for the other two.
-	if (bTangentStreamActive)
+	// The generic auxiliary slots, only while the lazy policy has actually created them. A pool that never
+	// saw an auxiliary stream therefore reports 3 streams -- and allocated / uploaded nothing for the rest.
+	//
+	// WHICH SLOTS APPEAR HERE IS THE VERTEX INTERFACE'S DECISION, NOT THIS LOOP'S: an `FMeshGeometry`
+	// element carries an `EVertexAttributeType` whose `GetVertexAttributeLocation` IS the shader `location`,
+	// and the two auxiliary slots that exist as `Float4` attributes today are `Tangent` (`AuxSlot0`, location
+	// 3) and `Color` (`AuxSlot2`, location 5). `AuxSlot1` / `AuxSlot3` (locations 4 / 6) have no `Float4`
+	// enumerator yet -- `UV1` is a `Float2` and `BoneIndices` is a 4-byte skinning index -- so they are
+	// registered, pooled and forwarded, but not bound until that additive enumerator lands in
+	// `<Render/VertexFactory.h>`. Creating a buffer nothing binds would be dead VRAM claiming otherwise,
+	// which is why `KGPUDrivenBindableAuxSlotMask` is what `EnableAuxSlots` honours.
+	static_assert((KGPUDrivenBindableAuxSlotMask & (1u << 0u)) != 0u
+			&& (KGPUDrivenBindableAuxSlotMask & (1u << 2u)) != 0u,
+		"the two legacy streams (tangent at location 3, colour at location 5) must stay bindable");
+	if (AuxSlotActive[0])
 	{
-		Append(EVertexAttributeType::Tangent, TangentBuffer, static_cast<std::uint32_t>(sizeof(FVec4)),
+		Append(EVertexAttributeType::Tangent, AuxSlotBuffers[0], static_cast<std::uint32_t>(sizeof(FVec4)),
 			ERHIVertexFormat::Float4);
 	}
-	if (bColorStreamActive)
+	if (AuxSlotActive[2])
 	{
-		Append(EVertexAttributeType::Color, ColorBuffer, static_cast<std::uint32_t>(sizeof(FVec4)),
+		Append(EVertexAttributeType::Color, AuxSlotBuffers[2], static_cast<std::uint32_t>(sizeof(FVec4)),
 			ERHIVertexFormat::Float4);
 	}
 	return Geometry;
@@ -1332,19 +1344,18 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 		}
 		*Buffer = {};
 	}
-	// The OPTIONAL extension streams: destroyed only when they were ever created, and the flags reset so a
-	// later `Initialize` starts from the documented zero-byte lazy state instead of believing the (now
-	// destroyed) tangent buffer still exists.
-	for (FRHIBufferHandle* Buffer : { &TangentBuffer, &ColorBuffer })
+	// The AUXILIARY SLOTS: destroyed only when they were ever created, and the flags reset so a later
+	// `Initialize` starts from the documented zero-byte lazy state instead of believing the (now destroyed)
+	// slot buffer still exists.
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		if (Buffer->IsValid())
+		if (AuxSlotBuffers[Slot].IsValid())
 		{
-			InRHI.DestroyBuffer(*Buffer);
+			InRHI.DestroyBuffer(AuxSlotBuffers[Slot]);
 		}
-		*Buffer = {};
+		AuxSlotBuffers[Slot] = {};
+		AuxSlotActive[Slot]  = false;
 	}
-	bTangentStreamActive = false;
-	bColorStreamActive   = false;
 	for (FRHIBufferHandle& Buffer : SceneBuffers)
 	{
 		if (Buffer.IsValid())
@@ -1471,8 +1482,10 @@ void FGPUDrivenModule::ReleaseGpuResources(IRHI& InRHI)
 	PoolPositions.clear();
 	PoolNormals.clear();
 	PoolUV0.clear();
-	PoolTangents.clear();
-	PoolColors.clear();
+	for (std::vector<FVec4>& Mirror : PoolAuxSlots)
+	{
+		Mirror.clear();
+	}
 	PoolIndices.clear();
 	Ranges.clear();
 
@@ -1716,8 +1729,7 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	FRHIBufferHandle NewNormal{};
 	FRHIBufferHandle NewUV{};
 	FRHIBufferHandle NewIndex{};
-	FRHIBufferHandle NewTangent{};
-	FRHIBufferHandle NewColor{};
+	std::array<FRHIBufferHandle, KGPUDrivenMaxAuxSlots> NewAuxSlots{};
 
 	// ONE descriptor per stream: reusing the position descriptor for the normal stream is how the pool used
 	// to allocate 8 B per normal (the QUANTIZED normal is 4 B), i.e. exactly twice the video memory it
@@ -1754,59 +1766,81 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 		Desc.DebugName = "GPUDriven.PoolIndex";
 		NewIndex = RHI->CreateBuffer(Desc);
 	}
-	// The OPTIONAL streams keep their lazy contract across a grow: a pool that never enabled them still
+	// The AUXILIARY SLOTS keep their lazy contract across a grow: a pool that never enabled them still
 	// creates nothing here (and P1.2's exact byte count stays untouched). Once enabled, the new buffers are
 	// re-filled by the whole-pool upload the growth path performs immediately after this function.
-	if (bTangentStreamActive)
+	static constexpr const char* KSlotDebugNames[KGPUDrivenMaxAuxSlots] = {
+		"GPUDriven.PoolAuxSlot0",
+		"GPUDriven.PoolAuxSlot1",
+		"GPUDriven.PoolAuxSlot2",
+		"GPUDriven.PoolAuxSlot3",
+	};
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
+		if (!AuxSlotActive[Slot])
+		{
+			continue;
+		}
 		FRHIBufferDesc Desc{};
 		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec4);
 		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
 			| ERHIBufferUsage::Storage;
-		Desc.DebugName = "GPUDriven.PoolTangent";
-		NewTangent = RHI->CreateBuffer(Desc);
-	}
-	if (bColorStreamActive)
-	{
-		FRHIBufferDesc Desc{};
-		Desc.SizeBytes = static_cast<std::uint64_t>(NewVertexCapacity) * sizeof(FVec4);
-		Desc.Usage     = ERHIBufferUsage::Vertex | ERHIBufferUsage::TransferDst
-			| ERHIBufferUsage::Storage;
-		Desc.DebugName = "GPUDriven.PoolColor";
-		NewColor = RHI->CreateBuffer(Desc);
+		Desc.DebugName = KSlotDebugNames[Slot];
+		NewAuxSlots[Slot] = RHI->CreateBuffer(Desc);
 	}
 
+	bool bSlotBuffersReady = true;
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		if (AuxSlotActive[Slot] && !NewAuxSlots[Slot].IsValid())
+		{
+			bSlotBuffersReady = false;
+		}
+	}
 	if (!NewPosition.IsValid() || !NewNormal.IsValid() || !NewUV.IsValid() || !NewIndex.IsValid()
-		|| (bTangentStreamActive && !NewTangent.IsValid())
-		|| (bColorStreamActive && !NewColor.IsValid()))
+		|| !bSlotBuffersReady)
 	{
 		MAHO_LOG_ERROR("GPUDriven", "pool growth failed: {} vertices / {} indices", NewVertexCapacity,
 			NewIndexCapacity);
-		for (FRHIBufferHandle* Buffer :
-			{ &NewPosition, &NewNormal, &NewUV, &NewIndex, &NewTangent, &NewColor })
+		for (FRHIBufferHandle* Buffer : { &NewPosition, &NewNormal, &NewUV, &NewIndex })
 		{
 			if (Buffer->IsValid())
 			{
 				RHI->DestroyBuffer(*Buffer);
 			}
 		}
+		for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+		{
+			if (NewAuxSlots[Slot].IsValid())
+			{
+				RHI->DestroyBuffer(NewAuxSlots[Slot]);
+			}
+		}
 		return false;
 	}
 
-	for (FRHIBufferHandle* Buffer :
-		{ &PositionBuffer, &NormalBuffer, &UVBuffer, &IndexBuffer, &TangentBuffer, &ColorBuffer })
+	for (FRHIBufferHandle* Buffer : { &PositionBuffer, &NormalBuffer, &UVBuffer, &IndexBuffer })
 	{
 		if (Buffer->IsValid())
 		{
 			RHI->DestroyBuffer(*Buffer);
 		}
 	}
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		if (AuxSlotBuffers[Slot].IsValid())
+		{
+			RHI->DestroyBuffer(AuxSlotBuffers[Slot]);
+		}
+	}
 	PositionBuffer = NewPosition;
 	NormalBuffer   = NewNormal;
 	UVBuffer       = NewUV;
 	IndexBuffer    = NewIndex;
-	TangentBuffer  = NewTangent;
-	ColorBuffer    = NewColor;
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		AuxSlotBuffers[Slot] = NewAuxSlots[Slot];
+	}
 	VertexCapacity = NewVertexCapacity;
 	IndexCapacity  = NewIndexCapacity;
 
@@ -1819,15 +1853,14 @@ bool FGPUDrivenModule::EnsurePoolCapacity(std::size_t RequiredVertices, std::siz
 	PoolNormals.resize(VertexCapacity);
 	PoolUV0.resize(VertexCapacity);
 	PoolIndices.resize(IndexCapacity);
-	// A grown extension stream must be neutral (not value-initialised garbage) for every vertex that was
+	// A grown auxiliary slot must be neutral (not value-initialised garbage) for every vertex that was
 	// already resident: the growth path re-uploads the whole stream right after this function.
-	if (bTangentStreamActive)
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		PoolTangents.resize(VertexCapacity, KDefaultTangent);
-	}
-	if (bColorStreamActive)
-	{
-		PoolColors.resize(VertexCapacity, KDefaultColor);
+		if (AuxSlotActive[Slot])
+		{
+			PoolAuxSlots[Slot].resize(VertexCapacity, GetGpuDrivenAuxSlotDefault(Slot));
+		}
 	}
 	return true;
 }
@@ -1863,15 +1896,14 @@ bool FGPUDrivenModule::UploadPool()
 
 	bool bUploaded = Upload(PositionBuffer, PoolPositions) && Upload(NormalBuffer, PoolNormals)
 		&& Upload(UVBuffer, PoolUV0) && Upload(IndexBuffer, PoolIndices);
-	// Only an ENABLED extension stream is pushed: an empty `PoolTangents` (the lazy default) uploads
-	// nothing at all, so enabling them later never re-charges a pool that does not use them.
-	if (bUploaded && bTangentStreamActive)
+	// Only an ENABLED auxiliary slot is pushed: an empty `PoolAuxSlots[i]` (the lazy default) uploads
+	// nothing at all, so enabling a slot later never re-charges a pool that does not use it.
+	for (std::uint32_t Slot = 0u; bUploaded && Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		bUploaded = Upload(TangentBuffer, PoolTangents);
-	}
-	if (bUploaded && bColorStreamActive)
-	{
-		bUploaded = Upload(ColorBuffer, PoolColors);
+		if (AuxSlotActive[Slot])
+		{
+			bUploaded = Upload(AuxSlotBuffers[Slot], PoolAuxSlots[Slot]);
+		}
 	}
 	if (!bUploaded)
 	{
@@ -1931,16 +1963,15 @@ bool FGPUDrivenModule::UploadPoolWindow(std::size_t VertexOffset, std::size_t Ve
 		&& UploadWindow(UVBuffer, PoolUV0, VertexOffset, VertexCount)
 		&& UploadWindow(IndexBuffer, PoolIndices, IndexOffset, IndexCount);
 
-	// A window of an ENABLED extension stream is always written -- with the mesh's own values when it
-	// carried the stream, and with the neutral default when it did not. Skipping the second case would
-	// leave the newly allocated window holding whatever the previous mesh left there.
-	if (bUploaded && bTangentStreamActive && PoolTangents.size() >= VertexOffset + VertexCount)
+	// A window of an ENABLED auxiliary slot is always written -- with the mesh's own values when it carried
+	// the stream, and with the slot's neutral default when it did not. Skipping the second case would leave
+	// the newly allocated window holding whatever the previous mesh left there.
+	for (std::uint32_t Slot = 0u; bUploaded && Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		bUploaded = UploadWindow(TangentBuffer, PoolTangents, VertexOffset, VertexCount);
-	}
-	if (bUploaded && bColorStreamActive && PoolColors.size() >= VertexOffset + VertexCount)
-	{
-		bUploaded = UploadWindow(ColorBuffer, PoolColors, VertexOffset, VertexCount);
+		if (AuxSlotActive[Slot] && PoolAuxSlots[Slot].size() >= VertexOffset + VertexCount)
+		{
+			bUploaded = UploadWindow(AuxSlotBuffers[Slot], PoolAuxSlots[Slot], VertexOffset, VertexCount);
+		}
 	}
 	// The COMBINED stream the visibility resolve reads is kept in sync by the same window: it is the one
 	// extra 16 B copy per vertex, paid only when a view actually uses the visibility mode.
@@ -2015,17 +2046,26 @@ bool FGPUDrivenModule::AcquirePoolWindow(std::size_t VertexCount, std::size_t In
 	return true;
 }
 
-// ---- The OPTIONAL multi-stream extension (Tangent / Color), lazily materialized -----------------
+// ---- The GENERIC auxiliary slot layer (`AuxSlot0..3`), lazily materialized ----------------------
 
-bool FGPUDrivenModule::EnableExtensionStreams(bool bTangent, bool bColor)
+bool FGPUDrivenModule::EnableAuxSlots(std::uint32_t SlotMask)
 {
 	if (RHI == nullptr)
 	{
 		return false;
 	}
-	const bool bNeedTangent = bTangent && !bTangentStreamActive;
-	const bool bNeedColor   = bColor && !bColorStreamActive;
-	if (!bNeedTangent && !bNeedColor)
+	// Only the slots the vertex interface can really bind are eligible: a buffer nothing ever binds would
+	// be pure VRAM waste AND would make "this mesh carries AuxSlot{i}" mean something it does not.
+	std::uint32_t Needed = 0u;
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		if ((SlotMask & (1u << Slot)) != 0u && !AuxSlotActive[Slot])
+		{
+			Needed |= (1u << Slot);
+		}
+	}
+	Needed = GetGpuDrivenBindableAuxSlotMask(Needed);
+	if (Needed == 0u)
 	{
 		return true;
 	}
@@ -2033,14 +2073,14 @@ bool FGPUDrivenModule::EnableExtensionStreams(bool bTangent, bool bColor)
 	// vertex needs a default for) exists by now. A zero capacity here means the call came out of order.
 	if (VertexCapacity == 0)
 	{
-		MAHO_LOG_ERROR("GPUDriven", "extension stream requested before the pool had a capacity");
+		MAHO_LOG_ERROR("GPUDriven", "an auxiliary slot was requested before the pool had a capacity");
 		return false;
 	}
 
-	// Both streams are `Float4` (16 B/vertex) with a NEUTRAL default: white for the colour (the
-	// multiplicative identity of the shading term) and `{1,0,0,1}` for the tangent (a usable basis whose
-	// handedness is +1, never a degenerate 0). Back-filling every RESIDENT vertex is what makes "enable
-	// the stream" invisible to a mesh registered before it existed.
+	// Every slot is ONE `Float4` stream (16 B/vertex) with that slot's NEUTRAL default
+	// (`GetGpuDrivenAuxSlotDefault`: `{1,0,0,1}` for the tangent slot, `{1,1,1,1}` for the colour slot, zero
+	// for the two channels whose neutral value is not knowable). Back-filling every RESIDENT vertex is what
+	// makes "enable the slot" invisible to a mesh registered before it existed.
 	const auto Enable = [this](const char* DebugName, std::vector<FVec4>& Mirror, FRHIBufferHandle& Buffer,
 							bool& bActive, const FVec4& Default) -> bool
 	{
@@ -2079,16 +2119,26 @@ bool FGPUDrivenModule::EnableExtensionStreams(bool bTangent, bool bColor)
 		return true;
 	};
 
-	if (bNeedTangent
-		&& !Enable("GPUDriven.PoolTangent", PoolTangents, TangentBuffer, bTangentStreamActive,
-			KDefaultTangent))
+	// The debug names are per slot (a validation-layer message must name WHICH stream it is), and they are
+	// a compile-time table so no `std::string` is built on a registration path.
+	static constexpr const char* KSlotDebugNames[KGPUDrivenMaxAuxSlots] = {
+		"GPUDriven.PoolAuxSlot0",
+		"GPUDriven.PoolAuxSlot1",
+		"GPUDriven.PoolAuxSlot2",
+		"GPUDriven.PoolAuxSlot3",
+	};
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		return false;
-	}
-	if (bNeedColor
-		&& !Enable("GPUDriven.PoolColor", PoolColors, ColorBuffer, bColorStreamActive, KDefaultColor))
-	{
-		return false;
+		if ((Needed & (1u << Slot)) == 0u)
+		{
+			continue;
+		}
+		const std::uint32_t Index = Slot;
+		if (!Enable(KSlotDebugNames[Index], PoolAuxSlots[Index], AuxSlotBuffers[Index],
+				AuxSlotActive[Index], GetGpuDrivenAuxSlotDefault(Index)))
+		{
+			return false;
+		}
 	}
 	return true;
 }
@@ -2231,10 +2281,14 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 
 	// The CPU mirror is the pool's capacity, so a window can be written in place.
 	//
-	// The OPTIONAL streams are enabled FIRST (they resize their mirrors to the pool's capacity and
-	// back-fill every resident vertex with the neutral default), so the per-vertex writes below can
-	// address `VertexBase + Index` in all five mirrors without a second resize.
-	if (!EnableExtensionStreams(!Desc.Tangents.empty(), !Desc.Colors.empty()))
+	// The AUXILIARY SLOTS are enabled FIRST (they resize their mirrors to the pool's capacity and back-fill
+	// every resident vertex with that slot's neutral default), so the per-vertex writes below can address
+	// `VertexBase + Index` in every mirror without a second resize. `ResolveGpuDrivenAuxSlots` is the ONE
+	// place the legacy `Tangents` / `Colors` views are promoted onto `AuxSlot0` / `AuxSlot2`.
+	const std::array<std::span<const FVec4>, KGPUDrivenMaxAuxSlots> AuxStreams =
+		ResolveGpuDrivenAuxSlots(Desc);
+	const std::uint32_t AuxMask = GetGpuDrivenAuxSlotMask(Desc);
+	if (!EnableAuxSlots(AuxMask))
 	{
 		VertexAllocator.Free(VertexBase, VertexCount);
 		IndexAllocator.Free(FirstIndex, IndexCount);
@@ -2252,14 +2306,17 @@ std::uint32_t FGPUDrivenModule::RegisterMesh(const FGPUDrivenMeshDesc& Desc)
 		PoolPositions[VertexBase + Index] = QuantizePosition(Desc.Positions[Index], MeshMin, MeshExtent);
 		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(Desc.Normals[Index]);
 		PoolUV0[VertexBase + Index]       = PackUV(Desc.UV0[Index]);
-		if (bTangentStreamActive)
+		// ONE loop for the slot layer: a slot this mesh does not carry gets the slot's neutral default so
+		// the window never inherits the previous mesh's bytes.
+		for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 		{
-			PoolTangents[VertexBase + Index] = Desc.Tangents.empty() ? KDefaultTangent
-																	: Desc.Tangents[Index];
-		}
-		if (bColorStreamActive)
-		{
-			PoolColors[VertexBase + Index] = Desc.Colors.empty() ? KDefaultColor : Desc.Colors[Index];
+			if (!AuxSlotActive[Slot])
+			{
+				continue;
+			}
+			PoolAuxSlots[Slot][VertexBase + Index] = AuxStreams[Slot].empty()
+				? GetGpuDrivenAuxSlotDefault(Slot)
+				: AuxStreams[Slot][Index];
 		}
 	}
 	std::copy(Desc.Indices.begin(), Desc.Indices.end(), PoolIndices.begin() + static_cast<std::ptrdiff_t>(FirstIndex));
@@ -2527,7 +2584,7 @@ bool FGPUDrivenModule::EnqueueSkinnedPoolPack(std::uint32_t MeshId,
 	Pack.Flags  = 0u;
 	// The two OPTIONAL streams the pool carries are refreshed in the same dispatch when they exist. The
 	// buffers are the pool's own, so this reads the same state `UploadPoolWindow` writes.
-	if (bTangentStreamActive && TangentBuffer.IsValid())
+	if (AuxSlotActive[0] && AuxSlotBuffers[0].IsValid())
 	{
 		Pack.Flags |= KPackSkinnedPoolFlagTangent;
 	}
@@ -2580,13 +2637,12 @@ void FGPUDrivenModule::ClearMeshes()
 	PoolNormals.assign(VertexCapacity, FGPUDrivenQuantizedNormal{});
 	PoolUV0.assign(VertexCapacity, 0u);
 	PoolIndices.assign(IndexCapacity, 0u);
-	if (bTangentStreamActive)
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 	{
-		PoolTangents.assign(VertexCapacity, KDefaultTangent);
-	}
-	if (bColorStreamActive)
-	{
-		PoolColors.assign(VertexCapacity, KDefaultColor);
+		if (AuxSlotActive[Slot])
+		{
+			PoolAuxSlots[Slot].assign(VertexCapacity, GetGpuDrivenAuxSlotDefault(Slot));
+		}
 	}
 	// Re-seed the allocators with the capacity they already own, so the retained buffers stay usable.
 	VertexAllocator.GrowTo(VertexCapacity);
@@ -2686,7 +2742,7 @@ FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterNanoMesh(const FNanoMeshAsset
 			"RegisterNanoMesh: the Color stream is not a 4-component / vertex-count array; using the "
 			"neutral default");
 	}
-	if (!EnableExtensionStreams(bHasTangents, bHasColors))
+	if (!EnableAuxSlots((bHasTangents ? (1u << 0u) : 0u) | (bHasColors ? (1u << 2u) : 0u)))
 	{
 		VertexAllocator.Free(VertexBase, VertexCount);
 		IndexAllocator.Free(IndexBase, IndexCount);
@@ -2712,28 +2768,28 @@ FGPUDrivenNanoMeshHandle FGPUDrivenModule::RegisterNanoMesh(const FNanoMeshAsset
 		PoolNormals[VertexBase + Index]   = EncodeOctahedralNormal(
 			bHasNormals ? Asset.Normals[Index] : FallbackNormal);
 		PoolUV0[VertexBase + Index]       = PackUV(bHasUV0 ? Asset.UV0[Index] : FVec2{});
-		if (bTangentStreamActive)
+		if (AuxSlotActive[0])
 		{
 			if (bHasTangents)
 			{
 				const float* const Source = TangentStream->Data.data() + Index * 4u;
-				PoolTangents[VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
+				PoolAuxSlots[0][VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
 			}
 			else
 			{
-				PoolTangents[VertexBase + Index] = KDefaultTangent;
+				PoolAuxSlots[0][VertexBase + Index] = GetGpuDrivenAuxSlotDefault(0u);
 			}
 		}
-		if (bColorStreamActive)
+		if (AuxSlotActive[2])
 		{
 			if (bHasColors)
 			{
 				const float* const Source = ColorStream->Data.data() + Index * 4u;
-				PoolColors[VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
+				PoolAuxSlots[2][VertexBase + Index] = FVec4{ Source[0], Source[1], Source[2], Source[3] };
 			}
 			else
 			{
-				PoolColors[VertexBase + Index] = KDefaultColor;
+				PoolAuxSlots[2][VertexBase + Index] = GetGpuDrivenAuxSlotDefault(2u);
 			}
 		}
 	}
@@ -3135,6 +3191,9 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 	// 3A-3 / F3: the emissive slot starts at the sentinel, so a caller that publishes no emissive map gets a
 	// record whose APPENDED tail is byte-identical to the pre-F3 one (`Flags` bit 2 stays clear).
 	Record.EmissiveExtra = FGPUDrivenMaterialExtra{};
+	// Wave 2 / E3: the aux tail starts at its documented "no ramp / no binding" state, so a record whose
+	// producer sets none of the new fields is byte-identical to the pre-E3 one.
+	Record.AuxExtra      = FGPUDrivenMaterialAuxExtra{};
 	Record.Flags      = 0;
 
 	// 3A-2: the shading-model / blend-mode surface. Both ordinals are CLAMPED to the ABI's closed set,
@@ -3185,6 +3244,10 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 		// registers ~270 distinct surfaces, so four per material is ~1100 -- inside the table with room to
 		// spare. A refused claim keeps the invalid sentinel and the material degrades to its factor.
 		Slots.Emissive = Claim(Desc.EmissiveTexture, "emissive");
+		// Wave 2 / E3: the FIFTH map -- the stylised toon RAMP LUT. It rides the same table for the same
+		// reason (a ramp is a texture the look-dev pipeline baked, not a shader constant), and an unclaimed
+		// slot keeps `KInvalidBindlessIndex`, which is exactly the shader's "no ramp" arm.
+		Slots.Ramp     = Claim(Desc.RampTexture, "toon-ramp");
 	}
 	Record.AlbedoSlot = Slots.Albedo;
 	Record.NormalSlot = Slots.Normal;
@@ -3242,16 +3305,40 @@ std::uint32_t FGPUDrivenModule::RegisterMaterial(const FGPUDrivenMaterialDesc& D
 	{
 		Record.Flags |= KMaterialFlagTwoSided;
 	}
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP ────────────────────────────────
+	//
+	// Bit 6 is the whole "stop dyeing every surface with COLOR_0" fix: it is set exactly when the material
+	// binds NO slot as its vertex tint, and the fragment stage then reads `vec3(1.0)` instead of the
+	// interpolated vertex colour. It is taken from the DESCRIPTOR's intent (a binding is a statement about
+	// slots, not a texture that can fail to upload), so an unbound tint is honoured even on a device with no
+	// bindless table -- which is right: the multiply happens on the vertex varying, not in the table.
+	if (IsGpuDrivenVertexTintUnbound(Desc.VertexTintSlot))
+	{
+		Record.Flags |= KMaterialFlagIgnoreVertexColor;
+	}
+	// The ramp slot + its sRGB transfer. `RampSlot` keeps the invalid sentinel when the claim failed (or no
+	// texture was authored), which is exactly the shader's "keep the analytic `smoothstep` banding" arm; the
+	// sRGB bit is therefore also gated on a LIVE slot, the same rule the albedo / emissive maps use.
+	Record.AuxExtra.RampSlot = Slots.Ramp;
+	if (Desc.bRampSrgb && Slots.Ramp != KInvalidBindlessIndex)
+	{
+		Record.Flags |= KMaterialFlagRampSrgb;
+	}
+	// The three slot bindings travel as ONE packed word so a consumer that only holds the GPU record can
+	// still tell which slot carries the tangent / the tint / the outline normal (see
+	// `PackGpuDrivenSlotBindings`). `>= 4` in a 3-bit field means "unbound".
+	Record.AuxExtra.SlotBindingsPacked = PackGpuDrivenSlotBindings(Desc.TangentSlot,
+		Desc.VertexTintSlot, Desc.OutlineNormalSlot);
 
 	// A recycled slot must NOT inherit the previous material's bindless ownership: release every slot it still
-	// holds first, or the table leaks four slots per register/unregister cycle.
+	// holds first, or the table leaks five slots per register/unregister cycle.
 	const FMaterialBindlessSlots ReleasedSlots = (Slot < MaterialBindlessSlots.size())
 		? MaterialBindlessSlots[Slot]
 		: FMaterialBindlessSlots{};
 	if (RHI != nullptr)
 	{
-		const std::uint32_t Owned[4] = { ReleasedSlots.Albedo, ReleasedSlots.Normal, ReleasedSlots.Orm,
-			ReleasedSlots.Emissive };
+		const std::uint32_t Owned[5] = { ReleasedSlots.Albedo, ReleasedSlots.Normal, ReleasedSlots.Orm,
+			ReleasedSlots.Emissive, ReleasedSlots.Ramp };
 		for (const std::uint32_t OwnedSlot : Owned)
 		{
 			if (OwnedSlot != KInvalidBindlessIndex)
@@ -3326,7 +3413,7 @@ void FGPUDrivenModule::UnregisterMaterial(std::uint32_t MaterialId)
 	if (MaterialId < MaterialBindlessSlots.size())
 	{
 		const FMaterialBindlessSlots Owned = MaterialBindlessSlots[MaterialId];
-		const std::uint32_t Slots[4] = { Owned.Albedo, Owned.Normal, Owned.Orm, Owned.Emissive };
+		const std::uint32_t Slots[5] = { Owned.Albedo, Owned.Normal, Owned.Orm, Owned.Emissive, Owned.Ramp };
 		for (const std::uint32_t OwnedSlot : Slots)
 		{
 			if (OwnedSlot != KInvalidBindlessIndex && RHI != nullptr)
@@ -3342,6 +3429,7 @@ void FGPUDrivenModule::UnregisterMaterial(std::uint32_t MaterialId)
 		MaterialRecords[MaterialId].NormalSlot = KInvalidBindlessIndex;
 		MaterialRecords[MaterialId].OrmSlot    = KInvalidBindlessIndex;
 		MaterialRecords[MaterialId].EmissiveExtra = FGPUDrivenMaterialExtra{};
+		MaterialRecords[MaterialId].AuxExtra      = FGPUDrivenMaterialAuxExtra{};
 		MaterialRecords[MaterialId].Flags      = 0;
 		(void)UploadMaterials();
 	}
@@ -6311,7 +6399,7 @@ FTaskHandle FGPUDrivenModule::AddPackSkinnedPoolPass(IRDGBuilder& RDG)
 	// Which OPTIONAL pool streams exist RIGHT NOW. A pack whose flag names a stream that disappeared (the
 	// pool never had a tangent, or the visibility stream was never created) has that bit cleared rather
 	// than a wrong buffer bound, so the kernel's `if` and the descriptor agree by construction.
-	const bool bTangentStream = bTangentStreamActive && TangentBuffer.IsValid();
+	const bool bTangentStream = AuxSlotActive[0] && AuxSlotBuffers[0].IsValid();
 	const bool bVisStream     = VisVertexBuffer.IsValid() && VisVertexCapacity > 0u && !PoolUV0.empty();
 
 	const auto MakePoolBufferDesc = [](std::uint64_t SizeBytes, std::string_view Name)
@@ -6341,9 +6429,9 @@ FTaskHandle FGPUDrivenModule::AddPackSkinnedPoolPass(IRDGBuilder& RDG)
 			"GPUDriven.PoolUV0"),
 		ERHIBufferState::ShaderRead);
 	const FRDGBufferHandle TangentsGraph = bTangentStream
-		? RDG.ImportExternalBuffer("GPUDriven.PoolTangents", TangentBuffer,
+		? RDG.ImportExternalBuffer("GPUDriven.PoolAuxSlot0", AuxSlotBuffers[0],
 			MakePoolBufferDesc(static_cast<std::uint64_t>(VertexCapacity) * sizeof(FVec4),
-				"GPUDriven.PoolTangents"),
+				"GPUDriven.PoolAuxSlot0"),
 			ERHIBufferState::ShaderRead)
 		: FRDGBufferHandle{};
 	const FRDGBufferHandle VisGraph = bVisStream
@@ -6816,7 +6904,8 @@ void FGPUDrivenModule::ReleasePipelineResources()
 	{
 		for (const FMaterialBindlessSlots& Owned : MaterialBindlessSlots)
 		{
-			const std::uint32_t Slots[4] = { Owned.Albedo, Owned.Normal, Owned.Orm, Owned.Emissive };
+			const std::uint32_t Slots[5] = { Owned.Albedo, Owned.Normal, Owned.Orm, Owned.Emissive,
+				Owned.Ramp };
 			for (const std::uint32_t OwnedSlot : Slots)
 			{
 				if (OwnedSlot != KInvalidBindlessIndex)
@@ -8766,6 +8855,11 @@ void FGPUDrivenModule::SetupPassesForFrame(IRDGBuilder& RDG, const FFrameAdvance
 					Target.BlendMode           = Source.BlendMode;
 					Target.ShadowTintAndDirect = Source.ShadowTintAndDirect;
 					Target.SurfaceExtra        = Source.SurfaceExtra;
+					// Wave 2 / E3: the aux tail (the toon ramp LUT's bindless slot + the packed generic-slot
+					// bindings). Without it a `StylizedToon` surface would band analytically on the
+					// visibility-buffer track while the forward track sampled its ramp -- two tracks, two
+					// pictures, which is exactly the class of defect this copy exists to prevent.
+					Target.AuxExtra            = Source.AuxExtra;
 				}
 
 				Draw1Task = AddVisResolvePass(RDG, VisGraph, Color, Scene, Wave3.Dependency, ResolveView,
@@ -9931,13 +10025,12 @@ bool FGPUDrivenModule::StreamPageIn(FStreamingAsset& Asset, FStreamingPage& Page
 		PoolPositions[VertexBase + Local] = QuantizePosition(Position, Asset.MeshMin, Asset.MeshExtent);
 		PoolNormals[VertexBase + Local]   = EncodeOctahedralNormal(Normal);
 		PoolUV0[VertexBase + Local]       = PackUV(Uv);
-		if (bTangentStreamActive && VertexBase + Local < PoolTangents.size())
+		for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
 		{
-			PoolTangents[VertexBase + Local] = KDefaultTangent;
-		}
-		if (bColorStreamActive && VertexBase + Local < PoolColors.size())
-		{
-			PoolColors[VertexBase + Local] = KDefaultColor;
+			if (AuxSlotActive[Slot] && VertexBase + Local < PoolAuxSlots[Slot].size())
+			{
+				PoolAuxSlots[Slot][VertexBase + Local] = GetGpuDrivenAuxSlotDefault(Slot);
+			}
 		}
 	}
 

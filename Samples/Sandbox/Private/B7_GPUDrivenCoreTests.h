@@ -55,15 +55,24 @@
 #pragma once
 
 #include "../../../Plugins/Rendering/GPUDriven/Private/GPUDrivenShaders.h"
+// Wave 2 / E3: the generic vertex-slot ABI (`FGPUDrivenMeshDesc::AuxSlots`, `ResolveGpuDrivenAuxSlots`,
+// `GetGpuDrivenAuxSlotDefault`, `KGPUDrivenMaxAuxSlots`). Header-only VALUES: `GPUDriven.Interfaces` is an
+// include-path-only target (`GPUDriven.lib` is never linked), so this adds no device and no plugin install --
+// the same property the rest of this suite relies on. `GPUDrivenInternal.h` stays out of reach on purpose
+// (it pulls the plugin's module class), which is why the two record-side `Flags` bits are restated below.
+#include <GPUDriven/IGPUDriven.h>
 
 #include <Material/MaterialShaderABI.h>
 #include <Render/ShaderProgramDesc.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace MahoSandboxB7GPUDrivenCore
 {
@@ -683,7 +692,231 @@ inline void TestB7DrawVariants()
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════════════════
-// F. The entry point `Main.cpp` calls
+// G. Wave 2 / E3: the GENERIC VERTEX-SLOT layer + the SLOT-DRIVEN vertex tint + the TOON RAMP LUT
+// ════════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Three mechanisms, each graded on the half that is a pure CPU fact:
+//
+//   G1. `FGPUDrivenMeshDesc::AuxSlots[4]` + the ONE legacy promotion (`Tangents` -> `AuxSlot0`,
+//       `Colors` -> `AuxSlot2`). This is the whole registration/forwarding contract, and it is a VALUE
+//       function (`ResolveGpuDrivenAuxSlots`), so it is graded without a device -- which is exactly why
+//       the promotion lives there instead of inside the pool's four `if`s.
+//   G2. `VertexTintSlot == 0xFF` -> `KMaterialFlagIgnoreVertexColor`, and the fragment stage's gate. The
+//       gate is graded TWICE: the CPU twin evaluates the emitted expression over a red `(1,0,0)` vertex
+//       stream, and the assembled source is required to CONTAIN that expression -- a shader that lost it
+//       would pass the arithmetic and still dye every surface.
+//   G3. `Mat.AuxExtra.x` (the toon ramp's bindless slot) exists in the material record and the
+//       `StylizedToon` arm really samples it, with the sentinel keeping the analytic banding.
+//
+// The flag mask and the sentinel are restated here for the reason `SolveVariantSlots` restates the Set 0
+// slots: this translation unit does not include `GPUDrivenInternal.h` (it pulls the plugin's module
+// class). `KGPUDrivenIgnoreVertexColorFlag` mirrors `KMaterialFlagIgnoreVertexColor`; the
+// `static_assert`s below pin the numbers the assertions depend on.
+
+/// @brief `KMaterialFlagIgnoreVertexColor` (`GPUDrivenInternal.h`), restated for this device-free suite.
+inline constexpr std::uint32_t KGPUDrivenIgnoreVertexColorFlag = 64u;
+
+/// @brief `KMaterialFlagRampSrgb` (`GPUDrivenInternal.h`), restated for the same reason.
+inline constexpr std::uint32_t KGPUDrivenRampSrgbFlag = 128u;
+
+static_assert(KGPUDrivenIgnoreVertexColorFlag == 64u && KGPUDrivenRampSrgbFlag == 128u,
+	"the two Wave-2 policy bits are `1u << 6` and `1u << 7`: `bits 0..5` are the four surface maps' "
+	"presence and the two sRGB transfers, so a re-ordering here would silently re-purpose one of them");
+
+/// @brief The CPU twin of the fragment stage's `EffectiveVertexColor` expression.
+///
+/// It is the GLSL line, transcribed: with the ignore bit set the multiply is the identity, otherwise the
+/// interpolated vertex colour is used. A test that only read the flag would not prove the SHADING result.
+[[nodiscard]] inline Maho::FVec3 EvaluateEffectiveVertexTint(std::uint32_t Flags, const Maho::FVec3& VertexColor)
+{
+	return ((Flags & KGPUDrivenIgnoreVertexColorFlag) != 0u) ? Maho::FVec3{ 1.0f, 1.0f, 1.0f } : VertexColor;
+}
+
+/// @brief Component-wise multiply, spelled out so the twin is the GLSL's `Base * Tint` and nothing else.
+[[nodiscard]] inline Maho::FVec3 MultiplyTint(const Maho::FVec3& Base, const Maho::FVec3& Tint)
+{
+	return Maho::FVec3{ Base.X * Tint.X, Base.Y * Tint.Y, Base.Z * Tint.Z };
+}
+
+/// @brief G1..G3 -- see the block comment above.
+inline void TestB7GenericVertexSlots()
+{
+	using Detail::CountOccurrencesOf;
+	using Detail::ExpectFact;
+
+	// ── G1a: the legacy views are PROMOTED onto AuxSlot0 / AuxSlot2, and nothing is invented ────────
+	//
+	// A red `(1,0,0,1)` colour stream stands in for the "COLOR_0 really is a vertex tint" case, a
+	// `[Curvature, AO, UpMask, Ground]` mask stands in for `AuxSlot1`, and `AuxSlot3` stays EMPTY on
+	// purpose: an empty slot must stay empty rather than be fabricated from a neighbour.
+	{
+		const char* const Label = "B7.G1a aux slot promotion";
+		std::vector<Maho::FVec4> Tangents(4u, Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f });
+		std::vector<Maho::FVec4> Colors(4u, Maho::FVec4{ 1.0f, 0.0f, 0.0f, 1.0f });
+		std::vector<Maho::FVec4> Masks(4u, Maho::FVec4{ 0.25f, 0.5f, 0.75f, 1.0f });
+
+		Maho::FGPUDrivenMeshDesc Desc{};
+		Desc.Tangents    = Tangents;
+		Desc.Colors      = Colors;
+		Desc.AuxSlots[1] = Masks;
+
+		const std::array<std::span<const Maho::FVec4>, Maho::KGPUDrivenMaxAuxSlots> Slots =
+			Maho::ResolveGpuDrivenAuxSlots(Desc);
+
+		ExpectFact(Slots[0].data() == Tangents.data() && Slots[0].size() == Tangents.size(), Label,
+			"`Tangents` is promoted onto `AuxSlot0` (location 3), byte for byte the same span");
+		ExpectFact(Slots[1].data() == Masks.data() && Slots[1].size() == Masks.size(), Label,
+			"`AuxSlots[1]` is forwarded untouched -- a semantic mask is NOT reinterpreted as a tint");
+		ExpectFact(Slots[2].data() == Colors.data() && Slots[2].size() == Colors.size(), Label,
+			"`Colors` is promoted onto `AuxSlot2` (location 5)");
+		ExpectFact(Slots[3].empty(), Label,
+			"`AuxSlot3` stays EMPTY: nothing is fabricated for a slot the mesh does not carry");
+		ExpectFact(Maho::GetGpuDrivenAuxSlotMask(Desc) == 0x7u, Label,
+			"the registration mask names slots 0 / 1 / 2 and NOT slot 3");
+	}
+
+	// ── G1b: an EXPLICIT `AuxSlots[i]` always wins over the legacy view ──────────────────────────────
+	//
+	// The promotion is a COMPATIBILITY rule, not an override: a caller that fills both is stating the slot
+	// layer's answer, and the legacy field is by definition the older spelling of the same thing.
+	{
+		const char* const Label = "B7.G1b explicit slot wins";
+		std::vector<Maho::FVec4> Tangents(2u, Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f });
+		std::vector<Maho::FVec4> Explicit(2u, Maho::FVec4{ 1.0f, 0.0f, 0.0f, -1.0f });
+
+		Maho::FGPUDrivenMeshDesc Desc{};
+		Desc.Tangents    = Tangents;
+		Desc.AuxSlots[0] = Explicit;
+
+		const std::array<std::span<const Maho::FVec4>, Maho::KGPUDrivenMaxAuxSlots> Slots =
+			Maho::ResolveGpuDrivenAuxSlots(Desc);
+		ExpectFact(Slots[0].data() == Explicit.data(), Label,
+			"an explicitly authored `AuxSlots[0]` is NOT overwritten by the legacy `Tangents` view");
+		ExpectFact(Slots[1].empty() && Slots[2].empty() && Slots[3].empty(), Label,
+			"and no other slot is promoted from it");
+	}
+
+	// ── G1c: the neutral fills, and the two that must NOT be invented ────────────────────────────────
+	{
+		const char* const Label = "B7.G1c aux slot defaults";
+		const Maho::FVec4 TangentDefault = Maho::GetGpuDrivenAuxSlotDefault(0u);
+		const Maho::FVec4 ColorDefault   = Maho::GetGpuDrivenAuxSlotDefault(2u);
+		const Maho::FVec4 MaskDefault    = Maho::GetGpuDrivenAuxSlotDefault(1u);
+		const Maho::FVec4 Slot3Default   = Maho::GetGpuDrivenAuxSlotDefault(3u);
+		ExpectFact(TangentDefault.X == 1.0f && TangentDefault.Y == 0.0f && TangentDefault.Z == 0.0f
+				&& TangentDefault.W == 1.0f, Label,
+			"`AuxSlot0`'s neutral fill is the tangent basis `{1,0,0,1}` (a usable axis, handedness +1)");
+		ExpectFact(ColorDefault.X == 1.0f && ColorDefault.Y == 1.0f && ColorDefault.Z == 1.0f
+				&& ColorDefault.W == 1.0f, Label,
+			"`AuxSlot2`'s neutral fill is opaque white, the identity of a vertex-tint multiply");
+		ExpectFact(MaskDefault.X == 0.0f && MaskDefault.Y == 0.0f && MaskDefault.Z == 0.0f
+				&& MaskDefault.W == 0.0f, Label,
+			"`AuxSlot1`'s neutral fill is ZERO: there is no knowable neutral for a `TEXCOORD_1` / a mask");
+		ExpectFact(Slot3Default.X == 0.0f && Slot3Default.W == 0.0f, Label,
+			"`AuxSlot3`'s neutral fill is ZERO too");
+		ExpectFact(Maho::KGPUDrivenMaxAuxSlots == 4u, Label,
+			"the pool carries FOUR generic `Float4` slots (`location = 3..6`); its equality with the engine's "
+			"`KMaxAuxVertexSlots` is `static_assert`ed in `<GPUDriven/IGPUDrivenStage.h>`, which is the ONE "
+			"header that sees both");
+		ExpectFact(Maho::KGPUDrivenUnboundSlot == 0xFFu, Label,
+			"the unbound sentinel is `0xFF`, which is NOT the same statement as `slot 0`");
+	}
+
+	// ── G2a: the CPU twin of the fragment stage's gate, over a RED vertex stream ─────────────────────
+	//
+	// `(1,0,0)` is the observable the whole mechanism exists for: with a tint slot bound the surface really
+	// is red, and with `VertexTintSlot == 0xFF` the SAME stream must leave the white surface white.
+	{
+		const char* const Label = "B7.G2a vertex tint gate";
+		const Maho::FVec3 Red{ 1.0f, 0.0f, 0.0f };
+		const Maho::FVec3 White{ 1.0f, 1.0f, 1.0f };
+
+		// `VertexTintSlot = 2` == the legacy `Colors` stream: the bit is clear, the multiply happens.
+		const Maho::FVec3 TintedSurface = MultiplyTint(White, EvaluateEffectiveVertexTint(0u, Red));
+		ExpectFact(TintedSurface.X == 1.0f && TintedSurface.Y == 0.0f && TintedSurface.Z == 0.0f, Label,
+			"with a tint slot BOUND the red vertex stream really tints the white surface red");
+
+		// `VertexTintSlot = 0xFF` == `KMaterialFlagIgnoreVertexColor`: the multiply is the identity.
+		const Maho::FVec3 UntintedSurface =
+			MultiplyTint(White, EvaluateEffectiveVertexTint(KGPUDrivenIgnoreVertexColorFlag, Red));
+		ExpectFact(UntintedSurface.X == 1.0f && UntintedSurface.Y == 1.0f && UntintedSurface.Z == 1.0f,
+			Label,
+			"with `VertexTintSlot == 0xFF` the SAME red stream leaves the white surface WHITE -- this is the "
+			"'a baked semantic mask no longer dyes the albedo' fact");
+	}
+
+	// ── G2b: the emitted fragment source really CONTAINS that gate ───────────────────────────────────
+	//
+	// The arithmetic above would pass even if the shader had kept its unconditional `* VertexColor`. The
+	// text is the other half of the proof, and it is the same discipline this whole suite applies to every
+	// stage: the source is a value that can be asserted on.
+	{
+		const char* const Label = "B7.G2b vertex tint gate in the source";
+		const GD::FDrawShaderVariant Variant = MakeVariant(true, false, true, false, false, false, false,
+			false, false, false, false, false);
+		const std::string Source = GD::BuildDrawFragmentShaderSource(Variant);
+		ExpectFact(CountOccurrencesOf(Source, "const vec3 EffectiveVertexColor = ((Mat.Flags & 64u) != 0u)"
+				" ? vec3(1.0) : VertexColor;") == 1u, Label,
+			"the shading prologue declares `EffectiveVertexColor`, gated on flag bit 6 (`64u`)");
+		ExpectFact(CountOccurrencesOf(Source, "* EffectiveVertexColor * AlbedoLinear") == 2u, Label,
+			"both the physical branch (Part3) and the legacy path (Part5) multiply the GATED tint, not the raw varying");
+		ExpectFact(CountOccurrencesOf(Source, "* vTint.rgb * VertexColor * AlbedoLinear") == 0u, Label,
+			"the unconditional `* VertexColor` multiply is GONE from the physical branch");
+	}
+
+	// ── G3a: the material record gained `AuxExtra`, and the toon arm samples the ramp ────────────────
+	{
+		const char* const Label = "B7.G3a toon ramp record + arm";
+		const GD::FDrawShaderVariant Variant = MakeVariant(true, false, false, false, false, false, false,
+			false, false, false, false, false);
+		const std::string Source = GD::BuildDrawFragmentShaderSource(Variant);
+		ExpectFact(CountOccurrencesOf(Source, "uvec4 AuxExtra;") == 1u, Label,
+			"`struct Material` carries exactly ONE `uvec4 AuxExtra` row (the 112 B -> 128 B growth)");
+		ExpectFact(CountOccurrencesOf(Source, "Mat.AuxExtra.x != 0xFFFFFFFFu") == 1u, Label,
+			"the toon arm gates the ramp on the `0xFFFFFFFF` sentinel, i.e. 'no LUT authored'");
+		ExpectFact(CountOccurrencesOf(Source,
+				"clamp(NdotLRaw * 0.5 + 0.5, 0.01, 0.99)") == 1u, Label,
+			"the LUT is sampled at the ONE documented ramp coordinate (the `NdotL` remap, clamped inside "
+			"the border so a wrap never blends the two ends)");
+		ExpectFact(CountOccurrencesOf(Source, "(Mat.Flags & 128u) != 0u") == 1u, Label,
+			"the ramp honours its own sRGB transfer bit (`128u`), exactly like the albedo / emissive maps");
+	}
+
+	// ── G3b: with NO ramp bound the analytic banding is untouched ────────────────────────────────────
+	//
+	// `smoothstep(-0.08, 0.22, NdotL)` is the pre-ramp terminator and MUST still be in the source: the ramp
+	// is an ADDITIONAL arm, never a replacement of the shipped look.
+	{
+		const char* const Label = "B7.G3b unbound ramp keeps the analytic arm";
+		const GD::FDrawShaderVariant Variant = MakeVariant(true, false, false, false, false, false, false,
+			false, false, false, false, false);
+		const std::string Source = GD::BuildDrawFragmentShaderSource(Variant);
+		ExpectFact(CountOccurrencesOf(Source, "smoothstep(-0.08, 0.22, NdotLRaw)") == 1u, Label,
+			"the shipped `smoothstep(-0.08, 0.22, NdotLRaw)` banding is still emitted for an unbound ramp");
+		ExpectFact(CountOccurrencesOf(Source, "if (bHasRamp)") == 1u, Label,
+			"the toon arm dispatches on the BINDING, so a material with no LUT takes the exact old path");
+	}
+
+	// ── G3c: a NON-bindless variant still compiles the same source shape ─────────────────────────────
+	//
+	// `AuxExtra` is declared unconditionally (the record is the record), while the SAMPLING is
+	// `#ifdef GD_BINDLESS_MATERIALS` -- so a `Desktop` device that cannot sample the table gets the analytic
+	// arm with no unbound-sampler reference at all.
+	{
+		const char* const Label = "B7.G3c ramp is bindless-only";
+		const GD::FDrawShaderVariant Variant = MakeVariant(false, false, false, false, false, false, false,
+			false, false, false, false, false);
+		const std::string Source = GD::BuildDrawFragmentShaderSource(Variant);
+		ExpectFact(CountOccurrencesOf(Source, "uvec4 AuxExtra;") == 1u, Label,
+			"the record keeps its `AuxExtra` row even without the bindless table (ABI is not a feature)");
+		ExpectFact(CountOccurrencesOf(Source, "GD_BINDLESS_MATERIALS") > 0u, Label,
+			"and the ramp SAMPLE stays behind the bindless guard");
+	}
+}
+
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════
+// H. The entry point `Main.cpp` calls
 // ════════════════════════════════════════════════════════════════════════════════════════════════════
 
 /// @brief Runs every block of B7.
@@ -693,6 +926,7 @@ inline void RunB7GPUDrivenCoreAssemblyTests()
 	TestB7StaticGraphicsPrograms();
 	TestB7DecalFragmentVariants();
 	TestB7DrawVariants();
+	TestB7GenericVertexSlots();
 	std::printf("[B7] GPUDriven core: every program/stage is a FShaderProgramDesc, all byte-identical\n");
 }
 

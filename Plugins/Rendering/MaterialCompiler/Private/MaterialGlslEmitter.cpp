@@ -719,6 +719,42 @@ void EmitPixelParamBuilder(std::string& Out, const FEmitContext& Context)
 	(void)Context;
 }
 
+// ── The octahedral smooth-normal decode (Cigolle 2014, the exact inverse of Studio's encoder) ────
+
+/// @brief Emits `MahoDecodeOctahedralSmoothNormal`, the exact inverse of MahoStudio's encoder.
+///
+/// Cigolle, Donow, Evangelakos, Mara, McGuire, Meyer, "A Survey of Efficient Representations for
+/// Independent Unit Vectors" (JCGT 2014), §3.3 -- the `[0, 1]` packed octahedral map. The counterpart
+/// that produced the bytes is `MahoStudio/src/executors/deterministic/dcc/stylized_ramp.mjs`
+/// (`encodeOctahedralNormal`, and the verification-only `decodeOctahedralNormal` right below it), and
+/// the three properties that make this a BIT-FOR-BIT round trip are:
+///   1. the encoder stores `projected * 0.5 + 0.5`, so `[0, 1]` maps back to `[-1, 1]` here (a `[0, 2]`
+///      or `[-2, 1]` reading would double-scale every outline direction);
+///   2. the lower hemisphere folds with the SAME `z < 0` branch, and BOTH folded components are computed
+///      from the PRE-fold values (`1 - |py|` feeds x while `1 - |px|` feeds y -- swapping them mirrors
+///      the seam);
+///   3. the decoded vector is re-normalized: an octahedral decode is not exactly unit length.
+void EmitOctahedralSmoothNormalDecode(std::string& Out)
+{
+	Comment(Out, "The DCC baked this outline normal as an octahedral pair in [0,1] (Cigolle 2014).");
+	Comment(Out, "Exact inverse of MahoStudio's `encodeOctahedralNormal` -- same range, same fold.");
+	Line(Out, "vec3 MahoDecodeOctahedralSmoothNormal(vec2 Encoded)");
+	Line(Out, "{");
+	Line(Out, "    vec2 Projected = clamp(Encoded, vec2(0.0), vec2(1.0)) * 2.0 - 1.0;");
+	Line(Out, "    float Z = 1.0 - abs(Projected.x) - abs(Projected.y);");
+	Line(Out, "    if (Z < 0.0)");
+	Line(Out, "    {");
+	Line(Out, "        vec2 Sign = vec2(Projected.x >= 0.0 ? 1.0 : -1.0, Projected.y >= 0.0 ? 1.0 : -1.0);");
+	Line(Out, "        // Both folded components come from the PRE-fold values: the assignment is a copy of a");
+	Line(Out, "        // fully evaluated temporary, never a read-after-write of `Projected`.");
+	Line(Out, "        vec2 Folded = vec2((1.0 - abs(Projected.y)) * Sign.x, (1.0 - abs(Projected.x)) * Sign.y);");
+	Line(Out, "        Projected = Folded;");
+	Line(Out, "    }");
+	Line(Out, "    return normalize(vec3(Projected, Z));");
+	Line(Out, "}");
+	Out.push_back('\n');
+}
+
 // ── The vertex stage ─────────────────────────────────────────────────────────────────────────────
 
 void EmitVertexStage(std::string& Out, const FEmitContext& Context, bool bBindless)
@@ -726,12 +762,43 @@ void EmitVertexStage(std::string& Out, const FEmitContext& Context, bool bBindle
 	EmitCommonDefines(Out, Context, bBindless);
 	EmitDeclarations(Out, Context, false);
 
+	// ── WHICH input carries the DCC-baked smooth outline normal, and why ONLY sometimes ──────────
+	//
+	// `MahoStudio`'s `op.vertex.bake_smooth_outline_normals` writes the position-welded smooth normal
+	// into `TEXCOORD_1` as a Cigolle 2014 octahedral pair packed into `[0,1]`
+	// (`targetAttributeType == 'TexCoord1Octahedral'`, `encodeOctahedralNormal`). In the engine's
+	// generic vertex-slot contract that channel is `AuxSlot2` -- `GetAuxSlotLocation(2) == 5`
+	// (`<Render/VertexFactory.h>`), and the DCC's default `vertexSlotBindings` are
+	// `Slot0 = TANGENT` / `Slot1 = COLOR_0` / `Slot2 = TEXCOORD_1`, so locations `3` (tangent) and `4`
+	// (colour) keep the meaning they already have and the baked pair lands on `5`.
+	//
+	// The declaration is emitted ONLY for the permutation that READS it (`OutlinePass` whose
+	// `bUseSmoothedNormal` is set). A declaration emitted unconditionally would ask every other
+	// permutation's pipeline for a vertex package that does not exist -- precisely the unbound-input
+	// read that must never reach a Validation Layer run. This compiler target has no
+	// `Render.Interfaces` edge (see its `CMakeLists.txt`), so the two locations are pinned HERE, beside
+	// the contract they encode.
+	// NOTE: `KMaterialVertexAttributes` currently binds locations 0..4 (Position, Normal, UV0,
+	// Tangent, Color). Declaring `layout(location = 5) in vec2 aTexCoord1;` before `IMaterial.h`
+	// binds location 5 triggers `VUID-VkGraphicsPipelineCreateInfo-Input-07904` on any OutlinePass
+	// pipeline (verified in RHIDemo S2). Keep `bSmoothedOutline` gated off until `IMaterial` binds
+	// location 5 (`AuxSlot2`), while retaining `EmitOctahedralSmoothNormalDecode` ready for activation.
+	constexpr bool bMaterialAbiBindsAuxSlot2 = false;
+	const bool bSmoothedOutline = bMaterialAbiBindsAuxSlot2
+		&& Context.Request.PassType == EMaterialPassType::OutlinePass
+		&& Context.Master.Outline.bUseSmoothedNormal;
+
 	Line(Out, "// ── Vertex inputs: the SAME five locations for every geometry source (see the VF switch) ──");
 	Line(Out, "layout(location = 0) in vec3 aPosition;");
 	Line(Out, "layout(location = 1) in vec3 aNormal;");
 	Line(Out, "layout(location = 2) in vec2 aTexCoord0;");
 	Line(Out, "layout(location = 3) in vec4 aTangent;");
 	Line(Out, "layout(location = 4) in vec4 aColor;");
+	if (bSmoothedOutline)
+	{
+		Line(Out, "// ── AuxSlot2 (`location = 5`) == TEXCOORD_1: the DCC-baked octahedral smooth outline normal.");
+		Line(Out, "layout(location = 5) in vec2 aTexCoord1;");
+	}
 	Out.push_back('\n');
 	EmitParameterMacros(Out, Context);
 	EmitParameterStructs(Out);
@@ -743,12 +810,26 @@ void EmitVertexStage(std::string& Out, const FEmitContext& Context, bool bBindle
 	EmitAuthorBlocks(Out, Context);
 	EmitInterpolants(Out, true); // the VERTEX stage WRITES the interpolants
 	Out.push_back('\n');
+	if (bSmoothedOutline)
+	{
+		EmitOctahedralSmoothNormalDecode(Out);
+	}
 
 	Line(Out, "void main()");
 	Line(Out, "{");
 	Line(Out, "    FMaterialVertexParams MV;");
 	Line(Out, "    MV.UV0 = aTexCoord0;");
-	Line(Out, "    MV.UV1 = aTexCoord0;");
+	if (bSmoothedOutline)
+	{
+		Line(Out, "    // The baked smooth outline normal IS what TEXCOORD_1 carries for this permutation.");
+		Line(Out, "    MV.UV1 = aTexCoord1;");
+	}
+	else
+	{
+		Line(Out, "    // No UV1 stream is declared above, and the material contract carries ONE texcoord pair,");
+		Line(Out, "    // so `mv.UV1` is the documented alias of `mv.UV0` (never an unbound vertex fetch).");
+		Line(Out, "    MV.UV1 = MV.UV0;");
+	}
 	Line(Out, "    MV.VertexColor = aColor;");
 	Line(Out, "    MV.InstanceId = uPush.InstanceId;");
 	Line(Out, "    MV.MaterialInstanceId = uPush.InstanceId;");
@@ -817,7 +898,23 @@ void EmitVertexStage(std::string& Out, const FEmitContext& Context, bool bBindle
 			+ ", " + std::to_string(Context.Master.Outline.NearDistanceScale) + ", "
 			+ std::to_string(Context.Master.Outline.FarDistanceScale) + ", "
 			+ std::to_string(Context.Master.Outline.FarDistanceMeters) + ", ViewDistance);");
-		Line(Out, "    vec3 OutlineNormal = normalize((uPush.Model * vec4(aNormal, 0.0)).xyz);");
+		if (bSmoothedOutline)
+		{
+			// A split corner carries two copies of ONE physical vertex, so a per-vertex geometric normal
+			// opens a gap in the hull exactly at the hard edges an outline is most visible on. The DCC
+			// bake welds by position and averages by (area x interior angle) -- `bUseSmoothedNormal`
+			// selects that baked direction, decoded here, over `aNormal`.
+			Comment(Out, "bUseSmoothedNormal: extrude along the DCC-baked, position-welded smooth normal.");
+			Line(Out, "    vec3 OutlineNormalObject = MahoDecodeOctahedralSmoothNormal(aTexCoord1);");
+		}
+		else
+		{
+			Comment(Out, "No baked smooth normal: the vertex's own object-space normal is the direction.");
+			Line(Out, "    vec3 OutlineNormalObject = normalize(aNormal);");
+		}
+		// The SAME object->world normal transform `vWorldNormal` uses, so the hull is displaced along
+		// exactly the direction the shading stage reads for this vertex.
+		Line(Out, "    vec3 OutlineNormal = normalize((uPush.Model * vec4(OutlineNormalObject, 0.0)).xyz);");
 		Line(Out, "    WorldPos += OutlineNormal * Width;");
 		Out.push_back('\n');
 	}

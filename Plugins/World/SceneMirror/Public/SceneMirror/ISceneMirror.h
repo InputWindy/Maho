@@ -180,6 +180,35 @@ struct FRenderPrimitive
 	/// (`SceneRendererModule.cpp` -> `PublishInstances`): indeterminate padding there would make every
 	/// frame look "changed" and defeat the incremental path.
 	std::uint32_t TrailingPadding = 0;
+
+	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP LUT (APPENDED) ──────────────
+	//
+	// Pure passthrough of `FMeshRenderComponent`'s four slot fields, exactly like the surface handles
+	// above: `AuxSlot{i}` is PHYSICAL data bound at `location = 3 + i`, and what it MEANS is the material's
+	// declaration. The renderer owns the interpretation; this header stays free of any `GPUDriven` type.
+	//
+	// The append order is LOAD-BEARING for the `memcmp` change detector: `TrailingPadding` ends on an 8-byte
+	// boundary, so an 8-byte handle goes first, then the four 1-byte fields, then an EXPLICIT 4-byte zero
+	// pad. That keeps `sizeof(FRenderPrimitive) % 8 == 0` with NO compiler-inserted padding anywhere -- an
+	// indeterminate byte would make every frame look "changed".
+
+	/// @brief Optional STYLISED TOON ramp LUT (invalid == keep the analytic `smoothstep` banding).
+	FRHITextureHandle RampTexture{};
+
+	/// @brief `true` when `RampTexture` is a hardware `R8G8B8A8_SRGB` image.
+	bool bRampSrgb = false;
+
+	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for none.
+	std::uint8_t VertexTintSlot = 0xFFu;
+
+	/// @brief The generic slot that carries this surface's tangent (`0` == `AuxSlot0`), or `0xFF`.
+	std::uint8_t TangentSlot = 0u;
+
+	/// @brief The generic slot that carries the baked smooth outline normal, or `0xFF`.
+	std::uint8_t OutlineNormalSlot = 0xFFu;
+
+	/// @brief Explicit trailing padding: keeps the size a multiple of 8 with no compiler padding.
+	std::uint32_t AuxTrailingPadding = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<FRenderPrimitive>, "FRenderPrimitive must be POD");
@@ -198,7 +227,24 @@ static_assert(offsetof(FRenderPrimitive, SkinnedInstanceGeneration)
 	"identify-the-instance key");
 static_assert(offsetof(FRenderPrimitive, TrailingPadding)
 		== offsetof(FRenderPrimitive, SkinnedInstanceGeneration) + sizeof(std::uint32_t),
-	"TrailingPadding must remain the LAST 4 bytes: it exists only to satisfy the %8 size rule");
+	"TrailingPadding must remain the LAST of the pre-E3 fields: the E3 aux block was APPENDED after it");
+// ── The APPENDED aux block: no compiler padding anywhere, so `memcmp` stays a valid change detector ──
+static_assert(offsetof(FRenderPrimitive, RampTexture) == offsetof(FRenderPrimitive, TrailingPadding) + 4u
+		&& offsetof(FRenderPrimitive, RampTexture) % 8u == 0u,
+	"RampTexture must directly follow the old tail AND stay 8-byte aligned: the four appended 1-byte "
+	"fields after it would otherwise be preceded by indeterminate padding");
+static_assert(offsetof(FRenderPrimitive, bRampSrgb) == offsetof(FRenderPrimitive, RampTexture) + 8u
+		&& offsetof(FRenderPrimitive, VertexTintSlot) == offsetof(FRenderPrimitive, bRampSrgb) + 1u
+		&& offsetof(FRenderPrimitive, TangentSlot) == offsetof(FRenderPrimitive, VertexTintSlot) + 1u
+		&& offsetof(FRenderPrimitive, OutlineNormalSlot) == offsetof(FRenderPrimitive, TangentSlot) + 1u,
+	"the four appended 1-byte fields must be ADJACENT and in that order");
+static_assert(offsetof(FRenderPrimitive, AuxTrailingPadding)
+		== offsetof(FRenderPrimitive, OutlineNormalSlot) + 1u
+		&& offsetof(FRenderPrimitive, AuxTrailingPadding) % 4u == 0u,
+	"AuxTrailingPadding must directly follow the four 1-byte fields: it is the explicit zero that keeps "
+	"`sizeof(FRenderPrimitive) % 8 == 0` without a compiler-inserted byte");
+static_assert(sizeof(FRenderPrimitive) % 8u == 0u,
+	"the appended aux block must keep the struct a multiple of 8 bytes (one whole record is memcmp'd)");
 
 /// @brief Camera pose + optical parameters for one frame.
 /// @note There is deliberately NO `Aspect` field: aspect ratio belongs to the render target and is

@@ -801,6 +801,11 @@ private:
 	/// The copy is normalised: every one of the four streams is present and parallel to `Positions` (the
 	/// same generated fallbacks the GPU upload used) and the bounds are measured, so a downstream
 	/// `RegisterMesh` can never reject it and a downstream cull bound can never be a zero box.
+	///
+	/// The generic `AuxSlots` ride along UNCHANGED: they are already validated against `Positions` by
+	/// `FStaticMeshAsset::IsValid()`, and the whole-mesh path is where a later consumer (a Wave-2
+	/// `FGPUDrivenMeshDesc::AuxSlots`) reads them, so dropping them here would silently delete the layer
+	/// from every mesh that reaches the GPU through the one-instance-per-object door.
 	void CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticMeshAsset& Asset,
 		std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents);
 
@@ -813,9 +818,16 @@ private:
 	/// generators' own output, or the asset plus its generated fallbacks), so the Cluster-LOD asset and the
 	/// drawn mesh are the SAME geometry. A process without `NanoMesh.dll` probes a `nullptr` and this is a
 	/// no-op: the kit keeps working with zero behavioural change.
+	///
+	/// @param AuxSlots The mesh's generic `AuxSlots[1..3]` (the `FStaticMeshAsset` layer). Every POPULATED
+	///        slot is forwarded into `FNanoMeshBuildInput::ExtraAttributes`, so a QEM edge collapse already
+	///        preserves it with the interpolation the slot declares. `AuxSlot0` is deliberately NOT taken
+	///        from here: it IS the tangent stream (`location = 3` is where `Tangent` has always lived), and
+	///        the caller resolves it into `Tangents` -- see `UploadMeshAssetPayload`.
 	void CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
 		std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
-		std::span<const std::uint32_t> Indices, std::string_view DebugName);
+		std::span<const std::uint32_t> Indices, std::span<const FStaticMeshAuxSlot> AuxSlots,
+		std::string_view DebugName);
 
 	/// @brief Forgets the cached NanoMesh asset of `MeshId` (safe for an id that never had one).
 	void DropNanoAsset(std::uint32_t MeshId);
@@ -1272,9 +1284,36 @@ void FRenderKitModule::Shutdown()
 
 // ── Built-in geometry ───────────────────────────────────────────────────────────────────
 
+namespace
+{
+/// @brief Maps a mesh-side aux-slot interpolation onto the Cluster-LOD builder's twin enum.
+///
+/// The two enums carry the SAME four rules under different names (one lives in the asset layer, one in the
+/// pure-CPU NanoMesh plugin, neither may include the other), so the mapping is an explicit switch instead of
+/// a `static_cast` that would silently follow a future reordering: adding a rule on one side must fail to
+/// compile here, not misinterpret a stream.
+[[nodiscard]] constexpr ENanoInterpolationType ToNanoInterpolationType(
+	EStaticMeshAuxSlotInterpolationType Type) noexcept
+{
+	switch (Type)
+	{
+	case EStaticMeshAuxSlotInterpolationType::Linear:
+		return ENanoInterpolationType::Linear;
+	case EStaticMeshAuxSlotInterpolationType::NormalizedDirection:
+		return ENanoInterpolationType::NormalizedVec3;
+	case EStaticMeshAuxSlotInterpolationType::TangentVec4:
+		return ENanoInterpolationType::TangentVec4;
+	case EStaticMeshAuxSlotInterpolationType::Discrete:
+		return ENanoInterpolationType::DiscreteDominant;
+	}
+	return ENanoInterpolationType::Linear;
+}
+} // namespace
+
 void FRenderKitModule::CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
 	std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
-	std::span<const std::uint32_t> Indices, std::string_view DebugName)
+	std::span<const std::uint32_t> Indices, std::span<const FStaticMeshAuxSlot> AuxSlots,
+	std::string_view DebugName)
 {
 	// Zero-regression probe: a process that never installed `NanoMesh.dll` still gets every built-in
 	// mesh, every asset mirror and every draw exactly as before.
@@ -1303,17 +1342,81 @@ void FRenderKitModule::CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec
 	TangentStream.ComponentCount    = 4;
 	TangentStream.Data              = std::span<const float>(TangentData.data(), TangentData.size());
 
+	// ── The generic auxiliary slots (`AuxSlot1..3`) ────────────────────────────────────────────────────
+	//
+	// `FNanoMeshBuildInput::ExtraAttributes` is the builder's own generic stream table, so handing a slot
+	// over HERE is what makes the layer additive: every QEM edge collapse already carries it with the
+	// declared interpolation (unit directions re-normalized, a tangent keeping its discrete handedness,
+	// discrete ids never averaged) instead of the renderer inventing a second, private simplification rule.
+	//
+	// CARRIER IDENTITY: `ENanoAttributeType` mirrors `EVertexAttributeType` and has no `AuxSlot` ordinals,
+	// so a slot rides one of its existing carriers. The carrier per slot index is FIXED (a consumer must be
+	// able to tell which stream is which) and the `Tangent` / `Color` carriers are deliberately excluded
+	// from the generic set: `Tangent` is slot 0 (the values arrived through `Tangents` above) and
+	// `Color` is multiplied into `BaseLinear` by the shading path TODAY, so routing a generic slot there
+	// would silently turn a baked semantic mask into an RGB tint -- the exact defect the slot layer exists
+	// to remove. The three carriers used below are storage-only (no pass reads them yet), which is what
+	// lets Wave 2 (`GPUDriven`) re-point them at real slot-indexed pools without a behaviour change here.
+	constexpr std::array<ENanoAttributeType, KStaticMeshMaxAuxSlots> KAuxCarriers{ {
+		ENanoAttributeType::Tangent,     // slot 0 -- satisfied by the resolved tangent stream above
+		ENanoAttributeType::UV1,         // slot 1
+		ENanoAttributeType::Custom0,     // slot 2
+		ENanoAttributeType::BoneWeights, // slot 3
+	} };
+
+	std::array<std::vector<float>, KStaticMeshMaxAuxSlots> AuxData;
+	std::array<FNanoAttributeStreamView, KStaticMeshMaxAuxSlots + 1u> ExtraViews{};
+	std::size_t                                                      ExtraViewCount = 0;
+	if (!TangentData.empty())
+	{
+		ExtraViews[ExtraViewCount++] = TangentStream;
+	}
+	for (std::size_t SlotIndex = 1u; SlotIndex < KStaticMeshMaxAuxSlots; ++SlotIndex)
+	{
+		if (SlotIndex >= AuxSlots.size())
+		{
+			break;
+		}
+		const FStaticMeshAuxSlot& Slot = AuxSlots[SlotIndex];
+		if (!Slot.IsPopulated() || Slot.Values.size() != Positions.size())
+		{
+			continue;
+		}
+		const std::uint32_t Components = (std::min)(Slot.ComponentCount, std::uint8_t{ 4 });
+		if (Components == 0u)
+		{
+			continue;
+		}
+
+		std::vector<float>& Data = AuxData[SlotIndex];
+		Data.reserve(Slot.Values.size() * Components);
+		for (const FVec4& Value : Slot.Values)
+		{
+			const float Floats[4] = { Value.X, Value.Y, Value.Z, Value.W };
+			for (std::uint32_t Component = 0; Component < Components; ++Component)
+			{
+				Data.push_back(Floats[Component]);
+			}
+		}
+
+		FNanoAttributeStreamView& View = ExtraViews[ExtraViewCount++];
+		View.AttributeType     = KAuxCarriers[SlotIndex];
+		View.InterpolationType = ToNanoInterpolationType(Slot.InterpolationType);
+		View.ComponentCount    = Components;
+		View.Data              = std::span<const float>(Data.data(), Data.size());
+	}
+
 	FNanoMeshBuildInput Input{};
 	Input.Positions = Positions;
 	Input.Normals   = Normals;
 	Input.UV0       = UV0;
 	Input.Indices   = Indices;
 	Input.DebugName = DebugName;
-	// An EMPTY span when there is no tangent stream: the builder then derives nothing extra and the
-	// asset simply carries Normal + UV0, exactly like the legacy two-stream form.
-	Input.ExtraAttributes = TangentData.empty()
+	// An EMPTY span when there is no extra stream: the builder then derives nothing extra and the asset
+	// simply carries Normal + UV0, exactly like the legacy two-stream form.
+	Input.ExtraAttributes = (ExtraViewCount == 0u)
 		? std::span<const FNanoAttributeStreamView>{}
-		: std::span<const FNanoAttributeStreamView>(&TangentStream, 1);
+		: std::span<const FNanoAttributeStreamView>(ExtraViews.data(), ExtraViewCount);
 
 	const FNanoMeshBuildOptions Options{};
 	auto                        Asset = std::make_shared<FNanoMeshAsset>();
@@ -1329,13 +1432,15 @@ void FRenderKitModule::CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec
 	[[maybe_unused]] const std::size_t   ClusterCount = Asset->Clusters.size();
 	[[maybe_unused]] const std::uint32_t LodCount     = Asset->LodCount;
 	[[maybe_unused]] const bool          bHasTangent  = Asset->HasAttribute(ENanoAttributeType::Tangent);
+	[[maybe_unused]] const std::size_t   AttributeStreams = Asset->Attributes.size();
 	{
 		const std::lock_guard Lock(NanoAssetMutex);
 		MeshNanoAssets[MeshId] = std::move(Asset);
 	}
 	MAHO_LOG_INFO("RenderKit",
-		"NanoMesh asset cached for MeshId {} ('{}': {} clusters / {} LODs, tangent stream {})", MeshId,
-		DebugName, ClusterCount, LodCount, bHasTangent);
+		"NanoMesh asset cached for MeshId {} ('{}': {} clusters / {} LODs, tangent stream {}, {} "
+		"attribute streams)",
+		MeshId, DebugName, ClusterCount, LodCount, bHasTangent, AttributeStreams);
 }
 
 void FRenderKitModule::DropNanoAsset(std::uint32_t MeshId)
@@ -1419,10 +1524,12 @@ bool FRenderKitModule::UploadBuiltinMeshes()
 		}
 
 		// The CPU streams are still in hand here, which is the ONLY moment a Cluster-LOD asset can be
-		// cooked without re-reading the generator: the GPU mirror has no CPU copy to build from.
+		// cooked without re-reading the generator: the GPU mirror has no CPU copy to build from. A built-in
+		// mesh has no generic slot layer (its four streams are the whole geometry), hence the empty span.
 		CacheNanoAsset(MeshId, std::span<const FVec3>(Data.Positions), std::span<const FVec3>(Data.Normals),
 			std::span<const FVec2>(Data.UV0), std::span<const FVec4>(Data.Tangents),
-			std::span<const std::uint32_t>(Data.Indices), KMeshNames[Index]);
+			std::span<const std::uint32_t>(Data.Indices), std::span<const FStaticMeshAuxSlot>{},
+			KMeshNames[Index]);
 
 		// `GetMeshCpuGeometry` documents "every `MeshId` this kit has ever uploaded", and a built-in mesh IS
 		// uploaded here: retaining its resolved streams is what makes that contract true for ids `0..2`
@@ -3427,7 +3534,30 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 	}
 	const std::vector<FVec3>& Normals = Asset.Normals.empty() ? FallbackNormals : Asset.Normals;
 
-	if (Asset.Tangents.empty())
+	// ── The TANGENT stream: the asset's own stream, then generic `AuxSlot0`, then a generated frame ────
+	//
+	// A DCC operator pipeline that declares its own slot bindings emits the tangent as `AuxSlot0` (the
+	// canonical binding: `location = 3` is exactly where `Tangent` has always lived), so a mesh whose
+	// `Tangents` stream is empty but whose slot 0 IS a `Tangent4` slot already carries a real tangent
+	// stream. Substituting the generated orthogonal default there would silently throw away the authored
+	// direction AND the handedness (`w`), which is a wrong normal map on every normal-mapped material.
+	std::span<const FVec4> Tangents;
+	bool                   bTangentFromAuxSlot = false;
+	if (!Asset.Tangents.empty())
+	{
+		Tangents = std::span<const FVec4>(Asset.Tangents);
+	}
+	else
+	{
+		const FStaticMeshAuxSlot& TangentSlot = Asset.AuxSlots[0];
+		if (TangentSlot.IsPopulated() && TangentSlot.Values.size() == VertexCount
+			&& TangentSlot.TransformType == EStaticMeshAuxSlotTransformType::Tangent4)
+		{
+			Tangents            = std::span<const FVec4>(TangentSlot.Values);
+			bTangentFromAuxSlot = true;
+		}
+	}
+	if (Tangents.empty())
 	{
 		// The orthogonal default projected onto each vertex's tangent plane, so the fallback is a legal
 		// frame (a tangent parallel to its normal would make a normal-mapped shader produce a zero TBN).
@@ -3444,8 +3574,24 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 			}
 			FallbackTangents[Index] = FVec4{ Tangent, 1.0f };
 		}
+		Tangents = std::span<const FVec4>(FallbackTangents);
 	}
-	const std::vector<FVec4>& Tangents = Asset.Tangents.empty() ? FallbackTangents : Asset.Tangents;
+
+	// `AuxSlot0` IS the tangent slot (`location = 3`), so a mesh carrying BOTH an explicit `Tangents` stream
+	// and a `Tangent4` slot 0 is not a conflict at all -- both describe the same frame and the explicit
+	// stream simply wins. What IS worth reporting is a populated slot 0 that does NOT declare `Tangent4`: it
+	// is not a tangent frame, and it cannot ride the tangent stream, so its values are not forwarded. Saying
+	// so is the whole point -- a silently ignored authored channel is the class of defect this layer exists
+	// to remove.
+	if (!bTangentFromAuxSlot && Asset.AuxSlots[0].IsPopulated()
+		&& Asset.AuxSlots[0].TransformType != EStaticMeshAuxSlotTransformType::Tangent4)
+	{
+		MAHO_LOG_WARN("RenderKit",
+			"mesh '{}': AuxSlot0 is populated but does not declare Tangent4, so it cannot ride the "
+			"tangent stream (location 3) and is not forwarded ({} values, interpolation {})",
+			DebugName, Asset.AuxSlots[0].Values.size(),
+			static_cast<std::uint32_t>(Asset.AuxSlots[0].InterpolationType));
+	}
 
 	if (Asset.UV0.empty())
 	{
@@ -3458,7 +3604,7 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 	const std::array<FVertexStreamUploadDesc, 4> Streams{ {
 		{ std::as_bytes(std::span<const FVec3>(Asset.Positions)), sizeof(FVec3), false },
 		{ std::as_bytes(std::span<const FVec3>(Normals)), sizeof(FVec3), false },
-		{ std::as_bytes(std::span<const FVec4>(Tangents)), sizeof(FVec4), false },
+		{ std::as_bytes(Tangents), sizeof(FVec4), false },
 		{ std::as_bytes(std::span<const FVec2>(Uv0)), sizeof(FVec2), false },
 	} };
 	const std::array<FVertexStreamElement, 4> Elements{ {
@@ -3484,9 +3630,9 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 		if (bBuildNanoMesh)
 		{
 			CacheNanoAsset(MeshId, std::span<const FVec3>(Asset.Positions),
-				std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0),
-				std::span<const FVec4>(Tangents), std::span<const std::uint32_t>(Asset.Indices),
-				DebugName);
+				std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0), Tangents,
+				std::span<const std::uint32_t>(Asset.Indices),
+				std::span<const FStaticMeshAuxSlot>(Asset.AuxSlots), DebugName);
 		}
 		else
 		{
@@ -3500,7 +3646,7 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 			DropNanoAsset(MeshId);
 		}
 		CacheMeshCpuGeometry(MeshId, Asset, std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0),
-			std::span<const FVec4>(Tangents));
+			Tangents);
 	}
 	return MeshId;
 }
@@ -3522,6 +3668,11 @@ void FRenderKitModule::CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticM
 	Geometry->Normals.assign(Normals.begin(), Normals.end());
 	Geometry->UV0.assign(UV0.begin(), UV0.end());
 	Geometry->Tangents.assign(Tangents.begin(), Tangents.end());
+	// The generic slot layer is preserved VERBATIM (`FStaticMeshAsset::IsValid()` already proved every
+	// populated slot is parallel to `Positions`): the whole-mesh path is a first-class door for a mesh whose
+	// Cluster-LOD cook was skipped, so dropping the slots here would delete them from exactly the meshes
+	// that need them most (a large level), and the downstream `RegisterMesh` would never see them.
+	Geometry->AuxSlots = Asset.AuxSlots;
 	Geometry->BoundsMin = Geometry->Positions.front();
 	Geometry->BoundsMax = Geometry->Positions.front();
 	for (const FVec3& Position : Geometry->Positions)

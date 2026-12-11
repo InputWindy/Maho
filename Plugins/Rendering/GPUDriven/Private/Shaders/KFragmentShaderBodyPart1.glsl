@@ -34,6 +34,7 @@ struct Material
   vec4  ShadowTintAndDirect; // rgb = the stylised dark-side tint, w = DirectLightScale
   vec4  SurfaceExtra;        // xy = UvTiling, z = ShadowDirectLightScale, w = AlphaCutoff
   uvec4 EmissiveExtra;      // x = bindless Set 1 slot of the emissive map (0xFFFFFFFFu = none); y = engine material shading bin; z = engine material instance index; w = its generation (all 0 == unbound)
+  uvec4 AuxExtra;           // x = bindless Set 1 slot of the TOON RAMP LUT (0xFFFFFFFFu = none, i.e. keep the analytic `smoothstep` banding); y = the packed generic vertex-slot bindings (unused by this stage); zw reserved 0
 };
 layout(set = 0, binding = 14) readonly buffer MaterialTable { Material uMaterials[]; };
 

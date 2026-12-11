@@ -22,6 +22,11 @@
 ///     slot 3 glass", and a single merged asset can only ever bind ONE of those surfaces);
 ///   - the fallbacks the four-stream contract needs: smooth area-weighted normals when `NORMAL` is
 ///     missing, a UV-gradient (or orthogonal-default) tangent when `TANGENT` is missing, `{0,0}` UVs;
+///   - the GENERIC auxiliary vertex slots (`AuxSlot0..3`, `<StandardAssets/StandardAssets.h>`): every
+///     `TEXCOORD_n` / `COLOR_0` / `TANGENT` stream the file carries is decoded into a `FVec4` SoA channel
+///     on the slot the mesh's `vertexSlotBindings[]` names, or -- when the mesh declares none -- on the
+///     DEFAULT mapping (`Slot0 = TANGENT`, `Slot1 = COLOR_0`, `Slot2 = TEXCOORD_1`). Each slot carries
+///     its physical metadata (interpolation + object-transform rule), never a business name;
 ///   - a corrupt / truncated / hostile file returns `false` and never reads out of bounds.
 ///
 /// Naming: every classification field is spelled `Type`, per the engine-wide rule.
@@ -32,6 +37,7 @@
 #include <StandardAssets/StandardAssets.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +70,42 @@ struct FGlbLoadStats
 
 	/// @brief How many primitives carried NO explicit `material` index (resolved by ordinal, see below).
 	std::uint32_t ImplicitSlotCount = 0;
+
+	/// @brief How many (primitive, generic slot) attribute streams the document really carried.
+	///
+	/// The observable that answers "did the generic vertex layer read anything at all": a bundle whose
+	/// `.glb` files carry `COLOR_0` / `TEXCOORD_1` while this reads `0` means the attribute never reached
+	/// the asset, which is exactly the kind of defect a picture can only hint at.
+	std::uint32_t AuxSlotStreamCount = 0;
+
+	/// @brief How many populated slots were DROPPED because their stream was not parallel to `POSITION`.
+	///
+	/// A generic slot's contract is "empty, or exactly one `FVec4` per vertex" (the asset's `IsValid()`
+	/// enforces it). A `.glb` whose primitives disagree about which attributes they carry can produce a
+	/// slot that covers only part of a slice; that slot is dropped and COUNTED here rather than padded
+	/// with invented values, because a fabricated colour / UV is worse than an absent one.
+	std::uint32_t DroppedAuxSlotCount = 0;
+};
+
+/// @brief ONE declared attribute -> generic `AuxSlot` binding (see `FProjectVertexSlotBinding`).
+///
+/// The byte reader must not depend on the manifest's PODs, so the importer hands it this reduction: the
+/// slot, the glTF attribute that feeds it, and the DCC's optional physical metadata. Everything here is
+/// PHYSICAL (`Linear` / `Tangent4` / `None`); no business name (`Color0SemanticMasks`, ...) crosses this
+/// boundary, because a name must never decide how a value is transformed or interpolated.
+struct FGlbAuxSlotBinding
+{
+	/// @brief The generic slot this binding feeds (`0 .. KStaticMeshMaxAuxSlots - 1`).
+	std::uint8_t SlotIndex = 0;
+
+	/// @brief The glTF `attributes` key that carries the stream (`"TANGENT"`, `"COLOR_0"`, ...).
+	std::string GltfAttribute;
+
+	/// @brief The declared QEM interpolation (`""` == derive it from `GltfAttribute`).
+	std::string InterpolationType;
+
+	/// @brief The declared object-transform rule (`""` == derive it from `GltfAttribute`).
+	std::string TransformType;
 };
 
 /// @brief The most distinct material slots ONE `.glb` may split into.
@@ -395,6 +437,245 @@ struct FDocument
 		Out[Index] = Value;
 	}
 	return true;
+}
+
+/// @brief Case-insensitive ASCII equality (the schema's enum names are a short, closed vocabulary).
+[[nodiscard]] inline bool EqualsNoCase(std::string_view Left, std::string_view Right) noexcept
+{
+	if (Left.size() != Right.size())
+	{
+		return false;
+	}
+	const auto Lower = [](char Character) noexcept
+	{
+		if (Character >= 'A' && Character <= 'Z')
+		{
+			return static_cast<char>(Character - 'A' + 'a');
+		}
+		return Character;
+	};
+	for (std::size_t Index = 0; Index < Left.size(); ++Index)
+	{
+		if (Lower(Left[Index]) != Lower(Right[Index]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief The physical metadata one generic `AuxSlot` carries (mirrors `Maho::FStaticMeshAuxSlot`).
+struct FGlbAuxSlotMetadata
+{
+	Maho::EStaticMeshAuxSlotInterpolationType InterpolationType =
+		Maho::EStaticMeshAuxSlotInterpolationType::Linear;
+	Maho::EStaticMeshAuxSlotTransformType TransformType = Maho::EStaticMeshAuxSlotTransformType::None;
+
+	/// @brief How many of the four floats are meaningful (`1..4`).
+	std::uint8_t ComponentCount = 4;
+};
+
+/// @brief The DEFAULT attribute -> slot mapping, used when a mesh declares no `vertexSlotBindings[]`.
+///
+/// `Slot0 = TANGENT` (the shading basis every material needs), `Slot1 = COLOR_0`, `Slot2 = TEXCOORD_1`
+/// and `Slot3` unused. It is the plan's documented default and the reason an old bundle -- one that never
+/// heard of a slot binding -- still gets its colour / second UV through the generic layer.
+constexpr std::string_view KDefaultAuxSlotAttributes[Maho::KStaticMeshMaxAuxSlots] = {
+	"TANGENT", "COLOR_0", "TEXCOORD_1", "" };
+
+/// @brief Resolves which glTF attribute feeds each generic slot (declared bindings win over the default).
+///
+/// The rules, in order:
+///   1. every slot starts on the DEFAULT mapping above;
+///   2. a declaration REPLACES the default for its OWN slot only, so a DCC that binds `COLOR_0` to slot 3
+///      keeps `Slot0 = TANGENT` -- the shading basis a material's default `TangentSlot = 0` expects;
+///   3. a NON-declared slot drops its default when a declared slot already claims that same attribute,
+///      because one stream must not be decoded twice into two slots (that would be 16 wasted bytes per
+///      vertex and two slots whose meaning silently coincides).
+///
+/// A binding whose slot is outside the table is ignored (the manifest parser already refuses those; this is
+/// the byte reader's own bound check).
+///
+/// @note The returned views point INTO `Bindings` (and into this header's own literals), so the caller
+///       must keep the span alive for as long as the plan is in use -- which is exactly one load.
+[[nodiscard]] inline std::array<std::string_view, Maho::KStaticMeshMaxAuxSlots> ResolveAuxSlotPlan(
+	std::span<const FGlbAuxSlotBinding> Bindings) noexcept
+{
+	std::array<std::string_view, Maho::KStaticMeshMaxAuxSlots> Plan{};
+	std::array<bool, Maho::KStaticMeshMaxAuxSlots>             bDeclared{};
+	for (std::uint32_t Slot = 0; Slot < Maho::KStaticMeshMaxAuxSlots; ++Slot)
+	{
+		Plan[Slot] = KDefaultAuxSlotAttributes[Slot];
+	}
+	for (const FGlbAuxSlotBinding& Binding : Bindings)
+	{
+		if (static_cast<std::uint32_t>(Binding.SlotIndex) < Maho::KStaticMeshMaxAuxSlots
+			&& !Binding.GltfAttribute.empty())
+		{
+			Plan[Binding.SlotIndex]       = Binding.GltfAttribute;
+			bDeclared[Binding.SlotIndex]  = true;
+		}
+	}
+	for (std::uint32_t Slot = 0; Slot < Maho::KStaticMeshMaxAuxSlots; ++Slot)
+	{
+		if (bDeclared[Slot] || Plan[Slot].empty())
+		{
+			continue;
+		}
+		for (std::uint32_t DeclaredSlot = 0; DeclaredSlot < Maho::KStaticMeshMaxAuxSlots; ++DeclaredSlot)
+		{
+			if (bDeclared[DeclaredSlot] && EqualsNoCase(Plan[DeclaredSlot], Plan[Slot]))
+			{
+				Plan[Slot] = std::string_view{};
+				break;
+			}
+		}
+	}
+	return Plan;
+}
+
+/// @brief Reads one attribute accessor as `FVec4` values (`Out` resized to `Acc.Count`).
+///
+/// A channel the accessor does not have takes `PadW` for `w` and `0` for `xyz`, which is the documented
+/// packing of the generic layer: a `COLOR_0` VEC3 becomes `(r, g, b, 1)` -- an opaque tint -- while a
+/// `TEXCOORD_1` VEC2 becomes `(u, v, 0, 0)`, i.e. no third / fourth channel at all. Integer streams
+/// (`5121` / `5123` with `normalized`) arrive through `ReadComponent`, which is the same decoder the
+/// tangent / UV streams use, so a `COLOR_0` authored as normalized bytes and one authored as floats land
+/// on the same values.
+[[nodiscard]] inline bool ReadAttributeVec4(const FDocument& Doc, const FAccessor& Acc,
+	std::vector<Maho::FVec4>& Out, float PadW)
+{
+	if (Acc.Count == 0 || Acc.Components < 1 || Acc.Components > 4)
+	{
+		return false;
+	}
+	Out.assign(Acc.Count, Maho::FVec4{ 0.0f, 0.0f, 0.0f, PadW });
+	const std::size_t CompSize = ComponentSize(Acc.ComponentType);
+	if (CompSize == 0)
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < Acc.Count; ++Index)
+	{
+		std::size_t        Stride = 0;
+		const std::uint8_t* Data  = ElementAddress(Doc, Acc, Index, Stride);
+		if (Data == nullptr)
+		{
+			return false;
+		}
+		const float Components[4] = {
+			ReadComponent(Data, Acc.ComponentType, Acc.bNormalized),
+			(Acc.Components > 1) ? ReadComponent(Data + CompSize, Acc.ComponentType, Acc.bNormalized) : 0.0f,
+			(Acc.Components > 2)
+				? ReadComponent(Data + CompSize * 2, Acc.ComponentType, Acc.bNormalized)
+				: 0.0f,
+			(Acc.Components > 3)
+				? ReadComponent(Data + CompSize * 3, Acc.ComponentType, Acc.bNormalized)
+				: PadW,
+		};
+		Out[Index] = Maho::FVec4{ Components[0], Components[1], Components[2], Components[3] };
+	}
+	return true;
+}
+
+/// @brief The intrinsic physical metadata of one glTF attribute (what the SPEC says the values ARE).
+///
+/// This is the fallback a declaration overrides, and it is derived from the attribute's own meaning
+/// rather than from a project convention: `TANGENT` is a tangent frame (xyz + handedness), `NORMAL` is a
+/// direction, a `TEXCOORD` is a linear pair, a `COLOR` is linear interpolation, and anything this reader
+/// does not know is carried as opaque linear data.
+[[nodiscard]] inline FGlbAuxSlotMetadata DefaultAuxSlotMetadata(std::string_view Attribute,
+	std::uint32_t ComponentCount) noexcept
+{
+	FGlbAuxSlotMetadata Metadata;
+	Metadata.ComponentCount = static_cast<std::uint8_t>(
+		(ComponentCount < 1u) ? 1u : ((ComponentCount > 4u) ? 4u : ComponentCount));
+	if (EqualsNoCase(Attribute, "TANGENT"))
+	{
+		Metadata.InterpolationType = Maho::EStaticMeshAuxSlotInterpolationType::TangentVec4;
+		Metadata.TransformType     = Maho::EStaticMeshAuxSlotTransformType::Tangent4;
+		Metadata.ComponentCount    = static_cast<std::uint8_t>(4u);
+		return Metadata;
+	}
+	if (EqualsNoCase(Attribute, "NORMAL"))
+	{
+		Metadata.InterpolationType = Maho::EStaticMeshAuxSlotInterpolationType::NormalizedDirection;
+		Metadata.TransformType     = Maho::EStaticMeshAuxSlotTransformType::Direction;
+		Metadata.ComponentCount    = static_cast<std::uint8_t>(3u);
+		return Metadata;
+	}
+	if (EqualsNoCase(Attribute, "TEXCOORD_0") || EqualsNoCase(Attribute, "TEXCOORD_1")
+		|| EqualsNoCase(Attribute, "TEXCOORD_2") || EqualsNoCase(Attribute, "TEXCOORD_3"))
+	{
+		Metadata.ComponentCount = static_cast<std::uint8_t>(2u);
+	}
+	return Metadata;
+}
+
+/// @brief Applies a DECLARED interpolation name over the intrinsic one (`false` when unknown / unusable).
+///
+/// A declaration that the DATA cannot satisfy is refused rather than accepted: `TangentVec4` needs exactly
+/// four components (there is no three-component tangent frame) and `NormalizedDirection` needs at least
+/// three. Accepting them anyway would produce an asset whose metadata lies about its own stream, which the
+/// asset layer's `IsValid()` refuses -- so the refusal happens HERE, where the reason is still known.
+[[nodiscard]] inline bool TryApplyDeclaredInterpolation(std::string_view Name, std::uint8_t ComponentCount,
+	Maho::EStaticMeshAuxSlotInterpolationType& Out) noexcept
+{
+	using EInterpolation = Maho::EStaticMeshAuxSlotInterpolationType;
+	EInterpolation Candidate = Out;
+	if (EqualsNoCase(Name, "Linear"))
+	{
+		Candidate = EInterpolation::Linear;
+	}
+	else if (EqualsNoCase(Name, "NormalizedDirection"))
+	{
+		if (ComponentCount < 3u)
+		{
+			return false;
+		}
+		Candidate = EInterpolation::NormalizedDirection;
+	}
+	else if (EqualsNoCase(Name, "TangentVec4"))
+	{
+		if (ComponentCount != 4u)
+		{
+			return false;
+		}
+		Candidate = EInterpolation::TangentVec4;
+	}
+	else if (EqualsNoCase(Name, "Discrete"))
+	{
+		Candidate = EInterpolation::Discrete;
+	}
+	else
+	{
+		return false;
+	}
+	Out = Candidate;
+	return true;
+}
+
+/// @brief Applies a DECLARED object-transform rule over the intrinsic one (`false` when unknown).
+[[nodiscard]] inline bool TryApplyDeclaredTransform(std::string_view Name,
+	Maho::EStaticMeshAuxSlotTransformType& Out) noexcept
+{
+	using ETransform = Maho::EStaticMeshAuxSlotTransformType;
+	if (EqualsNoCase(Name, "None"))
+	{
+		Out = ETransform::None;
+		return true;
+	}
+	if (EqualsNoCase(Name, "Direction"))
+	{
+		Out = ETransform::Direction;
+		return true;
+	}
+	if (EqualsNoCase(Name, "Tangent4"))
+	{
+		Out = ETransform::Tangent4;
+		return true;
+	}
+	return false;
 }
 
 /// @brief The 3x3 inverse-transpose of a matrix's linear part (identity fallback when singular).
@@ -757,27 +1038,55 @@ struct FSubMeshSink
 {
 	std::vector<FGlbSubMesh> SubMeshes;
 
-	/// @brief The geometry a primitive with slot `Slot` appends into (created on first sight).
-	[[nodiscard]] Maho::FStaticMeshAsset& Select(std::uint32_t Slot)
+	/// @brief The SLICE a primitive with slot `Slot` appends into (created on first sight).
+	///
+	/// The slice (not only its `Geometry`) is returned because a primitive now feeds two destinations that
+	/// must stay in lockstep: the four classic streams on `Geometry` and the generic `AuxSlots` on the same
+	/// asset.
+	[[nodiscard]] FGlbSubMesh& Select(std::uint32_t Slot)
 	{
 		for (FGlbSubMesh& Existing : SubMeshes)
 		{
 			if (Existing.MaterialSlotIndex == Slot)
 			{
-				return Existing.Geometry;
+				return Existing;
 			}
 		}
 		FGlbSubMesh Added;
 		Added.MaterialSlotIndex = Slot;
 		SubMeshes.push_back(std::move(Added));
-		return SubMeshes.back().Geometry;
+		return SubMeshes.back();
 	}
 };
 
-/// @brief Appends one primitive's streams (already in node space) to the merged asset.
-[[nodiscard]] inline bool AppendPrimitive(const FDocument& Doc, const MahoProjectImportJson::FJsonValue& Primitive,
-	const Maho::FMat4& Model, Maho::FStaticMeshAsset& Out, FGlbLoadStats& Stats, std::string* OutError)
+/// @brief The per-LOAD constants every primitive append needs.
+///
+/// Bundled instead of threaded through five parameters so a future reader change (a new declaration kind)
+/// does not re-plumb every call site: the auxiliary-slot plan is resolved ONCE per file and every
+/// primitive of every node reads it.
+struct FLoadContext
 {
+	/// @brief Which glTF attribute feeds each generic slot (declared bindings win, see `ResolveAuxSlotPlan`).
+	std::array<std::string_view, Maho::KStaticMeshMaxAuxSlots> AuxSlotPlan{};
+
+	/// @brief The declared physical metadata per slot (`""` == derive it from the attribute).
+	std::array<const FGlbAuxSlotBinding*, Maho::KStaticMeshMaxAuxSlots> AuxBindingBySlot{};
+
+	/// @brief The load's counters (never null for the duration of a load).
+	FGlbLoadStats* Stats = nullptr;
+
+	/// @brief The load's error sink (`nullptr` is allowed).
+	std::string* OutError = nullptr;
+};
+
+/// @brief Appends one primitive's streams (already in node space) to ONE slice.
+[[nodiscard]] inline bool AppendPrimitive(const FDocument& Doc,
+	const MahoProjectImportJson::FJsonValue& Primitive, const Maho::FMat4& Model, FGlbSubMesh& OutSlice,
+	FLoadContext& Context)
+{
+	Maho::FStaticMeshAsset& Out = OutSlice.Geometry;
+	FGlbLoadStats& Stats = *Context.Stats;
+	std::string* const OutError = Context.OutError;
 	if (!Primitive.IsObject())
 	{
 		return true;
@@ -845,6 +1154,61 @@ struct FSubMeshSink
 		}
 	}
 
+	// ── The GENERIC auxiliary vertex streams (`AuxSlot0..3`) ─────────────────────────────────────────
+	//
+	// One decode per slot the mesh DECLARES (or per default slot when it declares none). The `w` pad is
+	// the attribute's own meaning: a `COLOR_0` VEC3 becomes `(r, g, b, 1)` -- an opaque tint, never a
+	// surface that multiplies the albedo to zero -- while a `TEXCOORD_1` VEC2 becomes `(u, v, 0, 0)`, i.e.
+	// it has no third / fourth channel at all.
+	//
+	// A stream that does not deliver exactly one value per POSITION is refused here and the slot simply
+	// stays absent: the generic layer's contract is "empty, or parallel to the vertices", and a fabricated
+	// colour / UV is worse than an absent one (the end-of-load check counts a partially covered slot and
+	// drops it).
+	std::array<std::vector<Maho::FVec4>, Maho::KStaticMeshMaxAuxSlots> LocalAux;
+	std::array<FGlbAuxSlotMetadata, Maho::KStaticMeshMaxAuxSlots>      LocalAuxMetadata{};
+	for (std::uint32_t Slot = 0; Slot < Maho::KStaticMeshMaxAuxSlots; ++Slot)
+	{
+		const std::string_view Attribute = Context.AuxSlotPlan[Slot];
+		if (Attribute.empty())
+		{
+			continue;
+		}
+		std::size_t AuxAccessorIndex = 0;
+		if (!AccessorIndex(*Attributes, Attribute, AuxAccessorIndex)
+			|| AuxAccessorIndex >= Doc.Accessors.size())
+		{
+			continue;
+		}
+		const FAccessor& AuxAccessor = Doc.Accessors[AuxAccessorIndex];
+		const bool bColour = EqualsNoCase(Attribute, "COLOR_0") || EqualsNoCase(Attribute, "COLOR_1");
+		std::vector<Maho::FVec4> Stream;
+		if (!ReadAttributeVec4(Doc, AuxAccessor, Stream, bColour ? 1.0f : 0.0f)
+			|| Stream.size() != VertexCount)
+		{
+			continue;
+		}
+		// The DECLARED metadata, over the attribute's intrinsic one. A declaration the data cannot satisfy
+		// (`TangentVec4` on a VEC2 stream) is refused by the applier, so the slot never claims a layout it
+		// does not have -- which is exactly what the asset layer's `IsValid()` would reject.
+		FGlbAuxSlotMetadata Metadata = DefaultAuxSlotMetadata(Attribute, AuxAccessor.Components);
+		if (const FGlbAuxSlotBinding* const Declared = Context.AuxBindingBySlot[Slot]; Declared != nullptr)
+		{
+			if (!Declared->InterpolationType.empty())
+			{
+				(void)TryApplyDeclaredInterpolation(Declared->InterpolationType, Metadata.ComponentCount,
+					Metadata.InterpolationType);
+			}
+			if (!Declared->TransformType.empty())
+			{
+				(void)TryApplyDeclaredTransform(Declared->TransformType, Metadata.TransformType);
+			}
+		}
+		LocalAux[Slot]         = std::move(Stream);
+		LocalAuxMetadata[Slot] = Metadata;
+		++Stats.AuxSlotStreamCount;
+	}
+
 	std::vector<std::uint32_t> LocalIndices;
 	std::size_t                IndexIndex = 0;
 	if (AccessorIndex(Primitive, "indices", IndexIndex) && IndexIndex < Doc.Accessors.size())
@@ -906,6 +1270,21 @@ struct FSubMeshSink
 	float NormalBasis[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 	NormalMatrix(Model, NormalBasis);
 
+	// The slot METADATA is a property of the stream, so it is stamped once per primitive rather than once
+	// per vertex; every primitive of a slice that carries the same attribute therefore re-stamps the same
+	// values, and a later primitive that lacks the stream leaves them untouched.
+	for (std::uint32_t Slot = 0; Slot < Maho::KStaticMeshMaxAuxSlots; ++Slot)
+	{
+		if (LocalAux[Slot].empty())
+		{
+			continue;
+		}
+		Maho::FStaticMeshAuxSlot& Target = Out.AuxSlots[Slot];
+		Target.InterpolationType = LocalAuxMetadata[Slot].InterpolationType;
+		Target.TransformType     = LocalAuxMetadata[Slot].TransformType;
+		Target.ComponentCount    = LocalAuxMetadata[Slot].ComponentCount;
+	}
+
 	const std::uint32_t BaseVertex = static_cast<std::uint32_t>(Out.Positions.size());
 	for (std::size_t Index = 0; Index < VertexCount; ++Index)
 	{
@@ -924,6 +1303,29 @@ struct FSubMeshSink
 			Maho::FVec3{ LocalTangent.X, LocalTangent.Y, LocalTangent.Z });
 		Out.Tangents.push_back(Maho::FVec4{ WorldTangent.Normalized(), LocalTangent.W });
 		Out.UV0.push_back(LocalUvs[Index]);
+
+		for (std::uint32_t Slot = 0; Slot < Maho::KStaticMeshMaxAuxSlots; ++Slot)
+		{
+			if (LocalAux[Slot].empty())
+			{
+				continue;
+			}
+			Maho::FVec4 Value = LocalAux[Slot][Index];
+			if (LocalAuxMetadata[Slot].TransformType != Maho::EStaticMeshAuxSlotTransformType::None)
+			{
+				// A direction / tangent frame lives in the same OBJECT space as `POSITION`, so the node
+				// transform applies to its `xyz`. `w` (a tangent's handedness) is carried VERBATIM, exactly
+				// as the `Out.Tangents` stream above does -- so a mesh whose slot 0 IS its tangent keeps ONE
+				// frame instead of two that disagree about handedness.
+				const Maho::FVec3 Direction =
+					TransformDirection(Model, Maho::FVec3{ Value.X, Value.Y, Value.Z });
+				const Maho::FVec3 Unit = (Direction.LengthSq() > 0.0f)
+					? Direction.Normalized()
+					: Maho::FVec3{ Value.X, Value.Y, Value.Z };
+				Value = Maho::FVec4{ Unit, Value.W };
+			}
+			Out.AuxSlots[Slot].Values.push_back(Value);
+		}
 	}
 
 	Out.Indices.reserve(Out.Indices.size() + TriangleCount * 3);
@@ -943,8 +1345,7 @@ struct FSubMeshSink
 /// slot `0` (the legacy merged asset, whose primitive order is therefore byte-identical to the pre-split
 /// loader), `true` routes each primitive into the sub-mesh its `material` slot names.
 [[nodiscard]] inline bool AppendNode(const FDocument& Doc, std::size_t NodeIndex,
-	const Maho::FMat4& Parent, FSubMeshSink& Sink, bool bSplitBySlot, FGlbLoadStats& Stats,
-	std::string* OutError, int Depth)
+	const Maho::FMat4& Parent, FSubMeshSink& Sink, bool bSplitBySlot, FLoadContext& Context, int Depth)
 {
 	if (Depth > 64 || Doc.Nodes == nullptr || NodeIndex >= Doc.Nodes->Items.size())
 	{
@@ -956,7 +1357,7 @@ struct FSubMeshSink
 		return true;
 	}
 	const Maho::FMat4 Model = Parent * NodeLocalMatrix(Node);
-	++Stats.NodeCount;
+	++(*Context.Stats).NodeCount;
 
 	if (const MahoProjectImportJson::FJsonValue* MeshNode = Node.Find("mesh");
 		MeshNode != nullptr && MeshNode->IsNumber() && Doc.Meshes != nullptr && MeshNode->Number >= 0.0)
@@ -968,15 +1369,15 @@ struct FSubMeshSink
 			if (const MahoProjectImportJson::FJsonValue* Primitives = Mesh.Find("primitives");
 				Primitives != nullptr && Primitives->IsArray())
 			{
-				++Stats.MeshCount;
+				++(*Context.Stats).MeshCount;
 				std::size_t Ordinal = 0;
 				for (const MahoProjectImportJson::FJsonValue& Primitive : Primitives->Items)
 				{
 					const std::uint32_t Slot = bSplitBySlot
-						? PrimitiveMaterialSlot(Primitive, Ordinal, Doc.MaterialCount, Stats)
+						? PrimitiveMaterialSlot(Primitive, Ordinal, Doc.MaterialCount, *Context.Stats)
 						: 0u;
 					++Ordinal;
-					if (!AppendPrimitive(Doc, Primitive, Model, Sink.Select(Slot), Stats, OutError))
+					if (!AppendPrimitive(Doc, Primitive, Model, Sink.Select(Slot), Context))
 					{
 						return false;
 					}
@@ -994,8 +1395,8 @@ struct FSubMeshSink
 			{
 				continue;
 			}
-			if (!AppendNode(Doc, static_cast<std::size_t>(Child.Number), Model, Sink, bSplitBySlot, Stats,
-					OutError, Depth + 1))
+			if (!AppendNode(Doc, static_cast<std::size_t>(Child.Number), Model, Sink, bSplitBySlot, Context,
+					Depth + 1))
 			{
 				return false;
 			}
@@ -1188,7 +1589,8 @@ struct FSubMeshSink
 /// `bSplitBySlot == false` reproduces the legacy merged asset exactly (every primitive lands in slot 0,
 /// in document order), which is what the physics bake registers.
 [[nodiscard]] inline bool LoadGlbBytesImpl(std::span<const std::byte> Bytes, bool bSplitBySlot,
-	std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats, std::string* OutError)
+	std::span<const FGlbAuxSlotBinding> AuxBindings, std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats,
+	std::string* OutError)
 {
 	Out.clear();
 	if (Stats != nullptr)
@@ -1212,12 +1614,26 @@ struct FSubMeshSink
 		return false;
 	}
 
+	// The generic-slot plan is resolved ONCE per file: which attribute feeds which slot (a declared binding
+	// wins over the default mapping) and which declaration supplies the slot's physical metadata.
+	FGlbLoadStats LocalStats;
+	FLoadContext  Context;
+	Context.AuxSlotPlan = ResolveAuxSlotPlan(AuxBindings);
+	for (const FGlbAuxSlotBinding& Binding : AuxBindings)
+	{
+		if (static_cast<std::uint32_t>(Binding.SlotIndex) < Maho::KStaticMeshMaxAuxSlots)
+		{
+			Context.AuxBindingBySlot[Binding.SlotIndex] = &Binding;
+		}
+	}
+	Context.Stats    = &LocalStats;
+	Context.OutError = OutError;
+
 	FSubMeshSink      Sink;
-	FGlbLoadStats     LocalStats;
 	const Maho::FMat4 Identity = Maho::FMat4::Identity();
 	for (const std::size_t RootIndex : Roots)
 	{
-		if (!AppendNode(Document, RootIndex, Identity, Sink, bSplitBySlot, LocalStats, OutError, 0))
+		if (!AppendNode(Document, RootIndex, Identity, Sink, bSplitBySlot, Context, 0))
 		{
 			return false;
 		}
@@ -1243,6 +1659,20 @@ struct FSubMeshSink
 		{
 			return Fail("glb: the merged vertex streams disagree in length");
 		}
+		// ── The generic slots: "empty, or exactly parallel", never a truncated run ────────────────────
+		//
+		// A `.glb` whose primitives disagree about which attributes they carry can leave a slot covering
+		// only part of a slice. Such a slot is DROPPED (and counted) instead of being padded: a fabricated
+		// colour / UV is a visible lie, while an absent slot is the honest state this asset layer already
+		// defines, and every consumer reads "not populated" as "this mesh has no such data".
+		for (Maho::FStaticMeshAuxSlot& Slot : Geometry.AuxSlots)
+		{
+			if (Slot.IsPopulated() && Slot.Values.size() != Geometry.Positions.size())
+			{
+				Slot = Maho::FStaticMeshAuxSlot{};
+				++LocalStats.DroppedAuxSlotCount;
+			}
+		}
 		Maho::UpdateMeshBounds(Geometry);
 	}
 	LocalStats.SubMeshCount = static_cast<std::uint32_t>(Sink.SubMeshes.size());
@@ -1267,10 +1697,13 @@ struct FSubMeshSink
 ///                common single-slot mesh). Empty on failure.
 /// @param Stats   Optional load diagnostics (`SubMeshCount` / `ImplicitSlotCount` included).
 /// @param OutError Optional human-readable reason on failure.
+/// @param AuxBindings The mesh's declared attribute -> generic-slot mapping; empty means the default
+///                mapping (`Slot0 = TANGENT`, `Slot1 = COLOR_0`, `Slot2 = TEXCOORD_1`).
 [[nodiscard]] inline bool LoadGlbBytesSubMeshes(std::span<const std::byte> Bytes,
-	std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats, std::string* OutError)
+	std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats, std::string* OutError,
+	std::span<const FGlbAuxSlotBinding> AuxBindings = {})
 {
-	return Detail::LoadGlbBytesImpl(Bytes, true, Out, Stats, OutError);
+	return Detail::LoadGlbBytesImpl(Bytes, true, AuxBindings, Out, Stats, OutError);
 }
 
 /// @brief Parses one in-memory `.glb` into an `FStaticMeshAsset` (all primitives merged, world space).
@@ -1287,8 +1720,10 @@ struct FSubMeshSink
 {
 	Out = Maho::FStaticMeshAsset{};
 	std::vector<FGlbSubMesh> Slots;
-	// `false` == one sink slot, so the traversal order (and therefore the merged asset) is unchanged.
-	if (!Detail::LoadGlbBytesImpl(Bytes, false, Slots, Stats, OutError))
+	// `false` == one sink slot, so the traversal order (and therefore the merged asset) is unchanged. The
+	// merged shape inherits the generic slots from its single slice, so a caller of this entry point gets
+	// them too without asking for anything extra.
+	if (!Detail::LoadGlbBytesImpl(Bytes, false, {}, Slots, Stats, OutError))
 	{
 		return false;
 	}
@@ -1311,6 +1746,11 @@ struct FSubMeshSink
 /// slot; building that merged copy from the slices it already parsed is what keeps the load at ONE file
 /// parse instead of two. The result is the same triangle SET the merged reader produces (the order
 /// differs: slices are contiguous), which is all a BVH cares about.
+///
+/// The GENERIC slots are deliberately NOT merged: this asset exists for collision, which reads positions
+/// and indices and nothing else, so concatenating a tangent / colour stream here would allocate a
+/// per-vertex array nobody reads. A caller that wants the generic data reads it from the slices.
+///
 /// @return `false` when the list is empty, a slice is incomplete, or the vertex count would overflow the
 ///         32-bit index space.
 [[nodiscard]] inline bool MergeSubMeshes(const std::vector<FGlbSubMesh>& SubMeshes,
@@ -1424,8 +1864,10 @@ struct FSubMeshSink
 ///
 /// The multi-material answer to `LoadGlbFile`: identical container hardening, identical per-slice
 /// stream validation, but the output keeps the slots separate so each one can bind its own PBR surface.
+/// @param AuxBindings The mesh's declared attribute -> generic-slot mapping (empty == the default).
 [[nodiscard]] inline bool LoadGlbFileSubMeshes(const std::filesystem::path& Path,
-	std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats, std::string* OutError)
+	std::vector<FGlbSubMesh>& Out, FGlbLoadStats* Stats, std::string* OutError,
+	std::span<const FGlbAuxSlotBinding> AuxBindings = {})
 {
 	Out.clear();
 	std::vector<std::byte> Bytes;
@@ -1434,7 +1876,7 @@ struct FSubMeshSink
 		return false;
 	}
 	return LoadGlbBytesSubMeshes(std::span<const std::byte>(Bytes.data(), Bytes.size()), Out, Stats,
-		OutError);
+		OutError, AuxBindings);
 }
 
 } // namespace MahoProjectImportGlb

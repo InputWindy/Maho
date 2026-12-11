@@ -60,6 +60,7 @@
 #include <NanoMesh/INanoMesh.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -84,6 +85,35 @@ class FTaskSystem;
 
 /// @brief The `MeshId` sentinel `RegisterMesh` answers on failure (`0 .. N-1` are dense and valid).
 inline constexpr std::uint32_t KGPUDrivenInvalidMeshId = 0xFFFFFFFFu;
+
+// ── The GENERIC auxiliary vertex slot layer (`AuxSlot0..3`, `location = 3..6`) ─────────────────────
+//
+// The pool carries THREE fixed base streams (position / normal / uv0) and at most FOUR generic `Float4`
+// streams whose MEANING is declared by the material that reads them, never here. The renderer therefore
+// knows nothing about "tangent", "vertex colour", "UV1" or "baked semantic mask": those are four different
+// interpretations of one physical payload, and the interpretations live on
+// `FGPUDrivenMaterialDesc::TangentSlot` / `VertexTintSlot` / `OutlineNormalSlot` (plus whatever a project
+// declares for the fourth).
+//
+// The location arithmetic is the engine's, not this plugin's: `Maho::GetAuxSlotLocation(i)`
+// (`<Render/VertexFactory.h>`) is `3 + i`, which is why `AuxSlot0` lands exactly on the historical
+// `Tangent` location (3) and `AuxSlot2` exactly on the historical `Color` location (5). That agreement is
+// what lets every pre-slot shader and unit test keep working unchanged.
+
+/// @brief How many GENERIC auxiliary vertex slots a mesh may carry (`AuxSlot0..3`).
+///
+/// The engine's authority is `Maho::KMaxAuxVertexSlots` (`<Render/VertexFactory.h>`), the asset layer's is
+/// `Maho::KStaticMeshMaxAuxSlots` (`<StandardAssets/StandardAssets.h>`) and this is the pool's. They are all
+/// four because a slot is ONE `Float4` stream bound at `location = 3 + index`, i.e. `3..6`.
+inline constexpr std::uint32_t KGPUDrivenMaxAuxSlots = 4u;
+
+/// @brief The "this material does not bind that generic slot" sentinel (`0xFF`).
+///
+/// `0xFF` and `0` are completely different statements: a material with `VertexTintSlot == 0` MUST have its
+/// albedo multiplied by `AuxSlot0.rgb`, while one with `0xFF` must not be touched at all. Material-side
+/// fields use this `std::uint8_t` form; the corresponding GPU record word (`RampSlot`,
+/// `SlotBindingsPacked`) uses `0xFFFFFFFF` / packed nibbles, and `IGPUDrivenStage.h` owns the conversion.
+inline constexpr std::uint8_t KGPUDrivenUnboundSlot = 0xFFu;
 
 // ── The MATERIAL SHADING MODEL / BLEND MODE ABI ──────────────────────────────────────────────────
 //
@@ -698,12 +728,15 @@ struct FGPUDrivenMeshDesc
 	/// @brief Texture coordinates, parallel to `Positions`.
 	std::span<const FVec2> UV0;
 
-	/// @brief Optional tangents (`xyz` = unit tangent, `w` = handedness +/-1), parallel to `Positions`.
+		/// @brief Optional tangents (`xyz` = unit tangent, `w` = handedness +/-1), parallel to `Positions`.
 	///
 	/// An EMPTY span means "this mesh has no tangent stream": the pool fills the stream's default
 	/// `{1, 0, 0, 1}` for its window, so a `Tangent` attribute location still decodes to a usable basis.
 	/// The FIRST registration that carries one lazily creates the tangent pool buffer and back-fills the
 	/// vertices already resident, which is what keeps a pool that never sees a tangent at zero extra bytes.
+	/// @note This is the LEGACY VIEW of `AuxSlots[0]`: `ResolveGpuDrivenAuxSlots` promotes a non-empty
+	///       `Tangents` into an empty `AuxSlots[0]`, so an old caller keeps working and a new one has ONE
+	///       place to write. Declaring both is not an error -- `AuxSlots[0]` wins.
 	std::span<const FVec4> Tangents;
 
 	/// @brief Optional vertex colours (linear RGBA), parallel to `Positions`.
@@ -711,7 +744,21 @@ struct FGPUDrivenMeshDesc
 	/// An EMPTY span means "no vertex colour": the pool fills the default opaque white `{1, 1, 1, 1}`,
 	/// which is the neutral value a fragment stage multiplies in (so a mesh registered before the colour
 	/// stream existed renders exactly as it did). Lazily allocated for the same reason as `Tangents`.
+	/// @note This is the LEGACY VIEW of `AuxSlots[2]` (`location = 5`), and the promotion rule is the same
+	///       one `Tangents` gets.
 	std::span<const FVec4> Colors;
+
+	/// @brief The FOUR generic auxiliary streams, index == `AuxSlot0..3`, bound at `location = 3..6`.
+	///
+	/// Each populated entry MUST be exactly parallel to `Positions` (`16 B per vertex`); an empty entry is
+	/// "this mesh does not carry that slot", so the pool allocates nothing for it. The stream is
+	/// PHYSICAL data only -- the pool never interprets it. What the slot MEANS is declared by the material
+	/// that reads it (`FGPUDrivenMaterialDesc::TangentSlot` / `VertexTintSlot` / `OutlineNormalSlot`).
+	///
+	/// @note Legacy compatibility is expressed by `ResolveGpuDrivenAuxSlots`, which promotes `Tangents`
+	///       into an empty `AuxSlots[0]` and `Colors` into an empty `AuxSlots[2]`. Keeping the convenience
+	///       views costs nothing and let the whole engine migrate one caller at a time without a flag day.
+	std::array<std::span<const FVec4>, KGPUDrivenMaxAuxSlots> AuxSlots{};
 
 	/// @brief 32-bit index list (three per triangle), indexing this mesh's OWN vertices (0-based).
 	std::span<const std::uint32_t> Indices;
@@ -747,6 +794,99 @@ struct FGPUDrivenMeshDesc
 	///        `bHasExplicitBounds` is `true`).
 	FVec3 BoundsMax{};
 };
+
+// ── The ONE resolution of a descriptor's auxiliary streams ────────────────────────────────────────
+//
+// Registering a mesh must answer exactly one question about the slot layer: "which `Float4` stream feeds
+// `AuxSlot{0..3}` for this mesh". The answer is a VALUE (four spans), not a branch spread over the pool,
+// the uploader, the back-fill and the tests -- which is why it is this file's pure function instead of
+// four copies of `if (Desc.AuxSlots[i].empty() && ...)`.
+//
+// The legacy promotion is the ONLY compatibility rule in the whole slot layer, and it is deliberately
+// one-directional:
+//   * `AuxSlots[0]` empty + non-empty `Tangents`  -> `Tangents`  IS `AuxSlot0`  (location 3, the tangent);
+//   * `AuxSlots[2]` empty + non-empty `Colors`    -> `Colors`    IS `AuxSlot2`  (location 5, the colour).
+// Nothing is inferred for `AuxSlot1` / `AuxSlot3`: a `TEXCOORD_1`, a baked semantic mask and a smooth
+// outline normal are three different things that a `Color` span cannot tell apart, and a guess there is
+// exactly the defect the slot layer exists to end (a semantic mask multiplied into `BaseLinear` as if it
+// were an RGB vertex tint).
+
+/// @brief The four streams that really feed `AuxSlot0..3` for `Desc` (legacy views promoted).
+[[nodiscard]] inline std::array<std::span<const FVec4>, KGPUDrivenMaxAuxSlots> ResolveGpuDrivenAuxSlots(
+	const FGPUDrivenMeshDesc& Desc) noexcept
+{
+	std::array<std::span<const FVec4>, KGPUDrivenMaxAuxSlots> Slots = Desc.AuxSlots;
+	if (Slots[0].empty() && !Desc.Tangents.empty())
+	{
+		Slots[0] = Desc.Tangents;
+	}
+	if (Slots[2].empty() && !Desc.Colors.empty())
+	{
+		Slots[2] = Desc.Colors;
+	}
+	return Slots;
+}
+
+/// @brief Which slots `Desc` really populates (`bit i` == `AuxSlot i` carries a stream).
+///
+/// This is the mask `FGPUDrivenModule` feeds the lazy allocator, so "the mesh carries no auxiliary stream"
+/// and "the mesh carries `{0, 0, 0, 0}` values" stay distinguishable: only the former allocates nothing.
+[[nodiscard]] inline std::uint32_t GetGpuDrivenAuxSlotMask(const FGPUDrivenMeshDesc& Desc) noexcept
+{
+	const std::array<std::span<const FVec4>, KGPUDrivenMaxAuxSlots> Slots = ResolveGpuDrivenAuxSlots(Desc);
+	std::uint32_t Mask = 0u;
+	for (std::uint32_t Slot = 0u; Slot < KGPUDrivenMaxAuxSlots; ++Slot)
+	{
+		if (!Slots[Slot].empty())
+		{
+			Mask |= (1u << Slot);
+		}
+	}
+	return Mask;
+}
+
+/// @brief The neutral fill of a LAZILY created slot: what a previously-registered vertex reads there.
+///
+/// Enabling a slot must never change what an already-resident mesh renders, so the back-fill is the
+/// slot's MULTIPLICATIVE IDENTITY where one exists:
+///   * `AuxSlot0` (`{1, 0, 0, 1}`) -- the tangent-basis default: `xyz` is a usable axis and `w = +1` is the
+///     handedness, so a normal map on a mesh that never authored a tangent still builds a valid frame;
+///   * `AuxSlot2` (`{1, 1, 1, 1}`) -- opaque white, the identity a vertex-colour multiply needs;
+///   * `AuxSlot1` / `AuxSlot3` (`{0, 0, 0, 0}`) -- zero. There is NO knowable neutral value for a
+///     `TEXCOORD_1` or a baked semantic mask, and inventing one (say white) would state a false UV or a
+///     false `Curvature == 1`. Zero is the honest "this mesh does not carry that channel" answer, and a
+///     material that binds such a slot must tolerate it -- which is why the binding is the MATERIAL's
+///     declaration and not a renderer default.
+[[nodiscard]] constexpr FVec4 GetGpuDrivenAuxSlotDefault(std::uint32_t SlotIndex) noexcept
+{
+	switch (SlotIndex)
+	{
+	case 0u: return FVec4{ 1.0f, 0.0f, 0.0f, 1.0f };
+	case 2u: return FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
+	default: break;
+	}
+	return FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
+}
+
+/// @brief The slots the CURRENT vertex interface can expose to a shader.
+///
+/// `Maho::GetVertexAttributeLocation` maps `EVertexAttributeType::Tangent` to `3` and `Color` to `5`, i.e.
+/// exactly `AuxSlot0` and `AuxSlot2`. The two remaining locations (`4` and `6`) have no enumerator in
+/// `<Render/VertexFactory.h>` yet -- `UV1` is a `Float2` and `BoneIndices` is a 4-byte skinning index, so
+/// neither can carry a `Float4` slot without a lie in the data model. The pool therefore allocates ONLY the
+/// slots it can really bind: a slot it could create a buffer for but never bind would be dead VRAM that
+/// also makes "the mesh carries `AuxSlot1`" mean something it does not.
+///
+/// LIFTING THIS LIMIT is one additive change in `<Render/VertexFactory.h>` (`AuxSlot0..3 = 10..13` with
+/// `GetVertexAttributeLocation` answering `3..6`); this constant, `FGPUDrivenVertexFactory`'s attribute
+/// walk and the fragment stage's `location = 4/6` declarations are the three things that then grow.
+inline constexpr std::uint32_t KGPUDrivenBindableAuxSlotMask = (1u << 0u) | (1u << 2u);
+
+/// @brief `Mask` restricted to the slots the vertex interface can really bind.
+[[nodiscard]] constexpr std::uint32_t GetGpuDrivenBindableAuxSlotMask(std::uint32_t Mask) noexcept
+{
+	return Mask & KGPUDrivenBindableAuxSlotMask;
+}
 
 /// @brief How many render-state buckets the visible set is partitioned into.
 ///

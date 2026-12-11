@@ -104,14 +104,18 @@ maho_add_plugin(
 		Private/Shaders/KFoliageVertexStageGlsl.glsl
 		Public/Foliage/Shaders/KFoliageGlsl.glsl
 		Public/Foliage/Shaders/KFoliageLodPivotWindGlsl.glsl
-		# The declarative sources of the plugin's SIX parameter blocks. `maho_generate_ubo_layout`
-		# below turns each one into `GeneratedUboLayout/<Name>.generated.h` (the C++ offsets AND the
-		# GLSL declaration, from ONE std140 / std430 pass) at build time; `IFoliage.h` pins every field
-		# with `offsetof`, and each `.glsl` keeps a `//@MAHO_UBO_BLOCK@` marker that `BuildFoliageGlsl`
-		# replaces with the generated text. HEADERS is IDE grouping only -- the generation is attached by
-		# the `maho_generate_ubo_layout(...)` call at the bottom of this file.
+		# The declarative sources of the plugin's SIX parameter blocks -- SEVEN files, because the compact
+		# blade list needs one declaration per ACCESS QUALIFIER (read-write for `Foliage.Generate`, which
+		# appends into it; `readonly` for the blade vertex stages, which only read it -- see the note at
+		# the `maho_generate_ubo_layout` call). `maho_generate_ubo_layout` below turns each one into
+		# `GeneratedUboLayout/<Name>.generated.h` (the C++ offsets AND the GLSL declaration, from ONE
+		# std140 / std430 pass) at build time; `IFoliage.h` pins every field with `offsetof`, and each
+		# `.glsl` keeps a `//@MAHO_UBO_BLOCK@` marker that `BuildFoliageGlsl` replaces with the generated
+		# text. HEADERS is IDE grouping only -- the generation is attached by the
+		# `maho_generate_ubo_layout(...)` call at the bottom of this file.
 		Private/Shaders/Blocks/FoliageFrame.block
 		Private/Shaders/Blocks/FoliageBlades.block
+		Private/Shaders/Blocks/FoliageBladesReadOnly.block
 		Private/Shaders/Blocks/FoliageArgs.block
 		Private/Shaders/Blocks/FoliageGeneratePush.block
 		Private/Shaders/Blocks/FoliageInteractionPush.block
@@ -139,6 +143,12 @@ maho_embed_shaders(TARGET Foliage)
 
 # ── The six parameter blocks: ONE declarative source each, generated at build time ───────────────
 #
+# SIX blocks, SEVEN `.block` files: the compact blade list is the ONE block this plugin declares twice,
+# because GLSL's access qualifier (`buffer` vs `readonly buffer`) is part of the declaration and the two
+# consumers need opposite ones -- `Foliage.Generate` appends into the list, the blade vertex stage only
+# reads it (and a writable SSBO is illegal in a vertex stage). Same set, same binding, same byte count;
+# `FoliageShaders.h` pins the three equalities.
+#
 # The plugin used to declare its blocks by hand in ELEVEN places -- the frame block inside the PUBLIC
 # `KFoliageGlsl.glsl`, the blade list in two stages, the indirect arguments in two stages at two
 # different bindings, the three push constants, plus the written-in `1408` / `80` / `64` / `32` byte
@@ -153,10 +163,13 @@ maho_embed_shaders(TARGET Foliage)
 #   K<Prefix>BlockGlsl   -- the declaration, every member `layout(offset = N)`; for a push constant the
 #                           `BlockBytes` IS the `VkPushConstantRange::size`
 #
-# `Public/Foliage/IFoliage.h` includes the six headers (that is where the C++ mirror structs live) and
-# pins every field with `offsetof` against the generated offset, so a reorder is a BUILD failure in every
-# translation unit that includes it. `BuildFoliageGlsl` splices each stage's generated text at its
-# `//@MAHO_UBO_BLOCK@` markers; `FoliageShaders.h` pins every stage's marker COUNT with a `static_assert`.
+# `Public/Foliage/IFoliage.h` includes the SIX headers whose C++ mirror structs it owns (that is where the
+# CPU-side offsets are pinned) and pins every field with `offsetof` against the generated offset, so a
+# reorder is a BUILD failure in every translation unit that includes it. The SEVENTH header -- the
+# read-only view of the blade list -- is included by `Private/FoliageShaders.h`, the only place that
+# splices it, next to the `static_assert`s that keep the two views on one slot.
+# `BuildFoliageGlsl` splices each stage's generated text at its `//@MAHO_UBO_BLOCK@` markers;
+# `FoliageShaders.h` pins every stage's marker COUNT with a `static_assert`.
 #
 # `FoliageArgs` is the ONE block declared by two kernels at two different Set 0 storage slots, so its
 # `.block` spells the `binding` as the macro `FOLIAGE_ARGS_BINDING` and the assembler defines it from the
@@ -173,6 +186,13 @@ maho_generate_ubo_layout(TARGET Foliage
 		Private/Shaders/Blocks/FoliageFrame.block
 		# The compact blade list (`KFoliageBladeGpuBytes * capacity`): Set 0 storage slot 0, `binding 12`.
 		Private/Shaders/Blocks/FoliageBlades.block
+		# The SAME buffer, declared `readonly`: the blade VERTEX stages splice this one. A writable storage
+		# block is illegal in a vertex stage unless `vertexPipelineStoresAndAtomics` is enabled
+		# (`VUID-RuntimeSpirv-NonWritable-06341`), and this engine deliberately does not enable it -- the
+		# vertex stage only reads `uBlades[]`, so the declaration says so. `Foliage.Generate` keeps the
+		# read-write twin above (it appends through `atomicAdd`), and `Private/FoliageShaders.h` pins the
+		# two views' set / binding / byte count against each other, so only the qualifier can differ.
+		Private/Shaders/Blocks/FoliageBladesReadOnly.block
 		# The indirect arguments (20 B = one `VkDrawIndexedIndirectCommand`): two passes, two slots.
 		Private/Shaders/Blocks/FoliageArgs.block
 		# The 80 B generate push constant (five std430 rows).
