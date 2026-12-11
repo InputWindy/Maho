@@ -1,0 +1,54 @@
+# =============================================================================================
+# TerrainFrame.block -- THE single source of truth for the terrain per-frame uniform block.
+#
+# `maho_generate_ubo_layout(TARGET Terrain BLOCKS Private/Shaders/Blocks/TerrainFrame.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Terrain/GeneratedUboLayout/TerrainFrame.generated.h
+#     KTerrainOffset_<Field> / KTerrainSpan_<Field>   per-field byte offset / span (C++ side)
+#     KTerrainBlockBytes         the whole block (544 B), padded to its largest alignment
+#     KTerrainBinding / KTerrainSet   the `binding = 0` / `set = 0` the GLSL text declares
+#     KTerrainStructBytes_Layers (48) / KTerrainStride_Layers (48) / KTerrainOffset_Layers_<Member>
+#     KTerrainBlockGlsl          the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string) are
+# produced by ONE std140 pass, so the CPU mirror `FTerrainGpuFrame` and the GPU block the direct-draw /
+# shadow / RVT-bake stages read cannot disagree about a field.
+#
+# WHY: the block used to be declared THREE times by hand -- the C++ mirror in `Public/Terrain/ITerrain.h`,
+# the `layout(set = 0, binding = 0) uniform TerrainFrame { ... }` declaration inside
+# `Public/Terrain/Shaders/KTerrainSurfaceGlsl.glsl`, and the `544` in a `static_assert`. Nothing compared
+# them, so a field inserted in the middle of one copy shifted the other two silently.
+#
+# Now `ITerrain.h` pins every field with `static_assert(offsetof(FTerrainGpuFrame, F) ==
+# TerrainDetail::KTerrainOffset_F)` (and the record members with `offsetof(FTerrainGpuFrame,
+# Layers[0].M) == KTerrainOffset_Layers_M`), and `BuildTerrainGlsl` splices `KTerrainBlockGlsl` at the
+# `//@MAHO_UBO_BLOCK@` line `KTerrainSurfaceGlsl.glsl` keeps exactly where the hand-written declaration
+# used to be. The struct definition is part of the generated text, so it lives HERE and not in the
+# `.glsl` -- a second definition there would be a redefinition error.
+#
+# BYTE LAYOUT IS FROZEN AT 544 B: `mat4 ViewProj` (64) + ten `vec4` (160) + eight 48 B layer rows (384)
+# ... see the assert in `ITerrain.h`; every consumer stage and the RVT baker index it, so growing it is a
+# deliberate ABI change, never a side effect of adding a field.
+#
+# `binding 0` is a LITERAL on purpose (not a macro): the terrain module binds the frame block through
+# `KTerrainBinding`, the very number this declaration carries, so neither side holds a copy that can drift.
+# =============================================================================================
+block TerrainFrame as uTerrain cppprefix Terrain glslprefix uTerrain binding 0;
+
+# One material layer row: three `vec4`, which is what makes a std140 array stride of 48 B exact.
+struct FTerrainGpuLayerGLSL
+{
+    vec4 AlbedoRoughness;  # rgb = linear base colour, a = roughness
+    vec4 HeightParams;     # x = HeightBias, y = HeightContrast, z = TilingScale, w = SlopeTriplanarStrength
+    vec4 Slots;            # x / y = bindless albedo / normal slot
+};
+
+mat4                 ViewProj;        # world -> clip (Reverse-Z)
+vec4                 CameraPosition;  # xyz = eye position, w unused
+vec4                 SunDirection;    # xyz = unit vector TOWARDS the sun, w = linear sun irradiance E
+vec4                 WorldParams;     # x,y = world size, z,w = 1 / world size
+vec4                 BlendParams;     # x = blend depth, y = slope threshold, z = sharpness, w = rvt mip
+vec4                 RvtParams;       # x = vt id, y = feedback capacity, z = splat resolution
+FTerrainGpuLayerGLSL Layers[8];       # the eight material layers (std140 rows of 48 B)
+vec4                 LayerParams;     # x = layer count, y = resolution, z = 1 / resolution, w = patch grid size

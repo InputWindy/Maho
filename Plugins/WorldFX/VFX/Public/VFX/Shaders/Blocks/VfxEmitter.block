@@ -1,0 +1,86 @@
+# =============================================================================================
+# VfxEmitter.block -- THE single source of truth for the GPU particle emitter block
+# (`VfxEmitterBlock as Emitter` on the GPU, `FGpuVfxEmitterUniform` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS Public/VFX/Shaders/Blocks/VfxEmitter.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/VFX/GeneratedUboLayout/VfxEmitter.generated.h
+#     KVfxEmitterOffset_<Field>   per-field std140 byte offset   (C++ side)
+#     KVfxEmitterSpan_<Field>     per-field byte span            (C++ side)
+#     KVfxEmitterBlockBytes       the whole block (272 B), padded to its largest alignment
+#     KVfxEmitterBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string) are
+# emitted by ONE std140 pass, so the CPU mirror and the GPU block cannot disagree about a field.
+#
+# WHY: this block used to be declared THREE times by hand -- the C++ mirror
+# `FGpuVfxEmitterUniform` (`Public/VFX/IVFX.h`) with its own twenty written-out byte offsets, the GLSL
+# declaration inside EACH of the three kernels that read it (`KVfxSimulateGlsl`,
+# `KVfxSortKeyGenGlsl`, `KVfxDrawIndirectArgsGlsl`), and the `272u` byte count in a `static_assert`.
+# Nothing compared them, so a field inserted in one copy shifted the other two silently -- and a block
+# that is silently 16 B longer than the shader believes is exactly the class of defect that ends as a
+# scrambled particle frame with no validation error pointing at it.
+#
+# Now:
+#   * `IVFX.h` includes the generated header inside `namespace VfxDetail` and pins EVERY field with
+#     `static_assert(offsetof(FGpuVfxEmitterUniform, F) == VfxDetail::KVfxEmitterOffset_F)`, i.e. the
+#     compiler's own answer against the GPU's, and the block's size against `KVfxEmitterBlockBytes`;
+#   * each of the three `.glsl` keeps the line `//@MAHO_UBO_BLOCK@` at exactly the position its
+#     hand-written `layout(std140, set = 0, binding = 0) uniform VfxEmitterBlock { ... } Emitter;` used
+#     to occupy (alongside one more marker per OTHER generated block it declares -- the six Set 0
+#     storage buffers and the sort push constant, see `VfxParticleBuffer.block` ..
+#     `VfxSortPassBlock.block`), and `Maho::BuildVfxKernelSource` (`VFX/VfxGpuPipeline.h`) splices that
+#     kernel's generated texts there in source order. This block's splice also emits
+#     `#define GD_UBO_BINDING <slot>` from `KVfxGpuEmitterUniformBinding`, the ONE constant
+#     `BindPassResources` binds with, so no shader text hard-codes the slot.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` inside a line starts a
+# trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# There is deliberately NO `glslprefix` here: every member of this block is spelled EXACTLY like its
+# C++ field, which is what the three kernels were authored against. The one exception is the last
+# field, whose C++ name carries its full meaning (`SoftParticleDepthFadeDistance`) while the GLSL has
+# shipped as `SoftFadeDistance` since the first device frame; `as` is the one place this block needs it,
+# because a GLSL member name is part of the shader source the kernels are written against.
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. add the member with the SAME name to `FGpuVfxEmitterUniform` in `Public/VFX/IVFX.h` and its
+#      `offsetof` assert next to the other per-field ones;
+#   3. rebuild -- the generated header, the spliced GLSL and the `static_assert`s all move together.
+# A field inserted in the MIDDLE fails the build in every translation unit that includes `IVFX.h` (the
+# assert for it and for EVERY field after it), which is the point.
+#
+# BYTE LAYOUT IS FROZEN AT 272 B. The block is one `CpuToGpu` memcpy per frame of a 512 B ring slot
+# (`KVfxGpuUniformSlotStride`), the descriptor-set shape and the four kernels were authored against it,
+# and `MahoSandbox` pins the size and every offset as a regression. Growing it is a deliberate ABI
+# change (bump the ring stride and the test together), never a side effect of adding a field.
+# =============================================================================================
+block VfxEmitterBlock as Emitter cppprefix VfxEmitter;
+
+vec4 Timing;                # x = delta seconds, y = elapsed seconds, z = curl strength, w = drag (1/s)
+vec4 LifetimeSpeed;         # x = lifetime min (s), y = lifetime max (s), z = speed min, w = speed max (m/s)
+vec4 Shape;                 # x = size start (m), y = size end (m), z = cone half-angle (rad), w = restitution
+vec4 ColorStart;            # rgba = the spawn colour
+vec4 ColorEnd;              # rgba = the death colour
+vec4 Origin;                # xyz = world-space spawn origin of the emitter
+vec4 Gravity;               # xyz = constant acceleration (m/s^2)
+vec4 CameraPosition;        # xyz = camera world position
+vec4 CameraDirection;       # xyz = camera forward axis (unit; the kernels normalise defensively)
+vec4 CollisionPlane;        # xyz = plane normal, w = plane constant: d = dot(p, xyz) - w
+vec4 SdfBounds;             # xyz = centre of the SDF world box, w = half extent (m)
+mat4 ViewProj;              # world -> clip; depth collision and the soft-particle fade read it
+
+# The trailing scalars: std140 packs them 4 B apart after the mat4 (offset 240 .. 268).
+uint ParticleCapacity;      # particle slots the pipeline owns (the dispatch's upper bound)
+uint Seed;                  # deterministic spawn seed: same seed, same particles
+uint SortMode;              # EVfxSortModeType value (0 None / 1 ViewDepth / 2 ViewDistance)
+uint SortTieBreakBits;      # low key bits reserved for the particle index (0 when SortMode is None)
+uint CollisionFlags;        # EVfxGpuCollisionFlagType bits (plane / SDF / scene depth)
+uint SpawnBudget;           # re-spawn budget in permille of the dead slots per frame
+uint Flags;                 # KVfxEmitterFlag bits (respawn-all / curl noise / two-sided)
+float SoftParticleDepthFadeDistance as SoftFadeDistance;  # metres; 0 = hard edge

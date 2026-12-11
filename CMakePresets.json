@@ -1,0 +1,102 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs-base",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "MAHO_BUILD_SAMPLES": "ON"
+      }
+    },
+    {
+      "name": "runtime",
+      "displayName": "Runtime - Visual Studio 2022 (Debug / Release / Shipping)",
+      "inherits": "vs-base",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping",
+        "MAHO_TARGET_TYPE": "Runtime"
+      }
+    },
+    {
+      "name": "editor",
+      "displayName": "Editor - Visual Studio 2022 (Debug / Release)",
+      "inherits": "vs-base",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
+        "MAHO_TARGET_TYPE": "Editor"
+      }
+    },
+    {
+      "name": "ninja-base",
+      "hidden": true,
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "MAHO_BUILD_SAMPLES": "ON"
+      }
+    },
+    {
+      "name": "ninja-runtime",
+      "displayName": "Runtime - Ninja Multi-Config (requires Ninja + compiler in PATH)",
+      "inherits": "ninja-base",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping",
+        "MAHO_TARGET_TYPE": "Runtime"
+      }
+    },
+    {
+      "name": "ninja-editor",
+      "displayName": "Editor - Ninja Multi-Config (requires Ninja + compiler in PATH)",
+      "inherits": "ninja-base",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
+        "MAHO_TARGET_TYPE": "Editor"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "runtime-debug",
+      "configurePreset": "runtime",
+      "configuration": "Debug"
+    },
+    {
+      "name": "runtime-release",
+      "configurePreset": "runtime",
+      "configuration": "Release"
+    },
+    {
+      "name": "runtime-shipping",
+      "configurePreset": "runtime",
+      "configuration": "Shipping"
+    },
+    {
+      "name": "editor-debug",
+      "configurePreset": "editor",
+      "configuration": "Debug"
+    },
+    {
+      "name": "editor-release",
+      "configurePreset": "editor",
+      "configuration": "Release"
+    },
+    {
+      "name": "ninja-runtime-debug",
+      "configurePreset": "ninja-runtime",
+      "configuration": "Debug"
+    },
+    {
+      "name": "ninja-editor-debug",
+      "configurePreset": "ninja-editor",
+      "configuration": "Debug"
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+# =============================================================================================
+# MaterialPushConstants.block -- THE single source of truth for the material push-constant range
+# (`MahoPushConstants` / `uPush`, 80 B: `mat4 Model` + four `uint32`).
+#
+# `maho_generate_ubo_layout(TARGET Material BLOCKS
+#                           Private/Shaders/Blocks/MaterialPushConstants.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/Material/GeneratedUboLayout/MaterialPushConstants.generated.h
+#     KMaterialPushOffset_<Field>   per-field std430 byte offset          (C++ side)
+#     KMaterialPushSpan_<Field>     per-field byte span                   (C++ side)
+#     KMaterialPushBlockBytes       the range size: the `VkPushConstantRange::size` to declare (80)
+#     KMaterialPushBlockGlsl        the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass. `KMaterialPushBlockBytes` IS
+# `KMaterialPushConstantBytes` (`Public/Material/IMaterial.h`, asserted equal there), i.e. the number
+# every material pipeline declares AND the number of bytes the draw path uploads.
+#
+# WHY THIS FILE EXISTS. The range used to be written twice:
+#   - `MaterialGlslEmitter.cpp` (`EmitDeclarations`, section 3), emitted into every generated shader,
+#   - `KMaterialFallbackVertexGlsl.glsl`, the stage that draws while a material is still compiling,
+# while the SIZE lived as a hand-written `80u` in the public header. A fifth word added to the block
+# would have left the pipeline declaring 80 bytes while the shader read 84 -- silently, with the extra
+# word reading whatever the previous draw left behind. Now the emitter appends this generated text, the
+# fallback stage splices it at its marker, and the size is the generated number.
+#
+# THE GLSL BLOCK NAME (`MahoPushConstants`) AND INSTANCE (`uPush`) ARE FROZEN: every generated material
+# shader reads `uPush.Model` / `uPush.InstanceId` / `uPush.MaterialFlags`, so a GLSL member name is part
+# of the ABI. The CPU payload has NO mirror struct: the draw path assembles the same 80 bytes as
+# `mat4` + four `uint32`, which is why this block's C++ guard is the size assertion in `IMaterial.h`
+# (the plugins that DO build a struct -- Foliage / Terrain / Water -- assert their own
+# `sizeof(...) == KMaterialPushConstantBytes` next to their pipeline).
+#
+# 80 B is inside Vulkan's guaranteed 128 B Mobile floor.
+# =============================================================================================
+block MahoPushConstants as uPush pushconstant cppprefix MaterialPush;
+
+mat4 Model;                # object -> world of this draw
+uint InstanceId;           # the material instance header index (`MahoHeaderBase()`)
+uint MaterialFlags;        # `FMaterialGpuHeader::MaterialFlags` bits (two-sided / masked / outline / ...)
+uint OutlineColorPacked;   # UNORM8x4 of the outline colour (a GPU-side compare / debug aid)
+uint Reserved;             # padding word: keeps the range at 80 B and a future field's slot warm

@@ -1,0 +1,35 @@
+# =============================================================================================
+# ExposureReadBuffer.block -- THE single source of truth for the exposure SSBO as the TONE MAP pass
+# reads it: `ExposureBuffer` at `binding 12`, READONLY, one `vec4` row.
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/ExposureReadBuffer.block)` emits, from ONE std430 pass,
+#
+#   KExposureReadBufferBinding             12 -- the descriptor slot the shader declares
+#   KExposureReadBufferSet                  0
+#   KExposureReadBufferBlockBytes          16 -- the whole block (one vec4 row)
+#   KExposureReadBufferOffset_Exposure      0 / Span 16
+#   KExposureReadBufferBlockGlsl           `layout(std430, set = 0, binding = 12) readonly buffer ...`
+#
+# WHY THIS IS A SECOND `.block` AND NOT A SECOND COPY OF A DECLARATION (`ExposureBuffer.block` is the
+# read-write sibling at `binding 13`):
+#   * the TONE MAP pass owns NO histogram, so its single storage-buffer descriptor is filled by
+#     `BindStorageBuffer(0, ExposureBuffer)` -- storage slot 0, i.e. `binding 12`;
+#   * the ADAPT pass fills slot 1 (`binding 13`) with the same buffer, because slot 0 there is the
+#     histogram.
+# One descriptor-set convention, two passes, two slots. A `.block` names ONE form (slot + access), so
+# the plugin needs one file per form; the GLSL block NAME (`ExposureBuffer`) and the member list are
+# identical in both, which is exactly the "same block, declared where it is used" the shaders have
+# always spelled by hand.
+#
+# The access qualifier is part of this file because it is part of the declaration: the tone map never
+# writes the state, and `readonly` is what lets the driver treat the fetch as a uniform read. The
+# generator emits the qualifier verbatim from the `readonly` clause.
+#
+# Layout / CPU mirror: see `ExposureBuffer.block` (`FPostProcessExposureState`, pinned by
+# `offsetof(FPostProcessExposureState, Exposure) == KExposureReadBufferOffset_Exposure` and
+# `sizeof(FPostProcessExposureState) == KExposureReadBufferBlockBytes`).
+# =============================================================================================
+block ExposureBuffer buffer readonly binding 12 cppprefix ExposureReadBuffer;
+
+vec4 Exposure as uExposure;  # x = the adapted multiplier, y = average log2 luminance, z = log2(exposure), w = spare

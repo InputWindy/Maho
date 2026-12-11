@@ -1,0 +1,47 @@
+# =============================================================================================
+# FoliageFrame.block -- THE single source of truth for the meadow per-frame uniform block.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageFrame.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageFrame.generated.h
+#     KFoliageOffset_<Field> / KFoliageSpan_<Field>   per-field byte offset / span (C++ side)
+#     KFoliageBlockBytes         the whole block (1408 B), padded to its largest alignment
+#     KFoliageBinding / KFoliageSet   the `binding = 0` / `set = 0` the GLSL text declares
+#     KFoliageBlockGlsl          the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# from ONE std140 pass, so `FFoliageGpuFrame`'s `offsetof` asserts in `Public/Foliage/IFoliage.h` and the
+# `layout(offset = N)` inside the text `BuildFoliageGlsl` splices are the same arithmetic.
+#
+# WHY: the block used to be declared THREE times by hand -- the C++ mirror `FFoliageGpuFrame`, the
+# `layout(set = 0, binding = 0) uniform FoliageFrame { ... } uFoliage;` declaration inside the PUBLIC
+# `KFoliageGlsl.glsl`, and the `1408` in a `static_assert`. Nothing compared them, so a field inserted in
+# the middle of one copy shifted the other two silently.
+#
+# BYTE LAYOUT IS FROZEN AT 1408 B: `mat4` (64) + fourteen `vec4` (224) + `vec4 FrustumPlanes[6]` (96) +
+# `vec4 InteractorPositions[32]` (512) + `vec4 InteractorStrengths[32]` (512). Every member after the
+# matrix is a `vec4`, so the std140 offsets ARE the C++ offsets with no padding to reason about -- which is
+# exactly why the two interactor tables can be the LAST two groups without a stride surprise. The body has
+# always read `uFoliage.uInteractorPositions[i]`, so the instance name and the `u` member prefix are part
+# of the shader source and stay word for word.
+# =============================================================================================
+block FoliageFrame as uFoliage cppprefix Foliage glslprefix u binding 0;
+
+mat4 ViewProj;                   # world -> clip (Reverse-Z)
+vec4 CameraPosition;             # xyz = eye, w = time (seconds)
+vec4 SunDirection;               # xyz = towards the sun, w = intensity
+vec4 WorldParams;                # x,y = height map extent, z,w = 1 / extent
+vec4 FieldParams;                # x,y = field centre, z = field edge, w = 1 / resolution
+vec4 FieldScroll;                # x,y = whole-texel scroll, z = dt, w = recovery speed
+vec4 BladeParams;                # x = height, y = width, z = tip exponent, w = field strength
+vec4 WindParams;                 # x = gust amplitude, y = gust frequency, z = gust speed, w = sway amplitude
+vec4 WindDirection;              # x,y = direction, z = sway frequency, w = sway speed
+vec4 TintRoot;                   # rgb = root colour, w = translucency strength
+vec4 TintTip;                    # rgb = tip colour, w = droop
+vec4 Translucency;               # rgb = the back-lit colour, w = reserved
+vec4 GroundBlend;                # x = ground blend, y = ground uv scale, z = translucency power, w = bend clamp
+vec4 Counts;                     # x = interactor count, y = blade capacity, z = slope threshold, w = density
+vec4 TerrainParams;              # x = water level, y = water clearance, z = texel metres, w = bend multiplier
+vec4 FrustumPlanes[6];           # xyz = normal, w = d  (inside: dot(n, p) + d >= 0)
+vec4 InteractorPositions[32];    # xyz = world position, w = radius
+vec4 InteractorStrengths[32];    # x = strength (the rest is padding)

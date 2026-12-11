@@ -1,0 +1,28 @@
+# =============================================================================================
+# MeshObjectPush.block -- THE per-draw PUSH CONSTANT range of the forward mesh path
+# (`ObjectPushConstantBlock` / `uObject`, 80 B).
+#
+# `maho_generate_ubo_layout(TARGET MeshFeature BLOCKS
+#                           Private/Shaders/Blocks/MeshObjectPush.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Projects/DefaultGame/Plugins/MeshFeature/GeneratedUboLayout/MeshObjectPush.generated.h
+#     KMeshObjectPushOffset_<Field>   per-field std430 byte offset          (C++ side)
+#     KMeshObjectPushSpan_<Field>     per-field byte span                   (C++ side)
+#     KMeshObjectPushBlockBytes       the range size = the `VkPushConstantRange::size` to declare (80)
+#     KMeshObjectPushBlockGlsl        the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass. `KMeshObjectPushBlockBytes` IS the
+# `Desc.PushConstantBytes` value and the number of bytes `Commands.PushConstants` uploads; nothing
+# recomputes it from a `sizeof` or a hand-counted `64 + 16`.
+#
+# THE GLSL BLOCK NAME (`ObjectPushConstantBlock`) AND INSTANCE (`uObject`) ARE FROZEN: the vertex body
+# reads `uObject.Model` / `uObject.BaseColor`, and a GLSL member name is part of the shader source.
+#
+# 80 B is inside Vulkan's guaranteed 128 B Mobile floor, which is the reason the block carries the
+# model matrix and the base colour in ONE range instead of two uploads.
+# =============================================================================================
+block ObjectPushConstantBlock as uObject pushconstant cppprefix MeshObjectPush;
+
+mat4 Model;     # object -> world of this draw
+vec4 BaseColor; # rgba = the per-primitive tint the fragment stage multiplies the albedo by

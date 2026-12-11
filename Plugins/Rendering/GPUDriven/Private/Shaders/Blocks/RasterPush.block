@@ -1,0 +1,17 @@
+# =============================================================================================
+# RasterPush.block -- `GPUDriven.ProgrammableRaster`'s push range (80 B, `FGPUDrivenProgrammableRasterPush`).
+#
+#   KRasterPushBlockBytes   80
+#   KRasterPushOffset_ViewProj 0 / Span 64
+#   KRasterPushOffset_Params  64 / Span 16   (`uvec4`: job count, width, height, reserved)
+#
+# THE VECTOR/SCALAR SPLIT IS DELIBERATE AND PINNED: the GLSL declares ONE `uvec4 uParams` while the
+#   C++ record declares four `std::uint32_t` (`JobCount` / `Width` / `Height` / `Reserved`), because
+#   a `mat4 + uvec4` is what the kernel was authored against and four scalars are what a caller can
+#   fill. `GPUDrivenInternal.h` pins each C++ scalar against the generated vector's lanes
+#   (`KRasterPushOffset_Params + 0 / 4 / 8 / 12`), so the two spellings are compared by the build.
+# =============================================================================================
+block RasterPush as uPush pushconstant cppprefix RasterPush;
+
+mat4 ViewProj as uViewProj;  # world -> clip
+uvec4 Params as uParams;     # x = job count, y = width, z = height, w = reserved

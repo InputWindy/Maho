@@ -1,0 +1,37 @@
+# =============================================================================================
+# TerrainPatchPush.block -- THE single source of truth for the CDLOD patch PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Terrain BLOCKS Private/Shaders/Blocks/TerrainPatchPush.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Terrain/GeneratedUboLayout/TerrainPatchPush.generated.h
+#     KTerrainPatchOffset_<Field> / Span_<Field>   per-field std430 byte offset / span
+#     KTerrainPatchBlockBytes    the PUSH CONSTANT range size (64 B) -- exactly the value
+#                                `vkCmdPushConstants` / `IRHICommandList::PushConstants` is called with
+#     KTerrainPatchBlockGlsl     the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass. A `pushconstant` block takes neither `set` nor `binding` (it is not
+# descriptor-backed), which is why the generated header carries neither.
+#
+# The C++ mirror is `FTerrainPatchInstance` in `Public/Terrain/ITerrain.h` (the CDLOD node record the
+# quadtree emits), field for field and in this order: `vec4` first, then the 4-byte scalars, then the
+# trailing `vec2` at offset 48. std430 has no 16 B floor, so the record is EXACTLY 64 B with no padding --
+# `ITerrain.h` pins every offset against `KTerrainPatchOffset_<Field>` and the size against
+# `KTerrainPatchBlockBytes`, so a reorder is a build failure instead of a wobbling patch lattice.
+#
+# `glslprefix uPatch` + instance `uPatch` keeps the body's `uPatch.uPatchWorldOffset` spelling intact:
+# the GLSL member prefix and the instance name are part of the shader source, so they stay word for word.
+# =============================================================================================
+block TerrainPatchPush as uPatch cppprefix TerrainPatch glslprefix uPatch pushconstant;
+
+vec4  UvRect;            # (MinU, MinV, MaxU, MaxV) of the patch inside the height-field UV space
+vec2  WorldOffset;       # world XZ of the patch's MINIMUM corner (the quad's origin)
+float ScaleXZ;           # patch edge length in metres
+float MorphStart;        # distance (m) where the vertex morph starts for this patch
+float MorphEnd;          # distance (m) where the vertex morph reaches the parent lattice (t == 1)
+float MinHeight;         # lowest height of the patch's covered texels (metres)
+float MaxHeight;         # highest height of the patch's covered texels (metres) -- the AABB's top
+uint  LodLevel;          # quadtree level (0 == the root, LodLevels - 1 == the finest)
+vec2  WorldCenter;       # world XZ of the patch's centre (diagnostics / selection bookkeeping)
+float BoundingRadius;    # radius of the patch's bounding sphere (metres)
+uint  Flags;             # reserved flags; zero today, kept so the record is 64 B without padding

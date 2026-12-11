@@ -1,0 +1,30 @@
+# =============================================================================================
+# InstanceScatterRows.block -- THE single source of truth for the delta-scatter kernel's ROW input
+# (`InstanceScatterRows`; the `StreamingCore.InstanceDelta` ring, Set 0 storage slot 0).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/InstanceScatterRows.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/InstanceScatterRows.generated.h
+#     KInstanceScatterRowsBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KInstanceScatterRowsBinding       the descriptor binding the generated GLSL declares (12)
+#     KInstanceScatterRowsSet           the descriptor set (0)
+#     KInstanceScatterRowsOffset_<F> / KInstanceScatterRowsSpan_<F>
+#     KInstanceScatterRowsBlockGlsl     the GLSL declaration
+#
+# WHY: one row is `FUnifiedInstanceScatterRowGpu` (`176 B` = 44 words), but the RING is uploaded as a
+# flat `uint[]` and the kernel unpacks it with named word bases (`KRowWords = 44`,
+# `KBoundsWord = 4`, `KMetaWord = 12`, `KCustomWord = 28`). Those bases are the CPU struct's
+# `offsetof`s divided by 4 -- `FUnifiedInstanceScatterRowGpu` pins them with `static_assert` -- so the
+# one thing this `.block` has to own is the declaration: binding, set, `readonly`, and a runtime array
+# starting at byte 0.
+#
+# The SAME buffer is NOT re-declared anywhere else (unlike the request array, which three kernels read
+# with different access qualifiers): the scatter pass is its only consumer.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block InstanceScatterRows buffer binding 12 readonly cppprefix InstanceScatterRows;
+
+uint uRows[];  # 44 words per row: [0] index [1] generation [2] flags [3] reserved [4..43] payload

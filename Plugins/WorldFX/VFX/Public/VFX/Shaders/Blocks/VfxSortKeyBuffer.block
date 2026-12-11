@@ -1,0 +1,23 @@
+# =============================================================================================
+# VfxSortKeyBuffer.block -- THE single source of truth for the Set 0 sort-key SSBO (binding 15).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxSortKeyBuffer.block)` emits, from ONE std430
+# pass, `KVfxSortKeyBufferBinding` (15), `KVfxSortKeyBufferSet` (0),
+# `KVfxSortKeyBufferBlockBytes` (0 -- the runtime array IS the whole block) and
+# `KVfxSortKeyBufferBlockGlsl`.
+#
+# WHAT IT HOLDS: one 32-bit key per sort slot, `(quantised far-first view depth << TieBreakBits) |
+# particleIndex` (Niagara's `SortKey |= EmitterKey` trick from `NiagaraSortKeyGen.usf`, generalised to
+# the whole word). Slots in `[AliveCount, SortCapacity)` carry `0xFFFFFFFF`, which sorts after every
+# live key, so the bitonic network never has to know where the live prefix ends. Written by pass 2a,
+# then permuted in place by the compare-exchange stages -- allocated at `SortCapacity`, the padded
+# power-of-two length, not at `MaxParticles`.
+#
+# The declaration used to be hand-written in `KVfxSortKeyGenGlsl` and `KVfxBitonicSortGlsl`.
+# BINDING 15 IS FROZEN (Set 0 storage group `12 .. 19`): `KVfxGpuSortKeySlot` in
+# `VFX/VfxGpuPipeline.h` is `KVfxSortKeyBufferBinding - KStorageBufferBindingBase`.
+# =============================================================================================
+block VfxSortKeyBuffer buffer binding 15 cppprefix VfxSortKeyBuffer;
+
+# One 32-bit sort key per padded sort slot; `0xFFFFFFFF` marks a padding slot.
+uint SortKeys[];

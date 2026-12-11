@@ -1,0 +1,71 @@
+# =============================================================================================
+# ResolveView.block -- THE single source of truth for the visibility-resolve uniform block (3 744 B).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/ResolveView.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/ResolveView.generated.h
+#     KResolveOffset_<Field> / KResolveSpan_<Field> / KResolveBlockBytes (3 744) / KResolveBlockGlsl
+#     KResolveStructBytes_Materials (112) / KResolveStride_Materials (112)
+#     KResolveOffset_Materials_<Member> (the 13 record members)
+#
+# from ONE std140 pass, so `FGPUDrivenVisResolveView` / `FGPUDrivenVisMaterial` in `GPUDrivenInternal.h`
+# (every member pinned against the compiler's own `offsetof`) and the `layout(offset = N)` inside the GLSL
+# are the same arithmetic. The block used to be hand-written TWICE -- `KVisResolveFragmentBody.glsl` and
+# `KThinNormalFragmentShader.glsl` each carried a `struct Material` plus a full `ResolveView` declaration,
+# two copies of one ABI that could only drift apart.
+#
+# WHY THE RECORD IS DEFINED HERE (and not `external`):
+#   both readers are SEPARATE fragment sources that contain neither `KFragmentShaderBodyPart1.glsl` (whose
+#   `struct Material` belongs to the forward path's SSBO) nor each other, so this file is the ONE place the
+#   record can live. The generator emits the definition BEFORE the block declaration, so `Material
+#   Materials[32]` is declared against a type the same text just defined, and each of the two stages
+#   splices the WHOLE thing at its own `//@MAHO_UBO_BLOCK@` marker. The forward opaque stage must never
+#   splice this text: it declares its own `struct Material` for the material SSBO, and two definitions in
+#   one source is a redefinition error.
+#
+# WHO READS IT (one upload, two stages, `set 0, binding 0`):
+#   * `GPUDriven.VisResolve`        -- `KVisResolveFragmentHeader + KVisResolveFragmentBody`;
+#   * `GPUDriven.EmitThinNormalRoughness` -- `KThinNormalFragmentShader`, which reads the roughness out of
+#     the SAME inline material table (it is already uploaded once per view per frame).
+#
+# `glslprefix u` reproduces the shipped member names exactly (`uViewProj`, `uScreen`, `uMaterials`, ...).
+#
+# ADDING A FIELD: add one line here in the position it occupies and the member with the SAME name to
+# `FGPUDrivenVisResolveView`; the `offsetof` asserts in `GPUDrivenInternal.h` fail the build everywhere if
+# the two disagree. A field inserted in the middle of `Material` shifts every later member in BOTH stages
+# at once, which is exactly what the generated `layout(offset = N)` makes impossible to miss.
+# =============================================================================================
+block ResolveView as uResolve cppprefix Resolve glslprefix u;
+
+# The 112 B inline material record: the resolve block carries its own copy of the shading inputs because a
+# Set 0 descriptor set spends ALL FOUR storage-buffer slots on the instance / range / index / vertex pools.
+struct Material
+{
+    vec4  BaseColor;           # rgb = linear base colour, a = opacity
+    vec4  Emissive;            # rgb = emissive colour, a = emissive intensity
+    float Roughness;           # 0 = mirror, 1 = fully diffuse
+    float Metalness;           # 0 = dielectric, 1 = metal
+    uint  AlbedoSlot;          # Set 1 bindless slot of the albedo map
+    uint  Flags;               # bit 0 = normal map, bit 1 = ORM map, bit 2 = emissive map
+    uint  NormalSlot;          # Set 1 bindless slot of the normal map
+    uint  OrmSlot;             # Set 1 bindless slot of the ORM map
+    uint  ShadingModel;        # 0 DefaultLit .. 6 CustomLighting (mirrors `EGPUDrivenShadingModelType`)
+    uint  BlendMode;           # 0 Opaque 1 Masked 2 Translucent 3 Additive 4 PremultipliedAlpha
+    vec4  ShadowTintAndDirect; # rgb = the stylised dark-side tint, w = DirectLightScale
+    vec4  SurfaceExtra;        # xy = UvTiling, z = ShadowDirectLightScale, w = AlphaCutoff
+    uvec4 EmissiveExtra;       # x = emissive slot, y = shading bin, z = material instance index, w = generation
+};
+
+mat4 ViewProj;        # world -> clip of the view the visibility buffer was rasterised with
+vec4 LightDir;        # xyz = the direction TOWARD the sun (unit), w reserved
+vec4 CameraPos;       # xyz = the eye, w reserved
+vec4 Screen;          # xy = viewport size in pixels, zw = 1 / size
+vec4 Reserved;        # the matrix block's 16 B tail (keeps `MaterialParams` on its shipped offset)
+vec4 MaterialParams;  # x = how many entries of `Materials` are live
+# The resolve validates the two ids it reads against the counts in `Params`; it used to reject
+# `RangeId >= 4096`, a hard-coded ceiling that happened to equal the range capacity while the visibility
+# writer packs 16 bits, so a legal range above 4095 was silently discarded and a corrupt one below it
+# dereferenced the wrong record.
+vec4 Params;          # x = live instance count, y reserved, z = live mesh range count, w reserved
+Material Materials[32]; # one record per registered material (the capacity is a HARD contract)

@@ -1,0 +1,35 @@
+# =============================================================================================
+# UpsamplePush.block -- THE single source of truth for the Bloom upsample's PUSH CONSTANT
+# (`UpsamplePush` on the GPU -- the block is UNNAMED there, so its member is read bare -- and a plain
+# `float` on the CPU, `PostProcess.BloomUpsample`).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/UpsamplePush.block)` emits, from ONE std430 pass,
+#
+#   KUpsamplePushBlockBytes             4 -- and for a `pushconstant` block that number IS the
+#                                          `VkPushConstantRange::size` to declare
+#   KUpsamplePushOffset_LevelWeight     0
+#   KUpsamplePushSpan_LevelWeight       4
+#   KUpsamplePushBlockGlsl             the declaration, the member carrying `layout(offset = 0)`
+#
+# A push constant is NOT descriptor-backed, so this file takes no `binding` and no `set`: the generator
+# REJECTS both on a `pushconstant` block rather than inventing a slot. Vulkan lays a push constant range
+# out std430, which is why the generated declaration spells `layout(push_constant, std430)`.
+#
+# WHY IT EXISTS: the per-LEVEL weight changes per dispatch, so it cannot live in the per-frame uniform
+# block (one upload per frame, four upsample steps). It used to be declared by hand in
+# `KBloomUpsampleBody.glsl` AND hand-measured a second time as `sizeof(float)` at both the pipeline's
+# `PushConstantBytes` and the `PushComputeConstants` call site. Three spellings of one 4-byte push: if
+# the shader grew a second member, the two `sizeof(float)` call sites would silently truncate it.
+#
+# Now the `.glsl` keeps `//@MAHO_UBO_BLOCK@`, `PostProcessShaders.h` splices `KUpsamplePushBlockGlsl`,
+# and `PostProcessModule.cpp` declares the range and pushes with `KUpsamplePushBlockBytes`, so the
+# pipeline layout, the push call and the shader declaration read ONE number.
+#
+# THE BLOCK HAS NO INSTANCE NAME: `layout(push_constant) ... uniform UpsamplePush { ... };` declares the
+# member `uLevelWeight` at file scope, which is exactly what the kernel has always written. The
+# generator emits `};` with no instance when the `block` line has no `as` clause.
+# =============================================================================================
+block UpsamplePush pushconstant cppprefix UpsamplePush;
+
+float LevelWeight as uLevelWeight;  # the weight of THIS pyramid level in the tent accumulation

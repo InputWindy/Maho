@@ -1,0 +1,46 @@
+# =============================================================================================
+# SdfCompositePush.block -- THE single source of truth for `VoxelSDF.CompositeObjects`'s PUSH CONSTANT
+#                           range (5 `vec4` rows, 80 B; `GlobalDistanceFieldCompositeObjects.usf:46-180`).
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfCompositePush.block ...)`
+# turns this file into, at BUILD TIME,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfCompositePush.generated.h
+#     KSdfCompositePushOffset_<Field>   per-field std430 byte offset          (C++ side)
+#     KSdfCompositePushSpan_<Field>     per-field byte span                   (C++ side)
+#     KSdfCompositePushBlockBytes       the range size = `VkPushConstantRange::size` (80)
+#     KSdfCompositePushBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY THIS FILE EXISTS. Exactly the same three-way duplication `SdfCullPush.block` documents: the GLSL
+# declaration lived in `KSdfCompositeObjectsGlsl.glsl`, the CPU mirror in `FSdfCompositePushConstants`, and
+# the range size in the pipeline descriptor. `KSdfCompositePushBlockBytes` replaces both numbers, and the
+# `offsetof` asserts in `VoxelSDFShaders.h` pin every field against this file.
+#
+# 80 B is deliberate: the Vulkan 1.3 guaranteed push-constant budget is 128 B, so this block needs no
+# device feature -- `VoxelSDFShaders.h` asserts that too.
+#
+# `Culled.x` is the LIVE count the cull kernel reported. It is only an UPPER BOUND on the dispatch: the
+# kernel clamps it against `uCulledCount` (the buffer's own word), which is why the two are not merged.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> as <InstanceName> pushconstant [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>;
+# =============================================================================================
+block SdfCompositePush as uPush pushconstant cppprefix SdfCompositePush glslprefix u;
+
+# Ring centre in translated world (`xyz`) + the ring's voxel size (`w`).
+vec4 RingCenterVoxelSize;
+
+# Ring wrap anchor in translated world (`xyz`) + the `R8` decode range (`w`).
+vec4 WrapAnchorMaxDistance;
+
+# Wrapped box begin texel (`xyz`) + the cascade's influence radius (`w`).
+vec4 BoxBeginInfluence;
+
+# Box texel count (`xyz`) + the ring resolution (`w`).
+uvec4 BoxCountResolution;
+
+# `x` = the cull kernel's live count (an upper bound); `y`/`z`/`w` reserved (zero, so the block is
+# deterministic).
+uvec4 Culled;

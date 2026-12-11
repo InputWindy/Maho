@@ -1,0 +1,37 @@
+# =============================================================================================
+# ExposureBuffer.block -- THE single source of truth for the exposure SSBO as the ADAPT pass
+# writes it: `ExposureBuffer` at `binding 13`, READ-WRITE, one `vec4` row.
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/ExposureBuffer.block)` emits, from ONE std430 pass,
+#
+#   KExposureBufferBinding             13 -- the descriptor slot the shader declares
+#   KExposureBufferSet                  0
+#   KExposureBufferBlockBytes          16 -- the whole block (one vec4 row)
+#   KExposureBufferOffset_Exposure      0 / Span 16
+#   KExposureBufferBlockGlsl           the declaration, `layout(offset = 0) vec4 uExposure;`
+#
+# THE SAME 16 BYTES ARE DECLARED TWICE IN THE PLUGIN, AT TWO DIFFERENT SLOTS, and that is a fact of the
+# descriptor sets, not a redundancy:
+#
+#   * the ADAPT pass binds the histogram at storage slot 0 (`binding 12`) and the exposure state at
+#     storage slot 1 (`binding 13`) -- it is the pass that WRITES the state, so it declares this
+#     read-write block: THIS file;
+#   * the TONE MAP pass binds the exposure state at storage slot 0 (`binding 12`), because that pass owns
+#     no histogram at all, and it only READS the state -- so it declares a `readonly` block with the
+#     SAME GLSL block name at the other slot: `ExposureReadBuffer.block`.
+#
+# Two `.block` files (two slots, two access qualifiers, two generated headers) with one block name and
+# one member list is the honest spelling: a single file cannot name two descriptor slots, and collapsing
+# the two passes onto one slot would renumber a frozen descriptor-set layout.
+#
+# WHY THE CPU STRUCT IS NOT THE BLOCK: `FPostProcessExposureState` splits this vec4 row into four named
+# scalars (`Exposure` / `AverageLogLuminance` / `LogExposure` / `Reserved`) for the CPU's readability,
+# while the shader wants one 16 B row. The generated offset therefore pins the ROW start
+# (`offsetof(FPostProcessExposureState, Exposure) == KExposureBufferOffset_Exposure`), and the
+# intra-row packing stays pinned by the hand-written asserts next to the struct -- no number is written
+# twice, and `sizeof` is pinned against `KExposureBufferBlockBytes`.
+# =============================================================================================
+block ExposureBuffer buffer binding 13 cppprefix ExposureBuffer;
+
+vec4 Exposure as uExposure;  # x = the adapted multiplier, y = average log2 luminance, z = log2(exposure), w = spare

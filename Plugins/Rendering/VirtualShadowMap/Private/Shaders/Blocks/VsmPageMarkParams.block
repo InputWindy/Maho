@@ -1,0 +1,26 @@
+# =============================================================================================
+# VsmPageMarkParams.block -- THE single source of truth for the per-pixel page-marker's uniform block
+# (`set 0, binding 0`: `uniform VsmPageMarkParams { ... } U;`, 192 B).
+#
+#   KVsmPageMarkParamsBlockBytes      192
+#   KVsmPageMarkParamsBinding / Set   0 / 0
+#   KVsmPageMarkParamsOffset_<Field>  0 / 64 / 128 / 144 / 160 / 176
+#
+# WHY A SECOND 192 B BLOCK AND NOT A REUSE OF `VsmMarkingParams`: the two kernels need DIFFERENT
+#   rows -- this one needs `ViewToClip` and `ViewSizeAndInvSize` (UE's `View.ViewToClip` diagonal and
+#   `View.ViewSizeAndInvSize`, `VirtualShadowMapProjectionCommon.ush:38-46`, which is how the marker
+#   derives the world radius of one primary-view pixel) while the S3 marking kernel needs neither.
+#   Two blocks, two uploads, two `.block` files; what they share is the `Vsm` GLSL member prefix so
+#   both bodies read `U.VsmScreenParams` and mean the same thing.
+#
+# The C++ mirror is `FVsmPageMarkerUniforms` (`VsmGpuPageMarker.cpp`), which pins every row's
+#   `offsetof` against the generated numbers and the whole struct against `KVsmPageMarkParamsBlockBytes`.
+# =============================================================================================
+block VsmPageMarkParams as U cppprefix VsmPageMarkParams glslprefix Vsm binding 0;
+
+mat4  InvViewProj;       # clip -> world of the PRIMARY view (Vulkan NDC: y down, z in [0,1], Reverse-Z)
+mat4  ViewToClip;        # view -> clip of the SAME view: its diagonal + depth column give the footprint
+vec4  ViewSizeAndInvSize; # x, y = extent in pixels; z, w = 1/extent (UE's `View.ViewSizeAndInvSize`)
+vec4  ScreenParams;      # x, y = the primary view's extent; z, w = 1/extent
+vec4  Dilation;          # x = directional page-dilation border, y = local one, z, w unused
+uvec4 MarkMeta;          # x = pageTableEntries, y = projectionCount, z = PixelStride.x, w = .y

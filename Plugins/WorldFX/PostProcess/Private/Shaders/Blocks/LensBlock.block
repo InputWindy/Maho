@@ -1,0 +1,39 @@
+# =============================================================================================
+# LensBlock.block -- THE single source of truth for the lens composition's uniform block
+# (`LensBlock as uLens` at `set 0, binding 1`, `Maho::FPostProcessLensBlock` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/LensBlock.block)` emits, from ONE std140 pass,
+#
+#   KLensBlockBytes          160 -- one 64-byte matrix + six vec4 rows
+#   KLensBinding               1 -- slot 1, next to the `PostProcessBlock` at slot 0
+#   KLensSet                   0
+#   KLensOffset_<Field> / KLensSpan_<Field>     per-field offsets / spans
+#   KLensBlockGlsl           the GLSL declaration, every member `layout(offset = N)`
+#
+# SLOT 1 IS NOT NEGOTIABLE: a lens kernel splices BOTH snippets -- `KPostProcessGlsl` (which declares
+# `PostProcessBlock` at slot 0) and `KLensComputeBody` (this block) -- so the two must not collide. The
+# generated text names `binding = 1` literally and `KLensBinding` is that same number, which is what
+# keeps the descriptor-set layout and the bind call from holding a copy of it.
+#
+# WHY: the block used to be declared twice by hand (the struct in the public header and the
+# `layout(std140, binding = 1) uniform LensBlock { ... } uLens;` in `KLensComputeBody.glsl`) plus a
+# hand-written `160`. `FLocalExposureParams::MinGain` / `MaxGain` reach the GPU THROUGH this block, so a
+# shifted row is not a cosmetic defect: the kernel would read the authored gain from the wrong row and
+# silently fall back to whatever float happened to live there.
+#
+# Now `KLensComputeBody.glsl` keeps `//@MAHO_UBO_BLOCK@`, `BuildLensSource` splices `KLensBlockGlsl`
+# after the `PostProcessBlock`, and `IPostProcess.h` pins every field of `FPostProcessLensBlock`.
+#
+# SYNTAX: see `PostProcessBlock.block`. `glslprefix uLens` reproduces the `uLensInvViewProj` ..
+# `uLensGain` names.
+# =============================================================================================
+block LensBlock as uLens cppprefix Lens glslprefix uLens binding 1;
+
+mat4 InvViewProj;     # this frame's UNJITTERED inverse(Projection * View) (depth -> view depth)
+vec4 LocalExposure;   # x = enabled, y = detail compression, z = highlight tame, w = shadow lift
+vec4 Ranges;          # x = highlight pivot, y = shadow pivot, z = spatial sigma, w = luma sigma
+vec4 MotionBlur;      # x = enabled, y = shutter fraction, z = max blur px, w = sample count
+vec4 DepthOfField;    # x = enabled, y = focal mm, z = f-stop, w = focus distance
+vec4 Sensor;          # x = sensor height mm, y = max CoC px, z = resolution height, w = spare
+vec4 Gain;            # x = min gain, y = max gain (FLocalExposureParams::MinGain / MaxGain)

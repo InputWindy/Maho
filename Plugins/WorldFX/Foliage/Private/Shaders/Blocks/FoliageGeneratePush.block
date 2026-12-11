@@ -1,0 +1,31 @@
+# =============================================================================================
+# FoliageGeneratePush.block -- THE single source of truth for the `Foliage.Generate` PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageGeneratePush.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageGeneratePush.generated.h
+#     KFoliageGeneratePushOffset_<Field> / Span_<Field>   per-row std430 byte offset / span
+#     KFoliageGeneratePushBlockBytes   the PUSH CONSTANT range size (80 B) -- exactly the `SizeBytes`
+#                                  `IRHICommandList::PushConstants` is called with
+#     KFoliageGeneratePushBlockGlsl    the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass (a `pushconstant` block has no `set` / `binding`: it is not descriptor-backed).
+#
+# THE MIRROR IS FLAT, THE GLSL IS FIVE ROWS: `FFoliageGeneratePush` (`Public/Foliage/IFoliage.h`) declares
+# the twenty scalars the module fills (`LayerIndex`, `CountX`, ..., `MaxBlades`, ...) because it writes them
+# one by one, while the kernel reads five rows (`uLayer`, `uGrid`, `uRing`, `uBlade`, `uBudget`). Both are
+# 80 B and every scalar sits at the same byte: the header pins `offsetof(F, <row first scalar>) ==
+# KFoliageGeneratePushOffset_<Row>` and every following scalar at `+4 / +8 / +12`, so "flat scalar N" and
+# "row N / 4, component N % 4" are the SAME layout by proof, not by convention.
+#
+# The rows are `ivec4` for the two integer rows and `vec4` for the three float rows ON PURPOSE: a row is
+# one 16-byte push-constant word, so a capture tool can read the block without decoding a bit field.
+# =============================================================================================
+block FoliageGeneratePush as uGen cppprefix FoliageGeneratePush pushconstant;
+
+ivec4 Layer as uLayer;    # x = layer index, y / z = cell counts, w = seed
+vec4  Grid as uGrid;      # x / y = centre, z = spacing, w = jitter
+vec4  Ring as uRing;      # x / y = annulus, z / w = the fade window
+vec4  Blade as uBlade;    # x = layer density, y / z = the per-cell scale range, w unused
+ivec4 Budget as uBudget;  # x = blade capacity

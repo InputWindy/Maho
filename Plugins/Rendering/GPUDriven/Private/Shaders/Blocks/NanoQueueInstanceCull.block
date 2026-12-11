@@ -1,0 +1,20 @@
+# =============================================================================================
+# NanoQueueInstanceCull.block -- THE single source of truth for the plan-B queue as PHASE A sees it
+# (`set 0, binding 15`: `NanoQueue { uint uWords[]; }`).
+#
+#   KNanoQueueInstanceCullBinding      15
+#   KNanoQueueInstanceCullSet           0
+#   KNanoQueueInstanceCullBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KNanoQueueInstanceCullOffset_Words  0 / Span 0
+#
+# Phase A (one lane per instance) declares the node table at slot 1 (`binding 14`) and the queue
+#   after it at slot 2 (`binding 15`) -- the reverse of the BFS pass, which reads the queue at
+#   slot 1 and the node table at slot 2. The BUFFER is one; the DECLARATIONS are per pass, so each
+#   has its own `.block` and its own generated `binding` constant. `KNanoQueueArgs` (12),
+#   `KNanoQueueBfs` (14) and this one (15) are pinned against `KStorageBufferBindingBase` in
+#   `GPUDrivenInternal.h`.
+# =============================================================================================
+block NanoQueue buffer binding 15 cppprefix NanoQueueInstanceCull;
+
+# The same header + ping-pong windows the other two declarations read, at THIS pass's slot 2.
+uint Words[] as uWords;

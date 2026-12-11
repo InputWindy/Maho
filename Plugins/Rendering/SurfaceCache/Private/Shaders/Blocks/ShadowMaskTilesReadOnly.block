@@ -1,0 +1,46 @@
+# =============================================================================================
+# ShadowMaskTilesReadOnly.block -- THE single source of truth for the W3-2 shadow-mask STORAGE
+#                                  BUFFER, READ-ONLY variant (the `SurfaceCache.Relight` kernel).
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/ShadowMaskTilesReadOnly.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/ShadowMaskTilesReadOnly.generated.h
+#     KShadowMaskTilesRoBinding      the descriptor binding the emitted GLSL declares (15)
+#     KShadowMaskTilesRoSet          the descriptor set (0)
+#     KShadowMaskTilesRoOffset_<F>   per-field std430 byte offset          (C++ side)
+#     KShadowMaskTilesRoSpan_<F>     per-field byte span                   (C++ side)
+#     KShadowMaskTilesRoBlockBytes   the FIXED header (the runtime array has no bound)
+#     KShadowMaskTilesRoBlockGlsl    the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY A SECOND FILE INSTEAD OF ONE. GLSL's `readonly` qualifier is part of the DECLARATION, not of the
+# layout: the relight kernel only READS the mask, so its declaration must stay `readonly` (dropping it
+# would be a lie about intent and a lost read-only fast path), while the shadow-mask kernel writes the
+# same bytes with `atomicAnd` / `atomicOr` and therefore may not declare it `readonly`. One `.block`
+# emits one declaration, so the pair is two files -- and `SurfaceCacheShaders.h` pins them together:
+#
+#   static_assert(KShadowMaskTilesBinding   == KShadowMaskTilesRoBinding);
+#   static_assert(KShadowMaskTilesSet       == KShadowMaskTilesRoSet);
+#   static_assert(KShadowMaskTilesBlockBytes == KShadowMaskTilesRoBlockBytes);
+#   static_assert(offsetof/typeof-member pairs agree byte for byte)
+#
+# so the two variants CANNOT describe different bytes -- the only permitted difference is the access
+# qualifier, which is exactly the difference the two kernels need.
+#
+# The block name (`SurfaceCacheShadowMaskTiles`) and its one member are FROZEN shader identifiers: the
+# relight body reads `uSurfaceCacheShadowMaskTiles[...]` through the `SurfaceCacheShadowMaskFactor`
+# helper, and the mask kernel writes the very same array.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+# `[]` is the runtime-sized array: the block's LAST member, and the reason
+# `KShadowMaskTilesRoBlockBytes` (the FIXED header) is `0` -- the array starts at byte 0.
+# =============================================================================================
+block SurfaceCacheShadowMaskTiles buffer readonly binding 15 cppprefix ShadowMaskTilesRo;
+
+# The very same word the mask kernel writes: 7-bit factor in bits 0..6 plus the `complete` bit.
+uint ShadowMaskTiles[] as uSurfaceCacheShadowMaskTiles;

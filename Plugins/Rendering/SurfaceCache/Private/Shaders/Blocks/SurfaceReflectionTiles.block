@@ -1,0 +1,39 @@
+# =============================================================================================
+# SurfaceReflectionTiles.block -- THE single source of truth for the per-tile reflection
+# classification word array, the `writeonly` SSBO at Set 0 binding 12 the trace kernel fills.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceReflectionTiles.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceReflectionTiles.generated.h
+#     KSurfaceReflectionTilesBinding       the descriptor binding the emitted GLSL declares (12)
+#     KSurfaceReflectionTilesSet           the descriptor set (0)
+#     KSurfaceReflectionTilesOffset_<F>    per-field std430 byte offset          (C++ side)
+#     KSurfaceReflectionTilesBlockBytes    the FIXED header (0: the runtime array starts at byte 0)
+#     KSurfaceReflectionTilesBlockGlsl     the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass.
+#
+# WHY THIS FILE EXISTS. `KSurfaceReflectionTraceGlsl.glsl` declared the buffer by hand
+# (`layout(std430, binding = 12) writeonly buffer SurfaceReflectionTiles { uint uTileData[]; };`) while
+# the module bound Set 0 storage slot 0 and sized the buffer as `tiles * sizeof(std::uint32_t)` from its
+# own arithmetic. The `.block` now owns the block, and `KSurfaceReflectionTilesBinding -
+# KStorageBufferBindingBase` is the slot the module binds, so the shader's number and the CPU's slot are
+# one number.
+#
+# `writeonly` IS THE KERNEL'S REAL ACCESS, and it is the ONLY declaration of this buffer in the
+# plugin: the trace kernel classifies its own tile in shared memory and writes the packed word once
+# (`uTileData[TileIndex] = uint(Type)`), and the temporal kernel reads the tracer's STORAGE IMAGES
+# (bindings 20..23), never this array. There is therefore no `readonly` twin to keep in step.
+#
+# THE ELEMENT IS A FLAT `uint`: the word packs `type | smooth << 8 | rough << 16` (a render-state
+# classification, not a record), so a `.block` record would have to re-derive the packing this file
+# deliberately leaves to the writers.
+#
+# `binding 12` is a LITERAL on purpose (frozen Set 0 storage group: `KStorageBufferBindingBase + 0`).
+# =============================================================================================
+block SurfaceReflectionTiles buffer writeonly binding 12 cppprefix SurfaceReflectionTiles;
+
+# One packed classification word per 8x8 tile: the runtime-sized array IS the buffer (byte 0).
+uint TileData[] as uTileData;

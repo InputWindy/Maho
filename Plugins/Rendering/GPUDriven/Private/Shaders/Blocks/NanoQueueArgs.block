@@ -1,0 +1,23 @@
+# =============================================================================================
+# NanoQueueArgs.block -- THE single source of truth for the plan-B queue as the 1-thread ARGUMENT
+# PROBE sees it (`set 0, binding 12`: `NanoQueue { uint uWords[]; }`).
+#
+#   KNanoQueueArgsBinding      12
+#   KNanoQueueArgsSet           0
+#   KNanoQueueArgsBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KNanoQueueArgsOffset_Words  0 / Span 0
+#
+# ONE BUFFER, THREE BINDINGS, THEREFORE THREE FILES: the bounded NanoObject BFS binds the same
+#   queue at slot 1 (`binding 14`, `NanoQueueBfs.block`) and at slot 2 (`binding 15`,
+#   `NanoQueueInstanceCull.block`), because each pass declares a different number of storage
+#   buffers -- the argument probe declares exactly ONE and it is this one. A `.block` bakes its
+#   `binding`, so a shared file would leave two of the three pipelines with an unbound slot.
+#
+# The word layout (`K_NANO_W_LEVEL_OUT` .. `K_NANO_W_CLUSTER_ARGS`) is `KNanoCommonGlsl.glsl`'s
+#   `#define` ladder, never this declaration: the queue is one flat word array whose HEADER the
+#   `#define`s describe, which is what lets the header grow without re-declaring the block.
+# =============================================================================================
+block NanoQueue buffer binding 12 cppprefix NanoQueueArgs;
+
+# The queue's header words (`K_NANO_W_*`) followed by the two ping-ponged node / cluster windows.
+uint Words[] as uWords;

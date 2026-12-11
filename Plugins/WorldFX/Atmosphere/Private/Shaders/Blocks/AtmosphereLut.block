@@ -1,0 +1,24 @@
+# =============================================================================================
+# AtmosphereLut.block -- THE single source of truth for the LUT-bake uniform block.
+#
+# ONE block, THREE kernels: `TransmittanceLUT` / `MultiScatteringLUT` / `SkyViewLUT` all declare the
+# same `set 0, binding 0` block (`uLut`), which is why this file replaces three hand-written copies.
+# `maho_generate_ubo_layout(TARGET Atmosphere BLOCKS Private/Shaders/Blocks/AtmosphereLut.block)`
+# emits, at BUILD time, `GeneratedUboLayout/AtmosphereLut.generated.h`:
+#     KAtmosLutOffset_<Field> / KAtmosLutSpan_<Field> / KAtmosLutBlockBytes / KAtmosLutBlockGlsl
+# and `AtmosphereShaders.h` splices `KAtmosLutBlockGlsl` into each of the three kernel sources at the
+# position the hand-written block used to occupy (right after `KAtmosphereLutGlsl`, before the body).
+#
+# `FAtmosphereLutUniforms` in `IAtmosphere.h` is the CPU mirror; every field is pinned against the
+# generated offsets with a `static_assert`, and `KAtmosLutBlockBytes` (112 B) is the size the module
+# allocates its `CpuToGpu` uniform ring slots with -- no hand-written byte count is left anywhere.
+# =============================================================================================
+block AtmosphereLutBlock as uLut cppprefix AtmosLut glslprefix u;
+
+vec4 RayleighScattering;  # rgb = scattering (1/km), w = scale height (km)
+vec4 Mie;                 # x = scattering, y = extinction, z = g, w = scale height
+vec4 OzoneAbsorption;     # rgb = the Chappuis band (1/km)
+vec4 SunDirection;        # xyz = towards the sun, w = angular radius (rad)
+vec4 Geometry;            # x = planet radius, y = top radius, z = camera altitude, w = albedo luminance
+vec4 SunIlluminance;      # rgb = HDR sun
+vec4 MultiScattering;     # x = 1/(1-f_ms), y = directions, z = march steps

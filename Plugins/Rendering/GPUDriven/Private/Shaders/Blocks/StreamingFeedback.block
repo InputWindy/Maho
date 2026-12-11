@@ -1,0 +1,24 @@
+# =============================================================================================
+# StreamingFeedback.block -- THE single source of truth for the virtual-geometry feedback ring
+# (`set 0, binding 14`: `StreamingFeedback { uint uFeedback[]; }`).
+#
+#   KStreamingFeedbackBinding       14
+#   KStreamingFeedbackSet            0
+#   KStreamingFeedbackBlockBytes     0 -- one runtime-sized array IS the whole block
+#   KStreamingFeedbackOffset_Feedback 0 / Span 0
+#
+# THE RING'S SHAPE IS `GD_FEEDBACK_CAPACITY`'S, NOT THIS DECLARATION'S: word 0 is the request
+#   count and words 1.. are the packed `(AssetId << 16) | PageIndex` requests, bounded by the
+#   kernel's own `min(bucket capacity, ring capacity)` test. The buffer is
+#   `GpuToCpu | Storage` and persistently mapped, so the host reads it next frame with one
+#   invalidate + memcpy -- which is why the array is runtime-sized (the host sizes the ring) and
+#   why the capacity constant lives in the shader/kernel pair, not in this file.
+#
+# Slot 2 of this kernel (`binding 14`): instances (12) and mesh ranges (13) below it, and the
+#   per-view uniform block after it. `GPUDrivenInternal.h` pins the slot against
+#   `KStorageBufferBindingBase + 2`.
+# =============================================================================================
+block StreamingFeedback buffer binding 14 cppprefix StreamingFeedback;
+
+# word 0 = the request count, words 1.. = the packed cluster requests (runtime-sized).
+uint Feedback[] as uFeedback;

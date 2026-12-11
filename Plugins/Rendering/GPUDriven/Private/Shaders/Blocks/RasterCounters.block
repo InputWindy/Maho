@@ -1,0 +1,23 @@
+# =============================================================================================
+# RasterCounters.block -- THE single source of truth for the programmable rasteriser's counter block
+# (`set 0, binding 16`: `RasterCounters { uint uCounters[]; }`).
+#
+#   KRasterCountersBinding        16
+#   KRasterCountersSet             0
+#   KRasterCountersBlockBytes      0 -- one runtime-sized array IS the whole block
+#   KRasterCountersOffset_Counters 0 / Span 0
+#
+# THE FIFTH STORAGE SLOT OF THIS PASS: `GPURaster` declares jobs (12), indices (13), vertices (14),
+#   the 64-bit visibility buffer (15) and this counter block (16), i.e.
+#   `StorageBufferBindingCount = 5` -- one more than the cull family's four. The slot is
+#   `KStorageBufferBindingBase + 4`, which `GPUDrivenInternal.h` pins.
+#
+# A FLAT WORD ARRAY: the slots are `KD_COUNTER_CLUSTERS` .. (the `FGPUDrivenProgrammableRasterStats`
+#   order, mirrored by `ProgrammableRaster.h`), touched only through `atomicAdd` from the kernel and
+#   drained by the host with one invalidate + memcpy. A `struct` here would be a second spelling of
+#   that order on the GPU side, so the order stays in the header and the block stays one array.
+# =============================================================================================
+block RasterCounters buffer binding 16 cppprefix RasterCounters;
+
+# `KD_COUNTER_*` slots, one word each (runtime-sized: the host sizes the buffer).
+uint Counters[] as uCounters;

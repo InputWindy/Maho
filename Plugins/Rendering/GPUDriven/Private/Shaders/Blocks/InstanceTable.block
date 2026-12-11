@@ -1,0 +1,57 @@
+# =============================================================================================
+# InstanceTable.block -- THE single source of truth for the `set 0, binding 12` INSTANCE storage
+# block (`Instance uInstances[]` on the GPU, `FGPUDrivenInstanceGpu` in `GPUDrivenInternal.h`).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/InstanceTable.block)`
+# emits, from ONE std430 pass, at BUILD time:
+#
+#   KInstanceTableBinding                    12 -- the descriptor slot the shader declares
+#   KInstanceTableSet                         0 -- and the set it sits in
+#   KInstanceTableBlockBytes                  0 -- the FIXED header, i.e. the offset of the
+#                                                 runtime-sized array (the array is unbounded and
+#                                                 contributes no byte of its own)
+#   KInstanceTableOffset_uInstances           0 / Span 0
+#   KInstanceTableStructBytes_uInstances    112 -- one `Instance`
+#   KInstanceTableStride_uInstances         112 -- the std430 stride BETWEEN elements
+#   KInstanceTableOffset_uInstances_<Member>    the absolute offset of each record member in
+#                                                 element 0 (0 / 64 / 80 / 96)
+#   KInstanceTableBlockGlsl                   the declaration, every member `layout(offset = N)`
+#
+# WHY THE RECORD IS `external` (and not defined here like `VfxParticleBuffer.block` does):
+#   `struct Instance` is DEFINED by each kernel that reads it, and those definitions are already
+#   identical (`mat4 Model; vec4 Tint; vec4 Bounds; uvec4 Meta;`). Emitting a second definition from
+#   this file would be a REDEFINITION in every one of the seventeen sources that splice it, because
+#   the marker sits BELOW the kernel's own `struct Instance`. `external` therefore owns the LAYOUT
+#   only: the numbers above are still generated from this file (that is the point), and
+#   `GPUDrivenInternal.h` pins `FGPUDrivenInstanceGpu`'s `offsetof`s against them -- so the kernel's
+#   hand-written record and the CPU record are now compared by the BUILD, which neither was before.
+#
+# WHY IT IS WORTH A `.block` AT ALL: this one declaration used to be hand-written in SEVENTEEN
+#   places (`KCullShaderPrologue` / `KPhase2ShaderPrologue` / `KHierarchyCullShaderPrologue` /
+#   `KMaterialClassifyShader` / the three vertex stages / the two resolve stages / the streaming
+#   feedback kernel / the depth bridge / the three plan-B kernels). Seventeen copies of
+#   `binding = 12` and of a 112 B record, with nothing comparing any two of them: a slot that moved
+#   in one file was an unbound descriptor (a validation error at best) or a read of another buffer's
+#   bytes. One file, one number, one stride -- and every consumer keeps exactly one marker where its
+#   hand-written line used to sit.
+#
+# THE SLOT IS FROZEN AT 12: `KStorageBufferBindingBase + 0` in `RHI/IRHI.h`, and the C++ side
+#   derives it as `KInstanceBinding`. `GPUDrivenInternal.h` now `static_assert`s
+#   `KInstanceTableBinding == KInstanceBinding`, so the two spellings cannot drift apart.
+# =============================================================================================
+block InstanceTable buffer readonly binding 12 cppprefix InstanceTable;
+
+# The 112 B instance record, declared for its LAYOUT only (`external`: every kernel defines it).
+# std430 packs it exactly like `FGPUDrivenInstanceGpu`: alignment 16 (its largest member), size 112,
+# array stride 112.
+struct Instance external
+{
+    mat4  Model;   # object -> world
+    vec4  Tint;    # linear RGBA tint
+    vec4  Bounds;  # xyz = world bound centre, w = world radius (<= 0 disables culling)
+    uvec4 Meta;    # x = mesh range index, y = UserData, z = bucket, w = reserved
+};
+
+# The instance slots. Runtime-sized: the bound comes from the bound buffer's byte size, never from
+# this declaration (`binding = 12` is bound with `VK_WHOLE_SIZE`).
+Instance uInstances[];

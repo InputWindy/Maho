@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoPush.block -- the TWO texture-readback kernels' PUSH CONSTANT (4 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoPush.block)`
+# emits KReadbackPushBlockBytes (4) + KReadbackPushBlockGlsl. The GLSL block name stays `Push` and the
+# instance name stays `pc`, because BOTH kernels are written against `pc.Offset`:
+#   Private/Shaders/KTexture3DReadbackGlsl.glsl   `WriteTexture3D`'s 8x8x8 sweep
+#   Private/Shaders/KTextureCubeReadbackGlsl.glsl the six-face cube readback
+#
+# One `.block` for two kernels is correct here: the two declarations are the SAME four-byte block
+# (`uint Offset`), not two shapes that happen to share a name. A fourth byte -- a second member --
+# would change the `sizeof(std::uint32_t)` push range both pipelines declare.
+# =============================================================================================
+block Push as pc pushconstant cppprefix ReadbackPush;
+
+uint Offset; # the destination word index the sweep starts writing at

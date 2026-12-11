@@ -1,0 +1,33 @@
+# =============================================================================================
+# VsmMarkProjectionTable.block -- THE single source of truth for the projection table the PER-PIXEL
+# marker reads (`set 0, binding 12`, `readonly buffer VsmMarkProjectionTable { VsmProjection
+# VsmMarkProjections[]; }`).
+#
+#   KVsmMarkProjectionTableBinding      12
+#   KVsmMarkProjectionTableBlockBytes    0 -- one runtime-sized record array IS the block
+#   KVsmMarkProjectionTableStructBytes_Projections / Stride_Projections  176 / 176
+#
+# THE SAME 176 B RECORD AS `VsmProjectionBuffer.block`, AT A DIFFERENT SLOT -- and that is the whole
+#   reason this is a second file: the per-pixel marker (`VsmMarkPagesFromPixels`) declares the table
+#   at Set 0 storage slot 0 (`binding 12`) because its pass has no page-flag table, while the S3
+#   marking kernel declares it at slot 2 (`binding 14`). A `.block` bakes its `binding`, so sharing
+#   one file would move one of the two kernels onto a slot its pipeline does not declare.
+#
+# The RECORD is `external` (defined by `KVsmCoreBodyGlsl.glsl`), exactly like the other declaration:
+#   the member list below must stay word-for-word identical to that struct, and both files derive the
+#   176 B stride from the same arithmetic over it.
+# =============================================================================================
+block VsmMarkProjectionTable buffer readonly binding 12 cppprefix VsmMarkProjectionTable;
+
+# The 176 B record, defined by the HOST shader (`KVsmCoreBodyGlsl.glsl`), declared for its layout only.
+struct VsmProjection external
+{
+    mat4  WorldToShadowUV;  # world -> shadow uv (xy in [0, 1], z = Reverse-Z depth)
+    mat4  ShadowViewToClip; # shadow view -> clip (the footprint arithmetic)
+    uvec4 Meta;             # x = pageTableBase, y = mip, z = levelTexels, w = flags
+    vec4  Params;           # x = resLodBias, y = globalLodBias, z = clipmap level / minMip, w = SourceRadius (m)
+    vec4  LightParams;      # clipmap: xyz = origin, w = near level radius; local: xyz = light position, w = radius
+};
+
+# Every view this frame, one record each (the pixel marker walks all of them per receiver).
+VsmProjection Projections[] as VsmMarkProjections;

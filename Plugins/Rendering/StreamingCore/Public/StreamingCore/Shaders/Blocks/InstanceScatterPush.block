@@ -1,0 +1,37 @@
+# =============================================================================================
+# InstanceScatterPush.block -- THE single source of truth for the instance-scatter kernel's push
+# constant (`InstanceScatterPush as uScatter` on the GPU, `FInstanceScatterPushConstants` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/InstanceScatterPush.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/InstanceScatterPush.generated.h
+#     KInstanceScatterPushBlockBytes      the whole block (16 B) -- EXACTLY the
+#                                         `VkPushConstantRange::size` the pipeline declares
+#     KInstanceScatterPushOffset_<Field>  per-field std430 byte offset   (C++ side)
+#     KInstanceScatterPushSpan_<Field>    per-field byte span            (C++ side)
+#     KInstanceScatterPushBlockGlsl       the GLSL declaration, every member `layout(offset = N)`
+#
+# WHY: three hand-written declarations (`FInstanceScatterPushConstants` in
+# `Public/StreamingCore/InstanceTable.h`, the `layout(push_constant) uniform InstanceScatterPush { ... }
+# uScatter;` inside `KInstanceScatterGlsl.glsl`, and the `16u` push range in `CreateKernel` plus a
+# `sizeof(...) == 16` `static_assert`). `RowCount` is what the kernel early-outs on and
+# `InstanceCapacity` is what stops it writing past the resident tables, so a CPU/GPU disagreement about
+# which word is which is a memory-corruption bug, not a cosmetic one.
+#
+# Now:
+#   * `InstanceTable.h` includes the generated header inside `namespace Maho` next to the struct and pins
+#     every field with `static_assert(offsetof(...) == K...Offset_...)`;
+#   * `KInstanceScatterPushBlockBytes` is both the declared push range and the pushed size;
+#   * `KInstanceScatterGlsl` keeps `//@MAHO_UBO_BLOCK@` where its hand-written declaration used to sit and
+#     the assembler splices the generated text there.
+#
+# SYNTAX: see `StreamingProducePush.block`. A push constant carries no `set` / `binding` clause.
+# =============================================================================================
+block InstanceScatterPush as uScatter pushconstant cppprefix InstanceScatterPush;
+
+uint RowCount;          # dirty rows in the delta ring (one lane per row; the dispatch's upper bound)
+uint InstanceCapacity;  # resident table slots: a row naming a higher index is refused, never written
+uint bFullUpload;       # 1 when the rows cover every live instance (a resized resident table)
+uint FrameEpochLow;     # low 32 bits of the submitting epoch (stale-frame gating)

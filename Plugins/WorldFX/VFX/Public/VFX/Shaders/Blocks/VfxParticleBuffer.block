@@ -1,0 +1,62 @@
+# =============================================================================================
+# VfxParticleBuffer.block -- THE single source of truth for the Set 0 particle SSBO (binding 12)
+# and for the 64 B particle record it stores (`struct VfxParticle` on the GPU,
+# `FGpuVfxParticle` in `Public/VFX/IVFX.h` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxParticleBuffer.block)` turns this file, at BUILD
+# time, into `<build>/Plugins/VFX/GeneratedUboLayout/VfxParticleBuffer.generated.h`, from ONE std430
+# pass:
+#
+#   KVfxParticleBufferBinding              12 -- the descriptor slot the shader declares
+#   KVfxParticleBufferSet                   0 -- and the set it sits in
+#   KVfxParticleBufferBlockBytes            0 -- the FIXED header of the block, i.e. the offset of the
+#                                                runtime-sized array `Particles` (the array itself is
+#                                                unbounded and contributes no byte)
+#   KVfxParticleBufferOffset_Particles      0 / Span 0
+#   KVfxParticleBufferStructBytes_Particles 64 -- one `VfxParticle`
+#   KVfxParticleBufferStride_Particles      64 -- the std430 stride BETWEEN elements
+#   KVfxParticleBufferOffset_Particles_<Member>      the absolute offset of each record member
+#   KVfxParticleBufferBlockGlsl             the GLSL declaration, the record definition FIRST
+#
+# WHY THE RECORD IS DEFINED HERE (and not `struct VfxParticle external`):
+#   the record used to be hand-written in TWO of the four kernels (`KVfxSimulateGlsl` and
+#   `KVfxSortKeyGenGlsl`, four `vec4`s each) and a THIRD kernel (`KVfxBitonicSortGlsl`) declared the
+#   same buffer as an `uint UnusedParticles[]` placeholder precisely because this type was not
+#   available to it. Three spellings of one 64 B ABI, none of them compared to `FGpuVfxParticle`.
+#   A `struct ... external` record would have kept the type in the two kernels that already had it and
+#   left the bitonic kernel unable to declare the buffer at all, so this file GENERATES the definition
+#   instead: the generator emits it BEFORE the block declaration, every kernel that splices this text
+#   gets the SAME type from the SAME place, and the placeholder in the bitonic kernel disappears with
+#   it. `IVFX.h` then pins `FGpuVfxParticle` against the eight numbers above.
+#
+# THE MEMBER NAMES ARE THE GPU'S, NOT THE CPU'S. A `vec4` group is one shader member here
+# (`PositionAge`) and several C++ fields there (`Position` + `Age`), because the CPU struct is a
+# standard-layout record a caller can memcpy while the shader wants one 16 B load per group. The
+# generated offsets therefore pin the four GROUP starts, and the intra-group packing stays pinned by
+# the hand-written `offsetof` asserts in `IVFX.h` -- no number is written twice.
+#
+# BINDING 12 IS FROZEN (Set 0 storage group `12 .. 19`, `KStorageBufferBindingBase == 12` in
+# `RHI/IRHI.h`): `KVfxGpuParticleSlot` in `VFX/VfxGpuPipeline.h` is this file's binding minus that
+# base, so moving it here moves `Commands.BindStorageBuffer` with it.
+#
+# SYNTAX (UTF-8, no BOM, LF; `#` starts a comment and a trailing `#` is copied into BOTH halves as
+# `//`): see the docstring of `MahoUboLayout.py`, or `VfxEmitter.block` in this directory for the
+# `uniform` form. `[]` is the runtime-sized array of a storage block: GLSL allows it only as the LAST
+# member, which is why the record must be declared ABOVE it.
+# =============================================================================================
+block VfxParticleBuffer buffer binding 12 cppprefix VfxParticleBuffer;
+
+# The 64 B particle record: four `vec4` groups, which is what makes the simulate pass bandwidth-bound
+# (one 64 B load per particle) instead of access-bound. std430 packs it tightly: alignment 16 (its
+# largest member), size 64, array stride 64 -- the same 64 B `FGpuVfxParticle` occupies.
+struct VfxParticle
+{
+    vec4 PositionAge;   # xyz = world-space position (m), w = age (s)
+    vec4 VelocitySize;  # xyz = velocity (m/s), w = size / billboard diameter (m)
+    vec4 Color;         # rgba, lerped from the emitter's start colour to its end colour
+    vec4 Misc;          # x = lifetime (s), y = rotation (rad), z = the particle's own seed unit, w = alive
+};
+
+# The particle slots the pipeline owns (`ParticleCapacity` of the emitter block). Runtime-sized: the
+# bound comes from the buffer's byte size at bind time, never from this declaration.
+VfxParticle Particles[];

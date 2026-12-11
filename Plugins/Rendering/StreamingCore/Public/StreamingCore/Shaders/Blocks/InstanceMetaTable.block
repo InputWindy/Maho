@@ -1,0 +1,25 @@
+# =============================================================================================
+# InstanceMetaTable.block -- THE single source of truth for the resident META table as the delta-scatter
+# kernel writes it (`InstanceMetaTable`; the `StreamingCore.InstanceMeta` buffer, Set 0 storage slot 2).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/InstanceMetaTable.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/InstanceMetaTable.generated.h
+#     KInstanceMetaTableBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KInstanceMetaTableBinding       the descriptor binding the generated GLSL declares (14)
+#     KInstanceMetaTableSet           the descriptor set (0)
+#     KInstanceMetaTableOffset_<F> / KInstanceMetaTableSpan_<F>
+#     KInstanceMetaTableBlockGlsl     the GLSL declaration
+#
+# WHY `vec4[]`: `FUnifiedInstanceMetaGpu` is `64 B` = four `vec4`, and the kernel writes the four in a
+# loop (`uMeta[MetaBase + Row]` with `MetaBase = InstanceIndex * 4u`). A `vec4[]` element strides 16 in
+# std430 in BOTH the CPU upload and the GPU table, so the declaration and the struct agree byte for byte
+# while the kernel stays four vector stores.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block InstanceMetaTable buffer binding 14 writeonly cppprefix InstanceMetaTable;
+
+vec4 uMeta[];  # 4 vec4 per instance: the FUnifiedInstanceMetaGpu record (64 B), as the kernel writes it

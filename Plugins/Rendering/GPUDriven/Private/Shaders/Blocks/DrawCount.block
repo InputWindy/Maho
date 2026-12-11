@@ -1,0 +1,37 @@
+# =============================================================================================
+# DrawCount.block -- THE single source of truth for the cull family's per-bucket COUNTER block
+# (`set 0, binding 15`: `DrawCount { uint uCounts[11]; }` on the GPU).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/DrawCount.block)`
+# emits, from ONE std430 pass, at BUILD time:
+#
+#   KDrawCountBinding             15 -- the descriptor slot the shader declares
+#   KDrawCountSet                  0
+#   KDrawCountBlockBytes          44 -- eleven words, no fixed header and no padding
+#   KDrawCountOffset_Counts        0 / Span_Counts 44
+#   KDrawCountBlockGlsl          `layout(std430, set = 0, binding = 15) buffer DrawCount
+#                                 { layout(offset = 0) uint uCounts[11]; };`
+#
+# WHY `[11]` AND NOT `[K_BUCKETS * 2u + 3u]`: the generator's array length is a LITERAL (its
+#   grammar has no expressions), and that is the right answer here rather than a limitation to
+#   work around: the eleven words are a FROZEN ABI, not a derived size. The two kernels that
+#   declare this block each keep `#define K_BUCKETS 4` above it and index it with
+#   `uCounts[K_BUCKETS * 2u + 2u]`, so the LAYOUT fact (11 words, 44 B) and the INDEX arithmetic
+#   stay two separate statements instead of one expression written twice.
+#
+#   The 11 = 4 accepted-per-bucket counters + the shared deferred-queue counter (4) + the two
+#   NM-12 overflow counters (8 / 9) + the NM-10 normal-cone rejection counter (10). The tail words
+#   were APPENDED, so every pre-existing index -- including the one `DrawIndexedIndirectCount`
+#   reads -- is unchanged. `IGPUDriven.h` pins the count and `GPUDrivenInternal.h` pins the slot:
+#   `KCountBinding` is `KStorageBufferBindingBase + 3` (15), which is the number this block
+#   declares, so `BindStorageBuffer(3, ...)` and the shader's `binding` are one fact.
+#
+# THE SAME BLOCK IS DECLARED BY TWO KERNELS (the Phase-1 cull prologue and the Phase-2 prologue)
+#   and both splice THIS one generated text, so the re-test cannot read a different word than the
+#   rejection it re-derives.
+# =============================================================================================
+block DrawCount buffer binding 15 cppprefix DrawCount;
+
+# 0..3 = accepted per bucket, 4 = the shared deferred queue, 8 / 9 = the two overflow counters,
+# 10 = the normal-cone rejections (all APPENDED; 5..7 stay reserved and read as 0).
+uint Counts[11] as uCounts;

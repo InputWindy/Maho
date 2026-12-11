@@ -1,0 +1,20 @@
+# =============================================================================================
+# HierarchyMask.block -- the node-layer traversal's per-instance candidate bitmask
+# (`set 0, binding 14`).
+#
+#   KHierarchyMaskBinding      14
+#   KHierarchyMaskBlockBytes    0 -- one runtime-sized `uint` array
+#   KHierarchyMaskOffset_uMask 0 / Span 0
+#
+# The mask lives INSIDE the per-view command buffer the cull pass already owns, at word
+# `bucketCapacity * 21`: no extra descriptor, no extra allocation, and the RDG's UAV barrier between
+# the two passes orders the write against the read. The block therefore appears only in the
+# hierarchy-cull prologue -- but it is still one declaration, not a `binding = 14` literal next to a
+# hand-maintained comment.
+#
+# NOT `writeonly` and NOT `readonly`: the traversal bit-ORs its band into the word, i.e. a
+# read-modify-write through an `atomicOr`.
+# =============================================================================================
+block HierarchyMask buffer binding 14 cppprefix HierarchyMask;
+
+uint uMask[];

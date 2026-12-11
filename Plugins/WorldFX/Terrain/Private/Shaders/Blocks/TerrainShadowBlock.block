@@ -1,0 +1,29 @@
+# =============================================================================================
+# TerrainShadowBlock.block -- THE single source of truth for the terrain CASCADE-SHADOW block.
+#
+# `maho_generate_ubo_layout(TARGET Terrain BLOCKS Private/Shaders/Blocks/TerrainShadowBlock.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Terrain/GeneratedUboLayout/TerrainShadowBlock.generated.h
+#     KTerrainShadowOffset_<Field> / Span_<Field>   per-field byte offset / span
+#     KTerrainShadowBlockBytes    the whole block (352 B), padded to its largest alignment
+#     KTerrainShadowBinding / KTerrainShadowSet   the `binding = 1` / `set = 0` the GLSL declares
+#     KTerrainShadowBlockGlsl     the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std140 pass, so `FTerrainShadowBlock`'s `offsetof` asserts in `ITerrain.h` and the
+# `layout(offset = N)` in the text the SHADOWED fragment stage splices are the same arithmetic.
+#
+# WHY IT IS A SEPARATE BLOCK: `FTerrainGpuFrame` is a frozen 544 B ABI (the RVT baker and every consumer
+# stage index it), so the shadow stage binds this second block at `binding = 1` and the atlas at `binding
+# = 7`. The NO-SHADOW pipeline therefore keeps its exact three-slot descriptor set and `P4.4`'s
+# GPU-vs-CPU pixel comparison stays meaningful.
+#
+# The instance is `uShadow` (not `uTerrainShadow`): the body has always read `uShadow.uShadowViewProj`,
+# and an instance name is part of the shader source, so it stays word for word.
+# =============================================================================================
+block TerrainShadowBlock as uShadow cppprefix TerrainShadow glslprefix uShadow binding 1;
+
+mat4 ViewProj[4];        # world -> light clip per cascade
+vec4 Splits[4];          # x = the cascade's far view distance (metres); yzw reserved
+vec4 Params;             # x = live cascade count, y = shadow strength, zw reserved
+vec4 SkyIrradiance as uSkyIrradiance;  # rgb = the sky's irradiance on an up-facing horizontal surface

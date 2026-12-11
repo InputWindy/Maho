@@ -1,0 +1,17 @@
+# =============================================================================================
+# RHIDemoMahoProbeConstants.block -- the material probe kernel's PUSH CONSTANT (16 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoMahoProbeConstants.block)` emits KMahoProbeBlockBytes (16) +
+# KMahoProbeBlockGlsl; the marker sits in `Private/Shaders/KMaterialProbeGlsl.glsl`.
+#
+# The two `Pad` words are NOT slack to be reclaimed: the block is 16 B because the C++
+# `PushConstantBytes` of the probe pipeline is 16 and the `S2` readback grades a 4-word range. Keep
+# them, and keep them LAST, so the shader and the push range stay the same width.
+# =============================================================================================
+block MahoProbeConstants as uPC pushconstant cppprefix MahoProbe;
+
+uint Width;  # the source colour target's width in texels
+uint Height; # the source colour target's height in texels
+uint Pad0;   # reserved (keeps the range at 16 B)
+uint Pad1;   # reserved (keeps the range at 16 B)

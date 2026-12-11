@@ -1,0 +1,38 @@
+# =============================================================================================
+# SdfComposeObjects.block -- THE single source of truth for the compose-object array (Set 0 SSBO 12),
+#                            the read-only input BOTH L1 kernels read.
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfComposeObjects.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfComposeObjects.generated.h
+#     KSdfComposeObjectsBinding       the descriptor binding the emitted GLSL declares (12)
+#     KSdfComposeObjectsSet           the descriptor set (0)
+#     KSdfComposeObjectsOffset_<F>    per-field std430 byte offset          (C++ side)
+#     KSdfComposeObjectsSpan_<F>      per-field byte span                   (C++ side)
+#     KSdfComposeObjectsBlockBytes    the FIXED header (0: the array starts at byte 0)
+#     KSdfComposeObjectsBlockGlsl     the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY THIS FILE EXISTS. `KSdfCullObjectsGlsl.glsl` and `KSdfCompositeObjectsGlsl.glsl` each declared
+# `layout(std430, binding = 12) readonly buffer SdfComposeObjects { vec4 uObjectWords[]; };` BY HAND, and
+# the C++ side bound slot `0` (`KSdfObjectBinding`, whose doc comment said "binding 12"). The record is
+# `FSdfComposeObjectGpu` -- 10 `vec4` rows, which the kernels index as
+# `uObjectWords[ObjectIndex * SDF_OBJECT_WORDS + Row]`. Three spellings of one slot and one stride; the
+# `.block` now owns the slot, and `VoxelSDFShaders.h` derives the CPU slot from it
+# (`KSdfComposeObjectsBinding - KStorageBufferBindingBase`) and pins the record's word count.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` after a declaration
+# starts a trailing comment copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+# `[]` is the RUNTIME-SIZED array: the block's LAST member, and the reason
+# `KSdfComposeObjectsBlockBytes` (the FIXED header) is `0` -- the array begins at byte 0, so the CPU's
+# `sizeof(FSdfComposeObjectGpu)`-strided upload lines up with `uObjectWords[0]` with no header to skip.
+# `glslprefix u` is the house convention: field `ObjectWords` is the GLSL member `uObjectWords`.
+# =============================================================================================
+block SdfComposeObjects buffer readonly binding 12 cppprefix SdfComposeObjects glslprefix u;
+
+# 10 `vec4` rows per record (`SDF_OBJECT_WORDS`), exactly `FSdfComposeObjectGpu`.
+vec4 ObjectWords[];

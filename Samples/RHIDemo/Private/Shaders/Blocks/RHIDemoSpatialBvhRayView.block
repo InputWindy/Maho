@@ -1,0 +1,17 @@
+# =============================================================================================
+# RHIDemoSpatialBvhRayView.block -- the W0-4 exact-ray probe's uniform block (32 784 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoSpatialBvhRayView.block)` emits
+# KSpatialBvhRayViewBlockBytes (32 784) + offsets + KSpatialBvhRayViewBlockGlsl; the marker sits in
+# `Private/Shaders/KSpatialBvhRayProbeBody.glsl`.
+#
+# ALL 1024 RAYS x 2 ROWS: 2048 `vec4` rows (32 768 B) then the parameter row (16 B). One block, ONE
+# dispatch at a time: a uniform buffer re-uploaded between dispatches inside one command list is NOT a
+# snapshot (the GPU reads it at execution time), so the four blocks of 256 rays each re-upload this
+# view and only read the sub-range they dispatched -- the declared block is the FULL 1024-ray shape.
+# =============================================================================================
+block SpatialBvhRayView as uRay uniform set 0 binding 0 cppprefix SpatialBvhRayView;
+
+vec4 uRays[2048]; # per ray: [2i] = origin + TMax in w, [2i+1] = direction (1024 rays)
+vec4 uParams;     # x = the ray count in this upload, yzw reserved

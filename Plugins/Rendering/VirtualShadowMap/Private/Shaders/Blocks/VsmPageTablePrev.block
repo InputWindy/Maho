@@ -1,0 +1,19 @@
+# =============================================================================================
+# VsmPageTablePrev.block -- THE single source of truth for LAST frame's page table
+# (`set 0, binding 15`, `buffer VsmPageTablePrevBuffer { uint VsmPageTablePrev[]; }`).
+#
+#   KVsmPageTablePrevBinding      15
+#   KVsmPageTablePrevBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPageTablePrevOffset_PageTablePrev 0 / Span 0
+#
+# THE CROSS-FRAME WITNESS: a mapping last frame's table already held may be retained, and one it did
+#   not hold may not -- without this corroboration a stale metadata record would resurrect a mapping
+#   the page table never had, and the sampler would read another page's depth. That is a
+#   plausible-looking wrong shadow, the one failure mode this mechanism may never produce.
+#
+# Slot 3 of the allocator's seven (12..18), i.e. the fourth declaration of the shared prelude.
+# =============================================================================================
+block VsmPageTablePrevBuffer buffer binding 15 cppprefix VsmPageTablePrev;
+
+# One `R32_UInt` page-table entry per virtual page, as last frame published it.
+uint PageTablePrev[] as VsmPageTablePrev;

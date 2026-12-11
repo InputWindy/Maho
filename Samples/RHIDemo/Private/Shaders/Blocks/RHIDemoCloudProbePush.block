@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoCloudProbePush.block -- the P4.7 cloud probe's PUSH CONSTANT (32 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoCloudProbePush.block)`
+# emits KCloudProbePushBlockBytes (32) + KCloudProbePushBlockGlsl; the marker sits in
+# `Private/Shaders/KCloudProbeBodyGlsl.glsl` where the hand-written declaration used to be.
+#
+# The C++ mirror is `FCloudProbePush` (eight `int32`): the kernel reads two `ivec4` rows, the harness
+# writes eight scalars, and `Main.cpp` pins `offsetof(ColorWidth) == KCloudProbePushOffset_uInfo` and
+# so on -- "flat scalar N" and "component N % 4 of row N / 4" are the SAME layout by assertion.
+# std430: two 16-byte rows, 32 B.
+# =============================================================================================
+block CloudProbePush as uPush pushconstant cppprefix CloudProbePush;
+
+ivec4 uInfo;  # x = colour width, y = colour height, z = shadow resolution, w = the census slot
+ivec4 uFlags; # x = sample the noise oracle, y = oracle texel count, z = thread count, w = reserved

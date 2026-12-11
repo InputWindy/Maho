@@ -1,0 +1,36 @@
+# =============================================================================================
+# StreamingProduceOutput.block -- THE single source of truth for the FEEDER kernel's output SSBO
+# (`StreamingProduceOutput` on the GPU; the resident `StreamingCore.FeedbackRequests` buffer, bound as
+# Set 0 storage slot 0, i.e. `binding = KStorageBufferBindingBase + 0`).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingProduceOutput.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingProduceOutput.generated.h
+#     KStreamingProduceOutputBlockBytes    the FIXED header (0 B): the runtime-sized array is the only
+#                                          member, so the block has no fixed bytes at all
+#     KStreamingProduceOutputBinding       the descriptor binding the generated GLSL declares (12)
+#     KStreamingProduceOutputSet           the descriptor set (0)
+#     KStreamingProduceOutputOffset_<F> / KStreamingProduceOutputSpan_<F>   per-member offset / span
+#     KStreamingProduceOutputBlockGlsl     the GLSL declaration
+#
+# WHY: this declaration used to be hand-written in `KStreamingFeedbackProduceGlsl.glsl`, so the binding
+# number 12 lived in the shader text while the descriptor-set layout lived in
+# `StreamingCoreModule.cpp` (`BindStorageBuffer(0u, ...)`, `StorageBufferBindingCount = 1`). The two
+# agreed only because both sides spelled 12 -- nothing checked it. Now the number exists ONCE, here, and
+# the C++ side reads `KStreamingProduceOutputBinding`
+# (`Private/StreamingCoreShaderBlocks.h` pins it against `KStorageBufferBindingBase + 0`).
+#
+# The members are NOT mirrored by a C++ struct on purpose: the producer writes 4 words per request
+# record (`FStreamingRequestGpu`), but the BUFFER is a flat `uint[]` and the 4-word stride is the
+# kernel's own indexing, exactly as the consumer kernels index it. The `.block` owns the ONE thing that
+# is a layout fact: the runtime array starts at byte 0 and the storage block is `std430`.
+#
+# SYNTAX (a `buffer` block; see `StreamingProducePush.block` for the full grammar): `buffer` REQUIRES an
+# explicit `binding` -- the generator refuses to invent a descriptor slot -- and `[]` is legal only on
+# the LAST member of a storage block, which is why every one of these blocks has exactly one.
+# =============================================================================================
+block StreamingProduceOutput buffer binding 12 writeonly cppprefix StreamingProduceOutput;
+
+uint uRequests[];  # 4 words per request record (the FStreamingRequestGpu stride): [rid|cat, pages, priority, provenance]

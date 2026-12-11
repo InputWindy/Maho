@@ -1,0 +1,16 @@
+# =============================================================================================
+# EmitDepthPush.block -- the visibility-buffer -> hardware-depth BRIDGE fragment stage's push range.
+#
+#   KEmitDepthPushBlockBytes   16
+#   KEmitDepthPushOffset_Params 0 / Span 16
+#
+# `FLOATS, matching FGPUDrivenEmitDepthPush::Params (FVec4)`: a `uvec4` here would reinterpret the
+#   float bit patterns as integers and the stage would read a width of 0x44BB8000. The type is part
+#   of the ABI, which is why it is declared once (and why the C++ `FVec4` is `static_assert`ed
+#   against `KEmitDepthPushSpan_Params`).
+#
+# `x` = width, `y` = height, `z` = live instance count, `w` = reserved.
+# =============================================================================================
+block Push as pc pushconstant cppprefix EmitDepthPush;
+
+vec4 Params as uParams;   # x = width, y = height, z = live instance count, w = reserved

@@ -1,0 +1,63 @@
+# =============================================================================================
+# SurfaceReflection.block -- THE single source of truth for the W2B.1 hybrid-reflection block.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceReflection.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceReflection.generated.h
+#     KReflectionOffset_<Field>   per-field std140 byte offset     (C++ side)
+#     KReflectionSpan_<Field>     per-field byte span              (C++ side)
+#     KReflectionBlockBytes       the whole block, padded to its largest alignment
+#     KReflectionBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves are emitted by ONE std140 pass, so the CPU (`FSurfaceReflectionUniforms`) and the
+# GPU (`KSurfaceReflectionSharedGlsl.glsl`) cannot disagree about a field. `SurfaceCacheShaders.h`
+# pins every offset against the compiler's own `offsetof` with a `static_assert`.
+#
+# WHY THIS FILE EXISTS. The block used to be written out three times -- the C++ record, the byte
+# count `416u`, and the hand-written `layout(set = 0, binding = 0) uniform SurfaceReflection { ... }
+# uReflect;`. `sizeof` against a hand-computed constant cannot see a swap of two same-sized rows and
+# says nothing about the GLSL. The 416 bytes are the size the shipped
+# `SurfaceCache.ReflectionTrace` / `SurfaceCache.ReflectionTemporal` kernels read.
+#
+# NOTE ON THE PROSE THAT CALLS THIS BLOCK "26 ROWS / 416 B": 416 B is right but the row count in that
+# sentence is not (12 `vec4` + 9 SH rows + 1 `mat4` = 25 rows). The generated constant is now the only
+# byte count that exists, so that sentence can no longer drift into a second source of truth.
+#
+# SYNTAX (see `SurfaceCacheLighting.block` for the full grammar and the `struct` extension):
+#
+#   block SurfaceReflection as uReflect cppprefix Reflection glslprefix u;
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# `cppprefix Reflection` -> `KReflection{Offset,Span}_<Field>` / `KReflectionBlock{Bytes,Glsl}`;
+# `glslprefix u` -> the frozen GLSL member names (`uReflect.uViewport`, `uReflect.uSh`, ...).
+#
+# This file declares the uniform block ONLY: the `layout(set = 0, binding = 7) uniform sampler2D
+# uProbeRadiance` declaration that sits right below the block in the same `.glsl` is a sampled
+# texture, not a std140 member, and stays hand-written at its position.
+#
+# ADDING A FIELD: add one line here, the same member to `FSurfaceReflectionUniforms`, rebuild.
+# =============================================================================================
+block SurfaceReflection as uReflect cppprefix Reflection glslprefix u;
+
+# Rows 0..12: the camera / sun / tile-classification rows (13 vec4 = the block's frozen 208 B prologue).
+vec4 Viewport;        # x = pixel W, y = pixel H, z = tiles X, w = tiles Y
+vec4 Projection;      # x = tanHalfFovY, y = aspect, z = near, w = far
+vec4 CameraPosition;  # xyz = eye, w = max trace distance
+vec4 CameraForward;   # xyz = forward, w = SSR steps
+vec4 CameraRight;     # xyz = right, w = SSR thickness scale
+vec4 CameraUp;        # xyz = up, w = SSR stride scale
+vec4 SunDirection;    # xyz = towards the sun, w = GgxSamplingBias
+vec4 SunColor;        # rgb = HDR sun, w = MaxRoughnessToTrace
+vec4 Params;          # x = fade length, y = tile size, z = max frames, w = frame
+vec4 Filter;          # x = kernel radius, y = samples, z = depth weight scale, w = luma floor
+vec4 Tiles;           # x = tile smooth, y = tile rough, z / w reserved
+vec4 ProbeGrid;       # x = probes X, y = probes Y, z = probe downsample, w = probe oct resolution
+vec4 Flags;           # x = bSpatial, y = bTemporal, z = bHasProbes, w = bResetHistory
+
+# Rows 13..21: the nine L2 sky SH coefficients (144 B).
+vec4 Sh[9];           # the nine L2 coefficients
+
+# Rows 22..25: the PREVIOUS view projection (the reprojection, 64 B).
+mat4 PrevViewProj;    # COLUMN major

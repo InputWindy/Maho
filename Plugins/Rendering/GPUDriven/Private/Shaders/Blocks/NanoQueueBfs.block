@@ -1,0 +1,20 @@
+# =============================================================================================
+# NanoQueueBfs.block -- THE single source of truth for the plan-B queue as the BFS LAYER STEP sees
+# it (`set 0, binding 14`: `NanoQueue { uint uWords[]; }`).
+#
+#   KNanoQueueBfsBinding      14
+#   KNanoQueueBfsSet           0
+#   KNanoQueueBfsBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KNanoQueueBfsOffset_Words  0 / Span 0
+#
+# THE SAME BUFFER AS `NanoQueueArgs.block` (binding 12) AND `NanoQueueInstanceCull.block`
+#   (binding 15), declared at THIS pass's slot: the BFS kernel declares the node table at slot 1
+#   (`binding 15`) and drops to slot 0 for the queue, while the argument probe declares the queue
+#   alone at slot 0 and phase A declares the node table at slot 0 with the queue at slot 2. Three
+#   pipelines, three storage-slot layouts, one buffer -- hence three `.block` files that differ in
+#   exactly one clause each.
+# =============================================================================================
+block NanoQueue buffer binding 14 cppprefix NanoQueueBfs;
+
+# `uWords[K_NANO_W_LEVEL_IN]` is the layer cursor this pass reads; the count words are the border.
+uint Words[] as uWords;

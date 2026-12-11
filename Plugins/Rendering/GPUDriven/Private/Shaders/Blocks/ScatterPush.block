@@ -1,0 +1,16 @@
+# =============================================================================================
+# ScatterPush.block -- the GPU-scene SCATTER kernel's PUSH CONSTANT range (`FGPUDrivenScatterPush`).
+#
+#   KScatterPushBlockBytes    16
+#   KScatterPushOffset_Params  0 / Span 16
+#
+# `FGPUDrivenScatterPush` is ONE `FVec4`, so the member is `vec4` (not `uvec4`): the kernel compares
+#   `uint(pc.uParams.x)` against a count, and the CPU uploads a float vector. The distinction is
+#   invisible in the byte count and fatal in the arithmetic (a `uvec4` member would reinterpret the
+#   float bits as an integer), which is exactly why the type is spelled once, here.
+#
+# `x` = entry count, `y` = scene capacity, `zw` reserved.
+# =============================================================================================
+block Push as pc pushconstant cppprefix ScatterPush;
+
+vec4 Params as uParams;   # x = entry count, y = scene capacity, z / w = reserved

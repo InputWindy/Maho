@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoTerrainProbePush.block -- the P4.4 RVT readback probe's PUSH CONSTANT (32 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoTerrainProbePush.block)` emits KTerrainProbePushBlockBytes (32) +
+# KTerrainProbePushBlockGlsl; the marker sits in `Private/Shaders/KVtReadbackProbeBodyGlsl.glsl`.
+#
+# The C++ mirror is the harness's local `FProbePush` (eight `int32`), which this file splits into the
+# two `ivec4` rows the kernel reads (`uPage` / `uSample`). `Main.cpp` pins every scalar with
+# `offsetof(PageX) == KTerrainProbePushOffset_uPage` plus a 4-byte step, so the "flat scalar" mirror and
+# the "two rows" GLSL are the SAME layout by assertion rather than by convention.
+# =============================================================================================
+block TerrainProbePush as uPush pushconstant cppprefix TerrainProbePush;
+
+ivec4 uPage;   # x = page X, y = page Y, z = mip level, w = virtual resolution at mip 0
+ivec4 uSample; # x = samples per axis, y = page size, z = virtual-texture id, w = feedback capacity

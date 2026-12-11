@@ -1,0 +1,1135 @@
+/// @file
+/// @brief `world_scene_manifest.json` -> `Maho::FProjectManifest`: the ONE input format of this plugin.
+///
+/// The manifest is the converter's own contract and this file reads it EXACTLY, field for field, with
+/// the same defaults, the same clamps and the same retroactive re-derivations the pre-plugin loader had:
+///   - the file is found RECURSIVELY (a converter run can nest it a directory or two down) and the
+///     shallowest hit wins, so two bundles on one machine can never shadow each other;
+///   - every array is optional and every absent field keeps the C++ default, which is what makes an
+///     older bundle (predating a field) load with the pre-field behaviour instead of a zeroed one;
+///   - `isBlockoutMaterial` / `isBlockout` are CONSUMED as the booleans the Bundle already carries (the
+///     exporter decides them from the DataLayer initial runtime state and the project's editor-tool
+///     material rule table); this parser never re-derives them from a NAME, because two implementations
+///     of one criterion is how the importer and the converter disagreed about the same asset;
+///   - every scalar a shader multiplies with is clamped here, once, so no downstream step has to
+///     defend against a hostile `0` (a zero UV tiling collapses a whole surface onto one texel).
+///
+/// No engine service is touched: this step is pure text -> values, which is why it can report a readable
+/// error for a bundle a renderer-less process cannot draw.
+#include "ProjectImporterInternal.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace Maho
+{
+namespace ProjectImportDetail
+{
+namespace
+{
+
+using Maho::ProjectImport::ClampFloat;
+using Maho::ProjectImport::ToUtf8Text;
+
+/// @brief `true` when `Haystack` ends with `Needle` (case-insensitive ASCII).
+[[nodiscard]] bool HasSuffixIgnoreCase(std::string_view Haystack, std::string_view Needle) noexcept
+{
+	if (Needle.size() > Haystack.size())
+	{
+		return false;
+	}
+	const std::size_t Offset = Haystack.size() - Needle.size();
+	for (std::size_t Index = 0; Index < Needle.size(); ++Index)
+	{
+		char Left  = Haystack[Offset + Index];
+		char Right = Needle[Index];
+		if (Left >= 'A' && Left <= 'Z')
+		{
+			Left = static_cast<char>(Left - 'A' + 'a');
+		}
+		if (Right >= 'A' && Right <= 'Z')
+		{
+			Right = static_cast<char>(Right - 'A' + 'a');
+		}
+		if (Left != Right)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief Recursively finds the shallowest `world_scene_manifest.json` under `Root` (empty if absent).
+[[nodiscard]] std::filesystem::path FindManifestFile(const std::filesystem::path& Root)
+{
+	std::error_code Error;
+	if (!std::filesystem::exists(Root, Error) || Error)
+	{
+		return {};
+	}
+	if (std::filesystem::is_regular_file(Root, Error) && !Error
+		&& HasSuffixIgnoreCase(ToUtf8Text(Root.filename()), "world_scene_manifest.json"))
+	{
+		return Root;
+	}
+	std::filesystem::recursive_directory_iterator Iterator(
+		Root, std::filesystem::directory_options::skip_permission_denied, Error);
+	const std::filesystem::recursive_directory_iterator End;
+	std::filesystem::path                                    Best;
+	std::size_t                                              BestDepth = 0;
+	while (!Error && Iterator != End)
+	{
+		const std::filesystem::directory_entry& Entry = *Iterator;
+		if (Entry.is_regular_file(Error) && !Error
+			&& HasSuffixIgnoreCase(ToUtf8Text(Entry.path().filename()), "world_scene_manifest.json"))
+		{
+			const std::size_t Depth = static_cast<std::size_t>(Iterator.depth());
+			if (Best.empty() || Depth < BestDepth)
+			{
+				Best      = Entry.path();
+				BestDepth = Depth;
+			}
+		}
+		Iterator.increment(Error);
+	}
+	return Best;
+}
+
+/// @brief Reads one text file into a string (`false` when it cannot be opened).
+[[nodiscard]] bool ReadTextFile(const std::filesystem::path& Path, std::string& Out)
+{
+	std::ifstream Stream(Path, std::ios::binary | std::ios::ate);
+	if (!Stream)
+	{
+		return false;
+	}
+	const std::streamoff Size = Stream.tellg();
+	if (Size <= 0 || Size > (512ll << 20))
+	{
+		return false;
+	}
+	Out.resize(static_cast<std::size_t>(Size));
+	Stream.seekg(0, std::ios::beg);
+	Stream.read(Out.data(), static_cast<std::streamsize>(Size));
+	return static_cast<bool>(Stream);
+}
+
+/// @brief Reads a `[x,y,z]` array node into an `FVec3` (`Default` when absent / malformed).
+[[nodiscard]] Maho::FVec3 ReadVectorArray(const MahoProjectImportJson::FJsonValue* Node,
+	Maho::FVec3 Default = Maho::FVec3{ 0.0f, 0.0f, 0.0f }) noexcept
+{
+	if (Node == nullptr || !Node->IsArray() || Node->Items.empty() || !Node->Items[0].IsNumber())
+	{
+		return Default;
+	}
+	Maho::FVec3 Result = Default;
+	Result.X = static_cast<float>(Node->Items[0].Number);
+	if (Node->Items.size() > 1 && Node->Items[1].IsNumber())
+	{
+		Result.Y = static_cast<float>(Node->Items[1].Number);
+	}
+	if (Node->Items.size() > 2 && Node->Items[2].IsNumber())
+	{
+		Result.Z = static_cast<float>(Node->Items[2].Number);
+	}
+	return Result;
+}
+
+/// @brief Reads a `[x,y,z,w]` array node into an `FVec4`.
+[[nodiscard]] Maho::FVec4 ReadVector4Array(const MahoProjectImportJson::FJsonValue* Node,
+	Maho::FVec4 Default = Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f }) noexcept
+{
+	if (Node == nullptr || !Node->IsArray() || Node->Items.empty() || !Node->Items[0].IsNumber())
+	{
+		return Default;
+	}
+	const Maho::FVec3 Rgb = ReadVectorArray(Node, Maho::FVec3{ Default.X, Default.Y, Default.Z });
+	float             W   = Default.W;
+	if (Node->Items.size() > 3 && Node->Items[3].IsNumber())
+	{
+		W = static_cast<float>(Node->Items[3].Number);
+	}
+	return Maho::FVec4{ Rgb.X, Rgb.Y, Rgb.Z, W };
+}
+
+/// @brief Reads a `[...]` array of strings (`false` when the node is not an array).
+[[nodiscard]] bool ReadStringArray(const MahoProjectImportJson::FJsonValue* Node,
+	std::vector<std::string>& Out)
+{
+	if (Node == nullptr || !Node->IsArray())
+	{
+		return false;
+	}
+	Out.clear();
+	for (const MahoProjectImportJson::FJsonValue& Item : Node->Items)
+	{
+		if (Item.IsString())
+		{
+			Out.push_back(Item.String);
+		}
+	}
+	return true;
+}
+
+/// @brief Maps the manifest's `lightType` names onto this plugin's numeric type.
+[[nodiscard]] std::uint32_t ParseLightTypeName(std::string_view Name) noexcept
+{
+	if (Name == "Directional")
+	{
+		return 0;
+	}
+	if (Name == "Point")
+	{
+		return 1;
+	}
+	if (Name == "Spot")
+	{
+		return 2;
+	}
+	if (Name == "Rect")
+	{
+		return 3;
+	}
+	if (Name == "Sky")
+	{
+		return 4;
+	}
+	return 0;
+}
+
+/// @brief Lower-cases ASCII into a fresh string (the manifest's names are authored in mixed case).
+[[nodiscard]] std::string ToLowerAscii(std::string_view Text)
+{
+	std::string Lower;
+	Lower.reserve(Text.size());
+	for (const char Character : Text)
+	{
+		Lower.push_back((Character >= 'A' && Character <= 'Z')
+				? static_cast<char>(Character - 'A' + 'a')
+				: Character);
+	}
+	return Lower;
+}
+
+/// @brief Maps the manifest's `intensityUnit` onto the importer's unit enum (F4).
+///
+/// The four names are the converter's / UE's `ELightUnits` spelling. Matching is CASE-INSENSITIVE and
+/// suffix-based because UE's Python API stringifies an enum as `ELightUnits.LUMENS` (and some project
+/// subclasses as `LightUnits::Lumens`), so a strict equality test would silently fall back to lumens for
+/// every light -- which is the very assumption F4 removes.
+///
+/// An unknown / absent name returns `Lumens`, the pre-F4 behaviour: a bundle that predates the field must
+/// keep converting exactly as it did.
+[[nodiscard]] Maho::FProjectLightDesc::EIntensityUnit ParseIntensityUnit(std::string_view Name) noexcept
+{
+	using EUnit = Maho::FProjectLightDesc::EIntensityUnit;
+	const std::string Lower = ToLowerAscii(Name);
+	const auto EndsWith = [&Lower](std::string_view Needle)
+	{
+		return Lower.size() >= Needle.size()
+			&& Lower.compare(Lower.size() - Needle.size(), Needle.size(), Needle) == 0;
+	};
+	if (EndsWith("candelas") || EndsWith("candela"))
+	{
+		return EUnit::Candelas;
+	}
+	if (EndsWith("unitless"))
+	{
+		return EUnit::Unitless;
+	}
+	if (EndsWith("ev") || EndsWith("exposurevalue"))
+	{
+		return EUnit::Ev;
+	}
+	return EUnit::Lumens;
+}
+
+/// @brief Maps a manifest `shadingModelType` string onto the renderer's shading-model ordinal.
+///
+/// The ordinals are NOT this file's private numbering: they are `Maho::EShadingModelType` (the
+/// `Plugins/Rendering/Material` authority, `MaterialTypes.h:106-116`), which `EGPUDrivenShadingModelType` mirrors
+/// value for value and `Private/GPUDrivenMaterialBridge.h` pins with a `static_assert`. Gap #1 / 1.1
+/// restored `TranslucentGlass` (4) and `CustomLighting` (6) and renumbered `WaterOptical` to 3 / `Unlit` to
+/// 5, exactly as the authority spells them.
+///
+/// ORDER of the tests is load-bearing:
+///
+///   - `GLASS` first, because `MSM_TRANSLUCENT_GLASS` / `mi_glass` must become the PHYSICAL glass model and
+///     neither string contains a keyword it should lose to;
+///   - `FOLIAGE` next, because `MSM_STYLIZE_FOLIAGE` / `MSM_TWOSIDED_FOLIAGE` must become the subsurface
+///     model and neither string contains a model keyword it should lose to;
+///   - the TOON names (`STYLIZE_UNLIT`, `STYLIZEDTOON`, `StylizeLit`, ...) BEFORE the plain `UNLIT` test
+///     -- `STYLIZE_UNLIT` literally contains `UNLIT`, and treating it as `Unlit` is the exact defect that
+///     turned 421 of 453 materials into flat emissive plates;
+///   - the CUSTOM-LIGHTING names before the fallback, so a `MSM_CUSTOMLIGHTING` surface is at least
+///     LABELLED correctly (the shipped fragment stage falls back to the physical arm, by design);
+///   - `WATER` before the plain `UNLIT` test;
+///   - `MSM_SUBSURFACE` deliberately falls through to `DefaultLit`: it is a PHYSICAL subsurface material,
+///     not a foliage card, and the plan maps it that way.
+///
+/// @return `EGPUDrivenShadingModelType` ordinal (`0` = `DefaultLit`, the safe fallback).
+[[nodiscard]] std::uint32_t ParseShadingModelType(std::string_view Name) noexcept
+{
+	const std::string Lower = ToLowerAscii(Name);
+	const auto Contains = [&Lower](std::string_view Needle)
+	{
+		return Lower.find(Needle) != std::string::npos;
+	};
+	// 4 = TranslucentGlass. Checked FIRST: "glass" is the most specific noun a UE shading model or a material
+	// instance name can carry, and every other test below would mis-classify `MI_Glass_Window` as nothing.
+	if (Contains("glass"))
+	{
+		return 4u; // TranslucentGlass
+	}
+	if (Contains("foliage"))
+	{
+		return 2u; // SubsurfaceFoliage
+	}
+	if (Contains("stylize") || Contains("stylized") || Contains("toon"))
+	{
+		// Every `MSM_STYLIZE*` family member is the project's stylised LIT model. `STYLIZE_UNLIT` is a
+		// confusingly named LIT material (it has `ShadowColor` / `DirectLightScale`), never an unlit one.
+		return 1u; // StylizedToon
+	}
+	if (Contains("water"))
+	{
+		return 3u; // WaterOptical
+	}
+	if (Contains("customlight") || Contains("custom_light"))
+	{
+		return 6u; // CustomLighting (the shipped stage shades it with the physical fallback arm)
+	}
+	if (Contains("unlit"))
+	{
+		return 5u; // Unlit
+	}
+	return 0u; // DefaultLit (including `MSM_DEFAULT_LIT` / `MSM_SUBSURFACE`)
+}
+
+/// @brief Normalises a manifest `blendModeType` string onto the authority's five ordinals.
+///
+/// Gap #1 / 1.1: `Additive` (3) and `PremultipliedAlpha` (4) are FIRST-CLASS again. The pre-fix parser folded
+/// `additive` onto `Translucent`, which threw away the one fact the draw stage needs: an additive card
+/// ACCUMULATES onto the frame (`SrcAlpha + One`) while a translucent one occludes it
+/// (`SrcAlpha + OneMinusSrcAlpha`). Rendering a light shaft as straight alpha darkens everything behind it.
+/// `ERHIBlendModeType` has shipped both recipes all along, so the information was lost in the PARSER, not in
+/// the renderer.
+///
+/// @return `0 Opaque / 1 Masked / 2 Translucent / 3 Additive / 4 PremultipliedAlpha`.
+[[nodiscard]] std::uint32_t ParseBlendModeType(std::string_view Name) noexcept
+{
+	const std::string Lower = ToLowerAscii(Name);
+	// `modulate` is UE's BLEND_Modulate. It is a MULTIPLICATIVE recipe (`DstColor / Zero`), but on the
+	// MATERIAL axis it is still a blended surface (a decal), so it keeps the `Translucent` ordinal; the
+	// fact that distinguishes it travels as `FProjectMaterialDesc::bModulate`.
+	if (Lower.find("modulate") != std::string::npos)
+	{
+		return 2u; // Translucent (the blend RECIPE is carried separately, see `bModulate`)
+	}
+	// PREMULTIPLIED before ADDITIVE before the generic `alpha` catch-all: `premultipliedalpha` contains
+	// neither `addit` nor `trans`, but `additivealpha` would otherwise be caught by the `alpha` test.
+	if (Lower.find("premultipl") != std::string::npos)
+	{
+		return 4u;
+	}
+	if (Lower.find("addit") != std::string::npos)
+	{
+		return 3u;
+	}
+	if (Lower.find("mask") != std::string::npos || Lower.find("clip") != std::string::npos)
+	{
+		return 1u;
+	}
+	if (Lower.find("trans") != std::string::npos || Lower.find("alpha") != std::string::npos)
+	{
+		return 2u;
+	}
+	return 0u;
+}
+
+/// @brief UE's `ECollisionTraceFlag` name (`BodySetupEnums.h:10-21`) -> this importer's ordinal.
+///
+/// The converter writes the enum's OWN name (`BodySetup::GetCollisionTraceFlag()`), so the three
+/// spellings that appear in a bundle (`"SimpleAndComplex"`, `"SimpleAsComplex"`, `"ComplexAsSimple"`)
+/// are matched literally and an unknown spelling stays `Default` (= the project default), never a
+/// guessed collision mode. `"NoCollision"` is the mesh asset having no `UBodySetup` at all.
+[[nodiscard]] Maho::EProjectCollisionType ParseCollisionType(std::string_view Text) noexcept
+{
+	if (Text == "NoCollision")
+	{
+		return Maho::EProjectCollisionType::NoCollision;
+	}
+	if (Text == "SimpleAndComplex" || Text == "Default")
+	{
+		return Maho::EProjectCollisionType::SimpleAndComplex;
+	}
+	if (Text == "SimpleAsComplex")
+	{
+		return Maho::EProjectCollisionType::SimpleAsComplex;
+	}
+	if (Text == "ComplexAsSimple")
+	{
+		return Maho::EProjectCollisionType::ComplexAsSimple;
+	}
+	return Maho::EProjectCollisionType::Default;
+}
+
+/// `meshId` -> the mesh record the instance arrays inherit their collision surface from.
+using FMeshCollisionById = std::unordered_map<std::string, const Maho::FProjectMeshDesc*>;
+
+/// @brief Parses ONE `instances[]`-shaped array into `Out` (the parser of BOTH instance lists).
+///
+/// `instances[]` and `skeletalInstances[]` are the same record to this importer -- a world transform, a
+/// `meshId`, a material-slot list and the shadow / mirror hints -- so they are read by ONE function. That is
+/// deliberate: the two lists previously differed only in that the second one was never parsed at all, and a
+/// second copy of this block is how the skeletal half would silently lose the collision-surface join,
+/// the zero-scale guard or a future clamp the static half gained.
+///
+/// @param Array               The array node (may be `nullptr`: an absent list parses to nothing).
+/// @param MeshCollisionByMeshId The `meshes[]` records parsed so far, the source of the collision surface.
+void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
+	std::vector<Maho::FProjectInstanceDesc>& Out,
+	const FMeshCollisionById& MeshCollisionByMeshId)
+{
+	if (Array == nullptr || !Array->IsArray())
+	{
+		return;
+	}
+	Out.reserve(Array->Items.size());
+	for (const MahoProjectImportJson::FJsonValue& Node : Array->Items)
+	{
+		if (!Node.IsObject())
+		{
+			continue;
+		}
+		Maho::FProjectInstanceDesc Instance;
+		(void)Node.GetStringAny({ "meshId", "mesh" }, Instance.MeshId);
+		(void)Node.GetStringAny({ "name", "displayName" }, Instance.Name);
+		(void)Node.GetStringAny({ "region", "regionName" }, Instance.Region);
+		(void)ReadStringArray(Node.Find("materialIds"), Instance.MaterialIds);
+		// ── The collision surface: INHERIT the mesh record, then let this node override it ──────────
+		//
+		// `meshes[]` is parsed before the instance arrays (see `LoadWorldManifest`), so the join below is
+		// always complete. An instance that carries neither key inherits the mesh verbatim, which is the
+		// common case; a placed actor whose own collision profile says `NoCollision` wins over its mesh.
+		if (const auto Mesh = MeshCollisionByMeshId.find(Instance.MeshId);
+			Mesh != MeshCollisionByMeshId.end() && Mesh->second != nullptr)
+		{
+			Instance.CollisionType           = Mesh->second->CollisionType;
+			Instance.CollisionPrimitiveCount = Mesh->second->CollisionPrimitiveCount;
+			Instance.bBackdrop               = Mesh->second->bBackdrop;
+		}
+		std::string InstanceCollisionType;
+		if (Node.GetStringAny({ "collisionType", "collisionProfileName" }, InstanceCollisionType))
+		{
+			// Only a RECOGNISED flag overrides the mesh: a collision PROFILE name that is not `NoCollision`
+			// (`BlockAll`, a project profile) says nothing about collision GEOMETRY, so it must not reset
+			// the mesh's authored trace flag back to the project default.
+			const Maho::EProjectCollisionType Parsed = ParseCollisionType(InstanceCollisionType);
+			if (Parsed != Maho::EProjectCollisionType::Default)
+			{
+				Instance.CollisionType = Parsed;
+			}
+		}
+		bool bInstanceBackdrop = false;
+		if (Node.GetBool("isBackdrop", bInstanceBackdrop))
+		{
+			Instance.bBackdrop = bInstanceBackdrop;
+		}
+		if (const MahoProjectImportJson::FJsonValue* Position = Node.Find("position");
+			Position != nullptr)
+		{
+			Instance.Position = ReadVectorArray(Position);
+		}
+		else if (const MahoProjectImportJson::FJsonValue* Translation = Node.Find("translation");
+			Translation != nullptr)
+		{
+			Instance.Position = ReadVectorArray(Translation);
+		}
+		// The converter writes RADIANS in `rotationEuler` (the ECS component's own unit), which is
+		// why the field name is honoured verbatim instead of being re-read as degrees.
+		Instance.RotationEuler = ReadVectorArray(Node.Find("rotationEuler"));
+		if (const MahoProjectImportJson::FJsonValue* Scale = Node.Find("scale"); Scale != nullptr)
+		{
+			Instance.Scale = ReadVectorArray(Scale, Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+			if (Instance.Scale.X == 0.0f && Instance.Scale.Y == 0.0f && Instance.Scale.Z == 0.0f)
+			{
+				Instance.Scale = Maho::FVec3{ 1.0f, 1.0f, 1.0f };
+			}
+		}
+		bool bCastShadow = true;
+		(void)Node.GetBool("castShadow", bCastShadow);
+		Instance.bCastShadow = bCastShadow;
+		// ── The editor white-box flag, CONSUMED and never re-decided ─────────────────────────────
+		//
+		// `isBlockout` is the Bundle's explicit boolean: the exporter derived it from the actor's
+		// DataLayers (an instance whose every layer starts with the `Unloaded` initial runtime state is
+		// draft geometry, `UDataLayerInstance::GetInitialRuntimeState()` --
+		// `Engine/Source/Runtime/Engine/Public/WorldPartition/DataLayer/DataLayerInstance.h:192`), and
+		// `converter/world_emitter.mjs` only transports it. This parser used to re-derive the same flag
+		// from a SECOND material-name token list, which is how one asset could be white box for the
+		// converter and art for the importer. An absent key means an older Bundle that carries no such
+		// information: nothing is hidden, and nothing is guessed.
+		bool bBlockout = false;
+		(void)Node.GetBool("isBlockout", bBlockout);
+		Instance.bBlockout = bBlockout;
+		if (!Instance.MeshId.empty())
+		{
+			Out.push_back(std::move(Instance));
+		}
+	}
+}
+
+} // namespace
+
+/// @brief Parses `world_scene_manifest.json` from `ProjectDir` (recursively searched).
+[[nodiscard]] bool FProjectImporterModule::LoadWorldManifest(const std::filesystem::path& ProjectDir,
+	Maho::FProjectManifest& Out, std::string* OutError)
+{
+	Out = Maho::FProjectManifest{};
+	const std::filesystem::path ManifestPath = FindManifestFile(ProjectDir);
+	if (ManifestPath.empty())
+	{
+		if (OutError != nullptr)
+		{
+			*OutError = "no world_scene_manifest.json found under '" + ToUtf8Text(ProjectDir) + "'";
+		}
+		return false;
+	}
+	std::string Text;
+	if (!ReadTextFile(ManifestPath, Text))
+	{
+		if (OutError != nullptr)
+		{
+			*OutError = "world_scene_manifest.json could not be read";
+		}
+		return false;
+	}
+	MahoProjectImportJson::FJsonValue Root;
+	std::string                             ParseError;
+	if (!MahoProjectImportJson::Parse(Text, Root, &ParseError) || !Root.IsObject())
+	{
+		if (OutError != nullptr)
+		{
+			*OutError = "world_scene_manifest.json is not a valid JSON object: " + ParseError;
+		}
+		return false;
+	}
+
+	Out.ManifestPath = ToUtf8Text(ManifestPath);
+	Out.ProjectDir   = ToUtf8Text(ProjectDir);
+	(void)Root.GetStringAny({ "worldName", "name" }, Out.WorldName);
+	(void)Root.GetStringAny({ "sourceEngine", "engine" }, Out.SourceEngine);
+	Out.BoundsMin = ReadVectorArray(Root.Find("worldBoundsMin"));
+	Out.BoundsMax = ReadVectorArray(Root.Find("worldBoundsMax"));
+
+	if (const MahoProjectImportJson::FJsonValue* Meshes = Root.Find("meshes");
+		Meshes != nullptr && Meshes->IsArray())
+	{
+		Out.Meshes.reserve(Meshes->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Meshes->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectMeshDesc Mesh;
+			(void)Node.GetStringAny({ "meshId", "id" }, Mesh.MeshId);
+			(void)Node.GetStringAny({ "glbPath", "relativePath", "path" }, Mesh.GlbPath);
+			(void)Node.GetStringAny({ "meshName", "name" }, Mesh.Name);
+			// ── The AUTHORED collision surface (see `FProjectMeshDesc`) ──────────────────────────
+			//
+			// `collisionType` is `UBodySetup::GetCollisionTraceFlag()`'s own name and
+			// `collisionPrimitiveCount` is `AggGeom`'s element count; `isBackdrop` is
+			// `UBodySetup::bNeverNeedsCookedCollisionData`. A bundle that predates them leaves every
+			// default in place, i.e. the mesh keeps colliding exactly as it did before the fields existed.
+			std::string CollisionType;
+			if (Node.GetStringAny({ "collisionType", "collisionTraceType" }, CollisionType))
+			{
+				Mesh.CollisionType = ParseCollisionType(CollisionType);
+			}
+			double CollisionPrimitiveCount = 0.0;
+			if (Node.GetNumber("collisionPrimitiveCount", CollisionPrimitiveCount)
+				&& CollisionPrimitiveCount > 0.0)
+			{
+				// Domain guard only (a `BodySetup::AggGeom` element count is an `int32`): a hostile value must
+				// not become an out-of-range `uint32_t` cast, which would be undefined behaviour.
+				const double MaxCount = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
+				const double Saturated = (CollisionPrimitiveCount > MaxCount) ? MaxCount : CollisionPrimitiveCount;
+				Mesh.CollisionPrimitiveCount = static_cast<std::uint32_t>(Saturated);
+			}
+			bool bBackdrop = false;
+			if (Node.GetBool("isBackdrop", bBackdrop))
+			{
+				Mesh.bBackdrop = bBackdrop;
+			}
+			if (!Mesh.MeshId.empty() && !Mesh.GlbPath.empty())
+			{
+				Out.Meshes.push_back(std::move(Mesh));
+			}
+		}
+	}
+
+	if (const MahoProjectImportJson::FJsonValue* Textures = Root.Find("textures");
+		Textures != nullptr && Textures->IsArray())
+	{
+		Out.Textures.reserve(Textures->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Textures->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectTextureDesc Texture;
+			(void)Node.GetStringAny({ "textureId", "id" }, Texture.TextureId);
+			(void)Node.GetStringAny({ "pngPath", "relativePath", "path" }, Texture.PngPath);
+			(void)Node.GetBool("srgb", Texture.bSrgb);
+			(void)Node.GetBool("isNormalMap", Texture.bNormalMap);
+			if (!Texture.TextureId.empty() && !Texture.PngPath.empty())
+			{
+				Out.Textures.push_back(std::move(Texture));
+			}
+		}
+	}
+
+	if (const MahoProjectImportJson::FJsonValue* Materials = Root.Find("materials");
+		Materials != nullptr && Materials->IsArray())
+	{
+		Out.Materials.reserve(Materials->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Materials->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectMaterialDesc Material;
+			(void)Node.GetStringAny({ "materialId", "id" }, Material.MaterialId);
+			(void)Node.GetStringAny({ "materialName", "name" }, Material.Name);
+			Material.BaseColor = ReadVector4Array(Node.Find("baseColorFactor"),
+				Maho::FVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
+			(void)Node.GetFloat("roughnessFactor", Material.Roughness);
+			(void)Node.GetFloat("metallicFactor", Material.Metallic);
+			Material.Emissive = ReadVectorArray(Node.Find("emissiveFactor"));
+			(void)Node.GetStringAny({ "albedoTextureId", "baseColorTextureId" }, Material.AlbedoTextureId);
+			(void)Node.GetStringAny({ "normalTextureId", "normalMapTextureId" }, Material.NormalTextureId);
+			(void)Node.GetStringAny({ "ormTextureId", "roughnessMetallicTextureId",
+				"metallicRoughnessTextureId" }, Material.OrmTextureId);
+			// ── Gap #1 / 1.2: the SEPARATE R / M / AO maps. A UE material may author its three ORM channels as
+			//    three independent textures instead of one packed `_ORM` map; treating those ids as "no ORM at
+			//    all" dropped a whole class of surfaces back onto the scalar factors (every metal part became
+			//    flat dielectric paint). The loader composes one engine ORM texture from whatever subset exists
+			//    (see `WorldAssets.cpp`), so parsing them here is what makes that path reachable at all.
+			(void)Node.GetStringAny({ "roughnessTextureId", "roughnessMapTextureId", "roughness" },
+				Material.RoughnessTextureId);
+			(void)Node.GetStringAny({ "metallicTextureId", "metallicMapTextureId", "metalnessTextureId" },
+				Material.MetallicTextureId);
+			(void)Node.GetStringAny({ "ambientOcclusionTextureId", "aoTextureId", "occlusionTextureId" },
+				Material.AmbientOcclusionTextureId);
+			// ── 3A-3 / F3: the EMISSIVE MAP + its level. Both are optional; an absent pair reproduces the
+			//    pre-F3 factor-only surface, and `emissiveIntensity` defaults to the `1.0` the old loader
+			//    hard-coded, so a bundle that carries neither loads byte-identically.
+			(void)Node.GetStringAny({ "emissiveTextureId", "emissiveMapTextureId" },
+				Material.EmissiveTextureId);
+			(void)Node.GetFloat("emissiveIntensity", Material.EmissiveIntensity);
+			// ── The SHADING MODEL surface. Every field is optional and every default reproduces the
+			//    physical surface, so an older bundle (which carried none of them) still loads.
+			std::string ShadingModel;
+			if (Node.GetStringAny({ "shadingModelType", "shadingModel", "shadingModelName" }, ShadingModel))
+			{
+				Material.ShadingModelType = ParseShadingModelType(ShadingModel);
+			}
+			std::string BlendMode;
+			if (Node.GetStringAny({ "blendModeType", "blendMode" }, BlendMode))
+			{
+				Material.BlendModeType = ParseBlendModeType(BlendMode);
+				// `BLEND_Modulate` / `Modulate` (UE's multiplicative decal blend). Kept as a FLAG in
+				// addition to the translucency ordinal: the decal pass picks `ERHIBlendModeType::Modulate`
+				// and the `GD_DECAL_MODULATE` fragment variant from it.
+				Material.bModulate = ToLowerAscii(BlendMode).find("modulate") != std::string::npos;
+			}
+			(void)Node.GetFloat("alphaCutoff", Material.AlphaCutoff);
+			// ── W3-R3-R1 (round 4): the DECAL-surface fields live on the MATERIAL ─────────────────────
+			//
+			// The exporter writes `uvSubRect` (the atlas cell the material instance selects) and
+			// `opacityLevel` (the decal master's strength) into `materials[]`, NOT into `decals[]`: the
+			// converted factory has 75 materials with a sub-rect and 9 with a strength, and ZERO decals
+			// with either. Reading them only from `decals[]` (as the previous revision did) left every
+			// one of the 1 704 decals on the whole atlas at strength 1 -- the 4x4 sign sheet and the
+			// wrong-quadrant dirt stains. Both are read here and inherited by the decal.
+			if (const MahoProjectImportJson::FJsonValue* UvRect = Node.Find("uvSubRect"); UvRect != nullptr)
+			{
+				const Maho::FVec4 Rect = ReadVector4Array(UvRect,
+					Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f });
+				const bool bUsable = (std::fabs(Rect.Z) > 1.0e-6f) && (std::fabs(Rect.W) > 1.0e-6f);
+				Material.UvSubRect = bUsable ? Rect : Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f };
+			}
+			double MaterialOpacityLevel = 1.0;
+			if (Node.GetNumber("opacityLevel", MaterialOpacityLevel))
+			{
+				Material.OpacityLevel = static_cast<float>((std::max)(MaterialOpacityLevel, 0.0));
+			}
+			// Gap #1 / 1.2: `twoSided` (UE's `Two Sided` material flag). It is a BOOLEAN on the manifest and it
+			// has to reach the fragment stage, because a two-sided surface drawn from behind interpolates the
+			// FRONT face's normal: without the back-face flip every leaf card, curtain and fence renders as a
+			// black silhouette against the sky.
+			bool bTwoSided = false;
+			(void)Node.GetBool("twoSided", bTwoSided);
+			if (!bTwoSided)
+			{
+				// The converter spells the same fact `two_sided` / `isTwoSided` in some revisions; a manifest is
+				// author data, so all three spellings are honoured rather than silently ignored.
+				(void)Node.GetBool("two_sided", bTwoSided);
+			}
+			if (!bTwoSided)
+			{
+				(void)Node.GetBool("isTwoSided", bTwoSided);
+			}
+			Material.bTwoSided = bTwoSided;
+			// ── Gap #1 / 1.3: the converted `.mmat` / `.mmatinst` sibling files. Absolute-under-the-project paths
+			//    (the converter writes them beside the payloads); the importer resolves them against `ProjectDir`
+			//    through the same `ResolveProjectPath` every other path field uses.
+			(void)Node.GetStringAny({ "mmatPath", "masterMaterialPath", "mmat" }, Material.MmatPath);
+			(void)Node.GetStringAny({ "mmatinstPath", "materialInstancePath", "mmatinst" },
+				Material.MmatInstPath);
+			if (const MahoProjectImportJson::FJsonValue* Tint = Node.Find("shadowTint"); Tint != nullptr)
+			{
+				Material.ShadowTint = ReadVectorArray(Tint, Maho::FVec3{ 0.32f, 0.36f, 0.46f });
+			}
+			(void)Node.GetFloat("directLightScale", Material.DirectLightScale);
+			(void)Node.GetFloat("shadowDirectLightScale", Material.ShadowDirectLightScale);
+			(void)Node.GetFloat("toonRampHardness", Material.ToonRampHardness);
+			if (const MahoProjectImportJson::FJsonValue* Tiling = Node.Find("uvTiling"); Tiling != nullptr)
+			{
+				const Maho::FVec3 TilingVector = ReadVectorArray(Tiling, Maho::FVec3{ 1.0f, 1.0f, 0.0f });
+				Material.UvTiling = Maho::FVec2{ TilingVector.X, TilingVector.Y };
+			}
+			bool bBlockoutMaterial = false;
+			if (Node.GetBool("isBlockoutMaterial", bBlockoutMaterial))
+			{
+				// CONSUME the flag as-is; the blockout material rule is authored upstream by the asset
+				// pipeline (MahoStudio) and applied exactly once, there.
+				Material.bBlockoutMaterial = bBlockoutMaterial;
+			}
+
+			Material.Roughness = ClampFloat(Material.Roughness, 0.02f, 1.0f);
+			Material.Metallic  = ClampFloat(Material.Metallic, 0.0f, 1.0f);
+			Material.AlphaCutoff = ClampFloat(Material.AlphaCutoff, 0.0f, 1.0f);
+			Material.DirectLightScale = ClampFloat(Material.DirectLightScale, 0.0f, 8.0f);
+			Material.ShadowDirectLightScale = ClampFloat(Material.ShadowDirectLightScale, 0.0f, 1.0f);
+			Material.ToonRampHardness = ClampFloat(Material.ToonRampHardness, 0.05f, 8.0f);
+			// F3: the emissive level is an HDR multiplier on top of a tone-mapped frame, so it is clamped
+			// into `[0, 512]`: `0` is a legal "load the map, emit nothing", and 512 keeps a corrupt
+			// manifest from turning one lamp into a full-frame white clip.
+			Material.EmissiveIntensity = ClampFloat(Material.EmissiveIntensity, 0.0f, 512.0f);
+			// A zero / negative tiling would collapse every texel of the surface onto one point, so it is
+			// replaced by the neutral 1 rather than silently multiplying the UVs by nothing.
+			if (!(Material.UvTiling.X > 0.0f))
+			{
+				Material.UvTiling.X = 1.0f;
+			}
+			if (!(Material.UvTiling.Y > 0.0f))
+			{
+				Material.UvTiling.Y = 1.0f;
+			}
+			if (!Material.MaterialId.empty())
+			{
+				Out.Materials.push_back(std::move(Material));
+			}
+		}
+	}
+
+	// The TWO instance arrays are read by ONE parser (see `ParseInstanceArray`): the static half and the
+	// skeletal half are the same record, and the skeletal half used to be dropped on the floor entirely.
+	//
+	// `meshes[]` is parsed ABOVE (before every instance array), so the collision surface an instance
+	// inherits is available here without a second pass over the document.
+	FMeshCollisionById MeshCollisionByMeshId;
+	MeshCollisionByMeshId.reserve(Out.Meshes.size() * 2u + 1u);
+	for (const Maho::FProjectMeshDesc& Mesh : Out.Meshes)
+	{
+		MeshCollisionByMeshId.emplace(Mesh.MeshId, &Mesh);
+	}
+	ParseInstanceArray(Root.Find("instances"), Out.Instances, MeshCollisionByMeshId);
+	ParseInstanceArray(Root.Find("skeletalInstances"), Out.SkeletalInstances, MeshCollisionByMeshId);
+
+	if (const MahoProjectImportJson::FJsonValue* Lights = Root.Find("lights");
+		Lights != nullptr && Lights->IsArray())
+	{
+		Out.Lights.reserve(Lights->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Lights->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectLightDesc Light;
+			(void)Node.GetStringAny({ "lightId", "id" }, Light.LightId);
+			(void)Node.GetStringAny({ "lightName", "name" }, Light.Name);
+			std::string TypeName;
+			if (Node.GetStringAny({ "lightType", "type" }, TypeName))
+			{
+				Light.LightType = ParseLightTypeName(TypeName);
+			}
+			Light.Position  = ReadVectorArray(Node.Find("position"));
+			Light.Direction = ReadVectorArray(Node.Find("direction"), Maho::FVec3{ 0.0f, 0.0f, -1.0f });
+			Light.Color     = ReadVectorArray(Node.Find("color"), Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+			(void)Node.GetFloat("intensity", Light.Intensity);
+			(void)Node.GetFloat("attenuationRadius", Light.Radius);
+			// The light's emitting SHAPE, already in metres: `ULightComponent::SourceRadius`
+			// (`Engine/Source/Runtime/Engine/Classes/Components/PointLightComponent.h:38-44`) divided by 100 by
+			// the converter. Every one of this factory's 601 `lights[]` entries carries the field -- it used to
+			// be dropped here, so no lamp could ever be anything but a mathematical point.
+			//
+			// Carried VERBATIM: `0` is UE's own component default and a legal author value (a true point
+			// light), so this parser neither substitutes a luminaire size nor clamps a signed one.
+			(void)Node.GetFloat("sourceRadiusMeters", Light.SourceRadiusMeters);
+			(void)Node.GetFloat("innerConeAngle", Light.InnerConeDegrees);
+			(void)Node.GetFloat("outerConeAngle", Light.OuterConeDegrees);
+			bool bCastShadow = false;
+			(void)Node.GetBool("castShadow", bCastShadow);
+			Light.bCastShadow = bCastShadow;
+			// F4: the authoring UNIT. Absent (or an unknown name) keeps the pre-F4 lumens assumption.
+			std::string IntensityUnit;
+			if (Node.GetStringAny({ "intensityUnit", "intensityUnits" }, IntensityUnit))
+			{
+				Light.IntensityUnit = ParseIntensityUnit(IntensityUnit);
+			}
+			// UE `ULightComponent::VolumetricScatteringIntensity`: the light's OWN share of the Froxel
+			// medium. Absent keeps `1.0`, which is UE's own default and the pre-fix behaviour; this
+			// factory authors `0.0` on its directional light (verified on the UE 5.6 asset), so the sun
+			// must contribute NOTHING to the volumetric fog while the interior spots keep their share.
+			(void)Node.GetFloat("volumetricScatteringIntensity", Light.VolumetricScatteringIntensity);
+			Out.Lights.push_back(std::move(Light));
+		}
+	}
+
+	if (const MahoProjectImportJson::FJsonValue* Starts = Root.Find("playerStarts");
+		Starts != nullptr && Starts->IsArray())
+	{
+		Out.PlayerStarts.reserve(Starts->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Starts->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectPlayerStartDesc Start;
+			(void)Node.GetStringAny({ "name", "playerStartId" }, Start.Name);
+			Start.Position = ReadVectorArray(Node.Find("position"));
+			// `yawRadians` is the converter's explicit radian field; `yawDegrees` is the fallback.
+			if (!Node.GetFloat("yawRadians", Start.YawRadians))
+			{
+				float YawDegrees = 0.0f;
+				if (Node.GetFloat("yawDegrees", YawDegrees))
+				{
+					Start.YawRadians = YawDegrees * Maho::KDegToRad;
+				}
+			}
+			Out.PlayerStarts.push_back(std::move(Start));
+		}
+	}
+
+	if (const MahoProjectImportJson::FJsonValue* Cameras = Root.Find("benchmarkCameras");
+		Cameras != nullptr && Cameras->IsArray())
+	{
+		Out.BenchmarkCameras.reserve(Cameras->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Cameras->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectBenchmarkCameraDesc Camera;
+			(void)Node.GetStringAny({ "cameraId", "id" }, Camera.CameraId);
+			(void)Node.GetStringAny({ "name", "cameraName" }, Camera.Name);
+			Camera.Position = ReadVectorArray(Node.Find("position"));
+			Camera.Target   = ReadVectorArray(Node.Find("target"), Maho::FVec3{ 0.0f, 0.0f, -1.0f });
+			(void)Node.GetFloat("fovYRadians", Camera.FovYRadians);
+			(void)Node.GetFloat("nearZ", Camera.NearZ);
+			(void)Node.GetFloat("farZ", Camera.FarZ);
+			(void)Node.GetStringAny({ "ueReferenceShot", "referenceShot", "ueReferencePath" },
+				Camera.UeReferenceShot);
+			Camera.FovYRadians = ClampFloat(Camera.FovYRadians, 0.15f, 2.6f);
+			Camera.NearZ       = (Camera.NearZ > 0.001f) ? Camera.NearZ : 0.1f;
+			Camera.FarZ        = (Camera.FarZ > Camera.NearZ + 1.0f) ? Camera.FarZ : 1000.0f;
+			if (Camera.CameraId.empty())
+			{
+				Camera.CameraId = "camera_" + std::to_string(Out.BenchmarkCameras.size());
+			}
+			Out.BenchmarkCameras.push_back(std::move(Camera));
+		}
+	}
+
+	// `worldFx` is an OBJECT in the converter's schema; an older bundle may have written an array of
+	// effect records, so both shapes are accepted and the first object wins.
+	if (const MahoProjectImportJson::FJsonValue* Fx = Root.Find("worldFx"); Fx != nullptr)
+	{
+		const MahoProjectImportJson::FJsonValue* FxObject = Fx;
+		if (Fx->IsArray() && !Fx->Items.empty() && Fx->Items.front().IsObject())
+		{
+			FxObject = &Fx->Items.front();
+		}
+		if (FxObject->IsObject())
+		{
+			if (const MahoProjectImportJson::FJsonValue* Sky = FxObject->Find("skyLight");
+				Sky != nullptr && Sky->IsObject())
+			{
+				Out.WorldFx.SkyLightColor = ReadVectorArray(Sky->Find("color"),
+					Maho::FVec3{ 0.55f, 0.72f, 0.95f });
+				Out.WorldFx.SkyLowerHemisphereColor = ReadVectorArray(Sky->Find("lowerHemisphereColor"),
+					Maho::FVec3{ 0.25f, 0.24f, 0.22f });
+				(void)Sky->GetFloat("intensityScale", Out.WorldFx.SkyIntensityScale);
+			}
+			if (const MahoProjectImportJson::FJsonValue* Fog = FxObject->Find("heightFog");
+				Fog != nullptr && Fog->IsObject())
+			{
+				Out.WorldFx.FogColor = ReadVectorArray(Fog->Find("fogInscatteringColor"),
+					Maho::FVec3{ 0.50f, 0.54f, 0.56f });
+				(void)Fog->GetFloat("fogDensity", Out.WorldFx.FogDensity);
+				(void)Fog->GetFloat("fogHeightFalloff", Out.WorldFx.FogHeightFalloff);
+				(void)Fog->GetFloat("startDistanceMeters", Out.WorldFx.FogStartDistance);
+				(void)Fog->GetBool("bVolumetricFog", Out.WorldFx.bVolumetricFog);
+			}
+			if (const MahoProjectImportJson::FJsonValue* Grade = FxObject->Find("postProcess");
+				Grade != nullptr && Grade->IsObject())
+			{
+				(void)Grade->GetFloat("exposureCompensation", Out.WorldFx.ExposureCompensation);
+				(void)Grade->GetFloat("bloomIntensity", Out.WorldFx.BloomIntensity);
+				(void)Grade->GetBool("bAutoExposure", Out.WorldFx.bAutoExposure);
+				// The AUTHORED exposure window, already converted to `EV100` by the converter (UE's own
+				// `log2(brightness)`). Absent keeps the engine's `-4 .. +12`; the factory carries
+				// `0.0 / 0.0`, i.e. a LOCKED 1x exposure, which is what restores its deep black point.
+				(void)Grade->GetFloat("minEv100", Out.WorldFx.MinEv100);
+				(void)Grade->GetFloat("maxEv100", Out.WorldFx.MaxEv100);
+
+				// ── W2B.4d: the COLOUR GRADE the level really authored ────────────────────────────────
+				//
+				// `authoredOverrides` is the converter's own record of WHICH fields the volume overrode;
+				// it is the honest switch for "this level asked for a grade", so a bundle whose volume
+				// never touched the grade keeps the engine's historical look instead of being silently
+				// flattened to neutral. The three-vector fields are UE's PER-CHANNEL values and the
+				// engine's `FPostProcessParams` carries ONE scalar for saturation / contrast, so the
+				// importer publishes the vector and `RenderKit` reduces it (the mean) -- the conversion
+				// lives at the boundary that owns the scalar, not here.
+				bool bGradeAuthored = false;
+				if (const MahoProjectImportJson::FJsonValue* Overrides = Grade->Find("authoredOverrides");
+					Overrides != nullptr)
+				{
+					std::vector<std::string> Names;
+					if (ReadStringArray(Overrides, Names))
+					{
+						for (const std::string& Name : Names)
+						{
+							const std::string Lower = ToLowerAscii(Name);
+							if (Lower == "colorsaturation" || Lower == "colorcontrast" || Lower == "colorgamma"
+								|| Lower == "colorgain" || Lower == "whitetemp" || Lower == "whitetint"
+								|| Lower == "vignetteintensity" || Lower == "filmslope" || Lower == "filmtoe"
+								|| Lower == "filmshoulder" || Lower == "filmblackclip"
+								|| Lower == "filmwhiteclip")
+							{
+								bGradeAuthored = true;
+								break;
+							}
+						}
+					}
+				}
+				const std::string GradeKeys[4] = { "colorSaturation", "colorContrast", "colorGamma", "colorGain" };
+				Maho::FVec3* GradeTargets[4] = { &Out.WorldFx.ColorSaturation, &Out.WorldFx.ColorContrast,
+					&Out.WorldFx.ColorGamma, &Out.WorldFx.ColorGain };
+				for (std::size_t Index = 0; Index < 4u; ++Index)
+				{
+					if (const MahoProjectImportJson::FJsonValue* Channel = Grade->Find(GradeKeys[Index]);
+						Channel != nullptr)
+					{
+						*GradeTargets[Index] = ReadVectorArray(Channel,
+							Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+						bGradeAuthored      = true;
+					}
+				}
+				float WhiteTemp = 6500.0f;
+				float WhiteTint = 0.0f;
+				float Vignette  = 0.0f;
+				if (Grade->GetFloat("whiteTemp", WhiteTemp))
+				{
+					Out.WorldFx.WhiteTempKelvin = WhiteTemp;
+					bGradeAuthored              = true;
+				}
+				if (Grade->GetFloat("whiteTint", WhiteTint))
+				{
+					Out.WorldFx.WhiteTint = WhiteTint;
+					bGradeAuthored        = true;
+				}
+				if (Grade->GetFloat("vignetteIntensity", Vignette))
+				{
+					Out.WorldFx.VignetteIntensity = Vignette;
+					bGradeAuthored                = true;
+				}
+				// ── the UE 5.6 film curve: five numbers, each optional, each clamped into the range
+				//    `TonemapCommon.ush`'s arithmetic is defined on (`Slope > 0`, the other four 0..1).
+				float FilmSlope    = 0.88f;
+				float FilmToe      = 0.55f;
+				float FilmShoulder = 0.26f;
+				float FilmBlack    = 0.0f;
+				float FilmWhite    = 0.04f;
+				const bool bAnyFilm = Grade->GetFloat("filmSlope", FilmSlope)
+					|| Grade->GetFloat("filmToe", FilmToe)
+					|| Grade->GetFloat("filmShoulder", FilmShoulder)
+					|| Grade->GetFloat("filmBlackClip", FilmBlack)
+					|| Grade->GetFloat("filmWhiteClip", FilmWhite);
+				if (bAnyFilm)
+				{
+					Out.WorldFx.FilmSlope       = ClampFloat(FilmSlope, 1.0e-3f, 4.0f);
+					Out.WorldFx.FilmToe         = ClampFloat(FilmToe, 0.0f, 1.0f);
+					Out.WorldFx.FilmShoulder    = ClampFloat(FilmShoulder, 0.0f, 1.0f);
+					Out.WorldFx.FilmBlackClip   = ClampFloat(FilmBlack, 0.0f, 1.0f);
+					Out.WorldFx.FilmWhiteClip   = ClampFloat(FilmWhite, 0.0f, 1.0f);
+					Out.WorldFx.bFilmCurveAuthored = true;
+					bGradeAuthored                 = true;
+				}
+				Out.WorldFx.bColorGradeAuthored = bGradeAuthored;
+			}
+		}
+	}
+
+	// ── W2B.4d: `reflectionCaptures[]` -- the level's reflection probes ───────────────────────────────
+	//
+	// Parsed and COUNTED here (the line an acceptance run asserts on is
+	// `reflection probes: 40 loaded`). The 40 sphere probes of the converted factory are what will light the
+	// interior specular once the cubemap bake is wired to them; until then the nearest probe's brightness and
+	// influence radius are metadata the render side can consult, which is strictly better than the previous
+	// behaviour of dropping the array on the floor.
+	if (const MahoProjectImportJson::FJsonValue* Captures = Root.Find("reflectionCaptures");
+		Captures != nullptr && Captures->IsArray())
+	{
+		Out.ReflectionCaptures.reserve(Captures->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Captures->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectReflectionCaptureDesc Capture;
+			(void)Node.GetStringAny({ "captureId", "id" }, Capture.CaptureId);
+			(void)Node.GetStringAny({ "captureName", "name" }, Capture.Name);
+			(void)Node.GetStringAny({ "captureType", "type" }, Capture.CaptureType);
+			Capture.Position      = ReadVectorArray(Node.Find("position"));
+			Capture.RotationEuler = ReadVectorArray(Node.Find("rotationEuler"));
+			Capture.Scale         = ReadVectorArray(Node.Find("scale"), Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+			(void)Node.GetFloat("influenceRadiusMeters", Capture.InfluenceRadiusMeters);
+			(void)Node.GetFloat("boxTransitionDistanceMeters", Capture.BoxTransitionDistanceMeters);
+			(void)Node.GetFloat("brightness", Capture.Brightness);
+			bool bVisible = true;
+			(void)Node.GetBool("bVisible", bVisible);
+			Capture.bVisible = bVisible;
+			// A negative / non-finite radius would make the nearest-probe query pick a probe that influences
+			// nothing; `0` is the documented "unbounded" value, so the guard only clamps the impossible.
+			if (!(Capture.InfluenceRadiusMeters >= 0.0f))
+			{
+				Capture.InfluenceRadiusMeters = 0.0f;
+			}
+			if (!(Capture.Brightness >= 0.0f))
+			{
+				Capture.Brightness = 1.0f;
+			}
+			Out.ReflectionCaptures.push_back(std::move(Capture));
+		}
+	}
+
+	// ── W2B.4f: `decals[]` -- the level's projected decals ─────────────────────────────────────────────
+	//
+	// A UE `DecalComponent` is a box plus a material, so that is exactly what is parsed: the component
+	// transform, `DecalSize` (whose halves ARE the box, in the component's own frame) and the material id the
+	// pass samples. The 1,704 decals of the converted factory (floor lines, wall signage, warning plates, oil
+	// stains) used to be parsed by nothing at all, which is why the plant had no markings.
+	if (const MahoProjectImportJson::FJsonValue* Decals = Root.Find("decals");
+		Decals != nullptr && Decals->IsArray())
+	{
+		Out.Decals.reserve(Decals->Items.size());
+		for (const MahoProjectImportJson::FJsonValue& Node : Decals->Items)
+		{
+			if (!Node.IsObject())
+			{
+				continue;
+			}
+			Maho::FProjectDecalDesc Decal;
+			(void)Node.GetStringAny({ "decalId", "id" }, Decal.DecalId);
+			(void)Node.GetStringAny({ "componentName", "decalName", "name" }, Decal.Name);
+			(void)Node.GetStringAny({ "materialId", "material" }, Decal.MaterialId);
+			Decal.Position      = ReadVectorArray(Node.Find("position"));
+			Decal.RotationEuler = ReadVectorArray(Node.Find("rotationEuler"));
+			Decal.Scale         = ReadVectorArray(Node.Find("scale"), Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+			// `halfExtentMeters` is the converter's own reduction of `DecalSize` and is authoritative when
+			// present; `sizeMeters` (the authored `DecalSize`) is the fallback, halved here because UE's
+			// decal box is `±DecalSize`.
+			if (const MahoProjectImportJson::FJsonValue* HalfExtent = Node.Find("halfExtentMeters");
+				HalfExtent != nullptr)
+			{
+				Decal.HalfExtentMeters = ReadVectorArray(HalfExtent, Maho::FVec3{ 0.5f, 0.5f, 0.5f });
+			}
+			else if (const MahoProjectImportJson::FJsonValue* Size = Node.Find("sizeMeters"); Size != nullptr)
+			{
+				const Maho::FVec3 Full = ReadVectorArray(Size, Maho::FVec3{ 1.0f, 1.0f, 1.0f });
+				Decal.HalfExtentMeters = Maho::FVec3{ Full.X * 0.5f, Full.Y * 0.5f, Full.Z * 0.5f };
+			}
+			double SortNumber = 0.0;
+			if (Node.GetNumber("sortOrder", SortNumber))
+			{
+				Decal.SortOrder = static_cast<std::int32_t>(SortNumber);
+			}
+			// W3-R3-R1: the DECAL's own override of the material's sub-rect. The exporter normally writes
+			// `uvSubRect` / `opacityLevel` on the MATERIAL, so `bUvSubRectAuthored` records whether THIS
+			// node really carried one; `WorldEnvironment` only prefers it when it did.
+			if (const MahoProjectImportJson::FJsonValue* UvRect = Node.Find("uvSubRect"); UvRect != nullptr)
+			{
+				const Maho::FVec4 Rect = ReadVector4Array(UvRect,
+					Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f });
+				// A degenerate rectangle would sample one texel of the atlas for the whole decal, so it is
+				// refused here (the whole image is the safe, visible answer) instead of at the shader.
+				const bool bUsable = (std::fabs(Rect.Z) > 1.0e-6f) && (std::fabs(Rect.W) > 1.0e-6f);
+				Decal.UvSubRect = bUsable ? Rect : Maho::FVec4{ 0.0f, 0.0f, 1.0f, 1.0f };
+				Decal.bUvSubRectAuthored = true;
+			}
+			double OpacityLevel = 1.0;
+			if (Node.GetNumber("opacityLevel", OpacityLevel))
+			{
+				Decal.OpacityLevel = static_cast<float>((std::max)(OpacityLevel, 0.0));
+				Decal.bOpacityLevelAuthored = true;
+			}
+			bool bVisible = true;
+			(void)Node.GetBool("bVisible", bVisible);
+			Decal.bVisible = bVisible;
+			// A zero-sized box projects nothing, so the guard replaces it with the smallest box the pass can
+			// still rasterise instead of shipping a decal that silently disappears.
+			Decal.HalfExtentMeters = Maho::FVec3{ (std::max)(Decal.HalfExtentMeters.X, 1.0e-3f),
+				(std::max)(Decal.HalfExtentMeters.Y, 1.0e-3f),
+				(std::max)(Decal.HalfExtentMeters.Z, 1.0e-3f) };
+			if (!Decal.MaterialId.empty() || !Decal.DecalId.empty())
+			{
+				Out.Decals.push_back(std::move(Decal));
+			}
+		}
+	}
+
+	Out.bValid = !Out.Instances.empty() || !Out.Meshes.empty();
+	if (!Out.bValid)
+	{
+		if (OutError != nullptr)
+		{
+			*OutError = "world_scene_manifest.json declares no meshes and no instances";
+		}
+		return false;
+	}
+	return true;
+}
+
+} // namespace ProjectImportDetail
+} // namespace Maho

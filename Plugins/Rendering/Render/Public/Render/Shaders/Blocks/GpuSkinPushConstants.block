@@ -1,0 +1,65 @@
+# =============================================================================================
+# GpuSkinPushConstants.block -- THE single source of truth for the GPU-skinning dispatch descriptor,
+# the 32 B PUSH CONSTANT range the compute kernel reads (`GpuSkinPushConstants` / `Dispatch`).
+#
+# `maho_generate_ubo_layout(TARGET Render BLOCKS
+#                           Public/Render/Shaders/Blocks/GpuSkinPushConstants.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/Render/GeneratedUboLayout/GpuSkinPushConstants.generated.h
+#     KGpuSkinPushOffset_Dispatch               the record's offset in the block (0)
+#     KGpuSkinPushStructBytes_Dispatch          the record's size (32)
+#     KGpuSkinPushOffset_Dispatch_<Member>      per-member offset (0, 4, ... 28)
+#     KGpuSkinPushSpan_Dispatch_<Member>        per-member byte span (4 each)
+#     KGpuSkinPushBlockBytes                    the range size = `VkPushConstantRange::size` (32)
+#     KGpuSkinPushBlockGlsl                     the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass. `KGpuSkinPushBlockBytes` IS
+# `KGpuSkinPushConstantBytes` (`Public/Render/GpuSkinning.h`), i.e. the number
+# `FRHIComputePipelineDesc::PushConstantBytes` declares and the number
+# `IRHICommandList::PushComputeConstants` uploads, so the pipeline range and the shader declaration
+# cannot disagree.
+#
+# WHY THIS FILE EXISTS. The block used to be written twice: the declaration lived only in
+# `KGpuSkinComputeGlsl.glsl` (`layout(push_constant) uniform GpuSkinPushConstants { GpuSkinDispatchDesc
+# Dispatch; };`), while the RANGE lived as `KGpuSkinPushConstantBytes = KGpuSkinDispatchDescStride` in
+# the public header -- two independent sources for one 32 B contract. A member added to the record
+# would have moved the shader's reads while `PushConstantBytes` stayed 32, so the last member would
+# have read whatever the previous dispatch left in the push-constant window. Now the kernel carries
+# `//@MAHO_UBO_BLOCK@` where the declaration used to sit, `FGpuSkinningContext::Initialize` splices the
+# generated text in (`BuildGpuSkinComputeSource`, `GpuSkinning.h`), and the range IS the generated
+# number.
+#
+# THE RECORD IS `external`: `struct GpuSkinDispatchDesc` is DEFINED by the kernel itself
+# (`Public/Render/Shaders/KGpuSkinComputeGlsl.glsl`), above the splice point -- it is the shader's own
+# vocabulary (`Dispatch.VertexCount` ...), so the `.block` owns its LAYOUT only and emits no
+# definition. The member names and their order below must stay word-for-word identical to that
+# definition: `external` computes offsets from THESE names, and a rename in the kernel without one here
+# would silently compare a stale layout against a shader that no longer declares it.
+# `Animation/GpuSkinningTypes.h` owns the CPU mirror (`FGpuSkinDispatchDesc`, 32 B, `alignas(16)`),
+# and `GpuSkinning.h` pins each of its `offsetof`s against the generated `Offset_Dispatch_<Member>`
+# numbers -- so the kernel, this file and the CPU record move together or the build fails.
+#
+# The block is UNNAMED (`block GpuSkinPushConstants pushconstant ...`, no `as <instance>`): only an
+# unnamed block injects its members into the global scope, which is what lets the kernel body read
+# `Dispatch.VertexCount` instead of `uDispatch.Dispatch.VertexCount`. The emitted declaration
+# therefore ends in `};`, exactly like the hand-written one it replaces.
+#
+# 32 B is inside Vulkan's guaranteed 128 B push-constant floor.
+# =============================================================================================
+block GpuSkinPushConstants pushconstant cppprefix GpuSkinPush;
+
+# The kernel's own dispatch record, declared for its LAYOUT only (`external`: the shader defines it).
+struct GpuSkinDispatchDesc external
+{
+    uint  VertexCount;         # vertices to skin this dispatch
+    uint  BoneCount;           # entries in each bone palette
+    uint  ThreadGroupSize;     # must be 64 (the kernel rejects a mismatch, it is a caller bug)
+    uint  bHasPreviousFrame;   # 1 = skin PrevPosition with the previous palette
+    float WeightSumEpsilon;    # rescale threshold, mirrors Animation::KGpuSkinWeightSumEpsilon
+    uint  FrameNumber;         # frame the CURRENT palette was sampled at
+    uint  PreviousFrameNumber; # frame the PREVIOUS palette was sampled at
+    uint  Reserved;            # padding word: keeps the range at 32 B and a future flag's slot warm
+};
+
+GpuSkinDispatchDesc Dispatch; # the per-dispatch descriptor, at byte 0 of the 32 B range

@@ -1,0 +1,27 @@
+# =============================================================================================
+# WaterPassPush.block -- THE single source of truth for the water-mesh PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Water BLOCKS Private/Shaders/Blocks/WaterPassPush.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Water/GeneratedUboLayout/WaterPassPush.generated.h
+#     KWaterPassOffset_<Field> / Span_<Field>   per-field std430 byte offset / span
+#     KWaterPassBlockBytes   the PUSH CONSTANT range size (16 B) -- exactly the `SizeBytes`
+#                            `IRHICommandList::PushConstants` is called with
+#     KWaterPassBlockGlsl    the GLSL declaration, the member carrying `layout(offset = N)`
+#
+# from ONE std430 pass (a `pushconstant` block has no `set` / `binding`: it is not descriptor-backed).
+#
+# ONE BLOCK, TWO STAGES: the constant patch (`KWaterVertexStageGlsl`) and the adaptive quad-tree
+# (`KWaterQuadTreeVertexStageGlsl`) both read exactly these four floats -- the mesh granularity is a PASS
+# property, so switching it costs no upload and neither stage needs its own declaration.
+#
+# THE MIRROR IS FLAT, THE GLSL IS ONE `vec4`: `FWaterPassPush` declares the four floats the module fills
+# (`MeshResolution`, `MeshWorldSize`, `MeshCenterX`, `MeshCenterZ`) while the stage reads
+# `uPush.uMeshParams.xyzw`. Both are 16 B and every float sits at the same byte -- pinned by
+# `offsetof(F, MeshResolution) == KWaterPassOffset_MeshParams` plus `+4 / +8 / +12`, so the flat C++
+# record and the vector GLSL record are provably the same layout.
+# =============================================================================================
+block WaterPassPush as uPush cppprefix WaterPass pushconstant;
+
+vec4 MeshParams as uMeshParams;  # x = quads per edge, y = world size (m), zw = the patch's world centre

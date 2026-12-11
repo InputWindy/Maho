@@ -1,0 +1,31 @@
+# =============================================================================================
+# SurfaceCacheGi.block -- THE single source of truth for the SurfaceCache / L2 sky-SH GI block.
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS
+#                           Private/Shaders/Blocks/SurfaceCacheGi.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/SurfaceCacheGi.generated.h
+#     KSurfaceCacheGiOffset_<Field> / KSurfaceCacheGiSpan_<Field>
+#     KSurfaceCacheGiBlockBytes (192) / KSurfaceCacheGiBlockGlsl
+#
+# from ONE std140 pass. There is no C++ mirror struct for this block (the CPU writes a flat
+# `std::array<FVec4, 12>` word table), so the generated constants are what pin that writer: the
+# `static_assert`s next to it in `GPUDrivenInternal.h` spell the word indices it fills, and
+# `GPUDrivenModule.cpp` sizes the uniform buffer from `KSurfaceCacheGiBlockBytes` instead of the
+# hand-counted `12 * 16`.
+#
+# WHO READS IT: the `GD_SURFACE_CACHE_GI` fragment variant, at `set 0, binding GD_GI_BINDING` -- a
+# DERIVED slot (`0` bare / `1` unshadowed environment / `2` shadowed), which is why the assembler
+# re-emits `GD_UBO_BINDING` to `GD_GI_BINDING` at the splice position instead of the block naming a
+# number.
+#
+# `glslprefix u` reproduces the shipped member names exactly: `uSkySh` / `uGiParams` / `uGiParams2` /
+# `uGiParams3`.
+# =============================================================================================
+block GDSurfaceCacheGiBlock as uGi cppprefix SurfaceCacheGi glslprefix u;
+
+vec4 SkySh[9];     # xyz = the L2 radiance coefficient (Maho basis), w unused
+vec4 GiParams;     # x = card count, y = object count, z = atlas edge, w = depth tolerance
+vec4 GiParams2;    # x = card radiance scale, y = SH scale, z = cos(theta AO), w unused
+vec4 GiParams3;    # x = the screen-probe octahedron edge, y = pixels one probe covers, z = SPG armed, w reserved

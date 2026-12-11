@@ -1,0 +1,11 @@
+# RHIDemoProbeOut.block -- the P3.7 BVH probe's WRITE-ONLY census table (set 0 binding 14).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoProbeOut.block)`
+# emits KProbeOutBlockBytes (0) + KProbeOutBlockGlsl; the marker sits in
+# `Private/Shaders/KBvhProbeBodyGlsl.glsl`.
+#
+# The two dispatches never share a word (the exact-ray results and the frustum census live in disjoint
+# ranges), so no barrier is needed and the block is one unsized `uint` array.
+block ProbeOut buffer writeonly set 0 binding 14 cppprefix ProbeOut;
+
+uint uOut[]; # word 0 = the ray count, then three words per ray; the census starts at word 64

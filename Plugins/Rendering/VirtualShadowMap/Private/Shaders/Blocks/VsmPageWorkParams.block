@@ -1,0 +1,18 @@
+# =============================================================================================
+# VsmPageWorkParams.block -- THE single source of truth for the page -> work-item build kernel's
+# uniform block (`set 0, binding 0`: `uniform VsmPageWorkParams { uvec4 VsmPageWorkMeta; } U;`, 16 B).
+#
+#   KVsmPageWorkParamsBlockBytes      16
+#   KVsmPageWorkParamsBinding / Set   0 / 0
+#   KVsmPageWorkParamsOffset_PageWorkMeta 0 / Span 16
+#
+# `x` = `MaxPages` (the OUTPUT bound), `y .. w` reserved and written as 0 -- one fixed 16 B block, so
+#   a future parameter is an append inside the same bytes, never a second uniform buffer.
+#
+# It is a `uvec4` on the GPU and `std::uint32_t Meta[4]` in C++ (`FVsmPageWorkItemUniforms`): the
+#   generated `Offset_PageWorkMeta == 0` / `Span == 16` is exactly what pins that mapping, and
+#   `VsmGpuPageWorkItems.h` asserts `offsetof(FVsmPageWorkItemUniforms, Meta) == 0`.
+# =============================================================================================
+block VsmPageWorkParams as U cppprefix VsmPageWorkParams glslprefix Vsm binding 0;
+
+uvec4 PageWorkMeta;  # x = MaxPages (the output bound), y..w reserved and written as 0

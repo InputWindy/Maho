@@ -1,0 +1,36 @@
+# =============================================================================================
+# TsrBlock.block -- THE single source of truth for the TSR resolve's own uniform block
+# (`TsrBlock as uTsr` at `set 0, binding 0`, `Maho::FTsrGpuParams` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/TsrBlock.block)` emits, from ONE std140 pass,
+#
+#   KTsrBlockBytes          224 -- two 64-byte matrices + six vec4 rows
+#   KTsrBinding               0 -- the descriptor slot the shader declares
+#   KTsrSet                   0
+#   KTsrOffset_<Field> / KTsrSpan_<Field>       per-field offsets / spans
+#   KTsrBlockGlsl           the GLSL declaration, every member `layout(offset = N)`
+#
+# A SEPARATE block from `TaaBlock` on purpose: the TSR resolve adds the shading-rejection, the
+# reprojection-field and the upscale rows, and merging the two would either grow the TAA block with
+# fields that pass never reads or force one of the two resolves to carry the other's slot. Two blocks,
+# two pipelines, one `binding 0` each -- the same shape the two passes have always had.
+#
+# WHY THE DECLARATION MOVED HERE: it used to be hand-written inside `KTsrComputeBody.glsl` (eight
+# members, two of them matrices) with `FTsrGpuParams` in the public header and the `224` written a third
+# time in a `static_assert`. Nothing compared the three. Now the `.block` is the one source, the
+# generated `KTsrBlockGlsl` is spliced at `//@MAHO_UBO_BLOCK@`, and `IPostProcess.h` pins every field.
+#
+# SYNTAX: see `PostProcessBlock.block`. `glslprefix uTsr` reproduces the `uTsrCurrInvViewProj` ..
+# `uTsrMisc` names the kernel is authored against.
+# =============================================================================================
+block TsrBlock as uTsr cppprefix Tsr glslprefix uTsr binding 0;
+
+mat4 CurrInvViewProj;  # inverse of this frame's UNJITTERED Projection * View
+mat4 PrevViewProj;     # the previous frame's UNJITTERED Projection * View
+vec4 Jitter;           # xy = this frame's jitter (pixels), zw = the previous frame's
+vec4 Weights;          # x = history min, y = history max, z = variance gamma, w = speed scale
+vec4 Shading;          # x = flicker threshold, y = thin low, z = thin high, w = strength
+vec4 Reprojection;     # x = smoothing strength, y = outlier pixels, z = smooth on, w = reset
+vec4 Upscale;          # x = sharpness, y = has internal, zw = the internal extent
+vec4 Misc;             # x = disocclusion threshold, y = has velocity, z = rejection on, w = spare

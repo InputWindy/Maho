@@ -1,0 +1,8 @@
+# RHIDemoWave3VoxelOut.block -- the W3-1 LWC consumer probe's WRITE-ONLY result row (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoWave3VoxelOut.block)` emits KWave3VoxelOutBlockBytes (0) +
+# KWave3VoxelOutBlockGlsl; the marker sits in `Private/Shaders/KVoxelSdfWave3ProbeBody.glsl`.
+block Wave3VoxelOut buffer writeonly set 0 binding 12 cppprefix Wave3VoxelOut;
+
+vec4 uOut[]; # one row per lane: xyz = the hit position (or 0), w = the 9-cone approximate AO

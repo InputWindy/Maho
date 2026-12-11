@@ -1,0 +1,24 @@
+# =============================================================================================
+# ClusterBatchArgsBuffer.block -- THE single source of truth for the cluster-batch buffer as the
+# TRIM stage sees it (`set 0, binding 12`: `ClusterBatch { uint uBatch[]; }`).
+#
+#   KClusterBatchArgsBufferBinding      12
+#   KClusterBatchArgsBufferSet           0
+#   KClusterBatchArgsBufferBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KClusterBatchArgsBufferOffset_Batch  0 / Span 0
+#
+# WHY A SECOND FILE FOR THE SAME BUFFER: the trim kernel (`local_size_x = 1`) is a one-buffer
+#   pipeline -- it declares exactly one Set 0 storage slot, at 12 -- while the append kernel
+#   declares the cluster records at 13 (its slot 0 is the input cluster list). A `.block` bakes
+#   its `binding`, so one file could not serve both: the trim kernel's declaration would claim
+#   binding 13 and its only descriptor slot would be left unbound. The BUFFER is shared; the
+#   DECLARATION is not.
+#
+# The two files therefore differ in exactly one clause (`binding`), and `GPUDrivenInternal.h`
+#   pins both slots against `KStorageBufferBindingBase`, so a group-base change moves them
+#   together while a hand edit to one of them fails the build.
+# =============================================================================================
+block ClusterBatch buffer binding 12 cppprefix ClusterBatchArgsBuffer;
+
+# The SAME words the append kernel wrote: header first, then the two-ended slot window.
+uint Batch[] as uBatch;

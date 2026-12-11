@@ -1,0 +1,23 @@
+# =============================================================================================
+# DrawPush.block -- THE draw push range: `FGPUDrivenDrawPush` (96 B), pushed ONCE per draw and read
+# by FOUR stages that must agree byte for byte.
+#
+#   KDrawPushBlockBytes   96 -- the `VkPushConstantRange::size` (`KDrawPushBytes` aliases it)
+#   KDrawPushOffset_ViewProj / LightDir / CameraPos -- 0 / 64 / 80
+#   KDrawPushBlockGlsl    the declaration, `mat4 uViewProj; vec4 uLightDir; vec4 uCameraPos;`
+#
+# WHY ONE BLOCK FOR FOUR `.glsl` FILES: this is literally ONE push range. `AddDrawPass` pushes
+#   `FGPUDrivenDrawPush` for the vertex AND the fragment stage of the same pipeline, and the
+#   visibility-buffer vertex stage and the depth-only prepass reuse the same 96 B block so a
+#   pipeline can be swapped between passes without a second upload. Four hand-written copies of the
+#   same `layout(push_constant) uniform Push { mat4; vec4; vec4; } pc;` were four chances for one of
+#   them to gain a field and read a different offset of the same bytes.
+#
+# 96 B is inside Vulkan's guaranteed 128 B; growing it is a deliberate ABI change (the CPU struct and
+#   every consumer move together, which is what this file makes automatic).
+# =============================================================================================
+block Push as pc pushconstant cppprefix DrawPush;
+
+mat4 ViewProj as uViewProj;   # world -> clip
+vec4 LightDir as uLightDir;   # xyz = the direction toward the sun
+vec4 CameraPos as uCameraPos; # xyz = the camera's world position

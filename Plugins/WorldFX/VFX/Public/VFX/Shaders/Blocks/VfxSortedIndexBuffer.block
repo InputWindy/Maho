@@ -1,0 +1,22 @@
+# =============================================================================================
+# VfxSortedIndexBuffer.block -- THE single source of truth for the Set 0 sorted-payload SSBO
+# (binding 16).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxSortedIndexBuffer.block)` emits, from ONE std430
+# pass, `KVfxSortedIndexBufferBinding` (16), `KVfxSortedIndexBufferSet` (0),
+# `KVfxSortedIndexBufferBlockBytes` (0 -- the runtime array IS the whole block) and
+# `KVfxSortedIndexBufferBlockGlsl`.
+#
+# WHAT IT HOLDS: the particle slot that belongs to each key of `VfxSortKeyBuffer`, permuted by the SAME
+# compare-exchange swap, so `SortedIndices[i]` is the particle to blend at position `i`. The two arrays
+# are always swapped together; a swap that moved only one of them would silently blend the wrong
+# particles in depth order -- which is why the bitonic kernel reads both in one branch.
+#
+# The declaration used to be hand-written in `KVfxSortKeyGenGlsl` and `KVfxBitonicSortGlsl`.
+# BINDING 16 IS FROZEN (Set 0 storage group `12 .. 19`): `KVfxGpuSortedIndexSlot` in
+# `VFX/VfxGpuPipeline.h` is `KVfxSortedIndexBufferBinding - KStorageBufferBindingBase`.
+# =============================================================================================
+block VfxSortedIndexBuffer buffer binding 16 cppprefix VfxSortedIndexBuffer;
+
+# `SortedIndices[i]` = the particle slot to render at sorted position `i`; `0xFFFFFFFF` in the padding tail.
+uint SortedIndices[];

@@ -1,0 +1,43 @@
+# =============================================================================================
+# SdfCulledObjects.block -- THE single source of truth for the per-cascade CULLED LIST (Set 0 SSBO 13),
+#                           READ/WRITE variant: `VoxelSDF.CullObjectsToClipmap` compacts into it.
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfCulledObjects.block ...)`
+# turns this file into, at BUILD TIME,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfCulledObjects.generated.h
+#     KSdfCulledObjectsBinding       the descriptor binding the emitted GLSL declares (13)
+#     KSdfCulledObjectsSet           the descriptor set (0)
+#     KSdfCulledObjectsOffset_<F>    per-field std430 byte offset          (C++ side)
+#     KSdfCulledObjectsSpan_<F>      per-field byte span                   (C++ side)
+#     KSdfCulledObjectsBlockBytes    the FIXED header: the count word (4 B)
+#     KSdfCulledObjectsBlockGlsl     the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# THE LAYOUT IS `[count | indices...]`, and that shape is the whole compaction protocol:
+#   * `CulledCount` is the atomic counter (`atomicAdd(uCulledCount, 1u)` returns the slot an object
+#     compacted into -- UE's `InterlockedAdd` in `GlobalDistanceField.usf:104-149`);
+#   * `CulledIndices` is the runtime-sized array those slots index.
+# `KSdfCulledObjectsBlockBytes == 4` is therefore both the size of the header and the number of bytes the
+# CPU clears before the dispatch (`FillBuffer(Culled, 0, KSdfCulledObjectsBlockBytes, 0)`), which is why
+# `VoxelSDFShaders.h` pins a `FSdfCulledListHeader` mirror against it.
+#
+# WHY THIS FILE EXISTS -- and why there are TWO of them. The list used to be declared by hand in BOTH
+# kernels, with the SAME name and binding but different access qualifiers:
+#   - `KSdfCullObjectsGlsl.glsl`      `layout(std430, binding = 13) buffer SdfCulledObjects`      (RW)
+#   - `KSdfCompositeObjectsGlsl.glsl` `layout(std430, binding = 13) readonly buffer SdfCulledObjects`
+# GLSL's access qualifier is part of the DECLARATION, so one `.block` cannot emit both; the read-only twin
+# is `SdfCulledObjectsReadOnly.block`. `VoxelSDFShaders.h` pins the pair against itself (same set, same
+# binding, same fixed header), so only the qualifier may differ.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+# =============================================================================================
+block SdfCulledObjects buffer binding 13 cppprefix SdfCulledObjects glslprefix u;
+
+# [0] = the live object count this dispatch compacted (the compose kernel walks THIS, not the push value).
+uint CulledCount;
+
+# [1..] = the object indices, appended by `atomicAdd` order. The runtime-sized member is last by rule.
+uint CulledIndices[];

@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoStorageFormatPushConstants.block -- the `S1.1` storage-format kernel's PUSH CONSTANT (8 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoStorageFormatPushConstants.block)` emits
+# KStorageFormatParamsBlockBytes (8) + KStorageFormatParamsBlockGlsl; the marker sits in
+# `Private/Shaders/KStorageFormatShaderGlsl.glsl`.
+#
+# `KComputeShaderGlsl` declares a block of the SAME GLSL name (`PushConstants`, instance `Params`) over
+# a DIFFERENT pair of members, so the two live in two `.block` files with two C++ prefixes. The GLSL
+# block name is deliberately NOT renamed: the `.glsl` text a kernel is authored against is frozen.
+# =============================================================================================
+block PushConstants as Params pushconstant cppprefix StorageFormatParams;
+
+uint Width;  # the storage targets' width in texels
+uint Height; # the storage targets' height in texels

@@ -1,0 +1,32 @@
+# =============================================================================================
+# RHIDemoBakePush.block -- THE single source of truth for the RVT bake kernels' PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoBakePush.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Samples/RHIDemo/GeneratedUboLayout/RHIDemoBakePush.generated.h
+#     KBakePushOffset_<Field> / KBakePushSpan_<Field>   per-field std430 byte offset / span
+#     KBakePushBlockBytes      the PUSH CONSTANT range size (48 B) -- exactly the `PushConstantBytes`
+#                             the three pipeline descriptions below declare
+#     KBakePushBlockGlsl       the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass (a `pushconstant` block has no `set` / `binding`: it is not descriptor-backed).
+#
+# THREE KERNELS DECLARE THIS ONE BLOCK, under the SAME GLSL block name, so it is written ONCE here:
+#   Private/Shaders/KBakeGlsl.glsl             P3.6b, `FDemoBakeProvider`'s page bake
+#   Private/Shaders/KBake2Glsl.glsl            W0-5 / VT-05, the 500-page bake queue
+#   Private/Shaders/KRvtBakeProviderGlsl.glsl  W2-4, the three-layer RVT bake provider
+# All three used to spell the six members by hand and all three carried the `48u` byte count, so a
+# member inserted in one copy would have shifted the other two silently.
+#
+# std430: vec4 at 0, ivec2 at 16, four ints at 24 / 28 / 32 / 36 -- end 40, padded to 48 by the vec4's
+# 16-byte base alignment, which is the number `VkPushConstantRange::size` must declare.
+# =============================================================================================
+block BakePush as uPush pushconstant cppprefix BakePush;
+
+vec4  uColor;     # rgba = the flat page colour
+ivec2 uDstOrigin; # texel origin of the tile inside the physical atlas
+int   uTileSize;  # tile edge in texels (the border is included in it)
+int   uMipLevel;  # the page's mip level (the shade above mip 0 is darkened)
+int   uPageX;     # page X inside the virtual texture
+int   uPageY;     # page Y inside the virtual texture

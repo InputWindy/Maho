@@ -1,0 +1,84 @@
+# Project-specialized world-IMPORT plugin (`ProjectImporter.dll`) of `DefaultGame`.
+#
+# It is the general "any converted UE project -> a loaded, lit, collidable, streamed Maho world" layer:
+# every step that has nothing to do with a particular game lives here, and a game (a host, a sample, an
+# editor) only says WHERE the converted bundle is and WHAT it wants baked.
+#
+#   - `Public/ProjectImporter/ProjectImporterTypes.h`  the pure value types (manifest PODs, check rows,
+#     statistics, resolved surfaces) plus the tuning constants and the eight tiny helpers everybody needs;
+#   - `Public/ProjectImporter/IProjectImporter.h`      the ONE call that imports a world
+#     (`ImportWorld`), the release path (`ReleaseWorld`), the per-frame light re-rank
+#     (`RefreshEnvironmentLights`), a header-only anonymous probe and no `.lib` on the other side;
+#   - `Private/ManifestParser.cpp`  `world_scene_manifest.json` -> `FProjectManifest` (recursive find,
+#     RFC 8259 read, every array / string / vector field, the blockout re-derivation, the clamps);
+#   - `Private/MiniJson.h`          the zero-dependency RFC 8259 reader the parser and the GLB reader
+#     share (a CLI process has neither `Archive.dll` nor a third-party JSON library);
+#   - `Private/GlbLoader.h`         the zero-dependency Binary glTF 2.0 reader: one `.glb` -> the GPU
+#     sub-meshes of its material slots AND the merged CPU triangle soup the collision bake consumes;
+#   - `Private/WorldAssets.cpp`     textures (PNG -> GPU, downsampled once on the CPU) -> mesh slots ->
+#     PBR + shading-model material table -> one ECS entity per (instance, material slot);
+#   - `Private/WorldEnvironment.cpp` sun / sky / height fog / ACES grade + the ranked local-light table
+#     (the `N` nearest manifest lights plus whatever the host's gameplay layer contributes);
+#   - `Private/WorldCollision.cpp`  the two-tier triangle-mesh bake (every structural surface first,
+#     then props by distance with a 12-triangle oriented-box proxy for a high-poly prop);
+#   - `Private/WorldStreaming.cpp`  the `GameWorld` `.mworld` package mount + the live cell statistics.
+#
+# ABSOLUTE dependency red line (verified with `dumpbin /DEPENDENTS`):
+#   - the ONLY imports are `MahoCore.dll` + the MSVC CRT + `KERNEL32.dll`: every dependency below is a
+#     header-only `*.Interfaces` target (include paths only), so `ProjectImporter.dll` never imports a
+#     plugin `.lib`;
+#   - EVERY service this plugin drives (`IGameWorld`, `ISceneMirror`, `IRenderKitService`,
+#     `IStandardAssetCodecService`, `IPhysicsService`, `IWorldPartitionService`) is resolved through
+#     `Maho::GetService<T>()` at the moment it is used, which is what makes the whole import path
+#     optional: a process with no `RenderKit.dll` still gets the entities, it simply gets no GPU handles;
+#   - `MiniJson.h` / `GlbLoader.h` are PRIVATE headers: no other plugin, no other sample and no public
+#     header of this plugin may include them. They are the importer's own byte-level readers.
+maho_add_plugin(
+	NAME ProjectImporter
+	TYPE Runtime
+	HEADERS
+		Public/ProjectImporter/IProjectImporter.h
+		Public/ProjectImporter/ProjectImporterTypes.h
+		Private/GlbLoader.h
+		Private/MiniJson.h
+		Private/MaterialAssetJson.h
+		Private/ProjectImporterInternal.h
+	SOURCES
+		Private/ProjectImporterModule.cpp
+		Private/ManifestParser.cpp
+		Private/WorldAssets.cpp
+		Private/WorldEnvironment.cpp
+		Private/WorldCollision.cpp
+		Private/WorldStreaming.cpp
+	INTERFACE_DEPS
+		# `ProjectImporterTypes.h` names `FVec3` / `FVec4` / `FMat4`, `FRHITextureHandle` and the
+		# renderer's `KInvalidMeshId` sentinel: all three are pure value headers (`Math` is header-only,
+		# `RHI.Interfaces` carries the handle types and `Render.Interfaces` the mesh-id space). None of
+		# them is a `.lib`.
+		Math
+		RHI.Interfaces
+		Render.Interfaces
+		# The ECS container the imported entities land in -- `IGameWorld` owns the active registry, and
+		# the importer creates / destroys entities through it. Header-only, no `.lib`.
+		ECS.Interfaces
+		GameWorld.Interfaces
+		StandardAssets.Interfaces
+	PRIVATE_DEPS
+		# Every one of these is an INCLUDE PATH only: the duck-typed service is probed through
+		# `Maho::GetService<T>()` inside the call that needs it, so a process that installs none of them
+		# still loads the manifest and reports why nothing could be uploaded.
+		SceneMirror.Interfaces
+		RenderKit.Interfaces
+		Physics.Interfaces
+		WorldPartition.Interfaces
+		Log.Interfaces
+		# Gap #1 / 1.3: `IMaterialService` -- the converted `.mmat` / `.mmatinst` files this importer registers.
+		# HEADER-ONLY exactly like the four above: the service is resolved through `Maho::GetMaterialService()`,
+		# so `Material.dll` is NEVER linked and a process that does not install it imports the world unchanged.
+		Material.Interfaces
+		# Gap #3 / 2.3: `Atmosphere/IAtmosphere.h` for the ENGINE's physical unit calibration
+		# (`AtmosphereLuxToLinearSunRadiance` / `AtmosphereLumensToPointRadiance` /
+		# `AtmosphereCmFogDensityToPerMeter` / `AtmosphereExposureCompensationToEvBias`). PURE INLINE MATH in a
+		# header, so this adds an include path and no import: the importer stops owning a single unit constant.
+		Atmosphere.Interfaces
+)

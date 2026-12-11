@@ -1,0 +1,59 @@
+# =============================================================================================
+# SurfaceProbeGather.block -- THE single source of truth for the W2B.1 screen-probe-gather block.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceProbeGather.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceProbeGather.generated.h
+#     KProbeGatherOffset_<Field>   per-field std140 byte offset   (C++ side)
+#     KProbeGatherSpan_<Field>     per-field byte span            (C++ side)
+#     KProbeGatherBlockBytes       the whole block, padded to its largest alignment
+#     KProbeGatherBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves are emitted by ONE std140 pass, so the CPU (`FScreenProbeUniforms`) and the GPU
+# (`KSurfaceProbeSharedGlsl.glsl`) cannot disagree about a field. `SurfaceCacheShaders.h` pins every
+# offset against the compiler's own `offsetof` with a `static_assert`.
+#
+# WHY THIS FILE EXISTS. The block used to be written out three times -- the C++ record, the byte
+# count `464u`, and the hand-written `layout(set = 0, binding = 0) uniform SurfaceProbeGather { ... }
+# uGather;`. `sizeof` against a hand-computed constant cannot see a swap of two same-sized rows and
+# says nothing about the GLSL. The 464 bytes are the size the shipped `SurfaceCache.ScreenProbeTrace`
+# / `SurfaceCache.ScreenProbeFilter` kernels read.
+#
+# NOTE ON THE PROSE THAT CALLS THIS BLOCK "28 ROWS / 448 B": those numbers were already stale before
+# this migration (`FScreenProbeUniforms` is 12 `vec4` + 9 SH rows + 2 `mat4` = 29 rows = 464 B, and
+# the code has always uploaded 464). The generated constant is now the only number that exists.
+#
+# SYNTAX (see `SurfaceCacheLighting.block` for the full grammar and the `struct` extension):
+#
+#   block SurfaceProbeGather as uGather cppprefix ProbeGather glslprefix u;
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# `cppprefix ProbeGather` -> `KProbeGather{Offset,Span}_<Field>` / `KProbeGatherBlock{Bytes,Glsl}`;
+# `glslprefix u` -> the frozen GLSL member names (`uGather.uViewport`, `uGather.uSh`, ...).
+#
+# ADDING A FIELD: add one line here, the same member to `FScreenProbeUniforms`, rebuild.
+# =============================================================================================
+block SurfaceProbeGather as uGather cppprefix ProbeGather glslprefix u;
+
+# Rows 0..11: the camera / sun / filter rows (12 vec4 = the block's frozen 192 B prologue).
+vec4 Viewport;        # x = pixel W, y = pixel H, z = probes X, w = probes Y
+vec4 Projection;      # x = tanHalfFovY, y = aspect, z = near, w = far
+vec4 CameraPosition;  # xyz = eye (world), w = max trace distance
+vec4 CameraForward;   # xyz = forward (unit), w = the sun disk sharpness
+vec4 CameraRight;     # xyz = right (unit), w = screen trace steps
+vec4 CameraUp;        # xyz = up (unit), w = the trace stride scale
+vec4 SunDirection;    # xyz = towards the sun, w = the thickness scale
+vec4 SunColor;        # rgb = HDR sun, w = the relative history depth threshold
+vec4 Params;          # x = oct resolution, y = max frames, z = downsample, w = frame
+vec4 Filter;          # x = kernel radius, y = depth weight scale, z = normal deg, w = depth threshold
+vec4 History;         # x = history normal deg, y = history relative depth, z = max frames, w = reset
+vec4 Flags;           # x = bSpatial, y = bTemporal, z = bSkySh, w reserved
+
+# Rows 12..20: the nine L2 sky SH coefficients (144 B).
+vec4 Sh[9];           # the nine L2 coefficients
+
+# Rows 21..28: the current and the previous view projection (2 x 64 B).
+mat4 ViewProj;        # COLUMN major
+mat4 PrevViewProj;    # COLUMN major

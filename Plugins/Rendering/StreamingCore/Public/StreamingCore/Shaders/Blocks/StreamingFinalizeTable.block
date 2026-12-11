@@ -1,0 +1,28 @@
+# =============================================================================================
+# StreamingFinalizeTable.block -- THE single source of truth for the EMIT kernel's read-only view of the
+# hash table (`StreamingFinalizeTable`; the resident `StreamingCore.FeedbackHashTable` buffer, Set 0
+# storage slot 1).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingFinalizeTable.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingFinalizeTable.generated.h
+#     KStreamingFinalizeTableBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingFinalizeTableBinding       the descriptor binding the generated GLSL declares (13)
+#     KStreamingFinalizeTableSet           the descriptor set (0)
+#     KStreamingFinalizeTableOffset_<F> / KStreamingFinalizeTableSpan_<F>
+#     KStreamingFinalizeTableBlockGlsl     the GLSL declaration
+#
+# WHY: the emit pass only READS the table (`Key = uTable[Bucket * 4u]`,
+# `Source = uTable[Bucket * 4u + 1u]`), so it declares it `readonly` -- a different declaration from the
+# read-write one the hash-build pass uses under the name `StreamingHashTable`, over the SAME buffer at
+# the SAME slot. `Private/StreamingCoreShaderBlocks.h` pins the two bindings equal at compile time and
+# pins that value against `KStorageBufferBindingBase + 1`, the index `BindStorageBuffer(1u, ...)` binds.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingFinalizeTable buffer binding 13 readonly cppprefix StreamingFinalizeTable;
+
+uint uTable[];  # 4 words per bucket: [key, sourceIndex, hits, reserved]; key 0 = EMPTY bucket

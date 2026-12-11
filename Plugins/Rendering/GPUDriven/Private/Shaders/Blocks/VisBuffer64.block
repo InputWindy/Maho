@@ -1,0 +1,62 @@
+# =============================================================================================
+# VisBuffer64.block -- THE single source of truth for the 64-bit VISIBILITY BUFFER, READ/WRITE
+#                      variant (`set 0, binding 15`: `VisBuffer64 { uint64_t uVis64[]; }`).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS
+#                           Private/Shaders/Blocks/VisBuffer64.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/VisBuffer64.generated.h
+#     KVisBuffer64Binding              the descriptor binding the emitted GLSL declares (15)
+#     KVisBuffer64Set                  the descriptor set (0)
+#     KVisBuffer64Offset_VisRecords    per-field std430 byte offset            (C++ side)
+#     KVisBuffer64Span_VisRecords      per-field byte span
+#     KVisBuffer64BlockBytes           the FIXED header (the runtime array has no bound)
+#     KVisBuffer64BlockGlsl            the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass, so the slot the shader declares and the slot the C++
+# descriptor arithmetic derives are the same number from the same arithmetic.
+#
+# WHY THIS FILE EXISTS. The buffer used to be declared BY HAND in the two kernels that WRITE it
+# (`KProgrammableRasterShaderBody.glsl` and `KSwRasterShader.glsl`, both
+# `layout(set = 0, binding = 15) buffer VisBuffer64 { uint64_t uVis64[]; };`), while the very same
+# slot was spelled two more times in C++ (`BindStorageBuffer(3, ...)` and the pass's
+# `StorageBufferBindingCount = 5` comment). Four copies of one slot and one member type, compared by
+# nothing: a kernel that moved the declaration to another binding still compiled, still created its
+# pipeline, and read whatever descriptor happened to be there.
+#
+# THE 64-BIT RECORD. One word per pixel: high half `floatBitsToUint(depth)`, low half the visibility
+# id, and both rasterisers keep the NEAREST fragment with a single `atomicMax` on the whole word
+# (Reverse-Z, so a LARGER word is nearer, and a tie goes to the higher id). That is why the member is
+# `uint64_t`: the generator's type table carries the two 64-bit integer scalars for exactly this block
+# (GLSL 4.50 §7.6.2.1 gives a scalar a base alignment equal to its size in both layouts, so the
+# element is 8 B aligned to 8 and the std430 stride is 8), and each kernel enables
+# `GL_EXT_shader_explicit_arithmetic_types_int64` / `GL_EXT_shader_atomic_int64` ABOVE the splice
+# point, because an `#extension` after the declaration would be too late.
+#
+# THE SLOT IS FROZEN AT 15: `KStorageBufferBindingBase + 3` in `RHI/IRHI.h`. The pass declares five
+# storage slots (12 jobs / 13 indices / 14 vertices / 15 the 64-bit target / 16 counters), and
+# `GPUDrivenInternal.h` pins this number against `KStorageBufferBindingBase + 3u`.
+#
+# THE READ-ONLY TWIN (`VisBuffer64ReadOnly.block`). The depth bridge
+# (`KEmitDepthTargetsFragmentShader.glsl`) and the depth-extract kernel
+# (`KSwDepthExtractShaderBody.glsl`) only READ these bytes, at slot 0 (`binding 12`), so they splice
+# the read-only declaration. A `.block` bakes BOTH its binding and its access qualifier, so one buffer
+# seen by four kernels is TWO files -- the same reason `ShadowMaskTiles` / `ShadowMaskTilesReadOnly`
+# are two.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+# `uVis64` is the GLSL member name the kernels already index (`atomicMax(uVis64[Pixel], Packed)`), so
+# it is frozen; the `.block` field NAME (`VisRecords`) is what the generated C++ constants are spelled
+# from, because the GLSL spelling carries a `u` prefix the C++ side does not use.
+# =============================================================================================
+block VisBuffer64 buffer binding 15 cppprefix VisBuffer64;
+
+# One packed record per pixel (`(floatBitsToUint(depth) << 32) | visId`), runtime-sized: its bound is
+# the bound buffer's own byte size, never this declaration (`binding = 15` is bound with
+# `VK_WHOLE_SIZE`).
+uint64_t VisRecords[] as uVis64;

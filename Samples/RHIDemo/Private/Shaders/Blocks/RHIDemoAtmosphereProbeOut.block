@@ -1,0 +1,8 @@
+# RHIDemoAtmosphereProbeOut.block -- the P4.2 probe's WRITE-ONLY result table (binding 13).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoAtmosphereProbeOut.block)` emits KAtmosphereProbeOutBlockBytes (0) +
+# KAtmosphereProbeOutBlockGlsl; the marker sits in `Private/Shaders/KAtmosphereProbeBody.glsl`.
+block AtmosphereProbeOut buffer writeonly set 0 binding 13 cppprefix AtmosphereProbeOut;
+
+vec4 uProbeOut[]; # one row per graded answer (sky view, transmittance, froxel, two shadows, cascade)

@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmMarkRequestFlags.block -- THE single source of truth for the per-pixel marker's OUTPUT table
+# (`set 0, binding 13`, `writeonly buffer VsmMarkRequestFlags { uint VsmMarkPageRequestFlags[]; }`).
+#
+#   KVsmMarkRequestFlagsBinding      13
+#   KVsmMarkRequestFlagsBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmMarkRequestFlagsOffset_PageRequestFlags 0 / Span 0
+#
+# `writeonly` IS LOAD-BEARING: this pass writes a flag word and never reads one back (`MarkPageAddress`
+#   is the kernel's ONLY store, `VirtualShadowMapPageMarking.usf:70-74`). The kernel bounds the store
+#   with `U.VsmMarkMeta.x` (the page-table size the caller declared) instead of relying on the
+#   declaration, because a compute store past the end of an SSBO is undefined behaviour.
+#
+# The pipeline declares TWO storage slots: this table at slot 1 (12 is the projection table). It is
+#   therefore a different file from the marking kernel's page-flag table even though both hold "page
+#   flags": different binding, different access qualifier, different writer.
+# =============================================================================================
+block VsmMarkRequestFlags buffer writeonly binding 13 cppprefix VsmMarkRequestFlags;
+
+# One request-flag word per page-table entry (the allocator's four-list input).
+uint PageRequestFlags[] as VsmMarkPageRequestFlags;

@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmPageLists.block -- THE single source of truth for the allocator's four page lists
+# (`set 0, binding 12`, `buffer VsmPageListsBuffer { int VsmPageLists[]; }`).
+#
+#   KVsmPageListsBinding      12
+#   KVsmPageListsBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPageListsOffset_PageLists 0 / Span 0
+#
+# `int`, NOT `uint`: `VSM_INDEX_NONE` is `-1` and the lists are compared against it (`:76-86`,
+#   "We have to guard against overflow as it will overwrite the counter and potentially into other
+#   lists"). A `uint` declaration would make the sentinel 0xFFFFFFFF and every `>= 0` test dead.
+#
+# THE SEVEN ALLOCATOR SLOTS 12..18 ARE ONE PRELUDE: all five kernels splice the same generated texts
+#   (`KVsmPageAllocatorBodyGlsl.glsl`), so one bind sequence serves every dispatch -- which is exactly
+#   why these seven are seven `.block` files (one declaration each) rather than one file with a slot
+#   parameter: a `.block` bakes its `binding`, and the slot table is the ABI.
+# =============================================================================================
+block VsmPageListsBuffer buffer binding 12 cppprefix VsmPageLists;
+
+# Four lists of `MaxPhysicalPages + 1` entries each: the last element of every list is its counter.
+int PageLists[] as VsmPageLists;

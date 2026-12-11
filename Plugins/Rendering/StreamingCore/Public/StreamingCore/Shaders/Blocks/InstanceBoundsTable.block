@@ -1,0 +1,28 @@
+# =============================================================================================
+# InstanceBoundsTable.block -- THE single source of truth for the resident BOUNDS table as the
+# delta-scatter kernel writes it (`InstanceBoundsTable`; the `StreamingCore.InstanceBounds` buffer,
+# Set 0 storage slot 1).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/InstanceBoundsTable.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/InstanceBoundsTable.generated.h
+#     KInstanceBoundsTableBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KInstanceBoundsTableBinding       the descriptor binding the generated GLSL declares (13)
+#     KInstanceBoundsTableSet           the descriptor set (0)
+#     KInstanceBoundsTableOffset_<F> / KInstanceBoundsTableSpan_<F>
+#     KInstanceBoundsTableBlockGlsl     the GLSL declaration
+#
+# WHY the element type is `vec4` and not `FUnifiedInstanceBoundsGpu`: the table is two `vec4` per
+# instance (`32 B`, the same `sizeof` the CPU struct pins), and the kernel writes them as vectors after
+# `uintBitsToFloat`. Declaring the element as `vec4` therefore reproduces the resident layout EXACTLY
+# (std430 `vec4[]` strides 16, so two elements = one 32 B record) while keeping the write a single
+# vector store. Declaring `float uBounds[]` instead would also fit -- which is why the element type is a
+# deliberate, documented choice here rather than an accident of how the first kernel was written.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block InstanceBoundsTable buffer binding 13 writeonly cppprefix InstanceBoundsTable;
+
+vec4 uBounds[];  # 2 vec4 per instance: the FUnifiedInstanceBoundsGpu record (32 B), as the kernel writes it

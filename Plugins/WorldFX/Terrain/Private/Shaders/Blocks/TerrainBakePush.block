@@ -1,0 +1,26 @@
+# =============================================================================================
+# TerrainBakePush.block -- THE single source of truth for the RVT bake kernel's PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Terrain BLOCKS Private/Shaders/Blocks/TerrainBakePush.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Terrain/GeneratedUboLayout/TerrainBakePush.generated.h
+#     KTerrainBakeOffset_<Field> / Span_<Field>   per-field std430 byte offset / span
+#     KTerrainBakeBlockBytes    the PUSH CONSTANT range size (32 B) -- exactly the `SizeBytes`
+#                               `IRHICommandList::PushComputeConstants` is called with
+#     KTerrainBakeBlockGlsl     the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass (a `pushconstant` block has no `set` / `binding`: it is not descriptor-backed).
+#
+# THE MIRROR IS FLAT, THE GLSL IS TWO `ivec4` ROWS: `FTerrainBakePush` (`Private/TerrainModule.cpp`)
+# declares the eight `int32` it fills (`PageX`, `PageY`, `MipLevel`, `VirtualResolution`, `DstX`, `DstY`,
+# `TileSize`, `Border`) because the module writes them one by one, while the kernel reads two rows
+# (`uPage`, `uTarget`). Both are 32 B and every `int32` sits at the same byte: the module's
+# `static_assert`s pin `offsetof(Page) == KTerrainBakeOffset_Page`, `offsetof(DstX) ==
+# KTerrainBakeOffset_Target` and `sizeof(FTerrainBakePush) == KTerrainBakeBlockBytes`, which is what makes
+# "flat C++ scalar N" and "component N % 4 of row N / 4" the SAME layout rather than a convention.
+# =============================================================================================
+block TerrainBakePush as uBake cppprefix TerrainBake pushconstant;
+
+ivec4 Page as uPage;      # x = page X, y = page Y, z = mip level, w = virtual resolution (mip 0 texels)
+ivec4 Target as uTarget;  # x = destination X, y = destination Y, z = tile size with border, w = border

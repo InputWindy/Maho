@@ -1,0 +1,31 @@
+# =============================================================================================
+# StreamingHashInput.block -- THE single source of truth for the HASH-BUILD kernel's input SSBO
+# (`StreamingHashInput`; the same resident `StreamingCore.FeedbackRequests` buffer the feeder wrote,
+# re-bound READ-ONLY at Set 0 storage slot 0).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingHashInput.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingHashInput.generated.h
+#     KStreamingHashInputBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingHashInputBinding       the descriptor binding the generated GLSL declares (12)
+#     KStreamingHashInputSet           the descriptor set (0)
+#     KStreamingHashInputOffset_<F> / KStreamingHashInputSpan_<F>
+#     KStreamingHashInputBlockGlsl     the GLSL declaration
+#
+# WHY: the SAME physical buffer is declared by THREE kernels under three different block names (this
+# one, `StreamingProduceOutput` -- write-only -- and `StreamingFinalizeInput`), because a Vulkan SSBO
+# declaration carries an ACCESS qualifier and the three passes need different ones. All three sit at
+# `binding = 12`, and `Private/StreamingCoreShaderBlocks.h` pins that equality at compile time: one slot,
+# one number, three declarations that provably agree.
+#
+# The `readonly` qualifier is part of the declaration, not a comment: it is what lets the driver place
+# the buffer in read-only cache, and it makes a stray write in the kernel a compile error instead of a
+# memory barrier bug.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingHashInput buffer binding 12 readonly cppprefix StreamingHashInput;
+
+uint uRequests[];  # 4 words per request record (the FStreamingRequestGpu stride)

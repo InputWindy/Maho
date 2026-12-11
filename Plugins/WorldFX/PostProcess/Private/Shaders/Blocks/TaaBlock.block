@@ -1,0 +1,38 @@
+# =============================================================================================
+# TaaBlock.block -- THE single source of truth for the TAA resolve's own uniform block
+# (`TaaBlock as uTaa` at `set 0, binding 0`, `Maho::FTaaGpuParams` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/TaaBlock.block)` emits, from ONE std140 pass,
+#
+#   KTaaBlockBytes          176 -- two 64-byte matrices + three vec4 rows
+#   KTaaBinding               0 -- the descriptor slot the shader declares
+#   KTaaSet                   0
+#   KTaaOffset_<Field> / KTaaSpan_<Field>       per-field offsets / spans
+#   KTaaBlockGlsl           the GLSL declaration, every member `layout(offset = N)`
+#
+# THIS IS NOT THE POST-PROCESS BLOCK, and that is load-bearing: the resolve needs two 64-byte matrices
+# that the frozen 224-byte `FPostProcessGpuParams` ABI can never carry, so the TAA pass owns its own
+# block and is the only pipeline of the plugin with `UniformBindingCount == 1` and no
+# `PostProcessBlock` at all.
+#
+# WHY: the block used to be declared twice by hand -- `FTaaGpuParams` in the public header and the
+# `layout(std140, binding = 0) uniform TaaBlock { ... } uTaa;` inside `KTaaComputeBody.glsl` -- with the
+# `176` written a third time in two `static_assert`s. The GLSL list is four members long and two of
+# them are matrices, so a swapped row is 64 bytes of silently wrong history data: exactly the class of
+# defect that reads as "the TAA smears" instead of as a build error.
+#
+# Now `KTaaComputeBody.glsl` keeps `//@MAHO_UBO_BLOCK@` at the declaration's position,
+# `BuildTaaSource` splices `KTaaBlockGlsl` there, and `IPostProcess.h` pins every `offsetof` against the
+# generated numbers plus the size against `KTaaBlockBytes`.
+#
+# SYNTAX: see `PostProcessBlock.block`. `glslprefix uTaa` reproduces the `uTaaCurrInvViewProj` ..
+# `uTaaMisc` member names the kernel is written against, field for field, so no body changed.
+# =============================================================================================
+block TaaBlock as uTaa cppprefix Taa glslprefix uTaa binding 0;
+
+mat4 CurrInvViewProj;  # inverse of this frame's UNJITTERED Projection * View
+mat4 PrevViewProj;     # the previous frame's UNJITTERED Projection * View
+vec4 Jitter;           # xy = this frame's jitter (pixels), zw = the previous frame's jitter
+vec4 Weights;          # x = history min, y = history max, z = variance gamma, w = speed scale
+vec4 Misc;             # x = disocclusion depth threshold, y = reset, z = has velocity, w = spare

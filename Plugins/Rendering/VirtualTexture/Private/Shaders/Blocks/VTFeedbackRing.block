@@ -1,0 +1,49 @@
+# =============================================================================================
+# VTFeedbackRing.block -- THE single source of truth for the sampling snippet's FEEDBACK RING, the
+#                         SSBO `VTFeedbackRing` every `VTSampleVirtualTexture*` entry writes (VT-01).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS
+#                           Private/Shaders/Blocks/VTFeedbackRing.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/VirtualTexture/GeneratedUboLayout/VTFeedbackRing.generated.h
+#     KVTFeedbackRingBinding      the descriptor binding the emitted GLSL declares (12)
+#     KVTFeedbackRingSet          the descriptor set (0)
+#     KVTFeedbackRingOffset_<F>   per-field std430 byte offset          (C++ side)
+#     KVTFeedbackRingSpan_<F>     per-field byte span                   (C++ side)
+#     KVTFeedbackRingBlockBytes   the FIXED header (0: the runtime array starts at byte 0)
+#     KVTFeedbackRingBlockGlsl    the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass.
+#
+# WHY THIS FILE EXISTS. `KVirtualTextureSampleGlsl.glsl` -- the snippet this plugin PUBLISHES, and which
+# `Samples/RHIDemo` appends to two of its kernels -- used to spell the ring by hand
+# (`layout(set = 0, binding = 12) buffer VTFeedbackRing { uint uFeedback[]; };`) while the CPU side of
+# the same descriptor repeated the number: the probe pipeline declares `StorageBufferBindingCount = 1`
+# and fills it with `BindStorageBuffer(0, ...)`, i.e. slot `12 - KStorageBufferBindingBase` == 0. ONE
+# `.block` now owns the binding, the instance name and the layout, and `SpliceVTSampleBlocks`
+# (`Public/VirtualTexture/IVirtualTexture.h`) puts the generated declaration back at the marker the
+# `.glsl` keeps where the hand-written one used to sit.
+#
+# The ring's WORD FORMAT is frozen: `uFeedback[0]` is the `atomicAdd` request counter and
+# `uFeedback[1 .. 1 + Capacity)` are the packed requests (`FVTFeedbackRequest` on the CPU side decodes
+# `Page` / `MipLevel` / `VtSlotIndex` / `Generation`). The block therefore declares ONE runtime-sized
+# `uint` array and nothing else: `KVTFeedbackRingBlockBytes == 0`, so the array starts at byte 0 and the
+# buffer the ring is bound with IS the array.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` after a declaration
+# starts a trailing comment copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+# `[]` is the RUNTIME-SIZED array: the block's LAST member, and the reason `KVTFeedbackRingBlockBytes`
+# (the FIXED header) is `0`. There is NO `readonly` clause on purpose: the sampling entries `atomicAdd`
+# the counter and store every request, so this ring is READ-WRITE. (The page-table raster kernel's
+# `VTUpdateList` IS `readonly`, because that kernel only walks its list.)
+# =============================================================================================
+block VTFeedbackRing buffer binding 12 cppprefix VTFeedbackRing;
+
+# One `uint` per ring word: `[0]` the request counter, `[1 ..]` the packed page / mip / vt / generation
+# requests the CPU drains at the frame boundary.
+uint Feedback[] as uFeedback;

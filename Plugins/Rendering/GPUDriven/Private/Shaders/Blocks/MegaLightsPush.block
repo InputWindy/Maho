@@ -1,0 +1,30 @@
+# =============================================================================================
+# MegaLightsPush.block -- the stochastic light sampler's push range (112 B,
+# `FGPUDrivenMegaLightsPush`). ONE range serves BOTH phases (`GD_MEGALIGHTS_PHASE` selects the body),
+# so this declaration is the only one the mechanism has.
+#
+#   KMegaLightsPushBlockBytes   112
+#   KMegaLightsPushOffset_PlaneOrigin / PlaneStepU / PlaneStepV / ShadingNormal / CameraPosition
+#                                0 / 16 / 32 / 48 / 64
+#   KMegaLightsPushOffset_Params   80 / Span 16   (width, height, light count, candidate count)
+#   KMegaLightsPushOffset_Params2  96 / Span 16   (frame index, reuse radius, seed, spatial samples)
+#
+# THE VECTOR/SCALAR SPLIT IS DELIBERATE AND PINNED: the GLSL reads five `vec4`s and two `uvec4`s,
+#   while the CPU record spells the last eight words as eight `std::uint32_t`
+#   (`Width` / `Height` / `LightCount` / `Candidates` / `FrameIndex` / `ReuseRadius` / `Seed` /
+#   `SpatialSamples`). `GPUDrivenInternal.h` pins every C++ scalar against the generated lanes, and
+#   `sizeof(FGPUDrivenMegaLightsPush) == KMegaLightsPushBlockBytes`, so the two spellings cannot
+#   drift -- which they had, silently, when the block grew from 96 to 112 B.
+#
+# 112 B is inside Vulkan's guaranteed 128 B; a thirteenth word would exceed it, which is exactly the
+#   kind of boundary a hand-written size cannot protect.
+# =============================================================================================
+block MegaLightsPush as uPush pushconstant cppprefix MegaLightsPush;
+
+vec4  PlaneOrigin   as uPlaneOrigin;   # xyz = the (0, 0) shading point, w = roughness
+vec4  PlaneStepU    as uPlaneStepU;    # xyz = the +x pixel step, w = metalness
+vec4  PlaneStepV    as uPlaneStepV;    # xyz = the +y pixel step, w = unused
+vec4  ShadingNormal as uShadingNormal; # xyz = the shading normal, w = unused
+vec4  CameraPosition as uCameraPos;    # xyz = the camera, w = unused
+uvec4 Params        as uParams;        # x = width, y = height, z = light count, w = candidate count
+uvec4 Params2       as uParams2;       # x = frame index, y = reuse radius, z = seed, w = spatial samples

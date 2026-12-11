@@ -1,0 +1,34 @@
+# =============================================================================================
+# DrawCommands.block -- THE single source of truth for the `set 0, binding 14` INDIRECT COMMAND
+# storage block (`DrawCommands { uint uWords[]; }` on the GPU).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/DrawCommands.block)`
+# emits, from ONE std430 pass, at BUILD time:
+#
+#   KDrawCommandsBinding                 14 -- the descriptor slot the shader declares
+#   KDrawCommandsSet                      0
+#   KDrawCommandsBlockBytes               0 -- a runtime-sized array is the WHOLE block here, so the
+#                                             fixed header is empty and this number says so
+#   KDrawCommandsOffset_uWords            0 / Span 0
+#   KDrawCommandsBlockGlsl                `layout(std430, set = 0, binding = 14) buffer DrawCommands
+#                                          { layout(offset = 0) uint uWords[]; };`
+#
+# WHY `uint` AND NOT A RECORD: the command list is written as FIVE uints per entry, which is the
+#   exact 20 B stride of `VkDrawIndexedIndirectCommand` -- a `uvec4`-based record could not express
+#   20 B (it would pad every command to 32 B), which is why the block is a flat word array and the
+#   stride lives in the writers, not in a GLSL type. The block therefore declares no `struct`: a
+#   `.block` record would be tightly packed by std430 and would have to be re-derived here, which is
+#   exactly the kind of second arithmetic this generator exists to remove.
+#
+# NO `readonly`: the cull / phase-2 / plan-B kernels WRITE the accepted commands through this slot
+#   (and `atomicAdd` a bucket's count inside the same buffer family), so the access qualifier is the
+#   unrestricted one -- the generator's `readonly` / `writeonly` clauses are absent on purpose.
+#
+# THE SLOT IS FROZEN AT 14: `KStorageBufferBindingBase + 2` (`KCommandBinding`), pinned by a
+#   `static_assert` next to it.
+# =============================================================================================
+block DrawCommands buffer binding 14 cppprefix DrawCommands;
+
+# One entry is five consecutive uints (`VkDrawIndexedIndirectCommand`), written by `atomicAdd`-ing a
+# slot out of the owning bucket's window. Runtime-sized: the window is the bound buffer's bytes.
+uint uWords[];

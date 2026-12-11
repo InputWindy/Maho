@@ -1,0 +1,43 @@
+# =============================================================================================
+# SdfCulledObjectsReadOnly.block -- THE single source of truth for the per-cascade CULLED LIST
+#                                   (Set 0 SSBO 13), READ-ONLY variant: the compose kernel walks it.
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfCulledObjectsReadOnly.block ...)`
+# turns this file into, at BUILD TIME,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfCulledObjectsReadOnly.generated.h
+#     KSdfCulledObjectsRoBinding      the descriptor binding the emitted GLSL declares (13)
+#     KSdfCulledObjectsRoSet          the descriptor set (0)
+#     KSdfCulledObjectsRoOffset_<F>   per-field std430 byte offset          (C++ side)
+#     KSdfCulledObjectsRoSpan_<F>     per-field byte span                   (C++ side)
+#     KSdfCulledObjectsRoBlockBytes   the FIXED header: the count word (4 B)
+#     KSdfCulledObjectsRoBlockGlsl    the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY A SECOND FILE: the compose kernel only READS the list the cull kernel wrote, so its declaration stays
+# `readonly` (dropping the qualifier would be a lie about intent and a lost read-only fast path), while the
+# cull kernel writes the same bytes with `atomicAdd` and therefore may not declare it `readonly`. One
+# `.block` emits one declaration, so the pair is two files -- pinned together in `VoxelSDFShaders.h`:
+#
+#   static_assert(KSdfCulledObjectsBinding    == KSdfCulledObjectsRoBinding);
+#   static_assert(KSdfCulledObjectsSet        == KSdfCulledObjectsRoSet);
+#   static_assert(KSdfCulledObjectsBlockBytes == KSdfCulledObjectsRoBlockBytes);
+#
+# The block name (`SdfCulledObjects`) and its members (`uCulledCount`, `uCulledIndices`) are FROZEN shader
+# identifiers: both kernels spell them, and the compose kernel's
+# `min(min(uPush.uCulled.x, uCulledCount), SDF_MAX_CULLED)` bound depends on the count word being FIRST.
+#
+# The layout is `[count | indices...]`: `CulledCount` (4 B) is `KSdfCulledObjectsRoBlockBytes` and the
+# runtime array follows it at offset 4.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+# =============================================================================================
+block SdfCulledObjects buffer readonly binding 13 cppprefix SdfCulledObjectsRo glslprefix u;
+
+# [0] = the live object count the cull kernel compacted (the compose kernel clamps against it).
+uint CulledCount;
+
+# [1..] = the object indices, in compaction order.
+uint CulledIndices[];

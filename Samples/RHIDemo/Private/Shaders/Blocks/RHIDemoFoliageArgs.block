@@ -1,0 +1,20 @@
+# =============================================================================================
+# RHIDemoFoliageArgs.block -- the P4.6 probe's READ-ONLY indirect-argument block (binding 12, 20 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoFoliageArgs.block)`
+# emits KFoliageArgsBlockBytes (20) + KFoliageArgsOffset_<Field> + KFoliageArgsBlockGlsl; the marker
+# sits in `Private/Shaders/KFoliageProbeBodyGlsl.glsl`.
+#
+# These five words ARE `Maho::FRHIDrawIndexedIndirectCommand` (20 B), the record the Foliage plugin's
+# interaction pass leaves on the GPU (`InstanceCount` written with an `atomicAdd`). `Main.cpp` pins one
+# `offsetof(Maho::FRHIDrawIndexedIndirectCommand, <member>)` per field against the generated offsets and
+# the 20 B size, so the sample's declaration cannot drift from the ABI the plugin writes.
+# std430: five 4-byte scalars, 20 B (largest alignment 4 -- no trailing pad).
+# =============================================================================================
+block FoliageArgs as uArgs buffer readonly set 0 binding 12 cppprefix FoliageArgs;
+
+uint uIndexCount;    # the blade strip's index count
+uint uInstanceCount; # the instance count the GPU appended with an atomicAdd
+uint uFirstIndex;    # index-buffer offset (0 -- the strip is the only index data)
+int  uVertexOffset;  # base vertex (0)
+uint uFirstInstance; # base instance (0)

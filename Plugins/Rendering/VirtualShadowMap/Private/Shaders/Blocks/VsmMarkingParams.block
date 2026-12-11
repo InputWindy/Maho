@@ -1,0 +1,28 @@
+# =============================================================================================
+# VsmMarkingParams.block -- THE single source of truth for the page-marking kernel's uniform block
+# (`set 0, binding 0`: `uniform VsmMarkingParams { ... } U;`).
+#
+# `maho_generate_ubo_layout(TARGET VirtualShadowMap BLOCKS Private/Shaders/Blocks/VsmMarkingParams.block)`
+# emits, from ONE std140 pass, at BUILD time:
+#
+#   KVsmMarkingParamsBlockBytes         112
+#   KVsmMarkingParamsBinding / Set      0 / 0
+#   KVsmMarkingParamsOffset_<Field>     per-field std140 offsets (0 / 64 / 80 / 96)
+#   KVsmMarkingParamsBlockGlsl          the declaration, every member `layout(offset = N)`
+#
+# WHY: the block used to be hand-written inside `KVsmPageMarkingBodyGlsl.glsl` and its size was
+#   written a second time as `static_assert(sizeof(FVsmMarkingUniforms) == 112)` in the module --
+#   the ONLY guard that the C++ upload and the shader agreed, and it cannot see a GLSL offset.
+#   Now `VirtualShadowMapModule.cpp` pins `offsetof` of each C++ row against the generated offset and
+#   the shader splices the generated text, so a field inserted here moves both sides or fails.
+#
+# `glslprefix Vsm` because every member of this block is spelled `Vsm<C++FieldName>` in the kernel
+#   (`U.VsmScreenParams`, `U.VsmMarkingMeta`): the prefix is part of the shader source the body is
+#   authored against, so it is a property of the block, not of each field.
+# =============================================================================================
+block VsmMarkingParams as U cppprefix VsmMarkingParams glslprefix Vsm binding 0;
+
+mat4  InvViewProj;    # clip -> world (the primary view's inverse view-projection)
+vec4  ScreenParams;   # x, y = the primary-view extent, z = near, w = far
+vec4  DilationParams; # x = directional dilation (pages), y = local dilation, z = global bias, w = extra
+uvec4 MarkingMeta;    # x = projection count, y = bEnableReceiverMasks, z, w unused

@@ -1,0 +1,36 @@
+# =============================================================================================
+# FoliageArgs.block -- THE single source of truth for the Set 0 indirect-draw arguments block.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageArgs.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageArgs.generated.h
+#     KFoliageArgsBlockBytes     the whole block (20 B, std430: five tightly packed scalars)
+#     KFoliageArgsOffset_<Field> / KFoliageArgsSpan_<Field>   per-field byte offset / span
+#     KFoliageArgsBlockGlsl      the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# from ONE std430 pass. Both halves are the SAME record `FRHIDrawIndexedIndirectCommand` (20 B,
+# `Plugins/RHI/Public/RHI/IRHI.h`) describes, and the module writes it with a `memcpy` of that struct.
+#
+# WHY THE BINDING IS A MACRO AND NOT A NUMBER: this ONE block is declared by TWO kernels that occupy
+# DIFFERENT Set 0 storage slots --
+#   * `Foliage.Interaction` declares it as the pass's ONLY storage buffer, i.e. slot 0 (`binding 12`);
+#   * `Foliage.Generate` declares the blade list at slot 0 and this block at slot 1 (`binding 13`),
+#     because that pass appends the arguments through an `atomicAdd`.
+# A literal would be wrong in one of the two, and a second `.block` would be the second source of truth
+# this generator exists to remove. `BuildFoliageGlsl` therefore emits `#undef FOLIAGE_ARGS_BINDING` /
+# `#define FOLIAGE_ARGS_BINDING <KStorageBufferBindingBase + slot>` from the SLOT each kernel declares
+# (`FFoliageKernelArgs`), so the number comes from the RHI's own Set 0 base plus the pipeline's own slot
+# index -- never from a hand-written constant in shader text.
+#
+# ACCESS: no `readonly` / `writeonly` clause -- the interaction kernel writes it (the arg reset) and the
+# generate kernel both reads and writes it (`atomicAdd` on the instance count), so a plain `buffer` is the
+# one qualifier both stages may declare.
+# =============================================================================================
+block FoliageArgs as uArgs buffer set 0 binding FOLIAGE_ARGS_BINDING cppprefix FoliageArgs;
+
+uint IndexCount as uIndexCount;          # the blade strip's index count (written by the interaction pass)
+uint InstanceCount as uInstanceCount;    # the atomic append counter the whole generate dispatch shares
+uint FirstIndex as uFirstIndex;          # index-buffer offset (0 -- the strip is the only index data)
+int  VertexOffset as uVertexOffset;      # base vertex (0)
+uint FirstInstance as uFirstInstance;    # base instance (0)

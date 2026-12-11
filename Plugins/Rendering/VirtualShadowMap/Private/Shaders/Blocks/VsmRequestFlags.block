@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmRequestFlags.block -- THE single source of truth for the allocator's view of this frame's page
+# request flags (`set 0, binding 16`, `buffer VsmRequestFlagsBuffer { uint VsmRequestFlags[]; }`).
+#
+#   KVsmRequestFlagsBinding      16
+#   KVsmRequestFlagsBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmRequestFlagsOffset_RequestFlags 0 / Span 0
+#
+# THE SAME BUFFER THE MARKER WROTE, declared by its CONSUMER: the page marker stores it at
+#   `binding 12`/`13` (see `VsmPageFlags.block` / `VsmMarkRequestFlags.block`), and the allocator
+#   reads it at slot 4 of its own seven-slot run (`binding 16`). Three declarations, three bindings,
+#   three `.block` files -- one access qualifier each (`writeonly` where it is only written,
+#   unrestricted here because the allocator only reads it but shares the pass's other buffers).
+#
+# The cross-frame pass is what turns a flag word into a decision: requested-and-retained, requested
+#   and mapping, or neither (release to EMPTY).
+# =============================================================================================
+block VsmRequestFlagsBuffer buffer binding 16 cppprefix VsmRequestFlags;
+
+# One `VSM_PAGE_FLAG_*` word per page-table entry, written by the marking pass.
+uint RequestFlags[] as VsmRequestFlags;

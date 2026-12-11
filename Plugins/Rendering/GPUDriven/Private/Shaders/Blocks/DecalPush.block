@@ -1,0 +1,20 @@
+# =============================================================================================
+# DecalPush.block -- the deferred-decal pass's PUSH CONSTANT range (128 B).
+#
+#   KDecalPushBlockBytes   128 -- the `VkPushConstantRange::size`
+#   KDecalPushOffset_InvViewProj 0 / ViewProj 64
+#   KDecalPushBlockGlsl    `mat4 InvViewProj; mat4 ViewProj;`
+#
+# BOTH stages of the decal pass read it: the VERTEX stage rasterises the OBB proxy with `ViewProj`,
+#   the FRAGMENT stage reconstructs the covered pixel's world position with `InvViewProj`. The
+#   declaration lives in `KDecalCommonGlsl.glsl` (the one literal both stages append), so there is
+#   one marker and one splice per assembled source.
+#
+# 128 B is exactly Vulkan's guaranteed push-constant floor, i.e. this range cannot grow by a byte --
+#   which is precisely the property a hand-written `sizeof(FMat4) * 2u` on the CPU and a hand-written
+#   `mat4 x2` in the GLSL could not enforce on each other. A third field fails the build here.
+# =============================================================================================
+block Push as pc pushconstant cppprefix DecalPush;
+
+mat4 InvViewProj;   # clip -> world (this view's exact inverse)
+mat4 ViewProj;      # world -> clip (rasterising the OBB proxy)

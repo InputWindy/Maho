@@ -1,0 +1,18 @@
+# =============================================================================================
+# SkinnedPoolVis.block -- the pool's COMBINED VISIBILITY vertex stream, written by
+# `GPUDriven.PackSkinnedPool` at Set 0 storage slot 5 (`binding = 12 + 5`). OPTIONAL: written only
+# when the pool carries it (`Flags` bit 1).
+#
+#   KPackSkinnedVisBinding         17
+#   KPackSkinnedVisBlockBytes       0    -- the offset of the runtime array
+#   KPackSkinnedVisStride_uVisVert 16    -- `uvec4` = { position, normal, UV0 } of ONE vertex
+#
+# This is `FGPUDrivenVisVertex` in its "one record per pool vertex" form: `GPUDriven.VisResolve`
+#   fetches it BY POOL INDEX, so a skinned vertex has to publish the same three packed words the
+#   static path publishes. Writing it here (rather than teaching the resolve pass about skinning)
+#   is what keeps "a character is a mesh whose window is rewritten" true end to end.
+# =============================================================================================
+block SkinnedPoolVis buffer writeonly binding 17 cppprefix PackSkinnedVis;
+
+# Written by POOL INDEX, like the position stream.
+uvec4 uVisVert[];

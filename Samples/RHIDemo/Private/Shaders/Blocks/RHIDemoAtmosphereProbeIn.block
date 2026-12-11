@@ -1,0 +1,9 @@
+# RHIDemoAtmosphereProbeIn.block -- the P4.2 probe's READ-ONLY input table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoAtmosphereProbeIn.block)` emits KAtmosphereProbeInBlockBytes (0, the
+# runtime-sized array is the whole block) + KAtmosphereProbeInBlockGlsl; the marker sits in
+# `Private/Shaders/KAtmosphereProbeBody.glsl`.
+block AtmosphereProbeIn buffer readonly set 0 binding 12 cppprefix AtmosphereProbeIn;
+
+vec4 uProbeIn[]; # nine probe rows: four directions, two LUT uvs, three world points

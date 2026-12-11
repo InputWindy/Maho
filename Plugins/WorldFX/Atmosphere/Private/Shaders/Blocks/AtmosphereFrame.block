@@ -1,0 +1,50 @@
+# =============================================================================================
+# AtmosphereFrame.block -- THE single source of truth for the per-frame atmosphere block.
+#
+# `maho_generate_ubo_layout(TARGET Atmosphere BLOCKS Private/Shaders/Blocks/AtmosphereFrame.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/GameEngine/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h
+#     KAtmosFrameOffset_<Field>   per-field std140 byte offset   (C++ side)
+#     KAtmosFrameSpan_<Field>     per-field byte span            (C++ side)
+#     KAtmosFrameBlockBytes       the whole block (608 B), padded to its largest alignment
+#     KAtmosFrameBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string) are
+# emitted by ONE std140 pass, so the CPU mirror `FAtmosphereGpuFrame` and the GPU block the nine
+# atmosphere stages read cannot disagree about a field again. `IAtmosphere.h` pins every offset
+# against the compiler's own `offsetof` with a `static_assert`, and `AtmosphereShaders.h` /
+# `BuildAtmosphereGlsl` splice `KAtmosFrameBlockGlsl` at the exact position the hand-written block
+# used to occupy (FILE SCOPE, before the cascade / PCF / fog helpers that read `uAtmosphere`).
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` inside a line
+# starts a trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# ADDING A FIELD: add one line here, in the position the field occupies in the block, then add the
+# member with the SAME name to `FAtmosphereGpuFrame` (plus its `KAtmosFrameSpan_`/`sizeof` assert if
+# it is an array) and rebuild -- the generated header, the spliced GLSL and the `static_assert`s all
+# move together. A field inserted in the MIDDLE fails the build in every translation unit that
+# includes `IAtmosphere.h`, which is the point: the alternative is a silently shifted block.
+# =============================================================================================
+block AtmosphereFrameBlock as uAtmosphere cppprefix AtmosFrame glslprefix uAtmosphere;
+
+mat4 ViewProj;          # world -> clip (Reverse-Z)
+vec4 CameraPosition;    # xyz = world position (m)
+vec4 CameraRight;       # xyz = right,   w = tan(FovX/2)
+vec4 CameraUp;          # xyz = up,      w = tan(FovY/2)
+vec4 CameraForward;     # xyz = forward
+vec4 SunDirection;      # xyz = towards the sun, w = angular radius
+vec4 SunIlluminance;    # rgb = HDR sun
+vec4 HeightFog;         # base density, falloff, reference height, max opacity
+vec4 HeightFogColor;    # rgb = inscattering, w = start distance
+vec4 DirectionalColor;  # rgb = sun-side tint, w = cosine exponent
+vec4 FroxelParams;      # x = near (m), y = far (m), z = HG g, w = enabled
+vec4 FroxelGrid;        # x = width, y = height, z = depth
+vec4 CsmParams;         # x = cascade count, y = atlas tiles, z = resolution, w = fade
+vec4 CsmSplits[4];      # x = near, y = far, z = world texel, w = blend start
+mat4 CsmViewProj[4];    # world -> light clip ([0,1], standard Less compare)
+vec4 Viewport;          # width, height, 1/width, 1/height
+vec4 DepthParams;       # near, far, 1/near, 1/far

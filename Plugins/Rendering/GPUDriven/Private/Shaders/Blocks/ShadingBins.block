@@ -1,0 +1,32 @@
+# =============================================================================================
+# ShadingBins.block -- THE single source of truth for the shade-binning pass's per-bin records
+# (`set 0, binding 13`: `ShadingBins { ShadingBin uBins[]; }`).
+#
+#   KShadingBinsBinding                 13
+#   KShadingBinsSet                      0
+#   KShadingBinsBlockBytes               0 -- one runtime-sized record array IS the whole block
+#   KShadingBinsStructBytes_Bins        32 -- the record: two `uvec4`s, tightly packed by std430
+#   KShadingBinsStride_Bins             32
+#   KShadingBinsOffset_Bins_A / B        0 / 16
+#
+# THE RECORD IS `external`: `struct ShadingBin` stays in `KShadingBinShaderBody.glsl` -- the four
+#   passes of this mechanism (`GD_BIN_PASS`) all read it from the same snippet and the C++ twin
+#   `FGPUDrivenShadeBinGpu` (`Public/GPUDriven/ShadeBinning.h`) is pinned against it by the CPU
+#   reference's own `static_assert`. The `.block` owns the LAYOUT only, and the member names here
+#   must stay word-for-word identical to that struct.
+#
+# 32 B per bin, NO PADDING: `uvec4` is 16 B aligned in std430, the second one follows at 16, and
+#   the record's alignment is 16 -- so the stride is exactly the record size. The bins are indexed
+#   by `binIndex * ShadingBinWords`, which is why a stride that drifted would silently mix two
+#   bins' counters rather than fail.
+# =============================================================================================
+block ShadingBins buffer binding 13 cppprefix ShadingBins;
+
+# The 32 B bin record, declared by the HOST shader (`struct ShadingBin`): two `uvec4` rows.
+struct ShadingBin external
+{
+    uvec4 A; # count / written / start / end
+    uvec4 B; # cursor / full / loose / pad
+};
+
+ShadingBin Bins[] as uBins;

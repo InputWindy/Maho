@@ -1,0 +1,41 @@
+# =============================================================================================
+# WaterFrame.block -- THE single source of truth for the water per-frame uniform block.
+#
+# `maho_generate_ubo_layout(TARGET Water BLOCKS Private/Shaders/Blocks/WaterFrame.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Water/GeneratedUboLayout/WaterFrame.generated.h
+#     KWaterOffset_<Field> / KWaterSpan_<Field>   per-field byte offset / span (C++ side)
+#     KWaterBlockBytes          the whole block (544 B), padded to its largest alignment
+#     KWaterBinding / KWaterSet the `binding = 0` / `set = 0` the GLSL text declares
+#     KWaterBlockGlsl           the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# from ONE std140 pass, so `FWaterGpuFrame`'s `offsetof` asserts in `Public/Water/IWater.h` and the
+# `layout(offset = N)` inside the text `BuildWaterGlsl` splices are the same arithmetic.
+#
+# WHY: the block used to be declared THREE times by hand -- the C++ mirror `FWaterGpuFrame`, the
+# `layout(set = 0, binding = 0) uniform WaterFrame { ... } uWater;` declaration inside the PUBLIC
+# `KWaterGlsl.glsl`, and the `544` in a `static_assert`. Nothing compared them, so a field inserted in the
+# middle of one copy shifted the other two silently.
+#
+# BYTE LAYOUT IS FROZEN AT 544 B: `2 mat4` (128) + ten `vec4` (160) + `vec4 Waves[8]` (128) +
+# `vec4 WavePhase[8]` (128). Every member after the matrices is a `vec4`, so the std140 offsets ARE the
+# C++ offsets with no padding to reason about -- which is what lets the CPU reference and the shader share
+# the same expression tree over the same bytes.
+# =============================================================================================
+block WaterFrame as uWater cppprefix Water glslprefix u binding 0;
+
+mat4 ViewProj;          # world -> clip (Reverse-Z)
+mat4 InvViewProj;       # inverse(ViewProj): the depth reconstruction reads it
+vec4 CameraPosition;    # xyz = eye, w = time (seconds)
+vec4 SunDirection;      # xyz = towards the sun, w = intensity
+vec4 SurfaceParams;     # x = level Y, y = wave count, z = total steepness, w = mesh world size
+vec4 Absorption;        # rgb = absorption per metre, w = depth clamp
+vec4 Optics;            # x = F0, y = roughness, z = refraction strength, w = foam depth
+vec4 Foam;              # x = intensity, y = noise scale, z = SDF foam range, w = SDF extent
+vec4 Caustics;          # x = strength, y = scale, z = time, w = depth falloff
+vec4 Flow;              # x = speed, y = scale, z = phase 0, w = phase 1
+vec4 Scatter;           # rgb = deep in-scatter, w = flow normal strength
+vec4 Extent;            # x,y = extent, z,w = 1 / extent
+vec4 Waves[8];          # dir.xy, steepness, wavenumber
+vec4 WavePhase[8];      # omega, amplitude, wavelength, speed

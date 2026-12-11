@@ -1,0 +1,24 @@
+# =============================================================================================
+# FoliageBladePush.block -- THE single source of truth for the blade-draw PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageBladePush.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageBladePush.generated.h
+#     KFoliageBladePushOffset_<Field> / Span_<Field>   per-field std430 byte offset / span
+#     KFoliageBladePushBlockBytes   the PUSH CONSTANT range size (32 B)
+#     KFoliageBladePushBlockGlsl    the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass.
+#
+# WHY A PUSH BLOCK AND NOT MORE FRAME-BLOCK FIELDS: `FFoliageGpuFrame` is a FROZEN 1408-byte ABI (a
+# `static_assert` pins it and every already-compiled consumer copies it verbatim), so the two ambient
+# quantities live where a per-pass property belongs instead of silently re-cutting that block. They are
+# caller-authored VALUES (`FFoliageDrawDesc::SkyIrradiance` / `GroundAlbedo`), never engine constants.
+#
+# `vec4` rows, not scalars: `w` is unused in both, and a 16-byte row is what one push-constant word is.
+# =============================================================================================
+block FoliageBladePush as uBlade cppprefix FoliageBladePush pushconstant;
+
+vec4 SkyIrradiance as uSkyIrradiance;  # rgb = the sky's irradiance on an up-facing horizontal surface
+vec4 GroundParams as uGroundParams;    # x = the ground's diffuse albedo (the bounce term)

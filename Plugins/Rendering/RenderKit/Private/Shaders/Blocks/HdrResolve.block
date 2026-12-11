@@ -1,0 +1,68 @@
+# =============================================================================================
+# HdrResolve.block -- THE single source of truth for the HDR resolve / sky backplate uniform block
+# (`HdrResolveBlock` / `uHdr`, 176 B, set 0 binding 0).
+#
+# `maho_generate_ubo_layout(TARGET RenderKit BLOCKS Private/Shaders/Blocks/HdrResolve.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Projects/DefaultGame/Plugins/RenderKit/GeneratedUboLayout/HdrResolve.generated.h
+#     KHdrResolveSet / KHdrResolveBinding   the descriptor set / binding the emitted GLSL declares
+#     KHdrResolveOffset_<Field>             per-field std140 byte offset          (C++ side)
+#     KHdrResolveSpan_<Field>               per-field byte span                   (C++ side)
+#     KHdrResolveBlockBytes                 the whole block (176 B)
+#     KHdrResolveBlockGlsl                  the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std140 pass, so `FHdrResolveUniforms` in `RenderKitModule.cpp`
+# (which pins every offset with `offsetof`) and the GLSL the fragment stage splices are the same
+# arithmetic.
+#
+# WHY THIS FILE EXISTS. The block used to be declared THREE times by hand:
+#   - `KHdrResolveUniformBlockGlsl.glsl`, the shared GLSL literal both fragment stages concatenate,
+#   - `FHdrResolveUniforms` in `RenderKitModule.cpp`, the CPU mirror uploaded into a persistently
+#     mapped per-slot ring,
+#   - `KHdrResolveUniformBytes = 176` in the same file, checked against `sizeof(FHdrResolveUniforms)`
+#     only -- a check that can only ever see the C++ half.
+# The GLSL text and the C++ record were therefore free to disagree about a field offset with zero
+# diagnostics, and a HDR resolve that reads sky radiance from 16 B off is a whole frame of wrong tone
+# mapping with no validation error pointing at it.
+#
+# WHO READS IT: `RenderKit.HdrResolve`, the EMERGENCY transfer function recorded only when no
+# `PostProcess` chain is installed. It is the one place the camera basis, the physical environment's
+# sun / sky / ground terms, the tone-mapper selector, the target extent and the FXAA thresholds meet,
+# which is why they travel as ONE block: a second partial declaration of it is exactly how "the sky"
+# and "the sky resolve" would drift into two different suns.
+#
+# `binding 0` IS A LITERAL, NOT THE `GD_UBO_BINDING` MACRO the engine plugins use: this pass declares
+# exactly ONE uniform buffer (`Desc.UniformBindingCount = 1`), so the number is frozen by the pipeline
+# and a literal lets the generator emit `KHdrResolveBinding`, the very constant the bind call and the
+# descriptor-set layout read. No shader text and no C++ site holds a copy of it.
+#
+# FIELDS ARE SPELLED EXACTLY LIKE THE C++ MEMBERS (no `glslprefix`): the fragment body was authored
+# against `uHdr.CameraForward` / `uHdr.Params` / ..., and a GLSL member name is part of the shader
+# source, so the `.block` field names are the C++ names and the GLSL names at once.
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. add the member with the SAME name to `FHdrResolveUniforms` (`Private/RenderKitModule.cpp`) and
+#      its `offsetof` assert next to the other per-field ones;
+#   3. rebuild -- the generated header, the spliced GLSL and the `static_assert`s all move together.
+# A field inserted in the MIDDLE fails the build in the translation unit that includes the generated
+# header (the assert for it and for EVERY field after it), which is the point.
+#
+# BYTE LAYOUT IS FROZEN AT 176 B: eleven `vec4` rows. The per-slot ring stride, the descriptor range
+# and the fragment body were authored against it; growing the block is a deliberate ABI change (ring
+# stride and asserts move together), never a side effect of adding a field.
+# =============================================================================================
+block HdrResolveBlock as uHdr uniform binding 0 cppprefix HdrResolve;
+
+vec4 CameraForward;  # xyz = forward axis (unit), w = tan(FovX / 2)
+vec4 CameraRight;    # xyz = right axis (unit), w = tan(FovY / 2)
+vec4 CameraUp;       # xyz = up axis (unit), w = the exposure multiplier (linear, not EV)
+vec4 SunDirection;   # xyz = unit vector TOWARDS the sun, w = the sun's radiance multiplier
+vec4 SunColor;       # rgb = linear sun colour, w = the sky's radiance multiplier
+vec4 SkyColor;       # rgb = linear sky colour, w = the fog density (kept for parity with the chain)
+vec4 GroundBounce;   # rgb = the ground bounce, w = the bloom intensity
+vec4 FogColor;       # rgb = the fog / horizon colour, w = the bloom gather radius in pixels
+vec4 Params;         # x = tone mapper (0 AgX / 1 ACES / 2 Reinhard), y = white point, z = dither, w = sky on
+vec4 Viewport;       # xy = the target extent in pixels, zw = 1 / xy
+vec4 Params2;        # x = FXAA strength, y = FXAA relative threshold, z = absolute threshold, w reserved

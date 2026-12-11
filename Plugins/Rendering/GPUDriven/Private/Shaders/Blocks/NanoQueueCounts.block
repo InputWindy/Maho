@@ -1,0 +1,25 @@
+# =============================================================================================
+# NanoQueueCounts.block -- THE single source of truth for the CLUSTER-EXACT pass's bucket counters
+# (`set 0, binding 15`: `NanoQueue { uint uCounts[11]; }`).
+#
+#   KNanoQueueCountsBinding      15
+#   KNanoQueueCountsSet           0
+#   KNanoQueueCountsBlockBytes   44 -- eleven words, no header and no padding
+#   KNanoQueueCountsOffset_Counts 0 / Span 44
+#
+# SAME BLOCK NAME, DIFFERENT SHAPE FROM THE OTHER THREE `NanoQueue` FILES -- and that is not a
+#   conflict: this declaration belongs to `GPUDriven.NanoClusterCull`, whose "queue" word range is
+#   the SHARED BUCKET COUNTER ARRAY (the same 11 words the Phase-1 cull and the Phase-2 re-test
+#   write through `DrawCount.block`), not the plan-B BFS queue. The pass appends into the bucket
+#   windows exactly like the flat cull does, so its buffer, its slot (`binding 15`, its slot 3,
+#   after instances / ranges / commands at 12 / 13 / 14) and its 44 B size are the cull's.
+#
+#   It is therefore its own file rather than a reuse of `DrawCount.block`: the two are the same
+#   SHAPE on different descriptor slots of different pipelines, and a `.block` bakes its binding.
+#   The GLSL member name (`uCounts`) and the array length (11 = `K_BUCKETS * 2 + 3` with
+#   `K_BUCKETS == 4`) are identical to `DrawCount.block`, so the two kernels index them the same.
+# =============================================================================================
+block NanoQueue buffer binding 15 cppprefix NanoQueueCounts;
+
+# 0..3 = accepted per bucket, 4 = the deferred queue, 8 / 9 = overflow, 10 = cone rejections.
+uint Counts[11] as uCounts;

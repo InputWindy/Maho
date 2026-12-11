@@ -1,0 +1,25 @@
+# =============================================================================================
+# VfxAliveIndexBuffer.block -- THE single source of truth for the Set 0 alive-slot-list SSBO
+# (binding 13).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxAliveIndexBuffer.block)` emits, from ONE std430
+# pass, `KVfxAliveIndexBufferBinding` (13), `KVfxAliveIndexBufferSet` (0),
+# `KVfxAliveIndexBufferBlockBytes` (0 -- the runtime array IS the whole block) and
+# `KVfxAliveIndexBufferBlockGlsl` (the declaration the kernels splice).
+#
+# WHAT IT HOLDS: the DENSE list of live particle slots the simulate kernel's atomic compaction wrote
+# (`uint Slot = atomicAdd(AliveCounts[0], 1u); AliveIndices[Slot] = Index;`). Entry `i <
+# AliveCounts[0]` is a valid slot; everything past the counter is stale and must never be read.
+#
+# The declaration used to be hand-written in `KVfxSimulateGlsl`, `KVfxSortKeyGenGlsl` and
+# `KVfxBitonicSortGlsl` -- three copies of one binding that no assertion compared. Now each of them
+# keeps one `//@MAHO_UBO_BLOCK@` marker and `Maho::BuildVfxKernelSource` splices this text there.
+#
+# BINDING 13 IS FROZEN (Set 0 storage group `12 .. 19`): `KVfxGpuAliveIndexSlot` in
+# `VFX/VfxGpuPipeline.h` is `KVfxAliveIndexBufferBinding - KStorageBufferBindingBase`, so this file is
+# the only place the number is written.
+# =============================================================================================
+block VfxAliveIndexBuffer buffer binding 13 cppprefix VfxAliveIndexBuffer;
+
+# `AliveIndices[0 .. AliveCounts[0])` = the live particle slots of this frame, in atomic-add order.
+uint AliveIndices[];

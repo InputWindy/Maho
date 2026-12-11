@@ -1,0 +1,70 @@
+# =============================================================================================
+# PostProcessBlock.block -- THE single source of truth for the `set 0, binding 0` uniform block
+# every post-processing kernel reads (`PostProcessBlock as uPost` on the GPU,
+# `Maho::FPostProcessGpuParams` in `Public/PostProcess/IPostProcess.h` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/PostProcessBlock.block)` turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/PostProcess/GeneratedUboLayout/PostProcessBlock.generated.h
+#     KPostProcessBlockBytes         224 -- the whole block (fourteen vec4 rows)
+#     KPostProcessBinding              0 -- the descriptor slot the shader declares, as a C++ constant
+#     KPostProcessSet                  0 -- and the set it sits in
+#     KPostProcessOffset_<Field>      per-field std140 byte offset   (C++ side)
+#     KPostProcessSpan_<Field>        per-field byte span            (C++ side)
+#     KPostProcessBlockGlsl           the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string) are
+# emitted by ONE std140 pass, so the CPU mirror and the GPU block cannot disagree about a field.
+#
+# WHY: the block used to be declared THREE times by hand -- the C++ mirror `FPostProcessGpuParams`,
+# the `layout(std140, binding = 0) uniform PostProcessBlock { ... } uPost;` inside the PUBLIC
+# `KPostProcessGlsl.glsl`, and the `224` in a `static_assert`. Nothing compared them, so a row inserted
+# in one copy shifted the other two silently -- and this block is the one EVERY stage of the chain
+# reads (Bloom, histogram, adapt, tone map, FXAA, and any consumer's own pass), so a silent shift
+# scrambles the whole image with no diagnostic pointing at it.
+#
+# Now:
+#   * `IPostProcess.h` includes the generated header inside `namespace PostProcessDetail` and pins
+#     EVERY field with `static_assert(offsetof(FPostProcessGpuParams, F) == KPostProcessOffset_F)`
+#     plus the block size against `KPostProcessBlockBytes`;
+#   * `KPostProcessGlsl` keeps the ONE line `//@MAHO_UBO_BLOCK@` where its hand-written declaration used
+#     to sit, and `BuildPostProcessGlsl` splices `KPostProcessBlockGlsl` there (asserting the marker
+#     occurs exactly once, so a `.glsl` that lost the position is a build-time fact, not a shader bug);
+#   * the bind call reads `KPostProcessBinding`, so the slot exists in exactly ONE place.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment and a trailing `#` is
+# copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# `glslprefix uPost` is what makes the generated member names exactly the `uPostBloom` ..
+# `uPostFilmExtra` identifiers every kernel has been authored against: the C++ field is `Bloom`, the
+# GLSL member is `uPost` + `Bloom`. Nothing else is renamed, so no body had to change.
+#
+# ADDING A FIELD: add one line here, in the position the field occupies in the block, then add the
+# member with the SAME name to `FPostProcessGpuParams` and rebuild -- the generated header, the spliced
+# GLSL and the `static_assert`s all move together. A field inserted in the MIDDLE fails the build in
+# every translation unit that includes `IPostProcess.h`, which is the point.
+#
+# BYTE LAYOUT IS FROZEN AT 224 B. The block is one `CpuToGpu` memcpy per frame into a 256 B ring slot
+# (`KPostProcessParamBytes`), and consumers pin the row order, so growing it is a deliberate ABI change,
+# never a side effect of adding a field.
+# =============================================================================================
+block PostProcessBlock as uPost cppprefix PostProcess glslprefix uPost binding 0;
+
+vec4 Bloom;         # threshold, knee, intensity, radius
+vec4 Exposure;      # auto exposure, min log2 lum, max log2 lum, histogram bins
+vec4 Adaptation;    # low percent, high percent, speed up, speed down
+vec4 Timing;        # delta time, initialize, manual EV100, compensation
+vec4 Tone;          # tone mapper, white point, contrast, saturation
+vec4 WhiteBalance;  # rgb = channel multipliers, w = vignette intensity
+vec4 Lift;          # rgb = lift, w = vignette start
+vec4 Gamma;         # rgb = gamma, w = dither strength
+vec4 Gain;          # rgb = gain, w = FXAA sub-pixel scale
+vec4 Post;          # FXAA enabled, edge threshold, edge threshold min, reserved
+vec4 Viewport;      # width, height, 1/width, 1/height
+vec4 Misc;          # bloom mip count, key value, reserved, reserved
+vec4 Film;          # film slope, film toe, film shoulder, film black clip
+vec4 FilmExtra;     # film white clip, film curve armed, reserved, reserved

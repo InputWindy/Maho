@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmPageFlags.block -- THE single source of truth for the page-flag table
+# (`set 0, binding 12`, `writeonly buffer VsmPageFlagsBuffer { uint VsmPageFlags[]; }`).
+#
+#   KVsmPageFlagsBinding        12
+#   KVsmPageFlagsBlockBytes      0 -- one runtime-sized array IS the whole block
+#   KVsmPageFlagsOffset_PageFlags 0 / Span 0
+#
+# THE MARKING KERNEL'S OUTPUT: one flag word per page-table entry, written by the pixel page marker
+#   (this kernel) and read by the allocator's request pass. `writeonly` because this pass never reads
+#   a flag back -- the coarse pages were written by the CPU half before this dispatch, and a
+#   read-modify-write here would race two threads storing the same word.
+#
+# It is Set 0 storage slot 0 of the marking pipeline, whose NEXT two slots are the receiver masks
+#   (13) and the projection table (14) -- three `.block` files, one per declaration, because each
+#   bakes its own binding.
+# =============================================================================================
+block VsmPageFlagsBuffer buffer writeonly binding 12 cppprefix VsmPageFlags;
+
+# One flag word per page-table entry: `VSM_PAGE_FLAG_*` bits (runtime-sized table).
+uint PageFlags[] as VsmPageFlags;

@@ -1,0 +1,25 @@
+# =============================================================================================
+# ShadingBinArgs.block -- THE single source of truth for the shade-binning pass's per-bin indirect
+# dispatch arguments (`set 0, binding 14`: `ShadingBinArgs { uvec4 uBinArgs[]; }`).
+#
+#   KShadingBinArgsBinding       14
+#   KShadingBinArgsSet            0
+#   KShadingBinArgsBlockBytes     0 -- one runtime-sized array IS the whole block
+#   KShadingBinArgsOffset_BinArgs 0 / Span 0
+#   KShadingBinArgsBlockGlsl     `layout(std430, set = 0, binding = 14) buffer ShadingBinArgs
+#                                  { layout(offset = 0) uvec4 uBinArgs[]; };`
+#
+# ONE `uvec4` PER BIN, AND THE 4TH LANE IS LOAD-BEARING: `x, y, z` are a `vkCmdDispatchIndirect`'s
+#   group counts (12 B), and a 16 B `uvec4` is what makes `uBinArgs[Bin]` a 16-byte aligned element
+#   so the buffer can be fed to `DispatchIndirect` at `Bin * 16` with the stride the driver
+#   requires. A `uvec3` array would stride 16 as well but would have no lane for the fourth word
+#   the pass publishes (the bin's pixel count), which is why the record is the full `uvec4`.
+#
+# The arguments are written ON THE GPU by the bin allocator (no host readback, no per-bin
+#   `vkCmdDispatch`), so the array is runtime-sized: its length is however many bins the pass
+#   activated this frame.
+# =============================================================================================
+block ShadingBinArgs buffer binding 14 cppprefix ShadingBinArgs;
+
+# xyz = the indirect group counts, w = the bin's pixel count (16 B per entry, std430 stride 16).
+uvec4 BinArgs[] as uBinArgs;

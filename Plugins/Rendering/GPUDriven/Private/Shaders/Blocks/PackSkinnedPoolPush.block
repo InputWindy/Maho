@@ -1,0 +1,33 @@
+# =============================================================================================
+# PackSkinnedPoolPush.block -- the GPU-skinning POOL-PACK kernel's PUSH CONSTANT range
+# (`FGPUDrivenPackSkinnedPoolPush`, the `GPUDriven.PackSkinnedPool` kernel).
+#
+#   KPackSkinnedPoolPushBlockBytes      48
+#   KPackSkinnedPoolPushOffset_Params    0 / Span 16   (uvec4: x = VertexBase, y = VertexCount,
+#                                                        z = Flags, w = Reserved)
+#   KPackSkinnedPoolPushOffset_Min      16 / Span 16   (xyz = the range's frozen Min, w = 0)
+#   KPackSkinnedPoolPushOffset_Extent   32 / Span 16   (xyz = the range's frozen Extent, w = 0)
+#
+# WHY ONE PUSH CONSTANT AND NOT A UNIFORM BUFFER: the three rows change per DISPATCH (one dispatch per
+# skinned mesh, all of them inside ONE compute pass), so a uniform buffer would need either one buffer per
+# character or a mapped rewrite between dispatches -- i.e. exactly the per-frame upload this mechanism
+# exists to remove. A push constant costs one already-batched `vkCmdPushConstants` per dispatch.
+#
+# WHY THE RANGE IS `Min` + `Extent` AND NOT A FULL AABB: the quantizer is `QuantizePosition`, whose
+# contract is `(Local - Min) / Extent` clamped to `[0, 1]` and then `uint(v * 65535 + 0.5)`. `Extent` is an
+# EXTENT, not a maximum -- spelling it `Max` would invite the "compute `Max - Min` in the shader" reading,
+# which is not the same number and would silently re-quantize every character.
+#
+# 48 B is well inside Vulkan's guaranteed 128 B push-constant floor.
+# =============================================================================================
+block Push as pc pushconstant cppprefix PackSkinnedPoolPush;
+
+# x = VertexBase (the range's pool window), y = VertexCount, z = Flags (bit0 = write tangent stream,
+# bit1 = write the combined visibility vertex), w = Reserved (must stay 0).
+uvec4 Params as uParams;
+
+# xyz = the range's FROZEN quantization minimum, w = 0.
+vec4 Min as uMin;
+
+# xyz = the range's FROZEN quantization extent, w = 0.
+vec4 Extent as uExtent;

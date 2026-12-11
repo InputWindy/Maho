@@ -1,0 +1,35 @@
+# =============================================================================================
+# HistogramBuffer.block -- THE single source of truth for the Set 0 histogram SSBO
+# (`HistogramBuffer` at `binding 12`, one runtime-sized `uint` array).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/HistogramBuffer.block)` emits, from ONE std430 pass,
+#
+#   KHistogramBufferBinding            12 -- the descriptor slot the shader declares
+#   KHistogramBufferSet                 0 -- and the set it sits in
+#   KHistogramBufferBlockBytes          0 -- the FIXED header, i.e. the offset of the runtime-sized
+#                                           array `Bins` (the array itself is unbounded, so it
+#                                           contributes no byte to the declaration)
+#   KHistogramBufferOffset_Bins         0 / Span 0
+#   KHistogramBufferBlockGlsl          the declaration, the member carrying `layout(offset = 0)`
+#
+# THE ARRAY IS RUNTIME-SIZED ON PURPOSE: `[]` is the only length GLSL allows here, and it must be the
+# LAST member of a storage block. The bound comes from the buffer's byte size at bind time
+# (`KPostProcessHistogramBins * sizeof(uint32_t)` = 256 B in `PostProcessModule.cpp`), never from this
+# declaration -- so the CPU allocation and the kernel's fixed `64`-bin loop stay the only two facts, and
+# neither of them is a layout number.
+#
+# WHY: the declaration was written by hand TWICE -- verbatim identically inside `KHistogramBody.glsl`
+# and again inside `KExposureAdaptBody.glsl` (the adapt pass adds the bins and ZEROES them for the next
+# frame, which is what keeps the exposure loop inside one command list). Two copies of one binding, and
+# the `12` written a third time in the C++ `BindStorageBuffer(0, ...)` call. The slot is derived from
+# `KStorageBufferBindingBase` + index, so a copy that drifted by one would bind the histogram where the
+# exposure state is expected: no validation error, just a frame that never adapts.
+#
+# Now BOTH kernels keep `//@MAHO_UBO_BLOCK@` where the declaration used to sit and the assembler splices
+# `KHistogramBufferBlockGlsl`; the C++ reads the slot back as
+# `PostProcessDetail::KHistogramBufferBinding - KStorageBufferBindingBase`.
+# =============================================================================================
+block HistogramBuffer buffer binding 12 cppprefix HistogramBuffer;
+
+uint Bins[] as uBins;  # the 64 log2-luminance bins (`KPostProcessHistogramBins`); the bound is the buffer size

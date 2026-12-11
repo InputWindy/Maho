@@ -1,0 +1,27 @@
+# =============================================================================================
+# InstanceCustomTable.block -- THE single source of truth for the resident CUSTOM-DATA table as the
+# delta-scatter kernel writes it (`InstanceCustomTable`; the `StreamingCore.InstanceCustomData` buffer,
+# Set 0 storage slot 3).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/InstanceCustomTable.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/InstanceCustomTable.generated.h
+#     KInstanceCustomTableBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KInstanceCustomTableBinding       the descriptor binding the generated GLSL declares (15)
+#     KInstanceCustomTableSet           the descriptor set (0)
+#     KInstanceCustomTableOffset_<F> / KInstanceCustomTableSpan_<F>
+#     KInstanceCustomTableBlockGlsl     the GLSL declaration
+#
+# WHY `vec4[]`: `FUnifiedInstanceCustomDataGpu` is `64 B` = four `vec4`, written by the same four-step
+# loop as the meta table. This is the FOURTH and last Set 0 storage slot the scatter pass needs, which is
+# why `CreateKernel(..., StorageBufferCount = 4u)` declares exactly 12..15 -- and why the four
+# `Instance*.block` bindings are pinned as a contiguous run by
+# `Private/StreamingCoreShaderBlocks.h`.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block InstanceCustomTable buffer binding 15 writeonly cppprefix InstanceCustomTable;
+
+vec4 uCustom[];  # 4 vec4 per instance: the FUnifiedInstanceCustomDataGpu record (64 B), as the kernel writes it

@@ -1,0 +1,40 @@
+# =============================================================================================
+# CloudBakePush.block -- THE single source of truth for the noise-bake PUSH CONSTANT
+# (`CloudBakePush as uPush` on the GPU, `Maho::FCloudBakePush` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VolumetricCloud BLOCKS
+#     Private/Shaders/Blocks/CloudBakePush.block)` emits, from ONE std430 pass,
+#
+#   KCloudBakePushBlockBytes             16 -- and for a `pushconstant` block that number IS the
+#                                           `VkPushConstantRange::size` to declare
+#   KCloudBakePushOffset_<Field>         0 / 4 / 8 / 12
+#   KCloudBakePushSpan_<Field>          4 each
+#   KCloudBakePushBlockGlsl             the declaration, every member `layout(offset = N)`
+#
+# A push constant is NOT descriptor-backed, so this file takes no `binding` and no `set` -- the generator
+# REJECTS both on a `pushconstant` block rather than inventing a slot. Vulkan lays a push constant range
+# out std430, which is why the generated declaration spells `layout(push_constant, std430)`.
+#
+# WHY IT EXISTS: ONE pipeline serves BOTH noise volumes (`Cloud.BakeVolume`), selected by `uMode`, which
+# is what makes this `uvec4` row an ABI between two dispatches and one shader. It used to be declared by
+# hand inside `KCloudBakeVolumeStageGlsl.glsl` AND hand-measured twice in C++ (`PushConstantBytes =
+# sizeof(FCloudBakePush)` at the pipeline, `sizeof(BasePush)` / `sizeof(DetailPush)` at the two push
+# call sites). If the shader grew a member, both `sizeof` sites would silently truncate it -- and the
+# bake is a one-shot at scene load, so a truncated `BaseFrequency` would produce a permanently wrong
+# cloud instead of a visible error.
+#
+# Now the `.glsl` keeps `//@MAHO_UBO_BLOCK@`, `VolumetricCloudShaders.h` splices `KCloudBakePushBlockGlsl`,
+# and `VolumetricCloudModule.cpp` declares the range and pushes with `KCloudBakePushBlockBytes`, so the
+# pipeline layout, both push calls and the shader declaration read ONE number.
+#
+# THE MEMBER NAMES ARE THE GPU'S: `BaseFrequency` reaches the shader as `uFrequency`, which is the name
+# the kernel (and the older hand-written block) has always used, so `as uFrequency` is the one `as`
+# clause this file needs. `glslprefix u` produces the other three (`uResolution` / `uMode` /
+# `uReserved`) from their field names.
+# =============================================================================================
+block CloudBakePush as uPush pushconstant cppprefix CloudBakePush glslprefix u;
+
+uint Resolution;            # edge of the volume being written
+uint Mode;                  # 0 = base shape, 1 = detail erosion
+float BaseFrequency as uFrequency;  # the first Worley frequency (integer-valued)
+uint Reserved;              # keeps the range 16 B: the bake has no fourth input yet

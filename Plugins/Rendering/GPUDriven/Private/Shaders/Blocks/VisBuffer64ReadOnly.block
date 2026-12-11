@@ -1,0 +1,49 @@
+# =============================================================================================
+# VisBuffer64ReadOnly.block -- THE single source of truth for the 64-bit VISIBILITY BUFFER,
+#                               READ-ONLY variant (`set 0, binding 12`:
+#                               `VisBuffer64 { uint64_t uVis64[]; }`).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS
+#                           Private/Shaders/Blocks/VisBuffer64ReadOnly.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/VisBuffer64ReadOnly.generated.h
+#     KVisBuffer64RoBinding              the descriptor binding the emitted GLSL declares (12)
+#     KVisBuffer64RoSet                  the descriptor set (0)
+#     KVisBuffer64RoOffset_VisRecords    per-field std430 byte offset            (C++ side)
+#     KVisBuffer64RoSpan_VisRecords      per-field byte span
+#     KVisBuffer64RoBlockBytes           the FIXED header (the runtime array has no bound)
+#     KVisBuffer64RoBlockGlsl            the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY A SECOND FILE INSTEAD OF ONE. The `readonly` qualifier is part of the DECLARATION, and so is the
+# binding: the two READERS of this buffer
+#
+#   * the depth BRIDGE (`KEmitDepthTargetsFragmentShader.glsl`) -- a full-screen fragment pass; and
+#   * the SW DEPTH EXTRACT kernel (`KSwDepthExtractShaderBody.glsl`) -- the `R32_SFloat` copy,
+#
+# declare it at slot 0 (`binding 12`), because THEIR slot 0 is the visibility read while the writers
+# (`ProgrammableRaster` / `SwRaster`) hold their job / index / vertex buffers at 12..14 and therefore
+# carry it at 15. A `.block` bakes one slot and one access qualifier, so the pair is two files -- and
+# `GPUDrivenInternal.h` pins them together:
+#
+#   static_assert(KVisBuffer64Binding  == KStorageBufferBindingBase + 3u);   // 15
+#   static_assert(KVisBuffer64RoBinding == KStorageBufferBindingBase + 0u);  // 12
+#   static_assert(KVisBuffer64BlockBytes == KVisBuffer64RoBlockBytes);      // 0 / 0
+#
+# so the two variants cannot describe different bytes; the only permitted difference is the slot and
+# the access qualifier, which is exactly the difference the four kernels need.
+#
+# THE RECORD. One 64-bit word per pixel -- `(floatBitsToUint(depth) << 32) | visId` -- written by the
+# rasterisers' `atomicMax` and read here as two halves. The member type is `uint64_t`
+# (`GL_EXT_shader_explicit_arithmetic_types_int64`, 8 B, align 8, std430 stride 8); the generator's
+# type table carries the 64-bit integer scalars for this block, and every splicing kernel enables the
+# extension ABOVE its marker.
+#
+# `uVis64` and `VisBuffer64` are FROZEN shader identifiers: the bridge and the extract kernel already
+# index `uVis64[...]`, and the declaration must not grow a member (a header word would shift the first
+# record, which is `pixel 0`).
+# =============================================================================================
+block VisBuffer64 buffer readonly binding 12 cppprefix VisBuffer64Ro;
+
+# One packed record per pixel, runtime-sized: byte 0 of the buffer is pixel 0's word.
+uint64_t VisRecords[] as uVis64;

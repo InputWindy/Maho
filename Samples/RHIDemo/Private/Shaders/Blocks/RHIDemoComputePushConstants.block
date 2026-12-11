@@ -1,0 +1,19 @@
+# =============================================================================================
+# RHIDemoComputePushConstants.block -- the `B4` compute-ceiling kernel's PUSH CONSTANT (8 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoComputePushConstants.block)` emits KComputeParamsBlockBytes (8) +
+# KComputeParamsBlockGlsl; the marker sits in `Private/Shaders/KComputeShaderGlsl.glsl`.
+#
+# The GLSL block name is `PushConstants` (unchanged) and its instance is `Params`. The SAME GLSL block
+# name is declared by `KStorageFormatShaderGlsl` over a DIFFERENT two-member shape, so the two are
+# separate `.block` files (`RHIDemoStorageFormatPushConstants.block`) with their own C++ prefix --
+# the GLSL name is identical, the layout is not, and one file cannot serve both.
+#
+# `KComputeParamsBlockBytes` is exactly `2u * sizeof(float)`, which is what `PushConstantBytes` of the
+# two `KComputeShaderGlsl` pipeline descriptions declares.
+# =============================================================================================
+block PushConstants as Params pushconstant cppprefix ComputeParams;
+
+float Scale;  # the multiplier applied to the input element
+float Offset; # the constant added after the multiply

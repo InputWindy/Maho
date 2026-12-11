@@ -1,0 +1,13 @@
+# RHIDemoIndirectDispatchOutput.block -- the GPU-driven indirect DISPATCH kernel's output (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoIndirectDispatchOutput.block)` emits
+# KIndirectOutputBlockBytes (0) + KIndirectOutputBlockGlsl; the marker sits in
+# `Private/Shaders/KGpuDrivenIndirectDispatchGlsl.glsl`.
+#
+# The GLSL block name stays `OutputValues` and the instance stays `OutputBuffer` (the body writes
+# `OutputBuffer.Values[...]`). It is a SEPARATE `.block` from `RHIDemoComputeOutputValues.block`
+# because that one is `float` at binding 13: same GLSL name, different type AND slot.
+block OutputValues as OutputBuffer buffer set 0 binding 12 cppprefix IndirectOutput;
+
+uint Values[]; # `Index * 3 + 7` for the 256 invocations the indirect dispatch launches

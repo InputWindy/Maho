@@ -1,0 +1,18 @@
+# =============================================================================================
+# SkinnedPoolPos.block -- the pool's QUANTIZED POSITION stream, written by
+# `GPUDriven.PackSkinnedPool` at Set 0 storage slot 1 (`binding = 12 + 1`).
+#
+#   KPackSkinnedPosBinding        13
+#   KPackSkinnedPosBlockBytes      0     -- the offset of the runtime array
+#   KPackSkinnedPosStride_uPoolPos 8     -- `uvec2`: x = (qx | qy << 16), y = qz
+#
+# `uvec2` and not `vec2`: these are packed UNORM16 lanes, not floats. The packing is
+#   `FGPUDrivenQuantizedPosition`, and the decode side is the vertex stage's
+#   `UnpackQuantizedPosition` -- the `.block` is what keeps the width of the one and the fetch of
+#   the other from being described twice.
+# =============================================================================================
+block SkinnedPoolPos buffer writeonly binding 13 cppprefix PackSkinnedPos;
+
+# Written by POOL INDEX (`VertexBase + LocalIndex`), i.e. indexed exactly like the draw's
+# `VertexOffset` -- the skinned mesh keeps the topology it was registered with.
+uvec2 uPoolPos[];

@@ -1,0 +1,24 @@
+# =============================================================================================
+# VsmPageTable.block -- THE single source of truth for the page table the SAMPLER reads
+# (`set 0, binding 19`, `readonly buffer VsmPageTableBuffer { uint VsmPageTable[]; }`).
+#
+#   KVsmPageTableBinding      19
+#   KVsmPageTableBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPageTableOffset_PageTable 0 / Span 0
+#
+# THE CONSUMER-FACING DECLARATION: it is spliced into `KVsmSamplingGlsl`, which `GPUDriven`'s
+#   `GD_VIRTUAL_SHADOW_MAP` fragment variant concatenates verbatim -- so this ONE generated text is
+#   the declaration every consumer compiles, at the slot the Wave-2A plan reserves for VSM
+#   (`KStorageBufferBindingBase + 7` = 19).
+#
+# `readonly` because the sampler only decodes: the writers are the allocator's passes, which declare
+#   their rebuild target through `VsmPageTableOut.block` (binding 14). Two buffers, two declarations,
+#   two files -- a `writeonly` mis-annotation here would make `VsmDecodePageTable` illegal.
+#
+# The word ABI is `KVsmCoreBodyGlsl.glsl`'s (`VsmDecodePageTable` / `VsmLevelPageTableOffset`), the
+#   one GLSL mirror of `VsmTypes.h`'s `FVsmPageTableEntry`.
+# =============================================================================================
+block VsmPageTableBuffer buffer readonly binding 19 cppprefix VsmPageTable;
+
+# One `R32_UInt` page-table entry per virtual page, as the allocator published it.
+uint PageTable[] as VsmPageTable;

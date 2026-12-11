@@ -1,0 +1,71 @@
+# =============================================================================================
+# CloudFrame.block -- THE single source of truth for the cloud per-frame uniform block
+# (`CloudFrame as uCloud` at `set 0, binding 0`, `Maho::FCloudGpuFrame` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VolumetricCloud BLOCKS
+#     Public/VolumetricCloud/Shaders/Blocks/CloudFrame.block)` turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/VolumetricCloud/GeneratedUboLayout/CloudFrame.generated.h
+#     KCloudFrameBlockBytes          400 -- three 64-byte matrices + thirteen vec4 rows
+#     KCloudFrameBinding               0 -- the descriptor slot the shader declares
+#     KCloudFrameSet                   0
+#     KCloudFrameOffset_<Field>       per-field std140 byte offset   (C++ side)
+#     KCloudFrameSpan_<Field>         per-field byte span            (C++ side)
+#     KCloudFrameBlockGlsl            the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string) are
+# emitted by ONE std140 pass, so the CPU mirror and the GPU block cannot disagree about a field.
+#
+# WHY: the block used to be declared TWICE by hand -- `FCloudGpuFrame` in `IVolumetricCloud.h` with its
+# hand-written `400` and a handful of spot-checked offsets, and the
+# `layout(set = 0, binding = 0) uniform CloudFrame { ... } uCloud;` inside the PUBLIC
+# `KVolumetricCloudGlsl.glsl`. Nothing compared them, and this block is the ONE every cloud stage reads
+# (the two bakes own no uniform at all, the shadow / raymarch / composite stages all splices this
+# snippet): a shifted row does not fail a validation check, it just marches the wrong shell.
+#
+# Now:
+#   * `IVolumetricCloud.h` includes the generated header inside `namespace CloudDetail` and pins EVERY
+#     field with `static_assert(offsetof(FCloudGpuFrame, F) == KCloudFrameOffset_F)`, plus the size
+#     against `KCloudFrameBlockBytes`;
+#   * `KVolumetricCloudGlsl.glsl` keeps the ONE line `//@MAHO_UBO_BLOCK@` where its hand-written
+#     declaration used to sit, and `BuildVolumetricCloudGlsl` splices `KCloudFrameBlockGlsl` there
+#     (asserting the marker occurs exactly once per source, so a lost marker is a build-time fact);
+#   * the bind call reads `KCloudFrameBinding` and the pipeline's uniform count reads
+#     `KCloudFrameBinding + 1u`, so the slot exists in exactly ONE place.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment and a trailing `#` is
+# copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# `glslprefix u` is what reproduces the `uViewProj` .. `uWindParams` member names the cloud stages are
+# authored against: the C++ field is `ViewProj`, the GLSL member is `u` + `ViewProj`. Nothing is renamed,
+# so no stage changed.
+#
+# ADDING A FIELD: add one line here in the position the field occupies, add the member with the SAME
+# name to `FCloudGpuFrame` and rebuild -- the generated header, the spliced GLSL and the `static_assert`s
+# move together. A field inserted in the MIDDLE fails the build in every translation unit that includes
+# `IVolumetricCloud.h`, which is the point.
+#
+# BYTE LAYOUT IS FROZEN AT 400 B: the ring is four `CpuToGpu` slots of `sizeof(FCloudGpuFrame)`, and a
+# consumer's own stage splices this same declaration, so growing it is a deliberate ABI change.
+# =============================================================================================
+block CloudFrame as uCloud cppprefix CloudFrame glslprefix u binding 0;
+
+mat4 ViewProj;          # the frame's Reverse-Z ViewProj (the per-pixel ray is built from InvViewProj)
+mat4 InvViewProj;       # inverse(ViewProj): the depth reconstruction the march needs
+mat4 PrevViewProj;      # the PREVIOUS frame's ViewProj: what the history is re-projected through
+vec4 CameraPosition;    # xyz = eye, w = time (seconds)
+vec4 SunDirection;      # xyz = towards the sun, w = intensity
+vec4 LayerParams;       # x = bottom Y, y = top Y, z = weather tile (m), w = density scale
+vec4 PlanetParams;      # x = planet centre Y, y = inner radius, z = outer radius, w = 1 / thickness
+vec4 NoiseParams;       # x = base tile, y = detail tile, z = detail strength, w = coverage bias
+vec4 ScatterParams;     # rgb = cloud albedo, w = absorption per metre
+vec4 MultiScatter;      # x = a, y = b, z = c, w = octave count
+vec4 PhaseParams;       # x = g0, y = g1, z = forward weight, w = powder strength
+vec4 MarchParams;       # x = step count, y = light steps, z = max distance, w = ambient strength
+vec4 ScreenParams;      # x,y = extent, z,w = 1 / extent
+vec4 ReprojectParams;   # x = frame index, y = bayer tiles, z = full-res flag, w = clamp strength
+vec4 AmbientParams;     # rgb = ambient colour, w = exposure
+vec4 WindParams;        # x,y = weather uv offset, z = wind speed, w = shadow-map enable

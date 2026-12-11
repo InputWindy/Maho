@@ -1,0 +1,38 @@
+# =============================================================================================
+# StreamingCompactionPush.block -- THE single source of truth for the hash-build kernel's push constant
+# (`StreamingCompactionPush as uCompact` on the GPU, `FFeedbackCompactionPushConstants` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingCompactionPush.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingCompactionPush.generated.h
+#     KStreamingCompactionPushBlockBytes      the whole block (16 B) -- EXACTLY the
+#                                             `VkPushConstantRange::size` the pipeline declares
+#     KStreamingCompactionPushOffset_<Field>  per-field std430 byte offset   (C++ side)
+#     KStreamingCompactionPushSpan_<Field>    per-field byte span            (C++ side)
+#     KStreamingCompactionPushBlockGlsl       the GLSL declaration, every member `layout(offset = N)`
+#
+# WHY: the block used to be declared three times by hand -- `FFeedbackCompactionPushConstants`
+# (`Public/StreamingCore/StreamingFeedback.h`), the `layout(push_constant) uniform
+# StreamingCompactionPush { ... } uCompact;` inside `KStreamingFeedbackCompactionGlsl.glsl`, and the
+# `16u` `VkPushConstantRange::size` in `CreateKernel` / a `sizeof(...) == 16` `static_assert`. Four
+# `uint`s are 16 B in std430 today, but the two halves only AGREED by coincidence: `BucketMask` is
+# `BucketCount - 1u`, so a shader that read the wrong word would probe a table it thinks is a different
+# size, and the resulting loss shows up as dropped pages, not as a validation error.
+#
+# Now:
+#   * `StreamingFeedback.h` includes the generated header inside `namespace Maho` next to the struct and
+#     pins every field with `static_assert(offsetof(...) == K...Offset_...)`;
+#   * `KStreamingCompactionPushBlockBytes` is both the declared push range and the pushed size;
+#   * `KStreamingFeedbackCompactionGlsl` keeps `//@MAHO_UBO_BLOCK@` where its hand-written declaration
+#     used to sit and the assembler splices the generated text there.
+#
+# SYNTAX: see `StreamingProducePush.block`. A push constant carries no `set` / `binding` clause.
+# =============================================================================================
+block StreamingCompactionPush as uCompact pushconstant cppprefix StreamingCompactionPush;
+
+uint ThreadCount;      # request records to hash (one lane per record)
+uint BucketCount;      # buckets in the hash table (a power of two, so the mask is exact)
+uint BucketMask;       # BucketCount - 1: the `& mask` home-bucket / probe wrap
+uint MaxProbeSteps;    # linear-probe budget before a request is counted as overflow (never dropped)

@@ -1,0 +1,17 @@
+# =============================================================================================
+# SandboxParams.block -- the W2C.3 BCn sampling dispatch's PUSH CONSTANT (32 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoSandbox BLOCKS Private/Shaders/Blocks/SandboxParams.block)`
+# emits KW2CParamsBlockBytes (32) + KW2CParamsOffset_<Field> + KW2CParamsBlockGlsl; the marker sits in
+# `Private/Shaders/KW2CBcSampleShaderGlsl.glsl` where
+# `layout(push_constant) uniform Params { vec4 UvA; vec4 UvB; } P;` used to be.
+#
+# The GLSL block name stays `Params` and the instance stays `P` (`P.UvA.xy` ... `P.UvB.zw`). The
+# harness pushes eight `float` through one `std::array<float, 8>` whose words are these two rows in
+# order -- `KW2CParamsBlockBytes` is the size it passes to `PushComputeConstants`, so the pushed bytes
+# and the declared range are the same number.
+# =============================================================================================
+block Params as P pushconstant cppprefix W2CParams;
+
+vec4 UvA; # (u0, v0, u1, v1) -- the texel centres of probed blocks 0 and 1
+vec4 UvB; # (u2, v2, u3, v3) -- the texel centres of probed blocks 2 and 3

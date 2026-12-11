@@ -1,0 +1,11 @@
+# RHIDemoPalette.block -- the fragment-stage SSBO proof's READ-ONLY palette (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoPalette.block)`
+# emits KPaletteBlockBytes (0) + KPaletteBlockGlsl; the marker sits in
+# `Private/Shaders/KSampleFragmentGlsl.glsl`.
+#
+# `readonly` is load-bearing: a fragment-stage SSBO must carry the NonWritable decoration unless
+# `fragmentStoresAndAtomics` is enabled, and this palette is read-only by design.
+block Palette buffer readonly set 0 binding 12 cppprefix Palette;
+
+float Values[]; # word 0 is the RGB bias the fragment stage multiplies the albedo by

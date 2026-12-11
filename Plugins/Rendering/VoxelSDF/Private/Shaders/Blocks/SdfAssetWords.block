@@ -1,0 +1,30 @@
+# =============================================================================================
+# SdfAssetWords.block -- THE single source of truth for the mesh-SDF asset arena (Set 0 SSBO 14): the
+#                        packed `R8` voxel words the compose kernel trilinearly samples.
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfAssetWords.block ...)`
+# turns this file into, at BUILD TIME,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfAssetWords.generated.h
+#     KSdfAssetWordsBinding       the descriptor binding the emitted GLSL declares (14)
+#     KSdfAssetWordsSet           the descriptor set (0)
+#     KSdfAssetWordsOffset_<F>    per-field std430 byte offset          (C++ side)
+#     KSdfAssetWordsSpan_<F>      per-field byte span                   (C++ side)
+#     KSdfAssetWordsBlockBytes    the FIXED header (0: the array starts at byte 0)
+#     KSdfAssetWordsBlockGlsl     the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# The arena is a flat `uint` word pool: four `R8` voxels per word, addressed by a record's
+# `AssetParams.x` WORD offset (`uObjectWords[Base + 9u].x`) and decoded by `SdfBlockSample` as
+# `(Word >> ((Index & 3u) * 8u)) & 0xFFu`. That is why the block is `uint[]` and not a struct: the CPU
+# packs the bytes (`MeshSdfBaker.h`), the GPU only shifts them, and `KSdfAssetWordsOffset_AssetWords == 0`
+# is what makes an arena word offset a direct index into `uAssetWords`.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+# =============================================================================================
+block SdfAssetWords buffer readonly binding 14 cppprefix SdfAssetWords glslprefix u;
+
+# The packed voxel arena: four `R8` samples per word, in block-index order.
+uint AssetWords[];

@@ -1,0 +1,218 @@
+/// @file
+/// @brief The ONE public contract of `ProjectImporter.dll`: "turn a converted UE project directory into
+///        a loaded, lit, collidable, streamed Maho world -- in a single call".
+///
+/// The whole point of this plugin is that a host does not have to know HOW a converted world is
+/// assembled. It says WHERE the bundle is (a directory holding `world_scene_manifest.json` and the
+/// `.glb` / `.png` files the manifest names) and WHAT it wants baked (play-mode collision, the editor
+/// white-box DataLayer shown or hidden, the WorldPartition streaming mounted, a texture ceiling), and it
+/// gets back:
+///   1. a READ-ONLY description of the world (`Manifest`) -- the host's own gameplay layer places
+///      player starts, beacons and benchmark poses from it;
+///   2. the numbers it prints (`Stats`) and the falsifiable gate rows (`Checks`) the acceptance run
+///      replays into its own tracker;
+///   3. the engine-side handle maps (`FindTexture` / `FindSubMesh` / `FindSurface`), so a host that wants
+///      to reuse the uploaded GPU textures or a resolved PBR surface can ask for them by IDENTITY
+///      instead of importing anything twice.
+///
+/// Why the interface is this small: every step of the import is a deterministic function of the bundle.
+/// There is deliberately NO "load the meshes, then let me spawn" half-API, because a host that could
+/// interleave those two would be able to leave the engine in a half-loaded state -- and "no half-loaded
+/// world, ever" is the guarantee this plugin exists to provide.
+///
+/// Dependency red line: this header is HEADER-ONLY. A consumer links zero plugin `.lib`; the service is
+/// reached through `Maho::GetProjectImporter()` (`GetService<T>()`) at run time, so a process that never
+/// installs `ProjectImporter.dll` simply gets `nullptr` and keeps working.
+///
+/// Naming: every classification field is spelled `Type`, per the engine-wide rule.
+#pragma once
+
+#include <ProjectImporter/ProjectImporterTypes.h>
+
+#include <Core/Module/ServiceRegistry.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace Maho
+{
+
+/// @brief What the caller must hand the importer: everything comes from the host's command line, the
+///        plugin never decides anything the caller could have said.
+struct FProjectImportConfig
+{
+	/// @brief The converted-project directory (holds `world_scene_manifest.json`; searched recursively).
+	std::filesystem::path ProjectDir;
+
+	/// @brief Bake the collision / mount the walkable world (`--play-world`).
+	bool bPlayMode = false;
+
+	/// @brief Render the leftover EDITOR white-box instances and their white-box material slots.
+	///
+	/// Default `false` is the shipping behaviour: the white-box DataLayer overlaps the real art at the
+	/// same coordinates, so showing it produces grey boxes biting through the buildings.
+
+	/// @brief Bake triangle-mesh collision (`true` in play mode; an inspection load leaves it off).
+	bool bBuildPhysics = false;
+
+	/// @brief Mount the `.mworld` package on the WorldPartition streaming layer.
+	bool bMountStreaming = true;
+
+	/// @brief OPTIONAL upload budget: the largest texture edge this import may upload (`0` = no budget).
+	///
+	/// A6: the default is `0`, i.e. "keep the source resolution" -- resolution is author data and the
+	/// importer has no opinion about it. A host that really needs a ceiling (a low-memory device, a
+	/// thumbnail bake) states it here, and every reduction is then reported
+	/// (`FProjectImportStats::TexturesDownsampled` / `TextureSourceMaxEdge` / `TextureUploadMaxEdge`).
+	/// The reduction itself is an AREA BOX FILTER, so a downsampled checker plate reads as the same
+	/// material at a lower resolution instead of aliasing into moire.
+	std::uint32_t MaxTextureEdge = ProjectImport::KDefaultTextureEdgeBudget;
+};
+
+/// @brief What the import produced: the host reads this and never has to assemble anything itself.
+///
+/// @note The object belongs to the CALLER and must outlive `IProjectImporter::ReleaseWorld()`: the
+///       importer writes the live `Stats` of `RefreshEnvironmentLights` into it (the local-light count
+///       changes every time the focus moves), so a copy taken before the last refresh would be stale.
+struct FProjectImportResult
+{
+	/// @brief The parsed manifest (material / instance / mesh / light / camera / start data, read-only).
+	FProjectManifest Manifest;
+
+	/// @brief Counters, timings and the downsample / skip accounting the host prints.
+	FProjectImportStats Stats;
+
+	/// @brief The falsifiable rows, isomorphic with the pre-plugin `--test-play-world` gate list.
+	std::vector<FProjectCheck> Checks;
+
+	// ── Engine-side handle maps (filled by `ImportWorld`, queried by the host's gameplay layer) ──
+
+	/// @brief `textureId` -> the GPU texture the importer uploaded for it.
+	std::unordered_map<std::string, Maho::FRHITextureHandle> Textures;
+
+	/// @brief `glb mesh id` -> the GPU mesh its FIRST slot uploaded (the legacy one-mesh view).
+	std::unordered_map<std::string, std::uint32_t> MeshIds;
+
+	/// @brief `glb mesh id` -> EVERY uploaded material slot, in slot order (the render view).
+	std::unordered_map<std::string, std::vector<FProjectMeshSlot>> MeshSlots;
+
+	/// @brief GPU mesh id -> the triangles it draws (the cluster estimate's input).
+	std::unordered_map<std::uint32_t, std::uint32_t> SubMeshTriangles;
+
+	/// @brief `materialId` -> the PBR + shading-model surface the renderer was handed.
+	std::unordered_map<std::string, FProjectSurface> Materials;
+
+	/// @brief `true` when this world was loaded through the WHOLE-MESH path (see `WorldAssets.cpp`).
+	bool bWholeMeshWorld = false;
+
+	/// @brief The GPU texture of `TextureId` (`{}` when the bundle declared no such texture).
+	[[nodiscard]] FRHITextureHandle FindTexture(std::string_view TextureId) const
+	{
+		const auto It = Textures.find(std::string(TextureId));
+		return (It != Textures.end()) ? It->second : FRHITextureHandle{};
+	}
+
+	/// @brief The GPU mesh that draws material slot `SlotIndex` of `MeshId` (`KInvalidMeshId` if absent).
+	[[nodiscard]] std::uint32_t FindSubMesh(std::string_view MeshId, std::uint32_t SlotIndex) const
+	{
+		const auto It = MeshSlots.find(std::string(MeshId));
+		if (It == MeshSlots.end())
+		{
+			return KInvalidMeshId;
+		}
+		for (const FProjectMeshSlot& Slot : It->second)
+		{
+			if (Slot.MaterialSlotIndex == SlotIndex)
+			{
+				return Slot.MeshId;
+			}
+		}
+		return KInvalidMeshId;
+	}
+
+	/// @brief The resolved surface of `MaterialId` (`nullptr` when the bundle declared no such material).
+	[[nodiscard]] const FProjectSurface* FindSurface(std::string_view MaterialId) const
+	{
+		const auto It = Materials.find(std::string(MaterialId));
+		return (It != Materials.end()) ? &It->second : nullptr;
+	}
+
+	/// @brief Resolves one manifest-relative path against `Manifest.ProjectDir` (absolute paths pass
+	///        through untouched).
+	///
+	/// The host needs this for the one thing the importer does not own: decoding a `ueReferenceShot`
+	/// next to a benchmark capture.
+	[[nodiscard]] std::filesystem::path ResolveProjectPath(std::string_view Relative) const
+	{
+		std::filesystem::path Path = ProjectImport::PathFromText(Relative);
+		if (Path.is_absolute())
+		{
+			return Path;
+		}
+		return ProjectImport::PathFromText(Manifest.ProjectDir) / Path;
+	}
+};
+
+/// @brief The importer service: one import, one release, one per-frame light re-rank.
+///
+/// Lifetime / ownership rule: this plugin owns NO service's lifetime. Every renderer / ECS / physics /
+/// partition pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a CLI process
+/// with no `RenderKit.dll` still runs the whole import path minus the GPU handles), and `ReleaseWorld`
+/// only frees what `ImportWorld` itself created.
+class IProjectImporter
+{
+public:
+	virtual ~IProjectImporter() = default;
+
+	/// @brief One-shot import: manifest -> textures -> meshes -> materials -> entities -> environment ->
+	///        collision -> streaming mount.
+	///
+	/// @param Config    Where the bundle is and what to bake (the host's command line).
+	/// @param OutResult The import's result; it must outlive `ReleaseWorld` (see `FProjectImportResult`).
+	/// @param OutError  A human-readable reason on failure (`nullptr` is allowed).
+	/// @return `true` only when the world is COMPLETE. Every failure path fills `OutResult.Checks` with
+	///         the rows it managed to evaluate and leaves the engine in an "empty world" state -- it never
+	///         half-loads (a half-loaded world renders holes, which is worse than an honest failure).
+	virtual bool ImportWorld(const FProjectImportConfig& Config,
+	                         FProjectImportResult& OutResult, std::string* OutError) = 0;
+
+	/// @brief Releases every GPU / ECS / physics resource this import created. IDEMPOTENT.
+	virtual void ReleaseWorld() = 0;
+
+	/// @brief Re-ranks the local-light table around `Focus` and publishes the environment.
+	///
+	/// The table is the `KMaxEnvironmentLights` NEAREST local lights to the focus, plus whatever the host
+	/// declared through `SetSupplementLights`. A host calls this whenever it moves the eye or switches a
+	/// benchmark pose, so a 200 m level is always lit by the lamps nearest the CAMERA rather than the ones
+	/// nearest the spawn point.
+	virtual void RefreshEnvironmentLights(const FVec3& Focus) = 0;
+
+	/// @brief Declares the point lights the HOST's gameplay layer contributes (see the struct's docs).
+	///
+	/// Not part of the original load path: it exists because the light table is one ranked budget, and a
+	/// game mode (a relic beacon, a pickup) must be able to add to it without re-implementing the ranking.
+	/// The importer keeps a COPY, so the span only has to live for the call.
+	virtual void SetSupplementLights(std::span<const FProjectSupplementLight> Lights) = 0;
+
+	/// @brief `true` while a complete world is imported (`false` after `ReleaseWorld`).
+	[[nodiscard]] virtual bool IsWorldImported() const noexcept = 0;
+
+	/// @brief Re-reads the WorldPartition cell statistics around `Focus` (the HUD's live counters).
+	virtual void RefreshCellStatistics(const FVec3& Focus) = 0;
+};
+
+/// @brief Anonymous service probe (header-only, `nullptr` when `ProjectImporter.dll` is absent).
+///
+/// A consumer never links this plugin: it calls this and works with whatever it gets, so a build without
+/// `ProjectImporter.dll` degrades to "no world" instead of failing to load.
+[[nodiscard]] inline IProjectImporter* GetProjectImporter() noexcept
+{
+	return GetService<IProjectImporter>();
+}
+
+} // namespace Maho

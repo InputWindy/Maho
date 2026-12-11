@@ -1,0 +1,36 @@
+# =============================================================================================
+# StreamingFinalizeOutput.block -- THE single source of truth for the EMIT kernel's output SSBO
+# (`StreamingFinalizeOutput`; the resident `StreamingCore.FeedbackCompact` buffer, Set 0 storage slot 2).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingFinalizeOutput.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingFinalizeOutput.generated.h
+#     KStreamingFinalizeOutputBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingFinalizeOutputBinding       the descriptor binding the generated GLSL declares (14)
+#     KStreamingFinalizeOutputSet           the descriptor set (0)
+#     KStreamingFinalizeOutputOffset_<F> / KStreamingFinalizeOutputSpan_<F>
+#     KStreamingFinalizeOutputBlockGlsl     the GLSL declaration
+#
+# WHY: this is the compact unique-request array the CPU later drains and sorts. Its SHAPE is a fixed
+# contract between the kernel and `Plugins/StreamingCore/Private/StreamingCoreModule.cpp`:
+#
+#   [0] unique request count, [1] slot-overflow count, [2] total accepted hits,
+#   [3 ..] 5 words per unique request ({ rid, pages, priority, hits, key })
+#
+# i.e. `KCompactHeaderWords = 3` and `KCompactWordsPerRequest = 5` on the C++ side, which is how the
+# buffer is SIZED and how the readback is sliced. Those two numbers are the pass's own arithmetic (the
+# kernel indexes `3u + Slot * 5u`), not a member list of the block, so they stay in the module -- what
+# this `.block` owns is the declaration: binding, set, access and the fact that the array starts at
+# byte 0. Together with `StreamingHashStats` (the same buffer read as three counters) the two
+# declarations provably sit on ONE slot: `Private/StreamingCoreShaderBlocks.h` pins both bindings equal
+# and pins that value against `KStorageBufferBindingBase + 2`, the index `BindStorageBuffer(2u, ...)`
+# binds.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingFinalizeOutput buffer binding 14 cppprefix StreamingFinalizeOutput;
+
+uint uOut[];  # [0..2] = unique / overflow / totalHits header, then 5 words per unique request

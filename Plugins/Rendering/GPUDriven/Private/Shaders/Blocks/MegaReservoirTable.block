@@ -1,0 +1,39 @@
+# =============================================================================================
+# MegaReservoirTable.block -- THE single source of truth for the MegaLights reservoir table
+# (`set 0, binding 13`: `MegaReservoirTable { MegaLightsReservoir uReservoirs[]; }`).
+#
+#   KMegaReservoirTableBinding            13
+#   KMegaReservoirTableSet                 0
+#   KMegaReservoirTableBlockBytes          0 -- one runtime-sized record array IS the whole block
+#   KMegaReservoirTableStructBytes_Reservoirs  32
+#   KMegaReservoirTableStride_Reservoirs       32
+#   KMegaReservoirTableOffset_Reservoirs_LightIndex / SampleCount / WeightSum / FinalWeight /
+#     PHat / CandidateWeight / Estimate / Flags -- 0 / 4 / 8 / 12 / 16 / 20 / 24 / 28
+#
+# THE RECORD IS `external`: `struct MegaLightsReservoir` is DEFINED by
+#   `Public/GPUDriven/Shaders/KMegaLightsSamplingGlsl.glsl`, which both phases of this kernel
+#   concatenate (and which the CPU reference header `MegaLights.h` pins as the literal twin of
+#   `FMegaLightReservoir`). Re-declaring it here would be a redefinition error, so the `.block`
+#   owns the LAYOUT only and this member list must stay word-for-word identical to that struct.
+#
+# EIGHT 4-BYTE SCALARS, NO PADDING: std430 has no vec4 floor inside a record, so the record is
+#   exactly 32 B and the array stride is 32 B. `GPUDrivenInternal.h` pins `Stride_Reservoirs`
+#   against `sizeof(FMegaLightReservoir)`, which is the number the host uses for its `FillBuffer`
+#   and for `PixelCount * sizeof(...)` -- a wrong stride here would zero half the table.
+# =============================================================================================
+block MegaReservoirTable buffer binding 13 cppprefix MegaReservoirTable;
+
+# The 32 B reservoir, defined by the HOST shader (`KMegaLightsSamplingGlsl.glsl`): eight words.
+struct MegaLightsReservoir external
+{
+    uint  LightIndex;      # the selected light, or KD_MEGALIGHTS_INVALID
+    uint  SampleCount;     # M
+    float WeightSum;       # w_sum
+    float FinalWeight;     # W = (1 / p_hat) * (w_sum / M)
+    float PHat;            # p_hat of the selected sample
+    float CandidateWeight; # w of the selected sample
+    float Estimate;        # luminance of the reconstructed radiance
+    uint  Flags;           # bit 0 = valid, bit 1 = spatially reused, bit 2 = target miss
+};
+
+MegaLightsReservoir Reservoirs[] as uReservoirs;

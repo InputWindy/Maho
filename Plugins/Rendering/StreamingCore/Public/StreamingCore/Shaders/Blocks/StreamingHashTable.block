@@ -1,0 +1,30 @@
+# =============================================================================================
+# StreamingHashTable.block -- THE single source of truth for the MurmurMix open-addressing HASH TABLE
+# (`StreamingHashTable`; the resident `StreamingCore.FeedbackHashTable` buffer, Set 0 storage slot 1).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingHashTable.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingHashTable.generated.h
+#     KStreamingHashTableBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingHashTableBinding       the descriptor binding the generated GLSL declares (13)
+#     KStreamingHashTableSet           the descriptor set (0)
+#     KStreamingHashTableOffset_<F> / KStreamingHashTableSpan_<F>
+#     KStreamingHashTableBlockGlsl     the GLSL declaration
+#
+# WHY: the table is READ-WRITE (the whole claim protocol is an `atomicCompSwap(word, 0u, Key)` plus two
+# `atomicAdd`s), so its declaration carries NO access qualifier -- and the SAME buffer is walked
+# READ-ONLY by the emit pass under a different block name (`StreamingFinalizeTable`). Both live at
+# `binding = 13`; `Private/StreamingCoreShaderBlocks.h` pins that equality at compile time, so the C++
+# descriptor-set layout and the two shader declarations can never disagree about the slot.
+#
+# The bucket stride is FOUR words (`[key, sourceIndex, hits, reserved]`), which the kernel indexes as
+# `Bucket * 4u`; `reserved` exists only to keep the stride a shift. That is the kernel's arithmetic, not
+# a block-layout fact, so it stays documented here and in the kernel rather than becoming a struct.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingHashTable buffer binding 13 cppprefix StreamingHashTable;
+
+uint uTable[];  # 4 words per bucket: [key, sourceIndex, hits, reserved]; key 0 = EMPTY bucket

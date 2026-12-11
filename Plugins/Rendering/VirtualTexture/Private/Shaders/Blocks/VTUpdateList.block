@@ -1,0 +1,45 @@
+# =============================================================================================
+# VTUpdateList.block -- THE single source of truth for the page-table painter's UPDATE LIST, the
+#                       SSBO `VTUpdateList` the raster kernel walks (W3-3, VT-03 深化).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS
+#                           Private/Shaders/Blocks/VTUpdateList.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/VirtualTexture/GeneratedUboLayout/VTUpdateList.generated.h
+#     KVTUpdateListBinding        the descriptor binding the emitted GLSL declares (12)
+#     KVTUpdateListSet            the descriptor set (0)
+#     KVTUpdateListOffset_<F>     per-field std430 byte offset          (C++ side)
+#     KVTUpdateListSpan_<F>       per-field byte span                   (C++ side)
+#     KVTUpdateListBlockBytes     the FIXED header (0: the runtime array starts at byte 0)
+#     KVTUpdateListBlockGlsl      the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass.
+#
+# WHY THIS FILE EXISTS. `KVTPageTableRasterGlsl.glsl` used to declare the buffer by hand
+# (`layout(set = 0, binding = 12, std430) readonly buffer VTUpdateList { uvec4 uUpdates[]; };`) while
+# the module bound slot `0` of the Set 0 storage-buffer group (`KStorageBufferBindingBase + 0 == 12`)
+# and wrote the record's stride as `sizeof(FVTPageTableGpuUpdate)` on the CPU side. Three spellings of
+# one descriptor, and the record's row count lived in the CPU struct only.
+#
+# The record (`uvec4`, one per update rectangle) is FROZEN: the kernel reads
+# `uUpdates[UpdateIndex]` and decodes `x = PageX | PageY << 13 | ExtentLog2 << 26`, `y = Entry0`,
+# `z = Entry1` (`PageTableUpdate.usf:42`), which is exactly `FVTPageTableGpuUpdate` on the CPU side.
+# `KVTUpdateListOffset_Updates == 0` is what makes the staging bind offset
+# (`FirstUpdate * sizeof(FVTPageTableGpuUpdate)`) a byte offset into the array's first element, and
+# `IVirtualTexture.h` asserts it.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` after a declaration
+# starts a trailing comment copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+# `[]` is the RUNTIME-SIZED array: the block's LAST member, and the reason
+# `KVTUpdateListBlockBytes` (the FIXED header) is `0` -- the array begins at byte 0.
+# `readonly` is the kernel's real access: it walks the list and never writes it.
+# =============================================================================================
+block VTUpdateList buffer readonly binding 12 cppprefix VTUpdateList;
+
+# One `uvec4` per update rectangle: `x` packs page/extent, `y`/`z` carry the two page words.
+uvec4 Updates[] as uUpdates;

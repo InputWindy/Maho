@@ -1,0 +1,26 @@
+# =============================================================================================
+# VfxAliveCountBuffer.block -- THE single source of truth for the Set 0 alive-count SSBO (binding 14).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxAliveCountBuffer.block)` emits, from ONE std430
+# pass, `KVfxAliveCountBufferBinding` (14), `KVfxAliveCountBufferSet` (0),
+# `KVfxAliveCountBufferBlockBytes` (0 -- the runtime array IS the whole block) and
+# `KVfxAliveCountBufferBlockGlsl`.
+#
+# WHAT IT HOLDS (`KVfxGpuAliveCountWordCount == 16` words, declared in this plugin not here, because a
+# runtime-sized array has no bound):
+#   * `[0]` the atomic counter `atomicAdd` bumps once per live particle -- cleared every frame by a
+#          DEVICE-SIDE `FillBuffer`, never by a host upload, which is what keeps a frame free of
+#          blocking transfers;
+#   * `[1]` the published count pass 3 wrote (`AliveCounts[1] = Alive;`), so telemetry can diff the
+#          compaction against the indirect draw's instance count without a second readback;
+#   * `[2 .. 16)` padding, so the buffer is one 64 B cache line whatever the driver's atomics unit
+#          granularity is.
+#
+# The declaration used to be hand-written in all four kernels -- four copies of one binding number.
+# BINDING 14 IS FROZEN (Set 0 storage group `12 .. 19`): `KVfxGpuAliveCountSlot` in
+# `VFX/VfxGpuPipeline.h` is `KVfxAliveCountBufferBinding - KStorageBufferBindingBase`.
+# =============================================================================================
+block VfxAliveCountBuffer buffer binding 14 cppprefix VfxAliveCountBuffer;
+
+# `[0]` = the compaction counter, `[1]` = the published count, `[2 .. 16)` = padding.
+uint AliveCounts[];

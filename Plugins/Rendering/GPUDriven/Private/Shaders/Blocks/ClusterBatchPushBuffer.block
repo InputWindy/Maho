@@ -1,0 +1,23 @@
+# =============================================================================================
+# ClusterBatchPushBuffer.block -- THE single source of truth for the GPU cluster-batch buffer as the
+# APPEND stage sees it (`set 0, binding 13`: `ClusterBatch { uint uBatch[]; }`).
+#
+#   KClusterBatchPushBufferBinding      13
+#   KClusterBatchPushBufferSet           0
+#   KClusterBatchPushBufferBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KClusterBatchPushBufferOffset_Batch  0 / Span 0
+#
+# ONE BUFFER, TWO DECLARATIONS, TWO BINDINGS -- and that is why there are two `.block` files, not
+#   one with a parameter: the append kernel writes it at Set 0 storage slot 1 (`binding 13`) and
+#   the trim kernel reads it at slot 0 (`binding 12`, `ClusterBatchArgsBuffer.block`), because the
+#   trim pipeline declares only that one buffer. A `.block` bakes its binding, so a shared file
+#   would declare the trim kernel's buffer at 13 and leave `binding 12` unbound.
+#
+# `words[0..7]` are the header (software / hardware cursors, overflow, trim result) and
+#   `words[8..]` are the slots, written from ONE of two ends. The header size lives in the
+#   writers (`KBatchHeaderWords`), never in this declaration: the block is one flat word array.
+# =============================================================================================
+block ClusterBatch buffer binding 13 cppprefix ClusterBatchPushBuffer;
+
+# words[0..7] = header, words[8..] = the appended cluster records (runtime-sized).
+uint Batch[] as uBatch;

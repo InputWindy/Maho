@@ -1,0 +1,23 @@
+# =============================================================================================
+# AtmosphereVolume.block -- THE single source of truth for the Wave 2B.2 Froxel volume block.
+#
+# ONE block, THREE kernels: the Froxel scatter / temporal-resolve / spatial-filter passes all declare
+# the same `set 0, binding 1` block (`uVolume`), which is why this file replaces three hand-written
+# copies. `maho_generate_ubo_layout(TARGET Atmosphere BLOCKS Private/Shaders/Blocks/AtmosphereVolume.block)`
+# emits, at BUILD time, `GeneratedUboLayout/AtmosphereVolume.generated.h`:
+#     KAtmosVolumeOffset_<Field> / KAtmosVolumeSpan_<Field> / KAtmosVolumeBlockBytes /
+#     KAtmosVolumeBlockGlsl
+# and `AtmosphereShaders.h` splices `KAtmosVolumeBlockGlsl` into each of the three kernel sources at
+# the position the hand-written block used to occupy.
+#
+# A SECOND block rather than more fields on `FAtmosphereGpuFrame`, and that is deliberate: the frame
+# block is a FROZEN ABI every pre-existing consumer copies verbatim, so growing it would silently
+# desynchronise every already-compiled consumer's block. `FAtmosphereVolumeGpuParams` is the CPU
+# mirror and every field is pinned against the generated offsets with a `static_assert`.
+# =============================================================================================
+block AtmosphereVolumeBlock as uVolume cppprefix AtmosVolume glslprefix uAtmosphere;
+
+mat4 PrevViewProj;         # the PREVIOUS frame's world -> clip, for the voxel reprojection
+vec4 TemporalParams;       # x = weight, y = enabled, z = reset, w = frame index
+vec4 LocalLightParams;     # x = count, y = HG g, z = jitter, w = flags
+vec4 FroxelVolume;         # xyz = grid, w = spatial filter strength

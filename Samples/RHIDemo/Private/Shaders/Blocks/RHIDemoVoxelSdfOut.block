@@ -1,0 +1,11 @@
+# RHIDemoVoxelSdfOut.block -- the P3.8 voxel-SDF probe's WRITE-ONLY word table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoVoxelSdfOut.block)`
+# emits KVoxelSdfOutBlockBytes (0) + KVoxelSdfOutBlockGlsl; the marker sits in
+# `Private/Shaders/KVoxelSdfProbeBody.glsl`.
+#
+# The lattice mode packs `(quantised distance & 0xFF) | (state << 8)` per lane; the trace mode writes
+# five words per ray at the pushed word base. Word 0 carries the lattice count and word 7 the hit count.
+block VoxelSdfOut buffer writeonly set 0 binding 12 cppprefix VoxelSdfOut;
+
+uint uOut[]; # the sample / trace answers, based at the pushed word base

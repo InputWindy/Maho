@@ -1,0 +1,20 @@
+# =============================================================================================
+# VsmPageAllocPush.block -- THE single source of truth for the page allocator's PUSH CONSTANT range
+# (`layout(push_constant) uniform VsmPageAllocParams { ... } U;`).
+#
+#   KVsmPageAllocPushBlockBytes   32 -- for a `pushconstant` block this number IS the range size
+#   KVsmPageAllocPushOffset_AllocInfo / AllocMode -- 0 / 16
+#
+# WHY A PUSH CONSTANT AND NOT A UNIFORM: the append pass is recorded FOUR times in one frame with
+#   different mode flags, and a single mapped uniform buffer would be overwritten by each upload
+#   before the frame is submitted, so all four dispatches would read the last value. A push constant
+#   is recorded into the command buffer, so each dispatch keeps its own.
+#
+# ONE `.block` FOR ALL FIVE ALLOCATOR KERNELS: they share one prelude
+#   (`KVsmPageAllocatorBodyGlsl.glsl`), so the range and the seven storage slots are declared once and
+#   all five pipelines are created with `KVsmPageAllocPushBlockBytes` as `PushConstantBytes`.
+# =============================================================================================
+block VsmPageAllocPush as U pushconstant cppprefix VsmPageAllocPush glslprefix Vsm;
+
+uvec4 AllocInfo;  # x = MaxPhysicalPages, y = PageTableEntries, z = FrameIndex, w = PoolDimPages
+uvec4 AllocMode;  # x = bAppendEmptyToAvailable, y = bUpdateCounts (the append pass only; 0 elsewhere)

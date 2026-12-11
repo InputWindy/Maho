@@ -1,0 +1,17 @@
+# =============================================================================================
+# RHIDemoWave3VoxelPush.block -- the W3-1 LWC consumer probe's PUSH CONSTANT (64 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoWave3VoxelPush.block)` emits KWave3VoxelPushBlockBytes (64) +
+# KWave3VoxelPushBlockGlsl; the marker sits in `Private/Shaders/KVoxelSdfWave3ProbeBody.glsl`.
+#
+# Four `vec4` rows: the ray, the cascade centre, and the cascade parameters the four translated-world
+# cascades are reconstructed from. `KWave3VoxelPushBlockBytes` is 64 and is exactly the
+# `PushConstantBytes` the `W3-1 / VX-11` pipeline description declares.
+# =============================================================================================
+block Wave3VoxelPush as pc pushconstant cppprefix Wave3VoxelPush;
+
+vec4 uStart;         # xyz = translated-world ray start, w = the minimum trace distance
+vec4 uDir;           # xyz = unit world ray direction, w = the maximum trace distance
+vec4 uCascadeCentre; # xyz = ring centre, w = half extent
+vec4 uCascadeParams; # x = voxel size, y = max distance, z = resolution, w = valid flag

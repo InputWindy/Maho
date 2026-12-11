@@ -1,0 +1,56 @@
+# =============================================================================================
+# StreamingProducePush.block -- THE single source of truth for the feeder kernel's push constant
+# (`StreamingProducePush as uProduce` on the GPU, `FFeedbackProducePushConstants` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingProducePush.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingProducePush.generated.h
+#     KStreamingProducePushBlockBytes      the whole block (16 B) -- EXACTLY the
+#                                          `VkPushConstantRange::size` the pipeline declares
+#     KStreamingProducePushOffset_<Field>  per-field std430 byte offset   (C++ side)
+#     KStreamingProducePushSpan_<Field>    per-field byte span            (C++ side)
+#     KStreamingProducePushBlockGlsl       the GLSL declaration, every member `layout(offset = N)`
+#
+# WHY: the block used to be declared THREE times by hand -- the C++ mirror
+# `FFeedbackProducePushConstants` (`Public/StreamingCore/StreamingFeedback.h`), the
+# `layout(push_constant) uniform StreamingProducePush { ... } uProduce;` inside
+# `KStreamingFeedbackProduceGlsl.glsl`, and the `16u` in `CreateKernel` (which is the
+# `VkPushConstantRange::size` EVERY kernel of this module declares) plus a `sizeof(...) == 16`
+# `static_assert`. Nothing compared them: a fifth member added to the shader side alone would have made
+# every lane read a field the CPU never wrote, silently, on the frame the feeder runs.
+#
+# Now:
+#   * `StreamingFeedback.h` includes the generated header inside `namespace Maho` (next to the struct it
+#     mirrors) and pins every field with
+#     `static_assert(offsetof(FFeedbackProducePushConstants, F) == KStreamingProducePushOffset_F)`;
+#   * `KStreamingProducePushBlockBytes` is the size the pipeline declares
+#     (`Desc.PushConstantBytes`) AND the size the dispatch pushes (`PushComputeConstants`), so the range
+#     and the push are the same number by construction;
+#   * `KStreamingFeedbackProduceGlsl` keeps the single line `//@MAHO_UBO_BLOCK@` where its hand-written
+#     declaration used to sit, and `Maho::StreamingCoreDetail::BuildKernelSource`
+#     (`Private/StreamingCoreShaderBlocks.h`) splices the generated text there.
+#
+# A push constant is NOT descriptor-backed: it has no `set` and no `binding`, and the generator refuses
+# both clauses. Its `K...BlockBytes` is the push range, never a buffer size.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` inside a line starts a
+# trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> [as <InstanceName>] pushconstant [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>;
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block (std430, so the order IS the
+#      layout -- and 16 B is the frozen size of this range: a fifth word moves it to 20 B, which is a
+#      deliberate change to `KStreamingProducePushBlockBytes`, not a side effect);
+#   2. add the member with the SAME name to `FFeedbackProducePushConstants` and its `offsetof` assert;
+#   3. rebuild -- the generated offsets, the spliced GLSL and the push range all move together.
+# =============================================================================================
+block StreamingProducePush as uProduce pushconstant cppprefix StreamingProducePush;
+
+uint ThreadCount;      # simulated pixels to feed (the dispatch's upper bound, one lane per record)
+uint SimulatedWidth;   # pixels per row (e.g. 1000 for a 1000x1000 burst)
+uint TileShift;        # log2 of the pixel tile edge (4 -> 16x16)
+uint CategoryCount;    # categories the feeder rotates through

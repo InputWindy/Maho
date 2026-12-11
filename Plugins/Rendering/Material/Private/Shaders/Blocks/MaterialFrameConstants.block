@@ -1,0 +1,66 @@
+# =============================================================================================
+# MaterialFrameConstants.block -- THE single source of truth for UBO 0 of the material shader ABI
+# (`FMaterialFrameConstants` / `uFrame`, 288 B, set 0 binding 0).
+#
+# `maho_generate_ubo_layout(TARGET Material BLOCKS
+#                           Private/Shaders/Blocks/MaterialFrameConstants.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/Material/GeneratedUboLayout/MaterialFrameConstants.generated.h
+#     KMaterialFrameSet / KMaterialFrameBinding   the descriptor set / binding the emitted GLSL declares
+#     KMaterialFrameOffset_<Field>                per-field std140 byte offset          (C++ side)
+#     KMaterialFrameSpan_<Field>                  per-field byte span                   (C++ side)
+#     KMaterialFrameBlockBytes                    the whole block (288 B)
+#     KMaterialFrameBlockGlsl                     the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std140 pass.
+#
+# WHY THIS FILE EXISTS. UBO 0 used to be spelled in THREE places with nothing comparing them:
+#   - `MaterialGlslEmitter.cpp` (`EmitDeclarations`), which writes the declaration into EVERY
+#     run-time-generated material shader,
+#   - `KMaterialFallbackVertexGlsl.glsl` / `KMaterialFallbackFragmentGlsl.glsl`, the two stages that are
+#     compiled before any material finishes compiling,
+#   - `FMaterialFrameConstants` in `Public/Material/MaterialParamLayout.h` (the record the frame
+#     uploads), whose `static_assert`s could only see its own C++ half.
+# A field inserted into one of the three shifted the other two silently: the emitter's shaders would
+# read the sun direction out of the middle of a matrix and the frame would look wrong with no
+# validation error pointing anywhere. Now the emitter APPENDS this generated text (it is a
+# `std::string_view`, and the emitter already builds one string), the two fallback stages splice it at
+# their marker, and the public header pins the numbers against `offsetof`.
+#
+# THE GLSL MEMBER NAMES ARE FROZEN AND ARE **NOT** THE C++ MEMBER NAMES. The GLSL block has been
+# shipped as twelve flat rows since the first material frame: four `uvec4 Globals0..3` (the region map
+# + its reserved tail), then `ViewProj` / `InvViewProj` and six `vec4` context rows. The C++ side
+# groups exactly the same bytes into `FMaterialFrameConstants::Globals` (`FMaterialGlobalConstants`,
+# 64 B = `Globals0..3`) and `FMaterialFrameConstants::Light` (`FMaterialLightContext`, 224 B). Per the
+# single-source contract a GLSL row that maps to SEVERAL C++ scalars may not use `offsetof(T, Row)`,
+# so the header asserts each row's offset through the nested record it really belongs to -- e.g.
+# `Globals1` is `offsetof(FMaterialFrameConstants, Globals) + offsetof(FMaterialGlobalConstants,
+# InstanceCount)` (16) and `Globals2` is the `Reserved` array + 8 (32). Those asserts are what pins the
+# mapping; the `.block` field names are the GLSL names because the GLSL names are the frozen ABI.
+#
+# ADDING A FIELD (the whole procedure):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. extend `FMaterialFrameConstants` (or its nested records) so the same bytes exist on the CPU,
+#      and extend the mapping `static_assert`s in `Public/Material/MaterialParamLayout.h`;
+#   3. rebuild -- the generated header, the emitter's declarations, the two spliced fallback stages and
+#      the asserts all move together.
+#
+# BYTE LAYOUT IS FROZEN AT 288 B (4 x uvec4 + 2 x mat4 + 6 x vec4). The per-slot frame ring, the
+# descriptor range and every generated shader were authored against it; growing the block is a
+# deliberate ABI change (ring stride and asserts move together), never a side effect.
+# =============================================================================================
+block FMaterialFrameConstants as uFrame uniform binding 0 cppprefix MaterialFrame;
+
+uvec4 Globals0;  # x = HeaderOffsetBytes, y = ParamDataOffsetBytes, z = TextureRefOffsetBytes, w = CustomDataOffsetBytes
+uvec4 Globals1;  # x = InstanceCount, y = LayoutMagic, zw = reserved
+uvec4 Globals2;  # the reserved tail of the 64 B region map (FMaterialGlobalConstants::Reserved[2..5])
+uvec4 Globals3;  # the reserved tail of the 64 B region map (FMaterialGlobalConstants::Reserved[6..9])
+mat4  ViewProj;               # column-major `M * v`, Reverse-Z
+mat4  InvViewProj;            # for depth reconstruction / world-position rebuild
+vec4  CameraPositionTime;     # xyz = camera world position, w = TimeSeconds
+vec4  SunDirectionIntensity;  # xyz = unit vector TO the sun, w = global intensity scale
+vec4  SunColorLinear;         # linear HDR sun irradiance (colour temperature already applied)
+vec4  AmbientColorLinear;     # linear HDR ambient (sky irradiance, L2 SH flattened)
+vec4  GlobalParams;           # x wetness, y snow coverage, z wind speed, w time-of-day [0, 1)
+vec4  ViewportParams;         # x width, y height, z FrontFaceSign, w exposure scale

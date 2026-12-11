@@ -1,0 +1,33 @@
+# =============================================================================================
+# VfxDrawArgsBuffer.block -- THE single source of truth for the Set 0 indirect-args SSBO
+# (binding 17).
+#
+# `maho_generate_ubo_layout(TARGET VFX BLOCKS .../VfxDrawArgsBuffer.block)` emits, from ONE std430
+# pass, `KVfxDrawArgsBufferBinding` (17), `KVfxDrawArgsBufferSet` (0),
+# `KVfxDrawArgsBufferBlockBytes` (0 -- the runtime array IS the whole block) and
+# `KVfxDrawArgsBufferBlockGlsl`.
+#
+# WHAT IT HOLDS: the five `VkDrawIndexedIndirectCommand` words, written ENTIRELY by pass 3
+# (`NiagaraDrawIndirectArgsGen.usf`, one thread):
+#
+#   `[0]` IndexCount    = 6                       (two triangles per camera-facing quad)
+#   `[1]` InstanceCount = AliveCounts[0]          (straight from the compaction counter)
+#   `[2]` FirstIndex    = 0
+#   `[3]` VertexOffset  = 0
+#   `[4]` FirstInstance = 0
+#
+# The SHADER sees a `uint[]` and writes the five fields by index, not a record: the record
+# (`FGpuVfxDrawIndirectArgs`, 20 B) is Vulkan's `VkDrawIndexedIndirectCommand` itself and is never a
+# GLSL type this plugin declares, so there is no `struct` here to generate -- only the binding and the
+# array declaration, which is exactly what this file owns. `IVFX.h` keeps the 20 B CPU record pinned
+# against `FRHIDrawIndexedIndirectCommand` in `VFX/VfxGpuPipeline.h`.
+#
+# The declaration used to be hand-written in all four kernels -- four copies of one binding number.
+# BINDING 17 IS FROZEN (Set 0 storage group `12 .. 19`); it is the LAST slot of the band, so
+# `KVfxGpuStorageBufferBindingCount` in `VFX/VfxGpuPipeline.h` is
+# `KVfxDrawArgsBufferBinding - KStorageBufferBindingBase + 1`.
+# =============================================================================================
+block VfxDrawArgsBuffer buffer binding 17 cppprefix VfxDrawArgsBuffer;
+
+# The five `VkDrawIndexedIndirectCommand` words: IndexCount, InstanceCount, FirstIndex, VertexOffset, FirstInstance.
+uint DrawArgs[];

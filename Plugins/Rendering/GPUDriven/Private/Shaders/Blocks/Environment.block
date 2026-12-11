@@ -1,0 +1,70 @@
+# =============================================================================================
+# Environment.block -- THE single source of truth for the 3A PHYSICAL environment block.
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/Environment.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/Environment.generated.h
+#     KEnvOffset_<Field>   per-field std140 byte offset   (C++ side)
+#     KEnvSpan_<Field>     per-field byte span            (C++ side)
+#     KEnvBlockBytes       the whole block, padded to its largest alignment
+#     KEnvBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string)
+# are emitted by ONE std140 pass, so the CPU and the GPU cannot disagree about a field again.
+# `GPUDrivenInternal.h` then pins every offset against the compiler's own `offsetof` with a
+# `static_assert`, and there is no hand-written copy of the block left anywhere.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` inside a line
+# starts a trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+#   <glslType>       float | uint | int | vec2 | vec3 | vec4 | mat4
+#                    (sizes/alignments: 4/4, 4/4, 4/4, 8/8, 12/16, 16/16, 64/16; an array's element
+#                    stride is its element size rounded up to 16, and the array's alignment is 16)
+#   <FieldName>      the C++ member of `FGPUDrivenEnvironmentBlock`, and -- unless `as` overrides
+#                    it -- the GLSL member name prefixed by `glslprefix`
+#   [<Count>]        array length; the LENGTH LIVES HERE, never in the C++ or the GLSL by hand
+#   as <Name>        explicit GLSL member name (the one place this block needs it: `Misc` has
+#                    shipped as `uEnvMisc` since it was introduced, and GLSL member names are part
+#                    of the shader source the 3A body is written against)
+#   cppprefix        the C++ constant prefix: K<CppPrefix>Offset_* / K<CppPrefix>Span_* /
+#                    K<CppPrefix>Block{Bytes,Glsl}
+#   glslprefix       what every field's GLSL member name starts with (`u`, the house convention)
+#
+# The block declaration the generator emits (the block and instance names are frozen shader
+# identifiers -- the 3A fragment body is written against `uEnv`):
+#
+#   layout(std140, set = 0, binding = GD_UBO_BINDING) uniform EnvironmentBlock { ... } uEnv;
+#
+# `GD_UBO_BINDING` stays a MACRO: `BuildFragmentShaderSource` emits the number from the same
+# `GPUDrivenEnvironmentBinding()` the descriptor-set layout and the bind call read, so there is no
+# hard-coded binding anywhere and the three spellings cannot drift.
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. add the member with the SAME name to `FGPUDrivenEnvironmentBlock` in GPUDrivenInternal.h
+#      (and, if it is an array, add its `KEnvSpan_<Field>` assert next to the other per-field ones);
+#   3. rebuild -- the generated header, the `GLSL` block and the `static_assert`s all move together.
+# A field that is inserted in the middle FAILS THE BUILD in every translation unit that includes
+# `GPUDrivenInternal.h` (the `offsetof` assert for it and for every field after it), which is the
+# point: the alternative is a silently shifted block and a corrupted frame.
+# =============================================================================================
+block EnvironmentBlock as uEnv cppprefix Env glslprefix u;
+
+# The six FROZEN rows: the block shipped with these and 96 B of them are the pre-W3-R3 ABI.
+vec4 SunColorIntensity;   # rgb = linear sun colour, w = intensity multiplier
+vec4 SkyColorIntensity;   # rgb = linear sky radiance, w = intensity multiplier
+vec4 GroundBounce;        # rgb = linear ground-bounce radiance, w = the SHADER DEBUG VIEW ordinal (`EGPUDrivenDebugViewType`, 0 == the PBR frame)
+vec4 FogColorDensity;     # rgb = fog inscattering colour, w = density (1/m; 0 disables the fog)
+vec4 FogParams;           # x = height falloff (1/m), y = start distance (m), z = base height (m), w = reserved
+vec4 Misc as uEnvMisc;    # x = local lights armed, y = live light count, z = grid near (m), w = grid far (m)
+
+# W3-R3 auxiliaries, APPENDED after the six frozen rows.
+vec4 ProbeMisc;           # x = published probe count, y = probe Fresnel floor, zw reserved
+vec4 Probes[192];         # 48 probes x 4 vec4 rows: position+1/radius, up+brightness, horizon+type, down+box distance
+vec4 SdfParams;           # x = DFAO armed, y = sampleable cascade count, z = max occlusion distance (m), w = strength
+vec4 SdfTuning;           # x = cones, y = steps per cone, z = frame-stable dither seed, w = sky-visibility floor
+vec4 SdfCascades[12];     # 4 cascades x 3 vec4 rows: centre+voxel size, wrap anchor+radius, decode+res+valid

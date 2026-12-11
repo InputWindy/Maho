@@ -1,0 +1,11 @@
+# RHIDemoWave2ParityOut.block -- the W2-2 parity kernel's WRITE-ONLY result rows (binding 13).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoWave2ParityOut.block)`
+# emits KWave2ParityOutBlockBytes (0) + KWave2ParityOutBlockGlsl; the marker sits in
+# `Private/Shaders/KWave2ParityBody.glsl`.
+#
+# Four rows: `[0] = (legacy radiance, legacy weight)`, `[1] = (legacy cards, object weight, object
+# cards, 1)`, `[2] = (object radiance, 0)`, `[3] = the diagnostics row`.
+block Wave2ParityOut buffer writeonly set 0 binding 13 cppprefix Wave2ParityOut;
+
+vec4 uOut[]; # the parity + diagnostics rows the CPU side compares texel for texel

@@ -1,0 +1,20 @@
+# =============================================================================================
+# ClusterBatchPush.block -- `GPUDriven.ClusterBatch` PUSH: one invocation per visible cluster,
+# appended from ONE of two ends (16 B, `FGPUDrivenClusterBatchPush`).
+#
+#   KClusterBatchPushBlockBytes   16
+#   KClusterBatchPushOffset_ClusterCount / Capacity / EdgeThreshold / Reserved -- 0 / 4 / 8 / 12
+#
+# FOUR SCALARS ON BOTH SIDES -- no vector, so every C++ field is pinned against its own generated
+#   offset. `float EdgeThreshold` sits between two `uint`s at byte 8 (std430 aligns a scalar to 4 B,
+#   so no padding is inserted, which is the whole reason this layout works on both sides).
+#
+# NOT THE SAME RANGE AS `ClusterBatchArgsPush`: the trim kernel (`local_size_x = 1`) pushes only the
+#   capacity, and it is a different pipeline layout. Two mechanisms, two pushes, two blocks.
+# =============================================================================================
+block ClusterBatchPush as uPush pushconstant cppprefix ClusterBatchPush;
+
+uint  ClusterCount  as uClusterCount;   # how many batches the push stage must consume
+uint  Capacity      as uCapacity;       # the header's slot capacity (0 = nothing to batch)
+float EdgeThreshold as uEdgeThreshold;  # the screen-space edge length under which a cluster merges
+uint  Reserved      as uReserved;       # 0; keeps the range 16 B (one `uvec4`)

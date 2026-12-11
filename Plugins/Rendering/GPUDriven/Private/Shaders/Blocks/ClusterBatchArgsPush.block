@@ -1,0 +1,17 @@
+# =============================================================================================
+# ClusterBatchArgsPush.block -- `GPUDriven.ClusterBatch` TRIM: the 1-thread collision trim that runs
+# `CalculateSafeRasterizerArgs` on the published header (16 B, `FGPUDrivenClusterBatchArgsPush`).
+#
+#   KClusterBatchArgsPushBlockBytes   16
+#   KClusterBatchArgsPushOffset_Capacity / Reserved0 / Reserved1 / Reserved2 -- 0 / 4 / 8 / 12
+#
+# FOUR SCALARS ON BOTH SIDES, so every C++ field is pinned against its own generated offset. The
+#   three reserved words are part of the range on purpose: the trim kernel is dispatched by the same
+#   recorder as the push stage, and a 16 B range is one `uvec4` on both sides.
+# =============================================================================================
+block ClusterBatchArgsPush as uPush pushconstant cppprefix ClusterBatchArgsPush;
+
+uint Capacity  as uCapacity;   # the per-bucket slot capacity the header is trimmed against
+uint Reserved0 as uReserved0;  # 0
+uint Reserved1 as uReserved1;  # 0
+uint Reserved2 as uReserved2;  # 0

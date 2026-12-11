@@ -1,0 +1,16 @@
+# =============================================================================================
+# SkinnedPoolNorm.block -- the pool's OCTAHEDRAL NORMAL stream, written by
+# `GPUDriven.PackSkinnedPool` at Set 0 storage slot 2 (`binding = 12 + 2`).
+#
+#   KPackSkinnedNormBinding         14
+#   KPackSkinnedNormBlockBytes       0   -- the offset of the runtime array
+#   KPackSkinnedNormStride_uPoolNorm 4   -- `uint`: x in the low 16 bits, y in the high 16 bits
+#
+# One `uint` and not a `vec3`: the normal is SNORM16-octahedral, i.e. `EncodeOctahedralNormal`'s
+#   packing, which is the SAME word `FGPUDrivenVisVertex::Normal` carries. A `vec3` here would be a
+#   second (float) encoding of a normal this pool stores twice in two different forms.
+# =============================================================================================
+block SkinnedPoolNorm buffer writeonly binding 14 cppprefix PackSkinnedNorm;
+
+# Written by POOL INDEX, like the position stream.
+uint uPoolNorm[];

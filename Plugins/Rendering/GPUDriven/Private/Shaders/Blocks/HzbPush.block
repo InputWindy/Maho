@@ -1,0 +1,22 @@
+# =============================================================================================
+# HzbPush.block -- THE single source of truth for the HZB downsample kernel's PUSH CONSTANT range
+# (`Push { uvec4 uParams; } pc;` on the GPU, `KHzbPushBlockBytes` as the `VkPushConstantRange::size`).
+#
+#   KHzbPushBlockBytes   16 -- for a `pushconstant` block this number IS the range size
+#   KHzbPushOffset_Params  0 / Span 16
+#   KHzbPushBlockGlsl     `layout(push_constant, std430) uniform Push { layout(offset = 0) uvec4
+#                          uParams; } pc;`
+#
+# WHY: the declaration used to be hand-written here, and the 16 B size was hand-written a second time
+#   as `Desc.PushConstantBytes = 16u` plus a third time as the `16u` argument of the two
+#   `PushComputeConstants` calls. Three spellings of one 16 B range: growing the push would have left
+#   the pipeline layout at 16 and truncated the field silently. Now the kernel keeps a marker, the
+#   C++ reads `KHzbPushBlockBytes` in all three places (and `static_assert`s the pushed `uint32_t[4]`
+#   against it), so a field added here cannot be half-applied.
+#
+# `x` = dst width, `y` = dst height, `z` = src width, `w` = src height. Pushed as raw `uint32_t`s
+#   (`const std::uint32_t Params[4]`), which is why the member is `uvec4` and not `vec4`.
+# =============================================================================================
+block Push as pc pushconstant cppprefix HzbPush;
+
+uvec4 Params as uParams;   # x = dst width, y = dst height, z = src width, w = src height

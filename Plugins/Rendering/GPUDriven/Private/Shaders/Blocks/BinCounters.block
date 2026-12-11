@@ -1,0 +1,20 @@
+# =============================================================================================
+# BinCounters.block -- the four-pass shading binning's counter buffer (`set 0, binding 16`).
+#
+#   KBinCountersBinding      16 -- the slot the shader declares (the fifth storage slot of the pass)
+#   KBinCountersBlockBytes    0 -- one runtime-sized `uint` array, so there is no fixed header
+#   KBinCountersOffset_uCounters 0 / Span 0
+#
+# The counter slots are `EGPUDrivenShadeBinCounterType`'s ordinals (allocator / active bins /
+# validate failures / scattered / total pixels), defined in the kernel body -- the block owns only the
+# words' ADDRESS, never their meaning.
+#
+# WHY A `.block` FOR A TWO-LINE DECLARATION: the slot is what matters. It has to be the same 16 the
+# pass's `StorageBufferBindingCount` reaches with `BindStorageBuffer(4, ...)`, and a hand-written
+# `binding = 16` in the kernel plus a count of 5 in the module is exactly the pair that can drift.
+#
+# NOT `writeonly`: the COUNT pass also READS the allocator word back after the prefix sum.
+# =============================================================================================
+block BinCounters buffer binding 16 cppprefix BinCounters;
+
+uint uCounters[];

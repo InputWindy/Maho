@@ -1,0 +1,11 @@
+# RHIDemoMaterialProbe.block -- the `S2` material probe's WRITE-ONLY sample table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoMaterialProbe.block)` emits KMahoMaterialProbeBlockBytes (0) +
+# KMahoMaterialProbeBlockGlsl; the marker sits in `Private/Shaders/KMaterialProbeGlsl.glsl`.
+#
+# One `vec4` per pixel of the LINEAR HDR colour target, in row-major order: the probe doubles as the
+# readback the `S2` slice grades.
+block MahoMaterialProbe as uProbe buffer writeonly set 0 binding 12 cppprefix MahoMaterialProbe;
+
+vec4 Samples[]; # one linear HDR texel per pixel, row-major

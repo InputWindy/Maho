@@ -1,0 +1,26 @@
+# =============================================================================================
+# FoliageInteractionPush.block -- THE single source of truth for the `Foliage.Interaction` PUSH CONSTANT.
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageInteractionPush.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageInteractionPush.generated.h
+#     KFoliageInteractionPushOffset_<Field> / Span_<Field>   per-row std430 byte offset / span
+#     KFoliageInteractionPushBlockBytes   the PUSH CONSTANT range size (64 B)
+#     KFoliageInteractionPushBlockGlsl    the GLSL declaration, every member `layout(offset = N)`
+#
+# from ONE std430 pass. The whole pass is a pure function of these four rows plus the previous field
+# contents, which is why a demo can re-run twenty decay frames without touching a uniform buffer.
+#
+# THE MIRROR IS FLAT, THE GLSL IS FOUR ROWS: `FFoliageInteractionPush` declares the sixteen scalars the
+# module fills, the kernel reads `uState` / `uStep` / `uGrid` / `uMisc`. Both are 64 B and every scalar
+# sits at the same byte -- pinned by `offsetof(F, <row first scalar>) ==
+# KFoliageInteractionPushOffset_<Row>` plus `+4 / +8 / +12` for the rest of the row, so the flat C++
+# record and the vector GLSL record are provably the same layout.
+# =============================================================================================
+block FoliageInteractionPush as uInteract cppprefix FoliageInteractionPush pushconstant;
+
+ivec4 State as uState;   # x = resolution, y = interactor count, z = reset args, w unused
+vec4  Step as uStep;     # x = dt, y = recovery speed, z = field edge, w = magnitude clamp
+vec4  Grid as uGrid;     # x / y = centre, z / w = the whole-texel scroll
+vec4  Misc as uMisc;     # x = strength multiplier

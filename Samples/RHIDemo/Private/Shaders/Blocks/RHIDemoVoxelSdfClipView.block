@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoVoxelSdfClipView.block -- the W0-2 clipmap probe's uniform block (1056 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoVoxelSdfClipView.block)` emits KVoxelSdfClipBlockBytes (1056) + offsets
+# + KVoxelSdfClipBlockGlsl; the marker sits in
+# `Private/Shaders/KVoxelSdfClipmapProbeBody.glsl`.
+#
+# std140: anchor (16) + params (16) + 64 sample rows (1024) = 1056 B, which is the `(8 + 64) * 16` the
+# harness allocates for this buffer -- there it is a hand count, here it is the layout itself.
+# =============================================================================================
+block VoxelSdfClipView as uClip uniform set 0 binding 0 cppprefix VoxelSdfClip;
+
+vec4 uAnchor;      # xyz = the wrap anchor (FullBakeOriginVoxels * VoxelSize), w = the voxel size
+vec4 uParams;      # x = resolution, y = MaxDistance, z = sample count, w = unused
+vec4 uSamples[64]; # xyz = the world position of each probe

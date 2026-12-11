@@ -1,0 +1,38 @@
+# =============================================================================================
+# ThinNormal.block -- THE single source of truth for the thin G-buffer pass's camera block
+# (`ThinNormalBlock` / `uThin`, 80 B, set 0 binding 0).
+#
+# `maho_generate_ubo_layout(TARGET MeshFeature BLOCKS
+#                           Private/Shaders/Blocks/ThinNormal.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Projects/DefaultGame/Plugins/MeshFeature/GeneratedUboLayout/ThinNormal.generated.h
+#     KThinNormalSet / KThinNormalBinding    the descriptor set / binding the emitted GLSL declares
+#     KThinNormalOffset_<Field>              per-field std140 byte offset          (C++ side)
+#     KThinNormalSpan_<Field>                per-field byte span                   (C++ side)
+#     KThinNormalBlockBytes                  the whole block (80 B)
+#     KThinNormalBlockGlsl                   the GLSL declaration, every member `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std140 pass, so `FThinNormalUniforms` in `MeshFeatureModule.cpp`
+# (which pins every offset with `offsetof`) and the GLSL the thin-normal fragment stage splices are
+# the same arithmetic. The block used to be declared twice by hand -- once inside
+# `KMeshFeatureThinNormalFragmentShader.glsl`, once as the C++ record -- with a hand-written `80u`
+# `static_assert` that could only see the C++ half.
+#
+# WHO READS IT: `MeshFeature.ThinNormalRoughness` (one full-screen pass). It reconstructs the WORLD
+# normal of the surface the primary view's depth buffer holds and writes
+# `vec4(normal, KThinNormalRoughness)` into `RenderKit`'s `"Scene3DNormalRoughness"`, which is the
+# exact shape `SurfaceCache::RecordHybridReflections` decodes. The camera BASIS lives in the block (not
+# in a `mat4` inverse-view) because the pass needs `tan(fovY / 2)`, the aspect and the near / far
+# planes as scalars: a depth-reconstructed ray is built from them, not from a matrix.
+#
+# THE FIVE ROWS ARE FROZEN AT 80 B. Growing the block is a deliberate ABI change (the upload and every
+# per-field assert move together), never a side effect of adding a field.
+# =============================================================================================
+block ThinNormalBlock as uThin uniform binding 0 cppprefix ThinNormal;
+
+vec4 CameraPosition; # xyz = the eye in world space, w = tan(fovY / 2)
+vec4 CameraForward;  # xyz = forward axis (unit), w = viewport aspect ratio
+vec4 CameraRight;    # xyz = right axis (unit), w = the near plane
+vec4 CameraUp;       # xyz = up axis (unit), w = the far plane
+vec4 Viewport;       # xy = extent in pixels, z = the roughness to write, w = the sky roughness

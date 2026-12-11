@@ -1,0 +1,24 @@
+# =============================================================================================
+# TileBins.block -- THE single source of truth for the classifier's COMPACT `(tile, bin)` list
+# (`set 0, binding 15`: `TileBins { uvec2 uTileBins[]; }`).
+#
+#   KTileBinsBinding            15
+#   KTileBinsSet                 0
+#   KTileBinsBlockBytes          0 -- one runtime-sized array IS the whole block
+#   KTileBinsOffset_Bins         0 / Span 0
+#   KTileBinsBlockGlsl          `layout(std430, set = 0, binding = 15) buffer TileBins
+#                                 { layout(offset = 0) uvec2 uTileBins[]; };`
+#
+# ONE `uvec2` PER (tile, distinct bin) PAIR: `x` = the tile's linear index, `y` = the bin index.
+#   That is 8 B per entry -- a `uvec4` would double the bandwidth of the list the per-bin resolve
+#   walks, and a `uint` pair struct would be the same 8 B with a type nothing else shares. A plain
+#   `uvec2` array therefore IS the record, and std430 strides it 8 B (uvec2 alignment is 8,
+#   identical in std430 and std140 for an array of 8 B elements).
+#
+# The list is appended with `atomicAdd` on a counter in the LAST `MaterialBins` record, so the
+#   number of entries is a device-side fact and the array stays runtime-sized.
+# =============================================================================================
+block TileBins buffer binding 15 cppprefix TileBins;
+
+# x = the tile's linear index, y = the bin index (8 B per entry, std430 stride 8).
+uvec2 Bins[] as uTileBins;

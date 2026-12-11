@@ -1,0 +1,43 @@
+# =============================================================================================
+# WaterQuadTreeNodeTable.block -- THE single source of truth for the adaptive-cut node table.
+#
+# `maho_generate_ubo_layout(TARGET Water BLOCKS Private/Shaders/Blocks/WaterQuadTreeNodeTable.block)`
+# turns this file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Water/GeneratedUboLayout/WaterQuadTreeNodeTable.generated.h
+#     KWaterNodeTableBlockBytes       the FIXED header of the block (0: the runtime-sized array is first)
+#     KWaterNodeTableOffset_Nodes (0) / KWaterNodeTableSpan_Nodes (0 -- unbounded)
+#     KWaterNodeTableStructBytes_Nodes (64) / KWaterNodeTableStride_Nodes (64)
+#     KWaterNodeTableOffset_Nodes_<Member> / Span_Nodes_<Member>   the record's absolute member offsets
+#     KWaterNodeTableBinding / KWaterNodeTableSet   the `binding = 12` / `set = 0` the GLSL declares
+#     KWaterNodeTableBlockGlsl        the GLSL declaration (record first), every member `layout(offset = N)`
+#
+# from ONE std430 pass. `binding 12` is the FIRST Set 0 storage-buffer slot (`KStorageBufferBindingBase`),
+# and it is a LITERAL here because this table belongs to exactly ONE pass (`Water.QuadTree`), so no macro
+# indirection is needed.
+#
+# WHY THE RECORD IS FOUR-BYTE-CRACKED AFTER THE TWO `vec4`: std430 does NOT give a `vec3` 12 B -- a `vec3`
+# is aligned to 16 in BOTH layouts and an array strides 16 -- so a `{vec4, vec4, vec3, ...}` record would
+# be 48 B+ of padding. `CenterXZ` is a `vec2`, then four `uint` and two `float` fill 32..64 with no hole,
+# which is exactly `FWaterQuadTreeNode` in `IWater.h` (pinned there against these generated offsets).
+#
+# The array is RUNTIME-SIZED (`[]`), legal only as the LAST member of a `buffer` block: the bound comes
+# from the bound buffer's byte size (`Nodes * KWaterQuadTreeNodeBytes`), never from this declaration, so
+# `BlockBytes` is where the array BEGINS (0).
+# =============================================================================================
+block WaterQuadTreeNodeTable as uNodeTable buffer readonly set 0 binding 12 cppprefix WaterNodeTable;
+
+struct WaterQuadTreeNodeGlsl
+{
+    vec4  Rect;            # x = MinX, y = MinZ, z = MaxX, w = MaxZ (world metres)
+    vec4  Morph;           # x = morph start (m), y = morph end (m), z = skirt height (m), w = edge (m)
+    vec2  CenterXZ;        # world XZ of the node centre
+    uint  LodLevel;        # quadtree level (0 == the root)
+    uint  PatchGrid;       # quads per edge of this node's grid
+    uint  NodeIndex;       # index inside the emitted cut (== gl_InstanceIndex)
+    uint  Flags;           # bit 0 == "deepest level" (a leaf with no children)
+    float MaxWaveHeight;   # highest world Y the node's surface can reach (the culling AABB's top)
+    float BoundingRadius;  # radius of the node's bounding sphere (metres)
+};
+
+WaterQuadTreeNodeGlsl Nodes[] as uNodes;  # one record per emitted quadtree node (64 B each)

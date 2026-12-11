@@ -1,0 +1,50 @@
+# =============================================================================================
+# UIPushConstant.block -- THE single source of truth for the UI push-constant range
+# (`UIPushConstantBlock` / `uPC`: `vec2 Scale` + `vec2 Translate` + `float PxRange`).
+#
+# `maho_generate_ubo_layout(TARGET UIFeature BLOCKS
+#                           Private/Shaders/Blocks/UIPushConstant.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Projects/DefaultGame/Plugins/UIFeature/GeneratedUboLayout/UIPushConstant.generated.h
+#     KUIPushConstantOffset_<Field>   per-field std430 byte offset          (C++ side)
+#     KUIPushConstantSpan_<Field>     per-field byte span                   (C++ side)
+#     KUIPushConstantBlockBytes       the block's declared size (24: 20 B of members + std430 padding)
+#     KUIPushConstantBlockGlsl        the GLSL declaration, every member `layout(offset = N)`
+#
+# WHY ONE FILE FOR THREE STAGES. `KVertexShader.glsl`, `KFragmentShader.glsl` (the classic coverage
+# stage) and `KMsdfFragmentShader.glsl` declare the SAME GLSL block name and instance at the SAME
+# offsets -- one pushed range serves all three -- so the member list is written ONCE, here, and each
+# stage carries `//@MAHO_UBO_BLOCK@` at the position its hand-written
+# `layout(push_constant) uniform UIPushConstantBlock { ... } uPC;` used to occupy.
+#   * the VERTEX stage reads `Scale` / `Translate` (pixels -> clip space);
+#   * the coverage stage reads the same two rows and never touches `PxRange`;
+#   * the MSDF stage reads all three (`PxRange` turns the distance field into a pixel distance).
+# Vulkan requires a stage's push-constant declaration to fit INSIDE the pipeline layout's
+# `VkPushConstantRange` (not to equal it), so a stage that reads a subset is legal -- what is NOT
+# legal is two stages of one pipeline disagreeing about a member's offset, which is exactly what a
+# single generated declaration makes impossible. `UIRenderer.cpp` splices this ONE text into all
+# three stages and asserts (`static_assert(CountBlockMarkers(...) == 1u)`) that each `.glsl` still
+# carries exactly one marker, so no stage can silently drift back to a hand-written declaration.
+#
+# THE 20 B RANGE IS FROZEN: `FUIPushConstants` (`Private/UIRenderer.cpp`) is the CPU side, and
+# `sizeof(FUIPushConstants)` IS `Desc.PushConstantBytes` and the number of bytes
+# `Commands.PushConstants(...)` uploads. The 24 B above is std430 TRAILING ALIGNMENT PADDING that no
+# member occupies (the block's largest alignment is 8, from the two `vec2`s): declaring 24 as the
+# range would widen it without pushing a byte the shader reads, so the range is spelled as "the end
+# of the last member" and proven with a `static_assert` against this file's numbers.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> as <InstanceName> pushconstant cppprefix <CppPrefix>;
+#   <glslType> <FieldName>;
+#
+# A `pushconstant` block takes NO `set` and NO `binding` (push constants are not descriptor-backed)
+# and its layout is std430 (Vulkan's own pairing). There is no `glslprefix`: the members are spelled
+# exactly as the stage bodies read them (`uPC.Scale`, `uPC.Translate`, `uPC.PxRange`).
+# =============================================================================================
+block UIPushConstantBlock as uPC pushconstant cppprefix UIPushConstant;
+
+vec2 Scale;     # pixels -> the packet's scale (the ImGui display scale folded in)
+vec2 Translate; # pixels -> the packet's translation, in clip-space units after `Scale`
+float PxRange;  # the MSDF screen-pixel range (>= 0; the vertex and coverage stages never read it)

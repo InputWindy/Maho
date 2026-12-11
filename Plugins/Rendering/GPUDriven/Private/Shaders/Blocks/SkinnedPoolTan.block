@@ -1,0 +1,17 @@
+# =============================================================================================
+# SkinnedPoolTan.block -- the pool's TANGENT stream, written by `GPUDriven.PackSkinnedPool` at
+# Set 0 storage slot 3 (`binding = 12 + 3`). OPTIONAL: written only when the pool carries it
+# (`Flags` bit 0), because a pool without a tangent stream keeps its dummy descriptor safely bound.
+#
+#   KPackSkinnedTanBinding         15
+#   KPackSkinnedTanBlockBytes       0    -- the offset of the runtime array
+#   KPackSkinnedTanStride_uPoolTan 16    -- `vec4`: xyz = unit tangent, w = handedness
+#
+# `vec4` (writeonly) and not `uvec4`: the skinned tangent is written VERBATIM -- it is already unit
+#   and already carries its handedness in `w`, exactly the layout `UploadPoolWindow` uploads. A
+#   `.block` that re-encoded it (SNORM16 like the normal) would be a second basis authority.
+# =============================================================================================
+block SkinnedPoolTan buffer writeonly binding 15 cppprefix PackSkinnedTan;
+
+# Written by POOL INDEX, like the position stream.
+vec4 uPoolTan[];

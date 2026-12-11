@@ -1,0 +1,34 @@
+# =============================================================================================
+# MaterialBins.block -- THE single source of truth for the tile classifier's per-BIN records
+# (`set 0, binding 14`: `MaterialBins { MaterialBin uBins[]; }`).
+#
+#   KMaterialBinsBinding            14
+#   KMaterialBinsSet                 0
+#   KMaterialBinsBlockBytes          0 -- one runtime-sized record array IS the whole block
+#   KMaterialBinsStructBytes_Bins   16 -- the record, tightly packed by std430
+#   KMaterialBinsStride_Bins        16 -- the std430 element stride (== the record: no vec4 floor)
+#   KMaterialBinsOffset_Bins_PixelCount / RouteMask / Reserved0 / Reserved1 -- 0 / 4 / 8 / 12
+#
+# THE RECORD IS `external`: `struct MaterialBin` stays in `KMaterialClassifyShader.glsl` because
+#   the kernel takes `atomicAdd` / `atomicOr` on its members, and an atomic target must be a plain
+#   structure member -- which is also why the shader spells the record as FOUR `uint`s instead of
+#   one `uvec4` (a vector component is not a portable atomic lvalue). The `.block` therefore owns
+#   the LAYOUT only; the definition above the field is the host shader's, and the member NAMES here
+#   must stay word-for-word identical to it.
+#
+# 16 B per bin, `KGPUDrivenMaterialBinTotal` bins: the last record is the frame's counter triple
+#   (`x` = active bins, `y` = tile-bin entries, `z` = classified pixels), which is why this pass
+#   needs no fifth storage buffer.
+# =============================================================================================
+block MaterialBins buffer binding 14 cppprefix MaterialBins;
+
+# The 16 B bin record, declared by the HOST shader (`struct MaterialBin`): four `uint`s, no padding.
+struct MaterialBin external
+{
+    uint uPixelCount; # how many pixels this bin covers this frame (0 = skip the dispatch)
+    uint uRouteMask;  # OR of the `EGPUDrivenVertexFactoryRoute` bits seen in this bin
+    uint uReserved0;
+    uint uReserved1;
+};
+
+MaterialBin Bins[] as uBins;

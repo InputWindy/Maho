@@ -1,0 +1,31 @@
+# =============================================================================================
+# VsmSmrtParams.block -- THE single source of truth for the SMRT evaluation kernel's uniform block
+# (`set 0, binding 0`: `uniform VsmSmrtParams { ... } U;`, 288 B).
+#
+#   KVsmSmrtParamsBlockBytes      288
+#   KVsmSmrtParamsBinding / Set   0 / 0
+#   KVsmSmrtParamsOffset_<Field>  0 / 64 / 128 / 144 / 160 / 176 / 192 / 208 / 224 / 240 / 256 / 272
+#
+# THE WHOLE `VsmProjection` RECORD IS CARRIED AS FLAT ROWS (the three matrices, then `LightParams`),
+#   not as a `VsmProjection` member: the kernel BUILDS one record from these rows
+#   (`Projection.WorldToShadowUV = U.VsmWorldToShadowUV; ...`) because only three of the record's
+#   five rows are per-dispatch here -- `Meta` and `Params` are recomposed from the meta / projection
+#   rows so the clipmap / local branches read a record shaped exactly like the table's.
+#
+# There is NO receiver-normal row on purpose: the normal is a per-pixel G-buffer input (`binding 6`),
+#   and a uniform normal would lift every cone off the same wrong plane.
+#
+# The C++ mirror is `FVsmSmrtUniforms` (`VirtualShadowMapModule.cpp`, 288 B), which pins every row's
+#   `offsetof` against these generated numbers.
+# =============================================================================================
+block VsmSmrtParams as U cppprefix VsmSmrtParams glslprefix Vsm binding 0;
+
+mat4  InvViewProj;        # clip -> world
+mat4  WorldToShadowUV;    # world -> shadow uv + Reverse-Z depth
+mat4  ShadowViewToClip;   # the projection the footprint arithmetic uses
+vec4  ScreenParams;       # x, y = extent, z, w unused
+vec4  RayParams;          # x = max ray length, y = footprint texels, z = footprint world, w = bias
+vec4  ProjectionParams;   # x = resLodBias, y = globalLodBias, z = clipmap level, w = unfold
+vec4  LightParams;        # xyz = light position / clipmap origin, w = radius / near radius
+vec4  LightDirection;     # xyz = the DIRECTIONAL light's unit direction toward the light, w = SourceRadius (m)
+uvec4 SmrtMeta;           # x = pageTableBase, y = ray count, z = num steps, w = projection flags

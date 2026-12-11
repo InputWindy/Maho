@@ -1,0 +1,20 @@
+{
+  "name": "maho-perf-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency deterministic performance-hotspot analyser for the Maho engine: DAG critical path, CPU/GPU Top-K tables, IDiag anomalies, bottleneck attribution, baseline diff gates and an Agent-ready report.",
+  "type": "module",
+  "main": "cli.mjs",
+  "bin": {
+    "maho-perf-agent": "cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "test:glob": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

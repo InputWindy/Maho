@@ -1,0 +1,35 @@
+# =============================================================================================
+# Shadow.block -- THE single source of truth for the CSM CASCADE uniform block (336 B).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/Shadow.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/Shadow.generated.h
+#     KShadowOffset_<Field> / KShadowSpan_<Field> / KShadowBlockBytes / KShadowBlockGlsl
+#
+# from ONE std140 pass, so `FGPUDrivenShadowBlock`'s `offsetof` asserts and the `layout(offset = N)`
+# inside the emitted GLSL are the same arithmetic.
+#
+# WHO READS IT: the two stages that sample the cascade atlas, from the SAME `ViewShadowBlock` upload
+#   (a `CpuToGpu` ring slot, one per view per frame):
+#     * `KFragmentShaderBodyPart1.glsl` (the opaque `GD_CSM_SHADOW` variant), and
+#     * `KDecalFragmentShader.glsl` (the `GD_DECAL_CSM_SHADOW` variant).
+#   Both used to carry their own hand-written copy of these three members, spelled `uShadow...` in
+#   one and identically in the other -- two copies of a 336 B ABI. They are now two SPLICES of this
+#   one generated text, each at the lexical position its declaration always occupied, because the
+#   position a block is declared at is load-bearing (see `GPUDrivenModule.cpp`'s note on the
+#   environment block: moving a declaration changed the picture with byte-identical offsets).
+#
+# BINDING: both stages declare it at `set 0, binding 0` (the cascade block OWNS slot 0 whenever it
+#   exists -- that is why the environment block follows it at 1). The generator emits the binding as
+#   the macro `GD_UBO_BINDING`, and each assembler re-emits that macro with the slot of the block at
+#   the position it splices, so no stage hard-codes a number.
+#
+# `glslprefix uShadow` + the C++ member names reproduce the shipped GLSL spelling exactly
+#   (`uShadowViewProj` / `uShadowSplits` / `uShadowParams`).
+# =============================================================================================
+block ShadowBlock as uShadow cppprefix Shadow glslprefix uShadow;
+
+mat4 ViewProj[4] as uShadowViewProj;  # the four cascade world -> clip matrices (the 2x2 atlas tile is implicit in the shader)
+vec4 Splits[4] as uShadowSplits;      # x = the cascade's far view distance (metres)
+vec4 Params as uShadowParams;         # x = cascade count, y = atlas resolution (px), z = strength, w = ambient lift

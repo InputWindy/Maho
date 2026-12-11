@@ -1,0 +1,32 @@
+# =============================================================================================
+# StreamingFinalizeInput.block -- THE single source of truth for the EMIT kernel's input SSBO
+# (`StreamingFinalizeInput`; the resident `StreamingCore.FeedbackRequests` buffer, read-only at Set 0
+# storage slot 0).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingFinalizeInput.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingFinalizeInput.generated.h
+#     KStreamingFinalizeInputBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingFinalizeInputBinding       the descriptor binding the generated GLSL declares (12)
+#     KStreamingFinalizeInputSet           the descriptor set (0)
+#     KStreamingFinalizeInputOffset_<F> / KStreamingFinalizeInputSpan_<F>
+#     KStreamingFinalizeInputBlockGlsl     the GLSL declaration
+#
+# WHY: the third declaration of the request array (with `StreamingProduceOutput` and
+# `StreamingHashInput`), all three at `binding = 12`. The emit pass copies word-for-word out of it
+# (`SrcBase = Source * 4u`), so the 4-word stride and the binding are the only two things that must
+# match the producer -- and both now come from one place per side: the stride from
+# `FStreamingRequestGpu`, the binding from this `.block`.
+#
+# `Private/StreamingCoreShaderBlocks.h` pins all three declarations to the SAME generated binding and
+# pins that binding against `KStorageBufferBindingBase + 0`, which is the index `BindStorageBuffer(0u,
+# ...)` binds.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingFinalizeInput buffer binding 12 readonly cppprefix StreamingFinalizeInput;
+
+uint uRequests[];  # 4 words per request record (the FStreamingRequestGpu stride)

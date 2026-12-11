@@ -1,0 +1,33 @@
+# =============================================================================================
+# SkinnedPoolSrc.block -- the `GPUDriven.PackSkinnedPool` kernel's INPUT: the engine skinner's
+# 64 B `FGpuSkinnedVertex` cache (`Animation::FGpuSkinnedVertex`, `GpuSkinningTypes.h`), at Set 0
+# storage slot 0 (`binding = 12 + 0`).
+#
+#   KPackSkinnedSrcBinding            12
+#   KPackSkinnedSrcSet                 0
+#   KPackSkinnedSrcBlockBytes          0    -- the offset of the runtime array
+#   KPackSkinnedSrcStructBytes_uSkinned 64 -- one skinned vertex
+#   KPackSkinnedSrcStride_uSkinned     64   -- the std430 stride the producer writes
+#   KPackSkinnedSrcBlockGlsl          the declaration
+#
+# WHY THE RECORD IS `external`: the PRODUCER owns it. `Render/GpuSkinning.h`'s kernel writes this
+#   exact 64 B layout (four `vec4`), and `Animation::FGpuSkinnedVertex` is its C++ mirror, so a
+#   second definition here would be a third authority on the stride. The `.block` owns the LAYOUT
+#   (which is what the stride is), and `GPUDrivenInternal.h` pins the C++ record against the
+#   generated `StructBytes` / `Stride` -- a producer that grew a field fails the BUILD instead of
+#   reading a character's normal out of its tangent.
+# =============================================================================================
+block SkinnedPoolSrc buffer readonly binding 12 cppprefix PackSkinnedSrc;
+
+# The 64 B skinned-vertex record, declared for its LAYOUT only (`external`: the kernel defines it).
+struct GpuSkinnedVertex external
+{
+    vec4 CurrPosition;  # this frame's skinned position
+    vec4 PrevPosition;  # the previous frame's skinned position (motion vectors / TAA)
+    vec4 CurrNormal;    # this frame's skinned normal
+    vec4 CurrTangent;   # xyz = skinned tangent, w = handedness
+};
+
+# One entry per vertex of ONE character (the kernel reads `uSkinned[LocalIndex]`, i.e. index 0 is the
+# character's first vertex -- it is NOT offset by the pool window).
+GpuSkinnedVertex uSkinned[];

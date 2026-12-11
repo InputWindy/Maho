@@ -1,0 +1,17 @@
+# =============================================================================================
+# DepthToColorPush.block -- the depth -> RGBA8 bridge kernel's PUSH CONSTANT range.
+#
+#   KDepthToColorPushBlockBytes   16 -- the `VkPushConstantRange::size`
+#   KDepthToColorPushOffset_Params 0 / Span 16
+#   KDepthToColorPushBlockGlsl    the declaration, `layout(offset = 0) uvec4 uParams`
+#
+# WHY IT IS NOT THE HZB BLOCK: the two kernels push the same SHAPE (one `uvec4`) but they are two
+#   different ranges of two different pipeline layouts, uploaded from two different call sites. Sharing
+#   one `.block` would couple them: a field appended for the HZB ladder would silently grow the
+#   depth-bridge range, whose upload site pushes a `uint32_t[4]`. Two ranges, two blocks, one shape.
+#
+# `x` = width, `y` = height, `z` / `w` unused (`0`). Pushed as raw `uint32_t`s, hence `uvec4`.
+# =============================================================================================
+block Push as pc pushconstant cppprefix DepthToColorPush;
+
+uvec4 Params as uParams;   # x = width, y = height, z / w = reserved (0)

@@ -1,0 +1,18 @@
+# =============================================================================================
+# ClusteredLightCounters.block -- the froxel grid's `GpuToCpu` counter mirror
+# (`set 0, binding 14`).
+#
+#   KClusteredLightCountersBinding      14
+#   KClusteredLightCountersBlockBytes    0 -- one runtime-sized `uint` array
+#   KClusteredLightCountersOffset_uCounters 0 / Span 0
+#
+# Word order is `[lights, non-empty froxels, assigned indices, overflow froxels, fullest froxel,
+# reserved]`, which `GPUDrivenInternal.h` pins with `KClusteredLightCounterWord*` against
+# `FClusteredLightGridStats`. The block owns the buffer; the word MEANINGS stay with the C++ mirror.
+#
+# The culling kernel `atomicAdd`s these, so they are not `writeonly` (nothing writes them blindly) and
+# not `readonly` (the atomics are read-modify-write).
+# =============================================================================================
+block ClusteredLightCounters buffer binding 14 cppprefix ClusteredLightCounters;
+
+uint uCounters[];

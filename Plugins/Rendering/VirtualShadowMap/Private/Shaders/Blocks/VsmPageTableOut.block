@@ -1,0 +1,20 @@
+# =============================================================================================
+# VsmPageTableOut.block -- THE single source of truth for the page table being REBUILT this frame
+# (`set 0, binding 14`, `buffer VsmPageTableOutBuffer { uint VsmPageTableOut[]; }`).
+#
+#   KVsmPageTableOutBinding      14
+#   KVsmPageTableOutBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPageTableOutOffset_PageTableOut 0 / Span 0
+#
+# THE `R32_UInt` PAGE-TABLE ABI: one word per page-table entry, `ShadowEncodePageTable`'s bits (valid
+#   + physical page + mip flag). The very same words are what the sampler decodes through
+#   `VsmPageTable.block` (`binding 19`) -- two declarations of two DIFFERENT buffers (this frame's
+#   rebuild target vs the published table the sampler reads), each with its own `.block`.
+#
+# The clear pass writes it, the cross-frame pass rewrites the retained entries, and the allocate pass
+#   publishes the newly mapped ones; all three are the same prelude, so all three splice this text.
+# =============================================================================================
+block VsmPageTableOutBuffer buffer binding 14 cppprefix VsmPageTableOut;
+
+# One `R32_UInt` page-table entry per virtual page (this frame's rebuild target).
+uint PageTableOut[] as VsmPageTableOut;

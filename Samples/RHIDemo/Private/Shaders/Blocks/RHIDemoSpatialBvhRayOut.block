@@ -1,0 +1,11 @@
+# RHIDemoSpatialBvhRayOut.block -- the W0-4 exact-ray probe's WRITE-ONLY result table (binding 15).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoSpatialBvhRayOut.block)` emits KSpatialBvhRayOutBlockBytes (0) +
+# KSpatialBvhRayOutBlockGlsl; the marker sits in `Private/Shaders/KSpatialBvhRayProbeBody.glsl`.
+#
+# The output takes the FOURTH Set 0 storage slot (GLSL binding 15 == `BindStorageBuffer(3, ...)`): the
+# snippets above the marker already own 12 / 13 / 14, so a re-declared 12 would clash with the nodes.
+block SpatialBvhRayOut buffer writeonly set 0 binding 15 cppprefix SpatialBvhRayOut;
+
+vec4 uOut[]; # one `(primitive + 1, distance, overflow, 0)` row per ray, based at the pushed word base

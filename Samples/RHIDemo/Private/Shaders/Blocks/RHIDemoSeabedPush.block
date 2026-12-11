@@ -1,0 +1,15 @@
+# =============================================================================================
+# RHIDemoSeabedPush.block -- the P4.5 seabed vertex stage's PUSH CONSTANT (64 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoSeabedPush.block)`
+# emits KSeabedPushBlockBytes (64) + KSeabedPushBlockGlsl; the marker sits in
+# `Private/Shaders/KSeabedGlsl.glsl` where `layout(push_constant) uniform SeabedPush { mat4 } uPush;`
+# used to be.
+#
+# ONE `mat4` is the whole range: `KSeabedPushBlockBytes` is `sizeof(Maho::FMat4)` and is what the two
+# `List->PushConstants(SeabedPipeline, ...)` calls push, so the shader and the push size are the same
+# number. std430 lays a `mat4` out as four 16-byte `vec4` columns: 64 B, no padding.
+# =============================================================================================
+block SeabedPush as uPush pushconstant cppprefix SeabedPush;
+
+mat4 uViewProj; # world -> clip (Reverse-Z projection included)

@@ -1,0 +1,49 @@
+# =============================================================================================
+# SurfaceCacheLights.block -- THE single source of truth for the LOCAL LIGHT array, the `readonly`
+# SSBO at Set 0 binding 14 the two W3-2 kernels read.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceCacheLights.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceCacheLights.generated.h
+#     KSurfaceCacheLightsBinding        the descriptor binding the emitted GLSL declares (14)
+#     KSurfaceCacheLightsSet            the descriptor set (0)
+#     KSurfaceCacheLightsOffset_<F>     per-field std430 byte offset          (C++ side)
+#     KSurfaceCacheLightsStructBytes_Lights / Stride_Lights / Offset_<F>_<Member>
+#     KSurfaceCacheLightsBlockBytes     the FIXED header (0: the runtime array starts at byte 0)
+#     KSurfaceCacheLightsBlockGlsl      the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass.
+#
+# WHY THIS FILE EXISTS. Like the card-tile list, the declaration used to be hand-written in TWO snippets
+# (`KSurfaceCacheShadowMaskDeclarationsGlsl.glsl` / `KSurfaceCacheRelightDeclarationsGlsl.glsl`:
+# `layout(std430, binding = 14) readonly buffer SurfaceCacheLights { SurfaceCacheLocalLight
+# uSurfaceCacheLights[]; };`), while the module bound Set 0 storage slot 2 and the CPU wrote
+# `FSurfaceCacheLightGpu` (64 B) records into it. The `.block` now owns the field list AND the record's
+# four rows, so the kernel's `Light.Meta.z` / `Light.WorldPositionInvRadius.w` reads and the CPU's
+# 64 B record are the same layout by construction.
+#
+# THE RECORD IS `external`: `SurfaceCacheLocalLight` is DEFINED by
+# `Public/SurfaceCache/Shaders/KSurfaceCacheCardTileGlsl.glsl:35`, which every kernel of this plugin
+# concatenates BEFORE these declarations, so a second definition here would be a redefinition error.
+# `external` emits no GLSL for it: the generated text documents its layout (4 x 16 B = 64 B, 64 B
+# stride) and the member names below must stay word-for-word identical to that definition, because the
+# falloff helpers read all four rows by name.
+#
+# `binding 14` is a LITERAL on purpose (frozen Set 0 storage group: `KStorageBufferBindingBase + 2`), so
+# the number the shader declares is the number the C++ derives into `BindStorageBuffer`.
+# =============================================================================================
+block SurfaceCacheLights buffer readonly binding 14 cppprefix SurfaceCacheLights;
+
+# The plugin's own 64 B record, declared for its LAYOUT only (`external`: the shared snippet defines it).
+struct SurfaceCacheLocalLight external
+{
+    vec4  WorldPositionInvRadius; # xyz = world position, w = 1 / radius (0 = no radial falloff)
+    vec4  ColorFalloff;           # rgb = HDR radiance, w = FalloffExponent (0 = inverse square)
+    vec4  DirectionCosOuter;      # xyz = travel direction, w = cos(outer cone)
+    uvec4 Meta;                   # x = type, y = flags, z = bit-cast spot ramp, w = bit-cast SourceRadius
+};
+
+# One record per light: the runtime-sized array IS the buffer, so it starts at byte 0.
+SurfaceCacheLocalLight Lights[] as uSurfaceCacheLights;

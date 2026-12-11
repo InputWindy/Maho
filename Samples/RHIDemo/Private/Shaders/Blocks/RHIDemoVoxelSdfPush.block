@@ -1,0 +1,18 @@
+# =============================================================================================
+# RHIDemoVoxelSdfPush.block -- the P3.8 voxel-SDF probe's PUSH CONSTANT (32 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoVoxelSdfPush.block)`
+# emits KVoxelSdfPushBlockBytes (32) + KVoxelSdfPushBlockGlsl; the marker sits in
+# `Private/Shaders/KVoxelSdfProbeBody.glsl` where `layout(push_constant) uniform VoxelSdfPush
+# { uvec4 uMode; vec4 uProbe; } uPush;` used to be.
+#
+# THE MIRROR IS FLAT, THE GLSL IS TWO ROWS: the C++ `FProbePush` in `Main.cpp` fills eight scalars
+# (`Mode`, `Base`, `Dim`, `Pad`, `OriginX`, `OriginY`, `OriginZ`, `Step`) because the harness writes
+# them one by one, while the kernel reads two rows. `Main.cpp` pins `offsetof(Mode) ==
+# KVoxelSdfPushOffset_uMode`, `offsetof(OriginX) == KVoxelSdfPushOffset_uProbe` and the 4-byte steps
+# between them, plus `sizeof(FProbePush) == KVoxelSdfPushBlockBytes` -- never `offsetof(..., uMode)`.
+# =============================================================================================
+block VoxelSdfPush as uPush pushconstant cppprefix VoxelSdfPush;
+
+uvec4 uMode;  # x = mode (0 = sample lattice, 1 = trace), y = output word base, z = probe dimension, w = unused
+vec4  uProbe; # xyz = probe lattice origin, w = probe step (metres)

@@ -1,0 +1,67 @@
+# =============================================================================================
+# MeshSceneUniform.block -- THE single source of truth for the per-slot SCENE uniform block of the
+# default game's forward mesh path (`SceneUniformBlock` / `uScene`, 96 B, set 0 binding 0).
+#
+# `maho_generate_ubo_layout(TARGET MeshFeature BLOCKS
+#                           Private/Shaders/Blocks/MeshSceneUniform.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Projects/DefaultGame/Plugins/MeshFeature/GeneratedUboLayout/MeshSceneUniform.generated.h
+#     KMeshSceneSet / KMeshSceneBinding   the descriptor set / binding the emitted GLSL declares (0 / 0)
+#     KMeshSceneOffset_<Field>            per-field std140 byte offset          (C++ side)
+#     KMeshSceneSpan_<Field>              per-field byte span                   (C++ side)
+#     KMeshSceneBlockBytes                the whole block (96 B)
+#     KMeshSceneBlockGlsl                 the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std140 pass, so `FSceneUniform` in `MeshFeatureModule.cpp` (which
+# pins every offset with `offsetof`) and the `layout(offset = N)` inside the GLSL the vertex and the
+# fragment stage splice are the same arithmetic.
+#
+# WHY THIS FILE EXISTS. The block used to be spelled THREE times by hand:
+#   - `KMeshFeatureVertexShader.glsl` / `KMeshFeatureFragmentShader.glsl`
+#     (`layout(set = 0, binding = 0) uniform SceneUniformBlock { ... } uScene;`),
+#   - `FSceneUniform` in `MeshFeatureModule.cpp`,
+#   - `KSceneUniformBytes = 96` in the same file, checked against `sizeof(FSceneUniform)` only.
+# Nothing compared the C++ record with the GLSL text, so a field inserted into one of them shifted
+# the other silently -- and a scene block the shader reads 16 B off is a whole frame of wrong
+# lighting with no validation error pointing at it.
+#
+# THREE `.block` FILES FOR THIS PLUGIN, NOT FOUR DECLARATIONS: `SceneUniformBlock` is declared by the
+# vertex AND the fragment stage (they read the same 96 B upload), so it is ONE `.block` and each
+# kernel splices the same generated text -- the block is downloaded once per ring slot, and two
+# declarations of it could only drift.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` inside a line starts
+# a trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [<form>] [set <n>] [binding <n>] cppprefix <CppPrefix>;
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+# `binding 0` is written as a LITERAL (not the `GD_UBO_BINDING` macro the engine plugins use):
+# this plugin declares exactly ONE descriptor set with exactly ONE uniform buffer, the number is
+# frozen by `FRHIGraphicsPipelineDesc::UniformBindingCount = 1`, and a literal lets the generator emit
+# `KMeshSceneBinding`, the very constant the `BindUniformBuffer` call and the descriptor-set layout
+# read. No shader text and no C++ site holds a copy of the number.
+#
+# FIELDS ARE SPELLED EXACTLY LIKE THE C++ MEMBERS (no `glslprefix`): the two shader stages were
+# authored against `uScene.ViewProj` / `uScene.CameraPos` / `uScene.LightDirectionAndAmbient`, and a
+# GLSL member name is part of the shader source, so the `.block` field names are the C++ names and the
+# GLSL names at once.
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. add the member with the SAME name to `FSceneUniform` (`Private/MeshFeatureModule.cpp`);
+#   3. rebuild -- the generated header, the spliced GLSL and the `static_assert`s all move together.
+# A field inserted in the MIDDLE fails the build in the translation unit that includes the generated
+# header (the assert for it and for EVERY field after it), which is the point.
+#
+# BYTE LAYOUT IS FROZEN AT 96 B: `mat4` (64) + two `vec4` (16 + 16). The per-slot ring stride, the
+# `static_assert(sizeof(FSceneUniform) == KSceneUniformBytes)` and the GPU upload were authored
+# against it, and growing the block is a deliberate ABI change (ring stride and asserts move
+# together), never a side effect of adding a field.
+# =============================================================================================
+block SceneUniformBlock as uScene uniform binding 0 cppprefix MeshScene;
+
+mat4 ViewProj;                 # world -> clip of the frame's primary view (Reverse-Z)
+vec4 CameraPos;                # xyz = the eye in world space, w reserved
+vec4 LightDirectionAndAmbient; # xyz = unit vector TOWARDS the light, w = ambient strength

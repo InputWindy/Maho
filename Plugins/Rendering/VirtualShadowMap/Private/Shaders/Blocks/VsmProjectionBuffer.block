@@ -1,0 +1,37 @@
+# =============================================================================================
+# VsmProjectionBuffer.block -- THE single source of truth for the projection table the MARKING kernel
+# reads (`set 0, binding 14`, `readonly buffer VsmProjectionBuffer { VsmProjection VsmProjections[]; }`).
+#
+#   KVsmProjectionBufferBinding               14
+#   KVsmProjectionBufferBlockBytes             0 -- one runtime-sized record array IS the block
+#   KVsmProjectionBufferStructBytes_Projections 176
+#   KVsmProjectionBufferStride_Projections      176
+#   KVsmProjectionBufferOffset_Projections_WorldToShadowUV / ShadowViewToClip  -- 0 / 64
+#   KVsmProjectionBufferOffset_Projections_Meta / Params / LightParams          -- 128 / 144 / 160
+#
+# THE RECORD IS `external`, AND THAT IS LOAD-BEARING: `VsmProjection` is DEFINED by
+#   `Public/VirtualShadowMap/Shaders/KVsmCoreBodyGlsl.glsl` -- the one GLSL mirror of `VsmTypes.h`'s
+#   `FVsmLightProjectionGpu` that every kernel, the sampler and the consumer's `VsmBlock` all read.
+#   A second definition here would be a redefinition error in every source that splices both, so the
+#   `.block` owns the LAYOUT only and this member list must stay word-for-word identical to that
+#   struct (the same five rows, in the same order).
+#
+# WHY THE LAYOUT IS WORTH PINNING: 176 B per record is what the host uploads and what
+#   `VsmProjections[Index]` strides; a record that drifted (a `vec4` inserted between the matrices)
+#   would make the marker read another view's `Meta` and mark the wrong pages -- a plausible-looking
+#   wrong shadow, with zero validation errors.
+# =============================================================================================
+block VsmProjectionBuffer buffer readonly binding 14 cppprefix VsmProjectionBuffer;
+
+# The 176 B record, defined by the HOST shader (`KVsmCoreBodyGlsl.glsl`), declared for its layout only.
+struct VsmProjection external
+{
+    mat4  WorldToShadowUV;  # world -> shadow uv (xy in [0, 1], z = Reverse-Z depth)
+    mat4  ShadowViewToClip; # shadow view -> clip (the footprint arithmetic)
+    uvec4 Meta;             # x = pageTableBase, y = mip, z = levelTexels, w = flags
+    vec4  Params;           # x = resLodBias, y = globalLodBias, z = clipmap level / minMip, w = SourceRadius (m)
+    vec4  LightParams;      # clipmap: xyz = origin, w = near level radius; local: xyz = light position, w = radius
+};
+
+# The published records, one per view (the clipmap levels first, then one per local light face).
+VsmProjection Projections[] as VsmProjections;

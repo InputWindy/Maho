@@ -1,0 +1,19 @@
+{
+  "name": "maho-mcp-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Maho M7 Phase 4: a zero-dependency MCP (2024-11-05) gateway in front of the native MASP/1 binary agent bus of MahoAgentHost.exe.",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "maho-mcp-gateway": "./cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "start": "node cli.mjs --help"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

@@ -1,68 +1,112 @@
-# Prerequisites
-*.d
+# ==============================================================================
+# Maho (AI-Native C++20 / Vulkan Game Engine) — .gitignore
+# ==============================================================================
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
+# --- Build & CMake outputs ---
+build/
+out/
+Intermediate/
+Binaries/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# --- Visual Studio / MSVC / Rider / CLion / VS Code ---
+.vs/
+.vscode/
+.idea/
+.cache/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.vcproj
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.VC.VC.opendb
+ipch/
+x64/
+Win32/
+Debug/
+Release/
+Shipping/
+RelWithDebInfo/
+MinSizeRel/
+
+# --- Compiled binaries, objects, debug symbols & caches ---
 *.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Linker files
-*.ilk
-
-# Debugger Files
+*.o
 *.pdb
-
-# Compiled Dynamic libraries
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.exp
+*.lib
+*.a
 *.so
 *.dylib
 *.dll
-*.so.*
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
 *.exe
 *.out
 *.app
-
-# Build directories
-[Bb]uild/
-[Bb]uild-*/
-cmake-build-*/
-
-# CMake generated files
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake
-Makefile
-install_manifest.txt
-compile_commands.json
-
-# Temporary files
-*.tmp
+*.tlog
 *.log
+*.lastbuildstate
+*.pch
+*.gch
+*.sbr
+*.bsc
+*.res
+*.aps
+*.ncb
+*.opt
+*.plg
+*.positions
+
+# --- Runtime generated artifacts, logs, traces, shadow-copy DLLs & captures ---
+Saved/
+!Saved/Scenes/
+!Saved/Scenes/*.mscene
+
+# Historical build logs (a `cmake --build` redirect lives at the repository root).
+build*.log
+*.trace.json
+imgui.ini
+*.dmp
+*.mdmp
+*.crash
+
+# --- Python / tooling caches ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- OS & editor temp files ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp
 *.bak
 *.swp
+*.swo
+*~
 
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
-Testing/
-.cache/
+# --- Local scratch / legacy leftover directories ---
+.bird/
+Example/

@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmPagesToRaster.block -- THE single source of truth for the packed raster list
+# (`set 0, binding 17`, `buffer VsmPagesToRasterBuffer { uint VsmPagesToRaster[]; }`).
+#
+#   KVsmPagesToRasterBinding      17
+#   KVsmPagesToRasterBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPagesToRasterOffset_PagesToRaster 0 / Span 0
+#
+# ONE WORD PER PAGE TO RASTER, packed by the ABI `VsmPageRasterPacking.h` owns (VSM id + mip + page
+#   x/y in one `uint`): the allocate pass appends it, the work-item builder reads it as
+#   `VsmDecodePageToRaster(VsmPagesToRaster[PageSlot])`. The ENCODING is that header's single source;
+#   this declaration only owns the slot and the element type.
+#
+# Slot 5 of the allocator's run (`binding 17`), which is also slot 0 of the work-item builder
+#   pipeline -- one buffer, two pipelines, two declarations (the builder's seven are C++-generated
+#   from `KStorageBufferBindingBase` because that pass derives its whole slot table from the base).
+# =============================================================================================
+block VsmPagesToRasterBuffer buffer binding 17 cppprefix VsmPagesToRaster;
+
+# The packed page-identity words (`VsmEncodePageToRaster`'s ABI), one per page to raster.
+uint PagesToRaster[] as VsmPagesToRaster;

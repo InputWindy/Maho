@@ -1,0 +1,19 @@
+# =============================================================================================
+# VsmReceiverMasks.block -- THE single source of truth for the per-page receiver mask
+# (`set 0, binding 13`, `buffer VsmReceiverMaskBuffer { uint VsmReceiverMasks[]; }`).
+#
+#   KVsmReceiverMasksBinding        13
+#   KVsmReceiverMasksBlockBytes      0 -- one runtime-sized array IS the whole block
+#   KVsmReceiverMasksOffset_ReceiverMasks 0 / Span 0
+#
+# FOUR WORDS PER PAGE (`VSM_RECEIVER_MASK_WORDS`): a `2x2 quadrant x 8x8 cell` mask, `atomicOr`-ed by
+#   the marker and tested by the local light's mip rule (`VsmResolveMipFromFootprint`'s
+#   `bUseReceiverMask` gate -- the branch that stops a local light leaking through a wall).
+#
+# NOT `writeonly`: the word is accumulated with `atomicOr`, which READS, so the unrestricted access
+#   qualifier is the correct one (a `writeonly` declaration would make the atomic illegal).
+# =============================================================================================
+block VsmReceiverMaskBuffer buffer binding 13 cppprefix VsmReceiverMasks;
+
+# `VSM_RECEIVER_MASK_WORDS` (4) words per page-table entry, one bit per 16-texel cell.
+uint ReceiverMasks[] as VsmReceiverMasks;

@@ -1,0 +1,42 @@
+# =============================================================================================
+# MeshRanges.block -- THE single source of truth for the `set 0, binding 13` MESH-RANGE storage
+# block (`MeshRange uRanges[]` on the GPU, `FGPUDrivenMeshRangeGpu` in `GPUDrivenInternal.h`).
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/MeshRanges.block)`
+# emits, from ONE std430 pass, at BUILD time:
+#
+#   KMeshRangesBinding                    13 -- the descriptor slot the shader declares
+#   KMeshRangesSet                         0
+#   KMeshRangesBlockBytes                  0 -- the FIXED header (offset of the runtime array)
+#   KMeshRangesStructBytes_uRanges        96 -- one `MeshRange`
+#   KMeshRangesStride_uRanges             96 -- the std430 stride BETWEEN elements
+#   KMeshRangesOffset_uRanges_<Member>     0 / 16 / 32 / 48 / 64 / 80
+#   KMeshRangesBlockGlsl                   the declaration, every member `layout(offset = N)`
+#
+# WHY THIS ONE MATTERS MORE THAN MOST: the stride IS the contract. The record grew 80 -> 96 B when
+#   the W3-4 material / normal-cone row was appended, and a kernel that declared the old sixteen
+#   bytes fewer would read every range past index 0 at the wrong offset and write garbage into the
+#   indirect command -- with zero validation errors. `struct MeshRange` is still DEFINED by each
+#   kernel (`external` here, for the same redefinition reason `InstanceTable.block` documents), but
+#   the generated `StructBytes` / `Stride` / per-member offsets are now `static_assert`ed against
+#   `sizeof(FGPUDrivenMeshRangeGpu)` and its `offsetof`s in `GPUDrivenInternal.h`, so the mirror in
+#   the shader and the record in the C++ table are compared by the build instead of by a comment.
+#
+# THE SLOT IS FROZEN AT 13: `KStorageBufferBindingBase + 1` (`KMeshRangeBinding`), pinned by a
+#   `static_assert` next to it.
+# =============================================================================================
+block MeshRanges buffer readonly binding 13 cppprefix MeshRanges;
+
+# The 96 B mesh-range record, declared for its LAYOUT only (`external`: every kernel defines it).
+struct MeshRange external
+{
+    uvec4 Range;         # x = FirstIndex, y = IndexCount, z = VertexBase, w = Flags (bit 0 = ClusterLOD)
+    vec4  Min;           # xyz = object-space AABB minimum, w = SelfError
+    vec4  Extent;        # xyz = object-space AABB extent, w = ParentError
+    vec4  LocalBounds;   # xyz = cluster local sphere centre, w = radius
+    vec4  ParentBounds;  # xyz = DAG-component joint sphere centre, w = radius
+    uvec4 Material;      # x = PackedNormalCone, y = MaterialInstanceId, z = VertexFactoryType, w = CustomFlags
+};
+
+# The range slots. Runtime-sized, so the bound is the bound buffer's byte size (VK_WHOLE_SIZE).
+MeshRange uRanges[];

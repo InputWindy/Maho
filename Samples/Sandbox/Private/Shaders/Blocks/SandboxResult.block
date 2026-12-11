@@ -1,0 +1,15 @@
+# =============================================================================================
+# SandboxResult.block -- the W2C.3 BCn sampling dispatch's WRITE-ONLY result table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoSandbox BLOCKS Private/Shaders/Blocks/SandboxResult.block)`
+# emits KW2CResultBlockBytes (64: four `vec4`) + KW2CResultOffset_Values + KW2CResultBlockGlsl; the
+# marker sits in `Private/Shaders/KW2CBcSampleShaderGlsl.glsl`.
+#
+# FOUR EXPLICIT ROWS, not a runtime-sized array: the BCn test samples exactly four block texels per
+# run and reads them back positionally, so the length is a layout fact and the `.block` states it.
+# std430: `vec4[4]` strides 16 -> 64 B. `KW2CResultBlockBytes` is what the result buffer's
+# `SizeBytes` is derived from, so a fifth row would be a build-time change, never a silent overrun.
+# =============================================================================================
+block Result as Out buffer set 0 binding 12 cppprefix W2CResult;
+
+vec4 Values[4]; # one sampled texel per probed BCn block, in the order the Uvs are pushed

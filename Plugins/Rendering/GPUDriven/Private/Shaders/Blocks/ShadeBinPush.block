@@ -1,0 +1,15 @@
+# =============================================================================================
+# ShadeBinPush.block -- the four-pass shading binning push range (16 B, `FGPUDrivenShadeBinPush`).
+#
+#   KShadeBinPushBlockBytes   16
+#   KShadeBinPushOffset_Params 0 / Span 16
+#
+# ONE `uvec4` on the GPU (`uvec4 uParams`), FOUR scalars on the CPU (`Width` / `Height` /
+#   `BinCapacity` / `Reserved`). The four PASSES of the mechanism (COUNT / SCATTER / RESERVE /
+#   VALIDATE) are one body selected by `#define GD_BIN_PASS`, so they share this one range and one
+#   declaration -- a per-pass layout is exactly what the `#define` architecture removed.
+# `GPUDrivenInternal.h` pins each C++ scalar against the generated lanes.
+# =============================================================================================
+block BinPush as uPush pushconstant cppprefix ShadeBinPush;
+
+uvec4 Params as uParams;   # x = width, y = height, z = bin capacity, w = reserved

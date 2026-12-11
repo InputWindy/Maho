@@ -1,0 +1,8 @@
+# RHIDemoCubeOut.block -- the cube readback kernel's WRITE-ONLY word table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoCubeOut.block)`
+# emits KCubeOutBlockBytes (0) + KCubeOutBlockGlsl; the marker sits in
+# `Private/Shaders/KTextureCubeReadbackGlsl.glsl`.
+block CubeOut buffer writeonly set 0 binding 12 cppprefix CubeOut;
+
+uint Values[]; # four quantised channels per face (24 words for the six axis directions)

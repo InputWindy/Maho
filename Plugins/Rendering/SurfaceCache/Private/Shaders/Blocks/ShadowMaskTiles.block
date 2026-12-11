@@ -1,0 +1,59 @@
+# =============================================================================================
+# ShadowMaskTiles.block -- THE single source of truth for the W3-2 shadow-mask STORAGE BUFFER,
+#                          READ/WRITE variant (the `SurfaceCache.ShadowMask` kernel writes it).
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/ShadowMaskTiles.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/ShadowMaskTiles.generated.h
+#     KShadowMaskTilesBinding      the descriptor binding the emitted GLSL declares (15)
+#     KShadowMaskTilesSet          the descriptor set (0)
+#     KShadowMaskTilesOffset_<F>   per-field std430 byte offset          (C++ side)
+#     KShadowMaskTilesSpan_<F>     per-field byte span                   (C++ side)
+#     KShadowMaskTilesBlockBytes   the FIXED header (the runtime array has no bound)
+#     KShadowMaskTilesBlockGlsl    the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass, so the CPU's descriptor slot and the GPU's declaration
+# are the same numbers from the same arithmetic.
+#
+# WHY THIS FILE EXISTS. The buffer used to be declared by hand, twice:
+#   - `KSurfaceCacheShadowMaskDeclarationsGlsl.glsl`  (`layout(std430, binding = 15) buffer ...`)
+#   - `KSurfaceCacheRelightDeclarationsGlsl.glsl`     (`layout(std430, binding = 15) readonly buffer ...`)
+# and the C++ side bound slot `3` of the storage-buffer group, which is the SAME descriptor spelled a
+# third way (`KStorageBufferBindingBase + 3 == 15`). Three copies of one slot, guarded by nothing: a
+# `.glsl` edit could move the declaration to another binding and the pipeline would still be created,
+# with the kernel reading whatever descriptor happened to be there.
+#
+# The BLOCK ITSELF (`SurfaceCacheShadowMaskTiles`) and its one member are FROZEN shader identifiers:
+# the shadow-mask body does `atomicAnd` / `atomicOr` on `uSurfaceCacheShadowMaskTiles[...]` and the
+# relight body reads it, so renaming either would silently detach the mask from its consumer.
+#
+# THE READ-ONLY TWIN. The relight kernel only READS the mask, so it declares the same block
+# `readonly` (`ShadowMaskTilesReadOnly.block`). Two `.block` files are therefore unavoidable -- the
+# access qualifier is part of the declaration -- and `SurfaceCacheShaders.h` pins them against each
+# other with `static_assert`s on the binding, the set and the byte size, so the pair cannot drift.
+#
+# THIS FILE IS DELIBERATELY NOT `readonly`: it is the WRITER. The shadow-mask body composes a word
+# with `atomicAnd` / `atomicOr` (the `LumenSceneDirectLighting.ush:146-154` recipe), which is illegal on
+# a `readonly` buffer, so this is the declaration the mask kernel splices; the relight kernel splices
+# the read-only twin and reads the same bytes in place.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` after a declaration
+# starts a trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> buffer [readonly|writeonly] binding <n> [cppprefix <CppPrefix>];
+#   <glslType> <FieldName>[] [as <GlslMemberName>];
+#
+#   `[]` is the RUNTIME-SIZED array of a storage block: it must be the block's LAST member (GLSL has no
+#   way to declare an unsized array anywhere else), and it is why `KShadowMaskTilesBlockBytes` -- the
+#   FIXED header -- is `0` here: the array starts at byte 0 and has no bound of its own.
+#   `binding` is a LITERAL on purpose: the storage-buffer group's slots are frozen
+#   (`RHI/IRHI.h`: `KStorageBufferBindingBase + i == 12 + i`, and 15 == base + 3), so the number the
+#   shader declares is the number the C++ substitutes into `BindStorageBuffer`
+#   (`KShadowMaskTilesBinding - KStorageBufferBindingBase`), never a second copy of it.
+# =============================================================================================
+block SurfaceCacheShadowMaskTiles buffer binding 15 cppprefix ShadowMaskTiles;
+
+# One word per (tile, light slot, texel): the 7-bit shadow factor in bits 0..6 plus the `complete` bit.
+uint ShadowMaskTiles[] as uSurfaceCacheShadowMaskTiles;

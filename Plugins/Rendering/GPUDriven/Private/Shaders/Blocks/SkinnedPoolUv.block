@@ -1,0 +1,17 @@
+# =============================================================================================
+# SkinnedPoolUv.block -- the pool's PACKED UV0 stream, READ by `GPUDriven.PackSkinnedPool` at
+# Set 0 storage slot 4 (`binding = 12 + 4`).
+#
+#   KPackSkinnedUvBinding         16
+#   KPackSkinnedUvBlockBytes       0   -- the offset of the runtime array
+#   KPackSkinnedUvStride_uPoolUV   4   -- `uint`: two UNORM16 lanes (u in the low half, v in the high)
+#
+# WHY IT IS AN INPUT: the combined visibility vertex (`uVisVert`) carries UV0 alongside the position
+#   and the normal, and a skinned vertex keeps the AUTHOR's UV -- there is nothing to interpolate, so
+#   the kernel copies the word the pool already holds instead of re-deriving it from the source
+#   stream (which is one `vec2` per vertex the pool has already quantized once).
+# =============================================================================================
+block SkinnedPoolUv buffer readonly binding 16 cppprefix PackSkinnedUv;
+
+# Indexed by POOL INDEX: the UV of the vertex this kernel is writing, already in the pool.
+uint uPoolUV[];

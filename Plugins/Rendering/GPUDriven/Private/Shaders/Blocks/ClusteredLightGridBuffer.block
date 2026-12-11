@@ -1,0 +1,26 @@
+# =============================================================================================
+# ClusteredLightGridBuffer.block -- THE single source of truth for the froxel grid's ASSIGNMENT
+# buffer (`set 0, binding 13`: `ClusteredLightGrid { uint uGrid[]; }`).
+#
+#   KClusteredLightGridBufferBinding      13
+#   KClusteredLightGridBufferSet           0
+#   KClusteredLightGridBufferBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KClusteredLightGridBufferOffset_Grid   0 / Span 0
+#
+# NOT THE SAME THING AS `ClusteredLightGrid.block`, AND THE NAME COLLISION IS DELIBERATE:
+#   `ClusteredLightGrid.block` (an existing file this round does not touch) is the froxel grid's
+#   UNIFORM block -- `block ClusteredLightView as uView` (`FClusteredLightGridBlock`, 112 B, the
+#   ranges / grid dims / offsets). THIS file is the storage buffer the kernel writes the per-froxel
+#   `(listBase, count)` pairs and the per-froxel index lists into. Two resources, two descriptors,
+#   two files; the GLSL block NAME stays `ClusteredLightGrid` in both because that is what the
+#   kernel body is authored against (`uGrid[...]` vs `uView.…`).
+#
+# `uGrid` is a FLAT word array on purpose: each froxel owns `K_LIGHT_HEADER_WORDS` header words
+#   (`listBase`, `count`) followed by `K_LIGHT_LIST_STRIDE` index slots, and a `struct` mirror of
+#   that pair would need a GLSL type the kernel does not want (an `atomicAdd` target must be a
+#   plain `uint` lvalue). The layout is `Frozel * (2 + 32)` words, which is the writers' arithmetic.
+# =============================================================================================
+block ClusteredLightGrid buffer binding 13 cppprefix ClusteredLightGridBuffer;
+
+# 2 header words per froxel, then K_LIGHT_LIST_STRIDE (32) index slots (runtime-sized overall).
+uint Grid[] as uGrid;

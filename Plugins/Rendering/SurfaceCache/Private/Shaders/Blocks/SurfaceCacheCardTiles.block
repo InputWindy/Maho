@@ -1,0 +1,50 @@
+# =============================================================================================
+# SurfaceCacheCardTiles.block -- THE single source of truth for the per-object CARD TILE list,
+# the `readonly` SSBO at Set 0 binding 13 the two W3-2 kernels walk.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceCacheCardTiles.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceCacheCardTiles.generated.h
+#     KSurfaceCacheCardTilesBinding       the descriptor binding the emitted GLSL declares (13)
+#     KSurfaceCacheCardTilesSet           the descriptor set (0)
+#     KSurfaceCacheCardTilesOffset_<F>    per-field std430 byte offset          (C++ side)
+#     KSurfaceCacheCardTilesBlockBytes    the FIXED header (0: the runtime array starts at byte 0)
+#     KSurfaceCacheCardTilesBlockGlsl     the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass.
+#
+# WHY THIS FILE EXISTS. The declaration used to be written by hand in TWO snippets
+# (`KSurfaceCacheShadowMaskDeclarationsGlsl.glsl` and `KSurfaceCacheRelightDeclarationsGlsl.glsl`) --
+# `layout(std430, binding = 13) readonly buffer SurfaceCacheCardTiles { SurfaceCacheCardTile
+# uSurfaceCacheCardTiles[]; };` -- while the module bound Set 0 storage slot 1
+# (`KStorageBufferBindingBase + 1 == 13`) and the CPU indexed the buffer with
+# `sizeof(FSurfaceCacheCardTileGpu)`. Three spellings of one descriptor, and the record's field list
+# lived only in the shared GLSL snippet and in the C++ struct.
+#
+# THE RECORD IS `external`: `SurfaceCacheCardTile` is DEFINED by the shared snippet
+# `Public/SurfaceCache/Shaders/KSurfaceCacheCardTileGlsl.glsl:10` (`struct SurfaceCacheCardTile {
+# uint Packed; uint ObjectCardRun; };`), which every kernel of this plugin (and the RHIDemo probe)
+# concatenates BEFORE these declarations. A second definition here would be a redefinition error, so
+# `external` emits NO GLSL for the record: the generated text only documents it and lays its two words
+# out (8 B, 8 B stride). The member NAMES AND ORDER below must stay word-for-word identical to that
+# definition, or `SurfaceCacheCardTileIndex(uSurfaceCacheCardTiles[i].Packed)` would be a member the
+# record does not have.
+#
+# `binding 13` is a LITERAL on purpose: the storage-buffer group's slots are frozen
+# (`RHI/IRHI.h`: `KStorageBufferBindingBase + i == 12 + i`, and 13 == base + 1), so the number the
+# shader declares is the number the C++ derives into `BindStorageBuffer`
+# (`KSurfaceCacheCardTilesBinding - KStorageBufferBindingBase`), never a second copy of it.
+# =============================================================================================
+block SurfaceCacheCardTiles buffer readonly binding 13 cppprefix SurfaceCacheCardTiles;
+
+# The plugin's own 8 B record, declared for its LAYOUT only (`external`: the shared snippet defines it).
+struct SurfaceCacheCardTile external
+{
+    uint Packed;        # PackSurfaceCacheCardTile(CardIndex, TileCoordX, TileCoordY)
+    uint ObjectCardRun; # (FirstCardSlot | CardCount << 16) of the tile's OWN object
+};
+
+# One record per tile: the runtime-sized array IS the buffer, so it starts at byte 0.
+SurfaceCacheCardTile CardTiles[] as uSurfaceCacheCardTiles;

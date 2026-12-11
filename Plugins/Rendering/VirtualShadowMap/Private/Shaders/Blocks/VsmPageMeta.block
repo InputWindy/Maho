@@ -1,0 +1,21 @@
+# =============================================================================================
+# VsmPageMeta.block -- THE single source of truth for the allocator's per-physical-page metadata
+# (`set 0, binding 13`, `buffer VsmPageMetaBuffer { uint VsmPageMeta[]; }`).
+#
+#   KVsmPageMetaBinding      13
+#   KVsmPageMetaBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmPageMetaOffset_PageMeta 0 / Span 0
+#
+# `KVsmPhysicalPageMetaWords` (6) words per physical page: the virtual page it holds
+#   `(VsmId, Mip, PageX, PageY)` plus the last frame it was requested. It is a FLAT word array, not a
+#   record, because the host and the kernel both index it as `Page * VSM_PAGE_META_WORDS + i` and the
+#   C++ twin (`FPhysicalPageMetaData`) is `std::uint32_t` rows for exactly that reason.
+#
+# This is the cross-frame witness: a retained mapping must ALSO be corroborated by last frame's page
+#   table, which is what stops a stale metadata record from resurrecting a mapping the page table
+#   never had.
+# =============================================================================================
+block VsmPageMetaBuffer buffer binding 13 cppprefix VsmPageMeta;
+
+# `VSM_PAGE_META_WORDS` (6) words per physical page: the virtual page it holds + its request frame.
+uint PageMeta[] as VsmPageMeta;

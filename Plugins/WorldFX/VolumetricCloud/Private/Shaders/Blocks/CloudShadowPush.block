@@ -1,0 +1,37 @@
+# =============================================================================================
+# CloudShadowPush.block -- THE single source of truth for the ground cloud-shadow PUSH CONSTANT
+# (`CloudShadowPush as uPush` on the GPU, `Maho::FCloudShadowPush` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VolumetricCloud BLOCKS
+#     Private/Shaders/Blocks/CloudShadowPush.block)` emits, from ONE std430 pass,
+#
+#   KCloudShadowPushBlockBytes          32 -- the `VkPushConstantRange::size` to declare
+#   KCloudShadowPushOffset_Square        0 / Span 16   (`vec4 uSquare`)
+#   KCloudShadowPushOffset_Info         16 / Span 16   (`uvec4 uInfo`)
+#   KCloudShadowPushBlockGlsl           the declaration, every member `layout(offset = N)`
+#
+# THE MEMBERS ARE TWO `vec4` GROUPS, THE CPU STRUCT IS SEVEN SCALARS. `FCloudShadowPush` is a
+# standard-layout record a caller fills field by field (`Centre`, `WorldSize`, `Reserved0`, `StepCount`,
+# `Resolution`, `Reserved1`, `Reserved2`) while the kernel wants two 16 B loads. A `vec4` group is one
+# shader member here and several C++ fields there, so the generated offsets pin the two GROUP starts --
+# `offsetof(FCloudShadowPush, Center) == KCloudShadowPushOffset_Square` and
+# `offsetof(FCloudShadowPush, StepCount) == KCloudShadowPushOffset_Info` -- and the intra-group packing
+# stays pinned by the hand-written `offsetof` asserts next to the struct in `IVolumetricCloud.h`. No
+# number is written twice.
+#
+# WHY IT EXISTS: the declaration used to be written by hand inside `KCloudShadowStageMainGlsl.glsl`, with
+# `32u` in a `static_assert` and `sizeof(FCloudShadowPush)` in the pipeline's `PushConstantBytes` AND at
+# the push call. Four spellings of one range. `uSquare.z` is the world extent the whole shadow map is
+# projected from, so a mis-sized push does not fail loudly -- it silently truncates the extent.
+#
+# Now the `.glsl` keeps `//@MAHO_UBO_BLOCK@`, `BuildShadowGlsl` splices `KCloudShadowPushBlockGlsl` after
+# the frame block, and both the range and the push call read `KCloudShadowPushBlockBytes`.
+#
+# THE SHADOW PASS IS THE ONE STAGE THAT SPLICES TWO BLOCKS: `KVolumetricCloudGlsl` (the frame block) and
+# this push constant. The generated block list of that source is therefore two entries long, and the
+# marker count of the assembled source is pinned at build time.
+# =============================================================================================
+block CloudShadowPush as uPush pushconstant cppprefix CloudShadowPush glslprefix u;
+
+vec4 Square;   # x / y = centre XZ (m), z = world size (m), w = reserved
+uvec4 Info;    # x = step count, y = resolution

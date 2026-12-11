@@ -1,0 +1,24 @@
+# =============================================================================================
+# RHIDemoVtProbePush.block -- the P3.6a virtual-texture probe's PUSH CONSTANT (36 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoVtProbePush.block)`
+# emits KVTProbeBlockBytes (36) + KVTProbeBlockGlsl; the marker sits in
+# `Private/Shaders/KVtProbePreludeGlsl.glsl` (the body `KVtProbeMainGlsl` reads `uPush.*`).
+#
+# The C++ mirror is `FVTProbePush` (nine `uint32`). This block is NINE SCALARS, not three `uvec3` rows,
+# for a reason that is pinned in `Main.cpp`: `static_assert(sizeof(FVTProbePush) == KVTProbeBlockBytes)`
+# plus one `offsetof` per scalar against `KVTProbeOffset_uWidth` ... `KVTProbeOffset_uJitter`.
+# A row change would move a field by 4 or 8 bytes and fail the build, not the first probe frame.
+# std430: nine 4-byte scalars, 36 B (largest alignment 4 -- no trailing pad).
+# =============================================================================================
+block VTProbePush as uPush pushconstant cppprefix VTProbe;
+
+uint uWidth;    # the probe target's width in texels
+uint uHeight;   # the probe target's height in texels
+uint uVtId;     # the virtual-texture id (the 8-bit token in jittered mode)
+uint uMip;      # the mip level to sample
+uint uPageX;    # the page X to sample
+uint uPageY;    # the page Y to sample
+uint uCapacity; # the feedback ring capacity
+uint uReserved; # 0 = the exact entry, 1 = the 1/256 jittered entry (VT-01)
+uint uJitter;   # the per-frame low-discrepancy offset (jittered entry only)

@@ -1,0 +1,20 @@
+# =============================================================================================
+# VsmRasterCount.block -- THE single source of truth for the raster list's atomic cursor
+# (`set 0, binding 18`, `buffer VsmRasterCountBuffer { uint VsmRasterCount[]; }`).
+#
+#   KVsmRasterCountBinding      18
+#   KVsmRasterCountBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KVsmRasterCountOffset_RasterCount 0 / Span 0
+#
+# ONE WORD, DECLARED AS A RUNTIME-SIZED ARRAY: `VsmRasterCount[0]` is "pages to raster this frame",
+#   accumulated ON THE GPU by the allocate pass (`atomicAdd`) and read by the work-item builder and by
+#   the page clear -- the host never learns it, which is the whole point of M4-C. The declaration is
+#   an array because a Vulkan storage block's last member may be runtime-sized but a bare `uint` would
+#   make the buffer's size a compile-time fact the host could disagree with.
+#
+# Slot 6, the last of the allocator's seven (`binding 18`).
+# =============================================================================================
+block VsmRasterCountBuffer buffer binding 18 cppprefix VsmRasterCount;
+
+# Word 0 is the atomic "pages to raster" cursor (one word today, runtime-sized by declaration).
+uint RasterCount[] as VsmRasterCount;

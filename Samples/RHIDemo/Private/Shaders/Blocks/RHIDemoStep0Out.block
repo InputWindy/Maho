@@ -1,0 +1,11 @@
+# RHIDemoStep0Out.block -- the `S0_Step0` readback kernel's WRITE-ONLY word table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoStep0Out.block)`
+# emits KStep0OutBlockBytes (0) + KStep0OutBlockGlsl; the marker sits in
+# `Private/Shaders/KStep0ReadbackGlsl.glsl`.
+#
+# Word layout the kernel writes (52 words): [0..31] the 4x4 R32G32_UInt texture, [32..47] the 4x4
+# R32_UInt page table, [48..49] the integer CLEAR, [50..51] the texel the pipeline really drew.
+block Step0Out buffer writeonly set 0 binding 12 cppprefix Step0Out;
+
+uint Values[]; # the 52 readback words, in the order the CPU side decodes them

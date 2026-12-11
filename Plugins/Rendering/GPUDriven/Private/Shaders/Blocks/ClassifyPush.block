@@ -1,0 +1,18 @@
+# =============================================================================================
+# ClassifyPush.block -- `GPUDriven.MaterialClassify`'s push range (48 B, `FGPUDrivenClassifyPush`).
+#
+#   KClassifyPushBlockBytes   48
+#   KClassifyPushOffset_Params / CameraPos / Extra -- 0 / 16 / 32
+#
+# Three `vec4`s, one per line of the C++ record: the block is the SHADING side's view of the same
+#   upload (extent, live counts, the camera, and the near plane the depth bucket starts at). Every
+#   member is a `vec4` on BOTH sides, so no component re-interpretation is possible.
+#
+# `Params`: x = width, y = height, z = live instance count, w = live range count.
+# `CameraPos`: the depth bucket's distance origin. `Extra`: x = near plane, y = tile-bin capacity.
+# =============================================================================================
+block ClassifyPush as pc pushconstant cppprefix ClassifyPush;
+
+vec4 Params as uParams;       # x = width, y = height, z = live instances, w = live ranges
+vec4 CameraPos as uCameraPos; # the camera world position (the depth bucket's origin)
+vec4 Extra as uExtra;         # x = the near plane the depth bucket starts at, y = tile-bin capacity

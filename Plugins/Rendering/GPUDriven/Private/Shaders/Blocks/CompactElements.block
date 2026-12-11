@@ -1,0 +1,14 @@
+# =============================================================================================
+# CompactElements.block -- the shading binning's compacted `(tile, bin)` element list
+# (`set 0, binding 15`).
+#
+#   KCompactElementsBinding      15
+#   KCompactElementsBlockBytes    0 -- one runtime-sized `uint` array
+#   KCompactElementsOffset_uCompact 0 / Span 0
+#
+# One word per (tile, distinct bin) pair, which is the list the per-bin resolve dispatches over. The
+# RESERVE pass writes it, the VALIDATE pass re-reads it -- hence no `writeonly` on the block.
+# =============================================================================================
+block CompactElements buffer binding 15 cppprefix CompactElements;
+
+uint uCompact[];

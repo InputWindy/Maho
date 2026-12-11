@@ -1,0 +1,8 @@
+# RHIDemoVolumeOut.block -- the 3D-volume readback kernel's WRITE-ONLY word table (binding 12).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS Private/Shaders/Blocks/RHIDemoVolumeOut.block)`
+# emits KVolumeOutBlockBytes (0) + KVolumeOutBlockGlsl; the marker sits in
+# `Private/Shaders/KTexture3DReadbackGlsl.glsl`.
+block VolumeOut buffer writeonly set 0 binding 12 cppprefix VolumeOut;
+
+uint Values[]; # one quantised byte (0..255) per 8x8x8 volume texel, based at the pushed `pc.Offset`

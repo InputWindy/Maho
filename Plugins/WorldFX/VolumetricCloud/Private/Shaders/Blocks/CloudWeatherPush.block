@@ -1,0 +1,35 @@
+# =============================================================================================
+# CloudWeatherPush.block -- THE single source of truth for the weather-map bake PUSH CONSTANT
+# (`CloudWeatherPush as uPush` on the GPU, `Maho::FCloudWeatherPush` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET VolumetricCloud BLOCKS
+#     Private/Shaders/Blocks/CloudWeatherPush.block)` emits, from ONE std430 pass,
+#
+#   KCloudWeatherPushBlockBytes          16 -- the `VkPushConstantRange::size` to declare
+#   KCloudWeatherPushOffset_<Field>      0 / 4 / 8 / 12
+#   KCloudWeatherPushSpan_<Field>        4 each
+#   KCloudWeatherPushBlockGlsl           the declaration, every member `layout(offset = N)`
+#
+# WHY IT IS A SEPARATE BLOCK FROM `CloudBakePush` (which is also 16 B of `uint`s): the weather bake writes
+# a `Texture2D` and seeds a different field layout (`uSeed`, not `uMode` / `uFrequency`), and one pipeline
+# cannot be handed two different push layouts. The two files share their SHAPE and nothing else, which is
+# exactly what the two hand-written declarations used to say twice.
+#
+# The declaration used to live, hand-written, inside `KCloudBakeWeatherStageGlsl.glsl`, with the size
+# written again twice in C++ (`PushConstantBytes = sizeof(FCloudWeatherPush)` and
+# `sizeof(WeatherPush)`). Now the `.glsl` keeps `//@MAHO_UBO_BLOCK@`, the assembler splices
+# `KCloudWeatherPushBlockGlsl`, and both the range and the push call read
+# `KCloudWeatherPushBlockBytes`.
+#
+# `glslprefix u` reproduces the `uResolution` / `uSeed` / `uReserved0` / `uReserved1` names the kernel
+# reads, so no member needed an `as` clause.
+#
+# STILL 16 B: `VK_KHR_push_constant` guarantees 128 B, and two trailing reserved words keep the row whole
+# so a future seed/flag does not change the range size.
+# =============================================================================================
+block CloudWeatherPush as uPush pushconstant cppprefix CloudWeatherPush glslprefix u;
+
+uint Resolution;   # edge of the weather map being written (256)
+uint Seed;         # deterministic seed of the coverage field
+uint Reserved0;    # keeps the range 16 B
+uint Reserved1;    # keeps the range 16 B

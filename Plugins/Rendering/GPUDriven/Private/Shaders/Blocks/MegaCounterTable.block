@@ -1,0 +1,24 @@
+# =============================================================================================
+# MegaCounterTable.block -- THE single source of truth for the MegaLights counter table
+# (`set 0, binding 15`: `MegaCounterTable { uint uCounters[]; }`).
+#
+#   KMegaCounterTableBinding      15
+#   KMegaCounterTableSet           0
+#   KMegaCounterTableBlockBytes    0 -- one runtime-sized array IS the whole block
+#   KMegaCounterTableOffset_Counters 0 / Span 0
+#
+# A FLAT WORD ARRAY, and the slot meanings are `EMegaLightsCounterType`'s (`KD_COUNTER_PIXELS` 0
+#   .. `KD_COUNTER_MAX_SAMPLES` 6) -- a GLSL `struct` would have to repeat that enum in seven
+#   members the kernel only ever touches through `atomicAdd`, and a `struct` member is not the one
+#   declaration the CPU drains: the host maps this buffer and indexes it by the SAME enum. So the
+#   block is one word array of `KMegaLightsCounterWords` entries, and the enum stays the single
+#   source of the slot meanings on both sides.
+#
+# The host zeroes `KMegaLightsCounterWords * sizeof(uint32_t)` bytes before the pass and reads the
+#   same number back with one invalidate + memcpy, so the array's LENGTH is a host fact and the
+#   declaration stays runtime-sized.
+# =============================================================================================
+block MegaCounterTable buffer binding 15 cppprefix MegaCounterTable;
+
+# `EMegaLightsCounterType` slots 0..6 (`KMegaLightsCounterWords` words, runtime-sized here).
+uint Counters[] as uCounters;

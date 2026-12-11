@@ -1,0 +1,78 @@
+# =============================================================================================
+# SurfaceCacheLighting.block -- THE single source of truth for the W3-2 relight uniform block.
+#
+# `maho_generate_ubo_layout(TARGET SurfaceCache BLOCKS
+#                           Private/Shaders/Blocks/SurfaceCacheLighting.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/SurfaceCache/GeneratedUboLayout/SurfaceCacheLighting.generated.h
+#     KLightingOffset_<Field>   per-field std140 byte offset        (C++ side)
+#     KLightingSpan_<Field>     per-field byte span                 (C++ side)
+#     KLightingBlockBytes       the whole block, padded to its largest alignment
+#     KLightingBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves (the C++ constants above and the `layout(offset = N)` inside the GLSL string)
+# are emitted by ONE std140 pass, so the CPU and the GPU cannot disagree about a field again.
+# `SurfaceCacheShaders.h` pins every offset against the compiler's own `offsetof` with a
+# `static_assert`, and there is no hand-written copy of the block left in either half.
+#
+# WHY THIS FILE EXISTS. The block used to be written out three times -- the C++ record
+# `FSurfaceCacheRelightUniforms`, the `384u` byte count in a `static_assert`, and the hand-written
+# `layout(set = 0, binding = 0) uniform SurfaceCacheLighting { ... } uLight;` in
+# `KSurfaceCacheRelightPrologueGlsl.glsl`. The only guard was `sizeof` against a hand-computed
+# constant, which cannot see a swap of two same-sized rows and says nothing at all about the GLSL.
+# The 384 bytes below are the FROZEN size the shipped kernels read: the field list and its order
+# are the ABI, so appending a row is legal and reordering one is a build failure (every `offsetof`
+# assert after the moved field fails in every translation unit that includes the header).
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment, `#` after a
+# declaration starts a trailing comment that is copied into BOTH generated halves as `//`):
+#
+#   block <GlslBlockName> as <InstanceName> [cppprefix <CppPrefix>] [glslprefix <GlslMemberPrefix>];
+#   <glslType> <FieldName>[<Count>] [as <GlslMemberName>];
+#
+#   <glslType>       float | uint | int | vec2 | vec3 | vec4 | uvec2..4 | ivec2..4 | mat2..4
+#   <FieldName>      the C++ member of `FSurfaceCacheRelightUniforms`, and -- unless `as` overrides
+#                    it -- the GLSL member name prefixed by `glslprefix`
+#   [<Count>]        array length; the LENGTH LIVES HERE, never in the C++ or the GLSL by hand
+#   cppprefix        the C++ constant prefix: K<CppPrefix>Offset_* / K<CppPrefix>Span_* /
+#                    K<CppPrefix>Block{Bytes,Glsl}
+#   glslprefix       what every field's GLSL member name starts with (`u`, the house convention:
+#                    the three kernels are written against `uLight.uSunDirection` etc.)
+#
+# The block declaration the generator emits (the block, member and instance names are FROZEN
+# shader identifiers -- `KSurfaceCacheRelightPrologueGlsl.glsl` and the shipped relight bodies are
+# written against `uLight`):
+#
+#   layout(std140, set = 0, binding = GD_UBO_BINDING) uniform SurfaceCacheLighting { ... } uLight;
+#
+# `GD_UBO_BINDING` stays a MACRO: `SubstituteUboBlockMarker` (SurfaceCacheShaders.h) emits its
+# value from the same `UniformBindingCount = 1` slot the descriptor-set layout and the bind call
+# use (`SurfaceCacheModule.cpp`), so no shader text hard-codes a binding number.
+#
+# ADDING A FIELD (the whole procedure; nothing is copied by hand):
+#   1. add one line here, in the position the field occupies in the block;
+#   2. add the member with the SAME name to `FSurfaceCacheRelightUniforms` in
+#      `SurfaceCacheShaders.h` (and, if it is an array, its `sizeof` assert next to the others);
+#   3. rebuild -- the generated header, the GLSL block and the `static_assert`s all move together.
+# =============================================================================================
+block SurfaceCacheLighting as uLight cppprefix Lighting glslprefix u;
+
+# Rows 0..9: the sun / sky / tuning rows (10 vec4 = the block's frozen 160 B prologue).
+vec4 SunDirection;   # xyz = direction TOWARDS the sun (WORLD, unit), w unused
+vec4 SunColorHdr;    # rgb = HDR sun radiance, w unused
+vec4 SkyAmbient;     # rgb = the constant fallback ambient, w = bUseSkySh
+vec4 Params;         # x = indirect gain, y = legacy hysteresis, z = atlas edge, w = depth tolerance
+vec4 Window;         # x = tile count, y = lights per tile, z = frame, w = bSecondMoment
+vec4 History;        # x = max frames, y = kappa, z = min weight, w = max weight
+vec4 Tiles;          # x = tile edge, y = bIndirect, z = direction count, w = trace scale
+vec4 Sdf;            # xyz = clipmap WrapAnchor, w = voxel size
+vec4 SdfParams;      # x = max distance, y = resolution, z = bSdfValid, w = shadow bias
+vec4 ShadowParams;   # x = bShadow, y = max trace distance, z = step scale, w = max steps
+
+# Rows 10..18: the nine L2 sky SH coefficients (144 B).
+vec4 Sh[9];          # the nine L2 coefficients
+
+# Row 19 + rows 20..23: the SDF-AO / shadow-map tail.
+vec4 Extra;          # x = bSdfAo, y = ao distance, z = bShadowMapValid, w reserved
+mat4 WorldToShadow;  # COLUMN major

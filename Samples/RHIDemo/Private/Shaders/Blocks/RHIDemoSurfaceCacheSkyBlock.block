@@ -1,0 +1,16 @@
+# =============================================================================================
+# RHIDemoSurfaceCacheSkyBlock.block -- the P3.9 sky probe's uniform block (144 B).
+#
+# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
+# Private/Shaders/Blocks/RHIDemoSurfaceCacheSkyBlock.block)` emits KSurfaceCacheSkyBlockBytes (144) +
+# offsets + KSurfaceCacheSkyBlockGlsl; the marker sits in
+# `Private/Shaders/KSurfaceCacheSkyProbeBody.glsl`.
+#
+# `FSurfaceCacheSkyUniforms` (`float Directions[8][4]` + `float Params[4]`) is the flat mirror; the
+# offsets of both arrays and the 144 B size are pinned against the generated constants in `Main.cpp`.
+# std140: eight direction rows (128 B) + one parameter row (16 B) = 144 B.
+# =============================================================================================
+block SurfaceCacheSkyBlock as uSky uniform set 0 binding 0 cppprefix SurfaceCacheSky;
+
+vec4 uDirections[8]; # xyz = a world-space direction to fetch, w unused
+vec4 uParams;        # x = the direction count, yzw reserved

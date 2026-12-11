@@ -1,0 +1,38 @@
+# =============================================================================================
+# StreamingFinalizePush.block -- THE single source of truth for the emit kernel's push constant
+# (`StreamingFinalizePush as uFinal` on the GPU, `FFeedbackFinalizePushConstants` on the CPU).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingFinalizePush.block)` turns this file into, at BUILD
+# time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingFinalizePush.generated.h
+#     KStreamingFinalizePushBlockBytes      the whole block (16 B) -- EXACTLY the
+#                                           `VkPushConstantRange::size` the pipeline declares
+#     KStreamingFinalizePushOffset_<Field>  per-field std430 byte offset   (C++ side)
+#     KStreamingFinalizePushSpan_<Field>    per-field byte span            (C++ side)
+#     KStreamingFinalizePushBlockGlsl       the GLSL declaration, every member `layout(offset = N)`
+#
+# WHY: three hand-written declarations again (`FFeedbackFinalizePushConstants`, the
+# `layout(push_constant) uniform StreamingFinalizePush { ... } uFinal;` inside
+# `KStreamingFeedbackFinalizeGlsl.glsl`, and the `16u` push range). The last two words
+# (`Reserved0` / `Reserved1`) exist only to keep the block 16 B, which is exactly the kind of fact a
+# hand-maintained triple gets wrong: dropping one of them on the shader side alone would silently shift
+# nothing, while dropping one on the C++ side would shrink the range and truncate `MaxRequests` on the
+# device.
+#
+# Now:
+#   * `StreamingFeedback.h` includes the generated header inside `namespace Maho` next to the struct and
+#     pins every field with `static_assert(offsetof(...) == K...Offset_...)`;
+#   * `KStreamingFinalizePushBlockBytes` is both the declared push range and the pushed size;
+#   * `KStreamingFeedbackFinalizeGlsl` keeps `//@MAHO_UBO_BLOCK@` where its hand-written declaration used
+#     to sit and the assembler splices the generated text there.
+#
+# SYNTAX: see `StreamingProducePush.block`. A push constant carries no `set` / `binding` clause.
+# =============================================================================================
+block StreamingFinalizePush as uFinal pushconstant cppprefix StreamingFinalizePush;
+
+uint BucketCount;      # buckets to walk (one lane per bucket; the dispatch's upper bound)
+uint MaxRequests;      # slots in the compact output array (a request beyond it is counted, not stored)
+uint Reserved0;        # keeps the range 16 B: the emit path has no third input yet
+uint Reserved1;        # keeps the range 16 B: the emit path has no fourth input yet

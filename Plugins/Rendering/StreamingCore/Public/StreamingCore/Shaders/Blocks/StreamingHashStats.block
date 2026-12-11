@@ -1,0 +1,32 @@
+# =============================================================================================
+# StreamingHashStats.block -- THE single source of truth for the hash-build telemetry SSBO
+# (`StreamingHashStats`; the resident `StreamingCore.FeedbackStats` buffer, Set 0 storage slot 2).
+#
+# `maho_generate_ubo_layout(TARGET StreamingCore BLOCKS
+#     Public/StreamingCore/Shaders/Blocks/StreamingHashStats.block)` turns this file into, at BUILD time,
+#
+#   <build>/Plugins/StreamingCore/GeneratedUboLayout/StreamingHashStats.generated.h
+#     KStreamingHashStatsBlockBytes    the FIXED header (0 B): one runtime-sized array, nothing else
+#     KStreamingHashStatsBinding       the descriptor binding the generated GLSL declares (14)
+#     KStreamingHashStatsSet           the descriptor set (0)
+#     KStreamingHashStatsOffset_<F> / KStreamingHashStatsSpan_<F>
+#     KStreamingHashStatsBlockGlsl     the GLSL declaration
+#
+# WHY: this is the "no request is ever silently lost" counter block -- `uStats[0]` is the probe-budget
+# overflow, `[1]` the claimed buckets, `[2]` the accepted hits. The CPU drains exactly
+# `KFeedbackStatsBytes` (`sizeof(FFeedbackStatsGpu)`: three counters + one reserved word) out of it and
+# `FillBuffer`s the same bytes before every burst; that record is the CPU mirror of the four words this
+# file declares, so the C++ side and the shader agree on a WIDTH. The word indices themselves stay the
+# kernel's contract -- the `.block` owns the buffer's binding, access and layout, not a packed struct
+# the producer never uploads.
+#
+# The SAME physical buffer is the emit pass's OUTPUT under a different block name
+# (`StreamingFinalizeOutput`); both sit at `binding = 14`, which
+# `Private/StreamingCoreShaderBlocks.h` pins at compile time.
+#
+# SYNTAX: `buffer` = std430 shader-storage block; an explicit `binding` is mandatory; `[]` only on the
+# last member. See `StreamingProducePush.block` for the full grammar.
+# =============================================================================================
+block StreamingHashStats buffer binding 14 cppprefix StreamingHashStats;
+
+uint uStats[];  # [0] = probe-budget overflow, [1] = claimed buckets, [2] = accepted hits, [3] = reserved

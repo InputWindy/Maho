@@ -1,0 +1,44 @@
+# =============================================================================================
+# SdfCullPush.block -- THE single source of truth for `VoxelSDF.CullObjectsToClipmap`'s PUSH CONSTANT
+#                      range (3 `vec4` rows, 48 B; ported from `GlobalDistanceField.usf:104-149`).
+#
+# `maho_generate_ubo_layout(TARGET VoxelSDF BLOCKS Private/Shaders/Blocks/SdfCullPush.block ...)`
+# turns this file into, at BUILD TIME,
+#
+#   <build>/Plugins/VoxelSDF/GeneratedUboLayout/SdfCullPush.generated.h
+#     KSdfCullPushOffset_<Field>   per-field std430 byte offset          (C++ side)
+#     KSdfCullPushSpan_<Field>     per-field byte span                   (C++ side)
+#     KSdfCullPushBlockBytes       the range size = the `VkPushConstantRange::size` to declare (48)
+#     KSdfCullPushBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# WHY THIS FILE EXISTS. The block used to be written twice: hand-written in `KSdfCullObjectsGlsl.glsl`
+# (`layout(push_constant) uniform SdfCullPush { ... } uPush;`) and, on the CPU side, as the struct
+# `FSdfCullPushConstants` whose only guard was `static_assert(sizeof(...) == 48)` -- a hand-counted
+# literal, and the pipeline declared `sizeof` again. A fourth row added to the GLSL block would have left
+# the pipeline one row short, silently.
+#
+# `KSdfCullPushBlockBytes` IS `Desc.PushConstantBytes` and the byte count
+# `IRHICommandList::PushComputeConstants` uploads, and each field is pinned against
+# `offsetof(FSdfCullPushConstants, <Field>)` in `VoxelSDFShaders.h`.
+#
+# Positions are TRANSLATED-world (camera-relative), which is what lets the cull test run at 200 km without
+# a precision cliff.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> as <InstanceName> pushconstant [cppprefix <P>] [glslprefix <G>];
+#   <glslType> <FieldName>;
+#
+# A `pushconstant` block takes NO `set` / `binding` (not descriptor-backed), is laid out std430, and
+# `glslprefix u` is why the members below are `uRingCenterRadius .. uCounts` in the shader.
+# =============================================================================================
+block SdfCullPush as uPush pushconstant cppprefix SdfCullPush glslprefix u;
+
+# Ring centre in translated world (`xyz`) + the influence radius (`w`).
+vec4 RingCenterRadius;
+
+# Ring half extent in translated world (`xyz`); `w` is unused and stays zero.
+vec4 RingExtent;
+
+# `x` = object count, `y` = list capacity, `z` = cascade index, `w` = unused.
+uvec4 Counts;

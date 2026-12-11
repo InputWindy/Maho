@@ -1,0 +1,45 @@
+# =============================================================================================
+# VTPageTableRasterPush.block -- THE single source of truth for the page-table painter's PUSH
+#                                CONSTANT range (`PageTableUpdate.usf:21-110`, W3-3).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS
+#                           Private/Shaders/Blocks/VTPageTableRasterPush.block ...)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/VirtualTexture/GeneratedUboLayout/VTPageTableRasterPush.generated.h
+#     KVTRasterPushOffset_<Field>  per-field std430 byte offset          (C++ side)
+#     KVTRasterPushSpan_<Field>    per-field byte span                   (C++ side)
+#     KVTRasterPushBlockBytes      the range size = the `VkPushConstantRange::size` to declare
+#     KVTRasterPushBlockGlsl       the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves come out of ONE std430 pass. `KVTRasterPushBlockBytes` IS the
+# `Desc.PushConstantBytes` value and the number of bytes `PushComputeConstants` uploads; nothing
+# recomputes it from a `sizeof` or a hand-counted `4 * sizeof(std::uint32_t)`.
+#
+# WHY THIS FILE EXISTS. The block used to be written twice:
+#   - `KVTPageTableRasterGlsl.glsl`     (`layout(push_constant) uniform VTPageTableRasterPush { ... }`)
+#   - `VirtualTextureModule.cpp`        (`sizeof(std::uint32_t) * 4u` for the range, and a bare
+#                                        `const std::uint32_t Push[4] = { ... }` for the payload)
+# so a fifth word added to the block would have left the pipeline declaring 16 bytes while the shader
+# read 20 -- silently, with the extra word reading whatever the previous dispatch left behind.
+#
+# The GLSL block name (`VTPageTableRasterPush`) and instance name (`uRasterPush`) are FROZEN: the kernel
+# body reads `uRasterPush.FirstUpdate` / `NumUpdates` / `OriginX` / `OriginY`.
+#
+# SYNTAX (UTF-8, no BOM, LF; one declaration per line; `#` starts a comment):
+#
+#   block <GlslBlockName> as <InstanceName> pushconstant [cppprefix <CppPrefix>] [glslprefix <Prefix>];
+#   <glslType> <FieldName>;
+#
+# A `pushconstant` block takes NO `set` and NO `binding` (push constants are not descriptor-backed), its
+# layout is std430 (Vulkan's own pairing) and `cppprefix`/`glslprefix` name the C++ constants / the GLSL
+# members: `glslprefix u` is why the four members below are `uFirstUpdate .. uOriginY` in the shader.
+# =============================================================================================
+block VTPageTableRasterPush as uRasterPush pushconstant cppprefix VTRasterPush glslprefix u;
+
+# The window of update rectangles this dispatch owns inside `uUpdates`.
+uint FirstUpdate;
+uint NumUpdates;
+# The registration's block origin inside a SHARED page-table address space (0 for a private table).
+uint OriginX;
+uint OriginY;

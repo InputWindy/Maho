@@ -1,0 +1,31 @@
+# =============================================================================================
+# FoliageBlades.block -- THE single source of truth for the compact blade list (Set 0, `binding 12`).
+#
+# `maho_generate_ubo_layout(TARGET Foliage BLOCKS Private/Shaders/Blocks/FoliageBlades.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GameEngine/WorldFX/Foliage/GeneratedUboLayout/FoliageBlades.generated.h
+#     KFoliageBladesBlockBytes    the FIXED header of the block (0: the runtime-sized array starts at byte 0)
+#     KFoliageBladesOffset_Blades (0) / KFoliageBladesSpan_Blades (0 -- unbounded)
+#     KFoliageBladesBinding / KFoliageBladesSet   the `binding = 12` / `set = 0` the GLSL text declares
+#     KFoliageBladesBlockGlsl     the GLSL declaration, the member carrying `layout(offset = N)`
+#
+# from ONE std430 pass. The array is RUNTIME-SIZED (`[]`), which is legal only as the LAST member of a
+# `buffer` block: the bound comes from the bound buffer's byte size, never from this declaration, and
+# `K<Prefix>BlockBytes` is therefore the offset where the array BEGINS (0).
+#
+# WHY THE ARRAY IS `uint` AND NOT A RECORD: a `vec4` / struct declaration would carry the packed yaw/scale
+# word through a float register, and a driver is free to canonicalise a signalling NaN on the way --
+# integers are never canonicalised. The record is EIGHT `uint` words per blade, decoded by
+# `FoliageDecodeBlade` in `KFoliageGlsl.glsl`; `FFoliageBladeGpu` / `KFoliageBladeGpuBytes` (32 B) in
+# `IFoliage.h` are the C++ mirror of those eight words, and the header pins
+# `KFoliageBladeGpuBytes == 8 * sizeof(std::uint32_t)`.
+#
+# ACCESS: no `readonly` / `writeonly` clause -- the SAME declaration is spliced into the vertex stage
+# (which only reads it) and into `Foliage.Generate` (which only appends through `atomicAdd`). The
+# generated text is a plain `buffer`, which both stages may use; a fixed qualifier could not be, and
+# duplicating the declaration per stage would be the second source of truth this file removes.
+# =============================================================================================
+block FoliageBlades as uBladeBuffer buffer set 0 binding 12 cppprefix FoliageBlades;
+
+uint Blades[] as uBlades;   # eight words per blade: world XZ / height / packed yaw-scale / tint / bend

@@ -1,0 +1,50 @@
+# =============================================================================================
+# CullView.block -- THE single source of truth for the per-view CULL / LOD uniform block.
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/CullView.block)` turns
+# this file, at BUILD time, into
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/CullView.generated.h
+#     KCullViewOffset_<Field>   per-field std140 byte offset   (C++ side)
+#     KCullViewSpan_<Field>     per-field byte span            (C++ side)
+#     KCullViewBlockBytes       the whole block (256 B)
+#     KCullViewBlockGlsl        the GLSL declaration, every member carrying `layout(offset = N)`
+#
+# and BOTH halves are emitted by ONE std140 pass, so `FGPUDrivenCullView` in `GPUDrivenInternal.h`
+# (which pins every offset with `offsetof`) and the GLSL the kernels read cannot disagree again.
+#
+# WHO READS IT: the six kernels that share the ONE per-view upload
+# `FGPUDrivenCullView` (`KCullViewBytes` = 256 B, bound at `set 0, binding 0`):
+#   `GPUDriven.Cull`, `GPUDriven.Phase2`, `GPUDriven.HierarchyCull`, `GPUDriven.BvhCull`,
+#   `GPUDriven.StreamingFeedback`, `GPUDriven.SwRaster` and the three plan-B `NanoObject*` passes.
+#
+# WHY EVERY KERNEL NOW DECLARES THE *WHOLE* BLOCK (it grew from a 208 / 224 / 240 B prefix):
+#   a prefix of a layout is still a second layout. A kernel that declared the block "up to `uLod`"
+#   silently became a different ABI the moment a field was appended, and nothing on the build side
+#   could see it -- exactly the trap the decal stage documented when it replaced its own truncated
+#   copy of `EnvironmentBlock` with the generated one (`KDecalFragmentShader.glsl`). The buffer is
+#   ONE 256 B `FGPUDrivenCullView` upload published once per view per frame, the descriptor range is
+#   the whole buffer, and every field above keeps the byte offset it always had (the generated
+#   `layout(offset = N)` values are the C++ `offsetof` values), so declaring all of it changes no
+#   byte a kernel reads -- it only deletes the copies that could drift.
+#
+# `glslprefix u` + the C++ field names give the GLSL member names the kernel bodies were written
+# against (`uPlanes`, `uViewProj`, ...); the four fields whose GLSL spelling differs from the C++
+# member carry an explicit `as` (`BvhParams` -> `uBvh`, ...). The `cppprefix CullView` makes the
+# generated constants `KCullViewOffset_*` / `KCullViewBlockBytes` -- the exact names
+# `GPUDrivenInternal.h` and `GPUDrivenModule.cpp` already use.
+#
+# ADDING A FIELD: add one line here, in the position it occupies, and the member with the SAME name
+# to `FGPUDrivenCullView`; the `offsetof` asserts in `GPUDrivenInternal.h` fail the build in every
+# translation unit if the two disagree.
+# =============================================================================================
+block CullView as uView cppprefix CullView glslprefix u;
+
+vec4 Planes[6];           # xyz = unit inward normal, w = d (inside when dot(n, p) + d >= 0)
+mat4 ViewProj;            # world -> clip of the view this kernel culls / projects with
+vec4 CameraPos;           # xyz = eye, w = the Cluster-LOD normalized screen-space error budget
+vec4 Params;              # x = count, y = per-bucket capacity, z = range count, w = occlusion armed
+vec4 BvhParams as uBvh;   # x = hierarchy armed, y = mask width, z = TLAS node count, w = mask height
+vec4 LodParams as uLod;   # x = LodScale, y = LodScaleHW, z = the view's near plane (0 = unknown), w = EWave3CullFlag bits
+vec4 SwParams as uSw;     # x = SW split threshold (pixels), y = pixels per NDC unit, zw = the view's pixel extent
+vec4 NanoParams as uNano; # x = the plan-B queue base in WORDS, y / z = node / cluster capacity, w = plan-B recorded

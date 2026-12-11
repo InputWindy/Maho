@@ -1,0 +1,55 @@
+# =============================================================================================
+# VsmBlock.block -- THE single source of truth for the VSM variant's `set 0` uniform block.
+#
+# `maho_generate_ubo_layout(TARGET GPUDriven BLOCKS Private/Shaders/Blocks/VsmBlock.block)` turns this
+# file, at BUILD time, into
+#
+#   <build>/Plugins/GPUDriven/GeneratedUboLayout/VsmBlock.generated.h
+#     KVsmOffset_<Field> / KVsmSpan_<Field> / KVsmBlockBytes (11 888) / KVsmBlockGlsl
+#     KVsmStructBytes_Projections (176) / KVsmStride_Projections (176) / KVsmOffset_Projections_<Member>
+#
+# from ONE std140 pass, so `FGPUDrivenVsmBlock`'s `offsetof` asserts in `GPUDrivenInternal.h` and the
+# `layout(offset = N)` inside the GLSL the `GD_VIRTUAL_SHADOW_MAP` fragment variant splices are the same
+# arithmetic. The block used to be a hand-written `layout(set = 0, binding = GD_VSM_BINDING, std140)`
+# declaration inside `KFragmentShaderBodyVsm.glsl`, with a hand-computed `4 * 16 + 24 * 16 + 65 * 176`.
+#
+# THE RECORD IS `external`, AND THAT IS LOAD-BEARING:
+#   `VsmProjection` is DEFINED by the mechanism that owns it -- `Plugins/VirtualShadowMap`'s
+#   `KVsmCoreBodyGlsl.glsl:35` (`struct VsmProjection { mat4 WorldToShadowUV; ... }`), which its page-marking
+#   / page-raster / SMRT kernels and its projection SSBO all read. `KVsmCoreGlsl` is spliced AHEAD of this
+#   plugin's `KFragmentShaderBodyVsm` (`GPUDrivenModule.cpp`: `Source.append(KVsmSamplingGlsl)`), so a second
+#   definition here would be a redefinition error. `external` therefore emits NO GLSL for the record: the
+#   generated text only documents it and lays its members out. The member NAMES AND ORDER below must stay
+#   word-for-word identical to the mechanism's definition, or every `uVsmProjections[i].<member>` the body
+#   reads would be a member that record does not have.
+#
+# WHO READS IT: the `GD_VIRTUAL_SHADOW_MAP` fragment variant, at the slot `GPUDrivenVsmUniformSlot(...)`
+# returns (0..3 depending on which of the cascade / environment / GI blocks precede it). The generator
+# emits `binding = GD_UBO_BINDING` and the assembler re-defines that macro to the derived slot at the splice
+# position, exactly like the environment / cascade / GI / froxel blocks, so no number is written by hand.
+# `GD_VSM_POOL_BINDING` and the `usampler2D uVsmPool` declaration are NOT part of the block: the pool is a
+# sampled image, and it stays in the body where it always was.
+#
+# WHY THE PROJECTIONS RIDE THE UNIFORM GROUP: `binding 16` / `17` / `18` are the froxel light grid and the
+# SurfaceCache card pair, and displacing either would make the two channels mutually exclusive for no
+# reason. 65 x 176 B is 11 440 B plus the 448 B of header rows, i.e. still inside the 16 KiB a Vulkan
+# implementation must offer, and exactly what eight local lights (17 clipmap levels + 8 x 6 faces) need.
+# =============================================================================================
+block VsmBlock as uVsm cppprefix Vsm glslprefix uVsm;
+
+# The mechanism's 176 B record, declared for its LAYOUT only (`external`: the host shader defines it).
+struct VsmProjection external
+{
+    mat4  WorldToShadowUV;  # world -> shadow uv (xy in [0, 1], z = Reverse-Z depth)
+    mat4  ShadowViewToClip; # shadow view -> clip (the footprint arithmetic)
+    uvec4 Meta;             # x = pageTableBase, y = mip, z = levelTexels, w = flags
+    vec4  Params;           # x = resLodBias, y = globalLodBias, z = clipmapLevel / minMip, w = SourceRadius (m)
+    vec4  LightParams;      # clipmap: xyz = origin, w = near level radius; local: xyz = light position, w = radius
+};
+
+vec4  Params;              # x = projection count, y = clipmap level count, z = near level radius, w = directional armed
+vec4  RayParams;           # x = SMRTRayLengthScale (per unit of view depth), y = cones per pixel, z = steps, w = depth bias
+vec4  RayParams2;          # x = slope clamp, y = world size of one pixel at 1 m, z = SMRT on, w = local shadows on
+vec4  SunDirection;        # xyz = the direction TOWARD the sun (unit), w = tan(halfFovY) (the normal-bias scale)
+uvec4 LocalShadow[24];     # [LightIndex >> 2] component [LightIndex & 3] = projection index + 1, 0 = none
+VsmProjection Projections[65]; # the published records: the clipmap levels first, then one per local light face
