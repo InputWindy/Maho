@@ -625,6 +625,36 @@ inline const std::string KVsmPageRasterFragmentGlsl =
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 4b) S3 — the per-PAGE init (the far-plane write that replaces the whole-pool clear)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The per-page init VERTEX stage: one full-viewport triangle, no vertex buffer, no push constant.
+///
+/// Paired with `KVsmPageRasterFragmentGlsl` (which writes `floatBitsToUint(gl_FragCoord.z)` into the `R32_UInt`
+/// pool), one `Draw(3)` inside a page's viewport/scissor writes that page's texels to the far plane. It is the
+/// mechanism that lets the pool PERSIST across frames — the whole-pool clear it replaces destroyed every
+/// cached page's depth, which is what made the sun shadow depend on the frame budget
+/// (`docs/ue_distill/vsm_o6_page_draw_commands.md` §4 states the failure and UE's per-page init).
+#include "Shaders/KVsmPageInitVertexBodyGlsl.glsl.h"
+
+inline constexpr auto KVsmPageInitVertexProgramParts =
+	VsmJoinParts(VsmPreambleParts(), VsmSourceParts(KVsmPageInitVertexBodyGlsl));
+
+/// @brief THE description of the per-page init VERTEX stage (`VirtualShadowMap.PageInitVertex`).
+inline constexpr FShaderProgramDesc KVsmPageInitVertexProgramDesc = {
+	"VirtualShadowMap.PageInitVertex",
+	EShaderStageType::Vertex,
+	KVsmPageInitVertexProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KVsmPageInitVertexProgramDesc).IsLegal(),
+	"`VirtualShadowMap.PageInitVertex` must satisfy the assembly contract at BUILD time: one `Preamble` "
+	"carrying the ONE `#version` line, first, and a body that declares nothing");
+
+/// @brief The complete per-page init vertex source.
+inline const std::string KVsmPageInitVertexGlsl = AssembleShaderProgram(KVsmPageInitVertexProgramDesc);
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
 // 5) S7 — the SMRT evaluation pass (a receiver grid into an R32_SFloat image)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 

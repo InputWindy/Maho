@@ -94,11 +94,23 @@ inline const std::string KVsmMarkPagesFromPixelsLayoutGlsl =
 	+ ", local_size_y = " + std::to_string(KVsmPageMarkerGroupSize)
 	+ ", local_size_z = 1) in;\n";
 
+/// @brief `#define` line selecting the `sampler2D` (D32_SFloat) depth variant, as ONE generated part.
+inline constexpr std::string_view KVsmMarkPagesFromPixelsFloatDepthDefine =
+	"#define VSM_MARK_DEPTH_SAMPLER_FLOAT 1\n";
+
+/// @brief `#define` line selecting the `usampler2D` (R32_UInt float bits) depth variant.
+inline constexpr std::string_view KVsmMarkPagesFromPixelsUIntDepthDefine =
+	"#define VSM_MARK_DEPTH_SAMPLER_FLOAT 0\n";
+
 /// @brief The parts of the complete per-pixel marking source, in the exact byte order it compiles in.
+///
+/// The `#define` part is present in BOTH variants (as `0` here and `1` in the float twin below) so the body's
+/// `#if VSM_MARK_DEPTH_SAMPLER_FLOAT` always reads a macro this header wrote, never an undefined identifier.
 inline const auto KVsmMarkPagesFromPixelsProgramParts =
 	VsmJoinParts(VsmPreambleParts(), VsmSourceParts(KVsmCoreGlsl),
 		VsmSourceParts(KVsmMarkPagesFromPixelsOriginNote),
 		VsmSourceParts(KVsmMarkPagesFromPixelsLayoutGlsl),
+		VsmSourceParts(KVsmMarkPagesFromPixelsUIntDepthDefine),
 		VsmMarkedParts(KVsmMarkPagesFromPixelsBodyGlsl, KVsmMarkPagesFromPixelsBodyBlocks));
 
 /// @brief THE description of the per-pixel page-marking compute program.
@@ -111,6 +123,34 @@ inline const FShaderProgramDesc KVsmMarkPagesFromPixelsProgramDesc = {
 /// @brief The complete per-pixel marking compute source, through the renderer's ONE assembler.
 inline const std::string KVsmMarkPagesFromPixelsGlsl =
 	AssembleShaderProgram(KVsmMarkPagesFromPixelsProgramDesc);
+
+// ── The D32_SFloat sampling variant (the second legal depth carrier) ─────────────────────────────
+//
+// The SAME body, compiled with `VSM_MARK_DEPTH_SAMPLER_FLOAT` = 1: `uniform sampler2D` instead of
+// `uniform usampler2D` and a direct `texelFetch(...).r`, i.e. the exact twin of the `R32_UInt` path for a
+// `D32_SFloat` attachment. Both variants exist because the descriptor's sampler TYPE must match the image's
+// format; which one `Record` binds is decided per frame from `FVsmGpuPageMarkerDesc::DepthFormat`, which the
+// host fills from `IRenderKitService::GetSceneDepthFormat()`. The mechanism's arithmetic (device depth ->
+// clip.w -> `RadiusWorld` -> mip) is one body, so the two variants cannot drift.
+
+/// @brief The parts of the `D32_SFloat` variant: the UInt program with its `#define` set to `1`.
+inline const auto KVsmMarkPagesFromPixelsFloatProgramParts =
+	VsmJoinParts(VsmPreambleParts(), VsmSourceParts(KVsmCoreGlsl),
+		VsmSourceParts(KVsmMarkPagesFromPixelsOriginNote),
+		VsmSourceParts(KVsmMarkPagesFromPixelsLayoutGlsl),
+		VsmSourceParts(KVsmMarkPagesFromPixelsFloatDepthDefine),
+		VsmMarkedParts(KVsmMarkPagesFromPixelsBodyGlsl, KVsmMarkPagesFromPixelsBodyBlocks));
+
+/// @brief THE description of the `D32_SFloat` variant (`VirtualShadowMap.MarkPagesFromPixelsFloat`).
+inline const FShaderProgramDesc KVsmMarkPagesFromPixelsFloatProgramDesc = {
+	"VirtualShadowMap.MarkPagesFromPixelsFloat",
+	EShaderStageType::Compute,
+	KVsmMarkPagesFromPixelsFloatProgramParts,
+};
+
+/// @brief The complete `D32_SFloat` variant source.
+inline const std::string KVsmMarkPagesFromPixelsFloatGlsl =
+	AssembleShaderProgram(KVsmMarkPagesFromPixelsFloatProgramDesc);
 
 /// @brief **DIAGNOSTIC-ONLY** -- the pre-desc assembly of the per-pixel marking source (oracle of `B2.F1`).
 [[nodiscard]] inline std::string VsmBuildMarkPagesFromPixelsGlslLegacy()

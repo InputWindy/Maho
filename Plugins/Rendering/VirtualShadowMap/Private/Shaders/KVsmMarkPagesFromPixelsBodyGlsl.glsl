@@ -22,7 +22,20 @@
 // surface offsets the footprint arithmetic reads are the ones the CPU uploads by construction.
 //@MAHO_UBO_BLOCK@
 
+// The depth carrier has TWO legal formats and the host picks the VARIANT at run time from the live
+// `IRenderKitService::GetSceneDepthFormat()` (`VsmGpuPageMarkerDesc::DepthFormat`), never from a build flag:
+//   - `R32_UInt` holding `floatBitsToUint(ReverseZDepth)` -> `usampler2D` + `uintBitsToFloat` (the frozen
+//     mechanism contract, `VsmShaders.h:14-18`);
+//   - `D32_SFloat` (the engine's own `"Scene3DDepth"`, `RenderKitModule.cpp:132`) -> `sampler2D` and the
+//     fetched `r` IS the device depth. A `D32_SFloat` view cannot be bound to a `usampler2D` (a descriptor
+//     type mismatch, i.e. a validation error, not a wrong picture), and copying the depth into an
+//     `R32_UInt` mirror every frame would be a whole extra pass for one bit-cast — so the sampler TYPE is
+//     what has to differ, which is why the two variants exist at all.
+#if VSM_MARK_DEPTH_SAMPLER_FLOAT
+layout(set = 0, binding = 4) uniform sampler2D VsmSceneDepth;
+#else
 layout(set = 0, binding = 4) uniform usampler2D VsmSceneDepth;
+#endif
 //@MAHO_UBO_BLOCK@
 //@MAHO_UBO_BLOCK@
 
@@ -271,10 +284,15 @@ void main()
   // already is Vulkan's y-down NDC (`Math/IMath.h:504-548` mirrors `M(1,1)`), and the flip may happen
   // exactly ONCE, in the host's matrix — flipping again mirrors every shadow.
   //
-  // The depth carrier is `R32_UInt` holding `floatBitsToUint(ReverseZDepth)` — the mechanism's own texture
-  // contract (`VsmShaders.h:14-18`, `IVirtualShadowMap.h:26`) — so the value is bit-cast back, never
-  // sampled through the sampler's filtering. `0` is the far plane / a cleared texel.
+  // The depth carrier is `R32_UInt` holding `floatBitsToUint(ReverseZDepth)` OR the engine's own
+  // `D32_SFloat` (see the declaration at the head of this file): the two branches differ ONLY in how the
+  // texel becomes a float. `0` is the far plane / a cleared texel in both formats, so the rejection below
+  // is format independent.
+#if VSM_MARK_DEPTH_SAMPLER_FLOAT
+  float DeviceZ = texelFetch(VsmSceneDepth, ivec2(Pixel), 0).r;
+#else
   float DeviceZ = uintBitsToFloat(texelFetch(VsmSceneDepth, ivec2(Pixel), 0).r);
+#endif
   if (!(DeviceZ > 0.0))
   {
     return;

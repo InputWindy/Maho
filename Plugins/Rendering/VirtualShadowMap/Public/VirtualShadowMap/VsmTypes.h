@@ -1464,7 +1464,11 @@ struct FVsmMeshPageRasterDesc
 	/// @brief The casters to consider. Each is drawn ONCE per page it can reach, with its own transform.
 	std::span<const FVsmMeshCasterDraw> Casters{};
 
-	/// @brief Clears the whole physical pool to the far plane before rasterizing.
+	/// @brief Initialise each page of `Pages` to the far plane before rasterising it (the per-page init draw).
+	///
+	/// Not a whole-pool clear: the pages this call draws start at the far plane and every cached page keeps its
+	/// depth, which is what makes the page cache — and therefore a frame's shadow — independent of how many
+	/// frames were rendered before it. See the matching field in `IVirtualShadowMap.h`.
 	bool bClearPool = true;
 
 	/// @brief The pages to render; `nullptr` means "the pages this frame marked" (`GetRasterItems()`).

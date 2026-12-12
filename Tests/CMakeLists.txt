@@ -87,6 +87,11 @@ set(MAHO_TEST_SOURCES
 	# whether the sampler ever reaches the page that exists (D3). Graded against `VirtualShadowMap/VsmMath.h`
 	# with no device at all; the GPU page-marking coverage contract is NOT here (see the file header).
 	Private/VsmSunShadowContractTests.cpp
+	# Round 8A: the O6 page -> caster BUCKET contract -- conservativeness (no caster a page can reach is
+	# dropped), `[FirstIndex, IndexCount)` range consistency (the records partition the flat caster list, the
+	# shape a page draw command reads) and page coverage >= 99 % for a caster set that blankets the footprint.
+	# Graded against `VirtualShadowMap/VsmMath.h` §3d with no device and no service.
+	Private/VsmGpuPageChainContractTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -206,6 +211,7 @@ maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
 maho_add_contract_test(Material.SsboCapacityContract material)
 maho_add_contract_test(RenderKit.DebugViewBypassesExposure renderkit)
 maho_add_contract_test(Vsm.SunShadowContract vsm)
+maho_add_contract_test(Vsm.GpuPageChainContract vsm)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

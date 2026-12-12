@@ -1211,27 +1211,32 @@ void FSceneRendererModule::RecordVirtualShadowMapPass(Maho::IRDGBuilder& RDG)
 
 				// ── Can the GPU page chain legally record THIS frame? ────────────────────────────────
 				//
-				// Three conditions, every one of them READ from live state — no constant, no switch:
+				// Every condition is READ from live state — no constant, no switch:
 				//
-				//  1. **The depth carries the mechanism's format.** The marker's contract is `R32_UInt`
-				//     holding `floatBitsToUint(ReverseZDepth)` (`IVirtualShadowMap.h:26`); the kernel
-				//     declares `uniform usampler2D VsmSceneDepth` and bit-casts the fetched word back to
-				//     float (`VsmGpuPageMarkerShaders.h:100, 352`). `IRenderKitService`'s `"Scene3DDepth"`
-				//     is `D32_SFloat` (`RenderKitModule.cpp:87, 527`), and binding a `D32_SFloat` view to
-				//     a `usampler2D` is a descriptor / sampler-type mismatch — a validation error, not a
-				//     wrong picture (R13). The check reads the LIVE format every frame, so the moment the
-				//     frame publishes an `R32_UInt` depth mirror the chain arms itself with no edit here.
+				//  1. **The depth carries a format M4-A can sample.** M4-A compiles BOTH variants — `R32_UInt`
+				//     float bits (`uniform usampler2D` + `uintBitsToFloat`) and the engine's own `D32_SFloat`
+				//     (`IRenderKitService`'s `"Scene3DDepth"`, `RenderKitModule.cpp:132`) — and
+				//     `FVsmGpuPageMarkingPassDesc::DepthFormat` tells it which one to bind. A `D32_SFloat` view
+				//     cannot be bound to a `usampler2D`, so the format has to CHOOSE the sampler; any other
+				//     format is refused by the pass with a message instead of a mismatched descriptor.
 				//  2. **The depth handle and the view extent exist** — a zero-sized target has no pixel to
 				//     walk and would make `RadiusScreen` infinite.
 				//  3. **The three M4 buffers are live.** They are the PUBLIC mirror of the module's own
-				//     `bGpuPagePipeline` (`InitializeGpuPagePipeline` creates them,
-				//     `ReleaseGpuPagePipeline` invalidates them), so an invalid handle here is exactly
-				//     "the GPU page chain is off" — and in that state all three recordings would only
-				//     answer `false`.
-				const bool bDepthFormatIsVsmContract =
-					Kit->GetSceneDepthFormat() == Maho::ERHIFormat::R32_UInt;
+				//     `bGpuPagePipeline` (`InitializeGpuPagePipeline` creates them, `ReleaseGpuPagePipeline`
+				//     invalidates them), so an invalid handle here is exactly "the GPU page chain is off".
+				//  4. **A pass consumes the chain's own page list** (`IsGpuPageRasterAvailable()`). This is the
+				//     condition that matters most and the one that is currently FALSE: the chain's page list
+				//     only exists on the device, and the mesh page raster can only be recorded from a page list
+				//     the host can name (every caster is its own GPU-resident buffer with its own
+				//     `LocalToWorld`). Arming without that consumer hands the raster an EMPTY page set — the
+				//     pool is initialised and no page is redrawn, i.e. no shadow at all — so the gate stays
+				//     shut and the reason is logged (`ReportCpuPagePathWhileChainLive`).
+				const Maho::ERHIFormat SceneDepthFormat = Kit->GetSceneDepthFormat();
+				const bool bDepthFormatIsVsmContract = SceneDepthFormat == Maho::ERHIFormat::R32_UInt
+					|| SceneDepthFormat == Maho::ERHIFormat::D32_SFloat;
+				const bool bPageRasterConsumesWorkItems = VirtualShadowMap->IsGpuPageRasterAvailable();
 				const bool bGpuPageChainArmed = DepthGraph.IsValid() && bChainExtentValid
-					&& bDepthFormatIsVsmContract
+					&& bDepthFormatIsVsmContract && bPageRasterConsumesWorkItems
 					&& VirtualShadowMap->GetGpuPageRequestFlagsBuffer().IsValid()
 					&& VirtualShadowMap->GetGpuPageRasterListBuffer().IsValid()
 					&& VirtualShadowMap->GetGpuPageIndirectArgsBuffer().IsValid();
@@ -1272,6 +1277,9 @@ void FSceneRendererModule::RecordVirtualShadowMapPass(Maho::IRDGBuilder& RDG)
 					// so they carry one value here instead of two that can drift apart.
 					ChainMarking.ScreenParams = ChainMarking.ViewSizeAndInvSize;
 					ChainMarking.CameraOrigin = Snapshot->Camera.Position;
+					// The LIVE depth carrier, so the marker binds the sampler flavour that matches the
+					// attachment (`usampler2D` for `R32_UInt` float bits, `sampler2D` for `D32_SFloat`).
+					ChainMarking.DepthFormat = SceneDepthFormat;
 					// `RequestFlags` is left INVALID on purpose: the module then owns the table, clears it
 					// at the tail of its own allocation pass and the caller never has to know its length.
 					// `DepthTexture` is resolved in the pass body, where the graph hands the pass the RHI

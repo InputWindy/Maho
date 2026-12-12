@@ -403,6 +403,27 @@ public:
 	{
 		return PageIndirectArgsBuffer;
 	}
+
+	/// @brief `false`: no pass consumes the GPU chain's own page list yet, so arming the chain would clear the
+	///        pool and redraw no page (see the interface's own documentation of this method).
+	///
+	/// WHY IT IS A QUERY AND NOT A CONSTANT AT THE CALL SITE. The host's arming gate
+	/// (`SceneShadowFeeder::RecordVsmPass`) ANDs this with the live depth format and the live buffer handles, so
+	/// the day a page raster consumes `GetGpuPageRasterListBuffer()` the gate opens with no edit in the host —
+	/// and until then the reason it stays closed is one readable predicate instead of a comment.
+	///
+	/// WHAT IS MISSING, precisely: a pass that turns the DEVICE-resident page list into page raster work. The
+	/// mesh raster cannot do it, because every caster is its own GPU-resident vertex/index buffer with its own
+	/// `LocalToWorld`, so the host must name each `(page, caster)` draw — a page list that only exists on the
+	/// device gives it nothing to name. UE solves this with `CullPerPageDrawCommandsCs`
+	/// (`Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapBuildPerPageDrawCommands.usf:150-430`), which
+	/// writes the per-page instance list ON the device; `docs/ue_distill/vsm_o6_page_draw_commands.md` states
+	/// the exact records that pass has to emit and why the frozen `[FirstIndex, IndexCount)` shape cannot
+	/// express them for per-caster geometry.
+	[[nodiscard]] bool IsGpuPageRasterAvailable() const noexcept override
+	{
+		return false;
+	}
 	[[nodiscard]] std::uint32_t GetPageTableEntryCount() const noexcept override
 	{
 		return static_cast<std::uint32_t>(PageTable.size());
@@ -544,37 +565,31 @@ private:
 
 	// ── The real-mesh raster's culling tables (Gap #4 / 4.1) ───────────────────────────────────
 
-	/// @brief One caster's conservatively projected page rectangle inside ONE projection.
-	struct FMeshCasterPageRect
-	{
-		std::uint32_t CasterIndex = 0;
-		std::uint32_t PageMinX    = 0;
-		std::uint32_t PageMaxX    = 0;
-		std::uint32_t PageMinY    = 0;
-		std::uint32_t PageMaxY    = 0;
-	};
-
-	/// @brief Rebuilds `CastedRects` / `CastedCasterCount` for this call (`false` = nothing to draw).
+	/// @brief Rebuilds the frame's page -> caster buckets and their `[FirstIndex, IndexCount)` ranges.
 	///
-	/// Cost control, in one sentence: the coverage-sphere test rejects a caster for 14 of 17 clipmap levels
-	/// and for every light that cannot reach it, and only the survivors pay the eight-corner projection.
+	/// Cost control, in one sentence: `VsmBuildPageCasterBuckets` (the public O6 reference) rejects a caster for
+	/// every clipmap level whose span cannot reach it and for every light that cannot illuminate it, and only
+	/// the survivors pay the eight-corner projection — ONCE per projection, not once per page.
 	[[nodiscard]] bool BuildMeshCasterCulling(const FVsmMeshPageRasterDesc& Desc,
 		std::span<const FVsmPageRasterItem> Pages);
 
-	/// @brief The page rectangle of one world AABB under one projection record (`false` = culled).
-	[[nodiscard]] static bool ProjectCasterPageRect(const FVsmMeshCasterDraw& Caster,
-		const FVsmLightProjectionGpu& Record, FMeshCasterPageRect& OutRect);
+	/// @brief Writes every page of `Pages` to the far plane inside the pool (the per-page init draw).
+	///
+	/// The replacement for the whole-pool clear (`RecordPhysicalPoolClear`): a page that is about to be
+	/// rasterised starts at "nothing occludes anything", while every page the cache kept keeps its depth. One
+	/// `Draw(3)` per page with `PageInitPipeline`, inside the page's own viewport/scissor.
+	void RecordPageInitDraws(IRHICommandList& List, std::span<const FVsmPageRasterItem> Pages);
 
-	/// @brief The world-space ball a projection record can possibly see (its clipmap level, or its light).
-	[[nodiscard]] static void GetProjectionCoverage(const FVsmLightProjectionGpu& Record,
-		FVec3& OutCenter, float& OutRadius);
-
-	std::vector<FMeshCasterPageRect> MeshCasterRects;
-	std::vector<std::uint32_t>       MeshCasterRectBegin; ///< per projection: a bucket's first entry
-	std::vector<std::uint32_t>       MeshCasterRectEnd;   ///< per projection: one past its last entry
-	std::vector<FVsmMeshCasterDraw>  MeshCasterDrawable;  ///< the drawable subset the bucket indices name
-	FVsmMeshRasterStats              MeshRasterStats;
-	std::uint32_t                    MeshCasterCount = 0;
+	std::vector<std::uint32_t>        MeshPageCasterIndices; ///< the flat per-page caster list
+	std::vector<FVsmPageCasterRange>  MeshPageCasterRanges;  ///< one `[FirstIndex, IndexCount)` per page
+	std::vector<FVsmMeshCasterDraw>   MeshCasterDrawable;    ///< the drawable subset the bucket indices name
+	FVsmPageCasterBucketStats         MeshBucketStats;
+	/// @brief `true` once the O6 bucket histogram was reported (one line per run, not per frame).
+	bool                              bO6HistogramLogged = false;
+	/// @brief `true` once the per-page draw cap was reported (a cap is a real, quantified loss).
+	bool                              bO6CapWarned = false;
+	FVsmMeshRasterStats               MeshRasterStats;
+	std::uint32_t                     MeshCasterCount = 0;
 
 	// ── Configuration and CPU state ────────────────────────────────────────────────────────────
 
@@ -645,6 +660,11 @@ private:
 	FRHIComputePipelineHandle MarkingPipeline{};
 	FRHIComputePipelineHandle SmrtPipeline{};
 	FRHIPipelineHandle        RasterPipeline{};
+	/// @brief The per-page init pipeline (full-page triangle + the raster's own fragment stage).
+	///
+	/// It exists so the pool can PERSIST: only the pages a frame actually rasterises are re-initialised to the
+	/// far plane, and every cached page keeps its depth (see `RecordPageInitDraws`).
+	FRHIPipelineHandle        PageInitPipeline{};
 	ERHITextureState          PoolState = ERHITextureState::Undefined;
 	ERHITextureState          PoolDepthState = ERHITextureState::Undefined;
 	std::uint32_t             PoolDimPages = 0;
@@ -1081,6 +1101,8 @@ bool FVirtualShadowMapModule::SetDirectionalLight(const FVsmDirectionalLightDesc
 	{
 		return false;
 	}
+	const FVsmDirectionalLightDesc PreviousDesc = DirectionalDesc;
+	const bool bHadDirectional = bHasDirectional;
 	DirectionalDesc = Desc;
 	NearLevelRadius = (Desc.NearLevelRadius > 0.0f) ? Desc.NearLevelRadius : Config.NearLevelRadius;
 
@@ -1097,6 +1119,30 @@ bool FVirtualShadowMapModule::SetDirectionalLight(const FVsmDirectionalLightDesc
 		return false;
 	}
 	bHasDirectional = true;
+
+	// ── A MOVED SUN INVALIDATES EVERY CACHED PAGE ─────────────────────────────────────────────────
+	//
+	// The pool now PERSISTS across frames (see `PageInitPipeline`), so a page the cache kept answers "no
+	// re-render needed" and keeps its depth. That is only true while the projection it was rendered with is
+	// the SAME projection: a sun whose direction, origin or near-level radius changed re-projects every page,
+	// and a scrolled clipmap re-addresses them (`ClipmapScrolls`), so every cached depth would be the OLD
+	// sun's. The picture must follow the sun, so this is where the cache is dropped — ONCE per light change,
+	// not per frame (the whole-pool clear this replaced did it every frame, which is what made the shadow
+	// frame-budget dependent).
+	const bool bSunMoved = (PreviousDesc.LightDirection.X != Desc.LightDirection.X)
+		|| (PreviousDesc.LightDirection.Y != Desc.LightDirection.Y)
+		|| (PreviousDesc.LightDirection.Z != Desc.LightDirection.Z)
+		|| (PreviousDesc.ViewOrigin.X != Desc.ViewOrigin.X)
+		|| (PreviousDesc.ViewOrigin.Y != Desc.ViewOrigin.Y)
+		|| (PreviousDesc.ViewOrigin.Z != Desc.ViewOrigin.Z)
+		|| (PreviousDesc.NearLevelRadius != Desc.NearLevelRadius)
+		|| (PreviousDesc.FirstLevel != Desc.FirstLevel)
+		|| (PreviousDesc.LastLevel != Desc.LastLevel)
+		|| (PreviousDesc.ZRangeScale != Desc.ZRangeScale);
+	if (bHadDirectional && (bSunMoved || !ClipmapScrolls.empty()))
+	{
+		(void)Cache.InvalidateAll(FrameIndex);
+	}
 	RebuildProjectionTable();
 	return true;
 }
@@ -1110,6 +1156,8 @@ void FVirtualShadowMapModule::ClearDirectionalLight()
 	bHasDirectional = false;
 	Clipmap = FVsmDirectionalClipmap{};
 	ClipmapScrolls.clear();
+	// No light means no page can be reused: the next light's projections are unrelated to these depths.
+	(void)Cache.InvalidateAll(FrameIndex);
 	RebuildProjectionTable();
 }
 
@@ -1139,7 +1187,26 @@ bool FVirtualShadowMapModule::SetLocalLights(std::span<const FVsmLocalLightDesc>
 	}
 	const std::size_t Kept = std::min<std::size_t>(Lights.size(),
 		static_cast<std::size_t>(Config.MaxLocalLights));
+
+	// A CHANGED light list re-projects 6-faces-per-light, so every cached local page is stale: drop the cache
+	// (once, when the list really changed — a host that republishes the same lights every frame keeps it).
+	bool bLightsChanged = (LocalLights.size() != Kept);
+	for (std::size_t Index = 0; Index < Kept && !bLightsChanged; ++Index)
+	{
+		const FVsmLocalLightDesc& Old = LocalLights[Index];
+		const FVsmLocalLightDesc& New = Lights[Index];
+		bLightsChanged = (Old.Type != New.Type)
+			|| (Old.Position.X != New.Position.X) || (Old.Position.Y != New.Position.Y)
+			|| (Old.Position.Z != New.Position.Z)
+			|| (Old.Direction.X != New.Direction.X) || (Old.Direction.Y != New.Direction.Y)
+			|| (Old.Direction.Z != New.Direction.Z)
+			|| (Old.Radius != New.Radius) || (Old.SourceRadius != New.SourceRadius);
+	}
 	LocalLights.assign(Lights.begin(), Lights.begin() + static_cast<std::ptrdiff_t>(Kept));
+	if (bLightsChanged)
+	{
+		(void)Cache.InvalidateAll(FrameIndex);
+	}
 	RebuildProjectionTable();
 	return true;
 }
@@ -2170,6 +2237,50 @@ bool FVirtualShadowMapModule::CompilePipelines()
 		MAHO_LOG_ERROR("VirtualShadowMap", "the page-raster pipeline could not be created");
 		return false;
 	}
+
+	// ── 3b. Per-page init (graphics: the SAME attachments, no vertex buffer, no push constant) ───
+	//
+	// One full-page triangle per page, at `z = 0` (the far plane under Reverse-Z), through the raster's own
+	// fragment stage. This is what lets the pool persist across frames: the whole-pool clear it replaces wiped
+	// every cached page's depth, and the page cache then answered "static, no re-render" for pages that no
+	// longer existed — the frame-budget-dependent shadow flip. The vertex stage binds nothing, so the pipeline
+	// declares no vertex bindings and no attributes at all.
+	std::vector<std::uint32_t> InitVertexSpirv;
+	if (!ShaderLib->AcquireGlslStage(KVsmPageInitVertexGlsl, EShaderStageType::Vertex,
+			"VSM.PageInitVertex", InitVertexSpirv)
+		|| InitVertexSpirv.empty())
+	{
+		MAHO_LOG_ERROR("VirtualShadowMap", "the page-init vertex stage failed to compile");
+		return false;
+	}
+
+	FRHIGraphicsPipelineDesc InitDesc;
+	InitDesc.VertexSpirv = InitVertexSpirv;
+	InitDesc.FragmentSpirv = RasterDesc.FragmentSpirv;
+	InitDesc.ColorFormat = ERHIFormat::R32_UInt;
+	InitDesc.DepthFormat = ERHIFormat::D32_SFloat;
+	InitDesc.PushConstantBytes = 0;
+	InitDesc.UniformBindingCount = 0;
+	InitDesc.SampledTextureBindingCount = 0;
+	InitDesc.StorageBufferBindingCount = 0;
+	InitDesc.StorageImageBindingCount = 0;
+	InitDesc.CullMode = ERHICullMode::None;
+	InitDesc.FrontFace = ERHIFrontFace::CounterClockwise;
+	// The init WRITES the far plane and must not be rejected by an empty page: no depth test (there is
+	// nothing to compare against — the page may hold any previous frame's content), depth write on so the
+	// attachment ends at `0` as well.
+	InitDesc.bDepthTest = false;
+	InitDesc.bDepthWrite = true;
+	InitDesc.DepthCompareOp = ERHICompareOp::Always;
+	InitDesc.bDepthBias = false;
+	InitDesc.BlendMode = ERHIBlendModeType::Opaque;
+	InitDesc.DebugName = "VSM.PageInit";
+	PageInitPipeline = Rhi->CreateGraphicsPipeline(InitDesc);
+	if (!PageInitPipeline.IsValid())
+	{
+		MAHO_LOG_ERROR("VirtualShadowMap", "the per-page init pipeline could not be created");
+		return false;
+	}
 	return true;
 }
 
@@ -2194,6 +2305,11 @@ void FVirtualShadowMapModule::ReleaseGpu(IRHI& InRhi)
 	{
 		InRhi.DestroyPipeline(RasterPipeline);
 		RasterPipeline = {};
+	}
+	if (PageInitPipeline.IsValid())
+	{
+		InRhi.DestroyPipeline(PageInitPipeline);
+		PageInitPipeline = {};
 	}
 	if (PageTableBuffer.IsValid())
 	{
@@ -2753,12 +2869,12 @@ bool FVirtualShadowMapModule::RecordPhysicalPoolClear(IRHI& InRhi, IRHICommandLi
 bool FVirtualShadowMapModule::RecordPhysicalPageRaster(IRHI& InRhi, IRHICommandList& List,
 	const FVsmPageRasterDesc& Desc)
 {
+	// The analytic path records only into the caller's list (the per-page init draw and the page draws take no
+	// upload and no device query), so the RHI reference is deliberately unused — spelled, so `/W4` stays at 0
+	// (C4100) instead of silently growing a warning.
+	(void)InRhi;
 	if (!bGpuInitialized || !RasterPipeline.IsValid() || !Desc.CasterVertexBuffer.IsValid()
 		|| Desc.VertexCount < 3u)
-	{
-		return false;
-	}
-	if (Desc.bClearPool && !RecordPhysicalPoolClear(InRhi, List))
 	{
 		return false;
 	}
@@ -2792,6 +2908,16 @@ bool FVirtualShadowMapModule::RecordPhysicalPageRaster(IRHI& InRhi, IRHICommandL
 	Info.ColorAttachments = Colors;
 	Info.DepthAttachment = &Depth;
 	List.BeginRendering(Info);
+
+	// The pages of THIS call start at the far plane; every other page keeps its cached depth (see
+	// `PageInitPipeline`). The whole-pool clear this replaces is what made a frame's shadow depend on the
+	// frame budget.
+	if (Desc.bClearPool)
+	{
+		RecordPageInitDraws(List, Items);
+		List.BindPipeline(RasterPipeline);
+		List.BindVertexBuffer(0u, Desc.CasterVertexBuffer);
+	}
 
 	const float PageEdge = static_cast<float>(KVsmPageSize);
 	for (const FVsmPageRasterItem& Item : Items)
@@ -2877,35 +3003,33 @@ void FVirtualShadowMapModule::ReportCpuPagePathWhileChainLive()
 	// and therefore prints no reason of its own. Reaching this function means the CPU producer is running
 	// (`UploadMarks` rebuilds the page table from `Marks`): either the caller never armed the chain, or its
 	// marking was refused — the refusal carries its own ERROR line, the arming gate does not.
+	// THE GATE IS CURRENTLY CLOSED FOR ONE REASON, and it is NOT a bug in this file:
+	//   **The chain has no page-raster consumer.** M4-C produces `DispatchArgs` / `PageClip` / `DrawCommands`
+	//   from a page list that only exists on the DEVICE (M4-B's `PagesToRaster`). Maho's mesh page raster draws
+	//   per `(page, caster)` pair — every caster is its own GPU-resident vertex/index buffer with its own
+	//   `LocalToWorld` — so the HOST must name each draw, and a device-only page list gives it nothing to name.
+	//   While that is true, arming the chain is WORSE than the CPU path: the allocation owns the page table, so
+	//   the caller must hand the page raster an EMPTY page list (a CPU list would name slots the allocator may
+	//   have reassigned), and the pool is then initialised with no page redrawn — the frame carries no shadow
+	//   depth at all. `IVirtualShadowMapService::IsGpuPageRasterAvailable()` is that fact, as a query.
+	//   (The depth-carrier half is SOLVED: M4-A compiles a `D32_SFloat` `sampler2D` variant next to the
+	//   `R32_UInt` one and picks per frame from `FVsmGpuPageMarkingPassDesc::DepthFormat`, so the live
+	//   `D32_SFloat` scene depth is a legal carrier. `ReportCpuPagePathWhileChainLive` used to name the format
+	//   as the blocker; it no longer is one.)
 	//
-	// THE REFUSAL IS CURRENTLY STRUCTURAL, and it is NOT a bug in this file:
-	//   (1) **The depth carrier's format.** M4-A's kernel declares `uniform usampler2D VsmSceneDepth` and
-	//       bit-casts the fetched word back to a float, i.e. its contract is `R32_UInt` holding
-	//       `floatBitsToUint(ReverseZDepth)` (`VsmGpuPageMarker.h:39-43`). The 3D scene's depth attachment
-	//       is `D32_SFloat` by construction, and a `D32_SFloat` view cannot be bound to a `usampler2D`
-	//       without a validation error (R13). A consumer therefore has to arm on an `R32_UInt` mirror of that
-	//       depth, which no pass in the engine publishes yet.
-	//   (2) **The chain's own consumer.** M4-C produces `DispatchArgs` / `PageClip` / `DrawCommands` for an
-	//       instanced page raster that reads `PageClip[gl_InstanceIndex]`; no pass consumes them yet, which
-	//       is the documented remaining half of the M4 chain (Section 6a, point 5). While that is true,
-	//       arming the chain is WORSE than the CPU path: the allocation owns the page table, so the caller
-	//       must hand the page raster an EMPTY page list (a CPU list would name slots the allocator may have
-	//       reassigned), and the pool is then cleared with no page redrawn, so the frame carries no shadow
-	//       depth at all.
-	//
-	// RECOVERY, in this order, all of it outside this module: publish an `R32_UInt` depth carrier (or give
-	// the marker a `D32_SFloat` sampling path of its own), add the page raster that consumes M4-C's three
-	// outputs, and only then let the consumer arm. The moment it does, this line stops appearing and the
-	// caller's own "page producer" line names the GPU chain — no edit in this file is needed, because this
-	// function is a report, not a switch: it never influences which path runs.
+	// RECOVERY, all of it outside this module: add the GPU-side per-page culling pass that consumes
+	// `PagesToRaster` and writes the per-page caster instance lists (UE `CullPerPageDrawCommandsCs`,
+	// `VirtualShadowMapBuildPerPageDrawCommands.usf:150-430`), make `IsGpuPageRasterAvailable()` answer `true`,
+	// and let the consumer arm. The moment it does, this line stops appearing and the caller's own "page
+	// producer" line names the GPU chain — no edit in this file is needed, because this function is a report,
+	// not a switch: it never influences which path runs.
 	MAHO_LOG_WARN("VirtualShadowMap",
 		"page producer CPU page path (MarkPagesCPU -> UploadMarks -> page raster): the GPU page chain is "
-		"initialized (bGpuPagePipeline = true) but it does not own this frame's page table, so the caller "
-		"either never armed it or its marking was refused (a refusal logs its own ERROR above). The arming "
-		"gate has two conditions, both outside this module: the depth carrier must be R32_UInt float bits "
-		"(M4-A samples a usampler2D; the 3D scene depth is D32_SFloat), and a pass must consume M4-C's "
-		"DispatchArgs / PageClip / DrawCommands (not written yet: arming without it clears the pool and "
-		"redraws no page). Reported once per Initialize; this line does not change the path that runs.");
+		"initialized (bGpuPagePipeline = true) but it does not own this frame's page table, because the arming "
+		"gate is closed. THE ONE REMAINING CONDITION: no pass consumes M4-C's DispatchArgs / PageClip / "
+		"DrawCommands from the device-resident page list "
+		"(IsGpuPageRasterAvailable() = false), and arming without it initialises the pool and redraws no page. "
+		"Reported once per Initialize; this line does not change the path that runs.");
 }
 
 bool FVirtualShadowMapModule::RecordGpuPageMarking(IRHI& InRhi, IRHICommandList& List,
@@ -2964,6 +3088,10 @@ bool FVirtualShadowMapModule::RecordGpuPageMarking(IRHI& InRhi, IRHICommandList&
 	// ── 2. Then the GPU pixel pages, which OVERWRITE a coarse page on the same address ───────────
 	FVsmGpuPageMarkerDesc MarkerDesc;
 	MarkerDesc.DepthTexture = Desc.DepthTexture;
+	// The LIVE format, forwarded verbatim: the marker picks its `usampler2D` (R32_UInt float bits) or
+	// `sampler2D` (D32_SFloat) variant from it, and refuses any other format instead of mismatching the
+	// descriptor. The default (`R32_UInt`) keeps a caller that predates the field on the frozen contract.
+	MarkerDesc.DepthFormat = Desc.DepthFormat;
 	MarkerDesc.ProjectionBuffer = ProjectionTable;
 	MarkerDesc.InvViewProj = Desc.InvViewProj;
 	MarkerDesc.ViewToClip = Desc.ViewToClip;
@@ -3125,114 +3253,42 @@ bool FVirtualShadowMapModule::RecordGpuPageWorkItems(IRHI& InRhi, IRHICommandLis
 //      covers it -- never the whole list -- and the two budgets (`MaxDrawsPerPage`, `MaxPagesPerFrame`)
 //      bound the command list no matter what the caller publishes.
 
-void FVirtualShadowMapModule::GetProjectionCoverage(const FVsmLightProjectionGpu& Record,
-	FVec3& OutCenter, float& OutRadius)
+// ── O6: the page -> caster bucket, and the per-page init that lets the pool persist ────────────────
+//
+// The conservative page-rectangle projection and the projection coverage ball used to live HERE, as two
+// private statics. They ARE the O6 contract -- "which casters can touch this page" -- so every consumer and
+// the contract test have to agree on them; both now live in the ONE public reference
+// (`VirtualShadowMap/VsmMath.h` §3d: `VsmProjectWorldBoundsToPageRect`, `VsmGetProjectionCoverageBall`,
+// `VsmBuildPageCasterBuckets`) and this file only USES them. Nothing is re-derived here: a page rect that
+// disagreed with `VsmMath.h` would be a second opinion on the one number the whole draw list is built from.
+
+void FVirtualShadowMapModule::RecordPageInitDraws(IRHICommandList& List,
+	std::span<const FVsmPageRasterItem> Pages)
 {
-	// `LightParams` carries the clipmap's world origin (or the light's position) and, in `w`, the near
-	// level radius (or the light radius) -- see `FVsmLightProjectionGpu`'s own documentation.
-	OutCenter = FVec3{ Record.LightParams[0], Record.LightParams[1], Record.LightParams[2] };
-	const float BaseRadius = (std::max)(Record.LightParams[3], 1.0e-3f);
-	if ((Record.Meta[3] & KVsmProjectionFlagClipmap) == 0u)
+	if (!PageInitPipeline.IsValid() || Pages.empty())
 	{
-		// A local light's face: the perspective projection reaches exactly the light's own radius.
-		OutRadius = BaseRadius;
 		return;
 	}
-	// A clipmap level is an ORTHO map whose world->uv matrix has one uniform world-per-uv scale, so the
-	// span is the reciprocal of that row's length. Half of it is the level's own half extent; the diagonal
-	// (`sqrt(2)`) makes the ball conservative for a caster that sits in a corner of the level.
-	const FMat4& M = Record.WorldToShadowUv;
-	const float RowX = M.M[0];
-	const float RowY = M.M[4];
-	const float RowZ = M.M[8];
-	const float Scale = std::sqrt(RowX * RowX + RowY * RowY + RowZ * RowZ);
-	const float HalfSpan = (Scale > 1.0e-12f) ? (0.5f / Scale) : BaseRadius;
-	OutRadius = HalfSpan * 1.4142136f;
-}
-
-bool FVirtualShadowMapModule::ProjectCasterPageRect(const FVsmMeshCasterDraw& Caster,
-	const FVsmLightProjectionGpu& Record, FMeshCasterPageRect& OutRect)
-{
-	const std::uint32_t LevelTexels = Record.Meta[2];
-	if (LevelTexels < KVsmPageSize)
+	// ONE pipeline bind for every page: the init stage takes no vertex buffer and no push constant, so the
+	// only per-page state is the viewport / scissor that selects the page's rectangle inside the pool.
+	List.BindPipeline(PageInitPipeline);
+	const float PageEdge = static_cast<float>(KVsmPageSize);
+	for (const FVsmPageRasterItem& Item : Pages)
 	{
-		return false;
+		const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
+		const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
+		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
+		List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
+			KVsmPageSize, KVsmPageSize);
+		List.Draw(3u);
 	}
-	const std::uint32_t PageDim = (std::max)(LevelTexels >> KVsmLog2PageSize, 1u);
-	const std::uint32_t MaxPage = PageDim - 1u;
-
-	const FMat4& W = Record.WorldToShadowUv;
-	float MinU = std::numeric_limits<float>::max();
-	float MinV = std::numeric_limits<float>::max();
-	float MinZ = std::numeric_limits<float>::max();
-	float MaxU = -std::numeric_limits<float>::max();
-	float MaxV = -std::numeric_limits<float>::max();
-	float MaxZ = -std::numeric_limits<float>::max();
-
-	for (std::uint32_t Corner = 0u; Corner < 8u; ++Corner)
-	{
-		const float X = ((Corner & 1u) != 0u) ? Caster.WorldBoundsMax.X : Caster.WorldBoundsMin.X;
-		const float Y = ((Corner & 2u) != 0u) ? Caster.WorldBoundsMax.Y : Caster.WorldBoundsMin.Y;
-		const float Z = ((Corner & 4u) != 0u) ? Caster.WorldBoundsMax.Z : Caster.WorldBoundsMin.Z;
-		const float ClipX = W.M[0] * X + W.M[4] * Y + W.M[8] * Z + W.M[12];
-		const float ClipY = W.M[1] * X + W.M[5] * Y + W.M[9] * Z + W.M[13];
-		const float ClipZ = W.M[2] * X + W.M[6] * Y + W.M[10] * Z + W.M[14];
-		const float ClipW = W.M[3] * X + W.M[7] * Y + W.M[11] * Z + W.M[15];
-		if (!(ClipW > 1.0e-6f))
-		{
-			// Any corner at or behind the projection's own plane makes the uv projection meaningless. The
-			// conservative answer is "this caster may touch every page of the map", which is what keeps a
-			// light that is INSIDE a wall from losing that wall's shadow.
-			OutRect.CasterIndex = 0u;
-			OutRect.PageMinX = 0u;
-			OutRect.PageMinY = 0u;
-			OutRect.PageMaxX = MaxPage;
-			OutRect.PageMaxY = MaxPage;
-			return true;
-		}
-		const float InvW = 1.0f / ClipW;
-		const float U = ClipX * InvW;
-		const float V = ClipY * InvW;
-		const float ZUv = ClipZ * InvW;
-		MinU = (std::min)(MinU, U);
-		MaxU = (std::max)(MaxU, U);
-		MinV = (std::min)(MinV, V);
-		MaxV = (std::max)(MaxV, V);
-		MinZ = (std::min)(MinZ, ZUv);
-		MaxZ = (std::max)(MaxZ, ZUv);
-	}
-
-	// A caster entirely outside the projection's own uv / depth window contributes nothing at all.
-	if (MaxU < 0.0f || MinU > 1.0f || MaxV < 0.0f || MinV > 1.0f || MaxZ < 0.0f || MinZ > 1.0f)
-	{
-		return false;
-	}
-
-	const float VirtualEdge = static_cast<float>(LevelTexels) * (1.0f / static_cast<float>(KVsmPageSize));
-	const auto ToPageIndex = [&](float Uv) noexcept
-	{
-		const float Pages = Uv * VirtualEdge;
-		if (!(Pages > 0.0f))
-		{
-			return 0u;
-		}
-		const std::uint32_t Index = static_cast<std::uint32_t>(Pages);
-		return (std::min)(Index, MaxPage);
-	};
-	OutRect.CasterIndex = 0u;
-	OutRect.PageMinX = ToPageIndex(MinU);
-	OutRect.PageMaxX = ToPageIndex(MaxU);
-	OutRect.PageMinY = ToPageIndex(MinV);
-	OutRect.PageMaxY = ToPageIndex(MaxV);
-	return true;
 }
 
 bool FVirtualShadowMapModule::BuildMeshCasterCulling(const FVsmMeshPageRasterDesc& Desc,
 	std::span<const FVsmPageRasterItem> Pages)
 {
-	MeshCasterRects.clear();
-	MeshCasterRectBegin.clear();
-	MeshCasterRectEnd.clear();
+	MeshPageCasterIndices.clear();
+	MeshPageCasterRanges.clear();
 	MeshCasterCount = 0u;
 
 	const std::uint32_t CasterCap = (std::min)(Desc.MaxCasters > 0u ? Desc.MaxCasters
@@ -3257,137 +3313,102 @@ bool FVirtualShadowMapModule::BuildMeshCasterCulling(const FVsmMeshPageRasterDes
 		return false;
 	}
 
-	// Which projections does this frame's page list actually use? A page whose projection nothing publishes
-	// (a stale raster item) is dropped instead of being drawn with another projection's matrix.
-	std::vector<char> ProjectionUsed(Projections.size(), 0);
-	for (const FVsmPageRasterItem& Item : Pages)
-	{
-		if (Item.VsmIndex < Projections.size())
-		{
-			ProjectionUsed[Item.VsmIndex] = 1;
-		}
-	}
-
+	// The DRAWABLE subset: the list the bucket indices name, in the caller's own order (so a bucket entry is a
+	// direct subscript, no second lookup table).
 	std::vector<FVsmMeshCasterDraw> Drawable;
 	Drawable.reserve(CasterCount);
 	for (std::uint32_t Index = 0u; Index < CasterCount; ++Index)
 	{
 		const FVsmMeshCasterDraw& Caster = Desc.Casters[Index];
-		if (!Caster.IsDrawable())
+		if (Caster.IsDrawable())
 		{
-			continue;
+			Drawable.push_back(Caster);
 		}
-		Drawable.push_back(Caster);
 	}
 	MeshCasterCount = static_cast<std::uint32_t>(Drawable.size());
-
-	MeshCasterRectBegin.assign(Projections.size(), 0u);
-	MeshCasterRectEnd.assign(Projections.size(), 0u);
 	if (Drawable.empty())
 	{
 		MeshCasterDrawable.clear();
+		MeshPageCasterIndices.clear();
+		MeshPageCasterRanges.assign(Pages.size(), FVsmPageCasterRange{});
+		MeshBucketStats = FVsmPageCasterBucketStats{};
+		MeshBucketStats.Pages = static_cast<std::uint32_t>(Pages.size());
 		return false;
 	}
 
-	// One bucket per projection: the surviving `(caster, page rectangle)` entries only.
-	std::vector<std::vector<FMeshCasterPageRect>> Buckets(Projections.size());
-	std::vector<char> CasterReached(MeshCasterCount, 0);
-	for (std::size_t ProjectionIndex = 0; ProjectionIndex < Projections.size(); ++ProjectionIndex)
+	// ── O6: the page -> caster buckets, through the mechanism's ONE reference ─────────────────────
+	//
+	// The buckets are built by `VsmBuildPageCasterBuckets` (`VsmMath.h` §3d) — the same function the contract
+	// test grades — so the raster, the report and the test cannot disagree about which casters a page needs.
+	// The output is exactly the data shape a page draw command reads: `[FirstIndex, IndexCount)` per page into
+	// one flat caster list (`FVsmPageCasterRange`, field for field `FVsmCasterRangePerPage`).
+	std::vector<FVec3> BoundsMin;
+	std::vector<FVec3> BoundsMax;
+	BoundsMin.reserve(MeshCasterCount);
+	BoundsMax.reserve(MeshCasterCount);
+	for (const FVsmMeshCasterDraw& Caster : Drawable)
 	{
-		if (ProjectionUsed[ProjectionIndex] == 0)
-		{
-			continue;
-		}
-		const FVsmLightProjectionGpu& Record = Projections[ProjectionIndex];
-		FVec3 Center{ 0.0f, 0.0f, 0.0f };
-		float Coverage = 0.0f;
-		GetProjectionCoverage(Record, Center, Coverage);
-		std::vector<FMeshCasterPageRect>& Bucket = Buckets[ProjectionIndex];
-		for (std::uint32_t Index = 0u; Index < MeshCasterCount; ++Index)
-		{
-			const FVsmMeshCasterDraw& Caster = Drawable[Index];
-			const FVec3 CasterCenter = Caster.GetWorldCenter();
-			const float CasterRadius = Caster.GetWorldRadius();
-			// The coverage ball vs the caster's ball: ONE squared-distance test rejects a caster for every
-			// clipmap level whose span does not reach it and for every light that cannot illuminate it.
-			const float DX = CasterCenter.X - Center.X;
-			const float DY = CasterCenter.Y - Center.Y;
-			const float DZ = CasterCenter.Z - Center.Z;
-			const float Reach = Coverage + CasterRadius;
-			const float DistSq = DX * DX + DY * DY + DZ * DZ;
-			if (DistSq > Reach * Reach)
-			{
-				continue;
-			}
-			FMeshCasterPageRect Rect{};
-			if (!ProjectCasterPageRect(Caster, Record, Rect))
-			{
-				continue;
-			}
-			CasterReached[Index] = 1;
-			Rect.CasterIndex = Index;
-			Bucket.push_back(Rect);
-		}
+		BoundsMin.push_back(Caster.WorldBoundsMin);
+		BoundsMax.push_back(Caster.WorldBoundsMax);
 	}
 
-	// Flatten into ONE vector of buckets so a page's walk is a contiguous range.
-	std::uint32_t Total = 0u;
-	for (std::size_t ProjectionIndex = 0; ProjectionIndex < Projections.size(); ++ProjectionIndex)
-	{
-		Total += static_cast<std::uint32_t>(Buckets[ProjectionIndex].size());
-	}
-	MeshCasterRects.clear();
-	MeshCasterRects.reserve(Total);
-	for (std::size_t ProjectionIndex = 0; ProjectionIndex < Projections.size(); ++ProjectionIndex)
-	{
-		MeshCasterRectBegin[ProjectionIndex] = static_cast<std::uint32_t>(MeshCasterRects.size());
-		for (const FMeshCasterPageRect& Rect : Buckets[ProjectionIndex])
-		{
-			MeshCasterRects.push_back(Rect);
-		}
-		MeshCasterRectEnd[ProjectionIndex] = static_cast<std::uint32_t>(MeshCasterRects.size());
-	}
-	MeshRasterStats.PageCandidates = Total;
-
-	// The caster list the bucket indices refer to. It is the DRAWABLE subset (the same order the buckets
-	// were built in), so a bucket index is a direct subscript with no second lookup table.
-	std::uint32_t FullyCulled = 0u;
-	for (std::uint32_t Index = 0u; Index < MeshCasterCount; ++Index)
-	{
-		if (CasterReached[Index] == 0)
-		{
-			++FullyCulled;
-		}
-	}
-	MeshRasterStats.CastersFullyCulled = FullyCulled;
+	const std::uint32_t DrawsPerPageCap = (Desc.MaxDrawsPerPage > 0u) ? Desc.MaxDrawsPerPage
+																	  : KVsmMeshRasterMaxDrawsPerPage;
+	const bool bAnyCaster = VsmBuildPageCasterBuckets(BoundsMin, BoundsMax, Projections, Pages,
+		DrawsPerPageCap, MeshPageCasterIndices, MeshPageCasterRanges, MeshBucketStats);
+	MeshRasterStats.PageCandidates = MeshBucketStats.CasterEntries;
+	MeshRasterStats.CastersFullyCulled = (MeshCasterCount > MeshBucketStats.CastersBucketed)
+		? (MeshCasterCount - MeshBucketStats.CastersBucketed) : 0u;
 	MeshCasterDrawable = std::move(Drawable);
-	return Total > 0u;
+
+	// ── The O6 report: one line per run, with the distribution that proves the buckets are PER PAGE ──
+	if (bAnyCaster && !bO6HistogramLogged)
+	{
+		bO6HistogramLogged = true;
+		MAHO_LOG_INFO("VirtualShadowMap",
+			"O6 page caster buckets: {} page(s), {} with casters, {} (page, caster) entry(ies); {} of {} "
+			"drawable caster(s) bucketed ({} fully culled, {} out of the projection's reach); per-page caster "
+			"histogram [0]={} [1]={} [2-3]={} [4-7]={} [8-15]={} [16-31]={} [32-63]={} [64+]={}",
+			MeshBucketStats.Pages, MeshBucketStats.PagesWithCasters, MeshBucketStats.CasterEntries,
+			MeshBucketStats.CastersBucketed, MeshCasterCount,
+			MeshCasterCount - MeshBucketStats.CastersBucketed, MeshBucketStats.CastersOutOfReach,
+			MeshBucketStats.PageCasterHistogram[0], MeshBucketStats.PageCasterHistogram[1],
+			MeshBucketStats.PageCasterHistogram[2], MeshBucketStats.PageCasterHistogram[3],
+			MeshBucketStats.PageCasterHistogram[4], MeshBucketStats.PageCasterHistogram[5],
+			MeshBucketStats.PageCasterHistogram[6], MeshBucketStats.PageCasterHistogram[7]);
+	}
+	if (MeshBucketStats.PagesCapped > 0u && !bO6CapWarned)
+	{
+		bO6CapWarned = true;
+		MAHO_LOG_WARN("VirtualShadowMap",
+			"O6 page caster buckets: {} page(s) hit the per-page draw cap of {} caster(s); those pages are "
+			"rasterised with a truncated caster list (the cap is the mechanism's draw budget, not a bug)",
+			MeshBucketStats.PagesCapped, DrawsPerPageCap);
+	}
+	return bAnyCaster;
 }
 
 bool FVirtualShadowMapModule::RecordMeshPhysicalPageRaster(IRHI& InRhi, IRHICommandList& List,
 	const FVsmMeshPageRasterDesc& Desc)
 {
+	// Recorded only: the per-page init draw and the per-(page, caster) draws take no upload and no device
+	// query, so the RHI reference is deliberately unused (`/W4` C4100).
+	(void)InRhi;
 	if (!bGpuInitialized || !RasterPipeline.IsValid())
 	{
 		return false;
 	}
-	if (Desc.bClearPool && !RecordPhysicalPoolClear(InRhi, List))
-	{
-		return false;
-	}
-	if (Desc.Casters.empty())
-	{
-		// A caller that asked for a clear and then published no caster still gets the documented answer: the
-		// pool is the far plane, i.e. "nothing occludes anything". Returning before the clear would leave the
-		// PREVIOUS frame's pages in place under a page table that already points at them.
-		MeshRasterStats = FVsmMeshRasterStats{};
-		++MeshRasterStats.FramesRasterised;
-		return true;
-	}
+	// NO whole-pool clear. The pool PERSISTS across frames and the pages THIS call rasterises are initialised
+	// to the far plane by `RecordPageInitDraws` (see `PageInitPipeline`), so a page the cache kept keeps its
+	// depth and one frame's shadow no longer depends on how many frames came before it. `Desc.bClearPool`
+	// therefore means "initialise the pages of this call" — it used to mean "wipe the whole pool", which is
+	// exactly the statement a page CACHE can never survive. The wholesale clear remains available to a host
+	// that really wants a reset (`RecordPhysicalPoolClear`); this raster no longer calls it.
 
 	const std::vector<FVsmPageRasterItem>& Items = (Desc.Pages != nullptr) ? *Desc.Pages : RasterItems;
 	if (Items.empty())
 	{
+		MeshRasterStats = FVsmMeshRasterStats{};
 		return true;
 	}
 
@@ -3395,36 +3416,27 @@ bool FVirtualShadowMapModule::RecordMeshPhysicalPageRaster(IRHI& InRhi, IRHIComm
 		Desc.MaxPagesPerFrame > 0u ? Desc.MaxPagesPerFrame : KVsmMeshRasterMaxPagesPerFrame,
 		KVsmMeshRasterMaxPagesPerFrame);
 	const std::uint32_t PageBudget = (std::min)(static_cast<std::uint32_t>(Items.size()), PageCap);
-	const std::uint32_t DrawCap = (Desc.MaxDrawsPerPage > 0u) ? Desc.MaxDrawsPerPage
-															  : KVsmMeshRasterMaxDrawsPerPage;
 
-	MeshRasterStats.PagesRasterised = 0u;
-	MeshRasterStats.DrawsRecorded   = 0u;
+	MeshRasterStats = FVsmMeshRasterStats{};
+	MeshRasterStats.CastersOffered = static_cast<std::uint32_t>((std::min)(Desc.Casters.size(),
+		static_cast<std::size_t>(KVsmMeshRasterMaxCasters)));
 	MeshRasterStats.PagesOverBudget = static_cast<std::uint32_t>(Items.size()) - PageBudget;
-	MeshRasterStats.PagesDrawCapped = 0u;
-	MeshRasterStats.CastersRejectedStride = 0u;
 
 	if (Desc.VertexStrideBytes != KVsmMeshCasterVertexStrideBytes)
 	{
 		// Reported and REFUSED rather than drawing from mis-strided memory (see the culling builder).
-		MeshRasterStats.CastersRejectedStride = static_cast<std::uint32_t>((std::min)(Desc.Casters.size(),
-			static_cast<std::size_t>(KVsmMeshRasterMaxCasters)));
+		MeshRasterStats.CastersRejectedStride = MeshRasterStats.CastersOffered;
 		return false;
 	}
 
 	const std::span<const FVsmPageRasterItem> Pages(Items.data(), PageBudget);
-	if (!BuildMeshCasterCulling(Desc, Pages))
-	{
-		// Nothing drawable: the pool was cleared and that IS the correct all-lit answer.
-		MeshRasterStats.CastersFullyCulled = MeshRasterStats.CastersOffered;
-		++MeshRasterStats.FramesRasterised;
-		return true;
-	}
+
+	// The O6 buckets. A `false` answer is NOT a reason to skip the pass: the pages still have to be
+	// initialised to the far plane, which is the legal "nothing occludes anything" frame.
+	(void)BuildMeshCasterCulling(Desc, Pages);
 
 	EnsurePoolState(List, ERHITextureState::ColorAttachment);
 	EnsurePoolDepthState(List, ERHITextureState::DepthStencilAttachment);
-
-	List.BindPipeline(RasterPipeline);
 
 	FRHIRenderingColorAttachment Color;
 	Color.Texture = PoolTexture;
@@ -3444,81 +3456,83 @@ bool FVirtualShadowMapModule::RecordMeshPhysicalPageRaster(IRHI& InRhi, IRHIComm
 	Info.DepthAttachment = &Depth;
 	List.BeginRendering(Info);
 
-	const float PageEdge = static_cast<float>(KVsmPageSize);
-	FRHIBufferHandle BoundVertex{};
-	std::uint64_t    BoundVertexOffset = 0u;
-	FRHIBufferHandle BoundIndex{};
-
-	for (const FVsmPageRasterItem& Item : Pages)
+	// ── (a) The per-page init: every page of THIS call starts at the far plane ────────────────────
+	if (Desc.bClearPool)
 	{
-		if (Item.VsmIndex >= MeshCasterRectBegin.size())
-		{
-			continue;
-		}
-		const std::uint32_t RectBegin = MeshCasterRectBegin[Item.VsmIndex];
-		const std::uint32_t RectEnd   = MeshCasterRectEnd[Item.VsmIndex];
-		if (RectBegin >= RectEnd)
-		{
-			continue;
-		}
+		RecordPageInitDraws(List, Pages);
+	}
 
-		const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
-		const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
-		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
-		List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
-			KVsmPageSize, KVsmPageSize);
+	// ── (b) The casters, page by page, straight out of the O6 bucket ranges ─────────────────────────
+	//
+	// `MeshPageCasterRanges[PageIndex]` and `Pages` share one order (both are `RasterItems` order), so a page's
+	// caster list is ONE contiguous run — no per-page scan of the whole caster list, and the same
+	// `[FirstIndex, IndexCount)` shape a GPU page draw command reads.
+	if (!MeshCasterDrawable.empty() && !MeshPageCasterRanges.empty())
+	{
+		List.BindPipeline(RasterPipeline);
+		const float PageEdge = static_cast<float>(KVsmPageSize);
+		FRHIBufferHandle BoundVertex{};
+		std::uint64_t    BoundVertexOffset = 0u;
+		FRHIBufferHandle BoundIndex{};
 
-		std::uint32_t Draws = 0u;
-		bool bCapped = false;
-		for (std::uint32_t Cursor = RectBegin; Cursor < RectEnd; ++Cursor)
+		for (std::size_t PageIndex = 0; PageIndex < Pages.size() && PageIndex < MeshPageCasterRanges.size();
+			++PageIndex)
 		{
-			const FMeshCasterPageRect& Rect = MeshCasterRects[Cursor];
-			// The 2D page-rectangle test IS the per-page AABB frustum test: the rectangle is the AABB of the
-			// caster's eight projected corners, so "this page is inside it" is a conservative intersection.
-			if (Item.PageX < Rect.PageMinX || Item.PageX > Rect.PageMaxX
-				|| Item.PageY < Rect.PageMinY || Item.PageY > Rect.PageMaxY)
+			const FVsmPageRasterItem& Item = Pages[PageIndex];
+			const FVsmPageCasterRange& Range = MeshPageCasterRanges[PageIndex];
+			if (Range.IndexCount == 0u)
 			{
 				continue;
 			}
-			if (Draws >= DrawCap)
-			{
-				bCapped = true;
-				break;
-			}
-			const FVsmMeshCasterDraw& Caster = MeshCasterDrawable[Rect.CasterIndex];
-			// `WorldToPageClip * LocalToWorld`: the ONE per-(page, caster) arithmetic this path costs, and
-			// the reason the analytic vertex stage needs no `LocalToWorld` of its own.
-			const FMat4 PageClip = Item.WorldToPageClip * Caster.LocalToWorld;
-			FVsmRasterPushConstants Push;
-			std::memcpy(Push.WorldToPageClip, PageClip.M, sizeof(Push.WorldToPageClip));
-			List.PushConstants(RasterPipeline, 0u, KVsmRasterPushBlockBytes, &Push);
 
-			if (BoundVertex != Caster.VertexBuffer || BoundVertexOffset != Caster.VertexBufferOffset)
+			const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
+			const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
+			List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
+			List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
+				KVsmPageSize, KVsmPageSize);
+
+			std::uint32_t Draws = 0u;
+			const std::uint32_t RangeEnd = Range.FirstIndex + Range.IndexCount;
+			for (std::uint32_t Cursor = Range.FirstIndex;
+				Cursor < RangeEnd && Cursor < MeshPageCasterIndices.size(); ++Cursor)
 			{
-				List.BindVertexBuffer(0u, Caster.VertexBuffer, Caster.VertexBufferOffset);
-				BoundVertex       = Caster.VertexBuffer;
-				BoundVertexOffset = Caster.VertexBufferOffset;
+				const std::uint32_t CasterIndex = MeshPageCasterIndices[Cursor];
+				if (CasterIndex >= MeshCasterDrawable.size())
+				{
+					continue;
+				}
+				const FVsmMeshCasterDraw& Caster = MeshCasterDrawable[CasterIndex];
+				// `WorldToPageClip * LocalToWorld`: the ONE per-(page, caster) arithmetic this path costs, and
+				// the reason the analytic vertex stage needs no `LocalToWorld` of its own.
+				const FMat4 PageClip = Item.WorldToPageClip * Caster.LocalToWorld;
+				FVsmRasterPushConstants Push;
+				std::memcpy(Push.WorldToPageClip, PageClip.M, sizeof(Push.WorldToPageClip));
+				List.PushConstants(RasterPipeline, 0u, KVsmRasterPushBlockBytes, &Push);
+
+				if (BoundVertex != Caster.VertexBuffer || BoundVertexOffset != Caster.VertexBufferOffset)
+				{
+					List.BindVertexBuffer(0u, Caster.VertexBuffer, Caster.VertexBufferOffset);
+					BoundVertex       = Caster.VertexBuffer;
+					BoundVertexOffset = Caster.VertexBufferOffset;
+				}
+				if (BoundIndex != Caster.IndexBuffer)
+				{
+					List.BindIndexBuffer(Caster.IndexBuffer, 0u, Caster.bIndex32);
+					BoundIndex = Caster.IndexBuffer;
+				}
+				List.DrawIndexed(Caster.IndexCount, 1u, Caster.FirstIndex, Caster.VertexOffset);
+				++Draws;
 			}
-			if (BoundIndex != Caster.IndexBuffer)
+			if (Draws > 0u)
 			{
-				List.BindIndexBuffer(Caster.IndexBuffer, 0u, Caster.bIndex32);
-				BoundIndex = Caster.IndexBuffer;
+				++MeshRasterStats.PagesRasterised;
+				MeshRasterStats.DrawsRecorded += Draws;
 			}
-			List.DrawIndexed(Caster.IndexCount, 1u, Caster.FirstIndex, Caster.VertexOffset);
-			++Draws;
-		}
-		if (bCapped)
-		{
-			++MeshRasterStats.PagesDrawCapped;
-		}
-		if (Draws > 0u)
-		{
-			++MeshRasterStats.PagesRasterised;
-			MeshRasterStats.DrawsRecorded += Draws;
 		}
 	}
 
 	List.EndRendering();
+	MeshRasterStats.PagesDrawCapped = MeshBucketStats.PagesCapped;
 	++MeshRasterStats.FramesRasterised;
 	return true;
 }

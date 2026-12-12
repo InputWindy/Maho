@@ -291,6 +291,33 @@ bool FVsmGpuPageMarker::Initialize(IRHI& Rhi, IRenderService& Render,
 		return false;
 	}
 
+	// ── The D32_SFloat sampling variant: the SAME kernel with a `sampler2D` depth carrier ────────
+	//
+	// Compiled eagerly (one extra glslang job at Initialize, zero per-frame cost) so `Record` can pick it for
+	// a `D32_SFloat` frame with no pipeline creation inside a frame's recording. The Set 0 shape is identical,
+	// because only the sampled image's TYPE changes.
+	std::vector<std::uint32_t> FloatSpirv;
+	if (!ShaderLib->AcquireGlslStage(KVsmMarkPagesFromPixelsFloatGlsl, EShaderStageType::Compute,
+			"VSM.MarkPagesFromPixelsFloat", FloatSpirv)
+		|| FloatSpirv.empty())
+	{
+		MAHO_LOG_ERROR("VirtualShadowMap.PageMarker",
+			"the D32_SFloat page-marking variant failed to compile");
+		Release(Rhi);
+		return false;
+	}
+	FRHIComputePipelineDesc FloatDesc = PipelineDesc;
+	FloatDesc.ComputeSpirv = FloatSpirv;
+	FloatDesc.DebugName    = "VSM.GpuPageMarkerFloatDepth";
+	PipelineFloatDepth = Rhi.CreateComputePipeline(FloatDesc);
+	if (!PipelineFloatDepth.IsValid())
+	{
+		MAHO_LOG_ERROR("VirtualShadowMap.PageMarker",
+			"the D32_SFloat page-marking pipeline could not be created");
+		Release(Rhi);
+		return false;
+	}
+
 	// One persistent host-visible uniform buffer: the per-frame parameters are 192 B, so the upload is a
 	// mapped memcpy rather than a staging round trip (`ERHIMemoryUsage::CpuToGpu`).
 	FRHIBufferDesc UniformDesc;
@@ -308,7 +335,8 @@ bool FVsmGpuPageMarker::Initialize(IRHI& Rhi, IRenderService& Render,
 
 	bInitialized = true;
 	MAHO_LOG_INFO("VirtualShadowMap.PageMarker",
-		"M4-A pixel marker live: {} page-table entries, {} projections, stride {}x{}, group {}x{}",
+		"M4-A pixel marker live: {} page-table entries, {} projections, stride {}x{}, group {}x{}, depth "
+		"variants R32_UInt + D32_SFloat (selected per frame from the live scene-depth format)",
 		MarkerConfig.PageTableEntries, MarkerConfig.ProjectionCount, MarkerConfig.PixelStride.X,
 		MarkerConfig.PixelStride.Y, KVsmPageMarkerGroupSize, KVsmPageMarkerGroupSize);
 	return true;
@@ -323,6 +351,11 @@ void FVsmGpuPageMarker::Release(IRHI& Rhi)
 		Rhi.DestroyComputePipeline(Pipeline);
 		Pipeline = {};
 	}
+	if (PipelineFloatDepth.IsValid())
+	{
+		Rhi.DestroyComputePipeline(PipelineFloatDepth);
+		PipelineFloatDepth = {};
+	}
 	if (UniformBuffer.IsValid())
 	{
 		Rhi.DestroyBuffer(UniformBuffer);
@@ -332,8 +365,26 @@ void FVsmGpuPageMarker::Release(IRHI& Rhi)
 
 bool FVsmGpuPageMarker::Record(IRHI& Rhi, IRHICommandList& List, const FVsmGpuPageMarkerDesc& Desc)
 {
-	if (!bInitialized || !Pipeline.IsValid() || !UniformBuffer.IsValid())
+	if (!bInitialized || !UniformBuffer.IsValid())
 	{
+		return false;
+	}
+
+	// WHICH depth variant this frame records is decided HERE, from the LIVE format, never from a build flag:
+	//   - `R32_UInt`     -> `uniform usampler2D` + `uintBitsToFloat` (the frozen mechanism contract);
+	//   - `D32_SFloat`   -> `uniform sampler2D` + a direct `.r` read (the engine's own `"Scene3DDepth"`).
+	// A format the marker has no sampler for is REFUSED: binding a `D32_SFloat` view to a `usampler2D` (or the
+	// reverse) is a descriptor-type mismatch, i.e. a validation error, and silently skipping the pass would
+	// turn "wrong format" into "no shadow, no message".
+	const bool bFloatDepthCarrier = (Desc.DepthFormat == ERHIFormat::D32_SFloat);
+	const FRHIComputePipelineHandle ActivePipeline = bFloatDepthCarrier ? PipelineFloatDepth : Pipeline;
+	if (!ActivePipeline.IsValid()
+		|| (Desc.DepthFormat != ERHIFormat::D32_SFloat && Desc.DepthFormat != ERHIFormat::R32_UInt))
+	{
+		MAHO_LOG_ERROR("VirtualShadowMap.PageMarker",
+			"the page marker has no sampler for the scene depth format {} (supported: R32_UInt float bits, "
+			"D32_SFloat); refusing to record rather than mismatching the descriptor",
+			static_cast<int>(Desc.DepthFormat));
 		return false;
 	}
 	if (!Desc.DepthTexture.IsValid() || !Desc.ProjectionBuffer.IsValid() || !Desc.RequestFlags.IsValid())
@@ -431,7 +482,7 @@ bool FVsmGpuPageMarker::Record(IRHI& Rhi, IRHICommandList& List, const FVsmGpuPa
 	List.BufferBarrier(Desc.RequestFlags, ERHIBufferState::StorageReadWrite,
 		ERHIBufferState::StorageReadWrite);
 
-	List.BindComputePipeline(Pipeline);
+	List.BindComputePipeline(ActivePipeline);
 	List.BindUniformBuffer(0u, UniformBuffer);
 	// Sampled slot 0. `texelFetch` ignores the sampler state, so the nearest/clamp choice only has to be a
 	// legal descriptor — and clamp is what every other data lookup in this mechanism uses.

@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <span>
 #include <vector>
 
 namespace Maho
@@ -1002,6 +1003,409 @@ using FVsmPageResidentFn = bool (*)(const void* Context, std::uint32_t VsmIndex,
 [[nodiscard]] inline FMat4 VsmMakePageClipFromUv(std::uint32_t PageX, std::uint32_t PageY) noexcept
 {
 	return VsmMakePageClipFromUvForMip(PageX, PageY, 0u);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 3d) O6 — the page ↔ caster bucket: which casters ONE page must draw, as one `[first, count)` range
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// **What O6 is.** UE does not draw a page's casters by walking every instance: `CullPerPageDrawCommandsCs`
+// (`Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapBuildPerPageDrawCommands.usf:150-430`) tests each
+// instance against each mip view's page rect and appends only the survivors to that instance's visible list,
+// so a page's draw command carries the instances that can actually touch it. That is the mechanism this
+// section is the CPU reference for: a page's CASTER BUCKET plus the `[FirstIndex, IndexCount)` range the draw
+// command reads (`FVsmCasterRangePerPage`, `Private/VsmGpuPageWorkItems.h:170-184`).
+//
+// **Why it is a CPU reference and not (yet) the GPU shader.** The GPU half of O6 needs the page list that
+// lives on the device (M4-B's `PagesToRaster`); Maho's per-caster mesh raster can only be recorded from a page
+// list the host can name, because a caster is its own GPU-resident vertex/index buffer with its own
+// `LocalToWorld`. So the SAME bucket arithmetic runs here, on the host, over the pages the host is about to
+// rasterise — one definition of "which casters does this page need", shared by the raster and by the contract
+// test, which is what keeps a future GPU port honest instead of a second opinion.
+//
+// **Conservativeness is the contract.** A caster must be in a page's bucket whenever its world AABB can touch
+// that page, and the rect is derived from the AABB's eight projected corners — the same conservative test UE
+// does with `GetScreenRect(ViewRect, FrustumCull, 4)`
+// (`VirtualShadowMapBuildPerPageDrawCommands.usf:290`, `VirtualShadowMapPageOverlap.ush`). A caster behind the
+// projection plane makes the uv projection meaningless, and the answer there is the WHOLE page grid
+// (`bCoversAllPages`), never "skip it": dropping a caster that straddles the light's own plane is how a wall
+// whose light sits inside it loses the wall's shadow.
+
+/// @brief The page rectangle one world AABB covers under one projection record — O6's only culling key.
+struct FVsmCasterPageRect
+{
+	/// @brief `false` when the caster contributes nothing at all to this projection (outside its uv/depth
+	///        window), in which case no page must be given it.
+	bool bVisible = false;
+
+	/// @brief `true` when the rect covers the projection's WHOLE page grid (a corner at/behind the
+	///        projection plane). `PageMin*` / `PageMax*` are then `0` / `PageDim - 1`.
+	bool bCoversAllPages = false;
+
+	std::uint32_t PageMinX = 0;
+	std::uint32_t PageMinY = 0;
+	std::uint32_t PageMaxX = 0;
+	std::uint32_t PageMaxY = 0;
+};
+
+/// @brief One page's caster range: byte-for-byte the shape of `FVsmCasterRangePerPage`.
+///
+/// `FirstIndex` / `IndexCount` name a contiguous run of the flat caster-index list a bucket build produces,
+/// and `VertexOffset` is the indirect command's base vertex (`0` for the mesh path: the caster identity is
+/// carried by the list entry, not by an offset into a merged vertex stream).
+struct FVsmPageCasterRange
+{
+	std::uint32_t FirstIndex = 0;
+	std::uint32_t IndexCount = 0;
+	std::int32_t  VertexOffset = 0;
+};
+
+/// @brief What one bucket build produced, in the numbers an acceptance report needs.
+struct FVsmPageCasterBucketStats
+{
+	/// @brief Pages offered this call (one range per page, in the caller's order).
+	std::uint32_t Pages = 0;
+
+	/// @brief Pages whose bucket is non-empty (`IndexCount > 0`).
+	std::uint32_t PagesWithCasters = 0;
+
+	/// @brief `(page, caster)` pairs stored across every bucket.
+	std::uint32_t CasterEntries = 0;
+
+	/// @brief Pages whose bucket hit `MaxCastersPerPage` (the per-page draw budget).
+	std::uint32_t PagesCapped = 0;
+
+	/// @brief Casters rejected by the coverage-ball test (they cannot reach the projection at all).
+	std::uint32_t CastersOutOfReach = 0;
+
+	/// @brief Distinct casters that landed in at least one bucket (the ones the raster will draw).
+	std::uint32_t CastersBucketed = 0;
+
+	/// @brief Histogram of the per-page caster count: `[0]` = 0 casters, `[1]` = 1, `[2]` = 2-3, `[3]` = 4-7,
+	///        `[4]` = 8-15, `[5]` = 16-31, `[6]` = 32-63, `[7]` = 64+. Buckets are wide on purpose: the shape
+	///        of the distribution is what proves the buckets are per-page and not per-map.
+	std::array<std::uint32_t, 8> PageCasterHistogram = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+};
+
+/// @brief The world-space ball a projection record can possibly see (its clipmap level, or its light).
+///
+/// `LightParams` carries the clipmap's world origin (or the light's position) and, in `w`, the near level
+/// radius (or the light radius) — see `FVsmLightProjectionGpu`'s own documentation. A clipmap level is an
+/// ORTHO map whose `WorldToShadowUv` has one uniform world-per-uv scale, so the span is the reciprocal of that
+/// row's length; half of it is the level's half extent and the diagonal (`sqrt(2)`) makes the ball
+/// conservative for a caster sitting in a corner of the level.
+[[nodiscard]] inline void VsmGetProjectionCoverageBall(const FVsmLightProjectionGpu& Record,
+	FVec3& OutCenter, float& OutRadius) noexcept
+{
+	OutCenter = FVec3{ Record.LightParams[0], Record.LightParams[1], Record.LightParams[2] };
+	const float BaseRadius = (std::max)(Record.LightParams[3], 1.0e-3f);
+	if ((Record.Meta[3] & KVsmProjectionFlagClipmap) == 0u)
+	{
+		// A local light's face: the perspective projection reaches exactly the light's own radius.
+		OutRadius = BaseRadius;
+		return;
+	}
+	const FMat4& M = Record.WorldToShadowUv;
+	const float RowX = M.M[0];
+	const float RowY = M.M[4];
+	const float RowZ = M.M[8];
+	const float Scale = std::sqrt((RowX * RowX) + (RowY * RowY) + (RowZ * RowZ));
+	const float HalfSpan = (Scale > 1.0e-12f) ? (0.5f / Scale) : BaseRadius;
+	OutRadius = HalfSpan * 1.4142136f;
+}
+
+/// @brief The page rectangle of one world AABB under one projection record (O6's conservative culling key).
+///
+/// Exactly the arithmetic `VirtualShadowMapBuildPerPageDrawCommands.usf:290` feeds into
+/// `VirtualShadowMapGetPageRect` (`VirtualShadowMapPageOverlap.ush`): project the eight AABB corners through
+/// the projection's own `WorldToShadowUv`, take the inclusive uv / depth box, reject a box entirely outside the
+/// projection's window, and convert the surviving uv box to a PAGE rectangle with
+/// `PageDim = LevelTexels / KVsmPageSize` (the page grid at that mip).
+///
+/// @param WorldToShadowUv The projection's world -> shadow-uv matrix (`FVsmLightProjectionGpu`).
+/// @param LevelTexels     `Record.Meta[2]`: texels per edge of that mip's level.
+/// @return `bVisible == false` when the AABB cannot contribute; `bCoversAllPages == true` when a corner is at
+///         or behind the projection plane (a conservative "may touch every page", never a skip).
+[[nodiscard]] inline FVsmCasterPageRect VsmProjectWorldBoundsToPageRect(const FVec3& BoundsMin,
+	const FVec3& BoundsMax, const FMat4& WorldToShadowUv, std::uint32_t LevelTexels) noexcept
+{
+	FVsmCasterPageRect Result;
+	if (LevelTexels < KVsmPageSize)
+	{
+		return Result;
+	}
+	const std::uint32_t PageDim = (std::max)(LevelTexels >> KVsmLog2PageSize, 1u);
+	const std::uint32_t MaxPage = PageDim - 1u;
+
+	float MinU = (std::numeric_limits<float>::max)();
+	float MinV = (std::numeric_limits<float>::max)();
+	float MinZ = (std::numeric_limits<float>::max)();
+	float MaxU = -(std::numeric_limits<float>::max)();
+	float MaxV = -(std::numeric_limits<float>::max)();
+	float MaxZ = -(std::numeric_limits<float>::max)();
+
+	for (std::uint32_t Corner = 0u; Corner < 8u; ++Corner)
+	{
+		const float X = ((Corner & 1u) != 0u) ? BoundsMax.X : BoundsMin.X;
+		const float Y = ((Corner & 2u) != 0u) ? BoundsMax.Y : BoundsMin.Y;
+		const float Z = ((Corner & 4u) != 0u) ? BoundsMax.Z : BoundsMin.Z;
+		const float ClipX = (WorldToShadowUv.M[0] * X) + (WorldToShadowUv.M[4] * Y)
+			+ (WorldToShadowUv.M[8] * Z) + WorldToShadowUv.M[12];
+		const float ClipY = (WorldToShadowUv.M[1] * X) + (WorldToShadowUv.M[5] * Y)
+			+ (WorldToShadowUv.M[9] * Z) + WorldToShadowUv.M[13];
+		const float ClipZ = (WorldToShadowUv.M[2] * X) + (WorldToShadowUv.M[6] * Y)
+			+ (WorldToShadowUv.M[10] * Z) + WorldToShadowUv.M[14];
+		const float ClipW = (WorldToShadowUv.M[3] * X) + (WorldToShadowUv.M[7] * Y)
+			+ (WorldToShadowUv.M[11] * Z) + WorldToShadowUv.M[15];
+		if (!(ClipW > 1.0e-6f))
+		{
+			// Any corner at or behind the projection's own plane makes the uv projection meaningless. The
+			// conservative answer is "this caster may touch every page of the map", which is what keeps a light
+			// that is INSIDE a wall from losing that wall's shadow.
+			Result.bVisible = true;
+			Result.bCoversAllPages = true;
+			Result.PageMinX = 0u;
+			Result.PageMinY = 0u;
+			Result.PageMaxX = MaxPage;
+			Result.PageMaxY = MaxPage;
+			return Result;
+		}
+		const float InvW = 1.0f / ClipW;
+		const float U = ClipX * InvW;
+		const float V = ClipY * InvW;
+		const float ZUv = ClipZ * InvW;
+		MinU = (std::min)(MinU, U);
+		MaxU = (std::max)(MaxU, U);
+		MinV = (std::min)(MinV, V);
+		MaxV = (std::max)(MaxV, V);
+		MinZ = (std::min)(MinZ, ZUv);
+		MaxZ = (std::max)(MaxZ, ZUv);
+	}
+
+	// A caster entirely outside the projection's own uv / depth window contributes nothing at all.
+	if (MaxU < 0.0f || MinU > 1.0f || MaxV < 0.0f || MinV > 1.0f || MaxZ < 0.0f || MinZ > 1.0f)
+	{
+		return Result;
+	}
+
+	const float VirtualEdge = static_cast<float>(LevelTexels) * (1.0f / static_cast<float>(KVsmPageSize));
+	const auto ToPageIndex = [&](float Uv) noexcept
+	{
+		const float Pages = Uv * VirtualEdge;
+		if (!(Pages > 0.0f))
+		{
+			return 0u;
+		}
+		const std::uint32_t Index = static_cast<std::uint32_t>(Pages);
+		return (std::min)(Index, MaxPage);
+	};
+	Result.bVisible = true;
+	Result.PageMinX = ToPageIndex(MinU);
+	Result.PageMaxX = ToPageIndex(MaxU);
+	Result.PageMinY = ToPageIndex(MinV);
+	Result.PageMaxY = ToPageIndex(MaxV);
+	return Result;
+}
+
+/// @brief `true` when page `(PageX, PageY)` is inside `Rect` — the per-page half of the bucket test.
+[[nodiscard]] inline bool VsmPageRectOverlaps(const FVsmCasterPageRect& Rect, std::uint32_t PageX,
+	std::uint32_t PageY) noexcept
+{
+	return Rect.bVisible && PageX >= Rect.PageMinX && PageX <= Rect.PageMaxX && PageY >= Rect.PageMinY
+		&& PageY <= Rect.PageMaxY;
+}
+
+/// @brief Builds every page's caster bucket and its `[FirstIndex, IndexCount)` range (the O6 CPU reference).
+///
+/// The algorithm, in the order it runs:
+///   1. **Per projection, once:** the coverage-ball test rejects every caster the projection cannot reach
+///      (`VsmGetProjectionCoverageBall`), and each survivor pays ONE eight-corner projection that yields its
+///      page rect (`VsmProjectWorldBoundsToPageRect`). This is the `GetScreenRect` half of
+///      `CullPerPageDrawCommandsCs` (`:285-300`), hoisted out of the page loop because a caster's rect does not
+///      depend on which page asks.
+///   2. **Per page, in the caller's order:** walk that projection's rect list in ascending caster order and
+///      append every caster whose rect covers the page, up to `MaxCastersPerPage`. Ascending order is what
+///      makes the output deterministic (no hash iteration, no parallel reduction).
+///   3. **Ranges:** `OutRanges[i] = [FirstIndex, IndexCount)` into the flat `OutCasterIndices`, exactly the
+///      record a draw command reads. Ranges are contiguous and non-overlapping BY CONSTRUCTION (each page
+///      starts where the previous one ended), which is the property the contract test pins.
+///
+/// @param CasterBoundsMin / CasterBoundsMax  One world AABB per caster (parallel arrays; the shorter length
+///        wins, and a non-finite or inverted AABB is skipped).
+/// @param Projections  The frame's projection records, indexed by `FVsmPageRasterItem::VsmIndex`.
+/// @param Pages        The pages about to be rasterised, in the order the raster will visit them.
+/// @param MaxCastersPerPage The per-page bucket capacity (`KVsmMeshRasterMaxDrawsPerPage`); `0` = unlimited.
+/// @param OutCasterIndices  Flat list of caster indices, page by page.
+/// @param OutRanges    One range per page, same order as `Pages`.
+/// @param OutStats     Coverage / histogram numbers for the report.
+/// @return `true` when at least one page received a caster.
+[[nodiscard]] inline bool VsmBuildPageCasterBuckets(std::span<const FVec3> CasterBoundsMin,
+	std::span<const FVec3> CasterBoundsMax, std::span<const FVsmLightProjectionGpu> Projections,
+	std::span<const FVsmPageRasterItem> Pages, std::uint32_t MaxCastersPerPage,
+	std::vector<std::uint32_t>& OutCasterIndices, std::vector<FVsmPageCasterRange>& OutRanges,
+	FVsmPageCasterBucketStats& OutStats) noexcept
+{
+	OutCasterIndices.clear();
+	OutRanges.clear();
+	OutStats = FVsmPageCasterBucketStats{};
+	OutStats.Pages = static_cast<std::uint32_t>(Pages.size());
+	OutRanges.resize(Pages.size());
+	if (Pages.empty())
+	{
+		return false;
+	}
+
+	const std::size_t CasterCount = (std::min)(CasterBoundsMin.size(), CasterBoundsMax.size());
+	const std::uint32_t Capacity = (MaxCastersPerPage == 0u)
+		? (std::numeric_limits<std::uint32_t>::max)() : MaxCastersPerPage;
+
+	// Which projections does this page list actually use? A page whose projection nothing publishes (a stale
+	// raster item) is dropped instead of being drawn with another projection's matrix.
+	std::vector<char> ProjectionUsed(Projections.size(), 0);
+	for (const FVsmPageRasterItem& Page : Pages)
+	{
+		if (Page.VsmIndex < Projections.size())
+		{
+			ProjectionUsed[Page.VsmIndex] = 1;
+		}
+	}
+
+	// 1) Per projection: the coherent (caster, rect) list, in ascending caster order.
+	std::vector<std::vector<std::uint32_t>> BucketCasters(Projections.size());
+	std::vector<std::vector<FVsmCasterPageRect>> BucketRects(Projections.size());
+	for (std::size_t ProjectionIndex = 0; ProjectionIndex < Projections.size(); ++ProjectionIndex)
+	{
+		if (ProjectionUsed[ProjectionIndex] == 0)
+		{
+			continue;
+		}
+		const FVsmLightProjectionGpu& Record = Projections[ProjectionIndex];
+		FVec3 Center{ 0.0f, 0.0f, 0.0f };
+		float Coverage = 0.0f;
+		VsmGetProjectionCoverageBall(Record, Center, Coverage);
+		const std::uint32_t LevelTexels = Record.Meta[2];
+		for (std::size_t CasterIndex = 0; CasterIndex < CasterCount; ++CasterIndex)
+		{
+			const FVec3& BoundsMin = CasterBoundsMin[CasterIndex];
+			const FVec3& BoundsMax = CasterBoundsMax[CasterIndex];
+			if (!(BoundsMin.X <= BoundsMax.X) || !(BoundsMin.Y <= BoundsMax.Y)
+				|| !(BoundsMin.Z <= BoundsMax.Z))
+			{
+				continue;
+			}
+			// The coverage ball vs the caster's ball: ONE squared-distance test rejects a caster for every
+			// clipmap level whose span does not reach it and for every light that cannot illuminate it.
+			const float CasterCenterX = (BoundsMin.X + BoundsMax.X) * 0.5f;
+			const float CasterCenterY = (BoundsMin.Y + BoundsMax.Y) * 0.5f;
+			const float CasterCenterZ = (BoundsMin.Z + BoundsMax.Z) * 0.5f;
+			const float HalfX = (BoundsMax.X - BoundsMin.X) * 0.5f;
+			const float HalfY = (BoundsMax.Y - BoundsMin.Y) * 0.5f;
+			const float HalfZ = (BoundsMax.Z - BoundsMin.Z) * 0.5f;
+			const float CasterRadius = std::sqrt((HalfX * HalfX) + (HalfY * HalfY) + (HalfZ * HalfZ));
+			const float DX = CasterCenterX - Center.X;
+			const float DY = CasterCenterY - Center.Y;
+			const float DZ = CasterCenterZ - Center.Z;
+			const float Reach = Coverage + CasterRadius;
+			if (((DX * DX) + (DY * DY) + (DZ * DZ)) > (Reach * Reach))
+			{
+				++OutStats.CastersOutOfReach;
+				continue;
+			}
+			FVsmCasterPageRect Rect = VsmProjectWorldBoundsToPageRect(BoundsMin, BoundsMax,
+				Record.WorldToShadowUv, LevelTexels);
+			if (!Rect.bVisible)
+			{
+				continue;
+			}
+			BucketCasters[ProjectionIndex].push_back(static_cast<std::uint32_t>(CasterIndex));
+			BucketRects[ProjectionIndex].push_back(Rect);
+		}
+	}
+
+	// 2) Per page: append the casters whose rect covers it, up to the per-page capacity.
+	for (std::size_t PageIndex = 0; PageIndex < Pages.size(); ++PageIndex)
+	{
+		const FVsmPageRasterItem& Page = Pages[PageIndex];
+		FVsmPageCasterRange& Range = OutRanges[PageIndex];
+		Range.FirstIndex = static_cast<std::uint32_t>(OutCasterIndices.size());
+		Range.IndexCount = 0u;
+		Range.VertexOffset = 0;
+		if (Page.VsmIndex < BucketCasters.size())
+		{
+			const std::vector<std::uint32_t>& Casters = BucketCasters[Page.VsmIndex];
+			const std::vector<FVsmCasterPageRect>& Rects = BucketRects[Page.VsmIndex];
+			for (std::size_t Cursor = 0; Cursor < Rects.size(); ++Cursor)
+			{
+				if (!VsmPageRectOverlaps(Rects[Cursor], Page.PageX, Page.PageY))
+				{
+					continue;
+				}
+				if (Range.IndexCount >= Capacity)
+				{
+					++OutStats.PagesCapped;
+					break;
+				}
+				OutCasterIndices.push_back(Casters[Cursor]);
+				++Range.IndexCount;
+			}
+		}
+		if (Range.IndexCount > 0u)
+		{
+			++OutStats.PagesWithCasters;
+		}
+		// The histogram is bucketed by the range's COUNT: `[0]` = empty, then 1, 2-3, 4-7, 8-15, 16-31,
+		// 32-63, 64+ — the distribution an acceptance report quotes.
+		const std::uint32_t Count = Range.IndexCount;
+		std::uint32_t Slot = 7u;
+		if (Count == 0u)
+		{
+			Slot = 0u;
+		}
+		else if (Count == 1u)
+		{
+			Slot = 1u;
+		}
+		else if (Count <= 3u)
+		{
+			Slot = 2u;
+		}
+		else if (Count <= 7u)
+		{
+			Slot = 3u;
+		}
+		else if (Count <= 15u)
+		{
+			Slot = 4u;
+		}
+		else if (Count <= 31u)
+		{
+			Slot = 5u;
+		}
+		else if (Count <= 63u)
+		{
+			Slot = 6u;
+		}
+		++OutStats.PageCasterHistogram[Slot];
+	}
+	OutStats.CasterEntries = static_cast<std::uint32_t>(OutCasterIndices.size());
+	// Distinct casters that reached at least one bucket: the number the raster will actually draw, and the
+	// complement of "fully culled" in the caller's own stats.
+	std::vector<char> CasterUsed(CasterCount, 0);
+	for (const std::uint32_t CasterIndex : OutCasterIndices)
+	{
+		if (CasterIndex < CasterUsed.size())
+		{
+			CasterUsed[CasterIndex] = 1;
+		}
+	}
+	for (const char Used : CasterUsed)
+	{
+		if (Used != 0)
+		{
+			++OutStats.CastersBucketed;
+		}
+	}
+	return OutStats.PagesWithCasters > 0u;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

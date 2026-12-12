@@ -82,7 +82,13 @@ struct FVsmPageRasterDesc
 	/// @brief The pages to render; `nullptr` means "the pages this frame marked" (`GetRasterItems()`).
 	const std::vector<FVsmPageRasterItem>* Pages = nullptr;
 
-	/// @brief Clears the whole physical pool to the far plane before rasterizing.
+	/// @brief Initialise each page of `Pages` to the far plane before rasterising it (the per-page init draw).
+	///
+	/// It is NOT a whole-pool clear: every page this call rasterises starts at "nothing occludes anything",
+	/// while every page the cache kept keeps its depth. That distinction is load-bearing — a wholesale clear
+	/// destroys exactly the content the page cache exists to preserve, which made a frame's shadow depend on
+	/// how many frames had been rendered before it (the frame-budget shadow flip). A host that really wants the
+	/// pool reset (device reset, scene swap) calls `RecordPhysicalPoolClear` instead.
 	bool bClearPool = true;
 };
 
@@ -253,10 +259,19 @@ struct FVsmLocalMipResult
 /// aliases another page's depth.
 struct FVsmGpuPageMarkingPassDesc
 {
-	/// @brief INPUT: the primary view's Reverse-Z depth, `R32_UInt` holding `floatBitsToUint(depth)`,
-	///        `Sampled` usage, row 0 = top. It must be in `ERHITextureState::ShaderRead` when the pass
-	///        records — the render graph declares that read (`IRDGPassBuilder::ReadTexture`).
+	/// @brief INPUT: the primary view's Reverse-Z depth, `R32_UInt` holding `floatBitsToUint(depth)` OR the
+	///        engine's own `D32_SFloat`, `Sampled` usage, row 0 = top. It must be in
+	///        `ERHITextureState::ShaderRead` when the pass records — the render graph declares that read
+	///        (`IRDGPassBuilder::ReadTexture`).
 	FRHITextureHandle DepthTexture{};
+
+	/// @brief INPUT: the LIVE format of `DepthTexture` (`IRenderKitService::GetSceneDepthFormat()`).
+	///
+	/// M4-A compiles BOTH sampling variants (`uniform usampler2D` for `R32_UInt` float bits, `uniform
+	/// sampler2D` for `D32_SFloat`) and picks one from this field, because the descriptor's sampler type must
+	/// match the image's format — the one thing a `D32_SFloat` depth attachment cannot be talked out of. Any
+	/// other format is refused by the pass with a message instead of a mismatched descriptor.
+	ERHIFormat DepthFormat = ERHIFormat::R32_UInt;
 
 	/// @brief INPUT: the projection table the service already uploads (`FVsmLightProjectionGpu`, `176 B`
 	///        per record).
@@ -682,6 +697,24 @@ public:
 	/// @brief M4-C's output: one `FRHIDispatchIndirectCommand` (`12 B`) whose `GroupCountX` the GPU
 	///        accumulated (`16` groups per page) — the dispatch size of the per-tile consuming kernels.
 	[[nodiscard]] virtual FRHIBufferHandle GetGpuPageIndirectArgsBuffer() const noexcept = 0;
+
+	/// @brief `true` when a pass exists that CONSUMES this chain's own page list
+	///        (`GetGpuPageRasterListBuffer()` / `GetGpuPageIndirectArgsBuffer()`) to rasterise the pages.
+	///
+	/// It is the ONE condition a host must read before letting the GPU chain own a frame's page table, and
+	/// the reason it is a query rather than a constant: the chain's page list is only produced by the
+	/// allocator, so a host that arms the chain while nothing consumes that list hands the page raster an
+	/// EMPTY page set — the pool is then cleared and no page is redrawn, i.e. the frame carries no shadow at
+	/// all. Arming is therefore legal only when this answers `true`.
+	///
+	/// TODAY it answers `false`, and the missing half is concrete: the per-caster mesh raster
+	/// (`RecordMeshPhysicalPageRaster`) walks a page list the HOST can name, because every caster is its own
+	/// GPU-resident vertex/index buffer with its own `LocalToWorld`; a page list that only exists on the
+	/// device cannot be turned into those per-(page, caster) draws without a GPU-side per-page culling pass
+	/// that writes them. `docs/ue_distill/vsm_o6_page_draw_commands.md` states exactly what that pass must
+	/// produce. When it lands this method answers `true` and every host gate that reads it arms the chain with
+	/// no edit at the call site.
+	[[nodiscard]] virtual bool IsGpuPageRasterAvailable() const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the virtual-shadow-map service (`nullptr` when not installed).

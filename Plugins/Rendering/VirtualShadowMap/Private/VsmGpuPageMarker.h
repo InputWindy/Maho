@@ -90,12 +90,23 @@ struct FVsmGpuPageMarkerConfig
 /// @brief One frame's inputs and output for the marker (frozen; §1.2 of the plan).
 struct FVsmGpuPageMarkerDesc
 {
-	/// @brief The primary view's Reverse-Z depth, `R32_UInt` float bits, `Sampled` usage, row 0 = top.
+	/// @brief The primary view's Reverse-Z depth, `R32_UInt` float bits OR `D32_SFloat`, `Sampled` usage,
+	///        row 0 = top. `DepthFormat` below says which, and it must be THIS texture's own format: the
+	///        kernel is compiled in two sampler flavours (`usampler2D` for `R32_UInt`, `sampler2D` for
+	///        `D32_SFloat`) and binding the wrong one is a descriptor-type mismatch (a validation error),
+	///        which is exactly why the selection is a desc field and not a build flag.
 	///
 	/// It must be in `ERHITextureState::ShaderRead` when `Record` runs; the render-graph pass that owns the
 	/// recording declares that read (`IRDGPassBuilder::ReadTexture`), exactly like every other sampled input
 	/// of this mechanism — a pass object must not transition a resource the frame graph is tracking.
 	FRHITextureHandle DepthTexture{};
+
+	/// @brief The format of `DepthTexture`: `R32_UInt` (float bits) or `D32_SFloat`.
+	///
+	/// The host reads it from the LIVE renderer (`IRenderKitService::GetSceneDepthFormat()`) every frame, so
+	/// the marker follows the frame's real depth carrier instead of asserting one. Any other format is
+	/// REFUSED by `Record` rather than sampled through a mismatched sampler.
+	ERHIFormat DepthFormat = ERHIFormat::R32_UInt;
 
 	/// @brief The projection table the service already uploads: `FVsmLightProjectionGpu`, 176 B per record.
 	FRHIBufferHandle ProjectionBuffer{};
@@ -225,15 +236,32 @@ public:
 		return MarkerConfig;
 	}
 
-	/// @brief The live compute pipeline (`{}` before `Initialize` / after `Release`).
+	/// @brief The live compute pipeline for the `R32_UInt` depth variant (`{}` before `Initialize`).
 	[[nodiscard]] FRHIComputePipelineHandle GetPipeline() const noexcept
 	{
 		return Pipeline;
 	}
 
+	/// @brief The live compute pipeline for the `D32_SFloat` depth variant (`{}` before `Initialize`).
+	///
+	/// Two pipelines, ONE kernel body: the only difference between them is the sampler flavour, so the
+	/// arithmetic cannot drift between the two carriers.
+	[[nodiscard]] FRHIComputePipelineHandle GetPipelineFloatDepth() const noexcept
+	{
+		return PipelineFloatDepth;
+	}
+
+	/// @brief `true` when this instance can sample `Format` (i.e. the matching variant is live).
+	[[nodiscard]] bool SupportsDepthFormat(ERHIFormat Format) const noexcept
+	{
+		return (Format == ERHIFormat::R32_UInt) ? Pipeline.IsValid()
+			: ((Format == ERHIFormat::D32_SFloat) ? PipelineFloatDepth.IsValid() : false);
+	}
+
 private:
 	FVsmGpuPageMarkerConfig   MarkerConfig{};
 	FRHIComputePipelineHandle Pipeline{};
+	FRHIComputePipelineHandle PipelineFloatDepth{};
 	FRHIBufferHandle          UniformBuffer{};
 	bool                      bInitialized = false;
 };
