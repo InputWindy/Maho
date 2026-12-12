@@ -119,8 +119,10 @@ add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset Standar
 	# GENERATES `Shaders/KHdrResolveFragmentBody.glsl.h` at build time, and this suite includes that literal
 	# to grade the bytes the GPU stage really compiles. Link-wise the case uses `RenderKit.Interfaces`
 	# (header-only), so not one byte of `RenderKit.dll` becomes a PE import.
-	RenderKit)
-	Atmosphere ProjectImporter VirtualShadowMap)
+	RenderKit
+	# Round 7B: BUILD ORDER ONLY as well -- the `VirtualShadowMap` service must exist before the suite
+	# boots it, and its `.Interfaces` are header-only, so no plugin `.lib` becomes a PE import.
+	VirtualShadowMap)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
 #
