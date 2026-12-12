@@ -41,6 +41,7 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/GameWorld/IGameWorld.h
+		Public/GameWorld/EntityEditContract.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Private/EntityGuidRegistry.h
 		Private/MiniJson.h

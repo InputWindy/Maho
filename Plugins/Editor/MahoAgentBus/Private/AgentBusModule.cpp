@@ -28,6 +28,7 @@
 #include <Core/Module/Module.h>
 #include <Core/Task/TaskSystem.h>
 #include <Core/Task/WorkerPool.h>
+#include <GameWorld/EntityEditContract.h>
 #include <GameWorld/IGameWorld.h>
 #include <Log/ILog.h>
 #include <PCGScatter/IPCGScatter.h>
@@ -1156,25 +1157,58 @@ private:
 		EntityRevisions.erase(Key);
 	}
 
-	/// @brief The live revision of one entity (`0` when the table has never seen it).
-	[[nodiscard]] std::uint64_t GetEntityRevision(std::uint32_t Index, std::uint32_t Generation) const
+	/// @brief The LIVE edit revision of one entity -- the WORLD's answer first, the session table second.
+	///
+	/// Two tiers, ONE authority each, and never two copies of the same fact:
+	///   * an entity that owns a PERSISTENT IDENTITY is a project object, and its revision lives in
+	///     `IGameWorld` (`GetEntityEditRevision` / `CommitEntityEditRevision`) -- in the same table as its
+	///     GUID, registered at `KInitialEntityEditRevision` when the importer binds it. That is why an
+	///     imported entity answers `1` on its FIRST contact instead of the `NotFound` an empty session
+	///     table used to produce. The bus owns no copy: it is a `TYPE Editor` transport that a Runtime
+	///     build never compiles, so it must not be a project's state store;
+	///   * an entity the BUS created (`EntityBatchCreateReq`, a prefab spawn, an undo re-create) is a
+	///     session object with no identity yet (`GameWorld` invents one when it is first saved), and its
+	///     revision lives in `EntityRevisions`.
+	///
+	/// @return `KUnidentifiedEntityEditRevision` (`0`) when NEITHER tier knows the handle -- the protocol's
+	///         `NotFound`, i.e. "this is not an editable project object".
+	[[nodiscard]] std::uint64_t ResolveEntityRevision(Maho::IGameWorld* World, std::uint32_t Index,
+		std::uint32_t Generation) const
 	{
+		if (World != nullptr)
+		{
+			std::uint64_t WorldRevision = Maho::KUnidentifiedEntityEditRevision;
+			if (World->GetEntityEditRevision(Maho::FEntity{ Index, Generation }, WorldRevision))
+			{
+				return WorldRevision;
+			}
+		}
 		const auto It = EntityRevisions.find(MaspEntityKey(Index, Generation));
-		return (It != EntityRevisions.end()) ? It->second : 0u;
+		return (It != EntityRevisions.end()) ? It->second : Maho::KUnidentifiedEntityEditRevision;
 	}
 
-	/// @brief Publishes (or bumps) one entity's revision and returns the new value.
-	std::uint64_t BumpEntityRevision(std::uint32_t Index, std::uint32_t Generation, bool bReset = false)
+	/// @brief Commits one admitted write against the SAME authority `ResolveEntityRevision` read from.
+	///
+	/// The returned value is the revision the object really holds afterwards -- the number a reply carries.
+	/// It is never `0`: the world's commit starts at `KInitialEntityEditRevision` and the session table's
+	/// bump uses `NextEntityEditRevision`, which is the one rule both halves share.
+	[[nodiscard]] std::uint64_t CommitEntityRevision(Maho::IGameWorld* World, std::uint32_t Index,
+		std::uint32_t Generation)
 	{
+		if (World != nullptr)
+		{
+			std::uint64_t WorldRevision = Maho::KUnidentifiedEntityEditRevision;
+			if (World->CommitEntityEditRevision(Maho::FEntity{ Index, Generation }, WorldRevision))
+			{
+				// Any session row for this handle predates the entity's identity (it was created by the
+				// bus before the world bound a GUID to it): drop it rather than leave a second copy of a
+				// number the world now owns.
+				EntityRevisions.erase(MaspEntityKey(Index, Generation));
+				return WorldRevision;
+			}
+		}
 		std::uint64_t& Revision = EntityRevisions[MaspEntityKey(Index, Generation)];
-		if (bReset || Revision == 0u)
-		{
-			Revision = 1u;
-		}
-		else
-		{
-			++Revision;
-		}
+		Revision                = Maho::NextEntityEditRevision(Revision);
 		return Revision;
 	}
 
@@ -3588,33 +3622,62 @@ private:
 			}
 		}
 
-		// Admission first: a single stale revision rejects the WHOLE batch, so a client never gets a
-		// half-applied patch it cannot reason about.
+		// ── Admission: the WHOLE batch is decided before a single byte is written ───────────────────
+		//
+		// Three refusals, each precise, because a client must never receive "count = what I asked for"
+		// for work that did not happen:
+		//   * `NotFound` -- the handle is gone, or it is not a project object (no persistent identity and
+		//     no session revision) => nothing is applied, nothing is counted;
+		//   * `NotFound` -- the entity exists but does not own BOTH components this request writes. The
+		//     write loop below used to `continue` on that and still reply with the REQUESTED count, i.e. a
+		//     successful-looking reply for a batch that changed nothing. It is a refusal now;
+		//   * `Conflict` -- the caller's `ExpectedRevision` is stale. The reply carries the offending
+		//     record index plus the LIVE revision, so a client can re-read and retry without guessing.
 		for (std::uint32_t Index = 0; Index < Count; ++Index)
 		{
 			const FMaspEntityPatchRecord& Record = Records[Index];
-			const std::uint64_t           Key    = MaspEntityKey(Record.Index, Record.Generation);
-			const auto                    It     = EntityRevisions.find(Key);
-			if (It == EntityRevisions.end()
-				|| !WorldNow->IsAlive(Maho::FEntity{ Record.Index, Record.Generation }))
+			const Maho::FEntity           Entity{ Record.Index, Record.Generation };
+			if (!WorldNow->IsAlive(Entity))
 			{
 				Fail(Entry, EMaspStatusType::NotFound);
 				return;
 			}
-			if (Record.ExpectedRev != 0u && Record.ExpectedRev != It->second)
+			if (WorldNow->GetComponent<Maho::FTransformComponent>(Entity) == nullptr
+				|| WorldNow->GetComponent<Maho::FMeshRenderComponent>(Entity) == nullptr)
+			{
+				Fail(Entry, EMaspStatusType::NotFound);
+				return;
+			}
+
+			const std::uint64_t CurrentRevision =
+				ResolveEntityRevision(WorldNow, Record.Index, Record.Generation);
+			const Maho::EEntityEditAdmissionType Admission =
+				Maho::AdmitEntityEdit(CurrentRevision, Record.ExpectedRev);
+			if (Admission == Maho::EEntityEditAdmissionType::NotFound)
+			{
+				// No identity and no session revision: this row is not an editable project object.
+				Fail(Entry, EMaspStatusType::NotFound);
+				return;
+			}
+			if (Admission == Maho::EEntityEditAdmissionType::Conflict)
 			{
 				++Stats.TotalConflicts;
 				Entry.Status = EMaspStatusType::Conflict;
 				Entry.ReplyBody.clear();
 				FMaspWriter Writer(Entry.ReplyBody);
 				Writer.U32(Index);
-				Writer.U64(It->second);
+				Writer.U64(CurrentRevision);
+				Entry.ReplyRevision = CurrentRevision;
 				return;
 			}
 		}
 
+		// ── Apply: every record is admissible, so every record is written and every record is counted ──
 		FAgentUndoRecord Undo;
 		Undo.Type = EMaspUndoOpType::EntityPatch;
+		std::vector<Maho::AgentBus::FMaspEntityPatchResult> Results;
+		Results.reserve(Records.size());
+		std::uint64_t HighestRevision = 0;
 		for (const FMaspEntityPatchRecord& Record : Records)
 		{
 			const Maho::FEntity Entity{ Record.Index, Record.Generation };
@@ -3622,9 +3685,12 @@ private:
 				WorldNow->GetComponent<Maho::FTransformComponent>(Entity);
 			Maho::FMeshRenderComponent* Mesh =
 				WorldNow->GetComponent<Maho::FMeshRenderComponent>(Entity);
+			// The admission pass proved both are present; this is a belt-and-braces check that can only
+			// fire if the container changed under us, and it must never silently shrink the count.
 			if (Transform == nullptr || Mesh == nullptr)
 			{
-				continue;
+				Fail(Entry, EMaspStatusType::InternalError);
+				return;
 			}
 			Undo.Entities.push_back(Entity);
 			Undo.Transforms.push_back(*Transform);
@@ -3637,15 +3703,30 @@ private:
 
 			Undo.AfterTransforms.push_back(*Transform);
 			Undo.AfterMeshes.push_back(*Mesh);
-			++EntityRevisions[MaspEntityKey(Record.Index, Record.Generation)];
 			MarkEntityTouched(Entry.SessionId, Entity);
+
+			Maho::AgentBus::FMaspEntityPatchResult Result;
+			Result.Index       = Record.Index;
+			Result.Generation  = Record.Generation;
+			Result.NewRevision = CommitEntityRevision(WorldNow, Record.Index, Record.Generation);
+			HighestRevision    = (std::max)(HighestRevision, Result.NewRevision);
+			Results.push_back(Result);
 		}
 
-		Entry.Status = EMaspStatusType::Ok;
-		Stats.TotalEntityOps += Records.size();
+		// The receipt is the ANSWER, not the request: `applied == Results.size()` and each record carries
+		// the revision its own object now holds. `ReplyRevision` (the `GenericResponse` field) carries the
+		// highest of them, so a single-entity client reads a non-zero revision from the header and a
+		// multi-entity client reads every one from the body -- the pre-fix reply carried neither.
+		Entry.Status        = EMaspStatusType::Ok;
+		Entry.ReplyRevision = HighestRevision;
+		Stats.TotalEntityOps += Results.size();
 		Entry.ReplyBody.clear();
 		FMaspWriter Writer(Entry.ReplyBody);
-		Writer.U32(static_cast<std::uint32_t>(Records.size()));
+		Writer.U32(static_cast<std::uint32_t>(Results.size()));
+		for (const Maho::AgentBus::FMaspEntityPatchResult& Result : Results)
+		{
+			Maho::AgentBus::MaspWriteEntityPatchResult(Writer, Result);
+		}
 		if (!Undo.Entities.empty())
 		{
 			const auto It = Sessions.find(Entry.SessionId);
@@ -4149,7 +4230,8 @@ private:
 			Fail(Entry, EMaspStatusType::NotFound);
 			return false;
 		}
-		const std::uint64_t CurrentRevision = GetEntityRevision(Request.Index, Request.Generation);
+		const std::uint64_t CurrentRevision =
+			ResolveEntityRevision(WorldNow, Request.Index, Request.Generation);
 		if (Request.ExpectedRev != 0u && Request.ExpectedRev != CurrentRevision)
 		{
 			++Stats.TotalConflicts;
@@ -4158,6 +4240,9 @@ private:
 			FMaspWriter Writer(Entry.ReplyBody);
 			Writer.U32(Request.Index);
 			Writer.U64(CurrentRevision);
+			// The frame header carries the LIVE revision of the refused object, so a client that retries
+			// straight from the reply does not have to re-read anything (and never sees a `0`).
+			Entry.ReplyRevision = CurrentRevision;
 			Entry.bHasFinalReply = true;
 			return false;
 		}
@@ -4199,7 +4284,8 @@ private:
 			return false;
 		}
 
-		const std::uint64_t NewRevision = BumpEntityRevision(Request.Index, Request.Generation);
+		const std::uint64_t NewRevision =
+			CommitEntityRevision(WorldNow, Request.Index, Request.Generation);
 		MarkEntityTouched(Entry.SessionId, Entity);
 
 		FAgentUndoRecord Undo;
@@ -4263,7 +4349,7 @@ private:
 			FMaspEntityListRecord Record;
 			Record.Index      = Entity.Index;
 			Record.Generation = Entity.Generation;
-			Record.Revision   = GetEntityRevision(Entity.Index, Entity.Generation);
+			Record.Revision   = ResolveEntityRevision(WorldNow, Entity.Index, Entity.Generation);
 			Record.StagingId  = Stagings.FindOwningStagingId(Entity);
 
 			// A component-less entity answers with the documented SENTINELS instead of an error: a
@@ -4480,11 +4566,22 @@ private:
 
 		// The revision table is rebuilt from the entities that actually exist now: a stale entry would
 		// answer `Conflict` for an entity whose revision started over.
+		//
+		// T08: an entity the WORLD has given a persistent identity keeps its revision THERE (the world just
+		// registered it at `KInitialEntityEditRevision`), so seeding a session row for it would be a second
+		// copy of the same number. Only identity-less rows -- i.e. the ones this table is the sole owner of
+		// -- are seeded here, which is what keeps the two tiers disjoint.
 		EntityRevisions.clear();
 		CollectLiveEntities(WorldNow, LiveEntities);
 		for (const Maho::FEntity& Entity : LiveEntities)
 		{
-			EntityRevisions[MaspEntityKey(Entity.Index, Entity.Generation)] = 1u;
+			Maho::FEntityGuid Identity{};
+			if (WorldNow->FindGuidByEntity(Entity, Identity) && Identity.IsValid())
+			{
+				continue; // the world owns this object's revision
+			}
+			EntityRevisions[MaspEntityKey(Entity.Index, Entity.Generation)] =
+				Maho::KInitialEntityEditRevision;
 		}
 
 		// Region count: the DISTINCT region names the loaded entity records carry (a region that has
@@ -4640,7 +4737,13 @@ private:
 		Undo.MaterialAfterGuid  = Mesh->MaterialSlotGuids[Request.SlotIndex];
 		Undo.MaterialAfterCount = Mesh->MaterialSlotCount;
 
-		const std::uint64_t NewRevision = BumpEntityRevision(Request.Index, Request.Generation);
+		// `MaterialAssignSlotReq` carries NO expectation field in the frozen `MASP/1` record (`[u32 index]
+		// [u32 generation][u32 slotIndex][u64 matGuidHigh][u64 matGuidLow]`), so this op cannot be
+		// OCC-guarded without a protocol version bump. What it CAN do -- and now does -- is commit against
+		// the same authority every other edit uses, so the revision it reports is the object's real one.
+		const std::uint64_t NewRevision =
+			CommitEntityRevision(WorldNow, Request.Index, Request.Generation);
+		Entry.ReplyRevision = NewRevision;
 		MarkEntityTouched(Entry.SessionId, Entity);
 		{
 			const auto It = Sessions.find(Entry.SessionId);
@@ -4965,7 +5068,7 @@ private:
 			{
 				return false;
 			}
-			(void)BumpEntityRevision(Record.PatchEntity.Index, Record.PatchEntity.Generation);
+			(void)CommitEntityRevision(WorldNow, Record.PatchEntity.Index, Record.PatchEntity.Generation);
 			MarkEntityTouched(SessionId, Record.PatchEntity);
 			OutRedo = Record; // both images travel with the record, so a redo applies `AfterBinary`
 			return true;
@@ -4988,7 +5091,7 @@ private:
 			}
 			Mesh->MaterialSlotGuids[Record.MaterialSlotIndex] = Record.MaterialBeforeGuid;
 			Mesh->MaterialSlotCount                           = Record.MaterialBeforeCount;
-			(void)BumpEntityRevision(Record.MaterialEntity.Index, Record.MaterialEntity.Generation);
+			(void)CommitEntityRevision(WorldNow, Record.MaterialEntity.Index, Record.MaterialEntity.Generation);
 			MarkEntityTouched(SessionId, Record.MaterialEntity);
 			OutRedo = Record; // `MaterialAfter*` is what a redo re-applies
 			return true;
@@ -5172,7 +5275,7 @@ private:
 			{
 				return false;
 			}
-			(void)BumpEntityRevision(Record.PatchEntity.Index, Record.PatchEntity.Generation);
+			(void)CommitEntityRevision(WorldNow, Record.PatchEntity.Index, Record.PatchEntity.Generation);
 			MarkEntityTouched(SessionId, Record.PatchEntity);
 			OutUndo = Record;
 			return true;
@@ -5195,7 +5298,7 @@ private:
 			}
 			Mesh->MaterialSlotGuids[Record.MaterialSlotIndex] = Record.MaterialAfterGuid;
 			Mesh->MaterialSlotCount                           = Record.MaterialAfterCount;
-			(void)BumpEntityRevision(Record.MaterialEntity.Index, Record.MaterialEntity.Generation);
+			(void)CommitEntityRevision(WorldNow, Record.MaterialEntity.Index, Record.MaterialEntity.Generation);
 			MarkEntityTouched(SessionId, Record.MaterialEntity);
 			OutUndo = Record;
 			return true;

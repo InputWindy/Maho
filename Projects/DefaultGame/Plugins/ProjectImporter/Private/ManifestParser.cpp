@@ -18,6 +18,8 @@
 /// error for a bundle a renderer-less process cannot draw.
 #include "ProjectImporterInternal.h"
 
+#include <ProjectImporter/InstanceIdentity.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +27,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -579,6 +582,17 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 		(void)Node.GetStringAny({ "meshId", "mesh" }, Instance.MeshId);
 		(void)Node.GetStringAny({ "name", "displayName" }, Instance.Name);
 		(void)Node.GetStringAny({ "region", "regionName" }, Instance.Region);
+		// ── T08: the PERSISTENT identity, read verbatim ─────────────────────────────────────────
+		//
+		// `instanceId` is the field the exporting project allocates; `entityId` is the historical spelling
+		// older bundles carry for the same thing, so it is the documented fallback and nothing else is
+		// consulted. The value is COPIED, never trimmed, lower-cased or re-hashed: an identity is domain
+		// data, and a normalisation here would make the importer's namespace disagree with the project's.
+		//
+		// An absent (or empty) id is the backward-compatible "this bundle predates identities" state --
+		// such an instance gets no persistent GUID at all. Guessing one from `name` or from the array
+		// index is exactly the failure this field exists to remove, so it is deliberately not done.
+		(void)Node.GetStringAny({ "instanceId", "entityId" }, Instance.InstanceId);
 		(void)ReadStringArray(Node.Find("materialIds"), Instance.MaterialIds);
 		// ── The collision surface: INHERIT the mesh record, then let this node override it ──────────
 		//
@@ -948,6 +962,33 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 	}
 	ParseInstanceArray(Root.Find("instances"), Out.Instances, MeshCollisionByMeshId);
 	ParseInstanceArray(Root.Find("skeletalInstances"), Out.SkeletalInstances, MeshCollisionByMeshId);
+
+	// ── T08: ONE identity namespace, refused at load time if it is claimed twice ─────────────────────
+	//
+	// The check runs HERE, before a single entity exists, because "two objects, one identity" is not
+	// repairable downstream: the world's GUID table would have to overwrite a live binding (silently
+	// moving an object's edits onto another) or drop the second one (silently losing an object's
+	// identity). Both are data loss, so the manifest is rejected and the import reports WHY.
+	//
+	// A bundle with no `instanceId` at all is legal and passes untouched (legacy compatibility); the check
+	// only ever rejects a NON-EMPTY id that repeats.
+	{
+		std::string DuplicateId;
+		std::string DuplicateSource;
+		if (!Maho::ProjectImport::ValidateInstanceIdentities(
+				std::span<const Maho::FProjectInstanceDesc>(Out.Instances),
+				std::span<const Maho::FProjectInstanceDesc>(Out.SkeletalInstances), &DuplicateId,
+				&DuplicateSource))
+		{
+			if (OutError != nullptr)
+			{
+				*OutError = "duplicate instanceId '" + DuplicateId + "' in " + DuplicateSource
+					+ ": a persistent identity may name only ONE logical instance (the manifest was "
+					  "rejected rather than letting two objects share one GUID)";
+			}
+			return false;
+		}
+	}
 
 	if (const MahoProjectImportJson::FJsonValue* Lights = Root.Find("lights");
 		Lights != nullptr && Lights->IsArray())

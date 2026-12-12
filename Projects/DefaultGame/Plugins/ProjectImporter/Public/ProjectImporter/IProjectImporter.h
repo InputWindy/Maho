@@ -107,6 +107,16 @@ struct FProjectImportResult
 	/// @brief `materialId` -> the PBR + shading-model surface the renderer was handed.
 	std::unordered_map<std::string, FProjectSurface> Materials;
 
+	/// @brief T08: `instanceId` -> the persistent identities that instance owns, SORTED by `instanceId`.
+	///
+	/// Only instances whose manifest entry carries an `instanceId` appear here: a legacy bundle declares no
+	/// identity, and the importer does not invent one. Every listed identity is registered in
+	/// `IGameWorld`'s GUID table at revision 1, so a project document can address an imported object by
+	/// identity immediately after the load -- and can recompute the same GUIDs itself
+	/// (`ProjectImport::DeriveInstanceSlotGuid`), which is why this list is a receipt rather than a second
+	/// source of truth.
+	std::vector<FProjectInstanceIdentity> InstanceIdentities;
+
 	/// @brief `true` when this world was loaded through the WHOLE-MESH path (see `WorldAssets.cpp`).
 	bool bWholeMeshWorld = false;
 

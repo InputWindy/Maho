@@ -60,6 +60,9 @@ set(MAHO_TEST_SOURCES
 	Private/RuntimePluginLifecycleTests.cpp
 	# ECS: entity / component lifetime and the generational handle that invalidates stale copies.
 	Private/WorldEntityLifecycleTests.cpp
+	# T08: the persistent identity of an imported logical instance (deterministic GUID derivation, the
+	# duplicate-id refusal) and the edit revision an OCC write is admitted against (`GameWorld`).
+	Private/EntityIdentityContractTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -78,7 +81,11 @@ maho_group_sources(MahoEngineContractTests)
 
 # Build-order only (see the header comment): the DLLs `Config.StartupModules` names must exist next to
 # the executable before its first run. Not one of these becomes a PE import.
-add_dependencies(MahoEngineContractTests Paths Config Log ECS)
+#
+# `GameWorld` / `Asset` / `StandardAssets` are here because `World.EntityIdentityAndRevision` boots the
+# project world to exercise the identity + revision contract; `Name` is `Asset`'s own declared dependency.
+# None of them is linked: the case reaches the world through `Maho::GetGameWorld()`.
+add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset StandardAssets GameWorld)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
 target_link_libraries(MahoEngineContractTests PRIVATE
@@ -90,6 +97,12 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	# `ECS/IECS.h` (+ `EntityQuery.h` / `EntityCommandBuffer.h`) -- include path only; `ECS.dll` is
 	# installed from `StartupModules`, and the factory arrives through `Maho::GetECSService()`.
 	ECS.Interfaces
+	# T08: `GameWorld/IGameWorld.h` (the identity + revision contract), `GameWorld/EntityEditContract.h`
+	# (the pure OCC rule) and `ProjectImporter/InstanceIdentity.h` (the deterministic GUID derivation).
+	# All three are `*.Interfaces` include paths; the services behind them are reached anonymously, so
+	# `dumpbin /DEPENDENTS` on this binary still reports no plugin import library.
+	GameWorld.Interfaces
+	ProjectImporter.Interfaces
 )
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -124,6 +137,7 @@ maho_add_contract_test(Core.MemoryAndServices  core)
 maho_add_contract_test(Math.GeometryBoundaries math)
 maho_add_contract_test(Runtime.PluginLifecycle runtime)
 maho_add_contract_test(World.EntityLifecycle   world)
+maho_add_contract_test(World.EntityIdentityAndRevision world)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

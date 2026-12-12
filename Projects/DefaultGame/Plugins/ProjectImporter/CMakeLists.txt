@@ -39,6 +39,7 @@ maho_add_plugin(
 	HEADERS
 		Public/ProjectImporter/IProjectImporter.h
 		Public/ProjectImporter/ProjectImporterTypes.h
+		Public/ProjectImporter/InstanceIdentity.h
 		Private/GlbLoader.h
 		Private/MiniJson.h
 		Private/MaterialAssetJson.h
@@ -63,6 +64,11 @@ maho_add_plugin(
 		ECS.Interfaces
 		GameWorld.Interfaces
 		StandardAssets.Interfaces
+		# T08: `Public/ProjectImporter/ProjectImporterTypes.h` PUBLISHES `FEntityGuid` (the persistent
+		# identity of a logical instance and of each of its material slots), so a consumer of this plugin's
+		# interface target needs that include path itself. It arrives through `GameWorld.Interfaces`
+		# today; naming it here makes the public-header dependency explicit instead of incidental.
+		WorldPartition.Interfaces
 	PRIVATE_DEPS
 		# Every one of these is an INCLUDE PATH only: the duck-typed service is probed through
 		# `Maho::GetService<T>()` inside the call that needs it, so a process that installs none of them
@@ -70,7 +76,6 @@ maho_add_plugin(
 		SceneMirror.Interfaces
 		RenderKit.Interfaces
 		Physics.Interfaces
-		WorldPartition.Interfaces
 		Log.Interfaces
 		# Gap #1 / 1.3: `IMaterialService` -- the converted `.mmat` / `.mmatinst` files this importer registers.
 		# HEADER-ONLY exactly like the four above: the service is resolved through `Maho::GetMaterialService()`,

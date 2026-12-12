@@ -127,7 +127,11 @@ private:
 	/// still loads: a material the engine's own analyzer rejects keeps the GPUDriven-only surface it already has.
 	void LoadMaterialAssets();
 	/// @brief Instantiates every manifest instance as one ECS entity per material slot.
-	void SpawnInstances();
+	///
+	/// @return `false` when a persistent identity could not be bound (the world already holds a DIFFERENT
+	///         live object under that GUID). Nothing is half-imported in that case: `ImportWorld` releases
+	///         what this step created and fails with the reason.
+	[[nodiscard]] bool SpawnInstances();
 	/// @brief How many resolved materials use `ShadingModel` (`0` / `1` / `2` / `3` / `4`).
 	[[nodiscard]] std::size_t CountShadingModel(std::uint32_t ShadingModel) const noexcept;
 	/// @brief The triangles the GPU mesh `MeshId` really draws (`0` when the id is unknown).

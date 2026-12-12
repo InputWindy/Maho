@@ -41,6 +41,7 @@
 #include <Core/Module/ServiceRegistry.h>
 #include <Core/Task/TaskSystem.h>
 #include <ECS/IECS.h>
+#include <GameWorld/EntityEditContract.h>
 #include <GameWorld/WorldDocumentTypes.h>
 #include <Math/IMath.h>
 #include <StandardAssets/StandardAssets.h>
@@ -479,6 +480,58 @@ public:
 	/// @return The number of entities actually created (0 when there is no active container).
 	/// @note Frame boundary only (structural changes).
 	virtual std::size_t SpawnWorldPackage(const FLoadedWorldPackage& Package, bool bClearFirst = true) = 0;
+
+	// ── T08: the persistent identity and edit revision of a LOGICAL INSTANCE (APPEND-ONLY) ────
+	//
+	// Three entries are appended **after** `SpawnWorldPackage`, i.e. after every pre-existing virtual
+	// (the Wave A streaming five, `FindGuidByEntity`, the cluster diagnostics, the OFPA writer/reader),
+	// so the vtable slot of every already-compiled consumer is byte-identical: `.mscene` save / load,
+	// prefab spawn, play mode and streaming keep their old indices.
+	//
+	// WHY the world owns the revision and not the transport: the project/derived-data boundary ruling
+	// places "the persistent alias assignment, the current revision and zero-or-more runtime parts" on
+	// the LOGICAL INSTANCE, which the project owns. `MahoAgentBus` is a `TYPE Editor` plugin that a
+	// Runtime build does not even compile, so a revision table living only there could not be the project
+	// object's state -- and two tables would be two truths. The bus therefore delegates every read /
+	// commit here (see `GameWorld/EntityEditContract.h` for the pure OCC rule all three share).
+
+	/// @brief Registers the persistent identity of `Entity` and seeds its edit revision.
+	///
+	/// This is the ONE call that turns a runtime ECS row into a *project object*: after it returns
+	/// `true`, `FindGuidByEntity` / `FindEntityByGuid` resolve the row, `GetEntityEditRevision` answers
+	/// `KInitialEntityEditRevision` (1) and an OCC write with that expectation is admitted.
+	///
+	/// A refused registration is a CONFLICT, never an overwrite: when `Guid` already belongs to a
+	/// DIFFERENT live entity, the world answers `false` and leaves both the identity table and the
+	/// existing object untouched. (A GUID whose owner has been destroyed may be re-registered -- that is
+	/// how a re-import after `Clear()` re-binds the same logical instance to a fresh handle.) An invalid
+	/// GUID or a dead `Entity` is refused as well: there is nothing to identify.
+	///
+	/// @param Entity The runtime part to bind (`FEntity{}` / a destroyed handle is refused).
+	/// @param Guid   The 128-bit persistent identity, derived by the caller's own deterministic rule
+	///               (`Maho::ProjectImport::DeriveInstanceSlotGuid` for an imported instance part).
+	/// @return `true` only when the binding is now live and the revision is 1.
+	[[nodiscard]] virtual bool RegisterEntityIdentity(FEntity Entity, const FEntityGuid& Guid) = 0;
+
+	/// @brief The live edit revision of `Entity`'s logical instance.
+	///
+	/// @param OutRevision Receives the revision; untouched when the answer is `false`.
+	/// @return `false` when the handle is dead or owns no persistent identity. **Never** reports 0 as a
+	///         success: an entity that was registered answers at least `1`, which is what stops a client
+	///         from having to "force" its first write to discover that the object exists.
+	[[nodiscard]] virtual bool GetEntityEditRevision(FEntity Entity,
+		std::uint64_t& OutRevision) const noexcept = 0;
+
+	/// @brief Advances an identified entity's revision by exactly one and reports the new value.
+	///
+	/// The caller has already admitted the write (`AdmitEntityEdit`), so this is the COMMIT half: it is
+	/// the only place the revision moves, which is what makes the number a client receives the number the
+	/// world holds.
+	///
+	/// @param OutNewRevision Receives the post-write revision (always `>= 2`); untouched on failure.
+	/// @return `false` when the handle is dead or owns no persistent identity (nothing was advanced).
+	[[nodiscard]] virtual bool CommitEntityEditRevision(FEntity Entity,
+		std::uint64_t& OutNewRevision) = 0;
 
 	// ── Thin inline forwarding (all of it lands on `GetRegistry()`) ───────────────────────────
 

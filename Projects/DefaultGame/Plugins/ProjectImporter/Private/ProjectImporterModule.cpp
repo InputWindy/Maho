@@ -147,7 +147,28 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	// `FProjectSurface::MaterialInstanceId` that `BuildMaterials` just created the slot for, and
 	// `SpawnInstances` copies that into `FMeshRenderComponent::PrimaryMaterialInstanceId`.
 	LoadMaterialAssets();
-	SpawnInstances();
+	// T08: spawning is the step that binds every runtime part to its persistent identity. A refusal there
+	// (the world already holds ANOTHER live object under that GUID) means an object's edits would land on
+	// somebody else, so the step RELEASES what it created and the import fails with the reason instead of
+	// returning a load that looks complete.
+	if (!SpawnInstances())
+	{
+		std::string Reason = "a persistent instance identity could not be bound";
+		for (const Maho::FProjectCheck& Check : Checks)
+		{
+			if (!Check.bPassed && Check.Label.rfind("persistent instance identities", 0) == 0)
+			{
+				Reason = Check.Label;
+			}
+		}
+		ReleaseWorld();
+		if (OutError != nullptr)
+		{
+			*OutError = Reason;
+		}
+		ActiveResult = nullptr;
+		return false;
+	}
 	if (Config.bBuildPhysics)
 	{
 		BakePhysics();

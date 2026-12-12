@@ -20,6 +20,10 @@
 // and not a number invented here. `IRender.h` is a header-only interface: including it costs an include
 // path, never a `.lib`.
 #include <Render/IRender.h>
+// T08: `FEntityGuid` -- the 128-bit PERSISTENT identity a logical instance owns. The GUID contract lives
+// in the world-partition value header (the one type both the streaming documents and the editor use), so
+// this is an include path and no `.lib` either.
+#include <WorldPartition/WorldPartitionTypes.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -373,6 +377,22 @@ struct FProjectInstanceDesc
 {
 	std::string MeshId;
 	std::string Name;
+
+	/// @brief The PERSISTENT, project-assigned identity of this logical instance (`""` == none).
+	///
+	/// This is the one field that survives a restart: `name`, `meshId`, position and material order are
+	/// all presentation and may change, so none of them can address the object across sessions. The
+	/// manifest carries the id the exporting project allocated (`instanceId`, with `entityId` as the
+	/// historical spelling), and `ManifestParser.cpp` reads it verbatim -- it is domain data, so it is
+	/// neither trimmed, re-derived nor guessed.
+	///
+	/// Empty is a legal, BACKWARD-COMPATIBLE state: a bundle produced before the field existed carries no
+	/// identity at all, and the importer then publishes no identity for those instances (`FindGuidByEntity`
+	/// answers `false`, an OCC edit answers `NotFound`). Guessing one from the array index or the actor
+	/// name is exactly the "position/name used as identity" bug this field exists to remove, so it is not
+	/// done -- a legacy bundle has to be re-exported to become editable by identity.
+	std::string InstanceId;
+
 	std::string Region;
 	std::vector<std::string> MaterialIds;
 	Maho::FVec3 Position{ 0.0f, 0.0f, 0.0f };
@@ -647,6 +667,31 @@ struct FProjectManifest
 };
 
 // ── The importer's own values ───────────────────────────────────────────────────────────────────
+
+/// @brief T08: the persistent identities ONE logical instance owns after an import.
+///
+/// Why this is published rather than left implicit in the world's GUID table: a project document records
+/// "instance X exists at revision 1 and owns these runtime parts", and it must be able to reconstruct
+/// that from the import without re-deriving anything. `MasterGuid` names the LOGICAL instance (the
+/// project object); `SlotGuids[n]` names the runtime part that draws material slot `n`, which is the
+/// entity an editor actually patches. The relation is also recomputable by anyone from
+/// `(worldName, instanceId, slotIndex)` alone (`InstanceIdentity.h`), so this list is a receipt, never a
+/// second source of truth.
+struct FProjectInstanceIdentity
+{
+	/// @brief The manifest's `instanceId` (never empty: an anonymous instance owns no identity).
+	std::string InstanceId;
+
+	/// @brief The logical-instance identity (the slot-less GUID the project document stores).
+	Maho::FEntityGuid MasterGuid;
+
+	/// @brief One GUID per material slot: `SlotGuids[n]` is the runtime part drawing slot `n`.
+	///
+	/// A slot whose entity was filtered out (a backdrop shell, an editor white-box slot, a budget cut)
+	/// still has a defined, deterministic GUID -- it simply has no live entity, which is a different fact
+	/// from "the bundle declared no such slot".
+	std::vector<Maho::FEntityGuid> SlotGuids;
+};
 
 /// @brief One falsifiable check produced by the importer, replayed into the host's own tracker.
 struct FProjectCheck

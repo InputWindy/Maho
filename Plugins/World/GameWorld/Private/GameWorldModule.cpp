@@ -1269,6 +1269,63 @@ public:
 		return GuidRegistry.FindGuid(Entity, OutGuid);
 	}
 
+	// ── T08: the persistent identity + edit revision of a logical instance ──────────────────────
+	//
+	// The whole revision story of this world is these three functions plus the one table they share with
+	// the identity map (`CEntityGuidRegistry`): there is no second place a revision is stored, so a
+	// consumer can never observe "the transport thinks 3, the world thinks 1". Every caller that wants to
+	// EDIT an object asks `GetEntityEditRevision`, decides with `AdmitEntityEdit` (the pure rule in
+	// `GameWorld/EntityEditContract.h`) and then commits here.
+
+	[[nodiscard]] bool RegisterEntityIdentity(Maho::FEntity Entity,
+		const Maho::FEntityGuid& Guid) override
+	{
+		// A dead handle has nothing to identify: registering it would bind a GUID to a row that the next
+		// allocation may hand to somebody else. `IsAlive` is the container's own authority, not a guess.
+		if (ActiveRegistry == nullptr || !ActiveRegistry->IsAlive(Entity))
+		{
+			return false;
+		}
+
+		// ── Re-binding an identity whose runtime part is GONE ────────────────────────────────────────
+		//
+		// The identity belongs to the logical instance, the handle belongs to one runtime part of it, and
+		// a part can be destroyed without the object ceasing to exist (`ReleaseWorld` + a re-import, a
+		// streamed cell unloading and re-loading). Without this step the second registration would be
+		// refused as a conflict against a handle the container has already recycled -- i.e. a released
+		// world could never take its own identities back.
+		//
+		// A LIVE owner is still a conflict (the table below refuses it): "two live parts, one identity" is
+		// never a legal state.
+		Maho::FEntity PreviousOwner{};
+		if (GuidRegistry.FindEntity(Guid, PreviousOwner) && PreviousOwner != Entity
+			&& !ActiveRegistry->IsAlive(PreviousOwner))
+		{
+			(void)GuidRegistry.UnregisterEntity(PreviousOwner);
+		}
+		return GuidRegistry.Register(Guid, Entity, Maho::KInitialEntityEditRevision);
+	}
+
+	[[nodiscard]] bool GetEntityEditRevision(Maho::FEntity Entity,
+		std::uint64_t& OutRevision) const noexcept override
+	{
+		if (ActiveRegistry == nullptr || !ActiveRegistry->IsAlive(Entity))
+		{
+			return false;
+		}
+		return GuidRegistry.TryGetRevision(Entity, OutRevision);
+	}
+
+	[[nodiscard]] bool CommitEntityEditRevision(Maho::FEntity Entity,
+		std::uint64_t& OutNewRevision) override
+	{
+		if (ActiveRegistry == nullptr || !ActiveRegistry->IsAlive(Entity))
+		{
+			return false;
+		}
+		return GuidRegistry.CommitRevision(Entity, OutNewRevision);
+	}
+
 	// ── Wave 2C / W2C.2: HLOD proxy + LevelInstance cluster diagnostics (APPEND-ONLY) ─────────
 	//
 	// A zeroed snapshot when nothing is mounted: a caller never has to guard for "is there a world".
@@ -1472,9 +1529,12 @@ public:
 			}
 
 			// 持久身份 → ECS 句柄：`FindEntityByGuid` 立刻可查，下一次保存写回同一个文件名。
+			// T08：身份与"第 1 修订"是同一次登记（见 `EntityEditContract.h`），所以一条回读出来的
+			// `.mentity` 记录也不会以 revision 0 出现在编辑器总线上。
 			if (Record.EntityGuid.IsValid())
 			{
-				(void)GuidRegistry.Register(Record.EntityGuid, Entity);
+				(void)GuidRegistry.Register(Record.EntityGuid, Entity,
+					Maho::KInitialEntityEditRevision);
 			}
 			++Created;
 		}
@@ -1670,7 +1730,7 @@ private:
 			return Maho::FEntityGuid{};
 		}
 
-		(void)GuidRegistry.Register(Candidate, Entity);
+		(void)GuidRegistry.Register(Candidate, Entity, Maho::KInitialEntityEditRevision);
 		return Candidate;
 	}
 

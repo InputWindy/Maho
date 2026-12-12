@@ -35,6 +35,7 @@
 /// | `TerrainSampleReq`   | `[u32 pointCount][pointCount * (f32 worldX, f32 worldZ)]`                        |
 /// | `EntityBatchCreateReq`| `[u32 count][count * FMaspEntityCreateRecord (56 B)]`                          |
 /// | `EntityBatchPatchReq`| `[u32 count][count * FMaspEntityPatchRecord (44 B)]`                            |
+/// |                      | reply: `[u32 appliedCount][count * FMaspEntityPatchResult (16 B)]`               |
 /// | `EntityBatchDestroyReq`| `[u32 count][count * (u32 index, u32 generation)]`                            |
 /// | `SceneSummaryReq`    | empty                                                                           |
 /// | `PcgScatterCellReq`  | `[i32 cx][i32 cz][u32 seed][f32 minSpacing][f32 density][f32 minHeight]`         |
@@ -965,6 +966,42 @@ inline void MaspWriteEntityPatchRecord(FMaspWriter& Writer, const FMaspEntityPat
 		}
 	}
 	return true;
+}
+
+/// @brief Bytes of one `EntityBatchPatchReq` REPLY record on the wire (`16` B).
+/// @note 外部格式/external byte format: a MASP wire record encoded field by field.
+inline constexpr std::uint32_t KMaspEntityPatchResultBytes = 16u;
+
+/// @brief One APPLIED `EntityBatchPatchReq` record: the handle and the revision the write left behind.
+///
+/// The reply body is `[u32 appliedCount][appliedCount * FMaspEntityPatchResult]`. That layout is
+/// APPEND-ONLY over the pre-T08 body (`[u32 count]` alone), so a client that only reads the count keeps
+/// working, while a client that wants the receipt reads the records after it.
+///
+/// Why the revision has to travel per record: one batch may touch N objects and each one has its own
+/// revision, so a single number in the frame header can only ever be a summary (`GenericResponse::
+/// CellOrEntityRev` carries the HIGHEST of them). Returning `0` -- the pre-fix behaviour, where the
+/// header field was never filled -- is unrepresentable here: an applied write always advances its object.
+struct FMaspEntityPatchResult
+{
+	std::uint32_t Index       = 0;
+	std::uint32_t Generation  = 0;
+	std::uint64_t NewRevision = 0; ///< the object's post-write revision (`>= 2`; never `0`)
+};
+
+/// @brief Appends one encoded patch-reply record.
+inline void MaspWriteEntityPatchResult(FMaspWriter& Writer, const FMaspEntityPatchResult& Result)
+{
+	Writer.U32(Result.Index);
+	Writer.U32(Result.Generation);
+	Writer.U64(Result.NewRevision);
+}
+
+/// @brief Reads one encoded patch-reply record.
+[[nodiscard]] inline bool MaspReadEntityPatchResult(FMaspReader& Reader,
+	FMaspEntityPatchResult& Out)
+{
+	return Reader.U32(Out.Index) && Reader.U32(Out.Generation) && Reader.U64(Out.NewRevision);
 }
 
 /// @brief The entity handle the server returns for each created entity (`(index, generation)`).

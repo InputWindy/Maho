@@ -21,6 +21,7 @@
 
 #include "MaterialAssetJson.h"
 
+#include <ProjectImporter/InstanceIdentity.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -1258,7 +1259,7 @@ void FProjectImporterModule::LoadMaterialAssets()
 			+ " instances skipped)" });
 }
 
-void FProjectImporterModule::SpawnInstances()
+bool FProjectImporterModule::SpawnInstances()
 {
 	Maho::FProjectImportResult& Result = *ActiveResult;
 	Maho::FProjectManifest&     Manifest = Result.Manifest;
@@ -1267,13 +1268,59 @@ void FProjectImporterModule::SpawnInstances()
 	auto& MeshSlots = Result.MeshSlots;
 	auto& Materials = Result.Materials;
 	const FImportServices Services = ResolveServices();
-
 	std::uint32_t Spawned   = 0;
 	std::uint32_t Backdrops = 0;
 	std::uint32_t Blockouts = 0;
 	std::uint32_t BlockoutSlots = 0;
 	std::uint32_t SplitInstances = 0;
 	std::uint64_t ClusterEstimate = 0;
+
+	// ── T08: the persistent identities of every LOGICAL INSTANCE this import spawns ──────────────
+	//
+	// One logical instance owns ONE master GUID plus one part GUID per material slot
+	// (`ProjectImport/InstanceIdentity.h` documents the rule and why it may not consult an array index,
+	// a transform or a runtime handle). The receipt is accumulated here and PUBLISHED sorted by
+	// `instanceId`, so two imports of one bundle produce an element-for-element identical list no matter
+	// how the arrays were ordered.
+	//
+	// `IdentityFailure` is the one non-recoverable outcome of this step: a part GUID that is already bound
+	// to another LIVE entity means the world holds a different object under this identity, and continuing
+	// would silently move an object's edits onto somebody else's. The import is refused instead.
+	std::unordered_map<std::string, Maho::FProjectInstanceIdentity> IdentitiesById;
+	std::string                                                     IdentityFailure;
+	std::uint32_t                                                   IdentifiedInstances = 0;
+	std::uint32_t                                                   IdentifiedParts     = 0;
+
+	/// @brief Returns (deriving once) the receipt entry of `Instance.InstanceId` (`nullptr` == no identity).
+	const auto ReserveIdentity =
+		[&IdentitiesById, &Manifest, &IdentifiedInstances, &IdentifiedParts](
+			const Maho::FProjectInstanceDesc&         Instance,
+			const std::vector<Maho::FProjectMeshSlot>& Slots) -> Maho::FProjectInstanceIdentity*
+	{
+		if (Instance.InstanceId.empty())
+		{
+			return nullptr; // legacy / anonymous instance: it declares no identity, so none is invented
+		}
+		if (const auto Found = IdentitiesById.find(Instance.InstanceId);
+			Found != IdentitiesById.end())
+		{
+			return &Found->second;
+		}
+
+		Maho::FProjectInstanceIdentity Identity;
+		Identity.InstanceId = Instance.InstanceId;
+		Identity.MasterGuid = Maho::ProjectImport::DeriveInstanceGuid(Manifest.WorldName,
+			Instance.InstanceId);
+		Identity.SlotGuids.reserve(Slots.size());
+		for (const Maho::FProjectMeshSlot& Slot : Slots)
+		{
+			Identity.SlotGuids.push_back(Maho::ProjectImport::DeriveInstanceSlotGuid(
+				Manifest.WorldName, Instance.InstanceId, Slot.MaterialSlotIndex));
+		}
+		++IdentifiedInstances;
+		IdentifiedParts += static_cast<std::uint32_t>(Identity.SlotGuids.size());
+		return &IdentitiesById.emplace(Instance.InstanceId, std::move(Identity)).first->second;
+	};
 	// ── W2B.4c: ONE spawner for BOTH instance arrays ────────────────────────────────────────────
 	//
 	// `instances[]` and `skeletalInstances[]` say the same thing to this importer: a world transform plus a
@@ -1355,6 +1402,10 @@ void FProjectImporterModule::SpawnInstances()
 			++SplitInstances;
 		}
 		const std::uint32_t SlotsPerInstance = static_cast<std::uint32_t>(Slots.size());
+		// The receipt entry is created BEFORE the slot loop, so a logical instance whose every slot is
+		// filtered out (a full white-box object, a budget cut) still publishes its identity: the OBJECT
+		// exists in the project, only its runtime parts are absent.
+		Maho::FProjectInstanceIdentity* const Receipt = ReserveIdentity(Instance, Slots);
 		for (std::uint32_t SlotOrdinal = 0; SlotOrdinal < SlotsPerInstance; ++SlotOrdinal)
 		{
 			const Maho::FProjectMeshSlot& SlotForFilter = Slots[SlotOrdinal];
@@ -1470,6 +1521,34 @@ void FProjectImporterModule::SpawnInstances()
 			OwnedEntities.push_back(Entity);
 			++Spawned;
 			++SpawnedHere;
+
+			// ── T08: bind this runtime part's PERSISTENT identity ─────────────────────────────────
+			//
+			// One call does the two things a project object needs: the GUID ↔ handle binding and the
+			// non-zero initial edit revision (1), so the first OCC write over `MahoAgentBus` is admitted
+			// instead of answering `NotFound`. The GUID is derived from `(worldName, instanceId, slot)`
+			// only -- never from this loop's position -- which is what makes it identical across a
+			// restart and independent of the manifest's array order.
+			//
+			// A refusal means the world already holds ANOTHER live entity under this GUID. The parser
+			// rejects duplicate ids inside one manifest, so this is either a collision against a world
+			// that was not cleared or a hash collision; both must fail the import rather than silently
+			// steal an identity.
+			if (Receipt != nullptr && SlotOrdinal < Receipt->SlotGuids.size())
+			{
+				const Maho::FEntityGuid PartGuid = Receipt->SlotGuids[SlotOrdinal];
+				if (!Services.World->RegisterEntityIdentity(Entity, PartGuid))
+				{
+					if (IdentityFailure.empty())
+					{
+						IdentityFailure = "instance '" + Instance.InstanceId + "' material slot "
+							+ std::to_string(Slot.MaterialSlotIndex) + " (guid " + PartGuid.ToString()
+							+ ") is already bound to another live object; the import was refused instead of "
+							  "overwriting that binding";
+					}
+					return SpawnedHere;
+				}
+			}
 			// A NanoMesh cluster holds at most `KNanoMeshMaxClusterTriangles` (128) triangles, so
 			// `ceil(triangles / 128)` is the honest lower bound on the clusters this entity cooks. The
 			// GPU-driven instance / cluster arenas are both `1 << 18`; printing the real numbers is
@@ -1484,6 +1563,10 @@ void FProjectImporterModule::SpawnInstances()
 	for (const Maho::FProjectInstanceDesc& Instance : Manifest.Instances)
 	{
 		(void)SpawnOneInstance(Instance);
+		if (!IdentityFailure.empty())
+		{
+			break; // the import is going to be refused: do not spend more work on it
+		}
 	}
 	const std::uint32_t StaticEntities = Spawned;
 
@@ -1502,11 +1585,66 @@ void FProjectImporterModule::SpawnInstances()
 			++SkeletalInstancesSpawned;
 			SkeletalSubMeshEntities += LocalEntities;
 		}
+		if (!IdentityFailure.empty())
+		{
+			break;
+		}
 	}
 	Stats.SkeletalInstanceCount     = static_cast<std::uint32_t>(Manifest.SkeletalInstances.size());
 	Stats.SkeletalInstancesSpawned  = SkeletalInstancesSpawned;
 	Stats.SkeletalSubMeshEntities   = SkeletalSubMeshEntities;
 	Stats.StaticInstanceEntities    = StaticEntities;
+
+	// ── T08: refuse the import when an identity could not be bound ───────────────────────────────
+	//
+	// The world is left in its "nothing imported" state by `ImportWorld`, so a half-identified level can
+	// never be observed: an object whose GUID points at somebody else is a worse outcome than a load that
+	// says why it stopped.
+	if (!IdentityFailure.empty())
+	{
+		Fail("persistent instance identities", IdentityFailure);
+		return false;
+	}
+
+	// The receipt: SORTED by `instanceId`, so a project document (or a diff) sees a deterministic list
+	// instead of the manifest's array order.
+	Result.InstanceIdentities.clear();
+	Result.InstanceIdentities.reserve(IdentitiesById.size());
+	for (auto& Pair : IdentitiesById)
+	{
+		Result.InstanceIdentities.push_back(std::move(Pair.second));
+	}
+	std::sort(Result.InstanceIdentities.begin(), Result.InstanceIdentities.end(),
+		[](const Maho::FProjectInstanceIdentity& Lhs, const Maho::FProjectInstanceIdentity& Rhs)
+		{
+			return Lhs.InstanceId < Rhs.InstanceId;
+		});
+	const std::size_t TotalInstanceEntries = Manifest.Instances.size() + Manifest.SkeletalInstances.size();
+	// Two DIFFERENT numbers, both published on purpose: how many manifest entries DECLARE an identity (a
+	// fact about the bundle) and how many receipts were materialised (a fact about this import). A bundle
+	// whose meshes could not be resolved declares ids without producing a single runtime part, and
+	// collapsing the two would report that as "the manifest carried no ids".
+	const auto CountIdentifiedEntries = [](std::span<const Maho::FProjectInstanceDesc> Instances)
+	{
+		std::size_t Count = 0;
+		for (const Maho::FProjectInstanceDesc& Instance : Instances)
+		{
+			if (!Instance.InstanceId.empty())
+			{
+				++Count;
+			}
+		}
+		return Count;
+	};
+	const std::size_t EntriesWithIdentity = CountIdentifiedEntries(
+												 std::span<const Maho::FProjectInstanceDesc>(
+													 Manifest.Instances))
+		+ CountIdentifiedEntries(std::span<const Maho::FProjectInstanceDesc>(Manifest.SkeletalInstances));
+	MAHO_LOG_INFO("ProjectImporter",
+		"persistent identities: {} logical instance(s) / {} slot part(s) registered at revision {}; {} of "
+		"{} manifest entries declare an instanceId ({} legacy entr(y/ies) own no identity)",
+		IdentifiedInstances, IdentifiedParts, Maho::KInitialEntityEditRevision, EntriesWithIdentity,
+		TotalInstanceEntries, TotalInstanceEntries - EntriesWithIdentity);
 	// The one line the acceptance run greps for. It states the MANIFEST's own array length beside what
 	// really became entities, and the sub-mesh count beside it, so a partially imported skeleton cannot
 	// hide behind a plausible-looking total.
@@ -1571,6 +1709,20 @@ void FProjectImporterModule::SpawnInstances()
 			+ std::to_string(Stats.MaskedEntities) + " masked entities ("
 			+ std::to_string(Stats.MaskedMaterials) + " materials) reached the transparent bucket / "
 			"alpha-clip path" });
+	// T08: the identity row. It is deliberately `true` for a legacy bundle (an empty `instanceId` is a
+	// legal, backward-compatible state), and it publishes BOTH numbers so "the manifest had no ids" can
+	// never be mistaken for "the ids were dropped on the way to the world".
+	Checks.push_back(Maho::FProjectCheck{ true,
+		"persistent instance identities: " + std::to_string(EntriesWithIdentity) + " of "
+			+ std::to_string(TotalInstanceEntries)
+			+ " manifest entr(y/ies) declare an instanceId, "
+			+ std::to_string(IdentifiedInstances) + " logical instance(s) / "
+			+ std::to_string(IdentifiedParts)
+			+ " slot part(s) registered with a deterministic GUID at revision "
+			+ std::to_string(Maho::KInitialEntityEditRevision) + " ("
+			+ std::to_string(TotalInstanceEntries - EntriesWithIdentity)
+			+ " legacy entr(y/ies) carry no identity)" });
+	return true;
 }
 
 /// @brief The triangles the GPU mesh `MeshId` really draws (`0` when the id is unknown).
