@@ -438,19 +438,39 @@ private:
 
 	[[nodiscard]] bool MarkPageForProjection(const FVsmLightProjectionGpu& Record,
 		std::uint32_t VsmIndex, const FVec3& WorldPosition, double DilationBorderSize,
-		std::vector<FVsmPageMark>& OutMarks) const;
+		double PixelRadiusWorld, std::vector<FVsmPageMark>& OutMarks) const;
 
 	void WritePageTableEntry(std::uint32_t EntryIndex, const FVsmPageTableEntry& Entry);
 
-	/// @brief Writes the CROSS-CLIPMAP-LEVEL hierarchical pointers for one resident directional page
-	///        (`PropagateMappedMips`'s clipmap branch, `VirtualShadowMapPageManagement.usf:310-332`).
-	void PropagateClipmapLevels(std::uint32_t VsmIndex, std::uint32_t PageX, std::uint32_t PageY,
-		std::uint32_t PhysPageX, std::uint32_t PhysPageY);
+	/// @brief `true` when a page is RESIDENT (rendered) at this address, i.e. a chain may stop here.
+	///
+	/// A hierarchical POINTER does not answer yes: it names a page at another level, so treating one as
+	/// resident would end a chain on a page nobody rendered.
+	[[nodiscard]] bool IsPageResidentAt(std::uint32_t VsmIndex, std::uint32_t MipLevel,
+		std::uint32_t PageX, std::uint32_t PageY, std::uint32_t& OutPhysPageX,
+		std::uint32_t& OutPhysPageY) const noexcept;
 
-	/// @brief Writes the WITHIN-VSM mip pointers for one resident local-light page
-	///        (`PropagateMappedMips`'s local branch, `VirtualShadowMapPageManagement.usf:353-380`).
+	/// @brief The `FVsmPageResidentFn` trampoline handed to the pure chain builders in `VsmMath.h`.
+	static bool PageResidentThunk(const void* Context, std::uint32_t VsmIndex, std::uint32_t MipLevel,
+		std::uint32_t PageX, std::uint32_t PageY, std::uint32_t& OutPhysPageX,
+		std::uint32_t& OutPhysPageY);
+
+	/// @brief Writes the CROSS-CLIPMAP-LEVEL hierarchical pointers for one REQUESTED directional page
+	///        (`PropagateMappedMips`'s clipmap branch, `VirtualShadowMapPageManagement.usf:298-333`).
+	///
+	/// `VsmIndex` is the RECEIVER's own level and `(PageX, PageY)` its page there; the pointer is written
+	/// into THAT entry and points at the nearest coarser level's resident page. A page that is itself
+	/// resident needs no pointer and is skipped by the caller.
+	void PropagateClipmapLevels(std::uint32_t VsmIndex, std::uint32_t PageX, std::uint32_t PageY);
+
+	/// @brief Writes the WITHIN-VSM mip pointers for one REQUESTED local-light page
+	///        (`PropagateMappedMips`'s local branch, `VirtualShadowMapPageManagement.usf:337-380`).
 	void PropagateMappedMipsLocal(std::uint32_t VsmIndex, std::uint32_t MipLevel, std::uint32_t PageX,
-		std::uint32_t PageY, std::uint32_t PhysPageX, std::uint32_t PhysPageY);
+		std::uint32_t PageY);
+
+	/// @brief Writes one chain's entries, refusing any address that already answers (§"resident beats a
+	///        pointer, and the finest pointer beats a coarser one").
+	void WriteMappedPageChain(const FVsmMappedPageChain& Chain);
 
 	/// @brief Zeroes every page-table entry WRITTEN THIS FRAME that points at `PhysPage` (`SlotIndex`'s page).
 	void InvalidateEntriesForPhysicalPage(std::uint32_t PhysPageX, std::uint32_t PhysPageY);
@@ -1163,7 +1183,7 @@ FVsmLocalMipResult FVirtualShadowMapModule::GetMipLevelLocalFromReceiver(
 
 bool FVirtualShadowMapModule::MarkPageForProjection(const FVsmLightProjectionGpu& Record,
 	std::uint32_t VsmIndex, const FVec3& WorldPosition, double DilationBorderSize,
-	std::vector<FVsmPageMark>& OutMarks) const
+	double PixelRadiusWorld, std::vector<FVsmPageMark>& OutMarks) const
 {
 	const std::uint32_t Flags = Record.Meta[3];
 	const bool bClipmap = (Flags & KVsmProjectionFlagClipmap) != 0u;
@@ -1221,63 +1241,71 @@ bool FVirtualShadowMapModule::MarkPageForProjection(const FVsmLightProjectionGpu
 		return false;
 	}
 
-	const double LevelTexels = static_cast<double>(VsmGetLevelDimsTexels(0u));
-	const double MaxAddress = LevelTexels - 1.0;
-	const auto TexelX = static_cast<std::uint32_t>(std::clamp(U * LevelTexels, 0.0, MaxAddress));
-	const auto TexelY = static_cast<std::uint32_t>(std::clamp(V * LevelTexels, 0.0, MaxAddress));
-	const std::uint32_t PageX = TexelX >> KVsmLog2PageSize;
-	const std::uint32_t PageY = TexelY >> KVsmLog2PageSize;
+	// ── The MIP this page is marked at (`VirtualShadowMapPageMarking.usf:741-742`) ─────────────────
+	//
+	// A LOCAL light is marked at `GetMipLevelLocal(VirtualShadowMapId, Primary.TranslatedWorldPosition,
+	// Primary.SceneDepth)`, i.e. from the RECEIVER's own screen footprint (`:55-62`, whose footprint is the
+	// one `VirtualShadowMapGetMipLevelLocalFromReceiver` takes). A CLIPMAP level is always marked at mip 0
+	// (`MarkPageClipmap` -> `MarkPage(..., 0, ...)`, `:144-157`): every clipmap level is its own virtual
+	// shadow map, so there is no mip chain to drop into.
+	//
+	// Marking every local light at mip 0 -- which is what this line used to do -- is what saturated the
+	// pool: 44 faces of mip-0 detail took 1843 of 2048 slots and the 2249 requests that did not fit were
+	// pages the sampler then looked for and did not find, which a sampler answers as "fully lit".
+	std::uint32_t MipLevel = 0u;
+	if (!bClipmap)
+	{
+		const double RadiusWorld = (PixelRadiusWorld > 0.0)
+			? static_cast<double>(PixelRadiusWorld) : 0.0;
+		// `Params[2]` is the record's `MinMipLevel` (see `FVsmLightProjectionGpu`). Clamped into the mip
+		// chain's own range, and a non-finite value answers `0`: the field is a float on a GPU ABI, so a
+		// producer that wrote a NaN must not become an out-of-range cast here.
+		const float RawMinMip = Record.Params[2];
+		const auto MinMipLevel = static_cast<std::uint32_t>(
+			(std::isfinite(RawMinMip) && RawMinMip > 0.0f)
+				? (std::min)(RawMinMip, static_cast<float>(KVsmMaxMipLevels - 1u)) : 0.0f);
+		MipLevel = VsmSelectLocalPageMip(bMarkReceiver, RadiusWorld, Record.ShadowViewToClip,
+			static_cast<double>(Clip.W), EVsmMipModeType::FromFootprint, Record.Params[0],
+			Record.Params[1], MinMipLevel);
+	}
+
+	// The texel / page address AT THAT MIP (`CalcLevelDimsTexels(MipLevel)`), never at mip 0.
+	const FVsmPageMarkAddress Address = VsmCalcPageMarkAddress(MipLevel, U, V);
 
 	FVsmPageMark Mark;
 	Mark.VsmIndex = VsmIndex;
-	Mark.MipLevel = 0u;
-	Mark.PageX = PageX;
-	Mark.PageY = PageY;
+	Mark.MipLevel = MipLevel;
+	Mark.PageX = Address.PageX;
+	Mark.PageY = Address.PageY;
 	Mark.Flags = KVsmPageFlagAllocated | KVsmPageFlagDetailGeometry;
 	if (bMarkReceiver)
 	{
-		Mark.ReceiverMask.Mark(TexelX & KVsmPageSizeMask, TexelY & KVsmPageSizeMask);
+		Mark.ReceiverMask.Mark(Address.GetInPageX(), Address.GetInPageY());
 	}
 	OutMarks.push_back(Mark);
 
-	// ── The page-dilation border (`VirtualShadowMapPageMarking.usf:117-141`) ─────────────────────
+	// ── The page-dilation border (`VirtualShadowMapPageMarking.usf:118-141`) ─────────────────────
 	//
 	// The offset is added to the FLOAT PAGE ADDRESS along ONE diagonal (`PageDilationDither`), both signs
 	// are tried, and a candidate that truncates back onto the marked page is dropped. `0` disables the whole
 	// thing. The dither sign comes from the page's own parity -- the CPU analogue of UE's per-2x2-pixel-
 	// group `GroupIndex & 1 / & 2` (`PageMarking.usf:606-612`) -- so neighbouring pages pick different
 	// diagonals and the four corners are covered collectively instead of per-pixel.
-	if (!(DilationBorderSize > 0.0))
+	const double DitherX = ((Address.PageX & 1u) != 0u) ? 1.0 : -1.0;
+	const double DitherY = ((Address.PageY & 1u) != 0u) ? 1.0 : -1.0;
+	std::array<std::array<std::uint32_t, 2>, 2> Dilated{};
+	const std::uint32_t DilatedCount = VsmCalcPageDilation(MipLevel, U, V, DilationBorderSize,
+		DitherX, DitherY, Dilated);
+	for (std::uint32_t Index = 0u; Index < DilatedCount; ++Index)
 	{
-		return true;
-	}
-	const double DitherX = ((PageX & 1u) != 0u) ? 1.0 : -1.0;
-	const double DitherY = ((PageY & 1u) != 0u) ? 1.0 : -1.0;
-	const double PageAddressX = (U * LevelTexels) / static_cast<double>(KVsmPageSize);
-	const double PageAddressY = (V * LevelTexels) / static_cast<double>(KVsmPageSize);
-	const double MaxPageAddress = static_cast<double>((VsmGetLevelDimsTexels(0u) - 1u) >> KVsmLog2PageSize);
-	const auto MarkCandidate = [&](double CandidateX, double CandidateY)
-	{
-		const auto AddressPageX = static_cast<std::uint32_t>(
-			std::clamp(CandidateX, 0.0, MaxPageAddress));
-		const auto AddressPageY = static_cast<std::uint32_t>(
-			std::clamp(CandidateY, 0.0, MaxPageAddress));
-		if (AddressPageX == PageX && AddressPageY == PageY)
-		{
-			return;
-		}
 		FVsmPageMark DilationMark = Mark;
-		DilationMark.PageX = AddressPageX;
-		DilationMark.PageY = AddressPageY;
+		DilationMark.PageX = Dilated[Index][0];
+		DilationMark.PageY = Dilated[Index][1];
 		// A dilation page is rendered but carries NO receiver: no on-screen pixel landed in it, and a mask
 		// bit there would make S5 over-estimate coverage and blur a shadow with no receiver behind it.
 		DilationMark.ReceiverMask = FVsmReceiverMask{};
 		OutMarks.push_back(DilationMark);
-	};
-	MarkCandidate(PageAddressX + (DilationBorderSize * DitherX),
-		PageAddressY + (DilationBorderSize * DitherY));
-	MarkCandidate(PageAddressX - (DilationBorderSize * DitherX),
-		PageAddressY - (DilationBorderSize * DitherY));
+	}
 	return true;
 }
 
@@ -1306,6 +1334,10 @@ bool FVirtualShadowMapModule::MarkPagesCPU(std::span<const FVsmReceiverSample> S
 	(void)VsmMarkCoarsePages(Projections, Config.bEnableReceiverMasks, Raw);
 
 	// ── 2) The per-receiver pixel pages ──────────────────────────────────────────────────────
+	//
+	// `Sample.PixelRadiusWorld` is the receiver's own screen footprint in WORLD units, which is the only
+	// input a local light's page mip needs (`GetMipLevelLocal`, `VirtualShadowMapPageMarking.usf:55-62,
+	// 741-742`). A clipmap level ignores it and marks mip 0.
 	for (const FVsmReceiverSample& Sample : Samples)
 	{
 		for (const FVsmLightProjectionGpu& Record : Projections)
@@ -1313,7 +1345,8 @@ bool FVirtualShadowMapModule::MarkPagesCPU(std::span<const FVsmReceiverSample> S
 			const std::uint32_t VsmIndex = Record.Meta[0] / KVsmPageTableEntriesPerVsm;
 			const bool bClipmap = (Record.Meta[3] & KVsmProjectionFlagClipmap) != 0u;
 			(void)MarkPageForProjection(Record, VsmIndex, Sample.WorldPosition,
-				bClipmap ? DilationDirectional : DilationLocal, Raw);
+				bClipmap ? DilationDirectional : DilationLocal,
+				static_cast<double>(Sample.PixelRadiusWorld), Raw);
 		}
 	}
 	OutMarked = VsmMergePageMarks(std::move(Raw));
@@ -1361,50 +1394,105 @@ void FVirtualShadowMapModule::WritePageTableEntry(std::uint32_t EntryIndex,
 	LastFrameTableIndices.push_back(EntryIndex);
 }
 
-void FVirtualShadowMapModule::PropagateMappedMipsLocal(std::uint32_t VsmIndex, std::uint32_t MipLevel,
-	std::uint32_t PageX, std::uint32_t PageY, std::uint32_t PhysPageX, std::uint32_t PhysPageY)
+bool FVirtualShadowMapModule::PageResidentThunk(const void* Context, std::uint32_t VsmIndex,
+	std::uint32_t MipLevel, std::uint32_t PageX, std::uint32_t PageY, std::uint32_t& OutPhysPageX,
+	std::uint32_t& OutPhysPageY)
 {
-	// `PropagateMappedMips`, LOCAL branch (`VirtualShadowMapPageManagement.usf:353-380`): the whole purpose
-	// of the mip chain is that a lookup at a coarser mip answers with a HIERARCHICAL POINTER to the finest
-	// resident page that covers it. Without it a sampler that drops a mip finds nothing and falls back to
-	// "lit" -- the classic "shadows vanish with distance".
-	//
-	// Only EMPTY entries are written: a page that is resident at the coarser mip already answered, and a
-	// pointer from a FINER page was written first (see the caller's ordering), so the finest pointer wins
-	// and a resident page always beats a pointer.
-	const std::uint32_t VsmBase = VsmIndex * KVsmPageTableEntriesPerVsm;
-	for (std::uint32_t Mip = MipLevel + 1u; Mip < KVsmMaxMipLevels; ++Mip)
+	const auto* const Self = static_cast<const FVirtualShadowMapModule*>(Context);
+	return (Self != nullptr) && Self->IsPageResidentAt(VsmIndex, MipLevel, PageX, PageY, OutPhysPageX,
+		OutPhysPageY);
+}
+
+bool FVirtualShadowMapModule::IsPageResidentAt(std::uint32_t VsmIndex, std::uint32_t MipLevel,
+	std::uint32_t PageX, std::uint32_t PageY, std::uint32_t& OutPhysPageX,
+	std::uint32_t& OutPhysPageY) const noexcept
+{
+	if (VsmIndex >= VsmCount)
 	{
-		const std::uint32_t Shift = Mip - MipLevel;
-		const std::uint32_t CoarseX = PageX >> Shift;
-		const std::uint32_t CoarseY = PageY >> Shift;
-		const std::uint32_t EntryIndex = VsmCalcPageTableIndex(VsmBase, Mip, CoarseX, CoarseY);
+		return false;
+	}
+	const std::uint32_t EntryIndex = VsmCalcPageTableIndex(VsmIndex * KVsmPageTableEntriesPerVsm,
+		MipLevel, PageX, PageY);
+	if (EntryIndex >= PageTable.size())
+	{
+		return false;
+	}
+	const FVsmPageTableEntry Entry = VsmDecodePageTableEntry(FVsmPackedPageTableEntry{ PageTable[EntryIndex] });
+	// `bValidForRendering` is the ONLY bit that means "a page is rendered here": a pointer also carries
+	// `bAnyMipValid`, and a chain built on pointers would end on a physical slot nobody wrote.
+	if (!Entry.bValidForRendering || Entry.LodOffset != 0u)
+	{
+		return false;
+	}
+	OutPhysPageX = Entry.PhysPageX;
+	OutPhysPageY = Entry.PhysPageY;
+	return true;
+}
+
+void FVirtualShadowMapModule::WriteMappedPageChain(const FVsmMappedPageChain& Chain)
+{
+	for (std::uint32_t Index = 0u; Index < Chain.Count; ++Index)
+	{
+		const FVsmMappedPagePointer& Pointer = Chain.Pointers[Index];
+		if (Pointer.LodOffset == 0u || Pointer.VsmIndex >= VsmCount)
+		{
+			continue;
+		}
+		const std::uint32_t EntryIndex = VsmCalcPageTableIndex(
+			Pointer.VsmIndex * KVsmPageTableEntriesPerVsm, Pointer.MipLevel, Pointer.PageX, Pointer.PageY);
+		// A RESIDENT page always beats a pointer, and the finest pointer beats a coarser one: the chain is
+		// built nearest-resident-first, so "already answers" is exactly "leave it alone".
 		if (EntryIndex >= PageTable.size() || PageTable[EntryIndex] != 0u)
 		{
 			continue;
 		}
 		FVsmPageTableEntry Entry;
-		Entry.PhysPageX = PhysPageX;
-		Entry.PhysPageY = PhysPageY;
-		Entry.LodOffset = Shift;
+		Entry.PhysPageX = Pointer.PhysPageX;
+		Entry.PhysPageY = Pointer.PhysPageY;
+		Entry.LodOffset = Pointer.LodOffset;
 		Entry.bAllocated = true;
 		Entry.bAnyMipValid = true;
-		// A pointer names a page rendered at ANOTHER mip, so it must never be rasterised into
+		// A pointer names a page rendered at ANOTHER mip / level, so it must never be rasterised into
 		// (`VSM_PHYSICAL_PAGE_VALID_FOR_RENDERING_FLAG`'s whole reason).
 		Entry.bValidForRendering = false;
 		WritePageTableEntry(EntryIndex, Entry);
 	}
 }
 
-void FVirtualShadowMapModule::PropagateClipmapLevels(std::uint32_t VsmIndex, std::uint32_t PageX,
-	std::uint32_t PageY, std::uint32_t PhysPageX, std::uint32_t PhysPageY)
+void FVirtualShadowMapModule::PropagateMappedMipsLocal(std::uint32_t VsmIndex, std::uint32_t MipLevel,
+	std::uint32_t PageX, std::uint32_t PageY)
 {
-	// `PropagateMappedMips`, DIRECTIONAL branch (`VirtualShadowMapPageManagement.usf:310-332`): a
+	// `PropagateMappedMips`, LOCAL branch (`VirtualShadowMapPageManagement.usf:337-380`): the whole purpose
+	// of the mip chain is that a lookup at a FINER mip answers with a HIERARCHICAL POINTER to the nearest
+	// resident COARSER page. Without it a receiver whose page could not be made resident finds nothing and
+	// falls back to "lit" -- the classic "shadows vanish with distance".
+	//
+	// DIRECTION. UE walks `Level` from `VSM_MAX_MIP_LEVELS - 1` DOWN to `MinLevel`, remembers the last
+	// `bThisLODValid` mip, and writes `ShadowEncodePageTable(pPage.PhysicalAddress, MipOffset)` into the
+	// entry at `Level` -- the FINER level -- with `MipOffset = MappedPageLevel - Level > 0`. The sampler
+	// then reads `SampledMip = MinMip + LodOffset` (`ProjectionCommon.ush:203-229`), which only lands on
+	// the resident page when the offset is a positive jump from the entry's own mip. The inverted version
+	// this replaces wrote the offset into the COARSER entry, so the sampler jumped one level PAST the page
+	// that exists, found nothing, and answered "lit".
+	const FVsmMappedPageChain Chain = VsmBuildLocalMipPointerChain(VsmIndex, MipLevel, PageX, PageY,
+		this, &FVirtualShadowMapModule::PageResidentThunk);
+	WriteMappedPageChain(Chain);
+}
+
+void FVirtualShadowMapModule::PropagateClipmapLevels(std::uint32_t VsmIndex, std::uint32_t PageX,
+	std::uint32_t PageY)
+{
+	// `PropagateMappedMips`, DIRECTIONAL branch (`VirtualShadowMapPageManagement.usf:298-333`): a
 	// directional light has ONE mip per virtual shadow map and one virtual shadow map PER CLIPMAP LEVEL, so
-	// a coarser level's page table answers with a pointer whose `LodOffset` is a CLIPMAP LEVEL offset --
-	// `ClipmapLevelId = VirtualShadowMapId + ClipmapLevelOffset` (`ProjectionCommon.ush:205-207`). That is
-	// the opposite reading of `LodOffset` from the local-light branch, and conflating the two is why the
-	// removed sampler scan could never follow a pointer at all.
+	// `LodOffset` is a CLIPMAP LEVEL offset -- `ClipmapLevelId = VirtualShadowMapId + ClipmapLevelOffset`
+	// (`ProjectionCommon.ush:203-204`).
+	//
+	// DIRECTION. UE reads the RECEIVER's own level-0 entry; when it is not `bThisLODValid` it searches
+	// COARSER levels for the first resident page and writes the pointer into the RECEIVER's own entry.
+	// The consumer has always read it that way (`KFragmentShaderBodyVsm.glsl`: `CoarseLevel = Level +
+	// Entry.LodOffset`), so writing the pointer into the COARSER level's table -- which is what this
+	// function used to do -- made the lookup one level too far and every non-resident directional page
+	// answered "fully lit".
 	if (!Clipmap.IsValid() || VsmIndex < Clipmap.VsmIndexBase)
 	{
 		return;
@@ -1414,49 +1502,9 @@ void FVirtualShadowMapModule::PropagateClipmapLevels(std::uint32_t VsmIndex, std
 	{
 		return;
 	}
-	const FVsmClipmapLevel& Fine = Clipmap.Levels[FineIndex];
-	const double CoarsePageDim = static_cast<double>(KVsmLevel0DimPagesXY);
-	for (std::uint32_t CoarseIndex = FineIndex + 1u; CoarseIndex < Clipmap.GetLevelCount(); ++CoarseIndex)
-	{
-		const FVsmClipmapRelativeTransform Transform =
-			VsmCalcClipmapRelativeTransform(Fine, Clipmap.Levels[CoarseIndex]);
-		const std::array<double, 2> PageFloat = VsmCalcClipmapOffsetLevelPage(
-			static_cast<double>(PageX), static_cast<double>(PageY), Transform, CoarsePageDim);
-		const auto LowPageX = static_cast<std::int64_t>(std::floor(PageFloat[0]));
-		const auto LowPageY = static_cast<std::int64_t>(std::floor(PageFloat[1]));
-		const std::uint32_t CoarseVsm = Clipmap.VsmIndexBase + CoarseIndex;
-		const std::uint32_t LevelOffset = CoarseIndex - FineIndex;
-		// The 2x2 block around the mapped page: a fine page is at most HALF a coarse page wide (every level
-		// doubles its radius), so these four pages are a superset of every coarse page the fine page can
-		// straddle -- and the sampler, which floors the receiver's own coarse address, is therefore always
-		// looking at one of them. Writing one page only would make the pointer depend on which side of a
-		// page border the receiver happens to sit on, i.e. a shadow that flickers along every level seam.
-		for (std::int64_t DeltaY = 0; DeltaY <= 1; ++DeltaY)
-		{
-			for (std::int64_t DeltaX = 0; DeltaX <= 1; ++DeltaX)
-			{
-				const std::int64_t CoarsePageX = std::clamp<std::int64_t>(
-					LowPageX + DeltaX, 0, static_cast<std::int64_t>(KVsmLevel0DimPagesXY) - 1);
-				const std::int64_t CoarsePageY = std::clamp<std::int64_t>(
-					LowPageY + DeltaY, 0, static_cast<std::int64_t>(KVsmLevel0DimPagesXY) - 1);
-				const std::uint32_t EntryIndex = VsmCalcPageTableIndex(
-					CoarseVsm * KVsmPageTableEntriesPerVsm, 0u,
-					static_cast<std::uint32_t>(CoarsePageX), static_cast<std::uint32_t>(CoarsePageY));
-				if (EntryIndex >= PageTable.size() || PageTable[EntryIndex] != 0u)
-				{
-					continue; // a resident page (or a pointer from a FINER level) already answered
-				}
-				FVsmPageTableEntry Entry;
-				Entry.PhysPageX = PhysPageX;
-				Entry.PhysPageY = PhysPageY;
-				Entry.LodOffset = LevelOffset;
-				Entry.bAllocated = true;
-				Entry.bAnyMipValid = true;
-				Entry.bValidForRendering = false;
-				WritePageTableEntry(EntryIndex, Entry);
-			}
-		}
-	}
+	const FVsmMappedPageChain Chain = VsmBuildClipmapPointerChain(Clipmap, FineIndex, PageX, PageY,
+		this, &FVirtualShadowMapModule::PageResidentThunk);
+	WriteMappedPageChain(Chain);
 }
 
 void FVirtualShadowMapModule::InvalidateEntriesForPhysicalPage(std::uint32_t PhysPageX,
@@ -1518,21 +1566,6 @@ std::uint32_t FVirtualShadowMapModule::UploadMarksInternal(const std::vector<FVs
 	RasterItems.clear();
 	RenderedPagesThisFrame = 0u;
 	ReusedPagesThisFrame = 0u;
-
-	/// One page to propagate from AFTER every resident entry exists (so a resident page always beats a
-	/// pointer, and the finest pointer beats a coarser one -- see the two `Propagate*` bodies).
-	struct FPendingPropagation
-	{
-		std::uint32_t VsmIndex = 0u;
-		std::uint32_t MipLevel = 0u;
-		std::uint32_t PageX = 0u;
-		std::uint32_t PageY = 0u;
-		std::uint32_t PhysPageX = 0u;
-		std::uint32_t PhysPageY = 0u;
-		bool          bClipmap = false;
-	};
-	std::vector<FPendingPropagation> Pending;
-	Pending.reserve(Marks.size());
 
 	for (const FVsmPageMark& Mark : Marks)
 	{
@@ -1611,17 +1644,6 @@ std::uint32_t FVirtualShadowMapModule::UploadMarksInternal(const std::vector<FVs
 		Entry.bStaticCached = false;
 		WritePageTableEntry(PageIndex, Entry);
 
-		FPendingPropagation Propagation;
-		Propagation.VsmIndex = VsmIndex;
-		Propagation.MipLevel = Mark.MipLevel;
-		Propagation.PageX = Mark.PageX;
-		Propagation.PageY = Mark.PageY;
-		Propagation.PhysPageX = Entry.PhysPageX;
-		Propagation.PhysPageY = Entry.PhysPageY;
-		Propagation.bClipmap = (VsmIndex < Projections.size())
-			&& ((Projections[VsmIndex].Meta[3] & KVsmProjectionFlagClipmap) != 0u);
-		Pending.push_back(Propagation);
-
 		if (bNeedsRender)
 		{
 			FVsmPageRasterItem Item;
@@ -1654,21 +1676,46 @@ std::uint32_t FVirtualShadowMapModule::UploadMarksInternal(const std::vector<FVs
 
 	// ── 4) The hierarchical pointers, AFTER every resident entry ─────────────────────────────
 	//
-	// Two different readings of `LodOffset`, one per projection type: across CLIPMAP LEVELS for a directional
-	// light, across MIPS inside one virtual shadow map for a local light
-	// (`VirtualShadowMapPageManagement.usf:310-332` vs `:353-380`). This is the only place the sampler's
+	// Two readings of `LodOffset`, one per projection type: across CLIPMAP LEVELS for a directional light,
+	// across MIPS inside one virtual shadow map for a local light
+	// (`VirtualShadowMapPageManagement.usf:281-336` vs `:337-380`). This is the only place the sampler's
 	// pointer chain is produced, which is why the sampler itself needs no search loop.
-	for (const FPendingPropagation& Propagation : Pending)
+	//
+	// The list is the frame's REQUEST list, not the resident list, and that is the whole point of the
+	// direction: a pointer exists for a page that was ASKED FOR and did NOT become resident. Driving it
+	// from the resident set (the previous shape) could only ever build chains out of pages that need no
+	// fallback at all, which is why the sampler's pointer path never fired.
+	//
+	// UE scans every level-0 page of the map (`:285-288`); the request list is exactly the set of pages a
+	// receiver can look up this frame, so the union of the two is the same answer at a fraction of the cost
+	// -- a page nobody requested has no receiver and is never sampled.
+	for (const FVsmPageMark& Mark : Marks)
 	{
-		if (Propagation.bClipmap)
+		const std::uint32_t VsmIndex = Mark.VsmIndex;
+		if (VsmIndex >= VsmCount || Mark.MipLevel >= KVsmMaxMipLevels)
 		{
-			PropagateClipmapLevels(Propagation.VsmIndex, Propagation.PageX, Propagation.PageY,
-				Propagation.PhysPageX, Propagation.PhysPageY);
+			continue;
+		}
+		// A page that IS resident answers with its own entry: no pointer may shadow it.
+		std::uint32_t ResidentPhysX = 0u;
+		std::uint32_t ResidentPhysY = 0u;
+		if (IsPageResidentAt(VsmIndex, Mark.MipLevel, Mark.PageX, Mark.PageY, ResidentPhysX, ResidentPhysY))
+		{
+			continue;
+		}
+		const bool bClipmap = (VsmIndex < Projections.size())
+			&& ((Projections[VsmIndex].Meta[3] & KVsmProjectionFlagClipmap) != 0u);
+		if (bClipmap)
+		{
+			// Clipmap pages are mip-0 only (`MarkPageClipmap` -> `MarkPage(..., 0, ...)`).
+			if (Mark.MipLevel == 0u)
+			{
+				PropagateClipmapLevels(VsmIndex, Mark.PageX, Mark.PageY);
+			}
 		}
 		else
 		{
-			PropagateMappedMipsLocal(Propagation.VsmIndex, Propagation.MipLevel, Propagation.PageX,
-				Propagation.PageY, Propagation.PhysPageX, Propagation.PhysPageY);
+			PropagateMappedMipsLocal(VsmIndex, Mark.MipLevel, Mark.PageX, Mark.PageY);
 		}
 	}
 

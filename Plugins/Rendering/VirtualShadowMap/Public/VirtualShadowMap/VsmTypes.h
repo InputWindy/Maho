@@ -1329,8 +1329,23 @@ struct FVsmReceiverSample
 	/// @brief The receiver's world position (metres).
 	FVec3 WorldPosition = { 0.0f, 0.0f, 0.0f };
 
-	/// @brief The reverse-Z scene depth of the sample (`1` = near, `0` = far); used by S5's footprint.
+	/// @brief The reverse-Z scene depth of the sample (`1` = near, `0` = far).
+	///
+	/// Carried because it is what a receiver IS (the GPU marker's domain is `(depth, uv)` pairs); the S5
+	/// footprint itself is taken from `PixelRadiusWorld` below, which is the same quantity already projected
+	/// into world space -- one derivation, at the one site that owns the camera.
 	float SceneDepth = 1.0f;
+
+	/// @brief The WORLD radius of one primary-view pixel at this receiver: UE's `RadiusWorld`
+	///        (`VirtualShadowMapProjectionCommon.ush:42-46`).
+	///
+	/// `RadiusScreen * DepthScale`, derived by the caller from the LIVE camera and render extent, and the
+	/// exact quantity the consumer uses to pick the mip it samples with
+	/// (`KFragmentShaderBodyVsm.glsl`'s `GDVsmPixelRadiusWorld`). Page marking reads THIS, so the page a
+	/// receiver marks and the mip it samples come from one number -- the D2 contract. A `0` (a caller that
+	/// has no camera, e.g. a CPU-only fixture) selects `MinMipLevel`, which is UE's behaviour for an
+	/// infinitely distant receiver and never a surprise mip.
+	float PixelRadiusWorld = 0.0f;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

@@ -82,6 +82,11 @@ set(MAHO_TEST_SOURCES
 	# `RenderKit/IRenderKit.h` AND the compiled kernel literal (`Shaders/KHdrResolveFragmentBody.glsl.h`),
 	# so a resolve that moves the exposure multiply into the measurement branch is a red row.
 	Private/DebugViewExposureTests.cpp
+	# Round 7B: the two virtual-shadow-map contracts the sun shadow rests on -- the local-light page MIP the
+	# marker and the sampler must agree on (D2), and the clipmap / mip propagation DIRECTION that decides
+	# whether the sampler ever reaches the page that exists (D3). Graded against `VirtualShadowMap/VsmMath.h`
+	# with no device at all; the GPU page-marking coverage contract is NOT here (see the file header).
+	Private/VsmSunShadowContractTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -115,6 +120,7 @@ add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset Standar
 	# to grade the bytes the GPU stage really compiles. Link-wise the case uses `RenderKit.Interfaces`
 	# (header-only), so not one byte of `RenderKit.dll` becomes a PE import.
 	RenderKit)
+	Atmosphere ProjectImporter VirtualShadowMap)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
 #
@@ -153,6 +159,11 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	# `RenderKit.dll` is never imported (`dumpbin /DEPENDENTS` on this binary stays MahoRuntime.dll +
 	# MahoCore.dll + CRT + KERNEL32.dll).
 	RenderKit.Interfaces
+	# Round 7B: `VirtualShadowMap/VsmMath.h` (the CPU reference the two sun-shadow contracts are graded
+	# against) and `VirtualShadowMap/VsmTypes.h`. Header-only, so this is an include path and NOT a link
+	# edge: `VirtualShadowMap.dll` is never imported, and `dumpbin /DEPENDENTS` on this binary still
+	# reports no plugin `.lib`.
+	VirtualShadowMap.Interfaces
 )
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -192,6 +203,7 @@ maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
 maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
 maho_add_contract_test(Material.SsboCapacityContract material)
 maho_add_contract_test(RenderKit.DebugViewBypassesExposure renderkit)
+maho_add_contract_test(Vsm.SunShadowContract vsm)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

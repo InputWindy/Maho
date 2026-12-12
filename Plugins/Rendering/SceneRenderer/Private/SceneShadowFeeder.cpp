@@ -217,6 +217,24 @@ void AppendVsmBoxTriangles(const Maho::FVec3& Min, const Maho::FVec3& Max, std::
 	}
 }
 
+/// @brief The world-space radius of one primary-view pixel at `World` (UE's `RadiusWorld`).
+///
+/// `length(World - camera) * PixelWorldScale`, clamped to UE's own `1e-4` floor. This is byte for byte the
+/// quantity the CONSUMER derives per shaded pixel (`GDVsmPixelRadiusWorld` in
+/// `KFragmentShaderBodyVsm.glsl`), which is what makes page marking and sampling pick the SAME mip: the
+/// page a receiver marks is then the page it looks up. Two different derivations here (say, the linear view
+/// depth on one side and the euclidean distance on the other) would put the marker one mip away from the
+/// sampler at every grazing angle, and a mip the marker never touched samples as "fully lit".
+[[nodiscard]] float VsmReceiverPixelRadius(const Maho::FVec3& World, const Maho::FVec3& CameraOrigin,
+	float PixelWorldScale) noexcept
+{
+	const float DeltaX = World.X - CameraOrigin.X;
+	const float DeltaY = World.Y - CameraOrigin.Y;
+	const float DeltaZ = World.Z - CameraOrigin.Z;
+	const float Distance = std::sqrt((DeltaX * DeltaX) + (DeltaY * DeltaY) + (DeltaZ * DeltaZ));
+	return (std::max)(Distance * PixelWorldScale, 1.0e-4f);
+}
+
 /// @brief Appends up to `KVsmReceiversPerPrimitive` receiver samples on one world AABB's visible faces.
 ///
 /// A receiver sample is a WORLD POINT the page-marking reference resolves to a virtual page, so what matters
@@ -225,6 +243,7 @@ void AppendVsmBoxTriangles(const Maho::FVec3& Min, const Maho::FVec3& Max, std::
 /// are dense. Six per primitive is enough for the pages they touch to become resident, and the budget lives
 /// in `BuildVirtualShadowMapScene` because the COUNT is what costs.
 void AppendVsmSurfaceSamples(const Maho::FVec3& Min, const Maho::FVec3& Max,
+	const Maho::FVec3& CameraOrigin, float PixelWorldScale,
 	std::vector<Maho::FVsmReceiverSample>& Out, std::uint32_t& InOutBudget)
 {
 	const Maho::FVec3 Center{ (Min.X + Max.X) * 0.5f, (Min.Y + Max.Y) * 0.5f, (Min.Z + Max.Z) * 0.5f };
@@ -242,7 +261,11 @@ void AppendVsmSurfaceSamples(const Maho::FVec3& Min, const Maho::FVec3& Max,
 		{
 			return;
 		}
-		Out.push_back(Maho::FVsmReceiverSample{ Sample, 1.0f });
+		Maho::FVsmReceiverSample Record;
+		Record.WorldPosition    = Sample;
+		Record.SceneDepth       = 1.0f;
+		Record.PixelRadiusWorld = VsmReceiverPixelRadius(Sample, CameraOrigin, PixelWorldScale);
+		Out.push_back(Record);
 		--InOutBudget;
 	}
 }
@@ -431,6 +454,11 @@ void FSceneRendererModule::BuildVirtualShadowMapScene(const Maho::FRenderSceneSn
 	// distance (what a first-person camera can actually see). Doing the ranking once, at REBUILD time, is
 	// what keeps the per-frame cost of a 11 002-instance level to the marking + raster passes.
 	const Maho::FVec3 CameraOrigin = Snapshot.Camera.Position;
+	// One primary-view pixel's world size at one metre of distance (`2 * tan(fovY/2) / viewportHeight`).
+	// It is the SAME number `PublishVirtualShadowMap` hands the consumer as `RayTuning2.y`
+	// (`VsmPixelWorldScale(Camera, Extent)`), so a receiver's marking footprint and the footprint the
+	// shading pass derives for the same pixel are one quantity, not two derivations that nearly agree.
+	const float VsmPixelScale = VsmPixelWorldScale(Snapshot.Camera, Kit->GetRenderExtent());
 	std::vector<FVsmSceneCandidate> Candidates;
 	Candidates.reserve(Snapshot.Primitives.size());
 	// The LOCAL bounds of a mesh id are measured once and reused by every instance of it: an imported
@@ -549,7 +577,8 @@ void FSceneRendererModule::BuildVirtualShadowMapScene(const Maho::FRenderSceneSn
 		{
 			break;
 		}
-		AppendVsmSurfaceSamples(Candidate.WorldMin, Candidate.WorldMax, VsmReceivers, ReceiverBudget);
+		AppendVsmSurfaceSamples(Candidate.WorldMin, Candidate.WorldMax, CameraOrigin, VsmPixelScale,
+			VsmReceivers, ReceiverBudget);
 	}
 
 	// The GROUND receivers: the surface every shadow in the room lands on, and the one a lattice has to
@@ -565,10 +594,13 @@ void FSceneRendererModule::BuildVirtualShadowMapScene(const Maho::FRenderSceneSn
 			{
 				const float U = (static_cast<float>(X) + 0.5f) / static_cast<float>(KVsmGroundLatticeEdge);
 				const float V = (static_cast<float>(Z) + 0.5f) / static_cast<float>(KVsmGroundLatticeEdge);
-				VsmReceivers.push_back(Maho::FVsmReceiverSample{
-					Maho::FVec3{ CameraOrigin.X - KVsmGroundPatchRadius + Span * U, GroundY,
-						CameraOrigin.Z - KVsmGroundPatchRadius + Span * V },
-					1.0f });
+				const Maho::FVec3 Ground{ CameraOrigin.X - KVsmGroundPatchRadius + Span * U, GroundY,
+					CameraOrigin.Z - KVsmGroundPatchRadius + Span * V };
+				Maho::FVsmReceiverSample Record;
+				Record.WorldPosition    = Ground;
+				Record.SceneDepth       = 1.0f;
+				Record.PixelRadiusWorld = VsmReceiverPixelRadius(Ground, CameraOrigin, VsmPixelScale);
+				VsmReceivers.push_back(Record);
 			}
 		}
 	}
