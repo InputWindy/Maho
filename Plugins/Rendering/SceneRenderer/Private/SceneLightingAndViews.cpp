@@ -741,9 +741,21 @@ void FSceneRendererModule::PublishViews(const Maho::FRenderSceneSnapshot& Snapsh
 	if (!bHdrHandoffLogged)
 	{
 		bHdrHandoffLogged = true;
+		// ── NAME the sun's shadow mechanism, do not count only the CSM's cascades ───────────────────
+		//
+		// This line used to print `{} sun cascade(s)` and nothing else, so a `--load-world` run read
+		// "0 sun cascade(s)" -- which a reviewer (quite reasonably) recorded as "the sun casts no shadow".
+		// It is the opposite: the VSM REPLACES the cascades (one mechanism per light, UE 5.6), so
+		// `ShadowCascadeCount` is 0 BY DESIGN on that track while the 17-level directional clipmap
+		// carries the sun. Both numbers are printed together and the mechanism is named, so the
+		// single-track design can never again be mistaken for a missing shadow -- and the count that was
+		// actually FITTED is printed too, which is what tells "withdrawn for the VSM" apart from
+		// "the fit failed".
 		MAHO_LOG_WARN("SceneRenderer",
-			"3A HDR pipeline armed: {} view(s), {} sun cascade(s), {} local light(s)",
-			ViewCount, MainView.ShadowCascadeCount, Environment.Lights.size());
+			"3A HDR pipeline armed: {} view(s), sunShadow={} ({} published of {} fitted CSM cascade(s){}), "
+			"{} local light(s)",
+			ViewCount, bVsmEffectiveEnabled ? "VSM" : "CSM", MainView.ShadowCascadeCount, CascadeCount,
+			bVsmEffectiveEnabled ? "; the directional clipmap owns the sun" : "", Environment.Lights.size());
 	}
 }
 

@@ -80,9 +80,9 @@
 namespace Maho
 {
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 0a) THE GENERATED std140 TRUTH of the three uniform blocks (+ the ONE marker splice)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 //
 // A std140 block used to be declared THREE times by hand -- the C++ mirror struct below, the `std140`
 // block declaration inside a `.glsl`, and a written-in byte count in `AtmosphereModule.cpp`. Nothing
@@ -191,7 +191,7 @@ inline void SubstituteBlockMarker(std::string& Source, std::uint32_t Binding, st
 	SubstituteBlockMarker(Source, std::string_view{ Token }, Glsl);
 }
 
-// ── The DESC vocabulary: typed parts, composed once, walked by the ONE assembler ─────────────────
+// 鈹€鈹€ The DESC vocabulary: typed parts, composed once, walked by the ONE assembler 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 //
 // `AssembleShaderProgram` (`Render/ShaderProgramDesc.h`) walks ONE ordered part list and NEVER searches
 // the text. Every uniform block of this plugin therefore enters a source as a `BlockDeclaration` PART,
@@ -335,9 +335,9 @@ inline constexpr std::uint32_t KAtmosphereFrameUniformBinding = 0;
 ///        owns -- slot 1, immediately after the frozen frame block.
 inline constexpr std::uint32_t KAtmosphereVolumeUniformBinding = 1;
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 0) THE PHYSICAL UNIT CALIBRATION (the ONE authority every importer / project shares)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 //
 // A converted UE level authors its lighting in UE's units (lux for a directional light, lumens /
 // candelas / an EV for a punctual one, 1/cm for the height fog) while this engine's `FRenderSceneEnvironment`
@@ -403,6 +403,73 @@ inline constexpr float KAtmosphereMaxSunLux = 1.0e5f;
 	}
 	// `NdotL == 1` is the plane UE measures lux on, so the irradiance the BRDF expects IS the lux.
 	return (std::min)(Lux, KAtmosphereMaxSunLux);
+}
+
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+// 0b) THE SKY'S SUN-ILLUMINANCE SCALING -- the ONE statement of `radiance = transfer * illuminance`
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+//
+// The three LUT integrals are TRANSFER functions, not radiances, and the multiple-scattering LUT is the
+// reason the distinction is load-bearing rather than pedantic: it is baked against a UNIT sun so that it
+// depends on the planet and NOT on the light, which is the entire point of a transfer LUT. Both halves of
+// this repository say so in one line each:
+//   - UE 5.6: `Engine/Shaders/Private/SkyAtmosphere.usf:1165` --
+//     `float3 OneIlluminance = float3(1.0f, 1.0f, 1.0f);  // Assume a pure white light illuminance for the
+//     LUT to act as a transfer (be independent of the light, only dependent on the earth)`;
+//   - Maho: `KMultiScatteringBody.glsl` bakes `Psi = SecondOrder / (1 - Fms)` from the same
+//     unit-illuminance integral (`AtmosphereMarchSingleScattering` never sees the sun's illuminance).
+//
+// The radiance is therefore `transfer * SunIlluminance`, applied ONCE, after the whole in-scatter -- both
+// the single-scattered term and the multiple-scattered one -- has been accumulated. That is exactly the
+// shape UE applies inside `IntegrateSingleScatteredLuminance` (`SkyAtmosphere.usf:697`):
+//
+//     S = ExposedLight0Illuminance * (PlanetShadow0 * TransmittanceToLight0 * PhaseTimesScattering0
+//                                     + MultiScatteredLuminance0 * Medium.Scattering);
+//
+// i.e. the illuminance is OUTSIDE the parentheses, so it scales the single- AND the multiple-scattering
+// term by the same number.
+//
+// WHY THIS IS A NAMED FUNCTION AND NOT JUST A `*` IN THE SHADER: a kernel that stores the transfer as if
+// it were a radiance renders a sky whose brightness does not depend on the sun at all. At this engine's
+// demo sun that is invisible (a dimensionless ~0.05 reads as a pale grey-blue and nobody looks twice);
+// in a world authored in physical lux it is 3..24/255 of pure black, and NO amount of authoring the sun,
+// the sky colour or the exposure fixes it, because the sky never read any of them. That was defect D3 of
+// the Round 3B report, and `KSkyViewBody.glsl` was the kernel that had drifted.
+//
+// So the rule is stated here ONCE, as a pure function both halves can be graded against
+// (`Tests/Atmosphere.SunIlluminanceScaling`), and `KSkyViewBody.glsl` applies the token
+// `KAtmosphereSkyRadianceSunIlluminanceToken` below -- a `static_assert` in the plugin's shader
+// assembly path pins the literal to it, so the kernel cannot silently lose the factor again.
+
+/// @brief The exact GLSL expression a sky LUT kernel scales its accumulated radiance with.
+///
+/// Pinned twice: the plugin `static_assert`s that its `KSkyViewBody` literal contains this token, and
+/// `Tests/Atmosphere.SunIlluminanceScaling` re-checks the same literal, so deleting the multiply from the
+/// kernel is a BUILD failure and a red CTest, not a picture somebody has to notice.
+inline constexpr std::string_view KAtmosphereSkyRadianceSunIlluminanceToken = "uLut.uSunIlluminance.rgb";
+
+/// @brief `radiance = transfer * SunIlluminance`, per channel: the ONE sky/illuminance contract.
+///
+/// @param UnitIlluminanceTransfer The LUT integration's output: radiance PER UNIT of incoming sun
+///                                illuminance (what `KSkyViewBody.glsl` accumulates, what the
+///                                `MultiScatteringLUT` stores).
+/// @param SunIlluminance          The sun's illuminance (`rgb`, HDR, linear) -- `FAtmosphereParams::
+///                                SunIlluminance`, i.e. `SunColor * SunIntensity` in the scene's units.
+/// @return `UnitIlluminanceTransfer * SunIlluminance`, PER CHANNEL. A channel whose illuminance is
+///         negative, zero or not finite contributes nothing -- "a sun that does not exist emits no sky"
+///         is a legal authoring state, an inverted one is not, which is the rule every other calibration
+///         function here follows. Per CHANNEL on purpose: one corrupt channel must not take the two
+///         physical ones down with it (a red-only sun still scatters its red).
+[[nodiscard]] inline FVec3 AtmosphereScaleSkyRadianceBySunIlluminance(const FVec3& UnitIlluminanceTransfer,
+	const FVec3& SunIlluminance) noexcept
+{
+	const auto ScaleChannel = [](float Transfer, float Illuminance) noexcept
+	{
+		return (AtmosphereUnitIsFinite(Illuminance) && Illuminance > 0.0f) ? (Transfer * Illuminance) : 0.0f;
+	};
+	return FVec3{ ScaleChannel(UnitIlluminanceTransfer.X, SunIlluminance.X),
+		ScaleChannel(UnitIlluminanceTransfer.Y, SunIlluminance.Y),
+		ScaleChannel(UnitIlluminanceTransfer.Z, SunIlluminance.Z) };
 }
 
 /// @brief UE punctual-light intensity -> this engine's linear radiance (`FRenderSceneLight::Color`).
@@ -556,9 +623,9 @@ inline constexpr float KAtmosphereChainBloomWeightPerUeUnit = 0.05f;
 	return (std::min)(UeBloomIntensity, KUeBloomIntensityUiMax) * KAtmosphereChainBloomWeightPerUeUnit;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 1) Physical constants and the atmosphere parameter block (ALL in SI / km, never "tweak units")
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief Mean planetary radius of the modelled world (`6360 km`, Earth's volumetric mean).
 inline constexpr float KAtmospherePlanetRadiusKm = 6360.0f;
@@ -682,9 +749,190 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 		!= AtmosphereGroundAlbedoLuminance(FVec3{ 0.2f, 0.2f, 0.2f }),
 	"the default ground albedo must not reduce to the old written-in 0.2");
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+// 1b) The CPU reference of the sky-view kernel's first-order term (gradeable with no device at all)
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+//
+// This header promises that the GLSL half and the CPU half are the SAME mathematics (see the snippet
+// includes in section 7: "the functions are the SAME text the CPU reference implements"), and the sky is
+// the one radiometric quantity a test cannot otherwise grade -- it needs a device, a 192x108 LUT and a
+// completed bake.
+//
+// So this is the `Phase * SunT` term of `KSkyViewBody.glsl`'s march, in CPU arithmetic: the same 32
+// midpoint steps, the same Rayleigh / Mie / ozone densities and scale heights, the same two phase
+// functions, the same analytic ray/atmosphere solve, and the same final
+// `AtmosphereScaleSkyRadianceBySunIlluminance`. The ONE substitution is the sun's transmittance: the
+// kernel samples the 256x64 `TransmittanceLUT`, and this reference integrates that same optical depth
+// directly (the LUT *is* that integral, quantised).
+//
+// What it deliberately does NOT reproduce is the kernel's isotropic MULTIPLE-scattering term (the
+// `MultiScatteringLUT` fetch). That LUT is a GPU-side estimate of the second scattering order; mirroring
+// an approximation would make the reference wrong in the same direction as the thing it grades. What the
+// reference therefore grades is the TRANSFER the sky is built from, and -- with the illuminance applied --
+// the two properties a sky must have under ANY sun: exact zero at zero illuminance, exact linearity in it.
+
+/// @brief The CPU reference of one sky-view direction's FIRST-ORDER sky radiance (`rgb`, linear).
+///
+/// The result ALREADY carries the sun's illuminance (`AtmosphereScaleSkyRadianceBySunIlluminance`), so it
+/// is a radiance in the scene's units, directly comparable with a BRDF's output -- not a transfer.
+///
+/// @param Params        the physical sky state (`FAtmosphereParams`): radii, densities, sun direction and
+///                      sun illuminance. A non-positive `RayleighScaleHeightKm` / `MieScaleHeightKm`
+///                      would make the densities `exp(-h/0)`, so both are floored at `1e-4 km` -- a
+///                      manifest cannot turn the atmosphere into a division by zero.
+/// @param ViewDirection the world-space direction to evaluate; normalised here. `+Y` is the planet
+///                      zenith, because that is the frame every LUT of this plugin is expressed in.
+/// @return the radiance along `ViewDirection`; `{0,0,0}` for a degenerate (zero) direction, for a ray
+///         that never enters the atmosphere, and for a sun that carries no illuminance.
+[[nodiscard]] inline FVec3 AtmosphereEvaluateSkyRadianceCpu(const FAtmosphereParams& Params,
+	const FVec3& ViewDirection) noexcept
+{
+	constexpr float KSkyPi    = 3.14159265358979323846f;
+	constexpr int   KSteps    = 32; // `KSkyViewBody.glsl`'s `KSteps`
+	constexpr int   KSunSteps = 32; // the quadrature the `TransmittanceLUT` bake uses
+
+	const float DirectionLength = ViewDirection.Length();
+	if (!(DirectionLength > 1.0e-6f))
+	{
+		return FVec3{};
+	}
+	const FVec3 Direction    = ViewDirection * (1.0f / DirectionLength);
+	const FVec3 SunDirection = Params.SunDirection.Normalized();
+
+	const float PlanetRadius = (Params.PlanetRadiusKm > 0.0f) ? Params.PlanetRadiusKm
+															  : KAtmospherePlanetRadiusKm;
+	const float TopRadius    = (std::max)(Params.AtmosphereRadiusKm, PlanetRadius + 1.0e-3f);
+	const float CameraRadius = PlanetRadius + (std::max)(Params.CameraAltitudeKm, 0.0f);
+	const float RayleighScaleHeight = (std::max)(Params.RayleighScaleHeightKm, 1.0e-4f);
+	const float MieScaleHeight      = (std::max)(Params.MieScaleHeightKm, 1.0e-4f);
+
+	// The analytic ray solve of `AtmosphereRayLength` (`KAtmosphereLutGlsl.glsl`), branch for branch.
+	const auto RayLength = [PlanetRadius, TopRadius](float SampleRadius, float CosZenith)
+	{
+		const float B    = SampleRadius * CosZenith;
+		const float Disc = B * B - (SampleRadius * SampleRadius - TopRadius * TopRadius);
+		if (Disc < 0.0f)
+		{
+			return 0.0f;
+		}
+		const float ToTop  = -B + std::sqrt(Disc);
+		const float DiscG  = B * B - (SampleRadius * SampleRadius - PlanetRadius * PlanetRadius);
+		if (B < 0.0f && DiscG >= 0.0f)
+		{
+			const float ToGround = -B - std::sqrt(DiscG);
+			if (ToGround > 0.0f && ToGround < ToTop)
+			{
+				return ToGround;
+			}
+		}
+		return (std::max)(ToTop, 0.0f);
+	};
+
+	// The three media of `KAtmosphereLutGlsl.glsl`, all in `1/km`.
+	const auto RayleighDensity = [&Params, RayleighScaleHeight](float HeightKm)
+	{
+		const float Density = std::exp(-(std::max)(HeightKm, 0.0f) / RayleighScaleHeight);
+		return FVec3{ Params.RayleighScattering.X * Density, Params.RayleighScattering.Y * Density,
+			Params.RayleighScattering.Z * Density };
+	};
+	const auto MieDensity = [&Params, MieScaleHeight](float HeightKm)
+	{
+		return Params.MieExtinction * std::exp(-(std::max)(HeightKm, 0.0f) / MieScaleHeight);
+	};
+	const auto OzoneDensity = [&Params](float HeightKm)
+	{
+		const float Tent =
+			1.0f - std::fabs(HeightKm - KAtmosphereOzoneCenterKm) / KAtmosphereOzoneHalfWidthKm;
+		const float Density = (std::max)(Tent, 0.0f);
+		return FVec3{ Params.OzoneAbsorption.X * Density, Params.OzoneAbsorption.Y * Density,
+			Params.OzoneAbsorption.Z * Density };
+	};
+	const auto Mul = [](const FVec3& Left, const FVec3& Right)
+	{
+		return FVec3{ Left.X * Right.X, Left.Y * Right.Y, Left.Z * Right.Z };
+	};
+
+	// The sun's transmittance: the same optical depth the `TransmittanceLUT` (256x64) bakes, marched here
+	// with the same midpoint quadrature instead of sampled out of the LUT.
+	const auto SunTransmittance = [&](float SampleRadius, float CosZenith)
+	{
+		const float Length = RayLength(SampleRadius, CosZenith);
+		if (!(Length > 0.0f))
+		{
+			return FVec3{ 1.0f, 1.0f, 1.0f }; // the ray leaves the shell immediately: no extinction
+		}
+		const float StepLength = Length / static_cast<float>(KSunSteps);
+		FVec3       OpticalDepth{};
+		for (int Index = 0; Index < KSunSteps; ++Index)
+		{
+			const float T                = (static_cast<float>(Index) + 0.5f) * StepLength;
+			const float RadiusAlongRay   = std::sqrt((std::max)(SampleRadius * SampleRadius
+					+ 2.0f * SampleRadius * CosZenith * T + T * T, 0.0f));
+			const float HeightKm         = RadiusAlongRay - PlanetRadius;
+			const FVec3 SigmaR           = RayleighDensity(HeightKm);
+			const float SigmaM           = MieDensity(HeightKm);
+			const FVec3 SigmaO           = OzoneDensity(HeightKm);
+			OpticalDepth += FVec3{ SigmaR.X + SigmaM + SigmaO.X, SigmaR.Y + SigmaM + SigmaO.Y,
+				SigmaR.Z + SigmaM + SigmaO.Z } * StepLength;
+		}
+		return FVec3{ std::exp(-OpticalDepth.X), std::exp(-OpticalDepth.Y), std::exp(-OpticalDepth.Z) };
+	};
+
+	const float PathLength = RayLength(CameraRadius, Direction.Y);
+	if (!(PathLength > 0.0f))
+	{
+		return FVec3{};
+	}
+
+	// The two phase functions, evaluated ONCE per direction (they depend on the sun angle, not on the step).
+	const float CosSun        = (std::max)((std::min)(Direction.Dot(SunDirection), 1.0f), -1.0f);
+	const float RayleighPhase = 3.0f / (16.0f * KSkyPi) * (1.0f + CosSun * CosSun);
+	const float MieG          = Params.MieAnisotropyG;
+	const float MieG2         = MieG * MieG;
+	const float MieDenominator = (std::max)(1.0f + MieG2 - 2.0f * MieG * CosSun, 1.0e-6f);
+	const float MiePhase      = (1.0f - MieG2) / (4.0f * KSkyPi * MieDenominator * std::sqrt(MieDenominator));
+
+	const float Step = PathLength / static_cast<float>(KSteps);
+	FVec3       Accumulated{};
+	FVec3       ViewTransmittance{ 1.0f, 1.0f, 1.0f };
+	for (int Index = 0; Index < KSteps; ++Index)
+	{
+		const float T         = (static_cast<float>(Index) + 0.5f) * Step;
+		const float PositionX = Direction.X * T;
+		const float PositionY = CameraRadius + Direction.Y * T;
+		const float PositionZ = Direction.Z * T;
+		const float SampleRadius = std::sqrt(
+			(std::max)(PositionX * PositionX + PositionY * PositionY + PositionZ * PositionZ, 0.0f));
+		const float HeightKm = SampleRadius - PlanetRadius;
+
+		const FVec3 SigmaR = RayleighDensity(HeightKm);
+		const float SigmaM = MieDensity(HeightKm);
+		const FVec3 SigmaO = OzoneDensity(HeightKm);
+		const FVec3 SigmaT{ SigmaR.X + SigmaM + SigmaO.X, SigmaR.Y + SigmaM + SigmaO.Y,
+			SigmaR.Z + SigmaM + SigmaO.Z };
+
+		const float MuSun = (PositionX * SunDirection.X + PositionY * SunDirection.Y
+								+ PositionZ * SunDirection.Z)
+			/ (std::max)(SampleRadius, 1.0e-6f);
+		const FVec3 SunT = SunTransmittance(SampleRadius, MuSun);
+
+		// `SigmaR * RayleighPhase + SigmaM * HenyeyGreenstein`, i.e. the kernel's `Phase`, times the sun's
+		// transmittance and the step. Still a pure TRANSFER -- the illuminance is applied once, below.
+		const FVec3 Phase{ (SigmaR.X * RayleighPhase) + (SigmaM * MiePhase),
+			(SigmaR.Y * RayleighPhase) + (SigmaM * MiePhase),
+			(SigmaR.Z * RayleighPhase) + (SigmaM * MiePhase) };
+		Accumulated += Mul(Mul(ViewTransmittance, Phase), SunT) * Step;
+		ViewTransmittance =
+			Mul(ViewTransmittance, FVec3{ std::exp(-SigmaT.X * Step), std::exp(-SigmaT.Y * Step),
+									   std::exp(-SigmaT.Z * Step) });
+	}
+
+	return AtmosphereScaleSkyRadianceBySunIlluminance(Accumulated, Params.SunIlluminance);
+}
+
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 2) Analytic exponential height fog (world units: METERS, unlike the atmosphere's km)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief The analytic height-fog / aerial-perspective parameters.
 ///
@@ -725,9 +973,9 @@ struct FHeightFogSample
 	float OpticalDepth = 0.0f;
 };
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 3) The 3D Froxel volume fog
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief The Froxel grid: a view-frustum-aligned `Texture3D` with EXPONENTIAL depth slices.
 ///
@@ -750,9 +998,9 @@ struct FFroxelFogConfig
 	bool bEnable = true;
 };
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 3b) Wave 2B.2 -- LOCAL LIGHT injection into the Froxel volume (torches, magic lamps, braziers)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief How many local lights one frame may inject into the volume (`64`).
 ///
@@ -839,10 +1087,9 @@ static_assert(offsetof(FAtmosphereLocalLightGpu, ConeParams) == 48,
 	return Packed;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 4) The 4-cascade PSSM sun CSM
-// ═══════════════════════════════════════════════════════════════════════════════════════════════════
-
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 /// @brief The practical-split sun cascade configuration.
 struct FCsmConfig
 {
@@ -920,9 +1167,9 @@ static_assert(alignof(FCsmCascadeData) == alignof(float),
 	return Config;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 5) The GPU-side service configuration
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief Everything `IAtmosphereService::Initialize` needs.
 struct FAtmosphereConfig
@@ -1002,7 +1249,7 @@ struct FAtmosphereFrameDesc
 	/// @brief Henyey-Greenstein anisotropy the Froxel scatter uses (`0.8` = the Mie default).
 	float MieAnisotropyG = 0.8f;
 
-	// ── Wave 2B.2 (appended): temporal reprojection / local lights / spatial filter ───────────────
+	// 鈹€鈹€ Wave 2B.2 (appended): temporal reprojection / local lights / spatial filter 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	//
 	// Every field below defaults to "the pre-Wave-2B.2 behaviour", so a caller that never touches them
 	// (RHIDemo's P4.2 probe, the sandbox's CPU suite, any host driving `RenderFroxelVolume`) keeps the
@@ -1094,7 +1341,7 @@ struct FAtmosphereGpuFrame
 	FVec4 DepthParams{ 0.0f, 0.0f, 0.0f, 0.0f };
 };
 
-// ── THE CPU <-> GLSL LAYOUT GUARD ────────────────────────────────────────────────────────────────
+// 鈹€鈹€ THE CPU <-> GLSL LAYOUT GUARD 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 //
 // `offsetof` is the CPU compiler's answer; `AtmosphereDetail::KAtmosFrameOffset_<Field>` is the GPU's,
 // from the SAME std140 pass that emitted the GLSL `layout(offset = N)` of
@@ -1286,7 +1533,7 @@ struct FAtmosphereStats
 	std::uint32_t FroxelVoxelCount = 0;
 	std::uint32_t FroxelSliceCount = 0;
 
-	// ── Wave 2B.2 (appended): the volumetric-fog three-piece observables ─────────────────────────
+	// 鈹€鈹€ Wave 2B.2 (appended): the volumetric-fog three-piece observables 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 	std::uint64_t FroxelTemporalResolves = 0; ///< how many temporal resolve dispatches ran
 	std::uint64_t FroxelSpatialFilters   = 0; ///< how many 3x3x1 filter dispatches ran
 	std::uint64_t FroxelHistoryResets    = 0; ///< how many times the history was adopted verbatim
@@ -1305,9 +1552,9 @@ struct FAtmospherePassState
 	ERHITextureState DepthState    = ERHITextureState::DepthStencilAttachment;
 };
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 6) The service
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief The atmosphere mechanism: a CPU reference half that needs no device, and a GPU half.
 class IAtmosphereService
@@ -1315,7 +1562,7 @@ class IAtmosphereService
 public:
 	virtual ~IAtmosphereService() = default;
 
-	// ── The CPU reference half (deterministic, no device, usable from a cook / CLI process) ───────
+	// 鈹€鈹€ The CPU reference half (deterministic, no device, usable from a cook / CLI process) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 	/// @brief `T(altitude, cosZenith)` through Rayleigh + Mie + ozone, integrated in 32 exact steps.
 	///
@@ -1367,7 +1614,7 @@ public:
 		float Aspect, float NearZ, float FarZ, FVec3 SunDirection, const FCsmConfig& Config,
 		std::span<FCsmCascadeData> OutCascades) const = 0;
 
-	// ── The GPU half ─────────────────────────────────────────────────────────────────────────────
+	// 鈹€鈹€ The GPU half 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 	/// @brief Creates the 5 textures, the 2 uniform rings and the 5 compute pipelines.
 	virtual bool Initialize(const FAtmosphereConfig& Config) = 0;
@@ -1431,7 +1678,7 @@ public:
 	/// recording API pays nothing.
 	virtual void SetFrameDesc(const FAtmosphereFrameDesc& Frame) = 0;
 
-	// ── Accessors ────────────────────────────────────────────────────────────────────────────────
+	// 鈹€鈹€ Accessors 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 	[[nodiscard]] virtual FRHITextureHandle GetTransmittanceLut() const noexcept = 0;
 	[[nodiscard]] virtual FRHITextureHandle GetMultiScatteringLut() const noexcept = 0;
@@ -1444,13 +1691,13 @@ public:
 	[[nodiscard]] virtual FAtmosphereStats GetStats() const noexcept = 0;
 	[[nodiscard]] virtual FAtmosphereConfig GetConfig() const noexcept = 0;
 
-	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 	// Wave 2B.2 -- the volumetric-fog three-piece (temporal reprojection + local lights + filter)
 	//
 	// Appended at the very END of the interface on purpose: inserting a virtual anywhere above would
 	// shift the vtable slot of every method declared after it, and every already-built consumer holding
 	// an `IAtmosphereService*` would dispatch into the wrong body.
-	// ══════════════════════════════════════════════════════════════════════════════════════════════
+	// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 	/// @brief The CPU mirror of the temporal resolve's FIRST half: one Froxel's world position and the
 	///        previous-frame (uv, slice) it reprojects to.
@@ -1516,9 +1763,9 @@ public:
 	return GetService<IAtmosphereService>();
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 7) The standard GLSL a consumer pass prepends
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
 /// @brief Binding-free GLSL: constants, LUT mappings, phase functions and the analytic fog.
 ///
@@ -1578,9 +1825,9 @@ public:
 #include "Shaders/KAtmosphereLocalLightGlsl.glsl.h"
 
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // The frame snippet and the consumer prefix, as TYPED PARTS (F2)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 //
 // `KAtmosphereGlsl` is the public snippet EVERY consumer -- and every one of this plugin's ten stages --
 // compiles, and it declares the 608 B frame block at file scope. Its `.glsl` keeps the ONE marker at the

@@ -87,7 +87,23 @@ namespace Maho::AtmosphereShaders
 #include "Shaders/KMultiScatteringBody.glsl.h"
 
 /// @brief `SkyViewLUT` (192x108): the view-dependent sky radiance a screen pass samples.
+///
+/// The one kernel whose output is a RADIANCE rather than a transfer, and therefore the one that has to
+/// apply the sun's illuminance: everything its march accumulates is `radiance per unit sun illuminance`
+/// (`KMultiScatteringBody` bakes `Psi` against a unit sun for the same reason), so the store multiplies by
+/// `uLut.uSunIlluminance.rgb` -- UE's `RenderSkyViewLutCS` passes exactly that quantity in
+/// (`Engine/Shaders/Private/SkyAtmosphere.usf:1333`) and multiplies both the single- and the
+/// multiple-scattered term by it (`:697`). The contract is stated once, in
+/// `AtmosphereScaleSkyRadianceBySunIlluminance`, and the `static_assert` below pins this literal to it.
 #include "Shaders/KSkyViewBody.glsl.h"
+
+static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyRadianceSunIlluminanceToken)
+		!= std::string_view::npos,
+	"`KSkyViewBody.glsl` MUST scale the radiance it stores by `uLut.uSunIlluminance.rgb`: the march "
+	"accumulates a transfer (radiance per unit sun illuminance), so a kernel that omits the factor writes a "
+	"sky whose brightness does not depend on the sun at all -- plausible at the demo's 3.14 intensity, and "
+	"3..24/255 of pure black in a world authored in real lux (D3). The factor is "
+	"`AtmosphereScaleSkyRadianceBySunIlluminance` in `Atmosphere/IAtmosphere.h`.");
 
 /// @brief The Froxel `scatter` pass: one invocation per voxel.
 ///

@@ -70,6 +70,30 @@ void main()
     ViewTransmittance *= exp(-SigmaT * Step);
   }
 
+  // ── THE SUN'S ILLUMINANCE: everything above is a TRANSFER, not a radiance ───────────────────────
+  //
+  // `Phase * SunT` has the sun's illuminance factored OUT: it carries the Rayleigh / Mie coefficients,
+  // the phase function and the transmittance to the sun, but no light intensity. `Multi` (the second LUT)
+  // is the same kind of quantity by construction -- it is baked against a UNIT sun, exactly like UE's
+  // `OneIlluminance = float3(1,1,1)` (`Engine/Shaders/Private/SkyAtmosphere.usf:1165`, "Assume a pure
+  // white light illuminance for the LUT to act as a transfer (be independent of the light, only
+  // dependent on the earth)"). So the radiance this LUT must store is that transfer TIMES the sun's
+  // illuminance, which is what UE does twice over:
+  //   - `RenderSkyViewLutCS` hands `AtmosphereLightIlluminanceOuterSpace[0].rgb` to the integration
+  //     (`SkyAtmosphere.usf:1333`), and that parameter multiplies BOTH terms inside
+  //     `IntegrateSingleScatteredLuminance` (`SkyAtmosphere.usf:697`):
+  //       `ExposedLight0Illuminance * (PlanetShadow0 * TransmittanceToLight0 * PhaseTimesScattering0
+  //                                    + MultiScatteredLuminance0 * Medium.Scattering)`
+  //     i.e. one factor applied to the single-scattered AND the multiple-scattered term together --
+  //     which is exactly the shape of the multiply below, because `Accumulated` already holds both.
+  //
+  // What its absence cost (measured, D3 of the Round 3B report): without it the LUT carried a
+  // dimensionless ~0.02-0.15 radiance WHATEVER the sun was. The demo's `3.14` intensity happened to read
+  // as a plausible pale grey-blue, while a world authored in real lux (500-30,000) rendered that same
+  // constant and, once auto exposure had normalised the lit geometry around it, showed 3-24/255 of pure
+  // black sky. It is a UNIT defect, not a sky-colour one: the sky is a linear function of the sun.
+  Accumulated *= uLut.uSunIlluminance.rgb;
+
   // The sun DISC is deliberately absent: a 1-texel disc in a 192x108 atlas aliases into a firefly farm,
   // and the disc belongs to the host's sun/sprite stage anyway. The halo (the part that matters) is the
   // phase-weighted in-scatter above.

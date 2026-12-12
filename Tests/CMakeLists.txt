@@ -63,6 +63,10 @@ set(MAHO_TEST_SOURCES
 	# T08: the persistent identity of an imported logical instance (deterministic GUID derivation, the
 	# duplicate-id refusal) and the edit revision an OCC write is admitted against (`GameWorld`).
 	Private/EntityIdentityContractTests.cpp
+	# D3: the physical sky's radiometric contract -- `sky radiance = transfer * sun illuminance` -- graded
+	# against the CPU mirror, the physical twilight it must produce, and the SkyViewLUT kernel LITERAL
+	# that is compiled (so a kernel that stops reading the sun is a red row, not a black picture).
+	Private/AtmosphereSkyIlluminanceTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -85,9 +89,16 @@ maho_group_sources(MahoEngineContractTests)
 # `GameWorld` / `Asset` / `StandardAssets` are here because `World.EntityIdentityAndRevision` boots the
 # project world to exercise the identity + revision contract; `Name` is `Asset`'s own declared dependency.
 # None of them is linked: the case reaches the world through `Maho::GetGameWorld()`.
-add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset StandardAssets GameWorld)
+add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset StandardAssets GameWorld
+	Atmosphere)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
+#
+# `Atmosphere` is in `add_dependencies` (above/below) for the same BUILD-ORDER reason every other plugin
+# is, plus one of its own: the `Shaders/KSkyViewBody.glsl.h` literal this suite grades is GENERATED at
+# build time by that target's `maho_embed_shaders` driver, so the header must exist before this
+# translation unit compiles. The dependency is ordering only -- not one byte of `Atmosphere.dll` becomes a
+# PE import (the case reaches every service anonymously or not at all).
 target_link_libraries(MahoEngineContractTests PRIVATE
 	MahoRuntime
 	# Pure header-only math (`Math/IMath.h`): no DLL, no import library, no MahoCore coupling.
@@ -103,6 +114,10 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	# `dumpbin /DEPENDENTS` on this binary still reports no plugin import library.
 	GameWorld.Interfaces
 	ProjectImporter.Interfaces
+	# D3: `Atmosphere/IAtmosphere.h` -- the physical-sky contract (`FAtmosphereParams`, the radiance scale)
+	# plus the generated Kernel literals it exports (`Shaders/KSkyViewBody.glsl.h`). Header-only, so this
+	# is an include path: `Atmosphere.dll` is never imported, and the case runs with no device at all.
+	Atmosphere.Interfaces
 )
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -138,6 +153,7 @@ maho_add_contract_test(Math.GeometryBoundaries math)
 maho_add_contract_test(Runtime.PluginLifecycle runtime)
 maho_add_contract_test(World.EntityLifecycle   world)
 maho_add_contract_test(World.EntityIdentityAndRevision world)
+maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

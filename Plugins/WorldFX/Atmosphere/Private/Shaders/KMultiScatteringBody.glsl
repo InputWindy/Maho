@@ -15,11 +15,24 @@ vec3 AtmosphereSampleSunTransmittance(float RadiusKm, float CosZenith)
   return texture(uTransmittanceLut, AtmosphereTransmittanceUv(Altitude, CosZenith)).rgb;
 }
 
-// The first-order in-scatter along one ray, WITHOUT a phase term (the phase belongs to the viewer, and
-// this integral is used as the incoming radiance for the second-order pass). `SunDirection` is the sun
-// vector in the LOCAL frame of the LUT texel, which is what makes the LUT depend on the sun elevation.
-vec3 AtmosphereMarchSingleScattering(float RadiusKm, vec3 Direction, vec3 SunDirection, int Steps)
+// The first-order in-scatter along one ray, and the fraction of the light the medium re-scatters.
+//
+// TWO outputs, both of which the multiple-scattering estimate needs, and both EXACTLY what UE 5.6's
+// `IntegrateSingleScatteredLuminance` produces for this LUT (`SkyAtmosphere.usf:620-629, 739-740`):
+//
+//   * `OutRadiance` -- the first-order radiance with the ISOTROPIC phase `1/(4*pi)`. The multi-scattering
+//     LUT is baked with `MieRayPhase = false`, i.e. UE substitutes `uniformPhase = 1/(4*pi)`
+//     (`SkyAtmosphere.usf:531`) for Rayleigh and Mie alike (`:626-628`). Omitting it makes every
+//     quantity below 4*pi times too large -- which is exactly what this kernel used to do.
+//   * `OutMultiScatAs1` -- `integral(T * sigma_s ds)`, UE's `Result.MultiScatAs1 += Throughput *
+//     Medium.Scattering * 1.0 * dt` (`:740`). The `1.0` in UE's line is "the integration of luminance
+//     over the 4*pi of a sphere, assuming an isotropic phase 1/(4*pi)" (`:739`), i.e. the two factors
+//     cancel. This is the RATIO `r` of the geometric series -- NOT a ratio of two radiances, which is
+//     what this kernel used to compute (and then clamp at 0.9, i.e. amplify by 10x).
+vec3 AtmosphereMarchSingleScattering(float RadiusKm, vec3 Direction, vec3 SunDirection, int Steps,
+  out vec3 OutMultiScatAs1)
 {
+  OutMultiScatAs1 = vec3(0.0);
   bool  bHitGround = false;
   float Length = AtmosphereRayLength(RadiusKm, Direction.y, bHitGround);
   if (!(Length > 0.0))
@@ -49,7 +62,11 @@ vec3 AtmosphereMarchSingleScattering(float RadiusKm, vec3 Direction, vec3 SunDir
     vec3  SigmaS = SigmaR + SigmaM * MieAlbedo;
     float MuSun  = dot(Position, SunDirection) / max(Radius, 1.0e-6);
     vec3  SunT   = AtmosphereSampleSunTransmittance(Radius, MuSun);
-    Accumulated += ViewTransmittance * SigmaS * SunT * Step;
+    // The isotropic phase is the whole reason this kernel's output is a TRANSFER: with it, `Accumulated`
+    // is the mean-scattered radiance per unit sun illuminance that UE's `IntegratedIlluminance *
+    // IsotropicPhase` reduces to (`SkyAtmosphere.usf:1212,1243`).
+    Accumulated += ViewTransmittance * SigmaS * KATM_ISOTROPIC_PHASE * SunT * Step;
+    OutMultiScatAs1 += ViewTransmittance * SigmaS * Step;
     ViewTransmittance *= exp(-SigmaT * Step);
   }
 
@@ -92,26 +109,44 @@ void main()
   int   Steps = int(uLut.uMultiScattering.z);
   int   Directions = int(uLut.uMultiScattering.y);
 
-  // Second order: the average incoming single-scattered radiance over the whole sphere.
-  vec3 SecondOrder = vec3(0.0);
+  // Second order: the average incoming single-scattered radiance over the whole sphere, and the average
+  // fraction of it the medium re-scatters. Both averages are over the SAME quadrature, which is what makes
+  // `r` the ratio of one scattering order to the next (UE averages 2 or 8 directions, `:1210,1236`; this
+  // kernel spends 64, which is strictly more accurate for the same quantity).
+  vec3 InScatteredSum   = vec3(0.0);
+  vec3 MultiScatAs1Sum  = vec3(0.0);
   for (int Index = 0; Index < 64; ++Index)
   {
     if (Index >= Directions)
     {
       break;
     }
-    SecondOrder += AtmosphereMarchSingleScattering(Radius, AtmosphereFibonacciDirection(Index, Directions),
-      LocalSun, Steps);
+    vec3 DirectionMultiScatAs1 = vec3(0.0);
+    InScatteredSum += AtmosphereMarchSingleScattering(Radius, AtmosphereFibonacciDirection(Index, Directions),
+      LocalSun, Steps, DirectionMultiScatAs1);
+    MultiScatAs1Sum += DirectionMultiScatAs1;
   }
-  SecondOrder /= float(max(Directions, 1));
+  float InvDirections = 1.0 / float(max(Directions, 1));
+  // `InScatteredLuminance` (`SkyAtmosphere.usf:1243`) and `MultiScatAs1` (`:1240`), the series' ratio.
+  vec3 InScatteredLuminance = InScatteredSum * InvDirections;
+  vec3 MultiScatAs1         = MultiScatAs1Sum * InvDirections;
 
-  // f_ms: how much of the first-order term the second-order integral represents. Clamped so the
-  // geometric series can never divide by zero (a physically meaningless but numerically possible 1.0).
-  vec3  FirstOrder = AtmosphereMarchSingleScattering(Radius, LocalSun, LocalSun, Steps);
-  float Luma1 = dot(FirstOrder, vec3(0.2126, 0.7152, 0.0722));
-  float Luma2 = dot(SecondOrder, vec3(0.2126, 0.7152, 0.0722));
-  float Fms   = clamp(Luma2 / max(Luma1, 1.0e-9), 0.0, 0.9);
-  vec3  Psi   = SecondOrder / max(1.0 - Fms, 1.0e-3);
+  // ── THE GEOMETRIC SERIES, unrolled to five terms: 1 + r + r^2 + r^3 + r^4 ──────────────────────────
+  //
+  // UE `SkyAtmosphere.usf:1252-1254` sums the scattering orders EXACTLY like this, with `r =
+  // MultiScatAs1`, and its comment spells out the meaning of every term: the 2nd order is the 1st-order
+  // in-scatter re-scattered once (`* r`), the 3rd order twice (`* r^2`), and so on. The series converges
+  // because `r = integral(T * sigma_s ds)` is the fraction of light the medium scatters, and the sphere
+  // average over the 64 directions keeps a horizon-saturating ray from dominating it.
+  //
+  // What this replaced (defect D3b, measured on the default scene): the kernel used to divide the mean
+  // radiance by `1 - f_ms` with `f_ms = Luma(mean) / Luma(forward ray)` -- a RADIANCE ratio that is not
+  // `r` at all, and which clamped at 0.9, i.e. multiplied the result by 10 whenever it saturated. Together
+  // with the missing isotropic phase that published a multiple-scattering term ~100x too bright: the demo
+  // sky's brightest band saturated the tone curve to pure white (3.44 % of the frame) while the imported
+  // world's sky had to be crushed by auto exposure to stay on screen.
+  vec3 R2  = MultiScatAs1 * MultiScatAs1;
+  vec3 Psi = InScatteredLuminance * (1.0 + MultiScatAs1 + R2 + MultiScatAs1 * R2 + R2 * R2);
 
   imageStore(uMultiScatteringLut, Texel, vec4(Psi, 1.0));
 }

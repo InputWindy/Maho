@@ -8,6 +8,14 @@ const float KATM_OZONE_CENTER_KM           = 25.0;
 const float KATM_OZONE_HALF_WIDTH_KM       = 15.0;
 const float KATM_PI                        = 3.141592653589793;
 
+// The isotropic phase function `1/(4*pi)`: the phase of a scattering order that has forgotten where the
+// light came from. It is what turns the `MultiScatteringLUT` bake into a TRANSFER (mean-scattered radiance
+// per unit sun illuminance) instead of an integral 4*pi times too large, and UE 5.6 states it twice for the
+// same reason (`Engine/Shaders/Private/SkyAtmosphere.usf:531` `uniformPhase`, used by the LUT bake because
+// it runs with `MieRayPhase = false` at `:626-628`; and `:1182` `IsotropicPhase`, applied as
+// `InScatteredLuminance = IntegratedIlluminance * IsotropicPhase` at `:1243`).
+const float KATM_ISOTROPIC_PHASE           = 1.0 / (4.0 * KATM_PI);
+
 // ── The three LUT coordinate mappings (the CPU mirror lives in AtmosphereMath.h) ──────────────────
 
 // (altitude, cosZenith) -> [0,1]^2. The altitude axis is sqrt-compressed so the ground boundary layer

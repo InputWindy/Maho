@@ -2241,6 +2241,18 @@ bool FRenderKitModule::SyncAtmosphereEnvironment()
 	if (bChanged)
 	{
 		Atmosphere->SetParams(Params);
+		// ── The TWO inputs that define the physical sky, in the log ──────────────────────────────────
+		//
+		// The sky is a LINEAR function of the sun illuminance (`AtmosphereScaleSkyRadianceBySunIlluminance`
+		// is the one statement of that), so "the sky does not look like this scene" and "the sky was fed
+		// the wrong illuminance" produce the SAME image and are indistinguishable without this line.
+		// It is printed once per CHANGE, not per frame, and it is what makes a D3-style report answerable
+		// from the run log alone instead of from a re-instrumented build.
+		MAHO_LOG_INFO("RenderKit",
+			"atmosphere synced: sunIlluminance=({}, {}, {}) towards=({:.4f}, {:.4f}, {:.4f}) "
+			"groundAlbedo=({}, {}, {})",
+			Params.SunIlluminance.X, Params.SunIlluminance.Y, Params.SunIlluminance.Z, ToSun.X, ToSun.Y,
+			ToSun.Z, Params.GroundAlbedo.X, Params.GroundAlbedo.Y, Params.GroundAlbedo.Z);
 	}
 
 	// ── The analytic height fog: the scene's own density / falloff / start distance ────────────────

@@ -480,6 +480,24 @@ public:
 			return false;
 		}
 
+		// ── The frame size THIS run renders at (D2) ────────────────────────────────────────────────
+		//
+		// The gate below used to compare every decoded PNG against a written-in `1280x720`, so any other
+		// frame size failed even though every image was correct: `--width=1368 --height=632` wrote seven
+		// PNGs at exactly 1368x632 and still exited 1 with "[FAIL] every benchmark PNG exists and decoded
+		// back at 1280x720". A gate that encodes one run's resolution is a snapshot, not an assertion.
+		//
+		// The expectation is now the renderer's OWN extent for this frame -- the image
+		// `CaptureFrameToRgba8` reads back -- which `main` independently asserts equals the swapchain
+		// extent, so this is "the size the caller asked for, as the device resolved it" at ANY
+		// resolution. It stays a real assertion: a PNG that decodes at a different size than the pass
+		// rendered is a capture bug at every aspect ratio.
+		const Maho::FRHIExtent2D RenderExtent   = Services.Kit->GetRenderExtent();
+		const std::uint32_t      ExpectedWidth  = RenderExtent.Width;
+		const std::uint32_t      ExpectedHeight = RenderExtent.Height;
+		const std::string        ExpectedExtentText =
+			std::to_string(ExpectedWidth) + "x" + std::to_string(ExpectedHeight);
+
 		CaptureReportEntries.clear();
 		std::uint32_t Captured = 0;
 
@@ -539,7 +557,8 @@ public:
 			const FCaptureReportEntry& Entry = CaptureReportEntries[Index];
 			const FImageStats&         Left  = Entry.Stats;
 			bAllPresent = bAllPresent && Left.Width > 0 && Left.Height > 0;
-			bAllSized   = bAllSized && Left.Width == 1280u && Left.Height == 720u;
+			bAllSized   = bAllSized && ExpectedWidth > 0u && ExpectedHeight > 0u
+				&& Left.Width == ExpectedWidth && Left.Height == ExpectedHeight;
 			// A DARK BUT TEXTURED frame is a REAL render, and brightness alone cannot tell it from a black
 			// screen: a correctly shadowed industrial interior legitimately has 25-60% of its pixels below
 			// 10/255. The NUMBER OF DISTINCT COLOURS is what separates the two cases -- a black frame
@@ -582,7 +601,8 @@ public:
 			}
 		}
 		Checks.push_back(FWorldCheck{ bAllPresent && bAllSized,
-			"every benchmark PNG exists and decoded back at 1280x720" });
+			"every benchmark PNG exists and decoded back at this run's render extent ("
+				+ ExpectedExtentText + ")" });
 		Checks.push_back(FWorldCheck{ bAllContent,
 			"every benchmark PNG is a real render (not black, not a flat colour)" });
 		Checks.push_back(FWorldCheck{ CaptureReportEntries.size() < 2 || DistinctPairs > 0,
