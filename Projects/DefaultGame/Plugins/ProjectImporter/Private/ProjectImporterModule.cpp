@@ -96,7 +96,7 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	std::vector<Maho::FProjectCheck>& Checks = Result.Checks;
 
 	std::string Error;
-	if (!LoadWorldManifest(Config.ProjectDir, Result.Manifest, &Error))
+	if (!ParseWorldManifest(Config.ProjectDir, Result.Manifest, &Error))
 	{
 		Checks.push_back(Maho::FProjectCheck{ false,
 			"world_scene_manifest.json parsed [FAILED: " + Error + "]" });
@@ -356,6 +356,19 @@ void FProjectImporterModule::RefreshCellStatistics(const Maho::FVec3& Focus)
 		return;
 	}
 	UpdateCellStatistics(Focus);
+}
+
+bool FProjectImporterModule::LoadWorldManifest(const std::filesystem::path& ProjectDir,
+	Maho::FProjectManifest& OutManifest, std::string* OutError)
+{
+	// The manifest-only door (R6B). Deliberately a one-line delegation: the parser is the SAME function
+	// `ImportWorld` runs, so "what this bundle says" and "what the import consumed" cannot diverge -- a
+	// second entry point that re-implemented part of the read would be a second set of defaults, clamps and
+	// re-derivations, which is exactly the drift this plugin exists to prevent.
+	//
+	// No engine object and no service is touched here (see `ManifestParser.cpp`'s header), which is why a
+	// tool / test with no device at all can grade the parse path.
+	return ParseWorldManifest(ProjectDir, OutManifest, OutError);
 }
 
 // ── check helpers ──────────────────────────────────────────────────────────────────────────────

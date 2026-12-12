@@ -856,20 +856,29 @@ int main(int Argc, char** Argv)
 	const bool        bWorldMode       = !WorldDirText.empty();
 	const bool        bWorldPlayMode   = !PlayWorldDir.empty();
 
-	// ── THE CLEAN PICTURE RULE: `--headless --capture-out=<png>` renders WITHOUT any debug HUD ───────
+	// ── THE CLEAN PICTURE RULE: a headless CAPTURE run renders WITHOUT any debug HUD ─────────────────
 	//
 	// A screenshot is the DELIVERABLE of a visual comparison, and the debug overlay is an instrument, not
 	// part of the image: the `PLAY [3rd Person] FPS ... / Pos ... / WORLD ...` block used to cover the
 	// top-left third of every headless capture, which silently deleted whatever the frame was being graded
 	// on (and made a pixel diff against a reference frame meaningless).
 	//
-	// The rule is stated as three conditions so it can never eat a case that legitimately wants the HUD:
+	// The rule is stated as a set of conditions so it can never eat a case that legitimately wants the HUD:
 	//   * `--headless` -- a windowed run is for a human, who wants the instrument;
-	//   * `--capture-out=<path>` is set -- an ordinary headless smoke run (`--headless --frames=25` with no
-	//     capture) keeps the HUD exactly as before, so its logs and check counts are unchanged;
+	//   * a capture was requested -- `--capture-out=<png>` OR `--capture-benchmarks=<dir>`. The benchmark
+	//     door used to be MISSING from this test, and that is the entire reason `--headless
+	//     --capture-benchmarks` still painted the HUD's background box in the top-left corner of every
+	//     benchmark PNG: the view was registered VISIBLE and the overlay's own 300x132 background at (8,8)
+	//     is drawn by the UI compositor even when the tree is empty (see
+	//     `WorldPlayMode::CaptureBenchmarks`, which now also HIDES the view rather than only emptying it);
 	//   * `--play-world` was NOT given -- the play-mode HUD is its own tested surface
 	//     (`play_third_person_hud.png`), and a playable frame is a GAMEPLAY frame, not a render reference.
-	const bool        bCleanCapture    = bHeadless && !CaptureOutPath.empty() && PlayWorldDir.empty();
+	//
+	// A `--play-world --capture-benchmarks` run is the one mixed case: this stays `false` (the HUD is a
+	// legitimate part of that run's game frames), and `CaptureBenchmarks` hides the view for every
+	// `bKeepHud == false` pose and re-shows it exactly once for the `play_third_person_hud.png` shot.
+	const bool        bCleanCapture    = bHeadless && PlayWorldDir.empty()
+		&& (!CaptureOutPath.empty() || !CaptureShotsDir.empty());
 	const int         RequestedWidth   = Preview.GetInt("width", 0);
 	const int         RequestedHeight  = Preview.GetInt("height", 0);
 
@@ -1874,8 +1883,10 @@ return Actor
 	std::size_t                   DecalABBoxCount = 0;
 	/// @brief `--capture-out` measures the decal composite on a STATIC view; a play-mode capture is a
 	///        gameplay frame whose camera moves, so it is excluded for the same reason it has no clean
-	///        capture (`bCleanCapture`).
-	const bool bDecalABWanted = bCleanCapture;
+	///        capture (`bCleanCapture`). A `--capture-benchmarks`-only run is excluded as well: it has no
+	///        single reference frame to measure the pair on (each pose would need its own A/B), and its
+	///        frame budget must not grow by the measurement's extra frame.
+	const bool bDecalABWanted = bCleanCapture && !CaptureOutPath.empty();
 
 	// ── Frame loop ────────────────────────────────────────────────────────────────────────────────
 	FSpinSystem SpinSystem;

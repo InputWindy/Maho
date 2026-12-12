@@ -214,6 +214,25 @@ public:
 
 	/// @brief Re-reads the WorldPartition cell statistics around `Focus` (the HUD's live counters).
 	virtual void RefreshCellStatistics(const FVec3& Focus) = 0;
+
+	// ── R6B: the MANIFEST-ONLY door (APPENDED to the interface) ────────────────────────────────────
+	//
+	// Appended at the very END on purpose, exactly like `ISceneMirror`'s environment slots: inserting a
+	// virtual anywhere above would shift the vtable slot of every method declared after it.
+	//
+	// Why this exists at all: `ImportWorld` is all-or-nothing and needs the whole render / world / codec
+	// stack, so there was no way to grade the PARSER -- the layer that turns author text into physical
+	// values -- without a device. Every argument this function needs is a file path, and every value it
+	// produces is a POD, so a tool, an inspector or a contract test can now ask "what did this bundle say
+	// about its atmosphere / its light units" and get the same answer `ImportWorld` gets, with no service
+	// installed. It touches no engine object and mutates nothing: the manifest is the return value.
+	//
+	/// @param ProjectDir The bundle directory (the manifest is searched recursively, like the import).
+	/// @param OutManifest Replaced with the parsed manifest (`FProjectManifest{}` on failure).
+	/// @param OutError A human-readable reason on failure (`nullptr` is allowed).
+	/// @return `true` when a `world_scene_manifest.json` was found, read and parsed.
+	virtual bool LoadWorldManifest(const std::filesystem::path& ProjectDir, FProjectManifest& OutManifest,
+		std::string* OutError) = 0;
 };
 
 /// @brief Anonymous service probe (header-only, `nullptr` when `ProjectImporter.dll` is absent).

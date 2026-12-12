@@ -67,6 +67,11 @@ set(MAHO_TEST_SOURCES
 	# against the CPU mirror, the physical twilight it must produce, and the SkyViewLUT kernel LITERAL
 	# that is compiled (so a kernel that stops reading the sun is a red row, not a black picture).
 	Private/AtmosphereSkyIlluminanceTests.cpp
+	# R6B: the parse-side contract for `worldFx.skyAtmosphere` (the eleven physical atmosphere fields) and
+	# `intensityUnit: "Lux"` -- authored values arrive verbatim, a bundle that predates both fields keeps the
+	# `FAtmosphereParams` / pre-F4 defaults, and hostile numbers (negative, `1e999`, a degenerate shell) never
+	# become a NaN. Reached through `IProjectImporter::LoadWorldManifest`, the manifest-only door.
+	Private/ManifestAtmosphereAndLuxTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -89,8 +94,12 @@ maho_group_sources(MahoEngineContractTests)
 # `GameWorld` / `Asset` / `StandardAssets` are here because `World.EntityIdentityAndRevision` boots the
 # project world to exercise the identity + revision contract; `Name` is `Asset`'s own declared dependency.
 # None of them is linked: the case reaches the world through `Maho::GetGameWorld()`.
+#
+# `ProjectImporter` is here for the same reason on the R6B side: `Importer.ManifestAtmosphereAndLux` installs
+# it anonymously and reaches it through `Maho::GetProjectImporter()`, so not one byte of its DLL becomes a PE
+# import either.
 add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset StandardAssets GameWorld
-	Atmosphere)
+	Atmosphere ProjectImporter)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
 #
@@ -154,6 +163,7 @@ maho_add_contract_test(Runtime.PluginLifecycle runtime)
 maho_add_contract_test(World.EntityLifecycle   world)
 maho_add_contract_test(World.EntityIdentityAndRevision world)
 maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
+maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

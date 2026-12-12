@@ -553,6 +553,66 @@ struct FRenderSceneEnvironment
 
 	/// @brief This frame's point / spot lights (empty == none, which is the common daylight case).
 	std::vector<FRenderSceneLight> Lights;
+
+	// ── R6B: the AUTHORED PHYSICAL ATMOSPHERE (APPENDED at the very end of the POD) ─────────────────
+	//
+	// `FAtmosphereParams` (`Atmosphere/IAtmosphere.h:674`) is a full physical model of a planet's
+	// atmosphere -- Rayleigh + Mie + ozone, each with a coefficient, a scale height and (for Mie) a
+	// scattering lobe -- and until these fields existed a scene could drive exactly THREE of its inputs
+	// (the sun direction, the sun illuminance and the ground albedo). Every other constant stayed the
+	// engine's Earth default, so a project that authored a thin alien atmosphere, a polluted one or a
+	// different planet radius rendered with Earth's sky, and no layer of the pipeline could say otherwise.
+	//
+	// They are APPENDED AFTER `Lights`, so not one previously-declared field moves. The DEFAULTS are
+	// `FAtmosphereParams`' own Earth values and `bSkyAtmosphereAuthored` is the switch, so a producer that
+	// never writes them publishes the historical environment value-for-value and the render side keeps
+	// driving the two inputs it always drove. Units are the engine header's units, verbatim: `km` for
+	// lengths and altitudes, `km^-1` for the volume coefficients, an albedo in `0..1`, and a dimensionless
+	// Henyey-Greenstein `g`. Nothing here is converted on either side of the boundary.
+
+	/// @brief `true` when the scene really authored a `worldFx.skyAtmosphere` block.
+	bool bSkyAtmosphereAuthored = false;
+
+	/// @brief Rayleigh volume scattering per channel (`km^-1`) at sea level.
+	FVec3 AtmosphereRayleighScattering{ 5.802e-3f, 13.558e-3f, 33.1e-3f };
+
+	/// @brief Rayleigh density e-folding altitude (`km`).
+	float AtmosphereRayleighScaleHeightKm = 8.0f;
+
+	/// @brief Mie (aerosol) volume scattering coefficient (`km^-1`, grey).
+	float AtmosphereMieScattering = 3.996e-3f;
+
+	/// @brief Mie volume extinction coefficient (`km^-1`, grey; `>= AtmosphereMieScattering`).
+	float AtmosphereMieExtinction = 4.40e-3f;
+
+	/// @brief Henyey-Greenstein anisotropy of the aerosol lobe (`0.8` = a strong forward glow).
+	float AtmosphereMieAnisotropyG = 0.8f;
+
+	/// @brief Mie density e-folding altitude (`km`).
+	float AtmosphereMieScaleHeightKm = 1.2f;
+
+	/// @brief Ozone absorption per channel (`km^-1`) at the layer's peak.
+	FVec3 AtmosphereOzoneAbsorption{ 0.650e-3f, 1.881e-3f, 0.085e-3f };
+
+	/// @brief Diffuse albedo of the ground the multiple-scattering estimate bounces off.
+	FVec3 AtmosphereGroundAlbedo{ 0.18f, 0.22f, 0.28f };
+
+	/// @brief `true` when the authored `AtmosphereGroundAlbedo` owns the ground term.
+	///
+	/// When it is `false` the ground bounce keeps its historical source (`GroundBounceColor`, i.e. the
+	/// project's `skyLight.lowerHemisphereColor`), which is what every scene that never authored an albedo
+	/// must keep rendering; when it is `true` the authored albedo is the one the multi-scattering LUT
+	/// reduces to `Geometry.w`, and the two are never averaged or mixed.
+	bool bAtmosphereGroundAlbedoAuthored = false;
+
+	/// @brief Camera altitude above the ground (`km`) the sky LUTs are baked for.
+	float AtmosphereCameraAltitudeKm = 0.2f;
+
+	/// @brief Planet radius (`km`).
+	float AtmospherePlanetRadiusKm = 6360.0f;
+
+	/// @brief Top-of-atmosphere radius (`km`); must exceed `AtmospherePlanetRadiusKm`.
+	float AtmosphereRadiusKm = 6460.0f;
 };
 
 /// @brief Immutable per-frame scene snapshot.

@@ -2237,7 +2237,64 @@ bool FRenderKitModule::SyncAtmosphereEnvironment()
 	AssignVector(Params.SunIlluminance,
 		FVec3{ Environment.SunColor.X * SunScale, Environment.SunColor.Y * SunScale,
 			Environment.SunColor.Z * SunScale });
-	AssignVector(Params.GroundAlbedo, Environment.GroundBounceColor);
+	// The ground term has exactly TWO possible sources and a manifest's own switch picks between them:
+	// an authored `worldFx.skyAtmosphere.groundAlbedo` is a physical diffuse albedo, while
+	// `skyLight.lowerHemisphereColor` is the captured ground bounce this chain has always used. One
+	// assignment, never an average -- a second source that might also write the field is how the two drift.
+	AssignVector(Params.GroundAlbedo, Environment.bAtmosphereGroundAlbedoAuthored
+			? Environment.AtmosphereGroundAlbedo
+			: Environment.GroundBounceColor);
+
+	// ── R6B: the AUTHORED PHYSICAL ATMOSPHERE (`worldFx.skyAtmosphere`) ────────────────────────────
+	//
+	// THIS is the gap the block closes: `FAtmosphereParams` models a planet (Rayleigh + Mie + ozone, with a
+	// coefficient, a scale height and a scattering lobe each), and before these fields existed a scene could
+	// drive exactly three of its inputs -- the sun, its illuminance and the ground albedo. Every other
+	// constant was the engine's Earth default with no way to say otherwise, so a project authored for a thin
+	// or polluted atmosphere rendered with Earth's sky.
+	//
+	// The values are copied VERBATIM in the units both sides already share (`km`, `km^-1`, albedo, `g`):
+	// the domain (`>= 0` coefficients, positive scale heights, `|g| < 1`, `top > surface`) was validated at
+	// the parse boundary, and repeating it here would be a second set of rules to keep in sync. What this
+	// function DOES apply is the numerics the kernels themselves require, written as the header's own
+	// expressions (`IAtmosphere.h:804-807`) so there is one definition of each floor:
+	//   * a scale height of `0` divides the density profile by zero -> the header's `1e-4` floor;
+	//   * a camera BELOW the surface is not a place a camera can be -> the header's `max(..., 0)`;
+	//   * a top radius at or below the surface is a zero-thickness shell -> `surface + 1e-3`.
+	// A non-authored block leaves every one of these untouched, so an existing scene's sky is unchanged.
+	if (Environment.bSkyAtmosphereAuthored)
+	{
+		AssignVector(Params.RayleighScattering,
+			FVec3{ (std::max)(Environment.AtmosphereRayleighScattering.X, 0.0f),
+				(std::max)(Environment.AtmosphereRayleighScattering.Y, 0.0f),
+				(std::max)(Environment.AtmosphereRayleighScattering.Z, 0.0f) });
+		AssignScalar(Params.RayleighScaleHeightKm,
+			(std::max)(Environment.AtmosphereRayleighScaleHeightKm, 1.0e-4f));
+		AssignScalar(Params.MieScattering, (std::max)(Environment.AtmosphereMieScattering, 0.0f));
+		// Extinction is scattering + absorption, so it can never be below the scattering term: a value that
+		// is would describe a medium that amplifies the sun. The floor is the scattering coefficient itself,
+		// i.e. the purely-scattering limit, which is a physical state and not a clamp of a legal one.
+		AssignScalar(Params.MieExtinction,
+			(std::max)(Environment.AtmosphereMieExtinction,
+				(std::max)(Environment.AtmosphereMieScattering, 0.0f)));
+		AssignScalar(Params.MieAnisotropyG,
+			(std::max)(-1.0f, (std::min)(Environment.AtmosphereMieAnisotropyG, 1.0f)));
+		AssignScalar(Params.MieScaleHeightKm, (std::max)(Environment.AtmosphereMieScaleHeightKm, 1.0e-4f));
+		AssignVector(Params.OzoneAbsorption,
+			FVec3{ (std::max)(Environment.AtmosphereOzoneAbsorption.X, 0.0f),
+				(std::max)(Environment.AtmosphereOzoneAbsorption.Y, 0.0f),
+				(std::max)(Environment.AtmosphereOzoneAbsorption.Z, 0.0f) });
+		AssignScalar(Params.CameraAltitudeKm, (std::max)(Environment.AtmosphereCameraAltitudeKm, 0.0f));
+		// The planet radius is a LENGTH, not an offset: at `0` the surface sits on the ray origin and the
+		// march has nothing to intersect. The parser already refuses a non-planetary radius; the only floor
+		// applied here is the one that keeps the two radii in a sane ORDER (below), so a producer other than
+		// the manifest parser cannot make the shell negative.
+		AssignScalar(Params.PlanetRadiusKm, (std::max)(Environment.AtmospherePlanetRadiusKm, 1.0e-3f));
+		const float PlanetRadius = (std::max)(Params.PlanetRadiusKm, 1.0e-3f);
+		AssignScalar(Params.AtmosphereRadiusKm,
+			(std::max)(Environment.AtmosphereRadiusKm, PlanetRadius + 1.0e-3f));
+	}
+
 	if (bChanged)
 	{
 		Atmosphere->SetParams(Params);
@@ -2248,11 +2305,24 @@ bool FRenderKitModule::SyncAtmosphereEnvironment()
 		// the wrong illuminance" produce the SAME image and are indistinguishable without this line.
 		// It is printed once per CHANGE, not per frame, and it is what makes a D3-style report answerable
 		// from the run log alone instead of from a re-instrumented build.
+		//
+		// R6B appends the ATMOSPHERE the bake runs with: when a level authored its own physics, the four
+		// numbers that define its air (the two scale heights, the two coefficients) plus the geometry it
+		// marches are what a reviewer needs in order to tell "the author asked for this" from "the engine
+		// default leaked in".
 		MAHO_LOG_INFO("RenderKit",
 			"atmosphere synced: sunIlluminance=({}, {}, {}) towards=({:.4f}, {:.4f}, {:.4f}) "
-			"groundAlbedo=({}, {}, {})",
+			"groundAlbedo=({}, {}, {}) [{}]; air rayleigh=({}, {}, {})/km H={} km mie={} ext={} g={} "
+			"H={} km ozone=({}, {}, {})/km; planet={} km top={} km cameraAlt={} km [{}]",
 			Params.SunIlluminance.X, Params.SunIlluminance.Y, Params.SunIlluminance.Z, ToSun.X, ToSun.Y,
-			ToSun.Z, Params.GroundAlbedo.X, Params.GroundAlbedo.Y, Params.GroundAlbedo.Z);
+			ToSun.Z, Params.GroundAlbedo.X, Params.GroundAlbedo.Y, Params.GroundAlbedo.Z,
+			Environment.bAtmosphereGroundAlbedoAuthored ? "authored groundAlbedo" : "skyLight bounce",
+			Params.RayleighScattering.X, Params.RayleighScattering.Y, Params.RayleighScattering.Z,
+			Params.RayleighScaleHeightKm, Params.MieScattering, Params.MieExtinction,
+			Params.MieAnisotropyG, Params.MieScaleHeightKm, Params.OzoneAbsorption.X,
+			Params.OzoneAbsorption.Y, Params.OzoneAbsorption.Z, Params.PlanetRadiusKm,
+			Params.AtmosphereRadiusKm, Params.CameraAltitudeKm,
+			Environment.bSkyAtmosphereAuthored ? "authored skyAtmosphere" : "engine Earth default");
 	}
 
 	// ── The analytic height fog: the scene's own density / falloff / start distance ────────────────

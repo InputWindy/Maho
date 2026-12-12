@@ -393,6 +393,29 @@ public:
 		(void)Services.UI->UpdateViewTree(Services.HudViewId, std::move(Nodes));
 	}
 
+	/// @brief Shows / HIDES the HUD VIEW -- the only switch that removes it from the composited frame.
+	///
+	/// WHY AN EMPTY TREE IS NOT ENOUGH (the grey block). `UIFeature` translates a view by opening an ImGui
+	/// window at the view's own rect (`DefaultPosX/Y` = 8,8 and `DefaultWidth/Height` = 300,132 -- the
+	/// 300x132 box at the origin that the benchmark PNGs showed as the grey patch in their top-left corner)
+	/// and paints `SetNextWindowBgAlpha(0.55)` behind it. That background belongs to the WINDOW, not to its
+	/// contents, so `PublishEmptyHud()` -- which only clears the node list -- leaves a translucent grey box
+	/// of exactly the view's size on top of the render. `IUIService::SetViewVisible(false)` is the mechanism
+	/// that actually removes it: `SnapshotViewsForScope` filters invisible views out, so the compositor never
+	/// opens the window at all.
+	///
+	/// The producer owns visibility (the renderer deliberately never hides a window locally -- see
+	/// `TranslateView`), which is why this lives here and not in the UI feature.
+	/// @return `true` when the view was found and its visibility set as asked.
+	bool SetHudVisible(bool bVisible)
+	{
+		if (!bLoaded || Services.UI == nullptr)
+		{
+			return false;
+		}
+		return Services.UI->SetViewVisible(Services.HudViewId, bVisible);
+	}
+
 	/// @brief Aims the primary camera by hand (the free / inspection mode after a load).
 	void ApplyCameraPose(const Maho::FVec3& Position, const Maho::FVec3& Target, float FovY, float NearZ,
 		float FarZ)
@@ -501,6 +524,19 @@ public:
 		CaptureReportEntries.clear();
 		std::uint32_t Captured = 0;
 
+		// ── R6B: HIDE the HUD view for every scene-only pose ─────────────────────────────────────────
+		//
+		// One call, before the pose loop, because it is a VIEW property and not a per-frame one: emptying the
+		// tree is not enough (the overlay window paints its own 300x132 background -- see `SetHudVisible`),
+		// so hiding the view is what makes a benchmark PNG contain the render and nothing else. The tree is
+		// emptied too, so a re-show cannot resurrect stale text.
+		//
+		// This is the ONLY place that decides it: a `--headless --capture-benchmarks` run never even
+		// registers the view visible (`Main.cpp`'s `bCleanCapture`), and a `--play-world` run reaches the
+		// `play_third_person_hud.png` shot through the matching `SetHudVisible(true)` below.
+		(void)SetHudVisible(false);
+		PublishEmptyHud();
+
 		for (const FWorldBenchmarkCameraDesc& Camera : Manifest.BenchmarkCameras)
 		{
 			ApplyCameraPose(Camera.Position, Camera.Target, Camera.FovYRadians, Camera.NearZ, Camera.FarZ);
@@ -513,7 +549,6 @@ public:
 			// the ones the frame is actually about -- were not in the table at all. Re-ranking around the
 			// camera's own position is what makes each shot light itself.
 			RefreshLights(Camera.Position);
-			PublishEmptyHud();
 			const std::string           FileName = SanitizeFileStem(Camera.CameraId) + ".png";
 			const std::filesystem::path OutputPath = Config.CaptureDir / PathFromText(FileName);
 			if (CaptureOnePose(OutputPath, Camera, FileName, false))
@@ -525,6 +560,14 @@ public:
 		if (Config.bPlayMode)
 		{
 			// The gameplay proof shot: the third-person view the player actually sees, HUD included.
+			//
+			// The view is re-shown HERE and only here: `CaptureOnePose(..., bKeepHud = true)` re-publishes
+			// the live tree on every warm-up frame, so the shot carries the real instrument -- which is the
+			// property this image exists to prove, and the reason the hide above is scoped to the scene poses
+			// rather than to the whole pass.
+			const bool bHudShown = SetHudVisible(true);
+			Checks.push_back(FWorldCheck{ bHudShown,
+				"the HUD view was re-shown for play_third_person_hud.png (IUIService::SetViewVisible)" });
 			UpdateCameraPose();
 			// The play view has its OWN focus (the character), so the table has to follow it back.
 			RefreshLights(LastCameraPosition);
@@ -1333,7 +1376,17 @@ private:
 		Json += "  \"worldName\": \"" + EscapeJson(Manifest.WorldName) + "\",\n";
 		Json += "  \"manifestPath\": \"" + EscapeJson(Manifest.ManifestPath) + "\",\n";
 		Json += "  \"hdrPipelineEnabled\": " + std::string(Stats.bHdrEnabled ? "true" : "false") + ",\n";
-		Json += "  \"resolution\": [1280, 720],\n";
+		// The headline resolution is THIS run's render extent, read from the same source the PNG gate uses --
+		// not a written-in `1280x720`. Every per-image `width`/`height` below has always been the decoded PNG's
+		// own extent, so a literal here made the report contradict its own `images[]` entries on any run at
+		// another size (a `--width=1368 --height=632` capture reported `1280x720` and 1368x632 in one file).
+		// That is the "one run's resolution baked into an artefact" defect the gate's own comment warns about,
+		// so the field is derived like everything else here.
+		const Maho::FRHIExtent2D RenderExtent = (Services.Kit != nullptr)
+			? Services.Kit->GetRenderExtent()
+			: Maho::FRHIExtent2D{};
+		Json += "  \"resolution\": [" + std::to_string(RenderExtent.Width) + ", "
+			+ std::to_string(RenderExtent.Height) + "],\n";
 		Json += "  \"scene\": {\n";
 		Json += "    \"meshes\": " + std::to_string(Stats.MeshAssetCount) + ",\n";
 		Json += "    \"textures\": " + std::to_string(Stats.TextureCount) + ",\n";

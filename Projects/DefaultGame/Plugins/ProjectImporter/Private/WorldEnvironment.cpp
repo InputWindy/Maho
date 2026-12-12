@@ -117,6 +117,30 @@ namespace
 	return Result;
 }
 
+/// @brief The manifest's OWN spelling of an `intensityUnit`, for the audit lines (R6B).
+///
+/// The names are the enum's, so the log and the field can never disagree: `worldFx` / `lights[]` report what
+/// the bundle wrote and the conversion that consumed it next to each other. `Lux` is the DIRECTIONAL light's
+/// unit (illuminance on a plane perpendicular to the light) and is named here so a level that authors it is
+/// visible in the run log instead of being indistinguishable from the lumens default.
+[[nodiscard]] const char* IntensityUnitName(Maho::FProjectLightDesc::EIntensityUnit Unit) noexcept
+{
+	switch (Unit)
+	{
+	case Maho::FProjectLightDesc::EIntensityUnit::Candelas:
+		return "Candelas";
+	case Maho::FProjectLightDesc::EIntensityUnit::Unitless:
+		return "Unitless";
+	case Maho::FProjectLightDesc::EIntensityUnit::Ev:
+		return "Ev";
+	case Maho::FProjectLightDesc::EIntensityUnit::Lux:
+		return "Lux";
+	case Maho::FProjectLightDesc::EIntensityUnit::Lumens:
+	default:
+		return "Lumens";
+	}
+}
+
 } // namespace
 
 void FProjectImporterModule::BuildEnvironment()
@@ -130,6 +154,17 @@ void FProjectImporterModule::BuildEnvironment()
 		return;
 	}
 	Maho::FRenderSceneEnvironment Environment = Services.Mirror->GetEnvironment();
+
+	// ── R6B: the RESOLVED authoring unit of the sun ────────────────────────────────────────────────
+	//
+	// Declared here (outside the `if (Sun != nullptr)` branch) so the fidelity report below can state the
+	// resolved unit for BOTH the "a directional light was found" and the "no sun at all" paths. The
+	// resolved value is `Lux` by definition of the component (see the assignment inside the branch); the
+	// boolean records whether the manifest actually wrote `intensityUnit`, which is the difference between
+	// "the level says lux" and "nobody said anything and a directional light means lux anyway".
+	[[maybe_unused]] Maho::FProjectLightDesc::EIntensityUnit SunIntensityUnitType =
+		Maho::FProjectLightDesc::EIntensityUnit::Lux;
+	[[maybe_unused]] bool bSunIntensityUnitAuthored = false;
 
 	// ── The sun: the brightest directional light. The manifest's `direction` is the direction the
 	//    light TRAVELS, so the vector towards the sun is its negation. A silhouette that would put
@@ -184,6 +219,22 @@ void FProjectImporterModule::BuildEnvironment()
 		// chain -- `PostProcess`'s 64-bin auto exposure or the authored `ExposureBias` -- is what maps an
 		// authored photometric value to a display image, exactly like the UE it came from.
 		Environment.SunIntensity = Maho::AtmosphereLuxToLinearSunRadiance(Sun->Intensity);
+		// ── R6B: the sun's AUTHORING UNIT, resolved explicitly instead of assumed ─────────────────────
+		//
+		// A DIRECTIONAL light's `intensity` is ILLUMINANCE in lux -- that is what UE means by the value on
+		// that component, and it is why the conversion above is `AtmosphereLuxToLinearSunRadiance` and not
+		// the punctual `LumensToRadiance`. Two consequences, both now stated instead of implied:
+		//   * `intensityUnit: "Lux"` in a native package is the EXPLICIT spelling of the same fact, and its
+		//     absence means the same thing for a directional light, so the resolved unit of the sun is
+		//     `Lux` either way -- the parse exists so the manifest is no longer silently rewritten;
+		//   * the punctual default (`Lumens`, what `FProjectLightDesc::IntensityUnit` holds) is NEVER
+		//     applied to the sun. A level whose exporter left `intensityUnit: "Lumens"` on its directional
+		//     light (600 of this factory's 601 lights carry that default) must not lose a `4*pi`.
+		//
+		// The resolved unit and the authored spelling both go into the fidelity line below, so "the sun was
+		// read as lux" is an assertion a reviewer can make from the run log alone.
+		SunIntensityUnitType = Maho::FProjectLightDesc::EIntensityUnit::Lux;
+		bSunIntensityUnitAuthored = Sun->bIntensityUnitAuthored;
 		// ── The sun's share of the VOLUMETRIC medium (`volumetric_scattering_intensity`) ─────────────
 		//
 		// A pure passthrough with UE's own default (`1.0`) as the fallback, because this is not a
@@ -316,6 +367,63 @@ void FProjectImporterModule::BuildEnvironment()
 	Environment.FilmShoulder       = Manifest.WorldFx.FilmShoulder;
 	Environment.FilmBlackClip      = Manifest.WorldFx.FilmBlackClip;
 	Environment.FilmWhiteClip      = Manifest.WorldFx.FilmWhiteClip;
+
+	// ── R6B: the AUTHORED PHYSICAL ATMOSPHERE (`worldFx.skyAtmosphere`) ──────────────────────────────
+	//
+	// A pure passthrough, because BOTH sides are already the engine's units (`Atmosphere/IAtmosphere.h`):
+	// the manifest carries `km` / `km^-1` / albedo / `g` and `FAtmosphereParams` is defined in exactly those,
+	// so there is nothing to convert -- and inventing a conversion here would be the same class of defect the
+	// unit-calibration block above removed. The switch is what keeps a bundle that never authored the block
+	// byte-identical: when it is false NOT ONE of these fields is written, so the render side keeps driving
+	// the sun and the ground bounce and every other atmospheric constant stays the engine's default.
+	//
+	// The domain (a non-negative coefficient, a positive scale height, `|g| < 1`, `top > surface`) was
+	// validated ONCE by `ManifestParser.cpp`, which is the boundary that turns author text into a value; this
+	// function therefore does not repeat those checks -- it only refuses to publish a non-finite number,
+	// because a NaN here would reach the LUT bake and every pixel of the frame.
+	if (Manifest.WorldFx.bSkyAtmosphereAuthored)
+	{
+		const Maho::FProjectWorldFx& Fx = Manifest.WorldFx;
+		const bool bScalarsFinite =
+			Maho::AtmosphereUnitIsFinite(Fx.AtmosphereRayleighScaleHeightKm)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereMieScattering)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereMieExtinction)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereMieAnisotropyG)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereMieScaleHeightKm)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereCameraAltitudeKm)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmospherePlanetRadiusKm)
+			&& Maho::AtmosphereUnitIsFinite(Fx.AtmosphereRadiusKm);
+		const auto VectorFinite = [](const Maho::FVec3& Value) noexcept
+		{
+			return Maho::AtmosphereUnitIsFinite(Value.X) && Maho::AtmosphereUnitIsFinite(Value.Y)
+				&& Maho::AtmosphereUnitIsFinite(Value.Z);
+		};
+		if (bScalarsFinite && VectorFinite(Fx.AtmosphereRayleighScattering)
+			&& VectorFinite(Fx.AtmosphereOzoneAbsorption) && VectorFinite(Fx.AtmosphereGroundAlbedo))
+		{
+			Environment.bSkyAtmosphereAuthored      = true;
+			Environment.AtmosphereRayleighScattering = Fx.AtmosphereRayleighScattering;
+			Environment.AtmosphereRayleighScaleHeightKm = Fx.AtmosphereRayleighScaleHeightKm;
+			Environment.AtmosphereMieScattering     = Fx.AtmosphereMieScattering;
+			Environment.AtmosphereMieExtinction     = Fx.AtmosphereMieExtinction;
+			Environment.AtmosphereMieAnisotropyG    = Fx.AtmosphereMieAnisotropyG;
+			Environment.AtmosphereMieScaleHeightKm  = Fx.AtmosphereMieScaleHeightKm;
+			Environment.AtmosphereOzoneAbsorption   = Fx.AtmosphereOzoneAbsorption;
+			Environment.AtmosphereGroundAlbedo      = Fx.AtmosphereGroundAlbedo;
+			Environment.bAtmosphereGroundAlbedoAuthored = Fx.bAtmosphereGroundAlbedoAuthored;
+			Environment.AtmosphereCameraAltitudeKm  = Fx.AtmosphereCameraAltitudeKm;
+			Environment.AtmospherePlanetRadiusKm    = Fx.AtmospherePlanetRadiusKm;
+			Environment.AtmosphereRadiusKm          = Fx.AtmosphereRadiusKm;
+		}
+		else
+		{
+			// A corrupt block publishes NO override at all instead of a half-applied atmosphere: the sky
+			// then matches the pre-field frame, which is the one state a reviewer can still compare against.
+			MAHO_LOG_WARN("ProjectImporter",
+				"worldFx.skyAtmosphere carried a non-finite value; the engine's Earth default is kept (no "
+				"atmospheric override published)");
+		}
+	}
 
 	// ── W2B.4d: the REFLECTION PROBES ────────────────────────────────────────────────────────────────
 	//
@@ -514,7 +622,13 @@ void FProjectImporterModule::BuildEnvironment()
 			"exposure compensation {:.4f} EV -> bias "
 			"{:.4f} EV (identity); bloom {:.4f} -> {:.4f} (identity, RenderKit's 0.25 ceiling); "
 			"autoExposure={} volumetricFog={}; exposure window {:.2f}..{:.2f} EV100 ({} from "
-			"autoExposureMin/MaxBrightness); sun volumetric scattering {:.4f} (no Froxel sun haze when 0)",
+			"autoExposureMin/MaxBrightness); sun volumetric scattering {:.4f} (no Froxel sun haze when 0); "
+			// ── R6B: the DIRECTIONAL light's unit, and whether the manifest wrote it ──────────────────
+			// A sun authored `intensityUnit: "Lux"` and a sun that authored nothing resolve the same way
+			// (a directional light's value IS illuminance in lux), so the one thing the log must make
+			// impossible is the SILENT reading of a punctual unit onto the sun: `authored=... explicit=...`
+			// next to the resolved `Lux` is what closes that loop.
+			"sun intensityUnit {} (authored {}, explicit={}); sky atmosphere {} ({} override)",
 			static_cast<double>(AuthoredToSun.X), static_cast<double>(AuthoredToSun.Y),
 			static_cast<double>(AuthoredToSun.Z), static_cast<double>(Environment.SunDirection.X),
 			static_cast<double>(Environment.SunDirection.Y),
@@ -538,7 +652,12 @@ void FProjectImporterModule::BuildEnvironment()
 			static_cast<double>(Environment.AutoExposureMinEv100),
 			static_cast<double>(Environment.AutoExposureMaxEv100),
 			(Environment.AutoExposureMinEv100 == Environment.AutoExposureMaxEv100) ? "LOCKED" : "adaptive",
-			static_cast<double>(Environment.SunVolumetricScatteringIntensity));
+			static_cast<double>(Environment.SunVolumetricScatteringIntensity),
+			IntensityUnitName(SunIntensityUnitType),
+			(RawSun != nullptr) ? IntensityUnitName(RawSun->IntensityUnit) : "none",
+			bSunIntensityUnitAuthored ? 1 : 0, Environment.bSkyAtmosphereAuthored ? "authored" : "engine default",
+			(Environment.bSkyAtmosphereAuthored && Environment.bAtmosphereGroundAlbedoAuthored)
+				? "authored albedo" : "skyLight ground bounce");
 	}
 	UpdateEnvironmentLights(ImportFocusPosition());
 	// F2: the local-shadow budget, stated once per import. The manifest authoring is what decides whether a
@@ -547,18 +666,36 @@ void FProjectImporterModule::BuildEnvironment()
 	{
 		std::size_t CastingLocals = 0;
 		std::size_t LocalLights   = 0;
+		// R6B: the PUNCTUAL units, counted per spelling. A local light's `intensity` is converted by
+		// `LumensToRadiance`, whose result depends on the unit by up to a factor of `4*pi` (and by `2^EV`
+		// for `Ev`), so "which unit did the level actually author" is the question that decides whether a
+		// lamp is 5x too bright. The five slots are the five `EIntensityUnit` ordinals (0..4); `Lux` is
+		// counted too, because a punctual light authored in lux is a manifest/data defect a reviewer has to
+		// SEE -- the conversion falls back to the carried-through scale for it (see `LumensToRadiance`).
+		std::size_t UnitCounts[5] = { 0u, 0u, 0u, 0u, 0u };
 		for (const Maho::FProjectLightDesc& Light : Manifest.Lights)
 		{
 			if (Light.LightType == 1 || Light.LightType == 2 || Light.LightType == 3)
 			{
 				++LocalLights;
 				CastingLocals += Light.bCastShadow ? 1u : 0u;
+				const std::size_t UnitIndex = static_cast<std::size_t>(Light.IntensityUnit);
+				if (UnitIndex < 5u)
+				{
+					++UnitCounts[UnitIndex];
+				}
 			}
 		}
 		MAHO_LOG_INFO("ProjectImporter",
 			"local lights: {} of {} request a shadow (the VSM consumer publishes the nearest casting "
-			"ones within its own budget)",
-			CastingLocals, LocalLights);
+			"ones within its own budget); intensityUnits lux {} / lumens {} / candelas {} / unitless {} / "
+			"ev {} (LumensToRadiance is unit-aware, so this census is the conversion's audit trail)",
+			CastingLocals, LocalLights, UnitCounts[static_cast<std::size_t>(
+				Maho::FProjectLightDesc::EIntensityUnit::Lux)],
+			UnitCounts[static_cast<std::size_t>(Maho::FProjectLightDesc::EIntensityUnit::Lumens)],
+			UnitCounts[static_cast<std::size_t>(Maho::FProjectLightDesc::EIntensityUnit::Candelas)],
+			UnitCounts[static_cast<std::size_t>(Maho::FProjectLightDesc::EIntensityUnit::Unitless)],
+			UnitCounts[static_cast<std::size_t>(Maho::FProjectLightDesc::EIntensityUnit::Ev)]);
 	}
 	Checks.push_back(Maho::FProjectCheck{ true,
 		"FRenderSceneEnvironment published (sun " + FormatVector(Environment.SunDirection)
@@ -724,6 +861,17 @@ void FProjectImporterModule::UpdateEnvironmentLights(const Maho::FVec3& Focus)
 	case Maho::FProjectLightDesc::EIntensityUnit::Unitless:
 		EngineUnit = Maho::EAtmosphereLightUnitType::Unitless;
 		break;
+	// R6B: `Lux` is the DIRECTIONAL light's unit, and this function converts a PUNCTUAL light. The sun does
+	// not come through here at all -- `BuildEnvironment` sends it to `AtmosphereLuxToLinearSunRadiance`,
+	// which is the correct illuminance -> radiance identity for a directional source. For a punctual light
+	// an illuminance has no meaning without a distance to measure it at, and inventing one (`* 4*pi`,
+	// `* 1 m^2`, ...) would be a fabricated calibration of exactly the kind this file spends its comments
+	// removing. The value is therefore carried through UNCHANGED, which is the engine's own legacy artist
+	// scale (`EAtmosphereLightUnitType::Unitless`, "it IS the radiance"), and the unit census in
+	// `BuildEnvironment` reports how many lights took that path so a mis-authored manifest is visible.
+	case Maho::FProjectLightDesc::EIntensityUnit::Lux:
+		EngineUnit = Maho::EAtmosphereLightUnitType::Unitless;
+		break;
 	case Maho::FProjectLightDesc::EIntensityUnit::Lumens:
 	default:
 		EngineUnit = Maho::EAtmosphereLightUnitType::Lumens;
@@ -747,6 +895,15 @@ static_assert(static_cast<int>(Maho::FProjectLightDesc::EIntensityUnit::Unitless
 static_assert(static_cast<int>(Maho::FProjectLightDesc::EIntensityUnit::Ev)
 		== static_cast<int>(Maho::EAtmosphereLightUnitType::Ev),
 	"the manifest's Ev ordinal must be the engine's Ev ordinal");
+
+// R6B: `Lux` (ordinal 4) has NO engine counterpart on purpose -- `EAtmosphereLightUnitType` models the
+// four PUNCTUAL units, and an illuminance is a property of a directional source (see the switch above).
+// The assertion states that relationship instead of leaving it to a comment: `Lux` must sort AFTER the
+// four mirrored ordinals, so a future unit added to the engine's enum lands in slot 4 and this line is
+// what fails, rather than a silently renumbered `Lux` re-scaling every imported lamp.
+static_assert(static_cast<int>(Maho::FProjectLightDesc::EIntensityUnit::Lux)
+		> static_cast<int>(Maho::FProjectLightDesc::EIntensityUnit::Ev),
+	"Lux is appended after the four punctual units the engine enum mirrors");
 
 } // namespace ProjectImportDetail
 } // namespace Maho

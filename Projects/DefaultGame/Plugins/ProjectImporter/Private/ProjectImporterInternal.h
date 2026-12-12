@@ -83,6 +83,9 @@ public:
 	void SetSupplementLights(std::span<const Maho::FProjectSupplementLight> Lights) override;
 	[[nodiscard]] bool IsWorldImported() const noexcept override;
 	void RefreshCellStatistics(const Maho::FVec3& Focus) override;
+	/// @brief R6B: the manifest-only door -- the public face of the private `ParseWorldManifest` below.
+	[[nodiscard]] bool LoadWorldManifest(const std::filesystem::path& ProjectDir,
+		Maho::FProjectManifest& OutManifest, std::string* OutError) override;
 
 private:
 	// ── the services THIS plugin resolves, all of them OPTIONAL by construction ─────────────────
@@ -104,7 +107,11 @@ private:
 
 	// ── ManifestParser.cpp ──────────────────────────────────────────────────────────────────────
 	/// @brief Parses `world_scene_manifest.json` from `ProjectDir` (recursively searched).
-	[[nodiscard]] static bool LoadWorldManifest(const std::filesystem::path& ProjectDir,
+	///
+	/// The PRIVATE half of the pair: `ImportWorld` and the public `LoadWorldManifest` above both call it, so
+	/// there is one parser and two doors to it. (It cannot share the public method's name -- a `static` and a
+	/// non-`static` member may not have the same parameter list.)
+	[[nodiscard]] static bool ParseWorldManifest(const std::filesystem::path& ProjectDir,
 		Maho::FProjectManifest& Out, std::string* OutError);
 
 	// ── WorldStreaming.cpp ──────────────────────────────────────────────────────────────────────

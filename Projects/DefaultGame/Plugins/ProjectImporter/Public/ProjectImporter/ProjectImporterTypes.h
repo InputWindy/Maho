@@ -464,12 +464,19 @@ struct FProjectLightDesc
 	// factory carry `intensityUnit: "Lumens"` from the exporter's class default, which happens to be right
 	// for THIS level, but a re-export that reads the real unit would have been off by 4pi. Carrying the unit
 	// is what makes `LumensToRadiance` a conversion instead of an assumption.
+	//
+	// `Lux` is APPENDED (ordinal 4) and is the one unit that belongs to a DIRECTIONAL light: UE measures a
+	// directional light's `Intensity` as ILLUMINANCE in lux whatever `IntensityUnits` says, and a native
+	// scene package states it explicitly. The four punctual units keep their ordinals because
+	// `WorldEnvironment.cpp` pins them ordinal-for-ordinal against `Maho::EAtmosphereLightUnitType` with
+	// `static_assert`s, and renumbering would re-scale every already-imported lamp.
 	enum class EIntensityUnit : std::uint8_t
 	{
 		Lumens   = 0, ///< luminous flux (the pre-F4 default)
 		Candelas = 1, ///< luminous intensity; a full-sphere point light is `cd * 4pi` lumens
 		Unitless = 2, ///< UE's legacy scale, carried through unchanged
 		Ev       = 3, ///< exposure value; radiance = `2^EV`
+		Lux      = 4, ///< ILLUMINANCE on a plane perpendicular to the light: the DIRECTIONAL light's unit
 	};
 
 	/// @brief The unit `Intensity` is authored in.
@@ -481,6 +488,16 @@ struct FProjectLightDesc
 	/// The factory authors `0.0` on its directional light: a 15-lux deep-orange sun then scatters NOTHING
 	/// into the volume, which is the difference between "a dark plant with lamps" and "an orange haze".
 	float VolumetricScatteringIntensity = 1.0f;
+
+	/// @brief `true` when the manifest really wrote `intensityUnit` for THIS light (APPENDED).
+	///
+	/// The flag exists so a consumer can tell an AUTHORED unit from the parser's default, which is the
+	/// difference between "the level says lumens" and "nobody said anything, so lumens (the pre-F4
+	/// behaviour)". `WorldEnvironment.cpp` needs exactly that distinction for a DIRECTIONAL light: UE
+	/// measures a directional light's intensity as ILLUMINANCE in lux by definition, so the resolved unit
+	/// of a sun that authored nothing is `Lux` even though `IntensityUnit` still holds the punctual
+	/// default. `false` is the pre-field behaviour of every bundle that never wrote the key.
+	bool bIntensityUnitAuthored = false;
 };
 
 /// @brief One `playerStarts[]` entry.
@@ -504,7 +521,8 @@ struct FProjectBenchmarkCameraDesc
 	std::string UeReferenceShot;
 };
 
-/// @brief The `worldFx` block (`skyLight` / `heightFog` / `postProcess`), the environment's source.
+/// @brief The `worldFx` block (`skyLight` / `skyAtmosphere` / `heightFog` / `postProcess`), the
+///        environment's source.
 struct FProjectWorldFx
 {
 	Maho::FVec3 SkyLightColor{ 0.55f, 0.72f, 0.95f };
@@ -559,6 +577,68 @@ struct FProjectWorldFx
 	float       FilmShoulder            = 0.26f;
 	float       FilmBlackClip           = 0.0f;
 	float       FilmWhiteClip           = 0.04f;
+
+	// ── R6B: `worldFx.skyAtmosphere` -- the PHYSICAL sky the level authored (APPENDED) ───────────────
+	//
+	// THE GAP THIS CLOSES. `FAtmosphereParams` (`Atmosphere/IAtmosphere.h`) is a full physical model of a
+	// planet's atmosphere -- Rayleigh + Mie + ozone, each with its own coefficient, scale height and
+	// scattering lobe -- and the importer could drive exactly TWO of its inputs (the sun and the ground
+	// albedo). Every other number stayed the Earth default, so a project that authored a thin alien
+	// atmosphere, a polluted one or a different planet radius rendered with Earth's sky and there was no
+	// field anywhere in the pipeline that could say otherwise.
+	//
+	// WHY A SWITCH (`bSkyAtmosphereAuthored`). The eleven numbers below default to the SAME values
+	// `FAtmosphereParams` defaults to, so an unauthored block would be numerically harmless. The switch is
+	// still needed, because two of them are NOT purely additive: `GroundAlbedo` otherwise comes from
+	// `worldFx.skyLight.lowerHemisphereColor` (see `bAtmosphereGroundAlbedoAuthored`), and a consumer must
+	// be able to tell "the manifest asked for these physics" from "nobody said anything" without diffing
+	// floats. `false` is therefore the exact pre-field behaviour: the renderer keeps driving the same two
+	// inputs it always drove and every other field of `FAtmosphereParams` stays the engine's default.
+	//
+	// UNITS are the engine header's units, verbatim: km for lengths and altitudes, `km^-1` for the volume
+	// coefficients, an albedo / unit-interval scalar for the ground, and `0.8`-ish for the Henyey-Greenstein
+	// `g`. There is no conversion here -- `ManifestParser.cpp` validates the domain and the renderer copies
+	// the values into `FAtmosphereParams`, which is the one authority for what they mean.
+
+	/// @brief `true` when the manifest carried a `worldFx.skyAtmosphere` object.
+	bool        bSkyAtmosphereAuthored = false;
+
+	/// @brief Rayleigh volume scattering per channel (`km^-1`) at sea level (`1/lambda^4`, so B >> R).
+	Maho::FVec3 AtmosphereRayleighScattering{ 5.802e-3f, 13.558e-3f, 33.1e-3f };
+
+	/// @brief Rayleigh density e-folding altitude (`km`).
+	float       AtmosphereRayleighScaleHeightKm = 8.0f;
+
+	/// @brief Mie (aerosol) volume scattering coefficient (`km^-1`, grey).
+	float       AtmosphereMieScattering = 3.996e-3f;
+
+	/// @brief Mie volume extinction coefficient (`km^-1`, grey; `>= MieScattering` -- the rest is absorption).
+	float       AtmosphereMieExtinction = 4.40e-3f;
+
+	/// @brief Henyey-Greenstein anisotropy of the aerosol lobe (`0` isotropic, `0.8` a strong forward glow).
+	float       AtmosphereMieAnisotropyG = 0.8f;
+
+	/// @brief Mie density e-folding altitude (`km`).
+	float       AtmosphereMieScaleHeightKm = 1.2f;
+
+	/// @brief OZONE absorption per channel (`km^-1`) at the layer's peak (the Chappuis band: teal zenith).
+	Maho::FVec3 AtmosphereOzoneAbsorption{ 0.650e-3f, 1.881e-3f, 0.085e-3f };
+
+	/// @brief Diffuse albedo of the ground the multiple-scattering estimate bounces off (per channel, 0..1).
+	Maho::FVec3 AtmosphereGroundAlbedo{ 0.18f, 0.22f, 0.28f };
+
+	/// @brief `true` when `groundAlbedo` was really authored (otherwise `skyLight.lowerHemisphereColor` owns
+	///        the ground bounce, exactly as it did before this block existed).
+	bool        bAtmosphereGroundAlbedoAuthored = false;
+
+	/// @brief Camera altitude above the ground (`km`). The sky-view / transmittance LUTs bake for it.
+	float       AtmosphereCameraAltitudeKm = 0.2f;
+
+	/// @brief Planet radius (`km`) -- the surface the ray marches hit.
+	float       AtmospherePlanetRadiusKm = 6360.0f;
+
+	/// @brief Top-of-atmosphere radius (`km`); must exceed `AtmospherePlanetRadiusKm`.
+	float       AtmosphereRadiusKm = 6460.0f;
 };
 
 /// @brief One `decals[]` entry (a UE `DecalComponent`), reduced to the box + the surface it wears.

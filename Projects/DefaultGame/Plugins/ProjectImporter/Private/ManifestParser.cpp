@@ -20,6 +20,12 @@
 
 #include <ProjectImporter/InstanceIdentity.h>
 
+// `AtmosphereUnitIsFinite` -- the ENGINE's own "is this a real number a shader can consume" predicate
+// (`Atmosphere/IAtmosphere.h:376`). The `worldFx.skyAtmosphere` block is validated with it instead of a
+// local `std::isfinite`, because a second finiteness convention is exactly how one layer ends up accepting
+// a value another layer rejects.
+#include <Atmosphere/IAtmosphere.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -166,6 +172,61 @@ using Maho::ProjectImport::ToUtf8Text;
 	return Maho::FVec4{ Rgb.X, Rgb.Y, Rgb.Z, W };
 }
 
+// ── R6B: the two bounded readers `worldFx.skyAtmosphere` is parsed with ──────────────────────────
+//
+// A physical atmosphere's constants are not free parameters: an albedo outside `0..1` reflects more
+// energy than arrives, a negative coefficient describes a medium that emits, a Henyey-Greenstein `g` of
+// exactly `+/-1` divides the phase function by zero, and a NaN propagates into the LUT bake and then into
+// every pixel of the frame. So every author value is checked against the domain the ENGINE's own
+// `FAtmosphereParams` / kernels are defined on (`Atmosphere/IAtmosphere.h`) and clamped once, here, at
+// the boundary -- not defended against again downstream.
+//
+// A value that is absent OR not finite leaves the caller's default member untouched: the default is
+// `FAtmosphereParams`' own Earth value, so one corrupt channel reproduces the historical sky instead of
+// taking the other two physical channels down with it.
+constexpr float KAtmosphereCoefficientMax = 1.0e0f; ///< `km^-1`: above this the air is a solid.
+constexpr float KAtmosphereScaleHeightMin = 1.0e-2f; ///< `km`: a scale height of 0 is a degenerate profile.
+constexpr float KAtmosphereScaleHeightMax = 1.0e2f; ///< `km`: ten atmospheres of e-folding.
+constexpr float KAtmosphereAltitudeMax    = 1.0e3f; ///< `km`: far above any modelled planet's surface.
+constexpr float KAtmosphereRadiusMin      = 1.0e2f; ///< `km`: a body smaller than this is not a planet.
+constexpr float KAtmosphereRadiusMax      = 1.0e6f; ///< `km`: an order of magnitude above Jupiter.
+constexpr float KAtmosphereAnisotropyMax  = 9.99e-1f; ///< `g`: `+/-1` is a delta lobe (division by zero).
+
+/// @brief Reads `Key` as a bounded scalar; `false` (field untouched) when absent or non-finite.
+[[nodiscard]] bool ReadBoundedScalar(const MahoProjectImportJson::FJsonValue& Node, const char* Key,
+	float& Field, float Low, float High) noexcept
+{
+	float Value = 0.0f;
+	if (!Node.GetFloat(Key, Value) || !Maho::AtmosphereUnitIsFinite(Value))
+	{
+		return false;
+	}
+	Field = ClampFloat(Value, Low, High);
+	return true;
+}
+
+/// @brief Reads `Key` as a per-channel bounded `[r,g,b]`; `false` (field untouched) when absent.
+///
+/// Per CHANNEL on purpose: a corrupt blue channel keeps blue at its default while the authored red and
+/// green still reach the sky, which is the same rule `atmosphere`'s illuminance scaling follows.
+[[nodiscard]] bool ReadBoundedVector(const MahoProjectImportJson::FJsonValue& Node, const char* Key,
+	Maho::FVec3& Field, float Low, float High) noexcept
+{
+	const MahoProjectImportJson::FJsonValue* Value = Node.Find(Key);
+	if (Value == nullptr)
+	{
+		return false;
+	}
+	const Maho::FVec3 Fallback = Field;
+	const Maho::FVec3 Raw      = ReadVectorArray(Value, Fallback);
+	const auto        Bounce   = [Low, High](float Channel, float Default) noexcept
+	{
+		return Maho::AtmosphereUnitIsFinite(Channel) ? ClampFloat(Channel, Low, High) : Default;
+	};
+	Field = Maho::FVec3{ Bounce(Raw.X, Fallback.X), Bounce(Raw.Y, Fallback.Y), Bounce(Raw.Z, Fallback.Z) };
+	return true;
+}
+
 /// @brief Reads a `[...]` array of strings (`false` when the node is not an array).
 [[nodiscard]] bool ReadStringArray(const MahoProjectImportJson::FJsonValue* Node,
 	std::vector<std::string>& Out)
@@ -225,15 +286,17 @@ using Maho::ProjectImport::ToUtf8Text;
 	return Lower;
 }
 
-/// @brief Maps the manifest's `intensityUnit` onto the importer's unit enum (F4).
+/// @brief Maps the manifest's `intensityUnit` onto the importer's unit enum (F4 + R6B's `Lux`).
 ///
-/// The four names are the converter's / UE's `ELightUnits` spelling. Matching is CASE-INSENSITIVE and
-/// suffix-based because UE's Python API stringifies an enum as `ELightUnits.LUMENS` (and some project
-/// subclasses as `LightUnits::Lumens`), so a strict equality test would silently fall back to lumens for
-/// every light -- which is the very assumption F4 removes.
+/// The five names are the converter's / UE's `ELightUnits` spelling plus `Lux` (the DIRECTIONAL light's
+/// unit). Matching is CASE-INSENSITIVE and suffix-based because UE's Python API stringifies an enum as
+/// `ELightUnits.LUMENS` (and some project subclasses as `LightUnits::Lumens`), so a strict equality test
+/// would silently fall back to lumens for every light -- which is the very assumption F4 removes.
 ///
 /// An unknown / absent name returns `Lumens`, the pre-F4 behaviour: a bundle that predates the field must
-/// keep converting exactly as it did.
+/// keep converting exactly as it did. A DIRECTIONAL light's resolved unit is `Lux` regardless (see
+/// `WorldEnvironment.cpp`), because that is what UE's illuminance-in-lux semantics say it is; what this
+/// function buys for the sun is a faithful AUDIT of what the manifest actually wrote.
 [[nodiscard]] Maho::FProjectLightDesc::EIntensityUnit ParseIntensityUnit(std::string_view Name) noexcept
 {
 	using EUnit = Maho::FProjectLightDesc::EIntensityUnit;
@@ -243,6 +306,11 @@ using Maho::ProjectImport::ToUtf8Text;
 		return Lower.size() >= Needle.size()
 			&& Lower.compare(Lower.size() - Needle.size(), Needle.size(), Needle) == 0;
 	};
+	// `lux` is tested BEFORE the rest only for readability: no other spelling ends with it.
+	if (EndsWith("luxes") || EndsWith("lux"))
+	{
+		return EUnit::Lux;
+	}
 	if (EndsWith("candelas") || EndsWith("candela"))
 	{
 		return EUnit::Candelas;
@@ -596,7 +664,7 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 		(void)ReadStringArray(Node.Find("materialIds"), Instance.MaterialIds);
 		// ── The collision surface: INHERIT the mesh record, then let this node override it ──────────
 		//
-		// `meshes[]` is parsed before the instance arrays (see `LoadWorldManifest`), so the join below is
+		// `meshes[]` is parsed before the instance arrays (see `ParseWorldManifest`), so the join below is
 		// always complete. An instance that carries neither key inherits the mesh verbatim, which is the
 		// common case; a placed actor whose own collision profile says `NoCollision` wins over its mesh.
 		if (const auto Mesh = MeshCollisionByMeshId.find(Instance.MeshId);
@@ -670,7 +738,7 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 } // namespace
 
 /// @brief Parses `world_scene_manifest.json` from `ProjectDir` (recursively searched).
-[[nodiscard]] bool FProjectImporterModule::LoadWorldManifest(const std::filesystem::path& ProjectDir,
+[[nodiscard]] bool FProjectImporterModule::ParseWorldManifest(const std::filesystem::path& ProjectDir,
 	Maho::FProjectManifest& Out, std::string* OutError)
 {
 	Out = Maho::FProjectManifest{};
@@ -1026,11 +1094,14 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			bool bCastShadow = false;
 			(void)Node.GetBool("castShadow", bCastShadow);
 			Light.bCastShadow = bCastShadow;
-			// F4: the authoring UNIT. Absent (or an unknown name) keeps the pre-F4 lumens assumption.
+			// F4: the authoring UNIT. Absent (or an unknown name) keeps the pre-F4 lumens assumption; the
+			// `bIntensityUnitAuthored` flag records whether the manifest really wrote the key, because
+			// "authored lumens" and "nobody said anything" resolve differently for a DIRECTIONAL light.
 			std::string IntensityUnit;
 			if (Node.GetStringAny({ "intensityUnit", "intensityUnits" }, IntensityUnit))
 			{
-				Light.IntensityUnit = ParseIntensityUnit(IntensityUnit);
+				Light.IntensityUnit        = ParseIntensityUnit(IntensityUnit);
+				Light.bIntensityUnitAuthored = true;
 			}
 			// UE `ULightComponent::VolumetricScatteringIntensity`: the light's OWN share of the Froxel
 			// medium. Absent keeps `1.0`, which is UE's own default and the pre-fix behaviour; this
@@ -1117,6 +1188,77 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 				Out.WorldFx.SkyLowerHemisphereColor = ReadVectorArray(Sky->Find("lowerHemisphereColor"),
 					Maho::FVec3{ 0.25f, 0.24f, 0.22f });
 				(void)Sky->GetFloat("intensityScale", Out.WorldFx.SkyIntensityScale);
+			}
+			// ── R6B: `worldFx.skyAtmosphere` -- the PHYSICAL atmosphere the level authored ─────────────
+			//
+			// Eleven author fields, key-for-key the native scene package's spellings, and every one of them
+			// maps onto exactly one member of `Maho::FAtmosphereParams` (`Atmosphere/IAtmosphere.h:674-716`)
+			// in that struct's OWN units: `km` for lengths / altitudes, `km^-1` for the volume coefficients,
+			// a `0..1` albedo, and the dimensionless Henyey-Greenstein `g`.
+			//
+			// WHY THE PARSER AND NOT THE RENDERER DOES THE VALIDATION. The domain rules below ARE the domain
+			// the engine's kernels are defined on (`IAtmosphere.h`'s transient/sky-view integration divides by
+			// the scale heights, `1 + g^2 - 2g cos` by the Mie lobe, and the multi-scattering estimate bounces
+			// `albedo * NdotL / PI`), so this boundary is where an authored constant becomes either a legal
+			// physical state or the engine's default. Doing it further down would mean every consumer repeats
+			// the same checks, and one of them eventually would not.
+			//
+			// ABSENT IS THE PRE-FIELD BEHAVIOUR. The object is optional; when it is missing (every bundle that
+			// predates it) `bSkyAtmosphereAuthored` stays `false` and the renderer keeps driving the sun and
+			// the ground bounce exactly as it always did.
+			if (const MahoProjectImportJson::FJsonValue* Atmosphere = FxObject->Find("skyAtmosphere");
+				Atmosphere != nullptr && Atmosphere->IsObject())
+			{
+				Out.WorldFx.bSkyAtmosphereAuthored = true;
+
+				// The two vectors whose three channels are all absorption / scattering coefficients: `0` is a
+				// legal extreme (no Rayleigh at all) and `1 /km` is already an opaque medium.
+				(void)ReadBoundedVector(*Atmosphere, "rayleighScattering",
+					Out.WorldFx.AtmosphereRayleighScattering, 0.0f, KAtmosphereCoefficientMax);
+				(void)ReadBoundedVector(*Atmosphere, "ozoneAbsorption",
+					Out.WorldFx.AtmosphereOzoneAbsorption, 0.0f, KAtmosphereCoefficientMax);
+
+				(void)ReadBoundedScalar(*Atmosphere, "rayleighScaleHeightKm",
+					Out.WorldFx.AtmosphereRayleighScaleHeightKm, KAtmosphereScaleHeightMin,
+					KAtmosphereScaleHeightMax);
+				(void)ReadBoundedScalar(*Atmosphere, "mieScaleHeightKm",
+					Out.WorldFx.AtmosphereMieScaleHeightKm, KAtmosphereScaleHeightMin,
+					KAtmosphereScaleHeightMax);
+
+				// `mieExtinction` is read AFTER `mieScattering` because the one CROSS-FIELD invariant follows
+				// from it: extinction is scattering + absorption, so a manifest whose extinction is below its
+				// scattering describes a medium with a negative absorption -- it would AMPLIFY the sun instead
+				// of attenuating it. The floor is the scattering coefficient itself (a purely scattering
+				// aerosol, the physical limit), which leaves every legal author value untouched.
+				(void)ReadBoundedScalar(*Atmosphere, "mieScattering", Out.WorldFx.AtmosphereMieScattering, 0.0f,
+					KAtmosphereCoefficientMax);
+				(void)ReadBoundedScalar(*Atmosphere, "mieExtinction", Out.WorldFx.AtmosphereMieExtinction, 0.0f,
+					KAtmosphereCoefficientMax);
+				Out.WorldFx.AtmosphereMieExtinction =
+					(std::max)(Out.WorldFx.AtmosphereMieExtinction, Out.WorldFx.AtmosphereMieScattering);
+
+				(void)ReadBoundedScalar(*Atmosphere, "mieAnisotropyG", Out.WorldFx.AtmosphereMieAnisotropyG,
+					-KAtmosphereAnisotropyMax, KAtmosphereAnisotropyMax);
+
+				// The ground albedo is the ONE field with a second source (`skyLight.lowerHemisphereColor`
+				// drives the ground bounce today), so its presence is recorded rather than assumed: the
+				// renderer only lets the authored albedo win when this flag says the manifest really wrote it.
+				Out.WorldFx.bAtmosphereGroundAlbedoAuthored = ReadBoundedVector(*Atmosphere, "groundAlbedo",
+					Out.WorldFx.AtmosphereGroundAlbedo, 0.0f, 1.0f);
+
+				(void)ReadBoundedScalar(*Atmosphere, "cameraAltitudeKm",
+					Out.WorldFx.AtmosphereCameraAltitudeKm, 0.0f, KAtmosphereAltitudeMax);
+				(void)ReadBoundedScalar(*Atmosphere, "planetRadiusKm", Out.WorldFx.AtmospherePlanetRadiusKm,
+					KAtmosphereRadiusMin, KAtmosphereRadiusMax);
+				(void)ReadBoundedScalar(*Atmosphere, "atmosphereRadiusKm", Out.WorldFx.AtmosphereRadiusKm,
+					KAtmosphereRadiusMin, KAtmosphereRadiusMax);
+
+				// The ONE cross-field invariant the transient/sky-view march needs: the shell must have a
+				// non-zero thickness. The floor is the ENGINE's own expression for it
+				// (`IAtmosphere.h:804`, `TopRadius = max(AtmosphereRadiusKm, PlanetRadius + 1e-3)`), not a
+				// second opinion about how thick an atmosphere should be.
+				Out.WorldFx.AtmosphereRadiusKm =
+					(std::max)(Out.WorldFx.AtmosphereRadiusKm, Out.WorldFx.AtmospherePlanetRadiusKm + 1.0e-3f);
 			}
 			if (const MahoProjectImportJson::FJsonValue* Fog = FxObject->Find("heightFog");
 				Fog != nullptr && Fog->IsObject())
