@@ -72,6 +72,10 @@ set(MAHO_TEST_SOURCES
 	# `FAtmosphereParams` / pre-F4 defaults, and hostile numbers (negative, `1e999`, a degenerate shell) never
 	# become a NaN. Reached through `IProjectImporter::LoadWorldManifest`, the manifest-only door.
 	Private/ManifestAtmosphereAndLuxTests.cpp
+	# R7A: the unified `MaterialParamSSBO` capacity contract -- >= 1024 instances (it used to stop at 64),
+	# the CPU region map and the emitted `std430` declaration as ONE set of numbers, the per-instance quota
+	# floor, and "the N+1-th instance is the first one refused". Header-only, so no device is involved.
+	Private/MaterialSsboCapacityTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -127,6 +131,11 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	# plus the generated Kernel literals it exports (`Shaders/KSkyViewBody.glsl.h`). Header-only, so this
 	# is an include path: `Atmosphere.dll` is never imported, and the case runs with no device at all.
 	Atmosphere.Interfaces
+	# R7A: `Material/MaterialSsboCapacity.h` -- the capacity ABI, the four region byte offsets, the emitted
+	# `std430` declaration text and the slot allocator. Header-only (`Material` is `TYPE Runtime`, so its
+	# `.Interfaces` carries no compiler and no `.lib`), which is exactly why the capacity contract can be
+	# graded with no device and no `Material.dll` in the process.
+	Material.Interfaces
 )
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -164,6 +173,7 @@ maho_add_contract_test(World.EntityLifecycle   world)
 maho_add_contract_test(World.EntityIdentityAndRevision world)
 maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
 maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
+maho_add_contract_test(Material.SsboCapacityContract material)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

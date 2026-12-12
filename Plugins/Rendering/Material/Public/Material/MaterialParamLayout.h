@@ -20,6 +20,7 @@
 #pragma once
 
 #include <Material/MaterialIR.h>
+#include <Material/MaterialSsboCapacity.h>
 #include <Material/MaterialTypes.h>
 
 #include <Math/IMath.h>
@@ -74,28 +75,13 @@ inline constexpr std::uint32_t KMaterialCoordinateConventionV1 = 1u; ///< RH, +Y
 
 // ── The unified `MaterialParamSSBO`'s frozen capacities ────────────────────────────────────────────
 //
-// These three numbers are baked into the emitted GLSL's `std430` array sizes, so they are ABI, not policy:
-// `FMaterialServiceConfig` is CLAMPED to them at `Initialize` (a larger request is refused rather than
-// silently producing a shader whose array is shorter than the data the CPU writes).
-
-/// @brief How many material instances one `MaterialParamSSBO` can describe.
-inline constexpr std::uint32_t KMaterialSsboMaxInstances = 64u;
-/// @brief Total `vec4` parameter slots in the SSBO's parameter region.
-inline constexpr std::uint32_t KMaterialSsboMaxParamVec4 = 1024u;
-/// @brief Total packed texture-reference slots in the SSBO's texture region.
-inline constexpr std::uint32_t KMaterialSsboMaxTextureRefs = 256u;
-
-/// @brief How many `vec4` parameter rows ONE instance owns (`16` == 64 scalar slots).
-///
-/// A fixed per-instance STRIDE is what makes a Material Instance edit a `memcpy` into a slice that no
-/// neighbour can move: the header carries the slice's base, and the analyzer rejects a schema that would
-/// not fit, so the buffer can never be overrun at run time.
-inline constexpr std::uint32_t KMaterialSsboParamVec4PerInstance =
-	KMaterialSsboMaxParamVec4 / KMaterialSsboMaxInstances;
-
-/// @brief How many packed texture references ONE instance owns (`4`, which is also the Desktop limit).
-inline constexpr std::uint32_t KMaterialSsboTextureRefsPerInstance =
-	KMaterialSsboMaxTextureRefs / KMaterialSsboMaxInstances;
+// R7A moved them into `Material/MaterialSsboCapacity.h`, which is now the ONE declaration of the
+// capacities, of the four region byte offsets, of the emitted `std430` declaration text and of the
+// slot allocator. This header only USES them: `KMaterialSsboMaxInstances` /
+// `KMaterialSsboMaxParamVec4` / `KMaterialSsboMaxTextureRefs` /
+// `KMaterialSsboParamVec4PerInstance` / `KMaterialSsboTextureRefsPerInstance` reach every existing
+// consumer unchanged through the `#include` above, and the region sizes are the PRODUCT of the instance
+// count and the per-instance stride, so raising the number of instances can never shrink a material.
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 // 1) One frozen parameter slot
@@ -217,6 +203,9 @@ struct alignas(16) FMaterialGpuHeader
 
 static_assert(sizeof(FMaterialGpuHeader) == 64,
 	"FMaterialGpuHeader must be exactly one 64-byte cache line (one load per material in a shading bin)");
+static_assert(sizeof(FMaterialGpuHeader) == KMaterialGpuHeaderBytes,
+	"the region map in Material/MaterialSsboCapacity.h reserves `KMaterialGpuHeaderBytes` per instance: "
+	"the CPU record and the shader's `uint Header[Instances * 16]` must be the same 64 bytes");
 static_assert(alignof(FMaterialGpuHeader) == 16,
 	"FMaterialGpuHeader must be 16-byte aligned so std430 array stride == sizeof");
 static_assert(offsetof(FMaterialGpuHeader, BoolBits) == 28,

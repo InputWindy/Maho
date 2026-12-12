@@ -45,6 +45,10 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight, std
 	MaxParamVec4Value  = (MaxParamVec4 < 16u) ? 16u : (std::min)(MaxParamVec4, KMaterialSsboMaxParamVec4);
 	MaxTextureRefsValue = (MaxTextureRefs < 16u) ? 16u
 		: (std::min)(MaxTextureRefs, KMaterialSsboMaxTextureRefs);
+	// The slot allocator enforces the ABI ceiling itself (`FMaterialSsboSlotPool`): the N+1-th live
+	// instance is refused here, LONG before any region could be overrun, and the very same allocator is
+	// graded by `Material.SsboCapacityContract` with no device installed.
+	SlotPool = FMaterialSsboSlotPool(MaxInstancesValue);
 
 	// ── The ring depth is accepted AS GIVEN, never clamped ─────────────────────────────────────────
 	// The single source is the device's K (`IRHI::GetFramesInFlight()`, forwarded by
@@ -59,31 +63,65 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight, std
 	}
 	SlotCount = FramesInFlight;
 
+	// ── The one place the byte accounting is PRINTED (R0: measured, not claimed) ───────────────────
+	// `KMaterialSsboBufferBytes` is a compile-time constant, so this line is the run-time ECHO of it plus
+	// the ring total the device's K actually allocates. An operator (and the acceptance run) reads the
+	// four regions, the per-slot size and the ring footprint from here instead of trusting a comment.
+	MAHO_LOG_INFO("Material",
+		"MaterialParamSSBO ABI: {} instances x ({} vec4 + {} texture refs); regions header={} B param={} B "
+		"texture={} B custom={} B; one slot={} B ({} KiB); ring of {} = {} KiB",
+		KMaterialSsboMaxInstances, KMaterialSsboParamVec4PerInstance,
+		KMaterialSsboTextureRefsPerInstance, KMaterialSsboParamDataOffsetBytes,
+		KMaterialSsboTextureRefOffsetBytes - KMaterialSsboParamDataOffsetBytes,
+		KMaterialSsboCustomDataOffsetBytes - KMaterialSsboTextureRefOffsetBytes,
+		KMaterialSsboBufferBytes - KMaterialSsboCustomDataOffsetBytes, KMaterialSsboBufferBytes,
+		KMaterialSsboBufferBytes / 1024ull, SlotCount, (KMaterialSsboBufferBytes * SlotCount) / 1024ull);
+
 	// ── The region offsets are the FROZEN SHADER ABI, never the runtime service config ────────────
 	// The emitted GLSL declares ONE std430 block whose arrays are sized with the `KMaterialSsboMax*`
-	// constants (`Header[KMaterialSsboMaxInstances * 16]`, `ParamData[KMaterialSsboMaxParamVec4]`, ...),
-	// so the byte offset of every region is a compile-time property of the SHADER, not of
-	// `FMaterialServiceConfig`. Sizing the ring from the (smaller) config used to disagree with the
-	// shader: a config of 16 instances laid `ParamData` out at byte 1024 while the shader read it at
-	// byte 4096, so every material sampled its "BaseColor" from a zeroed tail -- the "six black slices /
+	// constants (`Header[Instances * 16]`, `ParamData[MaxParamVec4]`, `TextureRefs[MaxTextureRefs]`,
+	// `CustomData[Instances * 4]`), so the byte offset of every region is a compile-time property of the
+	// SHADER, not of `FMaterialServiceConfig`. Sizing the ring from the (smaller) config used to disagree
+	// with the shader: a config of 16 instances laid `ParamData` out at byte 1024 while the shader read it
+	// at byte 4096, so every material sampled its "BaseColor" from a zeroed tail -- the "six black slices /
 	// Inf" bug. The ring therefore reserves the full ABI footprint and the config only bounds how many
 	// entries are USED.
-	HeaderOffset  = 0;
-	ParamOffset   = static_cast<std::uint64_t>(KMaterialSsboMaxInstances) * sizeof(FMaterialGpuHeader);
-	TextureOffset = ParamOffset + static_cast<std::uint64_t>(KMaterialSsboMaxParamVec4) * 16ull;
-	CustomOffset  = AlignUp(TextureOffset + static_cast<std::uint64_t>(KMaterialSsboMaxTextureRefs) * 4ull,
-		16ull);
-	BufferBytes   = CustomOffset + static_cast<std::uint64_t>(KMaterialSsboMaxInstances) * 64ull;
-	static_assert(KMaterialSsboMaxInstances * sizeof(FMaterialGpuHeader) == 64u * 64u,
-		"the header region is the shader's `uint Header[64 * 16]` (4096 B)");
-	static_assert(KMaterialSsboMaxParamVec4 == 1024u && KMaterialSsboMaxTextureRefs == 256u,
-		"the region map below assumes the frozen GLSL array capacities");
+	//
+	// R7A: the offsets are no longer re-derived here at all. They come from `Material/MaterialSsboCapacity.h`
+	// -- the same header that renders the emitted declaration -- so "the CPU lays out X" and "the shader
+	// reads X" are one expression. The asserts below pin that byte map against the REAL CPU struct sizes.
+	HeaderOffset  = KMaterialSsboHeaderOffsetBytes;
+	ParamOffset   = KMaterialSsboParamDataOffsetBytes;
+	TextureOffset = KMaterialSsboTextureRefOffsetBytes;
+	CustomOffset  = KMaterialSsboCustomDataOffsetBytes;
+	BufferBytes   = KMaterialSsboBufferBytes;
+	static_assert(KMaterialSsboHeaderOffsetBytes == 0ull,
+		"the header region opens the buffer: a shader reads `Header[InstanceId * 16]` from byte 0");
+	static_assert(KMaterialSsboParamDataOffsetBytes
+			== static_cast<std::uint64_t>(KMaterialSsboMaxInstances) * sizeof(FMaterialGpuHeader),
+		"the parameter region starts exactly after the last 64-byte instance header");
+	static_assert(KMaterialSsboTextureRefOffsetBytes
+			== KMaterialSsboParamDataOffsetBytes
+				+ static_cast<std::uint64_t>(KMaterialSsboMaxParamVec4) * sizeof(FVec4),
+		"the texture region starts exactly after the last `vec4 ParamData` row");
+	static_assert(KMaterialSsboCustomDataOffsetBytes
+			== AlignUp(KMaterialSsboTextureRefOffsetBytes
+					+ static_cast<std::uint64_t>(KMaterialSsboMaxTextureRefs) * 4ull, 16ull),
+		"the `vec4 CustomData` region is 16-byte aligned and starts right after the texture references");
+	static_assert(KMaterialSsboBufferBytes
+			== KMaterialSsboCustomDataOffsetBytes
+				+ static_cast<std::uint64_t>(KMaterialSsboMaxInstances)
+					* KMaterialSsboCustomBytesPerInstance,
+		"one slot ends exactly after the last instance's four `vec4 CustomData` rows");
+	// `FVec4` is four `float`s with no `alignas`, so its CPU alignment is 4 while its SIZE -- the only
+	// thing the region stride depends on -- is the 16 bytes of a std430 `vec4`. The shadow is a byte
+	// buffer that is written with `memcpy`, so the source's alignment never participates in the layout.
+	static_assert(sizeof(FVec4) == 16u,
+		"`vec4 ParamData` / `vec4 CustomData` are 16-byte std430 elements, so their CPU stride IS sizeof");
 
 	Shadow.assign(static_cast<std::size_t>(BufferBytes), std::byte{ 0 });
 	DirtyRanges.clear();
-	FreeInstances.clear();
-	NextInstance  = 0;
-	LiveInstances = 0;
+	SlotPool.Clear();
 	Buffers.assign(SlotCount, FRHIBufferHandle{});
 
 	if (Rhi == nullptr)
@@ -188,43 +226,20 @@ void FMaterialParamBuffer::Shutdown(IRHI* Rhi)
 	Buffers.clear();
 	DirtyRanges.clear();
 	Shadow.clear();
-	FreeInstances.clear();
-	NextInstance  = 0;
-	LiveInstances = 0;
+	SlotPool.Clear();
 }
 
 std::int32_t FMaterialParamBuffer::AllocateInstance()
 {
-	std::uint32_t Index = 0;
-	if (!FreeInstances.empty())
-	{
-		Index = FreeInstances.back();
-		FreeInstances.pop_back();
-	}
-	else if (NextInstance < MaxInstancesValue)
-	{
-		Index = NextInstance;
-		++NextInstance;
-	}
-	else
-	{
-		return -1;
-	}
-	++LiveInstances;
-	return static_cast<std::int32_t>(Index);
+	// The allocator is the capacity contract itself (`FMaterialSsboSlotPool`, header-only): `-1` means the
+	// ABI ceiling really is reached, never that a local cursor ran out a number earlier than the shader's
+	// array does.
+	return SlotPool.Allocate();
 }
 
 void FMaterialParamBuffer::ReleaseInstance(std::uint32_t InstanceIndex)
 {
-	if (InstanceIndex >= MaxInstancesValue)
-	{
-		return;
-	}
-	FreeInstances.push_back(InstanceIndex);
-	if (LiveInstances > 0u)
-	{
-		--LiveInstances;
-	}
+	SlotPool.Release(InstanceIndex);
 }
 
 void FMaterialParamBuffer::MarkDirty(std::uint64_t OffsetBytes, std::uint64_t SizeBytes)
@@ -341,7 +356,7 @@ FMaterialGlobalConstants FMaterialParamBuffer::MakeGlobalConstants() const noexc
 	Constants.ParamDataOffsetBytes  = static_cast<std::uint32_t>(ParamOffset);
 	Constants.TextureRefOffsetBytes = static_cast<std::uint32_t>(TextureOffset);
 	Constants.CustomDataOffsetBytes = static_cast<std::uint32_t>(CustomOffset);
-	Constants.InstanceCount         = LiveInstances;
+	Constants.InstanceCount         = SlotPool.GetLiveCount();
 	Constants.LayoutMagic           = KMaterialLayoutMagic;
 	return Constants;
 }

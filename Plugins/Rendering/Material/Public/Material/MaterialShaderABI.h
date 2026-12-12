@@ -67,7 +67,13 @@ static_assert(std::is_trivially_copyable_v<FMaterialHash128>,
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
 /// @brief Bumped whenever the GLSL emitter's output changes for the same input (glyph of the codegen).
-inline constexpr std::uint32_t KMaterialCompilerVersion = 1u;
+///
+/// R7A: `2` -- the unified `MaterialParamSSBO` declaration grew with the capacity ABI
+/// (`Header[65536]` / `ParamData[131072]` / `TextureRefs[65536]` / `CustomData[16384]`, see
+/// `Material/MaterialSsboCapacity.h`). A warm ShaderDDC entry produced by version `1` declares the OLD,
+/// SMALLER arrays, so reusing it would make a shader read past its own block: the version is part of
+/// `ComputeMaterialEnvironmentHash`, so bumping it is what invalidates exactly those entries.
+inline constexpr std::uint32_t KMaterialCompilerVersion = 2u;
 
 /// @brief Bumped whenever `MaterialShadersCommon.h`'s prelude changes.
 inline constexpr std::uint32_t KMaterialTemplateVersion = 1u;

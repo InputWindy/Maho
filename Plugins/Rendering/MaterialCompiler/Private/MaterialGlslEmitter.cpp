@@ -208,13 +208,13 @@ void EmitDeclarations(std::string& Out, const FEmitContext& Context, bool bCompu
 	Out.push_back('\n');
 
 	Line(Out, "// ── 2) Set 0 binding 12: the ONE unified MaterialParamSSBO (headers / params / textures / custom data) ──");
-	Line(Out, "layout(std430, set = 0, binding = 12) readonly buffer FMaterialParamBuffer");
-	Line(Out, "{");
-	Line(Out, "    uint Header[" + std::to_string(KMaterialSsboMaxInstances * 16u) + "u];");
-	Line(Out, "    vec4 ParamData[" + std::to_string(KMaterialSsboMaxParamVec4) + "u];");
-	Line(Out, "    uint TextureRefs[" + std::to_string(KMaterialSsboMaxTextureRefs) + "u];");
-	Line(Out, "    vec4 CustomData[" + std::to_string(KMaterialSsboMaxInstances * 4u) + "u];");
-	Line(Out, "} uMaterial;");
+	// R7A: the declaration -- including the four `std430` array lengths -- is OWNED by
+	// `Material/MaterialSsboCapacity.h` (`BuildMaterialParamSsboGlslDeclaration`), the same header that
+	// produces the CPU region offsets and the slot allocator. Hand-writing the lengths here (as
+	// `std::to_string(KMaterialSsboMaxInstances * 16u)` and friends) was a second expression of one ABI;
+	// `Material.SsboCapacityContract` now re-parses this very text and asserts every length against the
+	// CPU byte map, which is what makes a drift impossible rather than merely unlikely.
+	Out += BuildMaterialParamSsboGlslDeclaration();
 	Out.push_back('\n');
 
 	Comment(Out, "── 3) Push constants: the per-draw model matrix + the material instance selector ──");
@@ -222,7 +222,10 @@ void EmitDeclarations(std::string& Out, const FEmitContext& Context, bool bCompu
 	Out.push_back('\n');
 
 	Line(Out, "// ── 4) The parameter-block accessors (every index is a compile-time literal below) ──");
-	Line(Out, "uint MahoHeaderBase() { return uPush.InstanceId * 16u; }");
+	// The two strides (`16` header words, `4` custom vec4 per instance) are the capacity ABI constants, so
+	// they cannot drift from the declaration above or from `FMaterialGpuHeader`'s 64 bytes.
+	Line(Out, "uint MahoHeaderBase() { return uPush.InstanceId * "
+		+ std::to_string(KMaterialSsboHeaderWordsPerInstance) + "u; }");
 	Line(Out, "uint MahoHeaderWord(uint Index) { return uMaterial.Header[MahoHeaderBase() + Index]; }");
 	Line(Out, "vec4 MahoParamVec4(uint Vec4Index) { return uMaterial.ParamData[MahoHeaderWord(0u) + Vec4Index]; }");
 	Line(Out, "float MahoParamComp(uint Linear)");
@@ -236,7 +239,8 @@ void EmitDeclarations(std::string& Out, const FEmitContext& Context, bool bCompu
 	Line(Out, "}");
 	Line(Out, "bool MahoBoolParam(uint Bit) { return ((MahoHeaderWord(7u) >> Bit) & 1u) != 0u; }");
 	Line(Out, "uint MahoTextureRef(uint TexSlot) { return uMaterial.TextureRefs[MahoHeaderWord(2u) + TexSlot]; }");
-	Line(Out, "vec4 MahoInstanceCustomData(uint Index) { return uMaterial.CustomData[MahoHeaderBase() / 4u + Index]; }");
+	Line(Out, "vec4 MahoInstanceCustomData(uint Index) { return uMaterial.CustomData[uPush.InstanceId * "
+		+ std::to_string(KMaterialSsboCustomVec4PerInstance) + "u + Index]; }");
 	Out.push_back('\n');
 
 	// ── Texture sampling: ONE entry point for both device tracks ──────────────────────────────────

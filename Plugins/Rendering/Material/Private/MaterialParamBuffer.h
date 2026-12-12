@@ -52,6 +52,9 @@ public:
 	void Shutdown(IRHI* Rhi);
 
 	/// @brief Reserves one instance header slot (`-1` when the table is full).
+	///
+	/// "Full" is the ABI ceiling itself (`KMaterialSsboMaxInstances`, enforced by the header-only
+	/// `FMaterialSsboSlotPool`), not a local copy of it.
 	[[nodiscard]] std::int32_t AllocateInstance();
 	void ReleaseInstance(std::uint32_t InstanceIndex);
 
@@ -85,7 +88,7 @@ public:
 	[[nodiscard]] FRHITextureHandle GetDefaultTexture(std::uint32_t Index) const noexcept;
 
 	/// @brief How many instances are live right now.
-	[[nodiscard]] std::uint32_t GetLiveInstanceCount() const noexcept { return LiveInstances; }
+	[[nodiscard]] std::uint32_t GetLiveInstanceCount() const noexcept { return SlotPool.GetLiveCount(); }
 
 	/// @brief The bindless slot registered for a default texture (`KInvalidBindlessIndex` when Desktop).
 	[[nodiscard]] std::uint32_t GetDefaultBindlessSlot(std::uint32_t Index) const noexcept;
@@ -101,15 +104,16 @@ private:
 	std::uint32_t     DefaultBindlessSlots[4] = {
 		KInvalidBindlessIndex, KInvalidBindlessIndex, KInvalidBindlessIndex, KInvalidBindlessIndex };
 
-	std::vector<std::uint32_t> FreeInstances;
-	std::uint32_t              NextInstance  = 0;
-	std::uint32_t              LiveInstances = 0;
+	/// @brief The header-index allocator: capacity = `min(config, KMaterialSsboMaxInstances)`.
+	FMaterialSsboSlotPool SlotPool;
 
 	std::uint32_t MaxInstancesValue  = 0;
 	std::uint32_t MaxParamVec4Value  = 0;
 	std::uint32_t MaxTextureRefsValue = 0;
 	std::size_t   SlotCount          = 0;
 
+	// The region map of ONE slot. R7A: these are the ABI constants (`Material/MaterialSsboCapacity.h`),
+	// stored per instance only so `MakeGlobalConstants` can publish them without re-deriving anything.
 	std::uint64_t HeaderOffset  = 0;
 	std::uint64_t ParamOffset   = 0;
 	std::uint64_t TextureOffset = 0;

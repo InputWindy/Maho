@@ -94,7 +94,11 @@ constexpr std::uint32_t KMaxMaterials = 4096u;
 constexpr std::uint32_t KMaxLayers = 4096u;
 
 /// @brief Hard ceiling on live material instances.
-constexpr std::uint32_t KMaxInstances = 16384u;
+///
+/// R7A removed the separate `16384` here: a material instance that owns no `MaterialParamSSBO` header slot
+/// is not addressable by any shader, so the SSBO's own ABI ceiling (`KMaterialSsboMaxInstances`) IS the
+/// instance ceiling. A second, larger number could only ever admit a record that no shader can read.
+constexpr std::uint32_t KMaxInstances = KMaterialSsboMaxInstances;
 
 /// @brief Hard ceiling on the 14-bit shading-bin space the VisBuffer tile binning routes on.
 constexpr std::uint32_t KMaxShadingBins = 16384u;
@@ -629,6 +633,13 @@ bool FMaterialModule::Initialize(const FMaterialServiceConfig& InConfig)
 	Config = InConfig;
 
 	// Clamp to the ABI the emitted GLSL declares (never silently overflow an array in the shader).
+	//
+	// R7A: the three ceilings are the SINGLE source in `Material/MaterialSsboCapacity.h` -- the same
+	// constants that render the shader's `std430` array lengths and lay out the CPU regions -- so "the
+	// config asked for more than the shader can address" is refused here instead of becoming a silent
+	// truncation. The per-instance quota the analyzer enforces (`KMaterialSsboParamVec4PerInstance` /
+	// `KMaterialSsboTextureRefsPerInstance`) is derived in that same header, so a config can never shrink
+	// what ONE material may carry: `MaxParamVec4` / `MaxTextureRefs` bound the TABLE, not a slice.
 	Config.MaxInstances   = (Config.MaxInstances == 0u) ? 1u
 		: (std::min)(Config.MaxInstances, KMaterialSsboMaxInstances);
 	Config.MaxParamVec4   = (Config.MaxParamVec4 < 16u) ? 16u

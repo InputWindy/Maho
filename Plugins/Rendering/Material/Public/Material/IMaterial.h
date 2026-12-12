@@ -805,8 +805,9 @@ public:
 	/// This is the `InstanceId` a consumer MUST put into the material push-constant block
 	/// (`KMaterialPushConstantBytes`) before its `DrawIndexed`: every generated shader resolves its
 	/// parameter block, its texture table and its L3 custom data through
-	/// `uMaterial.Header[InstanceId * 16]`, so passing another instance's index (or zero for everything)
-	/// silently shades with the wrong values — the exact bug this accessor exists to prevent.
+	/// `uMaterial.Header[InstanceId * KMaterialSsboHeaderWordsPerInstance]`, so passing another instance's
+	/// index (or zero for everything) silently shades with the wrong values — the exact bug this accessor
+	/// exists to prevent.
 	/// @return The index, or `0xFFFFFFFF` for a stale handle (a shader then reads block 0, never out of range).
 	[[nodiscard]] virtual std::uint32_t GetInstanceIndex(FMaterialInstanceHandle Instance) const noexcept = 0;
 

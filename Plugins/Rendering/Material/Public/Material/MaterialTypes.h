@@ -18,6 +18,9 @@
 
 #include <Core/Base/TypeToken.h>
 #include <Math/IMath.h>
+// `FMaterialServiceConfig`'s three capacity defaults ARE the SSBO ABI (`KMaterialSsboMax*`), so this
+// header includes the capacity header instead of spelling the numbers again (R7A).
+#include <Material/MaterialSsboCapacity.h>
 // `FMaterialPipelineTargetDesc` names the REAL RHI enumerators (format / cull / blend / front face): the
 // `RHI.Interfaces` target is header-only, so this stays an include path and never a `.lib`.
 #include <RHI/IRHI.h>
@@ -502,11 +505,15 @@ enum class EMaterialCodecFormat : std::uint8_t
 struct FMaterialServiceConfig
 {
 	/// @brief How many material instances the unified `MaterialParamSSBO` can describe (>= 1).
-	std::uint32_t MaxInstances = 64;
+	///
+	/// These three defaults ARE the ABI (`Material/MaterialSsboCapacity.h`), never a second copy of the
+	/// numbers: `Initialize` clamps a larger request down to them, so a config that drifted from the
+	/// emitted `std430` array lengths would silently truncate the table.
+	std::uint32_t MaxInstances = KMaterialSsboMaxInstances;
 	/// @brief Total `vec4` parameter slots in the SSBO's parameter region (>= 16).
-	std::uint32_t MaxParamVec4 = 1024;
+	std::uint32_t MaxParamVec4 = KMaterialSsboMaxParamVec4;
 	/// @brief Total packed texture-reference slots in the SSBO's texture region (>= 16).
-	std::uint32_t MaxTextureRefs = 256;
+	std::uint32_t MaxTextureRefs = KMaterialSsboMaxTextureRefs;
 	/// @brief Virtual directory the disk DDC lives in (a memory fallback is used when it cannot mount).
 	std::string   DdcVirtualDirectory = "/Saved/MaterialDDC";
 	/// @brief When non-null, SPIR-V production is submitted to the HOST's flat task system.

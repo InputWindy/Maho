@@ -53,6 +53,10 @@ maho_add_plugin(
 	HEADERS
 		Public/Material/MaterialTypes.h
 		Public/Material/MaterialIR.h
+		# R7A: the unified `MaterialParamSSBO`'s capacity ABI -- the four region byte offsets, the emitted
+		# `std430` declaration text and the slot allocator. `MaterialParamLayout.h` / `MaterialTypes.h`
+		# include it, `MaterialParamBuffer.cpp` lays the ring out from it and the GLSL emitter appends it.
+		Public/Material/MaterialSsboCapacity.h
 		Public/Material/MaterialParamLayout.h
 		Public/Material/MaterialShaderABI.h
 		# The `.mcmat` (`MHMC` v1) record + its fixed-width codec: the ONE artefact a shipped build reads.
@@ -101,9 +105,12 @@ maho_add_plugin(
 #
 # THREE consumers of the same two texts, so a field cannot reach one without the others:
 #   * the run-time emitter (`MaterialCompiler`'s `MaterialGlslEmitter.cpp`) appends `K<Prefix>BlockGlsl` to
-#     every generated material shader -- `FMaterialParamBuffer` (the SSBO at binding 12) stays hand-written
-#     there on purpose: its array lengths come from the `KMaterialSsboMax*` C++ constants (an ABI the CPU
-#     clamps to), and a `.block` can only spell a literal count.
+#     every generated material shader. `FMaterialParamBuffer` (the SSBO at binding 12) is NOT one of these
+#     `.block` files because its array lengths are C++ constants rather than std140 field offsets: since
+#     R7A its declaration -- text AND lengths -- comes from
+#     `Material/MaterialSsboCapacity.h::BuildMaterialParamSsboGlslDeclaration()`, the same header that
+#     produces the CPU region offsets, so the CPU and the shader cannot disagree (R22: C++ composes the
+#     text, the constants are injected with `std::to_string`).
 #   * the two fallback stages splice it at their `//@MAHO_UBO_BLOCK@` marker (now compiled in
 #     `MaterialCompiler`, registered into the ShaderCatalog).
 #   * the CPU records assert their `offsetof`s against it (`MaterialParamLayout.h` / `IMaterial.h`).
