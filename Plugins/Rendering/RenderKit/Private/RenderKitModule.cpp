@@ -23,6 +23,13 @@
 #include <Asset/IAsset.h>
 #include <Config/IConfig.h>
 #include <Core/Module/Module.h>
+// `Plugins/Rendering/GPUDriven`: the OWNER of the shader debug view (`EGPUDrivenDebugViewType`, pinned by
+// `--debug-view=<name>` through `IGPUDrivenService::SetDebugView`, read back by `GetDebugView`). The HDR
+// resolve has to know whether THIS frame is a debug-view MEASUREMENT, because that is what decides which
+// transfer function it applies (`ERenderKitResolveType`). `GPUDriven.Interfaces` is a HEADER-ONLY target
+// and the service is probed anonymously through `Maho::GetGPUDriven()`, so this adds an include path and
+// NO import: a host that installs `RenderKit` without `GPUDriven.dll` resolves `Scene` frames only.
+#include <GPUDriven/IGPUDriven.h>
 #include <Log/ILog.h>
 #include <Math/IMath.h>
 // Stage 3 / 3A: the shared TONE-CURVE text (`KPostProcessMathGlsl`) the HDR resolve compiles into its own
@@ -674,11 +681,29 @@ private:
 	/// @brief Sizes / clears the named targets for this frame (the whole `Setup` stage).
 	void SetupFrame(IRDGBuilder& RDG);
 
+	/// @brief `true` while THIS frame carries a shader debug view, i.e. while it is a MEASUREMENT frame.
+	///
+	/// The debug view is `GPUDriven`'s (`EGPUDrivenDebugViewType`), and its fragment stage substitutes the
+	/// selected RAW LINEAR channel for the shaded radiance in `Scene3DColorHdr`. That makes the frame an
+	/// instrument reading, so the resolve applies the MEASUREMENT transfer function
+	/// (`ERenderKitResolveType::Measurement`: `clamp(linear)` -> sRGB -> 8 bit, exposure multiplier exactly
+	/// `1.0`, no tone curve / dither / bloom / grade / film curve / vignette) instead of the scene's look.
+	///
+	/// Frame thread, once per HDR frame. The service is probed ANONYMOUSLY (`Maho::GetGPUDriven()`) and a
+	/// process without `GPUDriven.dll` therefore answers `false` -- the scene path, byte for byte.
+	[[nodiscard]] bool IsDebugViewMeasurementFrame() const noexcept;
+
 	/// @brief Builds the HDR resolve's uniform block for this frame (camera basis + the scene environment).
 	///
 	/// Reads `ISceneMirror` anonymously (camera + `GetEnvironment()`) and degrades to a neutral mid-day
 	/// default when the mirror is absent, so the resolve never shades from a zeroed / black environment.
-	[[nodiscard]] FHdrResolveUniforms BuildHdrResolveUniforms(FRHIExtent2D Extent) const;
+	///
+	/// @param bMeasurement This frame is a debug-view MEASUREMENT: the block then carries
+	///        `Params2.w = 1` (which selects the neutral branch of the fragment body) and publishes
+	///        `ResolveRenderKitExposureScale(Measurement, ...)` == `1.0` as the exposure multiplier, so the
+	///        value the debug view wrote is the value that reaches the encoder.
+	[[nodiscard]] FHdrResolveUniforms BuildHdrResolveUniforms(FRHIExtent2D Extent,
+		bool bMeasurement) const;
 
 	/// @brief Advances the Halton phase and returns this frame's TAA contract (W1B.3).
 	///
@@ -991,6 +1016,15 @@ private:
 
 	/// @brief `true` once the "fog recorded" line has been logged (once per process, not per frame).
 	bool bAtmosphereFogLogged = false;
+
+	// ── THE DEBUG-VIEW MEASUREMENT SWITCH (see `IsDebugViewMeasurementFrame`) ─────────────────────
+	//
+	// This field is the LOG's contract, not the render path's: the transfer function is selected from
+	// `IsDebugViewMeasurementFrame()` on every frame (a `--debug-view` run can be switched at any time
+	// through `IGPUDrivenService::SetDebugView`), while the log prints ONCE per TRANSITION, so a 25-frame
+	// capture is a handful of lines instead of 25 -- and a normal run prints nothing new at all.
+	/// @brief The measurement state the last logged line described.
+	bool bDebugViewResolveActive = false;
 
 	/// @brief THIS frame's TAA contract, resolved in `SetupFrame` (`Setup` stage) and consumed by
 	///        `RenderKit.HdrPostProcess` (`PostProcess` stage).
@@ -2839,7 +2873,22 @@ std::shared_ptr<const FStaticMeshAsset> FRenderKitModule::GetMeshCpuGeometry(
 
 // ── The camera / environment the HDR resolve shades with ────────────────────────────────
 
-FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Extent) const
+bool FRenderKitModule::IsDebugViewMeasurementFrame() const noexcept
+{
+	Maho::IGPUDrivenService* const GpuDriven = Maho::GetGPUDriven();
+	if (GpuDriven == nullptr)
+	{
+		return false;
+	}
+	// `GetDebugView()` is the SAME value the fragment stage receives in `GroundBounce.w` (an explicit
+	// `SetDebugView` call pins it; otherwise the live `r.GPUDriven.DebugView` CVar), so "the pass that
+	// selected the transfer function" and "the pass that wrote the channel" cannot disagree about which
+	// frame is a measurement.
+	return GpuDriven->GetDebugView() != Maho::EGPUDrivenDebugViewType::None;
+}
+
+FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Extent,
+	bool bMeasurement) const
 {
 	FHdrResolveUniforms Uniform{};
 
@@ -2896,7 +2945,14 @@ FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Exten
 	// SAME `SceneExposureScale` the `PostProcess` chain's `ExposureCompensation` comes from -- the two
 	// doors (chain installed / chain absent) must resolve ONE image for the same scene, and until now this
 	// line was a bare `exp2` while the chain clamped to `[0.25, 4.0]`.
-	Uniform.CameraUp      = FVec4{ Up, SceneExposureScale(Environment.ExposureBias) };
+	//
+	// A MEASUREMENT frame publishes exactly `KRenderKitMeasurementExposureScale` (1.0) for EVERY authored
+	// window: `ResolveRenderKitExposureScale` is the bypass, and the fragment body does not even read this
+	// lane on that branch. That is what makes the debug view's value independent of
+	// `worldFx.postProcess.minEv100/maxEv100` instead of "almost right at some exposures".
+	const Maho::ERenderKitResolveType ResolveType = Maho::SelectRenderKitResolveType(bMeasurement);
+	const float SceneScale = SceneExposureScale(Environment.ExposureBias);
+	Uniform.CameraUp      = FVec4{ Up, Maho::ResolveRenderKitExposureScale(ResolveType, SceneScale) };
 	Uniform.SunDirection  = FVec4{ Environment.SunDirection.Normalized(), Environment.SunIntensity };
 	Uniform.SunColor      = FVec4{ Environment.SunColor, Environment.SkyIntensity };
 	Uniform.SkyColor      = FVec4{ Environment.SkyColor, Environment.FogDensity };
@@ -2906,7 +2962,11 @@ FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Exten
 	Uniform.FogColor      = FVec4{ Environment.FogColor, 12.0f };
 	Uniform.Params        = FVec4{ static_cast<float>(Environment.ToneMapperType), 4.0f, 1.0f,
 		Environment.bEnableSky ? 1.0f : 0.0f };
-	Uniform.Params2       = FVec4{ 0.75f, 0.166f, 0.0833f, 0.0f };
+	// `Params2.w` IS the resolve type the fragment body branches on (`> 0.5` == MEASUREMENT). The lane was
+	// reserved before this round, so the block's 176-byte layout -- and therefore the ring stride, the
+	// descriptor range and every `offsetof` assert -- does not move.
+	Uniform.Params2       = FVec4{ 0.75f, 0.166f, 0.0833f,
+		(ResolveType == Maho::ERenderKitResolveType::Measurement) ? 1.0f : 0.0f };
 	const float SafeWidth  = static_cast<float>((std::max)(Extent.Width, 1u));
 	const float SafeHeight = static_cast<float>((std::max)(Extent.Height, 1u));
 	Uniform.Viewport       = FVec4{ SafeWidth, SafeHeight, 1.0f / SafeWidth, 1.0f / SafeHeight };
@@ -3040,6 +3100,54 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 		return;
 	}
 
+	// ── (0-a) WHICH TRANSFER FUNCTION THIS FRAME RESOLVES THROUGH (`ERenderKitResolveType`) ──────────
+	//
+	// `--debug-view=<name>` writes a RAW LINEAR channel into `Scene3DColorHdr` (a shadow mask, an albedo,
+	// a world normal, ...): the frame is a MEASUREMENT, not a picture of the scene. Everything the scene's
+	// look consists of -- the authored exposure window, the tone curve, the film curve, the colour grade,
+	// the bloom, the vignette, TAA / FXAA and the IGN dither -- must therefore be gone from it, or the
+	// instrument measures the look instead of the channel. Round 6C is what that costs: behind a locked
+	// `minEv100 = maxEv100 = 5.6` window a bare linear `1.0` resolved to `0..3/255`, so VSM and CSM
+	// produced the SAME "almost black" picture (0.05 % of pixels differed) and every shadow conclusion
+	// drawn from it was a conclusion about the exposure curve.
+	//
+	// The decision is ONE predicate, resolved ONCE here on the frame thread (`IsDebugViewMeasurementFrame`
+	// reads `IGPUDrivenService::GetDebugView()`, the same value the fragment stage receives), and it is
+	// consumed by the three places below that can move a value: the fog composite (it multiplies the
+	// measured channel by transmittance and adds in-scattering), the `PostProcess` chain (exposure /
+	// tonemap / grade / bloom / vignette / TAA / FXAA) and this pass's own uniform block.
+	Maho::IGPUDrivenService* const DebugViewOwner = Maho::GetGPUDriven();
+	const Maho::EGPUDrivenDebugViewType DebugView =
+		(DebugViewOwner != nullptr) ? DebugViewOwner->GetDebugView() : Maho::EGPUDrivenDebugViewType::None;
+	const bool bMeasurement = Owner.IsDebugViewMeasurementFrame();
+	const Maho::ERenderKitResolveType ResolveType = Maho::SelectRenderKitResolveType(bMeasurement);
+	const char* const ResolveTypeName =
+		(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene";
+	if (Owner.bDebugViewResolveActive != bMeasurement)
+	{
+		Owner.bDebugViewResolveActive = bMeasurement;
+		if (bMeasurement)
+		{
+			// The line an acceptance run greps for. It is emitted ONCE per transition, not per frame: a
+			// 25-frame capture must not bury the frame's other evidence under 25 identical lines.
+			MAHO_LOG_INFO("RenderKit", "debug-view resolve: neutral (exposure bypassed)");
+			MAHO_LOG_INFO("RenderKit",
+				"debug-view resolve: view '{}' ({}), transfer function {}, exposure multiplier {:.1f} "
+				"(the authored EV100 window / tone curve / grade / bloom / vignette / dither are NOT "
+				"applied), fog composite skipped",
+				std::string(Maho::GpuDrivenDebugViewTypeName(DebugView)),
+				static_cast<std::uint32_t>(DebugView), ResolveTypeName,
+				static_cast<double>(Maho::KRenderKitMeasurementExposureScale));
+		}
+		else
+		{
+			Maho::IPostProcessService* const Chain = Maho::GetPostProcess();
+			MAHO_LOG_INFO("RenderKit",
+				"resolve back to the scene transfer function (exposure {} restored, transfer function {})",
+				(Chain != nullptr && Chain->IsInitialized()) ? "chain" : "this pass's", ResolveTypeName);
+		}
+	}
+
 	// ── (0) THE PHYSICAL SKY: owned by `Plugins/WorldFX/Atmosphere` ───────────────────────
 	//
 	// `IAtmosphereService::ComputeCsmCascades` / `UpdatePrecomputedLuts` / `RecordSkyPass` ARE the engine's
@@ -3120,8 +3228,16 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 	// renderer's own allocator (it sub-allocates from the frame's transients and releases them when the
 	// frame retires), so this costs no persistent GPU memory and no handle that could leak -- which is
 	// the property the "0 GPU handle leak" gate is about.
+	//
+	// A MEASUREMENT frame (a `--debug-view` one) SKIPS the composite. The fog is `Scene * T +
+	// Inscattering`: it MULTIPLIES the very channel the debug view is measuring by the air's transmittance
+	// and then ADDS light that never touched the surface, so a shadow mask read through it is no longer
+	// the shadow mask. That is the same reasoning that skips the tone curve, expressed for a radiance
+	// modulation instead of a curve. The sky pass above is deliberately NOT skipped: it only writes pixels
+	// whose depth says "no geometry", so it cannot alter a single geometric measurement.
 	FRDGTextureHandle HdrForChain = Hdr;
-	if (Atmosphere != nullptr && Atmosphere->IsInitialized() && Owner.IsAtmosphereFogActive())
+	if (!bMeasurement && Atmosphere != nullptr && Atmosphere->IsInitialized()
+		&& Owner.IsAtmosphereFogActive())
 	{
 		const Maho::FAtmosphereFrameDesc BaseFrame = Owner.BuildAtmosphereFrameDesc(Extent);
 		FRenderSceneEnvironment Environment{};
@@ -3270,8 +3386,16 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 	// So: when the service is installed AND initialized, the chain OWNS the image and this feature records
 	// no resolve at all. When it is absent (a host that ships RenderKit without PostProcess) the thin
 	// exposure -> tone map -> sRGB pass below runs, with no bloom / AA / grade of its own.
+	//
+	// THE ONE EXCEPTION -- A MEASUREMENT FRAME. `--debug-view` is an instrument reading, and the chain is
+	// precisely the set of things that must not touch it: the authored exposure window (auto OR the locked
+	// `minEv100 == maxEv100` one), the tone curve, the film curve, the colour grade, the white balance, the
+	// bloom and the vignette. So a measurement frame is resolved HERE instead, through the neutral branch
+	// of this pass's own fragment body -- the same branch, and the same uniform block, whether or not a
+	// chain is installed. That is also what keeps one image for one scene: the transfer function is chosen
+	// per FRAME, not per process.
 	Maho::IPostProcessService* const Post = Maho::GetPostProcess();
-	if (Post != nullptr && Post->IsInitialized())
+	if (Post != nullptr && Post->IsInitialized() && !bMeasurement)
 	{
 		Owner.bHdrUsesPostProcessChain = true;
 		// W0.7 / UE-GI-OVEREXPOSURE: the chain OWNS the image, so the parameters it resolves with must be
@@ -3354,7 +3478,9 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 
 	// The camera and the environment are read HERE (frame thread, before the pass is recorded) and captured
 	// BY VALUE: the execute body then performs no service call and takes no lock on a worker thread.
-	const FHdrResolveUniforms Uniform = Owner.BuildHdrResolveUniforms(Extent);
+	// `bMeasurement` is the SAME predicate the chain branch above consumed, so a frame is resolved by
+	// exactly ONE of the two transfer functions -- never by a mixture of them.
+	const FHdrResolveUniforms Uniform = Owner.BuildHdrResolveUniforms(Extent, bMeasurement);
 	const FRHIPipelineHandle   ResolvePipeline = Pipeline;
 
 	(void)RDG.AddPass("RenderKit.HdrResolve",
@@ -4115,7 +4241,17 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 	//
 	// `bTaaContractValid` is the "this frame really decided a phase" observable the `PostProcess`-stage
 	// pass gates on, so a frame where `SetupFrame` bailed out early cannot consume last frame's contract.
-	if (bHdr && IsTaaEnabled())
+	//
+	// A MEASUREMENT frame (a `--debug-view` one) is not temporally jittered. The Halton phase moves the
+	// sample point by up to half a pixel every frame, and the published jitter is baked into the camera's
+	// projection by `SceneRenderer::PublishViews` -- so a value read back from a debug view would depend on
+	// WHICH frame the capture landed on, and two runs of the same camera would not be comparable pixel for
+	// pixel. UE reaches the same conclusion for a visualization view by leaving `bAllowTemporalJitter`
+	// off (`FSceneView`, `Engine/Source/Runtime/Engine/Private/SceneView.cpp`): an instrument does not move
+	// its sample point. Nothing consumes a contract on such a frame either, because the `PostProcess`
+	// chain is not recorded for it (see `SetupPasses`).
+	const bool bMeasurementFrame = IsDebugViewMeasurementFrame();
+	if (bHdr && IsTaaEnabled() && !bMeasurementFrame)
 	{
 		CurrentTaaContract = AdvanceTaaFrame(SwapchainExtent);
 		bTaaContractValid  = true;
@@ -4124,6 +4260,18 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 	{
 		bTaaContractValid = false;
 		CurrentTaaContract = FTaaFrameContract{};
+		if (bMeasurementFrame)
+		{
+			{
+				// Guarded like the getter: another thread may read the published phase.
+				const std::lock_guard Lock(ControlMutex);
+				TaaJitterPixels     = FVec2{ 0.0f, 0.0f };
+				PrevTaaJitterPixels = FVec2{ 0.0f, 0.0f };
+			}
+			// The first SCENE frame after a measurement run must not blend a history that was last written
+			// by a PBR frame which may be many frames (and camera moves) old.
+			bTaaNeedsReset = true;
+		}
 	}
 
 	// Optional transient-pool probe: an INDEPENDENT pass (it touches no scene target), so the host ledger

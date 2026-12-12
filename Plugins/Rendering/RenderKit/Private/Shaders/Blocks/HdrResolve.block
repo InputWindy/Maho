@@ -65,4 +65,4 @@ vec4 GroundBounce;   # rgb = the ground bounce, w = the bloom intensity
 vec4 FogColor;       # rgb = the fog / horizon colour, w = the bloom gather radius in pixels
 vec4 Params;         # x = tone mapper (0 AgX / 1 ACES / 2 Reinhard), y = white point, z = dither, w = sky on
 vec4 Viewport;       # xy = the target extent in pixels, zw = 1 / xy
-vec4 Params2;        # x = FXAA strength, y = FXAA relative threshold, z = absolute threshold, w reserved
+vec4 Params2;        # x = FXAA strength, y = FXAA relative threshold, z = absolute threshold, w = the resolve TYPE: 0 = the authored SCENE look, 1 = a MEASUREMENT (debug-view) frame, whose body reads neither this row's y (white point) nor `CameraUp.w` (exposure) -- see `ERenderKitResolveType`

@@ -29,6 +29,8 @@
 #include <NanoMesh/INanoMesh.h>
 #include <Render/IRender.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -121,6 +123,105 @@ struct FLocalVertexFactoryTag {};
 
 /// @brief The number of built-in meshes (`Cube=0`, `Plane=1`, `Sphere=2`); they own ids `0..2`.
 inline constexpr std::uint32_t KBuiltinMeshCount = 3;
+
+// ── THE DEBUG-VIEW MEASUREMENT CONTRACT (`--debug-view=<name>`) ───────────────────────────────────
+//
+// A shader debug view (`EGPUDrivenDebugViewType`: albedo / normal / orm / direct / indirect / shadow /
+// emissive / lights) writes the RAW LINEAR channel value into `Scene3DColorHdr` -- see
+// `GPUDriven`'s fragment stage, which substitutes the selected channel for the shaded radiance. It is a
+// MEASUREMENT of that channel, so the frame carrying it must not be exposed, tone-mapped, graded,
+// bloomed, dithered or vignetted: those are the SCENE's look, and applying a look to an instrument is
+// exactly how a bare linear `1.0` became `0..3/255` and a shadow mask was read as "the shadows are
+// almost black" (Round 6C).
+//
+// INDUSTRIAL PROVENANCE. UE 5.6 does not tone-map a visualization frame either: `IsPostProcessingEnabled`
+// returns false for a whole set of visualization show flags (`ShaderComplexity`, `VisualizeShadingModels`,
+// `VisualizeDistanceFieldAO`, `VisualizeVolumetricCloud*`, ...) at
+// `Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessing.cpp` (`IsPostProcessingEnabled`, the
+// SM5 branch), and a buffer-visualization view is routed through its own settings instead of the level's
+// look (`Engine/Source/Runtime/Engine/Private/SceneView.cpp`,
+// `FSceneView::ConfigureBufferVisualizationSettings`, called from the `AllowDebugViewmodes()` gate).
+// The decision below is that same decision expressed for THIS kit's resolve: ONE flag picks the transfer
+// function for the frame, and the measurement one is display encoding and nothing else.
+//
+// WHERE IT LIVES. `RenderKit.HdrResolve` (`Private/Shaders/KHdrResolveFragmentBody.glsl`) is the pass
+// that turns `Scene3DColorHdr` into the `R8G8B8A8_UNorm` picture, so it is the ONE place that owns the
+// transfer function -- both when the `PostProcess` chain is installed (the chain is NOT recorded for a
+// measurement frame; this pass is) and when it is absent. The three declarations below are the CPU half
+// of that shader, and `Tests/Private/DebugViewExposureTests.cpp` grades them against the compiled kernel
+// text so the two halves cannot drift.
+
+/// @brief Which transfer function the HDR resolve applies to one frame.
+enum class ERenderKitResolveType : std::uint32_t
+{
+	/// The authored SCENE look: exposure (`uHdr.CameraUp.w`) -> tone curve -> sRGB -> IGN dither, plus,
+	/// when the `PostProcess` chain owns the frame, bloom / grade / film curve / vignette / TAA / FXAA.
+	Scene = 0,
+
+	/// A debug-view MEASUREMENT: `clamp(linear)` -> sRGB -> the 8-bit target, nothing else. The exposure
+	/// multiplier is `KRenderKitMeasurementExposureScale` BY CONSTRUCTION, so no authored exposure window
+	/// (`worldFx.postProcess.minEv100/maxEv100`, auto or locked) can move the number read back.
+	Measurement = 1,
+};
+
+/// @brief The exposure multiplier a MEASUREMENT frame publishes into `uHdr.CameraUp.w`: exactly `1.0`.
+///
+/// A multiplier of exactly one is what makes "exposure bypassed" a property of the arithmetic instead of
+/// a claim: the value the debug view wrote is the value that reaches the encoder. Scaling a debug value by
+/// a large constant would be the R0-forbidden inverse (a tuning knob standing in for the missing bypass).
+inline constexpr float KRenderKitMeasurementExposureScale = 1.0f;
+
+/// @brief Selects this frame's transfer function from its debug-view state. The ONE input it may consult.
+///
+/// @param bDebugView `true` while the frame carries a shader debug view (`IGPUDrivenService::GetDebugView()
+///        != EGPUDrivenDebugViewType::None`).
+[[nodiscard]] constexpr ERenderKitResolveType SelectRenderKitResolveType(bool bDebugView) noexcept
+{
+	return bDebugView ? ERenderKitResolveType::Measurement : ERenderKitResolveType::Scene;
+}
+
+/// @brief The exposure multiplier `Type` publishes for a frame whose SCENE would use `SceneExposureScale`.
+///
+/// This is the bypass in one line: a measurement frame answers `1.0` for EVERY window, while a scene frame
+/// answers the number the authored look calibrated (`2^ExposureBias`, via `SceneExposureScale`). It takes
+/// the scene's value as an argument instead of recomputing it so the two doors -- the `PostProcess`
+/// chain's `ExposureCompensation` and this pass's `uHdr.CameraUp.w` -- keep resolving ONE number.
+[[nodiscard]] constexpr float ResolveRenderKitExposureScale(ERenderKitResolveType Type,
+	float SceneExposureScale) noexcept
+{
+	return (Type == ERenderKitResolveType::Measurement) ? KRenderKitMeasurementExposureScale
+														: SceneExposureScale;
+}
+
+/// @brief The MEASUREMENT transfer function, in display-linear: the CPU mirror of the resolve's neutral
+///        branch (`clamp(linear, 0, 1)` through the sRGB piecewise curve, and nothing before it).
+///
+/// The curve is the SAME one `PostProcessLinearToSrgb` (`KPostProcessMathGlsl`) applies -- the code the
+/// GPU stage really runs -- so a `1/255`-level agreement between this function and the picture is a real
+/// property of the pass and not of a second approximation. A NaN (a channel a shader never wrote) maps to
+/// `0`, i.e. "no data", never to a bright pixel.
+[[nodiscard]] inline float RenderKitMeasurementDisplayValue(float LinearChannel) noexcept
+{
+	// `clamp` first: the pass clamps before the curve, so an HDR value above 1.0 reads as "saturated",
+	// never as a wrapped / negative number.
+	const float Clamped = (LinearChannel != LinearChannel)
+		? 0.0f
+		: (std::min)(1.0f, (std::max)(0.0f, LinearChannel));
+	// `PostProcessLinearToSrgb`: `12.92 * x` below 0.0031308, the `1.055 * x^(1/2.4) - 0.055` above it.
+	return (Clamped <= 0.0031308f) ? (Clamped * 12.92f)
+								   : (1.055f * std::pow(Clamped, 1.0f / 2.4f) - 0.055f);
+}
+
+/// @brief `RenderKitMeasurementDisplayValue` quantised to the `R8G8B8A8_UNorm` attachment the resolve
+///        writes: the byte a caller reads back through `--capture-out`, `IRHI::ReadbackTexture` or a PNG.
+///
+/// An UNorm attachment converts a written float with round-to-nearest (`round(clamp(x, 0, 1) * 255)`),
+/// which is the `1/255` the acceptance tolerance is expressed in.
+[[nodiscard]] inline std::uint8_t RenderKitMeasurementDisplayByte(float LinearChannel) noexcept
+{
+	const float Encoded = (std::min)(1.0f, (std::max)(0.0f, RenderKitMeasurementDisplayValue(LinearChannel)));
+	return static_cast<std::uint8_t>(static_cast<std::uint32_t>(Encoded * 255.0f + 0.5f));
+}
 
 /// @brief The project-side render-kit service (implemented by the anonymous `RenderKit.dll` plugin).
 class IRenderKitService

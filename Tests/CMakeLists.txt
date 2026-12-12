@@ -72,6 +72,12 @@ set(MAHO_TEST_SOURCES
 	# `FAtmosphereParams` / pre-F4 defaults, and hostile numbers (negative, `1e999`, a degenerate shell) never
 	# become a NaN. Reached through `IProjectImporter::LoadWorldManifest`, the manifest-only door.
 	Private/ManifestAtmosphereAndLuxTests.cpp
+	# R7C: the debug view's MEASUREMENT contract -- `--debug-view` resolves `clamp(linear) -> sRGB` and
+	# nothing else, so the bytes it writes are independent of the authored `minEv100/maxEv100` window, while
+	# the scene path keeps publishing its own exposure multiplier bit for bit. Grades the CPU mirror in
+	# `RenderKit/IRenderKit.h` AND the compiled kernel literal (`Shaders/KHdrResolveFragmentBody.glsl.h`),
+	# so a resolve that moves the exposure multiply into the measurement branch is a red row.
+	Private/DebugViewExposureTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -99,7 +105,12 @@ maho_group_sources(MahoEngineContractTests)
 # it anonymously and reaches it through `Maho::GetProjectImporter()`, so not one byte of its DLL becomes a PE
 # import either.
 add_dependencies(MahoEngineContractTests Paths Config Log ECS Name Asset StandardAssets GameWorld
-	Atmosphere ProjectImporter)
+	Atmosphere ProjectImporter
+	# R7C: BUILD ORDER ONLY, for the same reason as `Atmosphere` above -- `maho_embed_shaders(RenderKit)`
+	# GENERATES `Shaders/KHdrResolveFragmentBody.glsl.h` at build time, and this suite includes that literal
+	# to grade the bytes the GPU stage really compiles. Link-wise the case uses `RenderKit.Interfaces`
+	# (header-only), so not one byte of `RenderKit.dll` becomes a PE import.
+	RenderKit)
 
 # Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
 #
@@ -127,6 +138,12 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	# plus the generated Kernel literals it exports (`Shaders/KSkyViewBody.glsl.h`). Header-only, so this
 	# is an include path: `Atmosphere.dll` is never imported, and the case runs with no device at all.
 	Atmosphere.Interfaces
+	# R7C: `RenderKit/IRenderKit.h` (the measurement contract: `ERenderKitResolveType`,
+	# `SelectRenderKitResolveType`, `ResolveRenderKitExposureScale`, `RenderKitMeasurementDisplayByte`) plus
+	# the GENERATED kernel literal `Shaders/KHdrResolveFragmentBody.glsl.h` that target exports. Header-only:
+	# `RenderKit.dll` is never imported (`dumpbin /DEPENDENTS` on this binary stays MahoRuntime.dll +
+	# MahoCore.dll + CRT + KERNEL32.dll).
+	RenderKit.Interfaces
 )
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -164,6 +181,7 @@ maho_add_contract_test(World.EntityLifecycle   world)
 maho_add_contract_test(World.EntityIdentityAndRevision world)
 maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
 maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
+maho_add_contract_test(RenderKit.DebugViewBypassesExposure renderkit)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #
