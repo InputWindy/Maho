@@ -1,0 +1,145 @@
+# ── Maho's LONG-LIVED mechanism regression suite (CTest) ────────────────────────────────────────
+#
+# WHAT THIS IS: the one entry point every future task appends its mechanism tests to. `ctest --preset
+# editor-release --output-on-failure` (and the runtime preset) runs ONE PROCESS PER CASE, so a case
+# starts from a clean service registry, a clean plugin set and a clean allocator, and a regression
+# names the mechanism it broke instead of "the big test binary failed".
+#
+# ADDING A CASE (the whole recipe, no framework to install):
+#   1. drop `<Mechanism>Tests.cpp` into `Tests/Private/` and give it a `MAHO_TEST_CASE("<Name>", ...)`;
+#   2. append the file to `MAHO_TEST_SOURCES` below;
+#   3. add ONE `maho_add_contract_test(<Name> <label>)` line -- the case name IS the CTest name.
+# No central case table, no registration edit, no third-party test dependency.
+#
+# ── R3: ZERO PLUGIN `.lib`, and that is why the test is an executable and not a plugin ──────────
+# The only import library this binary links is `MahoRuntime` (which imports `MahoCore`). Everything
+# else named below is a header-only `*.Interfaces` target -- an include path, never a link edge --
+# and every plugin DLL is installed ANONYMOUSLY at run time through `FEngineRuntime` /
+# `FModuleManager::InstallBatch` (`Config.StartupModules`). `dumpbin /DEPENDENTS` must answer
+#   MahoRuntime.dll + MahoCore.dll + CRT + KERNEL32.dll
+# and `add_dependencies` below is BUILD ORDER ONLY: it guarantees the plugin DLLs land next to the
+# executable before its first run, so not one of them contributes a PE import.
+#
+# ── Shipping carries no test binary ────────────────────────────────────────────────────────────
+# The suite is a developer/CI artefact and must NOT be a product of the configuration that ships, so
+# this target is `EXCLUDE_FROM_ALL`: it is absent from ALL_BUILD in EVERY configuration, and the four
+# non-Shipping build presets in `CMakePresets.json` name it explicitly (`targets`) right next to
+# `ALL_BUILD`. `runtime-shipping` names only `ALL_BUILD`, so the shipped shape builds no test binary
+# at all -- not one that is built and then deleted, and not one that is merely hidden.
+#
+# `EXCLUDE_FROM_DEFAULT_BUILD_SHIPPING` is the same intent one level down (per-configuration, for the
+# Visual Studio solution), kept as a second line of defence: with the target out of ALL_BUILD it has
+# nothing left to remove, but a future generator that honours the property still sees the intent.
+if(NOT BUILD_TESTING)
+	# The root `CMakeLists.txt` normally never enters this directory with the option off; the guard
+	# stays so this directory can never contribute a test target (or a CTest entry) by accident.
+	message(STATUS "[Maho] Tests disabled (BUILD_TESTING=OFF): no test target, no CTest entries")
+	return()
+endif()
+
+# The suite is only meaningful against the modules it installs: fail the CONFIGURE (not a build at
+# 3am) if a future refactor removes one of them from the tree.
+foreach(_maho_test_required_target MahoRuntime Math Log ECS)
+	if(NOT TARGET ${_maho_test_required_target})
+		message(FATAL_ERROR
+			"Tests/ requires the target '${_maho_test_required_target}', which this configure does "
+			"not define. The contract suite links MahoRuntime + header-only *.Interfaces and installs "
+			"Log / ECS anonymously at run time; a tree that cannot provide them cannot be tested.")
+	endif()
+endforeach()
+
+set(MAHO_TEST_SOURCES
+	Private/Main.cpp
+	Private/TestFramework.cpp
+	# MahoCore: FMemory tag accounting + the cross-DLL service registry.
+	Private/CoreMemoryContractTests.cpp
+	# Math: matrix / quaternion conventions and every documented degenerate fallback.
+	Private/MathGeometryTests.cpp
+	# FEngineRuntime: anonymous plugin install, service discovery, clean unload, refusal of a
+	# missing module and of a batch with a missing declared dependency.
+	Private/RuntimePluginLifecycleTests.cpp
+	# ECS: entity / component lifetime and the generational handle that invalidates stale copies.
+	Private/WorldEntityLifecycleTests.cpp
+)
+
+# `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
+# non-Shipping build presets name this target explicitly, so `cmake --build --preset editor-release`
+# still produces it before `ctest --preset editor-release` runs.
+add_executable(MahoEngineContractTests EXCLUDE_FROM_ALL
+	${MAHO_TEST_SOURCES}
+	Private/TestFramework.h
+)
+
+# Every self-built EXE allocates through MahoCore's `FMemory` like every DLL in the process: this one
+# especially, because it frees objects a plugin DLL created (and the registry instances the `ECS`
+# plugin allocates are destroyed through ITS `delete`, which resolves to the same `FMemory`).
+maho_attach_global_new(MahoEngineContractTests)
+maho_group_sources(MahoEngineContractTests)
+
+# Build-order only (see the header comment): the DLLs `Config.StartupModules` names must exist next to
+# the executable before its first run. Not one of these becomes a PE import.
+add_dependencies(MahoEngineContractTests Paths Config Log ECS)
+
+# Header-only interface targets ONLY: `MahoRuntime` is the one import library (R3).
+target_link_libraries(MahoEngineContractTests PRIVATE
+	MahoRuntime
+	# Pure header-only math (`Math/IMath.h`): no DLL, no import library, no MahoCore coupling.
+	Math
+	# `Log/ILog.h` -- include path only; `Log.dll` is installed from `StartupModules`.
+	Log.Interfaces
+	# `ECS/IECS.h` (+ `EntityQuery.h` / `EntityCommandBuffer.h`) -- include path only; `ECS.dll` is
+	# installed from `StartupModules`, and the factory arrives through `Maho::GetECSService()`.
+	ECS.Interfaces
+)
+target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
+
+if(MSVC)
+	# Tests are a developer/CI artefact, never a shipped product: the Shipping configuration of the
+	# `runtime` preset builds no test binary at all.
+	set_target_properties(MahoEngineContractTests PROPERTIES EXCLUDE_FROM_DEFAULT_BUILD_SHIPPING TRUE)
+endif()
+
+# ── CTest registration: one test per case ──────────────────────────────────────────────────────
+#
+# The CTest test name and the `MAHO_TEST_CASE` name are THE SAME STRING on purpose: one source of
+# truth, so `ctest -R World` and `MahoEngineContractTests World.EntityLifecycle` always agree, and a
+# renamed case cannot leave a stale CTest row pointing at a name the binary no longer has.
+#
+# `noTestsAction = "error"` in `CMakePresets.json` closes the "empty suite" hole one level up; these
+# entries are what an empty filter or a silently-disabled assertion cannot get past at THIS level.
+#
+# Usage: maho_add_contract_test(<case name> [<extra label>])
+function(maho_add_contract_test case_name)
+	set(_maho_labels "engine-contract")
+	if(ARGC GREATER 1)
+		list(APPEND _maho_labels ${ARGV1})
+	endif()
+
+	add_test(NAME ${case_name}
+		COMMAND "$<TARGET_FILE:MahoEngineContractTests>" ${case_name})
+	set_tests_properties(${case_name} PROPERTIES LABELS "${_maho_labels}")
+endfunction()
+
+maho_add_contract_test(Core.MemoryAndServices  core)
+maho_add_contract_test(Math.GeometryBoundaries math)
+maho_add_contract_test(Runtime.PluginLifecycle runtime)
+maho_add_contract_test(World.EntityLifecycle   world)
+
+# ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
+#
+# 1. NO CASE SELECTED must exit non-zero. An empty filter (a renamed case, a lost case, a mistyped
+#    CTest command line) can therefore never be reported as a pass -- the failure mode that makes a
+#    regression suite worthless is silence, not a red row.
+add_test(NAME Guard.EmptySelectionFails COMMAND "$<TARGET_FILE:MahoEngineContractTests>")
+set_tests_properties(Guard.EmptySelectionFails PROPERTIES
+	LABELS "engine-contract;guard"
+	WILL_FAIL TRUE)
+
+# 2. A BROKEN ASSERTION must exit non-zero. `--self-test-assertion` deliberately records two failing
+#    checks; `WILL_FAIL` inverts it, so this test FAILS the moment the assertion macros stop
+#    reporting. That is the proof that the green rows above are real assertions and not no-ops.
+add_test(NAME Guard.AssertionFailureIsReported
+	COMMAND "$<TARGET_FILE:MahoEngineContractTests>" --self-test-assertion)
+set_tests_properties(Guard.AssertionFailureIsReported PROPERTIES
+	LABELS "engine-contract;guard"
+	WILL_FAIL TRUE)

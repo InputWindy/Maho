@@ -17,7 +17,7 @@
 ///      frame therefore creates and destroys NOTHING -- no `VkImage`, no `VkBuffer`, no allocation on the
 ///      capture path.
 ///   2. ONE PARALLEL-FREE RECORDING PASS PAIR (owned by `FSwarmWorldRenderFeature`, registered ONLY in
-///      `--bus-port` / `--test-swarm` / `--terrain-world` mode):
+///      `--bus-port` / `--terrain-world` mode):
 ///        - `SwarmWorld.TerrainDirtyUpload` records `ITerrainService::RecordDirtyUploads` for this frame
 ///          slot, i.e. the 100 agents' height/splat edits reach the GPU through
 ///          `CopyBufferToTexture` from a `CpuToGpu` staging ring (`GetBlockingUploadCount()` does not
@@ -39,7 +39,7 @@
 ///      the request. `PendingEncodeJobs` is the atomic counter the host drains before it stops the bus, so
 ///      a worker can never touch a dangling service pointer.
 ///
-/// THE REPLY BODY CONTRACT (shared by the C++ swarm matrix, the Node gateway and the Python SDK):
+/// THE REPLY BODY CONTRACT (shared by the Node gateway and the Python SDK):
 ///     `[u32 width][u32 height][u8 format (0 = PNG, 1 = RGBA8)][u8 pad[3]][u32 dataBytes][dataBytes...]`
 #pragma once
 
@@ -98,7 +98,7 @@ inline constexpr float KSwarmCaptureFarZ  = 8000.0f;
 
 /// @brief The capture rig's authored key light, in LUX (A8).
 ///
-/// The capture eye has no scene environment of its own -- it renders the terrain the matrix sculpts for a
+/// The capture eye has no scene environment of its own -- it renders the terrain the agents sculpt for a
 /// swarm request -- so it authors its sun like any other caller and passes it through the engine's ONE
 /// lux -> irradiance calibration (`Maho::AtmosphereLuxToLinearSunRadiance`). `1` lux keeps the LINEAR
 /// terrain output readable in the 8-bit capture target; the value is HOST scene data, never an engine
@@ -131,7 +131,7 @@ struct FAsyncCapturePoolConfig
 	std::uint32_t QueueCapacity = KSwarmCaptureQueueCapacity;
 };
 
-/// @brief Observables the `--test-swarm` gate reports (all monotonic).
+/// @brief Monotonic capture pool counters for host telemetry.
 struct FAsyncCapturePoolStats
 {
 	std::uint64_t RequestsAccepted   = 0;
@@ -807,9 +807,7 @@ private:
 
 /// @brief The RDG feature that owns the pool's two passes (registered ONLY in swarm mode).
 ///
-/// Registering it unconditionally would move `IRenderService::GetFeatureCount()` off the frozen `4` the
-/// default matrix asserts, which is why the host mounts it exclusively for
-/// `--bus-port` / `--test-swarm` / `--terrain-world`.
+/// Mounted only in terrain and bus modes.
 class FSwarmWorldRenderFeature final : public Maho::IRenderFeature
 {
 public:

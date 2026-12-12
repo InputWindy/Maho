@@ -62,7 +62,7 @@
 #     what lets `#include "Shaders/<VarName>.glsl.h"` stay byte-for-byte unchanged;
 #   * adds the same include path INTERFACE to `<t>.Interfaces` (when that target exists), because a
 #     generated header is regularly reached through a `Public/` header and therefore has to resolve in
-#     CONSUMING targets too (`MahoSandbox` includes `<VFX/VfxGpuPipeline.h>`, GPUDriven includes
+#     CONSUMING targets too (GPUDriven includes
 #     `<PostProcess/IPostProcess.h>`, VoxelSDF includes `<StreamingCore/StreamingFeedback.h>` -- each of
 #     which contains an `#include "Shaders/..."`). This is deliberately NOT conditioned on where the
 #     `.glsl` sits: whether a `Public/` header hands a shader to consumers is a property of the header,
@@ -293,6 +293,9 @@ function(_maho_embed_shaders_flush target)
 	# call time: `maho_add_plugin` creates `<t>.Interfaces`, and a call site may legally precede it.
 	get_property(_export_dirs GLOBAL PROPERTY "MAHO_SHADER_HEADER_DIRS_${target}")
 	if(TARGET ${target}.Interfaces)
+		# Public headers can include generated shaders through several interface libraries.
+		# Propagate build order along the same chain as the include path, without linking a DLL.
+		add_dependencies(${target}.Interfaces ${_driver})
 		foreach(_directory IN LISTS _export_dirs)
 			_maho_embed_shaders_append_include_directory(
 				${target}.Interfaces "${_directory}" INTERFACE)

@@ -2,12 +2,10 @@
 #   Engine/Core        MahoCore.dll   : type-agnostic infrastructure only
 #   Engine/Runtime     MahoRuntime.dll: the thin host shell, depends on MahoCore and NOTHING else
 #   Plugins/           the engine-mechanism plugins                             [no app assumption]
-#   Projects/DefaultGame/  every concrete game / standard-asset / render-kit / editor plugin
-#   Samples/           the executables that host a project
+#   Projects/DefaultGame/  project importer and game player
+#   Samples/AgentHost/  editor host for the project and agent interfaces
 #
-# `Engine/Core -> Engine/Runtime -> Plugins -> Projects/DefaultGame -> Samples`. `Engine/` and `Plugins/`
-# never see `Projects/`: the project side includes downward, and the samples are the only place a
-# project and the engine meet.
+# Engine and Plugins never depend on Projects or on the editor host.
 cmake_minimum_required(VERSION 3.25)
 
 # `C` is enabled for exactly one reason: the Lua 5.4.7 sources vendored under `ThirdParty/lua/` are
@@ -75,7 +73,7 @@ include(MahoShaderCatalog)
 #
 # It is included BEFORE `add_subdirectory(Plugins)` on purpose: `Plugins/ShaderProgram/CMakeLists.txt`
 # exports the generated header's directory through the header-only `ShaderProgram.Interfaces` target, so
-# every Runtime module, `Tools/MahoShaderCook` and the Sandbox acceptance suite resolve
+# Runtime modules and MahoShaderCook resolve
 # `#include <ShaderRevision.generated.h>` out of their own include list -- and the header has to exist by
 # the time that target is configured.
 include(MahoShaderRevision)
@@ -88,10 +86,16 @@ include(MahoLayoutInvariants)
 #     commented-out old declarations are recognized as comments, not as violations.
 # (2) A `K...Bytes` that a `static_assert(sizeof(T) == K...Bytes)` pins must be `sizeof(T)` or the generated
 #     `K<Prefix>BlockBytes`, never a bare literal, unless it is documented as an EXTERNAL byte format.
-# Nothing enters the build graph: the check runs while configuring, so a regression stops the configure that
-# would have built it (`-DMAHO_VERIFY_HANDWRITTEN_LAYOUTS=OFF` / `-DMAHO_VERIFY_GPU_RECORD_BYTES=OFF`
+# These checks run at configure time, before build targets are generated.
 
-option(MAHO_BUILD_SAMPLES "Build sample and verification targets under Samples/" ON)
+# ── CTest: the LONG-LIVED mechanism regression entry point ─────────────────────────────────────
+#
+# `include(CTest)` defines the standard `BUILD_TESTING` option (default ON, so a plain configure
+# carries the suite) and calls `enable_testing()`, which is what makes `ctest --preset <name>` work
+# against the `testPresets` in `CMakePresets.json`. `-DBUILD_TESTING=OFF` is the documented way to
+# configure a tree with no test target at all; `Tests/` additionally keeps its binary out of the
+# `Shipping` configuration (see `Tests/CMakeLists.txt`), because a shipped build carries no tests.
+include(CTest)
 
 # Engine/ holds ONLY the pure base: Core (MahoCore.dll) + Runtime (the thin host shell).
 add_subdirectory(Engine/Core)
@@ -104,18 +108,19 @@ add_subdirectory(Engine/Runtime)
 # `Plugins/` contains the pure mechanism plugins and nothing else.
 add_subdirectory(Plugins)
 
-# The project side: every concrete asset type and the 3D render kit. It links the engine plugins'
-# header-only `.Interfaces` targets (never a `.lib`), so it is configured after them.
+# DefaultGame owns the project importer and the game player.
 add_subdirectory(Projects/DefaultGame)
 
-if(MAHO_BUILD_SAMPLES)
-	add_subdirectory(Samples/SandboxPlugin)
-	add_subdirectory(Samples/Sandbox)
-	add_subdirectory(Samples/RHIDemo)
-	# The AI-native agent host (`MahoAgentHost.exe`). Its own CMakeLists returns immediately unless
-	# MAHO_TARGET_TYPE == Editor, so a Runtime configure generates no extra target at all (and therefore
-	# never produces a `*AgentHost*` artefact in build/runtime/bin).
-	add_subdirectory(Samples/AgentHost)
+# AgentHost is an editor application. Its own target-type guard excludes it from Runtime builds.
+add_subdirectory(Samples/AgentHost)
+
+# The LONG-LIVED mechanism regression suite (CTest). Configured after every plugin it installs
+# anonymously, and only when `BUILD_TESTING` is ON; `Tests/CMakeLists.txt` keeps its executable out
+# of the `Shipping` configuration, so the shipped shape stays test-free.
+if(BUILD_TESTING)
+	add_subdirectory(Tests)
+else()
+	message(STATUS "[Maho] BUILD_TESTING=OFF: the engine contract suite (Tests/) is not configured")
 endif()
 
 # ── M4-2: `Tools/MahoShaderCook` -- the OFFLINE shader cook (Editor / `MAHO_BUILD_COMPILER=ON` only) ──
@@ -153,5 +158,5 @@ maho_finalize_shader_catalogs()
 maho_finalize_module_manifest()
 
 # Generates the Visual Studio solution folders from the real directory tree (must run after the
-# last add_subdirectory, so every target -- including ThirdParty/assimp and the samples -- exists).
+# last add_subdirectory, so every target -- including ThirdParty/assimp and AgentHost -- exists).
 maho_apply_solution_tree()

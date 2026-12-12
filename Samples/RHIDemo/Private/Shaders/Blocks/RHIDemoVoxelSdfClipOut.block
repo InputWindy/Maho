@@ -1,9 +1,0 @@
-# RHIDemoVoxelSdfClipOut.block -- the W0-2 clipmap probe's WRITE-ONLY result table (binding 12).
-#
-# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
-# Private/Shaders/Blocks/RHIDemoVoxelSdfClipOut.block)` emits KVoxelSdfClipOutBlockBytes (0) +
-# KVoxelSdfClipOutBlockGlsl; the marker sits in
-# `Private/Shaders/KVoxelSdfClipmapProbeBody.glsl`.
-block VoxelSdfClipOut buffer writeonly set 0 binding 12 cppprefix VoxelSdfClipOut;
-
-uvec2 uOut[]; # x = the distance's bit pattern (the CPU twin compares against it), y = its R8 quantisation

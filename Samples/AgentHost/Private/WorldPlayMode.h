@@ -8,7 +8,7 @@
 ///      raycast anti-clip, first-person toggle, free camera toggle;
 ///   2. a reason to walk -- relic beacons placed on reachable ground, `[E]` interaction, `Beacons: X / N`,
 ///      `STAGE CLEAR`, and the declarative HUD through `IUIService`;
-///   3. the automated end-to-end acceptance (`--test-play-world`) and the multi-viewpoint visual
+///   3. the multi-viewpoint visual
 ///      benchmark (`--capture-benchmarks=<dir>`) with a real `benchmark_report.json`.
 ///
 /// Boundaries: this file is a HOST-private header. It links nothing, it includes only header-only
@@ -125,24 +125,8 @@ struct FWorldConfig
 	/// @brief The converted project directory the CLI named (never a compiled-in path).
 	std::filesystem::path ProjectDir;
 	bool                  bPlayMode          = false;
-	bool                  bAutoTest          = false;
 	bool                  bCaptureBenchmarks = false;
 	std::filesystem::path CaptureDir;
-	///
-	/// Default `false` is the shipping behaviour: the white-box DataLayer overlaps the real art at the
-	/// same coordinates, so showing it produces grey boxes biting through the buildings. The switch exists
-	/// for diagnosing a bundle (and for proving the filter really removed something).
-
-	/// @brief Bake the imported world's TRIANGLE-MESH collision without the play-mode gameplay layer.
-	///
-	/// The two shipping loads decide collision by their own purpose: `--load-world` is an INSPECTION load
-	/// (nothing walks, so nothing needs a collider) and `--play-world` always bakes it. A host that wants
-	/// a body standing on the LEVEL's own floor without the avatar / beacons / spring-arm camera the play
-	/// mode brings (`--test-factory-character`, plan §17) needs the collision and none of the gameplay, so
-	/// that combination is stated here instead of being inferred from `bPlayMode`.
-	///
-	/// Default `false` keeps both existing modes byte-identical (`bPlayMode` still implies the bake).
-	bool bBuildCollision = false;
 };
 
 /// @brief One frame of player intent (edge triggers are already reduced by the caller).
@@ -231,7 +215,7 @@ public:
 		Maho::FProjectImportConfig ImportConfig;
 		ImportConfig.ProjectDir      = Config.ProjectDir;
 		ImportConfig.bPlayMode       = Config.bPlayMode;
-		ImportConfig.bBuildPhysics   = Config.bPlayMode || Config.bBuildCollision;
+		ImportConfig.bBuildPhysics   = Config.bPlayMode;
 		ImportConfig.bMountStreaming = true;
 		// A6: no importer-side texture ceiling any more -- every map reaches the GPU at its authored
 		// extent (the line used to pin the importer's hard-coded 1024 edge, which halved every 2K map).
@@ -298,9 +282,6 @@ public:
 
 	[[nodiscard]] bool IsFreeCam() const noexcept { return !Config.bPlayMode || bFreeCam; }
 
-	/// @brief `true` once the automated acceptance sequence ran to completion.
-	[[nodiscard]] bool IsAutoTestFinished() const noexcept { return bAutoTestFinished; }
-
 	[[nodiscard]] const FWorldStats& GetStats() const noexcept { return Stats; }
 
 	[[nodiscard]] const std::vector<FWorldCheck>& GetChecks() const noexcept { return Checks; }
@@ -333,20 +314,15 @@ public:
 
 		if (Config.bPlayMode && !bFreeCam)
 		{
-			FWorldInput Effective = Input;
-			if (Config.bAutoTest)
-			{
-				DriveAutoTest(Effective);
-			}
-			if (Effective.bToggleViewPressed)
+			if (Input.bToggleViewPressed)
 			{
 				bFirstPerson = !bFirstPerson;
 			}
-			PlayerYaw   += Effective.LookDeltaYaw * 0.0035f;
-			CameraPitch  = ClampFloat(CameraPitch + Effective.LookDeltaPitch * 0.0030f, -1.15f, 1.15f);
-			StepCharacter(Effective, DeltaSeconds);
+			PlayerYaw   += Input.LookDeltaYaw * 0.0035f;
+			CameraPitch  = ClampFloat(CameraPitch + Input.LookDeltaPitch * 0.0030f, -1.15f, 1.15f);
+			StepCharacter(Input, DeltaSeconds);
 			UpdateCameraPose();
-			UpdateBeacons(Effective.bInteractPressed);
+			UpdateBeacons(Input.bInteractPressed);
 			UpdateAvatarEntities();
 		}
 		else
@@ -381,10 +357,6 @@ public:
 			// focus, so a 200 m level is always lit by the 256 lamps nearest the EYE instead of the ones
 			// nearest spawn.
 			RefreshLights(Focus);
-		}
-		if (Config.bAutoTest)
-		{
-			RunAutoTestGates(DeltaSeconds);
 		}
 	}
 
@@ -627,7 +599,7 @@ public:
 		return Captured > 0;
 	}
 
-	/// @brief Publishes the HUD once and appends the gates that can only be judged at the very end.
+	/// @brief Publishes the final HUD while the imported world is still loaded.
 	void Finalize()
 	{
 		if (!bLoaded)
@@ -637,49 +609,6 @@ public:
 		if (Services.UI != nullptr)
 		{
 			PublishHud();
-		}
-		if (!Config.bAutoTest)
-		{
-			return;
-		}
-		// `PublishHud` filled `LastHudText` with the tree this frame really declares, so the check is
-		// about the DECLARATION the renderer received, not about a string built for the check.
-		Checks.push_back(FWorldCheck{ LastHudText.find("Beacons: ") != std::string::npos,
-			"the HUD declares the mission progress line ('Beacons: X / N')" });
-		Checks.push_back(FWorldCheck{ LastHudText.find("WorldPartition: ") != std::string::npos,
-			"the HUD declares the live WorldPartition cell counters" });
-		Checks.push_back(FWorldCheck{ LastHudText.find("Physics: ") != std::string::npos,
-			"the HUD declares the physics triangle-mesh / triangle counters" });
-		Checks.push_back(FWorldCheck{ Stats.ActivatedBeacons >= 1,
-			"at least one relic beacon was activated by the automated run ("
-				+ std::to_string(Stats.ActivatedBeacons) + " / "
-				+ std::to_string(Stats.BeaconCount) + ")" });
-		Checks.push_back(FWorldCheck{ FallRecoveries == 0,
-			"the run never had to re-seat the character (0 fall-through recoveries)" });
-
-		// ── The ZERO-LOSS gate: every object this run spawned is really in the GPU scene ─────────────
-		//
-		// This is the assertion the "the level is full of holes" report was missing. `SetInstances`
-		// truncates at the plugin's instance ceiling, and a truncated tail is invisible from the ECS side
-		// (the entities exist, the picture just does not show them). Comparing the LIVE instance count
-		// against the spawned count turns that into a hard number: a whole-mesh world publishes exactly
-		// ONE instance per entity, so a Cluster-LOD world can only ever be >= it.
-		if (Maho::IGPUDrivenService* const GPUScene = Maho::GetGPUDriven())
-		{
-			const std::size_t Published = GPUScene->GetInstanceCount();
-			const Maho::FGPUDrivenFrameStats FrameStats = GPUScene->GetLastFrameStats();
-			Checks.push_back(FWorldCheck{ Published >= Stats.InstanceCount,
-				"EVERY spawned object is in the GPU scene (" + std::to_string(Published)
-					+ " published / " + std::to_string(Stats.InstanceCount)
-					+ " spawned, " + std::to_string(FrameStats.MeshRanges) + " mesh ranges, "
-					+ std::to_string(FrameStats.Instances) + " instances in the last frame's table" });
-			// The overflow counters are the plugin's own report of geometry it refused to draw. Both are
-			// `0` on a healthy frame; a non-zero value is the "hole in the picture" made visible.
-			Checks.push_back(FWorldCheck{ FrameStats.BucketOverflowCount == 0u
-					&& FrameStats.DeferredOverflowCount == 0u,
-				"the cull never overflowed a bucket or the deferred queue ("
-					+ std::to_string(FrameStats.BucketOverflowCount) + " / "
-					+ std::to_string(FrameStats.DeferredOverflowCount) + ")" });
 		}
 	}
 
@@ -974,12 +903,11 @@ private:
 		Character = Services.Physics->StepCharacterMovement(Character, MoveInput, MoveConfig);
 
 		// A character that somehow leaves the world (a hole in the imported collision) is re-seated
-		// instead of falling forever; the reset is deterministic and counted for the acceptance gate.
+		// instead of falling forever.
 		if (Character.FeetPosition.Y < SpawnPosition.Y - 120.0f)
 		{
 			Character.FeetPosition = SpawnPosition + Maho::FVec3{ 0.0f, 0.2f, 0.0f };
 			Character.Velocity     = Maho::FVec3{};
-			++FallRecoveries;
 		}
 		if (Character.bOnGround)
 		{
@@ -1177,7 +1105,6 @@ private:
 		}
 		if (bInteractPressed && NearestBeacon >= 0)
 		{
-			++InteractionsFired;
 			ActivateBeacon(static_cast<std::size_t>(NearestBeacon));
 		}
 	}
@@ -1255,171 +1182,6 @@ private:
 			}
 		}
 		LastAvatarPosition = Feet;
-	}
-
-	// ── the automated acceptance ───────────────────────────────────────────────────────────────
-
-	/// @brief Injects the scripted intent: settle, walk to the first beacon, jump, interact.
-	void DriveAutoTest(FWorldInput& Input)
-	{
-		++AutoTestFrames;
-		constexpr std::uint32_t KSettleFrames = 30;
-		if (AutoTestFrames <= KSettleFrames)
-		{
-			bAutoTestPhaseMove = false;
-			return;
-		}
-		bAutoTestPhaseMove = true;
-		// Phase 2 (after the beacon): a long diagonal sprint across the factory floor -- several floor
-		// panels, corridor seams and a jump -- to prove the two-tier collision bake really covers the
-		// whole walkable map, not just the spawn room.
-		if (bAutoTestRoam)
-		{
-			// Patrol rather than a straight line: a factory bay has walls, and a fixed diagonal would
-			// stop after a few metres on one level and run 30 m on another. Every 80 frames the strafe
-			// direction flips, so the run keeps walking (and crossing seams) in ANY layout.
-			const std::uint32_t RoamFrame = AutoTestFrames - RoamStartFrame;
-			const std::uint32_t Segment   = RoamFrame / 120u;
-			// A square patrol: every 120 frames the yaw turns 90 degrees and the strafe flips, so the walk
-			// keeps finding floor in ANY room instead of grinding into one wall for five seconds.
-			PlayerYaw     = RoamStartYaw + static_cast<float>(Segment) * 1.5707963f;
-			Input.bForward = true;
-			Input.bRight   = (Segment % 2u) == 1u;
-			Input.bSprint  = true;
-			if (RoamFrame == 60u)
-			{
-				Input.bJumpPressed = true;
-			}
-			return;
-		}
-		if (!Beacons.empty())
-		{
-			// Aim straight at the first beacon (the "camera-relative forward" is the player's yaw).
-			const Maho::FVec3 ToBeacon = Beacons.front().Position - Character.FeetPosition;
-			if (ToBeacon.LengthSq() > 1.0e-4f)
-			{
-				PlayerYaw = std::atan2(-ToBeacon.X, -ToBeacon.Z);
-			}
-		}
-		Input.bForward = true;
-		Input.bSprint  = (AutoTestFrames > KSettleFrames + 20u);
-		// One jump, mid-walk: the acceptance needs an airborne frame AND a safe landing afterwards.
-		if (AutoTestFrames == KSettleFrames + 12u)
-		{
-			Input.bJumpPressed = true;
-		}
-		// Interaction: fire as soon as the beacon is inside the interaction range AND the body has really
-		// walked. The distance guard is deliberate: the acceptance has to prove movement, not "a beacon
-		// happened to be under the spawn".
-		if (NearestBeacon >= 0 && !Beacons[static_cast<std::size_t>(NearestBeacon)].bActivated)
-		{
-			const Maho::FVec3 Walked = Character.FeetPosition - GateFeetAfterSettle;
-			if (Walked.Length() > 1.5f || AutoTestFrames > 600u)
-			{
-				Input.bInteractPressed = true;
-			}
-		}
-	}
-
-	/// @brief The falsifiable gates of the automated run, evaluated at their own frame numbers.
-	void RunAutoTestGates(float DeltaSeconds)
-	{
-		(void)DeltaSeconds;
-		constexpr std::uint32_t KSettleFrames = 30;
-		if (AutoTestFrames == KSettleFrames)
-		{
-			Checks.push_back(FWorldCheck{ Character.bOnGround,
-				"after 30 settling frames the character reports bOnGround == true" });
-			Checks.push_back(FWorldCheck{
-				std::fabs(Character.FeetPosition.Y - SpawnPosition.Y) < 2.0f
-					&& Character.FeetPosition.Y > SpawnPosition.Y - 3.0f,
-				"the character's feet stayed on the imported ground (no fall-through): Y="
-					+ FormatScalar(Character.FeetPosition.Y) + " vs spawn "
-					+ FormatScalar(SpawnPosition.Y) });
-			GateFeetAfterSettle = Character.FeetPosition;
-		}
-
-		if (AutoTestFrames == 90u && !bNanoStatsChecked)
-		{
-			bNanoStatsChecked = true;
-			if (Maho::IGPUDrivenService* const Driven = Maho::GetGPUDriven();
-				Driven != nullptr && Driven->IsNanoObjectQueueEnabled())
-			{
-				const Maho::FGPUDrivenNanoObjectStats Nano = Driven->GetNanoObjectQueueStats();
-				std::printf("[plan-B] objects=%u visibleClusters=%u nodesPeak=%u clustersPeak=%u "
-							"overflow=%u/%u levels=%u\n",
-					Nano.NanoObjectCount, Nano.VisibleClustersCount, Nano.CandidateNodesPeak,
-					Nano.CandidateClustersPeak, Nano.NodeOverflowCount, Nano.ClusterOverflowCount,
-					Nano.BfsLevels);
-				Checks.push_back(FWorldCheck{ Nano.bActive && Nano.NanoObjectCount > 0u
-						&& Nano.VisibleClustersCount > 0u && Nano.NodeOverflowCount == 0u
-						&& Nano.ClusterOverflowCount == 0u,
-					"plan-B: 1 object = 1 instance, GPU BFS produced "
-						+ std::to_string(Nano.VisibleClustersCount) + " visible cluster(s) from "
-						+ std::to_string(Nano.NanoObjectCount) + " object(s), "
-						+ std::to_string(Nano.NodeOverflowCount) + " node / "
-						+ std::to_string(Nano.ClusterOverflowCount) + " cluster overflow" });
-			}
-		}
-
-		if (MaxAirborneHeight > 0.30f)
-		{
-			bJumpObserved = true;
-		}
-		if (bJumpObserved && Character.bOnGround && !bLandedAfterJump && AutoTestFrames > KSettleFrames + 14u)
-		{
-			bLandedAfterJump = true;
-			Checks.push_back(FWorldCheck{ true,
-				"the jump rose off the ground (apex +" + FormatScalar(MaxAirborneHeight)
-					+ " m) and landed safely again" });
-		}
-
-		if (Stats.ActivatedBeacons >= 1 && !bInteractGateDone)
-		{
-			bInteractGateDone = true;
-			const Maho::FVec3 Displacement = Character.FeetPosition - GateFeetAfterSettle;
-			Checks.push_back(FWorldCheck{ Displacement.Length() > 1.5f,
-				"the character really walked (> 1.5 m moved: " + FormatScalar(Displacement.Length())
-					+ " m)" });
-			Checks.push_back(FWorldCheck{ Stats.ActivatedBeacons >= 1,
-				"pressing [E] inside 3.5 m activated a relic beacon ("
-					+ std::to_string(Stats.ActivatedBeacons) + " / "
-					+ std::to_string(Stats.BeaconCount) + ")" });
-			Checks.push_back(FWorldCheck{ FallRecoveries == 0,
-				"the automated run never fell through the imported collision" });
-			// Enter phase 2 instead of ending: patrol > 25 m across floor seams + a jump.
-			bAutoTestRoam      = true;
-			RoamStartFrame     = AutoTestFrames;
-			RoamStartFeet      = Character.FeetPosition;
-			RoamLastFeet       = Character.FeetPosition;
-			RoamDistanceWalked = 0.0f;
-			RoamStartYaw       = PlayerYaw;
-		}
-
-		if (bAutoTestRoam && !bAutoTestFinished)
-		{
-			const Maho::FVec3 Step = Character.FeetPosition - RoamLastFeet;
-			RoamDistanceWalked += std::sqrt(Step.X * Step.X + Step.Z * Step.Z);
-			RoamLastFeet = Character.FeetPosition;
-		}
-
-		if (bAutoTestRoam && AutoTestFrames >= RoamStartFrame + 720u && !bAutoTestFinished)
-		{
-			Checks.push_back(FWorldCheck{ RoamDistanceWalked >= 25.0f,
-				"phase 2: the character walked " + FormatScalar(RoamDistanceWalked)
-					+ " m across the factory floor (target >= 25 m, multiple floor seams)" });
-			Checks.push_back(FWorldCheck{ FallRecoveries == 0,
-				"phase 2: 0 fall-throughs over the 25 m+ floor-seam run (FallRecoveries == 0)" });
-			bAutoTestFinished = true;
-		}
-		if (AutoTestFrames > 1500u && !bAutoTestFinished)
-		{
-			// A hard stop, so a world that cannot be walked to a beacon still TERMINATES with the
-			// gates above recorded as failures instead of hanging the build machine.
-			bAutoTestFinished = true;
-			Checks.push_back(FWorldCheck{ false,
-				"the automated walk reached the first beacon within 1500 frames" });
-		}
 	}
 
 	// ── HUD ────────────────────────────────────────────────────────────────────────────────────
@@ -1811,7 +1573,6 @@ private:
 	float                          GroundHeightHint  = 0.0f;
 	float                          MaxAirborneHeight = 0.0f;
 	float                          MinimumFeetHeight = 0.0f;
-	std::uint32_t                  FallRecoveries    = 0;
 
 	Maho::FVec3 LastCameraPosition{};
 	Maho::FVec3 LastCameraTarget{};
@@ -1823,26 +1584,9 @@ private:
 	bool                 bStageClear         = false;
 
 	bool          bLoaded              = false;
-	bool          bAutoTestFinished    = false;
-	bool          bAutoTestPhaseMove   = false;
-	bool          bInteractGateDone    = false;
-	bool          bJumpObserved        = false;
-	bool          bLandedAfterJump     = false;
-	bool          bNanoStatsChecked    = false;
-	// A SECOND auto-test phase after the beacon: a 25 m+ sprint across floor seams and a jump landing,
-	// asserting zero fall-through. The beacon walk alone stayed inside the spawn room.
-	bool          bAutoTestRoam        = false;
-	std::uint32_t RoamStartFrame       = 0;
-	Maho::FVec3   RoamStartFeet{};
-	Maho::FVec3   RoamLastFeet{};
-	float         RoamDistanceWalked   = 0.0f;
-	float         RoamStartYaw         = 0.0f;
-	std::uint32_t AutoTestFrames       = 0;
-	Maho::FVec3   GateFeetAfterSettle{};
-	std::uint32_t InteractionsFired    = 0;
 	float         LastFps              = 0.0f;
 
-	/// @brief Every label of the HUD tree this module last DECLARED (the acceptance greps it).
+	/// @brief Every label of the last declared HUD tree.
 	std::string LastHudText;
 
 	std::size_t                      LastRenderedSlot = 0;

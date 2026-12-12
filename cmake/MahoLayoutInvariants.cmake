@@ -31,10 +31,6 @@
 #       target again, a second cache, a second platform resolve). This invariant scans the same C++ file
 #       list invariant 2 uses, with comments and string literals blanked, and FAILS the configure on any
 #       live occurrence outside the one translation unit that legitimately OWNS the `shaderc` backend.
-#       The only other allowed reader is the Sandbox's compile-time ABSENCE DETECTOR
-#       (`Samples/Sandbox/Private/M1_ShaderFunnelTests.h`), where the names may appear ONLY in a
-#       paren-free address-of form (`&T::CompileGlslStageToSpirv`); an actual invocation there is still a
-#       violation, and the detector's own `static_assert`s fail the build if the member ever returns.
 #
 # WHY CONFIGURE TIME, AND WHY A PYTHON TOOL INSTEAD OF `file(READ)` + REGEX:
 #   All three invariants are facts about TEXT, so none needs a compiler, a GPU or a build graph: `file(GLOB)`
@@ -62,10 +58,7 @@
 #     and every entry that no longer matches a live declaration is reported on every configure until it is
 #     deleted. A NEW hand-written declaration has no entry and therefore stops the configure.
 #   * INVARIANT 2 has the marker above and an (empty) exemption ledger with the same self-cleaning rule.
-#   * INVARIANT 3 has TWO path lists, and both are as narrow as the mechanism allows: the `shaderc` backend
-#     TU (which owns the identifiers) and the Sandbox's ABSENCE DETECTOR (which may only take their
-#     address). Neither can hide a reintroduced ENTRY POINT: a declaration or a call is a `(` after the
-#     name, which the detector form does not have and which the detector's `static_assert` rejects.
+#   * INVARIANT 3 allows these names in the shaderc backend translation unit alone.
 #   All three live in the tool source below, i.e. in this file, so an exception is a reviewed line of this
 #   module and never an invisible state of a build tree.
 #
@@ -73,10 +66,6 @@
 #   229 `.glsl` scanned;   0 hand-written block declarations outside the census (40 in it);
 #   396 C++ files scanned; 87 `K...Bytes` constants pinned to a C++ type; 0 bare literals among them
 #   (3 exempt as documented external formats). Cost: ~2 s at configure time, once per configure.
-#
-# SNAPSHOT at M1 (the round invariant 3 landed): the same C++ file list, 0 legacy `CompileGlsl*ToSpirv`
-#   occurrences outside the `shaderc` backend TU and the detector's paren-free address-of forms, i.e. the
-#   130 migrated call sites stayed migrated.
 #
 # WHAT THIS CANNOT SEE (and what covers it): a GPU byte count that NO `static_assert` pins -- there is
 # nothing in the text that says "I am a record's size", and guessing from a name is precisely the kind of
@@ -224,14 +213,7 @@ worth what the build can KEEP: one plugin that re-declares a compile entry point
 calls one, re-opens the funnel silently -- a second cache, a second platform resolve, a compiler name in a
 Runtime plugin. So every live occurrence of the identifier in the C++ file list is a configure ERROR.
 
-Two path lists, and nothing else:
-  * `LEGACY_COMPILE_OWNER_FILES` -- the ONE `shaderc` translation unit. It owns the identifiers; a future
-    backend refactor may name them freely.
-  * `LEGACY_COMPILE_DETECTOR_FILES` -- the Sandbox's compile-time ABSENCE DETECTOR. Its job is to spell the
-    deleted members' NAMES in a paren-free address-of form (`&T::CompileGlslStageToSpirv`, a `requires`
-    expression, a `std::void_t`), which cannot invoke or declare anything, and whose very presence makes
-    the detector's `static_assert` fail the build the moment the member exists again. A `(` after the name
-    -- the shape of a call OR of a declaration -- is therefore STILL a violation in this file.
+Only the shaderc translation unit in LEGACY_COMPILE_OWNER_FILES owns these identifiers.
 Everything else is scanned identically to invariant 2: `strip_code` first, so a comment or a string
 literal that mentions the old name (and there are many, kept as history) is not a violation.
 """
@@ -372,17 +354,6 @@ LEGACY_COMPILE_OWNER_FILES = (
     "Plugins/Rendering/ShaderProgramCompiler/Private/ShaderCompilerBackend.h",
     "Plugins/Rendering/ShaderProgramCompiler/Private/ShaderCompilerBackend.cpp",
 )
-
-# The Sandbox's compile-time ABSENCE DETECTOR: the only legitimate reader of a DELETED name. It may only
-# use the paren-free address-of form, which is checked below -- a call or a declaration (`(` after the
-# name) is still a violation here, so this list cannot be used to put an entry point back.
-LEGACY_COMPILE_DETECTOR_FILES = (
-    "Samples/Sandbox/Private/M1_ShaderFunnelTests.h",
-)
-
-# The shape a call or a DECLARATION has: the name, then an argument list. Used ONLY to tighten the detector
-# file, where the paren-free forms are the whole point.
-LEGACY_COMPILE_CALL_SHAPE = re.compile(r"\bCompileGlsl(?:Stage)?ToSpirv(?:WithDiagnostics)?\s*\(")
 
 
 def force_utf8_standard_streams():
@@ -694,9 +665,7 @@ def check_record_bytes(root, manifest, report):
 def check_legacy_shader_compile(root, manifest, report):
     entries = read_manifest(manifest)
     owners = set(LEGACY_COMPILE_OWNER_FILES)
-    detectors = set(LEGACY_COMPILE_DETECTOR_FILES)
     violations = []
-    detector_uses = []
     for path in entries:
         if path in owners:
             continue
@@ -704,36 +673,21 @@ def check_legacy_shader_compile(root, manifest, report):
         code = strip_code(source)
         for match in LEGACY_COMPILE_IDENTIFIER.finditer(code):
             line = line_of(code, match.start())
-            if path in detectors:
-                call = LEGACY_COMPILE_CALL_SHAPE.match(code, match.start())
-                if call is None:
-                    detector_uses.append((path, line, match.group(0)))
-                    continue
-                violations.append((path, line, match.group(0),
-                                   "a parenthesised form in the absence detector is a call or a "
-                                   "declaration, not a detection"))
-                continue
-            violations.append((path, line, match.group(0), ""))
+            violations.append((path, line, match.group(0)))
     report.append("[funnel] %d C++ file(s) scanned for a resurrected `CompileGlsl*ToSpirv` entry point"
                   % len(entries))
-    for path, line, name in detector_uses:
-        report.append("[detector] %s:%d names `%s` without calling it (the absence detector at work)"
-                      % (path, line, name))
-    for path, line, name, reason in violations:
-        detail = (" -- %s" % reason) if reason else ""
-        report.append("[violation] %s:%d `%s`%s" % (path, line, name, detail))
-    for path, line, name, reason in violations:
-        detail = (" (%s)" % reason) if reason else ""
+    for path, line, name in violations:
+        report.append("[violation] %s:%d %s" % (path, line, name))
         sys.stderr.write(
-            "[maho_layout] error: %s:%d: `%s` came back%s -- M1 deleted the `IRenderService` compile entry "
+            "[maho_layout] error: %s:%d: `%s` came back -- M1 deleted the `IRenderService` compile entry "
             "points and moved every call site onto `IShaderProgramLibrary` (content key + ShaderDDC + "
             "the reverse-registered `ShaderProgramCompiler`); re-introducing one re-opens the funnel "
             "(`docs/MAHO_M1_SHADER_FUNNEL_AND_CATALOG_PLAN.md` section 1.4). Compile through "
             "`Maho::GetShaderProgramLibrary()->AcquireProgram(Id, Stage, Defines, Platform, ...)` or "
             "`AcquireProgramForDevice(...)`, or -- for GLSL text a tool legitimately holds -- through "
-            "`AcquireGlslStage(...)`\n" % (path, line, name, detail))
-    note("shader funnel: %d C++ file(s), %d legacy compile entry point(s) outside the backend, "
-         "%d detector mention(s)" % (len(entries), len(violations), len(detector_uses)))
+            "`AcquireGlslStage(...)`\n" % (path, line, name))
+    note("shader funnel: %d C++ file(s), %d legacy compile entry point(s) outside the backend"
+         % (len(entries), len(violations)))
     return violations
 
 

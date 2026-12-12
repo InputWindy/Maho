@@ -1,9 +1,0 @@
-# RHIDemoSurfaceCacheSkyOut.block -- the P3.9 sky probe's WRITE-ONLY radiance table (binding 12).
-#
-# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
-# Private/Shaders/Blocks/RHIDemoSurfaceCacheSkyOut.block)` emits
-# KSurfaceCacheSkyOutBlockBytes (0) + KSurfaceCacheSkyOutBlockGlsl; the marker sits in
-# `Private/Shaders/KSurfaceCacheSkyProbeBody.glsl`.
-block SurfaceCacheSkyOut buffer writeonly set 0 binding 12 cppprefix SurfaceCacheSkyOut;
-
-vec4 uSkyOut[]; # the raw cube radiance of each requested direction, one row per lane

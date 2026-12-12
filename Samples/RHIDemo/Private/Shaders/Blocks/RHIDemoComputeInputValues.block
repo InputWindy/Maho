@@ -1,8 +1,0 @@
-# RHIDemoComputeInputValues.block -- the `B4` compute kernel's READ table (binding 12).
-#
-# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
-# Private/Shaders/Blocks/RHIDemoComputeInputValues.block)` emits KComputeInputBlockBytes (0) +
-# KComputeInputBlockGlsl; the marker sits in `Private/Shaders/KComputeShaderGlsl.glsl`.
-block InputValues buffer set 0 binding 12 cppprefix ComputeInput;
-
-float InValues[]; # the 256 input elements the dispatch scales and offsets

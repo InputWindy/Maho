@@ -11,10 +11,7 @@
       "hidden": true,
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
-      "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "MAHO_BUILD_SAMPLES": "ON"
-      }
+      "binaryDir": "${sourceDir}/build/${presetName}"
     },
     {
       "name": "runtime",
@@ -38,10 +35,7 @@
       "name": "ninja-base",
       "hidden": true,
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "MAHO_BUILD_SAMPLES": "ON"
-      }
+      "binaryDir": "${sourceDir}/build/${presetName}"
     },
     {
       "name": "ninja-runtime",
@@ -65,28 +59,49 @@
   "buildPresets": [
     {
       "name": "runtime-debug",
+      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
       "configurePreset": "runtime",
-      "configuration": "Debug"
+      "configuration": "Debug",
+      "targets": [
+        "ALL_BUILD",
+        "MahoEngineContractTests"
+      ]
     },
     {
       "name": "runtime-release",
+      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
       "configurePreset": "runtime",
-      "configuration": "Release"
+      "configuration": "Release",
+      "targets": [
+        "ALL_BUILD",
+        "MahoEngineContractTests"
+      ]
     },
     {
       "name": "runtime-shipping",
+      "description": "The shipped shape: ALL_BUILD only. The contract suite is EXCLUDE_FROM_ALL, so no test binary is produced.",
       "configurePreset": "runtime",
       "configuration": "Shipping"
     },
     {
       "name": "editor-debug",
+      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
       "configurePreset": "editor",
-      "configuration": "Debug"
+      "configuration": "Debug",
+      "targets": [
+        "ALL_BUILD",
+        "MahoEngineContractTests"
+      ]
     },
     {
       "name": "editor-release",
+      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
       "configurePreset": "editor",
-      "configuration": "Release"
+      "configuration": "Release",
+      "targets": [
+        "ALL_BUILD",
+        "MahoEngineContractTests"
+      ]
     },
     {
       "name": "ninja-runtime-debug",
@@ -97,6 +112,56 @@
       "name": "ninja-editor-debug",
       "configurePreset": "ninja-editor",
       "configuration": "Debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "runtime-debug",
+      "displayName": "Runtime Debug - ctest (engine contract suite)",
+      "configurePreset": "runtime",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "runtime-release",
+      "displayName": "Runtime Release - ctest (engine contract suite)",
+      "configurePreset": "runtime",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "editor-debug",
+      "displayName": "Editor Debug - ctest (engine contract suite)",
+      "configurePreset": "editor",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "editor-release",
+      "displayName": "Editor Release - ctest (engine contract suite)",
+      "configurePreset": "editor",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
     }
   ]
 }

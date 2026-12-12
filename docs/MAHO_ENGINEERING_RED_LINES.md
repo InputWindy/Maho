@@ -86,11 +86,11 @@
 ### 运行时正确性
 - **R13**：**0 Vulkan Validation Error / Warning**（默认 48-cube 场景与 `MahoStudio` 原生场景包实测均须归零）。
 - **R14**：**0 GPU 句柄泄漏**（退出时所有纹理/缓冲/管线/描述符必须释放并有回归断言）。
-- **R15**：`MahoSandbox` 全量断言 **0 failures**；新增机制必须新增对应单测（含数学边界与数值稳定性）。
+- **R15**：CTest 长期机制单测（`Tests/`）全量断言 **0 failures / 0 skipped**（`ctest --preset editor-release --output-on-failure` 与 `ctest --preset runtime-release --output-on-failure`）；新增机制必须新增对应单测（含数学边界与数值稳定性），并在 `Tests/CMakeLists.txt` 注册一行 `maho_add_contract_test`。
 - **R16**：禁止阻塞式 GPU 回读进入每帧路径（`WaitIdle` / 同步 readback 仅允许出现在诊断与测试中）。
 
 ### 验证靶场（唯一认可的客观标尺）
-- **R17**：默认 48-cube 场景 + `MahoSandbox` 单元测试，以及独立仓库 `MahoStudio` 的 DCC 算子管线产出的原生场景包。引擎不再直接消费 UE 转换工程。
+- **R17**：默认 48-cube 场景 + CTest 长期机制单测（`Tests/`，`ctest --preset <editor|runtime>-release --output-on-failure`）+ 五套构建预设（`runtime-{debug,release,shipping}`、`editor-{debug,release}`），以及独立仓库 `MahoStudio` 的 DCC 算子管线产出的原生场景包。引擎不再直接消费 UE 转换工程。
 - **R18**：视觉与渲染验收以默认场景、原生场景包及定量/结构化检查为准；像素指标（PSNR/SSIM/亮度分布）只作为**辅助**，机位/焦距不匹配时不得单独作为验收依据。
 
 ### 提交纪律
@@ -124,7 +124,7 @@
 [ ] R11 零本机绝对路径
 [ ] R13 零 Validation
 [ ] R14 零 GPU 泄漏
-[ ] R15 Sandbox 零失败 + 新机制有单测
+[ ] R15 CTest 零失败 + 新机制有单测
 [ ] R21 没在脏树上用 git restore / checkout --
 [ ] R22 shader 在 Shaders/*.glsl，源码树无 .glsl.h
 ```

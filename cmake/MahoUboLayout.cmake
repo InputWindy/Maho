@@ -1252,13 +1252,8 @@ function(_maho_ubo_layout_flush target)
 	add_dependencies(${target} ${_driver})
 	set_property(GLOBAL APPEND PROPERTY MAHO_UBO_LAYOUT_TARGETS "${target}")
 
-	# Export the build-side directory through the header-only `<t>.Interfaces` target as well. A
-	# generated header is normally reached through a PRIVATE header of this plugin
-	# (`GPUDrivenInternal.h`), but `GPUDrivenShaders.h` is ALSO included by test translation units of
-	# `MahoSandbox` (through a relative path) and defines an inline assembler that splices the generated
-	# GLSL text. Those TUs link only `<t>.Interfaces`, so without this export the quoted include inside
-	# that header resolves in the plugin and fails everywhere else -- a C1083 in a project that does not
-	# mention UBO layouts at all. Exactly the reason `maho_embed_shaders` exports its directory here too.
+	# Inline shader assembly can include the generated layout. Consumers of the header-only
+	# interface need the build-side directory just as they do for embedded GLSL.
 	get_property(_export_dirs GLOBAL PROPERTY "MAHO_UBO_LAYOUT_DIRS_${target}")
 	if(TARGET ${target}.Interfaces)
 		foreach(_directory IN LISTS _export_dirs)

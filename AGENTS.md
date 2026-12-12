@@ -54,7 +54,7 @@
 | R11 | 零本机绝对路径入库 |
 | R13 | 0 Vulkan Validation Error / Warning |
 | R14 | 0 GPU 句柄泄漏 |
-| R15 | `MahoSandbox` 0 failures，新机制必须有单测 |
+| R15 | CTest 长期机制单测 0 failures（`ctest --preset editor-release --output-on-failure`），新机制必须有单测 |
 | R19 | 执行器内部禁止 `git commit`，提交走脱敏流程 |
 | R20 | UE 5.6 源码语料库永远只读 |
 | R21 | **禁止在脏工作树上用 `git restore <path>` / `git checkout -- <path>`**：会用索引或 HEAD 覆盖工作区，丢掉并行会话的未提交工作。撤销暂存只用 `git restore --staged <path>` |
@@ -66,11 +66,15 @@
 
 引擎的验证目标只有下列两项，二者都不依赖任何外部引擎转换工程：
 
-### (a) 默认 48-cube 场景 + `MahoSandbox` 单元测试
+### (a) 默认 48-cube 场景 + CTest 长期机制单测 + 五套构建预设
 
-- **基准场景**：默认 48-cube 场景，用于渲染与运行链路的日常回归。
-- **单元测试**：`MahoSandbox` 必须 0 failures；任何新机制都必须有自己的单测（见 R15）。
-- 验收以默认场景与单测结果为准，不得用一次性截图、临时关卡或私有视角替代。
+- **基准场景**：默认 48-cube 场景，用于渲染与运行链路的日常回归（`MahoAgentHost.exe --headless --width=640 --height=360 --frames=30`）。
+- **机制单测**：仓库唯一的长期回归入口是 `Tests/`（CTest），必须 **0 failures / 0 skipped**；任何新机制都必须有自己的单测（见 R15）。
+  - `ctest --preset editor-release --output-on-failure`
+  - `ctest --preset runtime-release --output-on-failure`
+  - 用例一进程一个，空套件/空过滤必须以非零退出；新增用例只需要在 `Tests/Private/` 加一个 `.cpp` + 在 `Tests/CMakeLists.txt` 加一行 `maho_add_contract_test`，不另建测试工程。
+- **五套构建预设**：`runtime-{debug,release,shipping}` 与 `editor-{debug,release}` 全部真实编译通过、MSVC `/W4` 0 Error / 0 Warning（见 R7）。
+- 验收以默认场景、CTest 结果与五套构建为准，不得用一次性截图、临时关卡或私有视角替代。
 
 ### (b) 独立仓库 `MahoStudio` 的 DCC 算子管线产出的原生场景包
 

@@ -53,9 +53,8 @@
 #
 # `MAHO_BUILD_COMPILER` is the transition switch of the F3-F7 split:
 #   - an `Editor` configure ALWAYS builds every `TYPE Compiler` plugin (they are the editor's tools);
-#   - a `Runtime` configure builds them while this option is ON (M0..M4, so the existing Runtime hosts
-#     and the Sandbox can still compile GLSL in-process) and skips them entirely when it is OFF (the
-#     M5 ship shape: a Runtime tree that contains no compiler DLL and no `shaderc` object at all).
+#   - Runtime hosts can compile GLSL in-process when this option is ON. Turning it OFF excludes
+#     compiler DLLs and shaderc from the Runtime build.
 #
 # The switch can never be used to smuggle a compiler into a Runtime module: `maho_finalize_module_manifest()`
 # (below, called once from the root `CMakeLists.txt`) refuses at CONFIGURE time any dependency edge from a
@@ -367,7 +366,7 @@ endfunction()
 #    absent from a ship" claim in `docs/MAHO_RENDERING_FOUNDATION_F3_F7_UNIFIED_CONTRACT.md` §1.2 would
 #    be prose instead of a build fact.
 # 2) `${CMAKE_BINARY_DIR}/ModuleManifest.json` -- the machine-readable answer to "what does this build
-#    contain", consumed by `maho ship` (copy only `type == Runtime`) and by the Sandbox acceptance test.
+#    contain", consumed by `maho ship` (copy only `type == Runtime`).
 #    Module order is sorted by name, so two configures of the same tree produce byte-identical JSON.
 function(maho_finalize_module_manifest)
 	_maho_parse_plugin_registry(_maho_names _maho_types)

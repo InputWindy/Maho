@@ -1,8 +1,0 @@
-# RHIDemoComputeOutputValues.block -- the `B4` compute kernel's WRITE table (binding 13).
-#
-# `maho_generate_ubo_layout(TARGET MahoRHIDemo BLOCKS
-# Private/Shaders/Blocks/RHIDemoComputeOutputValues.block)` emits KComputeOutputBlockBytes (0) +
-# KComputeOutputBlockGlsl; the marker sits in `Private/Shaders/KComputeShaderGlsl.glsl`.
-block OutputValues buffer set 0 binding 13 cppprefix ComputeOutput;
-
-float OutValues[]; # the transformed elements the readback is compared against
