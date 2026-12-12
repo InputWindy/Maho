@@ -15,7 +15,14 @@
 // which is what makes the page cache worth having. This stage is that per-page init for Maho's
 // colour-target page raster: the fragment stage it is paired with (`KVsmPageRasterFragmentBodyGlsl.glsl`)
 // writes `floatBitsToUint(gl_FragCoord.z)`, so a full-page triangle at `z = 0` writes the far plane into the
-// page's colour texels, and the depth attachment receives `0` under Reverse-Z at the same time.
+// page's colour texels.
+//
+// THE DEPTH ATTACHMENT MUST BE RESET HERE TOO, and that is a PIPELINE property, not this shader's: the
+// `VSM.PageInit` pipeline therefore runs with the depth test ENABLED and `CompareOp::Always`, because Vulkan
+// disables depth writes whenever `depthTestEnable` is `VK_FALSE`. A colour-only init leaves the previous
+// frame's nearest occluder in the attachment, every later caster then fails `Greater`, and the page reads
+// "far" forever (fully lit) -- `VsmMath.h` section 3c-2 models that contract and the
+// `Vsm.SamplingDepthSpaceContract` case locks it.
 //
 // `gl_Position = (corner * 2 - 1, 0, 1)` for `gl_VertexIndex` 0, 1, 2 gives `(-1,-1)`, `(3,-1)`, `(-1,3)`: the
 // standard oversized triangle, clipped to the page's viewport/scissor by the rasteriser.
