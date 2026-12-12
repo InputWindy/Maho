@@ -65,6 +65,13 @@ maho_add_plugin(
 		Config.Interfaces
 		Log.Interfaces
 		VFS.Interfaces
+		# `GPUDriven/IGPUDriven.h`: the OWNER of the shader debug view (`EGPUDrivenDebugViewType`). The HDR
+		# resolve asks it whether THIS frame is a measurement (`IGPUDrivenService::GetDebugView`, reached
+		# anonymously through `Maho::GetGPUDriven()`), which is what selects the neutral transfer function
+		# (`ERenderKitResolveType`). HEADER-ONLY: this adds an include path and NO import, so a host that
+		# never installs `GPUDriven.dll` resolves `Scene` frames and `dumpbin /DEPENDENTS` still reports
+		# `MahoCore.dll + CRT + KERNEL32.dll`.
+		GPUDriven.Interfaces
 )
 
 # ── GLSL sources (pure `.glsl`, embedded at BUILD time)
