@@ -95,6 +95,11 @@ namespace Maho::AtmosphereShaders
 /// (`Engine/Shaders/Private/SkyAtmosphere.usf:1333`) and multiplies both the single- and the
 /// multiple-scattered term by it (`:697`). The contract is stated once, in
 /// `AtmosphereScaleSkyRadianceBySunIlluminance`, and the `static_assert` below pins this literal to it.
+///
+/// It also owns the LUT's LOWER HEMISPHERE: its V axis maps the whole sphere, so the texels below the
+/// horizon are rays that end on the planet, and the kernel terminates each of them on the ground's own
+/// Lambertian bounce (`KAtmosphereSkyViewGroundBounceToken`, UE `SkyAtmosphere.usf:766-777`). The two
+/// `static_assert`s below pin that term and its position relative to the illuminance multiply.
 #include "Shaders/KSkyViewBody.glsl.h"
 
 static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyRadianceSunIlluminanceToken)
@@ -104,6 +109,30 @@ static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyRadianceSunIllum
 	"sky whose brightness does not depend on the sun at all -- plausible at the demo's 3.14 intensity, and "
 	"3..24/255 of pure black in a world authored in real lux (D3). The factor is "
 	"`AtmosphereScaleSkyRadianceBySunIlluminance` in `Atmosphere/IAtmosphere.h`.");
+
+// ── The GROUND HEMISPHERE: the lower half of the sky-view LUT is the planet, not a void ──────────
+//
+// The LUT's V axis maps the whole sphere, so every texel below v == 0.5 is a ray that ends on the ground.
+// A kernel that leaves those texels at the march's aerial perspective alone stores 1e-4..1e-3 of the sun's
+// illuminance there -- EXACTLY ZERO in 8 bits under any authored exposure window -- and a camera that sees
+// past the end of the level's geometry renders a hard black hole under a bright sky (measured: DuskMarket
+// `V01_Final` at 1368x632, `cam_closeup` 8.5e5 of its 8.6e5 below-horizon pixels at pure (0,0,0)).
+//
+// The term is UE's ground bounce (`Engine/Shaders/Private/SkyAtmosphere.usf:766-777`), and it must precede
+// the illuminance multiply: it is a transfer PER UNIT SUN ILLUMINANCE, so adding it afterwards would light
+// the planet with a squared sun (and adding it before is what makes the horizon continuous with the ground
+// the pass hands over to). Both facts are pinned here, at BUILD time.
+static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyViewGroundBounceToken)
+		!= std::string_view::npos,
+	"`KSkyViewBody.glsl` MUST terminate a ground-hitting view ray on the planet's own Lambertian bounce "
+	"(`uLut.uGeometry.w / KATM_PI`, UE `SkyAtmosphere.usf:766-777`): without it the LUT's whole lower "
+	"hemisphere is the aerial perspective of a few hundred metres of air, i.e. pure black after any "
+	"authored exposure window, and every pixel a level's geometry does not reach renders as a hole.");
+static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyViewGroundBounceToken)
+		< std::string_view(KSkyViewBody).find(KAtmosphereSkyRadianceSunIlluminanceToken),
+	"`KSkyViewBody.glsl` MUST add the ground bounce BEFORE it multiplies by `uLut.uSunIlluminance.rgb`: "
+	"the bounce is a transfer per unit sun illuminance like the rest of the accumulation, so a kernel that "
+	"adds it after the multiply lights the ground with the sun squared.");
 
 /// @brief The Froxel `scatter` pass: one invocation per voxel.
 ///

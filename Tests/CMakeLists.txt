@@ -67,6 +67,13 @@ set(MAHO_TEST_SOURCES
 	# against the CPU mirror, the physical twilight it must produce, and the SkyViewLUT kernel LITERAL
 	# that is compiled (so a kernel that stops reading the sun is a red row, not a black picture).
 	Private/AtmosphereSkyIlluminanceTests.cpp
+	# Round 9B (S1): the sky-view LUT's LOWER HEMISPHERE. A ground-hitting view ray terminates on the
+	# planet's own Lambertian bounce (UE `SkyAtmosphere.usf:766-777`), so a downward direction is a real
+	# radiance -- positive in every channel, and never brighter than the lit ground it stands for -- for
+	# every camera pose, altitude and sun elevation. Before this round that half of the LUT carried only the
+	# aerial perspective of a few hundred metres of air, i.e. pure (0,0,0) after any authored exposure
+	# window: a hard black band wherever a level's geometry stops short of the horizon.
+	Private/AtmosphereGroundRayTests.cpp
 	# R6B: the parse-side contract for `worldFx.skyAtmosphere` (the eleven physical atmosphere fields) and
 	# `intensityUnit: "Lux"` -- authored values arrive verbatim, a bundle that predates both fields keeps the
 	# `FAtmosphereParams` / pre-F4 defaults, and hostile numbers (negative, `1e999`, a degenerate shell) never
@@ -207,6 +214,7 @@ maho_add_contract_test(Runtime.PluginLifecycle runtime)
 maho_add_contract_test(World.EntityLifecycle   world)
 maho_add_contract_test(World.EntityIdentityAndRevision world)
 maho_add_contract_test(Atmosphere.SunIlluminanceScaling atmosphere)
+maho_add_contract_test(Atmosphere.GroundRayRadiance atmosphere)
 maho_add_contract_test(Importer.ManifestAtmosphereAndLux importer)
 maho_add_contract_test(Material.SsboCapacityContract material)
 maho_add_contract_test(RenderKit.DebugViewBypassesExposure renderkit)

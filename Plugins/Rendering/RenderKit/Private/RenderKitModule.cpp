@@ -1017,14 +1017,24 @@ private:
 	/// @brief `true` once the "fog recorded" line has been logged (once per process, not per frame).
 	bool bAtmosphereFogLogged = false;
 
-	// ── THE DEBUG-VIEW MEASUREMENT SWITCH (see `IsDebugViewMeasurementFrame`) ─────────────────────
+	// ── THE DEBUG-VIEW RESOLVE STATE (see `IsDebugViewMeasurementFrame`) ─────────────────────────
 	//
-	// This field is the LOG's contract, not the render path's: the transfer function is selected from
-	// `IsDebugViewMeasurementFrame()` on every frame (a `--debug-view` run can be switched at any time
-	// through `IGPUDrivenService::SetDebugView`), while the log prints ONCE per TRANSITION, so a 25-frame
-	// capture is a handful of lines instead of 25 -- and a normal run prints nothing new at all.
-	/// @brief The measurement state the last logged line described.
-	bool bDebugViewResolveActive = false;
+	// These two fields are the LOG's contract, not the render path's: the transfer function is selected
+	// from `IsDebugViewMeasurementFrame()` on every frame (a `--debug-view` run can be switched at any
+	// time through `IGPUDrivenService::SetDebugView`), while the line prints ONCE per TRANSITION, so a
+	// 25-frame capture is a handful of lines instead of 25 -- and a normal run prints nothing new at all.
+	//
+	// They are the WHOLE description that line prints -- WHICH transfer function, WHICH debug view -- so
+	// they are also the state the transition is measured against: switching from one debug channel to
+	// another changes what the frame means and must print a line, and that used to be invisible because
+	// only the measurement BOOLEAN was tracked. Keeping the pair in the feature (rather than as locals
+	// that exist only to be formatted into the `MAHO_LOG_INFO` arguments) is what keeps the line's inputs
+	// LIVE in Shipping too, where `MAHO_LOG_INFO` expands to `((void)0)` and such a local is dead code
+	// (C4189 at /W4) with no log left to justify it.
+	/// @brief The transfer function the last logged line described (`Scene` before the first one).
+	Maho::ERenderKitResolveType LastResolveType = Maho::ERenderKitResolveType::Scene;
+	/// @brief The debug view the last logged line described (`None` before the first one).
+	Maho::EGPUDrivenDebugViewType LastDebugView = Maho::EGPUDrivenDebugViewType::None;
 
 	/// @brief THIS frame's TAA contract, resolved in `SetupFrame` (`Setup` stage) and consumed by
 	///        `RenderKit.HdrPostProcess` (`PostProcess` stage).
@@ -3121,11 +3131,16 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 		(DebugViewOwner != nullptr) ? DebugViewOwner->GetDebugView() : Maho::EGPUDrivenDebugViewType::None;
 	const bool bMeasurement = Owner.IsDebugViewMeasurementFrame();
 	const Maho::ERenderKitResolveType ResolveType = Maho::SelectRenderKitResolveType(bMeasurement);
-	const char* const ResolveTypeName =
-		(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene";
-	if (Owner.bDebugViewResolveActive != bMeasurement)
+	// THE TRANSITION IS MEASURED AGAINST THE WHOLE DESCRIBED STATE -- the transfer function AND the debug
+	// view -- because that pair is exactly what the lines below print. Both are read on EVERY frame (the
+	// comparison and the store are the live use), so this costs nothing in Shipping, where the lines
+	// themselves compile away; a pair of locals that existed only as `MAHO_LOG_INFO` arguments would be
+	// dead code there and a C4189 at /W4. It is also the more honest predicate: switching from one debug
+	// channel to another keeps the measurement branch but changes what the picture MEANS, so it prints.
+	if (Owner.LastResolveType != ResolveType || Owner.LastDebugView != DebugView)
 	{
-		Owner.bDebugViewResolveActive = bMeasurement;
+		Owner.LastResolveType = ResolveType;
+		Owner.LastDebugView   = DebugView;
 		if (bMeasurement)
 		{
 			// The line an acceptance run greps for. It is emitted ONCE per transition, not per frame: a
@@ -3136,15 +3151,23 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 				"(the authored EV100 window / tone curve / grade / bloom / vignette / dither are NOT "
 				"applied), fog composite skipped",
 				std::string(Maho::GpuDrivenDebugViewTypeName(DebugView)),
-				static_cast<std::uint32_t>(DebugView), ResolveTypeName,
+				static_cast<std::uint32_t>(DebugView),
+				(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene",
 				static_cast<double>(Maho::KRenderKitMeasurementExposureScale));
 		}
 		else
 		{
-			Maho::IPostProcessService* const Chain = Maho::GetPostProcess();
+			// The exposure's OWNER is resolved INSIDE the argument list on purpose: in Shipping
+			// `MAHO_LOG_INFO` is `((void)0)`, an argument is not compiled at all, whereas a named local
+			// would be dead code there -- the C4189 this shape replaced.
 			MAHO_LOG_INFO("RenderKit",
 				"resolve back to the scene transfer function (exposure {} restored, transfer function {})",
-				(Chain != nullptr && Chain->IsInitialized()) ? "chain" : "this pass's", ResolveTypeName);
+				[]() -> const char*
+				{
+					Maho::IPostProcessService* const Chain = Maho::GetPostProcess();
+					return (Chain != nullptr && Chain->IsInitialized()) ? "chain" : "this pass's";
+				}(),
+				(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene");
 		}
 	}
 

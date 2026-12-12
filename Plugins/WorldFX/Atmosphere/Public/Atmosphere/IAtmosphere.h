@@ -448,6 +448,26 @@ inline constexpr float KAtmosphereMaxSunLux = 1.0e5f;
 /// kernel is a BUILD failure and a red CTest, not a picture somebody has to notice.
 inline constexpr std::string_view KAtmosphereSkyRadianceSunIlluminanceToken = "uLut.uSunIlluminance.rgb";
 
+/// @brief The exact GLSL arithmetic a sky LUT kernel terminates a GROUND-HITTING view ray with.
+///
+/// The sky-view LUT's V axis maps the whole sphere, so half of its texels describe rays that end on the
+/// planet. Such a ray does not end at zero: the light that comes back along it is the planet's own
+/// Lambertian bounce -- `albedo / PI` of the sunlight that lands there, seen through the view
+/// transmittance -- which is UE's ground bounce, the `Ground && tMax == tBottom` branch of
+/// `IntegrateSingleScatteredLuminance` (`Engine/Shaders/Private/SkyAtmosphere.usf:766-777`). The albedo
+/// rides in `FAtmosphereLutUniforms::Geometry.w` as one Rec.709 luminance
+/// (`AtmosphereGroundAlbedoLuminance`), which is why the term is spelled `... Geometry.w / PI`.
+///
+/// Without it the lower hemisphere of the LUT carries only the aerial perspective of a few hundred metres
+/// of air: below the quantisation step of any authored exposure window, i.e. a pure black hole under a
+/// bright sky wherever the level's geometry does not reach the horizon.
+///
+/// Pinned twice, like the illuminance token: the plugin `static_assert`s that its `KSkyViewBody` literal
+/// carries this term AND that it precedes the illuminance multiply (the term is a transfer per unit sun
+/// illuminance, so a kernel that added it afterwards would light the ground with a squared sun), and
+/// `Tests/Atmosphere.GroundRayRadiance` re-checks the same two facts plus the radiometry.
+inline constexpr std::string_view KAtmosphereSkyViewGroundBounceToken = "uLut.uGeometry.w / KATM_PI";
+
 /// @brief `radiance = transfer * SunIlluminance`, per channel: the ONE sky/illuminance contract.
 ///
 /// @param UnitIlluminanceTransfer The LUT integration's output: radiance PER UNIT of incoming sun
@@ -770,11 +790,22 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 // an approximation would make the reference wrong in the same direction as the thing it grades. What the
 // reference therefore grades is the TRANSFER the sky is built from, and -- with the illuminance applied --
 // the two properties a sky must have under ANY sun: exact zero at zero illuminance, exact linearity in it.
+//
+// It DOES reproduce the kernel's GROUND HEMISPHERE, because that half of the LUT is not an approximation
+// but a closed form of the ray: a view direction that ends on the planet carries the ground bounce
+// (`KAtmosphereSkyViewGroundBounceToken`, UE `SkyAtmosphere.usf:766-777`) on top of the march. Mirroring
+// it is what lets `Tests/Atmosphere.GroundRayRadiance` assert that a downward direction is neither zero
+// nor brighter than the lit ground -- the two properties the black horizon band broke and the reason this
+// reference is the only place the lower hemisphere can be graded with no device.
 
 /// @brief The CPU reference of one sky-view direction's FIRST-ORDER sky radiance (`rgb`, linear).
 ///
 /// The result ALREADY carries the sun's illuminance (`AtmosphereScaleSkyRadianceBySunIlluminance`), so it
 /// is a radiance in the scene's units, directly comparable with a BRDF's output -- not a transfer.
+///
+/// A ray that ends on the planet also carries the planet's own Lambertian bounce, exactly like the kernel
+/// (`KSkyViewBody.glsl`'s `if (bHitGround)` block), so a DOWNWARD direction is a real radiance under any
+/// lit sun instead of the `{0,0,0}` the LUT used to hold below the horizon.
 ///
 /// @param Params        the physical sky state (`FAtmosphereParams`): radii, densities, sun direction and
 ///                      sun illuminance. A non-positive `RayleighScaleHeightKm` / `MieScaleHeightKm`
@@ -806,9 +837,13 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 	const float RayleighScaleHeight = (std::max)(Params.RayleighScaleHeightKm, 1.0e-4f);
 	const float MieScaleHeight      = (std::max)(Params.MieScaleHeightKm, 1.0e-4f);
 
-	// The analytic ray solve of `AtmosphereRayLength` (`KAtmosphereLutGlsl.glsl`), branch for branch.
-	const auto RayLength = [PlanetRadius, TopRadius](float SampleRadius, float CosZenith)
+	// The analytic ray solve of `AtmosphereRayLength` (`KAtmosphereLutGlsl.glsl`), branch for branch --
+	// including the `out bool bHitGround` the GLSL half reports, because the ground hemisphere below is
+	// the ONE branch of the kernel that depends on it.
+	const auto RayLength = [PlanetRadius, TopRadius](
+							   float SampleRadius, float CosZenith, bool& bOutHitGround)
 	{
+		bOutHitGround    = false;
 		const float B    = SampleRadius * CosZenith;
 		const float Disc = B * B - (SampleRadius * SampleRadius - TopRadius * TopRadius);
 		if (Disc < 0.0f)
@@ -822,6 +857,7 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 			const float ToGround = -B - std::sqrt(DiscG);
 			if (ToGround > 0.0f && ToGround < ToTop)
 			{
+				bOutHitGround = true;
 				return ToGround;
 			}
 		}
@@ -856,7 +892,8 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 	// with the same midpoint quadrature instead of sampled out of the LUT.
 	const auto SunTransmittance = [&](float SampleRadius, float CosZenith)
 	{
-		const float Length = RayLength(SampleRadius, CosZenith);
+		bool        bSunHitGround = false; // the sun path never uses the ground hemisphere of the LUT
+		const float Length        = RayLength(SampleRadius, CosZenith, bSunHitGround);
 		if (!(Length > 0.0f))
 		{
 			return FVec3{ 1.0f, 1.0f, 1.0f }; // the ray leaves the shell immediately: no extinction
@@ -878,7 +915,8 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 		return FVec3{ std::exp(-OpticalDepth.X), std::exp(-OpticalDepth.Y), std::exp(-OpticalDepth.Z) };
 	};
 
-	const float PathLength = RayLength(CameraRadius, Direction.Y);
+	bool        bHitGround = false;
+	const float PathLength = RayLength(CameraRadius, Direction.Y, bHitGround);
 	if (!(PathLength > 0.0f))
 	{
 		return FVec3{};
@@ -925,6 +963,29 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 		ViewTransmittance =
 			Mul(ViewTransmittance, FVec3{ std::exp(-SigmaT.X * Step), std::exp(-SigmaT.Y * Step),
 									   std::exp(-SigmaT.Z * Step) });
+	}
+
+	// ── THE GROUND HEMISPHERE (the kernel's `if (bHitGround)` block, term for term) ─────────────────
+	//
+	// A ray that ends on the planet does not end at zero: the light that comes back along it is the
+	// planet's own Lambertian bounce -- `albedo / PI` of the sunlight that lands on the hit point, seen
+	// through the view transmittance -- which is UE's ground bounce
+	// (`Engine/Shaders/Private/SkyAtmosphere.usf:766-777`) and the same term `KMultiScatteringBody`
+	// bounces. It is a TRANSFER per unit sun illuminance, so it is added BEFORE the scale below,
+	// exactly like the march's own in-scatter.
+	if (bHitGround)
+	{
+		const float HitX = Direction.X * PathLength;
+		const float HitY = CameraRadius + Direction.Y * PathLength;
+		const float HitZ = Direction.Z * PathLength;
+		const float HitRadius =
+			(std::max)(std::sqrt(HitX * HitX + HitY * HitY + HitZ * HitZ), 1.0e-6f);
+		const float HitCosSun =
+			(HitX * SunDirection.X + HitY * SunDirection.Y + HitZ * SunDirection.Z) / HitRadius;
+		const FVec3 HitSunT = SunTransmittance(HitRadius, HitCosSun);
+		const float GroundWeight = (std::max)(HitCosSun, 0.0f)
+			* AtmosphereGroundAlbedoLuminance(Params.GroundAlbedo) / KSkyPi;
+		Accumulated += Mul(HitSunT, ViewTransmittance) * GroundWeight;
 	}
 
 	return AtmosphereScaleSkyRadianceBySunIlluminance(Accumulated, Params.SunIlluminance);

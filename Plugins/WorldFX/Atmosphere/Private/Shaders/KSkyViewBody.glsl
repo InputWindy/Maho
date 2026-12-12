@@ -70,6 +70,48 @@ void main()
     ViewTransmittance *= exp(-SigmaT * Step);
   }
 
+  // ── THE GROUND HEMISPHERE: a ray that ends on the planet does not end at zero ────────────────────
+  //
+  // The LUT's V axis maps the WHOLE sphere, so its lower half IS the planet: `AtmosphereSkyViewDirection`
+  // hands back a downward direction for every texel below v == 0.5, `AtmosphereRayLength` stops the march
+  // at the ground and reports `bHitGround`. Without the term below, that half stores nothing but the
+  // AERIAL PERSPECTIVE of the last few hundred metres of air -- 1e-4 .. 1e-3 of the sun's illuminance,
+  // i.e. EXACTLY ZERO once an authored exposure window (DuskMarket locks minEv100 == maxEv100 == 7.15)
+  // maps it into 8 bits. A camera that sees past the end of the level's geometry -- a block floating over
+  // the void, the band between a finite ground plane and the true horizon -- then renders a hard pure
+  // black hole under a bright sky, and no project-side field can express it: the sky LUT had no value
+  // there at all.
+  //
+  // The term is UE's GROUND BOUNCE, `Engine/Shaders/Private/SkyAtmosphere.usf:766-777`:
+  //
+  //     if (Ground && tMax == tBottom)
+  //         L += Light0Illuminance * TransmittanceToLight0 * Throughput * saturate(NdotL0)
+  //              * Atmosphere.GroundAlbedo.rgb / PI;
+  //
+  // i.e. a Lambertian planet lit by the same sun, seen through the view transmittance. Every factor is
+  // already in hand: the hit point is `Radius + Direction * Length`, its up vector is the surface normal,
+  // the transmittance to the sun is ONE LUT fetch, `ViewTransmittance` is the march's own throughput to
+  // the hit point, and `uLut.uGeometry.w` is the ground albedo luminance the CPU packs there
+  // (`AtmosphereGroundAlbedoLuminance`, Rec.709 -- ONE scalar, so the bounce is achromatic by
+  // construction, exactly like `KMultiScatteringBody`'s). It is a TRANSFER per unit sun illuminance, so
+  // it must be added BEFORE the illuminance multiplies the accumulation below -- adding it after would
+  // light the planet with a squared sun.
+  //
+  // Why the sky can never outshine the ground it stands for: `ViewTransmittance <= 1`, the sun's
+  // transmittance is `<= 1` and `max(NdotL, 0) <= 1`, so the added radiance is at most
+  // `albedoLuminance / PI` times the sun's illuminance -- the albedo's own ceiling -- while the air in
+  // front of the hit point can only dim it. That holds at EVERY view direction, camera altitude and sun
+  // elevation, because the term is a closed form of the ray with no branch on the pose.
+  if (bHitGround)
+  {
+    vec3  HitPosition = vec3(Direction.x * Length, Radius + Direction.y * Length, Direction.z * Length);
+    float HitRadius   = max(length(HitPosition), 1.0e-6);
+    vec3  HitUp       = HitPosition / HitRadius;
+    float HitCosSun   = dot(HitUp, SunDirection);
+    vec3  HitSunT     = AtmosphereSampleSunTransmittance(HitRadius, HitCosSun);
+    Accumulated += HitSunT * ViewTransmittance * max(HitCosSun, 0.0) * uLut.uGeometry.w / KATM_PI;
+  }
+
   // ── THE SUN'S ILLUMINANCE: everything above is a TRANSFER, not a radiance ───────────────────────
   //
   // `Phase * SunT` has the sun's illuminance factored OUT: it carries the Rayleigh / Mie coefficients,
