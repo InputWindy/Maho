@@ -140,19 +140,16 @@ static_assert(sizeof(FVsmRasterPushConstants) == KVsmRasterPushBlockBytes,
 static_assert(KVsmRasterPushOffset_WorldToPageClip == 0u && KVsmRasterPushSpan_WorldToPageClip == 64u,
 	"the raster push is ONE `mat4` at byte 0: the recording site `memcpy`s 16 floats into it");
 
-/// @brief The `ndc -> uv` scale-bias (`u = 0.5 * ndc.x + 0.5`, `z` untouched) every projection folds in.
-///
-/// Folding it in is what lets the sampler work in UV space directly, and it is why the raster's per-page
-/// clip can be derived from the same matrix with one extra scale.
-[[nodiscard]] FMat4 VsmMakeUvScaleBias() noexcept
-{
-	FMat4 Result = FMat4::Identity();
-	Result.At(0, 0) = 0.5f;
-	Result.At(3, 0) = 0.5f;
-	Result.At(1, 1) = 0.5f;
-	Result.At(3, 1) = 0.5f;
-	return Result;
-}
+// ── The `ndc -> uv` scale-bias lives in `VsmMath.h`, not here ──────────────────────────────────────
+//
+// `VsmMakeUvScaleBias` used to be a private helper of this anonymous namespace. It is the step that
+// decides the DEPTH space: it remaps `x` / `y` into `[0, 1]` and deliberately leaves `z` untouched, which
+// is what makes the page raster's `gl_FragCoord.z` and the sampler's `ShadowUvz.z` the SAME quantity
+// (`VsmMath.h` section 1b states that chain once). The consumer of that contract -- the
+// `Vsm.SamplingDepthSpaceContract` case, which has to build the very `WorldToShadowUV` this file uploads --
+// cannot reach a private helper, and a second copy in the test would be exactly the "two spellings of one
+// formula" drift this repository forbids. So it is ONE public function in the CPU reference, and this TU
+// only calls it.
 
 // ── `uv -> page clip` for one page lives in `VsmMath.h` (`VsmMakePageClipFromUvForMip`), not here ──────
 //
@@ -2266,10 +2263,23 @@ bool FVirtualShadowMapModule::CompilePipelines()
 	InitDesc.StorageImageBindingCount = 0;
 	InitDesc.CullMode = ERHICullMode::None;
 	InitDesc.FrontFace = ERHIFrontFace::CounterClockwise;
-	// The init WRITES the far plane and must not be rejected by an empty page: no depth test (there is
-	// nothing to compare against — the page may hold any previous frame's content), depth write on so the
-	// attachment ends at `0` as well.
-	InitDesc.bDepthTest = false;
+	// ── THE INIT MUST WRITE **BOTH** ATTACHMENTS ────────────────────────────────────────────────────
+	//
+	// The page's depth field lives in TWO storages at once: the pool's `R32_UINT` texel (what the sampler
+	// reads) and this `D32_SFloat` attachment (what decides which caster wins, `Greater` under Reverse-Z).
+	// UE keeps only the first because its raster `InterlockedMax`es the pool UAV after the page was cleared
+	// to `0` (`ShadowDepthPixelShader.usf:105-121`, `VirtualShadowMapPhysicalPageManagement.usf:868-892`);
+	// a hardware depth test cannot atomic-max, so this pass has to reset both — and a HALF reset is worse
+	// than none: the colour would go back to "far" while the depth attachment kept the PREVIOUS frame's
+	// nearest occluder, every caster would then fail `Greater`, and the page would permanently read "far",
+	// i.e. the sun fully lit from the second frame onward (`VsmMath.h` section 3c-2).
+	//
+	// `bDepthTest` therefore has to be TRUE. Vulkan disables depth WRITES whenever `depthTestEnable` is
+	// `VK_FALSE` — "Depth writes are always disabled when depthTestEnable is VK_FALSE" — so the previous
+	// `bDepthTest = false / bDepthWrite = true` pair wrote the colour and silently left the attachment
+	// untouched. `CompareOp::Always` keeps the "the init can never be rejected" intent: it is a compare that
+	// always passes, not an absent test.
+	InitDesc.bDepthTest = true;
 	InitDesc.bDepthWrite = true;
 	InitDesc.DepthCompareOp = ERHICompareOp::Always;
 	InitDesc.bDepthBias = false;
@@ -2924,7 +2934,8 @@ bool FVirtualShadowMapModule::RecordPhysicalPageRaster(IRHI& InRhi, IRHICommandL
 	{
 		const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
 		const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
-		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
+		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, KVsmRasterViewportMinDepth,
+			KVsmRasterViewportMaxDepth);
 		List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
 			KVsmPageSize, KVsmPageSize);
 		FVsmRasterPushConstants Push;
@@ -3277,7 +3288,8 @@ void FVirtualShadowMapModule::RecordPageInitDraws(IRHICommandList& List,
 	{
 		const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
 		const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
-		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
+		List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, KVsmRasterViewportMinDepth,
+			KVsmRasterViewportMaxDepth);
 		List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
 			KVsmPageSize, KVsmPageSize);
 		List.Draw(3u);
@@ -3487,7 +3499,8 @@ bool FVirtualShadowMapModule::RecordMeshPhysicalPageRaster(IRHI& InRhi, IRHIComm
 
 			const float OriginX = static_cast<float>(Item.PhysPageX * KVsmPageSize);
 			const float OriginY = static_cast<float>(Item.PhysPageY * KVsmPageSize);
-			List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, 0.0f, 1.0f);
+			List.SetViewport(OriginX, OriginY, PageEdge, PageEdge, KVsmRasterViewportMinDepth,
+				KVsmRasterViewportMaxDepth);
 			List.SetScissor(static_cast<std::int32_t>(OriginX), static_cast<std::int32_t>(OriginY),
 				KVsmPageSize, KVsmPageSize);
 

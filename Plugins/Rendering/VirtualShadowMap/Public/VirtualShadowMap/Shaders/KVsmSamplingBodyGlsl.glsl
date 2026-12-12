@@ -229,8 +229,22 @@ uint VsmResolveMipFromFootprint(float FootprintInLevel0Texels, bool bUseReceiver
 
 /// @brief One biased depth compare (the hard-shadow / debug path).
 ///
-/// @param Bias In normalized Reverse-Z units. A NEGATIVE bias moves the comparison toward the light, which
-///             is the direction that suppresses self-shadow acne without moving the shadow.
+/// @param Bias In normalized Reverse-Z units, ADDED to the receiver's depth and therefore a lift TOWARD the
+///             light (`Sample.Depth > ReferenceDepth + Bias`): the stored depth has to be that much nearer
+///             before it counts as an occluder, which is what suppresses self-shadow acne without moving the
+///             shadow. A NEGATIVE bias would move the comparison the other way and make acne worse. UE does
+///             the same with the opposite spelling, subtracting the bias from the SAMPLED depth
+///             (`VirtualShadowMapProjectionCommon.ush:428-430`); the two are the same inequality.
+///
+/// THE DEPTH SPACE. `ShadowUvz.z` is the SAME device depth the page raster stores
+/// (`KVsmPageRasterFragmentBodyGlsl.glsl`'s `floatBitsToUint(gl_FragCoord.z)`), and that identity is a
+/// property of the projection, not of this function: `VsmMakeReverseZOrtho` already emits Vulkan clip `z`
+/// in `[0, 1]` (1 at the near end), `VsmMakeUvScaleBias` leaves `z` untouched, and the page raster's
+/// viewport depth range is `[0, 1]` (`KVsmRasterViewportMinDepth/MaxDepth`), so the rasteriser's
+/// `z_f = Min + z_ndc * (Max - Min)` is the identity. Do NOT "fix" a missing shadow by remapping `z` here:
+/// `z * 0.5 + 0.5` belongs to a GL-style `[-1, 1]` clip space, and applying it on one side only is exactly
+/// the divergence `Vsm.SamplingDepthSpaceContract` is written to catch. `VsmMath.h` section 1b is the
+/// authoritative statement of this chain.
 float VsmSampleShadowSingleTap(usampler2D PhysicalPool, VsmShadowSampler Sampler, vec3 WorldPosition,
   float Bias)
 {

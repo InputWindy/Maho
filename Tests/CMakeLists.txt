@@ -92,6 +92,13 @@ set(MAHO_TEST_SOURCES
 	# shape a page draw command reads) and page coverage >= 99 % for a caster set that blankets the footprint.
 	# Graded against `VirtualShadowMap/VsmMath.h` §3d with no device and no service.
 	Private/VsmGpuPageChainContractTests.cpp
+	# Round 9C: the DEPTH SPACE of the page pool -- the value the page raster writes (`gl_FragCoord.z`)
+	# and the value the sampler compares (`ShadowUvz.z`) must be one quantity, a receiver must not shadow
+	# itself, `ZNear` / `ZFar` must map to 1 / 0 in both spaces, and a re-rendered page must end up with the
+	# SAME depth it had in frame 1 (a per-page init that resets only the pool colour leaves the depth
+	# attachment stale and the page permanently reading "far"). Graded against `VirtualShadowMap/VsmMath.h`
+	# §1b and §3c-2 with no device at all.
+	Private/VsmSamplingDepthSpaceTests.cpp
 )
 
 # `EXCLUDE_FROM_ALL`: not part of ANY configuration's ALL_BUILD (see the header comment). The four
@@ -212,6 +219,9 @@ maho_add_contract_test(Material.SsboCapacityContract material)
 maho_add_contract_test(RenderKit.DebugViewBypassesExposure renderkit)
 maho_add_contract_test(Vsm.SunShadowContract vsm)
 maho_add_contract_test(Vsm.GpuPageChainContract vsm)
+# Round 9C: the one depth quantity a virtual shadow map has (write == read), the self-shadow floor and the
+# `ZNear` / `ZFar` ends of the range, plus the two-storage invariant a re-rendered page depends on.
+maho_add_contract_test(Vsm.SamplingDepthSpaceContract vsm)
 
 # ── The two negative controls that keep the suite from ever "passing quietly" ───────────────────
 #

@@ -133,9 +133,9 @@ namespace Maho
 
 /// @brief Builds a **Reverse-Z** orthographic `view -> clip` with an explicit depth range.
 ///
-/// `z_ndc == 1` at `ZNear` (nearest to the light) and `z_ndc == 0` at `ZFar`, which is what the physical
-/// pool's `imageAtomicMax(uintBitsToFloat...)` requires: for a non-negative float the IEEE-754 bit pattern
-/// is monotone in the value, so "keep the maximum bits" keeps the NEAREST occluder.
+/// `z_ndc == 1` at `ZNear` (nearest to the light) and `z_ndc == 0` at `ZFar`. The clip-space `z` is already
+/// in Vulkan's `[0, 1]` window, i.e. it is the DEVICE depth itself and needs no `* 0.5 + 0.5` remap anywhere
+/// downstream (see §1b, which states that contract once and is what the sampler compares against).
 ///
 /// `HalfExtent` is the half width in light view units, so light-view `x == HalfExtent` maps to `x_ndc == 1`.
 [[nodiscard]] inline FVsmMat4D VsmMakeReverseZOrtho(double HalfExtent, double ZNear,
@@ -160,8 +160,86 @@ namespace Maho
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// 2) S2 — the 17-level clipmap
+// 1b) THE DEPTH-SPACE CONTRACT — what the page raster WRITES vs. what the sampler READS
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// A virtual shadow map has exactly ONE depth quantity, and it has to mean the same thing on both sides of
+// the physical pool:
+//
+//   WRITE (`KVsmPageRasterFragmentBodyGlsl.glsl:6`): `floatBitsToUint(gl_FragCoord.z)`
+//   READ  (`KVsmSamplingBodyGlsl.glsl:242-253`):      `ShadowUvz.z = (WorldToShadowUV * world).z / .w`
+//
+// They agree because every step from light-view depth to `gl_FragCoord.z` is the IDENTITY on `z`:
+//
+//   light-view z --`VsmMakeReverseZOrtho`--> clip z in [0, 1]   (Vulkan / UE convention, §1 above)
+//   clip z       --`VsmMakeUvScaleBias`----> uv z == clip z      (`At(2,2) == 1`, `At(3,2) == 0`)
+//   clip z       --viewport depth range---> device z == clip z  ([0, 1], `VsmRasterDeviceDepthFromNdc`)
+//
+// `gl_FragCoord.z` IS the device depth: Vulkan's viewport transform is `z_f = Min + z_ndc * (Max - Min)`,
+// `IRHI.h:839-840` defaults the range to `[0, 1]`, and both page-raster call sites pass those numbers
+// explicitly. UE 5.6 lives in the same space: its raster stores `asuint(SvPosition.z)`
+// (`Engine/Shaders/Private/ShadowDepthPixelShader.usf:105-121`) and its sampler compares that against
+// `ShadowUVz.z` (`Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapProjectionCommon.ush:403-430`),
+// while its `ClipToUVScaleTranslate` leaves `z` untouched exactly like `VsmMakeUvScaleBias`.
+//
+// The two mistakes this section exists to keep impossible are therefore both one-sided remaps: multiplying
+// the READ or the WRITE side by `z * 0.5 + 0.5` (a GL-style `[-1, 1]` clip z, which a Vulkan projection
+// never produces), or treating `ShadowUvz.z` as a linear distance rather than as device depth. Neither may
+// be "fixed" on one side: the projection above is the single truth source and both ends read it.
+
+/// @brief The `ndc -> uv` scale-bias: `u = 0.5 * ndc.x + 0.5`, `v = 0.5 * ndc.y + 0.5`, **`z` untouched**.
+///
+/// Every projection record folds this in (`AppendClipmapProjections` / `AppendLocalLightProjections`), which
+/// is what lets the sampler work in UV space directly and what lets the page raster derive its per-page clip
+/// matrix from the same record. The `z` row stays the identity because the chain above must not gain a step:
+/// a scale here would silently put the writer in a different depth space from the reader.
+[[nodiscard]] inline FMat4 VsmMakeUvScaleBias() noexcept
+{
+	FMat4 Result = FMat4::Identity();
+	Result.At(0, 0) = 0.5f;
+	Result.At(3, 0) = 0.5f;
+	Result.At(1, 1) = 0.5f;
+	Result.At(3, 1) = 0.5f;
+	return Result;
+}
+
+/// @brief The page raster's viewport depth range (`IRHICommandList::SetViewport`'s `MinDepth` / `MaxDepth`).
+///
+/// A GL-style renderer would use `[-1, 1]` here, and then `gl_FragCoord.z` and the sampler's `ShadowUvz.z`
+/// WOULD differ by `* 0.5 + 0.5`. Vulkan's window is `[0, 1]`, so the transform is the identity on `z` and
+/// these two constants are what make that a stated fact instead of a coincidence of two literals.
+inline constexpr float KVsmRasterViewportMinDepth = 0.0f;
+inline constexpr float KVsmRasterViewportMaxDepth = 1.0f;
+
+/// @brief `gl_FragCoord.z` for a clip-space `z`: Vulkan's viewport depth transform, `z_f = Min + z_ndc*(Max-Min)`.
+///
+/// With `KVsmRasterViewportMinDepth/MaxDepth` this is the identity; the function exists so the contract test
+/// evaluates the SAME expression the hardware does rather than asserting `a == a`.
+[[nodiscard]] inline constexpr float VsmRasterDeviceDepthFromNdc(float NdcZ) noexcept
+{
+	return KVsmRasterViewportMinDepth
+		+ (NdcZ * (KVsmRasterViewportMaxDepth - KVsmRasterViewportMinDepth));
+}
+
+/// @brief One biased depth compare — the single-tap path's entire decision
+///        (`KVsmSamplingBodyGlsl.glsl:252-253`).
+///
+/// Reverse-Z: a SMALLER stored value is FARTHER, so the receiver is LIT unless a NEARER occluder exists.
+/// Kept here as well as in GLSL so the CPU contract test grades the inequality the shader runs, including
+/// the SIGN of `Bias`: because it is ADDED to the receiver's depth, a POSITIVE bias is a lift toward the
+/// light — the stored depth must beat the receiver by that much before it counts as an occluder, which is
+/// what suppresses self-shadow acne without moving the shadow. The shipped `Config.DepthBias` is positive
+/// (`+1.0e-4`, published unnegated by `SceneShadowFeeder`), and a `ZRangeScale == 1` level of 64 m radius
+/// makes it `1.0e-4 * 128 m = 1.28 cm` at level 0, doubling with every coarser level's radius.
+[[nodiscard]] inline float VsmSampleShadowSingleTapReference(float StoredDepth, float ReferenceDepth,
+	float Bias) noexcept
+{
+	return (StoredDepth > (ReferenceDepth + Bias)) ? 0.0f : 1.0f;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
+// 2) S2 — the 17-level clipmap
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
 
 /// @brief The world-space RADIUS of one absolute clipmap level.
 ///
@@ -1005,9 +1083,79 @@ using FVsmPageResidentFn = bool (*)(const void* Context, std::uint32_t VsmIndex,
 	return VsmMakePageClipFromUvForMip(PageX, PageY, 0u);
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
+// 3c-2) THE PHYSICAL PAGE'S DEPTH FIELD — the two storages that must be written together
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Maho's page raster keeps "the nearest occluder" in TWO storages, produced by ONE fragment
+// (`KVsmPageRasterFragmentBodyGlsl.glsl`):
+//
+//   * the POOL texel (an `R32_UINT` colour attachment) — the value the sampler reads through
+//     `VsmSampleResidentPage`, i.e. `floatBitsToUint(gl_FragCoord.z)`;
+//   * the DEPTH ATTACHMENT (`D32_SFloat`) — what decides WHICH fragment wins (`Greater` under Reverse-Z).
+//
+// UE needs only the first, because its raster writes the pool UAV with `InterlockedMax`
+// (`Engine/Shaders/Private/ShadowDepthPixelShader.usf:105-121`) after the page was cleared to `0`
+// (`.../VirtualShadowMaps/VirtualShadowMapPhysicalPageManagement.usf:868-892`): there, the "keep the maximum"
+// state IS the pool. A hardware depth test cannot atomic-max, so Maho's equivalent additionally requires the
+// two storages to be INITIALISED to the far plane together and WRITTEN together — a property of pipeline
+// state that no compiler and no single-sided depth value can check.
+//
+// The failure mode of a partial init is not "a slightly wrong shadow". The colour is reset to the far plane,
+// the depth attachment still holds the PREVIOUS frame's nearest occluder, every caster then fails `Greater`,
+// the page keeps reading "far", and the sun is fully lit from the second frame onward — with the page chain,
+// the page table and the draw list all provably correct. `FVsmRasterPageDepthField` below is that contract in
+// CPU form; the `Vsm.SamplingDepthSpaceContract` case drives it exactly as the pass does (init -> rasterise ->
+// init -> rasterise) and demands that a page re-rendered in frame N ends up with the SAME field as one
+// rendered in frame 1.
+
+/// @brief The far plane in the page raster's device-depth space: what an initialised page's depth FIELD holds.
+///
+/// Reverse-Z far == `0` (`VsmMakeReverseZOrtho` maps `z_view == ZFar` to `z_ndc == 0`), and it is the same
+/// zero the pool's `R32_UINT` texel carries (`floatBitsToUint(0.0f) == 0`), which is why one value can
+/// initialise both storages.
+inline constexpr float KVsmPageInitDepth = 0.0f;
+
+/// @brief One physical texel's depth, as the page-raster pass produces it (§3c-2).
+struct FVsmRasterPageDepthField
+{
+	/// @brief The pool value the sampler reads (Reverse-Z device depth; `0` = far plane).
+	float PoolDepth = KVsmPageInitDepth;
+
+	/// @brief The hardware depth attachment's value (`Greater` keeps the nearest occluder).
+	float DepthAttachment = KVsmPageInitDepth;
+
+	/// @brief The per-page init draw: BOTH storages return to the far plane.
+	///
+	/// This is `RecordPageInitDraws` + `PageInitPipeline`. The init pass must run with the depth test
+	/// ENABLED and `CompareOp::Always`, because Vulkan disables depth WRITES whenever
+	/// `depthTestEnable == VK_FALSE` — a "depth write without a depth test" does not exist in that API.
+	void Init() noexcept
+	{
+		PoolDepth = KVsmPageInitDepth;
+		DepthAttachment = KVsmPageInitDepth;
+	}
+
+	/// @brief One caster fragment; `true` when it passed the depth test and therefore WROTE the pool.
+	///
+	/// The order is the mechanism's: test against the depth attachment first, then write both. A fragment at
+	/// exactly the stored depth does NOT pass (strict `Greater`), which is why the init has to happen before
+	/// the casters of every re-rendered page.
+	bool Rasterize(float FragmentDepth) noexcept
+	{
+		if (!(FragmentDepth > DepthAttachment))
+		{
+			return false;
+		}
+		DepthAttachment = FragmentDepth;
+		PoolDepth = FragmentDepth;
+		return true;
+	}
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
 // 3d) O6 — the page ↔ caster bucket: which casters ONE page must draw, as one `[first, count)` range
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════════════════════════════════════
 //
 // **What O6 is.** UE does not draw a page's casters by walking every instance: `CullPerPageDrawCommandsCs`
 // (`Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapBuildPerPageDrawCommands.usf:150-430`) tests each
