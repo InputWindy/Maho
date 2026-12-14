@@ -846,6 +846,8 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		const FChildResult Demo = RunChildProcess(PlayerPath,
 			{ "--demo", "--headless", "--width=640", "--height=360", "--frames=30",
 				"--shader-library=" + ShaderArgument,
+				"--perf-report=" + WideToUtf8((Root / "demo-perf.json").wstring()),
+				"--perf-warmup=2", "--perf-steps=25",
 				"--capture=" + WideToUtf8(CapturePath.wstring()),
 				"--runtime-report=" + WideToUtf8(ReportPath.wstring()) },
 			Root, "demo", 600000u);
@@ -890,6 +892,14 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		// cannot carry -- the 48-cube scene really ran, and the device really came back with nothing live
 		// and nothing reclaimed.
 		std::int64_t Number = 0;
+		const auto Perf = ReadFileText(Root / "demo-perf.json");
+		bool Complete = false;
+		MAHO_TEST_CHECK(Context, TryReadJsonBool(Perf, "complete", Complete) && Complete);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "sampleCount", Number) && Number == 25);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "step", Number) && Number == 3);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "entityCount", Number) && Number == 49);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "taskSpanCount", Number) && Number > 0);
+		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "Simulation.World"));
 		MAHO_TEST_CHECK_MSG(Context, TryReadJsonNumber(Report, "framesCompleted", Number) && Number == 30,
 			"the demo must have completed all 30 requested frames, got " + std::to_string(Number));
 		MAHO_TEST_CHECK_MSG(Context, TryReadJsonNumber(Report, "demoCubeCount", Number) && Number == 48,
@@ -986,6 +996,12 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 				+ std::to_string(Inside.ExitCode));
 		MAHO_TEST_CHECK_MSG(Context, !std::filesystem::exists(ReportInsideInput),
 			"and it must not have created the file it refused");
+		const FChildResult PerfInside = RunChildProcess(PlayerPath,
+			{ "--content-dir=" + InputArgument,
+				"--perf-report=" + WideToUtf8(ReportInsideInput.wstring()), "--headless" },
+			Root, "perf_inside_input", 120000u);
+		MAHO_TEST_CHECK(Context, PerfInside.bStarted && !PerfInside.Succeeded()
+			&& ContainsFold(PerfInside.Combined(), "OutputInsideInput"));
 		CheckTreeUnchanged(Context, InputDirectory, InputBefore, "report inside the input");
 	}
 
@@ -1004,6 +1020,16 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		MAHO_TEST_CHECK_MSG(Context, !Aliasing.Succeeded(),
 			"`--capture` == `--runtime-report` is an alias and must be refused, got "
 				+ std::to_string(Aliasing.ExitCode));
+		const FChildResult PerfAlias = RunChildProcess(PlayerPath,
+			{ "--demo", "--headless", "--frames=2", "--perf-report=" + AliasedArgument,
+				"--runtime-report=" + AliasedArgument }, Root, "perf_alias", 120000u);
+		MAHO_TEST_CHECK(Context, PerfAlias.bStarted && !PerfAlias.Succeeded()
+			&& ContainsFold(PerfAlias.Combined(), "OutputAliases"));
+		const FChildResult TooLong = RunChildProcess(PlayerPath,
+			{ "--demo", "--headless", "--frames=2", "--perf-report=" + AliasedArgument,
+				"--perf-warmup=1", "--perf-steps=2" }, Root, "perf_window", 120000u);
+		MAHO_TEST_CHECK(Context, TooLong.bStarted && !TooLong.Succeeded()
+			&& ContainsFold(TooLong.Combined(), "CliInvalidValue"));
 		MAHO_TEST_CHECK_MSG(Context, !std::filesystem::exists(Aliased),
 			"and the refused alias must not have created the file");
 	}
@@ -1037,6 +1063,7 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		const FChildResult Quiet = RunChildProcess(PlayerPath,
 			{ "--demo", "--headless", "--width=64", "--height=64", "--frames=3",
 				"--fixed-dt=0.0166667", "--shader-library=" + ShaderArgument,
+				"--perf-mode=steps", "--perf-report=" + WideToUtf8((Root / "quiet-perf.json").wstring()),
 				"--script=" + QuietPath, "--require-script",
 				"--capture=" + WideToUtf8(CapturePath.wstring()) },
 			Root, "quiet_script", 300000u);
@@ -1046,6 +1073,10 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		MAHO_TEST_CHECK_MSG(Context, Quiet.ExitCode == 0u,
 			"a well-formed script must NOT halt the run, got " + std::to_string(Quiet.ExitCode) + "\n"
 				+ Quiet.Combined());
+		const auto Perf = ReadFileText(Root / "quiet-perf.json");
+		std::int64_t Samples = 0;
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "sampleCount", Samples) && Samples == 3);
+		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "\"trace\":null"));
 		MAHO_TEST_CHECK_MSG(Context, std::filesystem::exists(CapturePath),
 			"and the run must still produce the frame it was asked for");
 	}
@@ -1065,6 +1096,7 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		const FChildResult LuaError = RunChildProcess(PlayerPath,
 			{ "--demo", "--headless", "--width=640", "--height=360", "--frames=10",
 				"--shader-library=" + ShaderArgument, "--script=" + ThrowingScriptPath, "--require-script",
+				"--perf-report=" + WideToUtf8((Root / "failed-perf.json").wstring()),
 				"--capture=" + WideToUtf8(StalePath.wstring()),
 				"--runtime-report=" + WideToUtf8(ReportPath.wstring()) },
 			Root, "lua_tick_error", 600000u);
@@ -1075,6 +1107,13 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 			"a Lua tick error must exit non-zero, got " + std::to_string(LuaError.ExitCode));
 		MAHO_TEST_CHECK_MSG(Context, ContainsFold(LuaError.Combined(), "maho-contract-player-tick-boom"),
 			"the failure must carry the script's own error text: " + LuaError.Combined());
+
+		const auto Perf = ReadFileText(Root / "failed-perf.json");
+		bool PerfComplete = true;
+		std::int64_t Samples = 0;
+		MAHO_TEST_CHECK(Context, TryReadJsonBool(Perf, "complete", PerfComplete) && !PerfComplete);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "sampleCount", Samples) && Samples == 1);
+		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "Simulation.ScriptTick"));
 
 		// The stale file may not survive as "the frame this run captured": the player either removes it
 		// (its documented stale-screenshot rule) or leaves it untouched -- it may never REPLACE it with a

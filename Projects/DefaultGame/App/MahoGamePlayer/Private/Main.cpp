@@ -41,6 +41,9 @@
 /// Everything the player drives is resolved through `Maho::GetService<T>()` on a header-only
 /// `*.Interfaces` target, so this executable links NO plugin import library (R3).
 
+#include "SimulationMetrics.h"
+#include "SimulationTrace.h"
+#include <Core/Task/WorkerPool.h>
 #include <Runtime/CommandLine.h>
 #include <Runtime/EngineRuntime.h>
 
@@ -77,6 +80,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <format>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -850,6 +854,14 @@ struct FRunOptions
 	std::uint64_t FramesRequested  = 0; ///< `0` == unlimited (windowed only)
 	bool          bFramesUnlimited = false;
 
+	std::filesystem::path PerfPath;
+	Maho::FTaskTraceCaptureConfig Perf;
+	bool bTrace = false;
+
+	[[nodiscard]] std::uint64_t PerfFirst() const { return std::uint64_t{ Perf.WarmupFrames } + 1u; }
+	[[nodiscard]] std::uint64_t PerfLast() const { return std::uint64_t{ Perf.WarmupFrames } + Perf.MaxFrames; }
+	[[nodiscard]] bool Measuring(std::uint64_t Step) const { return Step >= PerfFirst() && Step <= PerfLast(); }
+
 	double FixedDeltaSeconds = 1.0 / 60.0;
 
 	std::filesystem::path ContentDir;
@@ -958,6 +970,117 @@ struct FReport
 	std::vector<std::string>     Notes;
 	std::vector<FPlayerCheck>    Checks;
 	std::vector<FProtectedInput> ProtectedInputs;
+};
+
+/// One bounded measurement. All serialization and trace analysis happen after the final
+/// Runtime.OnFrame scope ends. Only CPU-owned values may survive runtime shutdown.
+struct FPlayerPerf
+{
+	std::uint32_t WorkerCount = 0;
+	std::uint32_t Measured = 0;
+	std::uint32_t GpuFrames = 0;
+	bool bGpuTruncated = false;
+	Maho::SimulationPerf::FStepMetrics Metrics;
+	std::vector<Maho::FRDGPassGpuTiming> Scratch;
+	std::vector<Maho::FRDGPassGpuTiming> Gpu;
+
+	void Start(const FRunOptions& Options, Maho::FEngineRuntime& Runtime)
+	{
+		WorkerCount = Runtime.GetWorkerPool()->GetWorkerCount();
+		Metrics.Reserve(Options.Perf.MaxFrames);
+		if (Options.bTrace)
+		{
+			Maho::GetTaskTrace().BeginCaptureWindow(Options.Perf);
+		}
+	}
+
+	// The renderer publishes one earlier submission per slot reuse. Never wait for missing
+	// tail frames or charge the returned GPU work to the CPU frame reading it back.
+	void CollectGpu(const FRunOptions& Options, const Maho::IRenderService& Render)
+	{
+		if (bGpuTruncated || GpuFrames == Options.Perf.MaxFrames ||
+			!Render.GetLastFrameGpuTimings(Scratch) || Scratch.empty())
+		{
+			return;
+		}
+		const std::uint64_t Frame = Scratch.front().FrameNumber;
+		if (!Options.Measuring(Frame) || (!Gpu.empty() && Frame <= Gpu.back().FrameNumber))
+		{
+			return;
+		}
+		if (Scratch.size() > Options.Perf.MaxSpans - Gpu.size())
+		{
+			bGpuTruncated = true;
+			return;
+		}
+		for (auto& Pass : Scratch)
+		{
+			Gpu.push_back(std::move(Pass));
+		}
+		++GpuFrames;
+	}
+
+	[[nodiscard]] std::string Finish(const FRunOptions& Options, const FReport& Report,
+		const std::vector<FInputEventSpec>& Input, bool& Complete) const
+	{
+		Complete = Report.Failures.empty() && Measured == Options.Perf.MaxFrames;
+		if (Options.bTrace)
+		{
+			auto& Trace = Maho::GetTaskTrace();
+			const auto Status = Trace.GetCaptureStatus();
+			Complete = Complete && Status.bCompleted && !Status.bTruncated
+				&& Status.CapturedFrames == Measured && Status.StartFrame == Options.PerfFirst()
+				&& Status.EndFrame == Options.PerfLast();
+			if (!Status.bCompleted)
+			{
+				Trace.StopCaptureWindow();
+			}
+		}
+
+		Maho::FContentHasher InputHash;
+		for (const auto& Event : Input)
+		{
+			InputHash.AppendU64(Event.FrameNumber);
+			InputHash.AppendU32(Event.KeyCode);
+			InputHash.AppendU32(static_cast<std::uint32_t>(Event.Type));
+		}
+		std::string Json = std::format(
+			"{{\"schemaVersion\":1,\"complete\":{},\"warmupSteps\":{},\"requestedSteps\":{},"
+			"\"context\":{{\"buildType\":\"{}\",\"workerCount\":{},\"worldModeType\":{},"
+			"\"scriptModeType\":{},\"scheduledInputSha256\":\"{}\",\"shaderRevision\":{},"
+			"\"width\":{},\"height\":{},\"headless\":{},\"startupMs\":{},\"framesCompleted\":{},"
+			"\"fixedDeltaSeconds\":{},\"timeBudgetMs\":null,\"memoryBudgetBytes\":null}},"
+			"\"simulationScope\":\"input + script + world through post-simulation barrier\","
+			"\"memoryScope\":\"process FMemory including measurement and rendering\","
+			"\"traceScope\":\"whole host frames including rendering and any final teardown\","
+			"\"metrics\":",
+			Complete, Options.Perf.WarmupFrames, Options.Perf.MaxFrames,
+#if defined(MAHO_BUILD_DEBUG)
+			"Debug",
+#else
+			"Release",
+#endif
+			WorkerCount, JsonQuoted(WorldModeName(Report.WorldMode)), JsonQuoted(ScriptModeName(Report.ScriptMode)),
+			InputHash.Finalize256().ToHexString(), JsonQuoted(Report.ShaderRevision),
+			Options.Width, Options.Height, Options.bHeadless, Report.StartupMs, Report.FramesCompleted,
+			Options.bScripted ? std::format("{}", Options.FixedDeltaSeconds) : "null");
+		Json += Metrics.ToJson();
+		Json += ",\"trace\":";
+		Json += Options.bTrace ? Maho::SimulationPerf::BuildTraceJson() : "null";
+		Json += std::format(",\"gpu\":{{\"observedFrames\":{},\"truncated\":{},\"passes\":[",
+			GpuFrames, bGpuTruncated);
+		for (const auto& Pass : Gpu)
+		{
+			if (&Pass != &Gpu.front())
+			{
+				Json += ',';
+			}
+			Json += std::format("{{\"frame\":{},\"pass\":{},\"durationMs\":{}}}",
+				Pass.FrameNumber, JsonQuoted(Pass.PassName), Pass.DurationMs);
+		}
+		Json += "]}}\n";
+		return Json;
+	}
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1163,6 +1286,10 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 		{ "pak", "--pak" },
 		{ "capture", "--capture" },
 		{ "runtime-report", "--runtime-report" },
+		{ "perf-report", "--perf-report" },
+		{ "perf-mode", "--perf-mode" },
+		{ "perf-warmup", "--perf-warmup" },
+		{ "perf-steps", "--perf-steps" },
 		{ "shader-library", "--shader-library" },
 		{ "pipeline-cache", "--pipeline-cache" },
 		{ "width", "--width" },
@@ -1358,6 +1485,52 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	{
 		Fail("CliInvalidValue: --frames=0 (unlimited) cannot be combined with --headless: an unbounded "
 			"headless run can never terminate");
+		return false;
+	}
+
+	if (CommandLine.Has("perf-report"))
+	{
+#if !MAHO_WITH_TRACE || !MAHO_WITH_STATS
+		Fail("ProfilingUnavailable: --perf-report requires a Debug or Release build");
+		return false;
+#else
+		Options.PerfPath = Maho::ProjectImport::PathFromText(CommandLine.Get("perf-report"));
+		const auto Mode = CommandLine.Get("perf-mode", "trace");
+		if (Mode != "trace" && Mode != "steps")
+		{
+			Fail("CliInvalidValue: --perf-mode must be trace or steps");
+			return false;
+		}
+		Options.bTrace = Mode == "trace";
+		std::uint64_t Warmup = 0;
+		if (CommandLine.Has("perf-warmup") && !ParseUnsignedToken(CommandLine.Get("perf-warmup"), Warmup))
+		{
+			Fail("CliInvalidValue: --perf-warmup must be a non-negative integer");
+			return false;
+		}
+		if (Warmup > UINT32_MAX || (!Options.bFramesUnlimited && Warmup >= Options.FramesRequested))
+		{
+			Fail("CliInvalidValue: --perf-warmup exceeds the capture range");
+			return false;
+		}
+		// Even an unlimited windowed run must specify a bounded observation window.
+		// One Runtime.OnFrame span per step is the minimum trace storage required.
+		const auto Remaining = Options.bFramesUnlimited ? 0u : Options.FramesRequested - Warmup;
+		std::uint64_t Steps = Remaining;
+		if ((CommandLine.Has("perf-steps") && !ParseUnsignedToken(CommandLine.Get("perf-steps"), Steps))
+			|| Steps == 0 || Steps > Options.Perf.MaxSpans || (!Options.bFramesUnlimited && Steps > Remaining))
+		{
+			Fail("CliInvalidValue: --perf-steps must be positive, fit the run and not exceed "
+				+ std::to_string(Options.Perf.MaxSpans));
+			return false;
+		}
+		Options.Perf.WarmupFrames = static_cast<std::uint32_t>(Warmup);
+		Options.Perf.MaxFrames = static_cast<std::uint32_t>(Steps);
+#endif
+	}
+	else if (CommandLine.Has("perf-warmup") || CommandLine.Has("perf-steps") || CommandLine.Has("perf-mode"))
+	{
+		Fail("CliInvalidValue: performance options require --perf-report");
 		return false;
 	}
 
@@ -1584,6 +1757,7 @@ bool FPlayer::ValidateOutputs()
 	};
 
 	AddOutput("--capture", Options.CaptureText, Options.CapturePath);
+	AddOutput("--perf-report", Maho::ProjectImport::ToUtf8Text(Options.PerfPath), Options.PerfPath);
 	AddOutput("--runtime-report", Options.ReportText, Options.ReportPath);
 	AddOutput("--save-file", Options.SaveFileText, Options.SaveFilePath);
 	AddOutput("--pipeline-cache", Options.PipelineCacheText, Options.PipelineCachePath);
@@ -2470,6 +2644,12 @@ bool FPlayer::RunFrames()
 	const bool         bUnlimited   = Options.bFramesUnlimited;
 
 	bFramesAttempted = true;
+	const bool bProfiling = !Options.PerfPath.empty();
+	FPlayerPerf Perf;
+	if (bProfiling)
+	{
+		Perf.Start(Options, Runtime);
+	}
 
 	Runtime.Run([&](Maho::FEngineRuntime& RuntimeRef, const Maho::FFrameAdvance& Advance,
 		double DeltaSeconds)
@@ -2490,8 +2670,15 @@ bool FPlayer::RunFrames()
 		// measured. Either way the world and the bindings see exactly one dt.
 		const double DeltaTime = bScripted ? FixedDelta : DeltaSeconds;
 
+		const bool bMeasure = bProfiling && Options.Measuring(Advance.Frame);
+		if (bMeasure && Perf.Measured == 0)
+		{
+			Perf.Metrics.Begin();
+		}
+		const auto SimulationStart = bMeasure ? Now() : FTimePoint{};
 		if (Bindings != nullptr)
 		{
+			MAHO_TRACE_SCOPE("Simulation.Input", Maho::ETraceSpanCategoryType::FrameScope);
 			Bindings->UpdateInputSnapshot(BuildInputFrame(Advance.Frame));
 			Maho::FScriptTimeFrame TimeFrame;
 			TimeFrame.FrameNumber       = Advance.Frame;
@@ -2503,6 +2690,7 @@ bool FPlayer::RunFrames()
 
 		if (bScripted && bTickPresent && Script != nullptr)
 		{
+			MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
 			const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(DeltaTime) };
 			const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
 			if (!Result.bSucceeded)
@@ -2525,8 +2713,15 @@ bool FPlayer::RunFrames()
 			//    snapshot instead of the previous one.
 			if (World != nullptr)
 			{
+				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
 				World->BuildFrame(*Tasks, Advance, DeltaTime);
 				Tasks->Wait();
+			}
+			if (bMeasure && World != nullptr)
+			{
+				const double SimulationMs = ElapsedMs(SimulationStart, Now());
+				Perf.Metrics.Record(Advance.Frame, SimulationMs, World->GetEntityCount());
+				++Perf.Measured;
 			}
 
 			// 2) The frame graph: every feature's passes plus the present / submit task.
@@ -2534,6 +2729,10 @@ bool FPlayer::RunFrames()
 			{
 				Render->BuildFrame(*Tasks, Advance);
 				Tasks->Wait(Render->GetLastSubmitTaskHandle());
+				if (Options.bTrace && Advance.Frame >= Options.PerfFirst())
+				{
+					Perf.CollectGpu(Options, *Render);
+				}
 			}
 
 			LastSlot = Advance.Slot;
@@ -2557,6 +2756,21 @@ bool FPlayer::RunFrames()
 	if (!bFinalized)
 	{
 		Fail("FrameLoopFailed: the frame loop ended without reaching its finalization boundary");
+	}
+	if (bProfiling)
+	{
+		bool Complete = false;
+		const auto Json = Perf.Finish(Options, Report, InputSchedule, Complete);
+		std::string Error;
+		if (!WriteTextFileAtomic(Options.PerfPath, Json, Options.AttemptTag, Error))
+		{
+			Fail("PerfReportWriteFailed: " + Error);
+		}
+		if (!Complete)
+		{
+			Fail("PerfCaptureIncomplete: failed run, partial window or truncated trace");
+		}
+		bReportWritten = WriteReport();
 	}
 	return Report.Failures.empty();
 }
@@ -2985,6 +3199,11 @@ void FPlayer::FinalizeRun()
 	}
 
 	Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
+	// Include the capture outcome. Trace has not yet seen the final frame end here.
+	if (bFramesAttempted && !Options.PerfPath.empty())
+	{
+		return;
+	}
 	bReportWritten = WriteReport();
 	if (!bReportWritten)
 	{
