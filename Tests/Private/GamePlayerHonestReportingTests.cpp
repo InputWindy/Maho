@@ -1081,6 +1081,35 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 			"and the run must still produce the frame it was asked for");
 	}
 
+	// Verify the production parser, sorted replay cursor and Lua snapshots together.
+	{
+		const auto ScriptPath = ScriptsDirectory / "replay.lua";
+		const auto ReportPath = Root / "replay.json";
+		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
+local n = 0
+function OnTick(dt)
+	n = n + 1
+	assert(Time.GetFrame() == n and Time.GetElapsed() == (n - 1) * 0.125)
+	assert(dt == 0.125 and Time.GetFixedDelta() == dt and Time.GetDelta() == dt)
+	assert(Input.IsKeyDown(68) == (n == 2 or n == 3))
+	assert(Input.WasKeyPressed(68) == (n == 1 or n == 2))
+	assert(Input.GetMoveAxis(0) == ((n == 2 or n == 3) and 1 or 0))
+end
+)LUA"));
+		const FChildResult Replay = RunChildProcess(PlayerPath,
+			{ "--demo", "--headless", "--width=64", "--height=64", "--frames=4", "--fixed-dt=0.125",
+				"--input-events=4:D:up,1:D:down,1:D:up,2:D:down,3:D:hold",
+				"--script=" + WideToUtf8(ScriptPath.wstring()), "--require-script",
+				"--save-file=" + WideToUtf8((Root / "replay.mscene").wstring()),
+				"--shader-library=" + ShaderArgument, "--runtime-report=" + WideToUtf8(ReportPath.wstring()) },
+			Root, "command_replay", 300000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Replay.Succeeded(), Replay.Combined());
+		const auto Report = ReadFileText(ReportPath);
+		std::int64_t Steps = 0;
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "simulationSteps", Steps) && Steps == 4);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "pendingSimulationSteps", Steps) && Steps == 0);
+	}
+
 	// ══════════════════════════════════════════════════════════════════════════════════════════════
 	// (9) a Lua TICK ERROR halts the run, and a STALE screenshot is never claimed as this run's capture
 	// ══════════════════════════════════════════════════════════════════════════════════════════════

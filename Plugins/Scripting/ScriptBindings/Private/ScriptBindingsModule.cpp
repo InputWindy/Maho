@@ -35,7 +35,7 @@
 #include <GameWorld/IGameWorld.h>
 #include <Log/ILog.h>
 #include <Math/IMath.h>
-#include <Platform/IPlatform.h>
+#include <Platform/SimulationInput.h>
 #include <Script/IScript.h>
 #include <ScriptBindings/IScriptBindings.h>
 
@@ -46,7 +46,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace
@@ -281,10 +280,7 @@ public:
 
 private:
 	// ── `Input.*` edge-tracking state ─────────────────────────────────────────────────────────
-	float                             MouseDeltaX    = 0.0f;
-	float                             MouseDeltaY    = 0.0f;
-	std::unordered_set<std::uint32_t> DownKeys;
-	std::unordered_set<std::uint32_t> PressedKeys;
+	Maho::FSimulationControls Controls;
 
 	std::size_t BoundFunctionCount = 0;
 };
@@ -331,43 +327,12 @@ void FScriptBindingsModule::Shutdown(Maho::FModuleContext& Context)
 
 void FScriptBindingsModule::UpdateInputSnapshot(const Maho::FInputFrame& Frame)
 {
-	MouseDeltaX = Frame.MouseDeltaX;
-	MouseDeltaY = Frame.MouseDeltaY;
-
-	// Edges are per FRAME: the pressed-set starts empty and only an event can fill it.
-	PressedKeys.clear();
-
-	for (const Maho::FInputEvent& Event : Frame.Events)
-	{
-		switch (Event.Type)
-		{
-		case Maho::EInputEventType::KeyDown:
-			DownKeys.insert(Event.KeyCode);
-			PressedKeys.insert(Event.KeyCode);
-			break;
-		case Maho::EInputEventType::KeyUp:
-			DownKeys.erase(Event.KeyCode);
-			break;
-		case Maho::EInputEventType::WindowFocus:
-			// Losing focus delivers its `KeyUp`s inconsistently across window managers, so the whole
-			// down-set is dropped: a script that keeps walking after an alt-tab is a stuck-input bug.
-			if (!Event.bFocused)
-			{
-				DownKeys.clear();
-			}
-			break;
-		default:
-			break;
-		}
-	}
+	Controls.Apply(Frame);
 }
 
 void FScriptBindingsModule::ResetInputState()
 {
-	MouseDeltaX = 0.0f;
-	MouseDeltaY = 0.0f;
-	DownKeys.clear();
-	PressedKeys.clear();
+	Controls = {};
 }
 
 void FScriptBindingsModule::UpdateTimeSnapshot(const Maho::FScriptTimeFrame& Frame)
@@ -659,23 +624,23 @@ bool FScriptBindingsModule::BindAll()
 	Publish("Input", "IsKeyDown", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		const std::int64_t Key = ArgInt(Args, 0, -1);
-		if (Key < 0)
+		if (Key < 0 || Key > 255)
 		{
 			return FScriptValue::MakeBool(false);
 		}
 		return FScriptValue::MakeBool(
-			DownKeys.find(static_cast<std::uint32_t>(Key)) != DownKeys.end());
+			Controls.IsDown(static_cast<std::uint32_t>(Key)));
 	});
 
 	Publish("Input", "WasKeyPressed", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		const std::int64_t Key = ArgInt(Args, 0, -1);
-		if (Key < 0)
+		if (Key < 0 || Key > 255)
 		{
 			return FScriptValue::MakeBool(false);
 		}
 		return FScriptValue::MakeBool(
-			PressedKeys.find(static_cast<std::uint32_t>(Key)) != PressedKeys.end());
+			Controls.WasPressed(static_cast<std::uint32_t>(Key)));
 	});
 
 	// `Input.GetMouseDelta(axis)` -> the frame's accumulated raw delta (`0` = X, `1` = Y).
@@ -683,8 +648,8 @@ bool FScriptBindingsModule::BindAll()
 	{
 		switch (ArgInt(Args, 0, 0))
 		{
-		case 0: return MakeNumber(static_cast<double>(MouseDeltaX));
-		case 1: return MakeNumber(static_cast<double>(MouseDeltaY));
+		case 0: return MakeNumber(static_cast<double>(Controls.MouseDeltaX));
+		case 1: return MakeNumber(static_cast<double>(Controls.MouseDeltaY));
 		default: return FScriptValue::MakeNil();
 		}
 	});
@@ -696,7 +661,7 @@ bool FScriptBindingsModule::BindAll()
 	{
 		const auto Held = [this](std::uint32_t First, std::uint32_t Second) -> bool
 		{
-			return DownKeys.find(First) != DownKeys.end() || DownKeys.find(Second) != DownKeys.end();
+			return Controls.IsDown(First) || Controls.IsDown(Second);
 		};
 		double Axis = 0.0;
 		switch (ArgInt(Args, 0, 0))

@@ -3,6 +3,7 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/Platform/IPlatform.h
+		Public/Platform/SimulationInput.h
 	SOURCES
 		Private/PlatformModule.cpp
 	PRIVATE_DEPS

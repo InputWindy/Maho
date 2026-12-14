@@ -53,10 +53,11 @@
 #include <Config/IConfig.h>
 #include <ECS/IECS.h>
 #include <GameWorld/IGameWorld.h>
+#include <GameWorld/SimulationClock.h>
 #include <Math/IMath.h>
 #include <Material/IMaterial.h>
 #include <Paths/IPaths.h>
-#include <Platform/IPlatform.h>
+#include <Platform/SimulationInput.h>
 #include <PostProcess/IPostProcess.h>
 #include <ProjectImporter/IProjectImporter.h>
 #include <RHI/IRHI.h>
@@ -670,13 +671,7 @@ struct FPlayerCheck
 // 2) Deterministic input schedule (`--input-events` / `--input-script`)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-/// @brief One scripted keyboard edge, addressed by the RUNTIME's own frame number (1-based).
-struct FInputEventSpec
-{
-	std::uint64_t         FrameNumber = 0;
-	std::uint32_t         KeyCode     = 0;
-	Maho::EInputEventType Type        = Maho::EInputEventType::KeyDown;
-};
+using FInputEventSpec = Maho::FScheduledKey;
 
 /// @brief Maps a symbolic key name onto its virtual-key code.
 [[nodiscard]] bool ParseKeyToken(std::string_view Token, std::uint32_t& OutKey) noexcept
@@ -882,6 +877,8 @@ struct FRunOptions
 	bool            bBuildScriptModules = false;
 	bool            bInputScheduleGiven = false;
 
+	[[nodiscard]] bool IsRealtime() const noexcept { return !bHeadless && !bInputScheduleGiven; }
+
 	/// @brief `--script` names a path INSIDE the `--pak` archive (staged out before the import).
 	bool            bScriptRelativeToPak = false;
 
@@ -921,6 +918,8 @@ struct FReport
 
 	std::uint64_t FramesRequested  = 0;
 	std::uint64_t FramesCompleted  = 0;
+	std::uint64_t SimulationSteps = 0;
+	std::uint64_t PendingSteps = 0;
 	bool          bFramesUnlimited = false;
 
 	std::uint64_t EntityCount   = 0;
@@ -1063,7 +1062,7 @@ struct FPlayerPerf
 			WorkerCount, JsonQuoted(WorldModeName(Report.WorldMode)), JsonQuoted(ScriptModeName(Report.ScriptMode)),
 			InputHash.Finalize256().ToHexString(), JsonQuoted(Report.ShaderRevision),
 			Options.Width, Options.Height, Options.bHeadless, Report.StartupMs, Report.FramesCompleted,
-			Options.bScripted ? std::format("{}", Options.FixedDeltaSeconds) : "null");
+			Options.FixedDeltaSeconds);
 		Json += Metrics.ToJson();
 		Json += ",\"trace\":";
 		Json += Options.bTrace ? Maho::SimulationPerf::BuildTraceJson() : "null";
@@ -1175,7 +1174,6 @@ private:
 	void PrintSummary();
 	[[nodiscard]] bool ProbeScriptCallback(std::string_view Preferred, std::string_view Fallback,
 		FScriptCallback& OutCallback);
-	[[nodiscard]] Maho::FInputFrame BuildInputFrame(std::uint64_t FrameNumber);
 	[[nodiscard]] std::string ModuleDllPath(std::string_view ModuleName) const;
 
 	FRunOptions           Options;
@@ -1194,9 +1192,7 @@ private:
 	std::string           CaptureTempPath;
 	FFileFacts            CaptureFacts;
 
-	std::uint64_t InputCursor    = 0;
 	std::uint64_t LastSlot       = 0;
-	double        ElapsedSeconds = 0.0;
 
 	bool bProceed        = false;
 	bool bRuntimeStarted = false;
@@ -1593,10 +1589,11 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 		}
 		Options.bInputScheduleGiven = true;
 	}
-	if (Options.bInputScheduleGiven && !Options.bScripted)
+	// The frame trace measures one complete simulation step per host frame. A live render
+	// callback can execute zero or several steps, so it cannot satisfy that measurement contract.
+	if (Options.IsRealtime() && !Options.PerfPath.empty())
 	{
-		Fail("CliInvalidValue: a deterministic input schedule needs the scripted game path "
-			"(--script=<file> or <content-dir>/Scripts/Main.lua with the script DLLs installed)");
+		Fail("CliInvalidValue: --perf-report needs --headless or an explicit input schedule");
 		return false;
 	}
 
@@ -2583,44 +2580,6 @@ bool FPlayer::LoadScripts()
 // Frames
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-Maho::FInputFrame FPlayer::BuildInputFrame(std::uint64_t FrameNumber)
-{
-	Maho::FInputFrame Frame;
-	Frame.FrameNumber = FrameNumber;
-
-	if (Options.bScripted)
-	{
-		// DETERMINISTIC: the schedule names the exact frame and key, so a replay is identical.
-		for (const FInputEventSpec& Spec : InputSchedule)
-		{
-			if (Spec.FrameNumber != FrameNumber)
-			{
-				continue;
-			}
-			Maho::FInputEvent Event;
-			Event.Type    = Spec.Type;
-			Event.KeyCode = Spec.KeyCode;
-			Frame.Events.push_back(Event);
-		}
-		return Frame;
-	}
-
-	// PRESENTATION: the platform's real, frame-tagged snapshots (the newest one for this frame).
-	if (Services.Platform != nullptr)
-	{
-		std::vector<Maho::FInputFrame> Frames;
-		std::uint64_t                 Cursor = InputCursor;
-		Services.Platform->ReadInputFrames(Cursor, Frames);
-		InputCursor = Cursor;
-		if (!Frames.empty())
-		{
-			Frame             = Frames.back();
-			Frame.FrameNumber = FrameNumber;
-		}
-	}
-	return Frame;
-}
-
 bool FPlayer::RunFrames()
 {
 	Maho::FTaskSystem* const           Tasks    = Runtime.GetTaskSystem();
@@ -2644,6 +2603,11 @@ bool FPlayer::RunFrames()
 	const bool         bUnlimited   = Options.bFramesUnlimited;
 
 	bFramesAttempted = true;
+	const bool bRealtime = Options.IsRealtime();
+	Maho::FSimulationClock Clock(FixedDelta);
+	Maho::FSimulationInput Input(InputSchedule, !bRealtime);
+	std::uint64_t LiveCursor = 0;
+	std::vector<Maho::FInputFrame> LiveFrames;
 	const bool bProfiling = !Options.PerfPath.empty();
 	FPlayerPerf Perf;
 	if (bProfiling)
@@ -2666,9 +2630,27 @@ bool FPlayer::RunFrames()
 			}
 		}
 
-		// A fixed-step game advances by ITS step; a presentation run advances by the wall clock the runtime
-		// measured. Either way the world and the bindings see exactly one dt.
-		const double DeltaTime = bScripted ? FixedDelta : DeltaSeconds;
+		if (bRealtime && Platform != nullptr)
+		{
+			Platform->ReadInputFrames(LiveCursor, LiveFrames);
+			for (const auto& Frame : LiveFrames)
+			{
+				if (!Input.PushLive(Frame))
+				{
+					Fail("InputError: duplicate or out-of-order platform frame");
+					bFrameError = true;
+					break;
+				}
+			}
+		}
+
+		// Publish the first playable snapshot on the first callback (Runtime starts with dt=0).
+		// Thereafter a display callback can reuse a snapshot or drain several fixed world steps.
+		if (!(bRealtime && Advance.Frame != 1 ? Clock.Accumulate(DeltaSeconds) : Clock.RequestSteps()))
+		{
+			Fail("SimulationClockError: invalid time or unrepresentable step count");
+			bFrameError = true;
+		}
 
 		const bool bMeasure = bProfiling && Options.Measuring(Advance.Frame);
 		if (bMeasure && Perf.Measured == 0)
@@ -2676,47 +2658,71 @@ bool FPlayer::RunFrames()
 			Perf.Metrics.Begin();
 		}
 		const auto SimulationStart = bMeasure ? Now() : FTimePoint{};
-		if (Bindings != nullptr)
+		while (!bFrameError && Clock.CanStep())
 		{
-			MAHO_TRACE_SCOPE("Simulation.Input", Maho::ETraceSpanCategoryType::FrameScope);
-			Bindings->UpdateInputSnapshot(BuildInputFrame(Advance.Frame));
-			Maho::FScriptTimeFrame TimeFrame;
-			TimeFrame.FrameNumber       = Advance.Frame;
-			TimeFrame.DeltaSeconds      = DeltaTime;
-			TimeFrame.ElapsedSeconds    = ElapsedSeconds;
-			TimeFrame.FixedDeltaSeconds = bScripted ? FixedDelta : 0.0;
-			Bindings->UpdateTimeSnapshot(TimeFrame);
-		}
-
-		if (bScripted && bTickPresent && Script != nullptr)
-		{
-			MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
-			const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(DeltaTime) };
-			const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
-			if (!Result.bSucceeded)
+			const auto Step = Clock.CompletedSteps() + 1;
 			{
-				// A DEFINED callback that threw halts the run right here: the picture of this frame would be
-				// a picture of a world the script had already refused to advance.
-				Report.ScriptErrorStage = "Tick";
-				Report.ScriptError      = Result.ErrorMessage;
-				Fail("ScriptError: " + TickName + "() failed on frame " + std::to_string(Advance.Frame)
-					+ ": " + Result.ErrorMessage);
-				bFrameError = true;
-				RuntimeRef.RequestExit();
+				MAHO_TRACE_SCOPE("Simulation.Input", Maho::ETraceSpanCategoryType::FrameScope);
+				if (!Input.BeginStep(Step))
+				{
+					Fail("InputError: duplicate, late or skipped simulation step");
+					bFrameError = true;
+					break;
+				}
+				if (Bindings != nullptr)
+				{
+					Bindings->UpdateInputSnapshot(Input.GetFrame());
+					Maho::FScriptTimeFrame TimeFrame;
+					TimeFrame.FrameNumber       = Step;
+					TimeFrame.DeltaSeconds      = FixedDelta;
+					TimeFrame.ElapsedSeconds    = Clock.ElapsedSeconds();
+					TimeFrame.FixedDeltaSeconds = FixedDelta;
+					Bindings->UpdateTimeSnapshot(TimeFrame);
+				}
 			}
-		}
 
-		if (!bFrameError)
-		{
-			// 1) The world: simulation systems, then the snapshot publisher (`PostSimulation`). Waiting here
-			//    is the frame's one game-thread barrier, and it is what makes the renderer read THIS frame's
-			//    snapshot instead of the previous one.
+			if (bScripted && bTickPresent && Script != nullptr)
+			{
+				MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
+				const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(FixedDelta) };
+				const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
+				if (!Result.bSucceeded)
+				{
+					Report.ScriptErrorStage = "Tick";
+					Report.ScriptError = Result.ErrorMessage;
+					Fail("ScriptError: " + TickName + "() failed on frame " + std::to_string(Step)
+						+ ": " + Result.ErrorMessage);
+					bFrameError = true;
+					break;
+				}
+			}
 			if (World != nullptr)
 			{
 				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
-				World->BuildFrame(*Tasks, Advance, DeltaTime);
+				// Only the world version follows the step. Task slots and trace IDs belong to Runtime.
+				auto WorldAdvance = Advance;
+				WorldAdvance.Frame = Step;
+				World->BuildFrame(*Tasks, WorldAdvance, FixedDelta);
 				Tasks->Wait();
 			}
+			if (!Clock.CommitStep())
+			{
+				Fail("SimulationClockError: no pending step to commit");
+				bFrameError = true;
+				break;
+			}
+			// Bound real-time catch-up by a simulation interval, preserving unpaid steps for
+			// the next callback. Replays never read wall time here.
+			if (bRealtime && Clock.CanStep() && ElapsedMs(FrameBegin, Now()) >= FixedDelta * 1000.0)
+			{
+				break;
+			}
+		}
+		Report.SimulationSteps = Clock.CompletedSteps();
+		Report.PendingSteps = Clock.PendingSteps();
+
+		if (!bFrameError)
+		{
 			if (bMeasure && World != nullptr)
 			{
 				const double SimulationMs = ElapsedMs(SimulationStart, Now());
@@ -2736,7 +2742,6 @@ bool FPlayer::RunFrames()
 			}
 
 			LastSlot = Advance.Slot;
-			ElapsedSeconds += DeltaTime;
 			++FramesCompleted;
 			TotalFrameMs += ElapsedMs(FrameBegin, Now());
 		}
@@ -3242,6 +3247,8 @@ bool FPlayer::WriteReport()
 	Json += "  \"framesRequested\": " + std::to_string(Report.FramesRequested) + ",\n";
 	Json += "  \"framesUnlimited\": " + std::string(Report.bFramesUnlimited ? "true" : "false") + ",\n";
 	Json += "  \"framesCompleted\": " + std::to_string(Report.FramesCompleted) + ",\n";
+	Json += "  \"simulationSteps\": " + std::to_string(Report.SimulationSteps) + ",\n";
+	Json += "  \"pendingSimulationSteps\": " + std::to_string(Report.PendingSteps) + ",\n";
 	Json += "  \"entityCount\": " + std::to_string(Report.EntityCount) + ",\n";
 	Json += "  \"meshCount\": " + std::to_string(Report.MeshCount) + ",\n";
 	Json += "  \"instanceCount\": " + std::to_string(Report.InstanceCount) + ",\n";
@@ -3418,7 +3425,7 @@ int FPlayer::Execute(int Argc, char** Argv)
 		Maho::FEngineConfig Config;
 		Config.StartupModules        = Options.StartupModules;
 		Config.MaxFrames             = Options.FramesRequested;
-		Config.MaxDeltaTime          = 0.1;
+		Config.MaxDeltaTime          = 0.0; // The fixed-step accumulator retains slow-frame time.
 		Config.bEnableShadowCopy     = Options.bShadowCopy;
 		Config.ResolveFramesInFlight = [](Maho::FEngineRuntime& RuntimeRef) -> std::size_t
 		{
