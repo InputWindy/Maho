@@ -44,6 +44,7 @@
 /// Everything the player drives is resolved through `Maho::GetService<T>()` on a header-only
 /// `*.Interfaces` target, so this executable links NO plugin import library (R3).
 
+#include "GameplaySession.h"
 #include "PlayerWorldTrace.h"
 #include "SimulationMetrics.h"
 #include "SimulationTrace.h"
@@ -1204,6 +1205,7 @@ private:
 	// The importer's result must OUTLIVE `ReleaseWorld()` (the importer writes live statistics into it).
 	Maho::FProjectImportResult ImportResult;
 	Maho::FWorldObjects Objects;
+	Maho::Simulation::FGameplaySession Gameplay;
 	std::unique_ptr<Maho::Simulation::FPlayerWorldTrace> WorldTrace;
 	double ObservationMs = 0;
 	double MaxObservationMs = 0;
@@ -2647,7 +2649,16 @@ bool FPlayer::LoadScripts()
 	Report.ScriptPath = Maho::ProjectImport::ToUtf8Text(ScriptPath);
 	Report.ScriptMode = EScriptModeType::Scripted;
 
-	const std::filesystem::path ScriptsDirectory = ScriptPath.parent_path();
+	// A VM already initialized at plugin startup may resolve relative scripts
+	// against its original root. Execute the same physical file we validated.
+	const auto Entry = std::filesystem::absolute(ScriptPath, Error);
+	if (Error)
+	{
+		Report.ScriptErrorStage = "Load";
+		Fail("ScriptLoadFailed: cannot resolve " + Report.ScriptPath + ": " + Error.message());
+		return false;
+	}
+	const auto ScriptsDirectory = Entry.parent_path();
 	if (!Services.Script->Initialize(Maho::ProjectImport::ToUtf8Text(ScriptsDirectory)))
 	{
 		Report.ScriptErrorStage = "Load";
@@ -2665,7 +2676,13 @@ bool FPlayer::LoadScripts()
 		Note("IScriptBindingsService::BindAll reported no script service; the script API is unavailable");
 	}
 
-	const Maho::FScriptCallResult LoadResult = Services.Script->ExecuteFile(Report.ScriptPath);
+	if (!Gameplay.Register(*Services.Script))
+	{
+		Fail("GameplayRegistrationFailed: " + Gameplay.Error());
+		return false;
+	}
+	const Maho::FScriptCallResult LoadResult =
+		Services.Script->ExecuteFile(Maho::ProjectImport::ToUtf8Text(Entry));
 	if (!LoadResult.bSucceeded)
 	{
 		Report.ScriptErrorStage = "Load";
@@ -2694,6 +2711,13 @@ bool FPlayer::LoadScripts()
 			Fail("ScriptError: " + Callbacks.Start.Name + "() failed: " + Result.ErrorMessage);
 			return false;
 		}
+	}
+	// Scripts may declare geometry and actors when loading or in OnStart.
+	// Resolve references only after all startup declarations are complete.
+	if (!Gameplay.Seal(*Services.World, Objects))
+	{
+		Fail("GameplayConfigurationFailed: " + Gameplay.Error());
+		return false;
 	}
 	return true;
 }
@@ -2759,6 +2783,7 @@ bool FPlayer::ObserveWorld(std::uint64_t Step)
 		Fail(std::format("WorldTraceFailed: step={} missing logical identity or inconsistent parts", Step));
 		return false;
 	}
+	Gameplay.Record(Observation);
 	Observation.RecordWork(Maho::FEntityGuid::FromName("maho.world/1"), "objectVisits", Objects.Ordered().size());
 	if (!WorldTrace->Emit(std::move(Observation)))
 	{
@@ -2801,6 +2826,8 @@ bool FPlayer::RunFrames()
 	const bool bRealtime = Options.IsRealtime();
 	Maho::FSimulationClock Clock(FixedDelta);
 	Maho::FSimulationInput Input(InputSchedule, !bRealtime);
+	auto ViewWidth = Options.Width;
+	auto ViewHeight = Options.Height;
 	std::uint64_t LiveCursor = 0;
 	std::vector<Maho::FInputFrame> LiveFrames;
 	const bool bProfiling = !Options.PerfPath.empty();
@@ -2827,6 +2854,15 @@ bool FPlayer::RunFrames()
 
 		if (bRealtime && Platform != nullptr)
 		{
+			// Live windows follow resize events. A minimized window has no new
+			// viewport; retain the last drawable extent until the window returns.
+			const auto Width = Platform->GetWidth();
+			const auto Height = Platform->GetHeight();
+			if (Width && Height)
+			{
+				ViewWidth = Width;
+				ViewHeight = Height;
+			}
 			Platform->ReadInputFrames(LiveCursor, LiveFrames);
 			for (const auto& Frame : LiveFrames)
 			{
@@ -2890,6 +2926,14 @@ bool FPlayer::RunFrames()
 					bFrameError = true;
 					break;
 				}
+			}
+			// OnTick sees the last committed step. Commit the character and
+			// camera before building the world tasks and the rendered snapshot.
+			if (bScripted && !Gameplay.Advance(*World, Input.GetControls(), FixedDelta, ViewWidth, ViewHeight))
+			{
+				Fail(std::format("GameplayStepFailed: step={} {}", Step, Gameplay.Error()));
+				bFrameError = true;
+				break;
 			}
 			if (World != nullptr)
 			{
@@ -3149,6 +3193,7 @@ void FPlayer::Teardown()
 	}
 	if (Services.Script != nullptr && bScriptStarted)
 	{
+		Services.Script->UnregisterNativeModule("Simulation");
 		Services.Script->Shutdown();
 		bScriptStarted = false;
 	}

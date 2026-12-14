@@ -23,6 +23,7 @@
 add_executable(MahoGamePlayer
 	Private/Main.cpp
 	Private/PlayerWorldTrace.h
+	Private/GameplaySession.h
 )
 
 target_compile_features(MahoGamePlayer PRIVATE cxx_std_20)
