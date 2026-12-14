@@ -77,6 +77,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -675,7 +676,7 @@ struct FPlayerCheck
 // 2) Deterministic input schedule (`--input-events` / `--input-script`)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-using FInputEventSpec = Maho::FScheduledKey;
+using FInputEventSpec = Maho::FScheduledInput;
 
 /// @brief Maps a symbolic key name onto its virtual-key code.
 [[nodiscard]] bool ParseKeyToken(std::string_view Token, std::uint32_t& OutKey) noexcept
@@ -747,7 +748,7 @@ using FInputEventSpec = Maho::FScheduledKey;
 	return false;
 }
 
-/// @brief Appends every `<frame>:<key>[:<edge>]` entry of one spec text (`,`, `;` and newlines split).
+/// @brief Parse step:key[:edge], step:mouse:dx:dy or step:focus:lost|gained in source order.
 [[nodiscard]] bool ParseInputSpec(std::string_view Text, std::vector<FInputEventSpec>& OutSpecs,
 	std::string& OutError)
 {
@@ -767,10 +768,10 @@ using FInputEventSpec = Maho::FScheduledKey;
 			continue; // blank line or a comment line in an `--input-script` file
 		}
 
-		std::string_view Fields[3]  = {};
+		std::string_view Fields[4]  = {};
 		std::size_t      FieldCount = 0;
 		std::size_t      Cursor     = 0;
-		while (Cursor <= Entry.size() && FieldCount < 3u)
+		while (Cursor <= Entry.size() && FieldCount < std::size(Fields))
 		{
 			const std::size_t Colon = Entry.find(':', Cursor);
 			const std::size_t Stop  = (Colon == std::string_view::npos) ? Entry.size() : Colon;
@@ -778,9 +779,9 @@ using FInputEventSpec = Maho::FScheduledKey;
 			++FieldCount;
 			Cursor = (Colon == std::string_view::npos) ? (Entry.size() + 1u) : (Colon + 1u);
 		}
-		if (FieldCount < 2u)
+		if (FieldCount < 2u || Cursor <= Entry.size())
 		{
-			OutError = "input event '" + std::string(Entry) + "' is not '<frame>:<key>[:<edge>]'";
+			OutError = "input event '" + std::string(Entry) + "' has an invalid number of fields";
 			return false;
 		}
 
@@ -790,25 +791,53 @@ using FInputEventSpec = Maho::FScheduledKey;
 			OutError = "input event '" + std::string(Entry) + "' has no valid 1-based frame number";
 			return false;
 		}
-		std::uint32_t KeyCode = 0;
-		if (!ParseKeyToken(Fields[1], KeyCode))
+		FInputEventSpec Spec;
+		Spec.FrameNumber = FrameNumber;
+		const auto Action = ToLowerAscii(Fields[1]);
+		if (Action == "mouse")
+		{
+			const auto ParseMotion = [](std::string_view Field, float& Value)
+			{
+				if (Field.empty())
+				{
+					return false;
+				}
+				const auto FieldEnd = Field.data() + Field.size();
+				const auto [Ptr, Error] = std::from_chars(Field.data(), FieldEnd, Value);
+				return Error == std::errc{} && Ptr == FieldEnd && std::isfinite(Value);
+			};
+			if (FieldCount != 4 || !ParseMotion(Fields[2], Spec.MouseDeltaX)
+				|| !ParseMotion(Fields[3], Spec.MouseDeltaY))
+			{
+				OutError = "input event '" + std::string(Entry) + "' requires finite mouse:dx:dy";
+				return false;
+			}
+			Spec.Type = Maho::EInputEventType::MouseMove;
+		}
+		else if (Action == "focus")
+		{
+			const auto State = ToLowerAscii(Fields[2]);
+			if (FieldCount != 3 || (State != "lost" && State != "gained"))
+			{
+				OutError = "input event '" + std::string(Entry) + "' requires focus:lost or focus:gained";
+				return false;
+			}
+			Spec.Type = Maho::EInputEventType::WindowFocus;
+			Spec.bFocused = State == "gained";
+		}
+		else if (!ParseKeyToken(Fields[1], Spec.KeyCode))
 		{
 			OutError = "input event '" + std::string(Entry) + "' names an unknown key '"
 				+ std::string(Fields[1]) + "'";
 			return false;
 		}
-		Maho::EInputEventType EventType = Maho::EInputEventType::KeyDown;
-		if (FieldCount >= 3u && !ParseEdgeToken(Fields[2], EventType))
+		else if (FieldCount > 3 || (FieldCount == 3 && !ParseEdgeToken(Fields[2], Spec.Type)))
 		{
 			OutError = "input event '" + std::string(Entry) + "' names an unknown edge '"
 				+ std::string(Fields[2]) + "' (expected down/up)";
 			return false;
 		}
 
-		FInputEventSpec Spec;
-		Spec.FrameNumber = FrameNumber;
-		Spec.KeyCode     = KeyCode;
-		Spec.Type        = EventType;
 		OutSpecs.push_back(Spec);
 	}
 	return true;
@@ -990,6 +1019,16 @@ struct FReport
 		InputHash.AppendU64(Event.FrameNumber);
 		InputHash.AppendU32(Event.KeyCode);
 		InputHash.AppendU32(static_cast<std::uint32_t>(Event.Type));
+		// Preserve existing key-only recordings. Extra payload length follows the type.
+		if (Event.Type == Maho::EInputEventType::MouseMove)
+		{
+			InputHash.AppendU32(std::bit_cast<std::uint32_t>(Event.MouseDeltaX));
+			InputHash.AppendU32(std::bit_cast<std::uint32_t>(Event.MouseDeltaY));
+		}
+		else if (Event.Type == Maho::EInputEventType::WindowFocus)
+		{
+			InputHash.AppendU32(Event.bFocused ? 1u : 0u);
+		}
 	}
 	return InputHash.Finalize256().ToHexString();
 }
@@ -2793,14 +2832,15 @@ bool FPlayer::RunFrames()
 	const std::uint64_t Requested   = Options.FramesRequested;
 	const bool         bUnlimited   = Options.bFramesUnlimited;
 
+	// Canonicalize the schedule once before either the recording or performance digest.
+	const bool bRealtime = Options.IsRealtime();
+	Maho::FSimulationInput Input(InputSchedule, !bRealtime);
 	if (Options.Observing() && !BeginWorldTrace())
 	{
 		return false;
 	}
 	bFramesAttempted = true;
-	const bool bRealtime = Options.IsRealtime();
 	Maho::FSimulationClock Clock(FixedDelta);
-	Maho::FSimulationInput Input(InputSchedule, !bRealtime);
 	std::uint64_t LiveCursor = 0;
 	std::vector<Maho::FInputFrame> LiveFrames;
 	const bool bProfiling = !Options.PerfPath.empty();
@@ -2832,7 +2872,7 @@ bool FPlayer::RunFrames()
 			{
 				if (!Input.PushLive(Frame))
 				{
-					Fail("InputError: duplicate or out-of-order platform frame");
+					Fail("InputError: duplicate or out-of-order platform frame or nonfinite mouse motion");
 					bFrameError = true;
 					break;
 				}
@@ -2860,7 +2900,7 @@ bool FPlayer::RunFrames()
 				MAHO_TRACE_SCOPE("Simulation.Input", Maho::ETraceSpanCategoryType::FrameScope);
 				if (!Input.BeginStep(Step))
 				{
-					Fail("InputError: duplicate, late or skipped simulation step");
+					Fail("InputError: duplicate, late or skipped simulation step or nonfinite mouse motion");
 					bFrameError = true;
 					break;
 				}

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -29,8 +30,6 @@ public:
 	{
 		Pressed.reset();
 		Released.reset();
-		MouseDeltaX = bFocused ? Frame.MouseDeltaX : 0;
-		MouseDeltaY = bFocused ? Frame.MouseDeltaY : 0;
 		for (const auto& Event : Frame.Events)
 		{
 			if (Event.Type == EInputEventType::WindowFocus)
@@ -41,7 +40,6 @@ public:
 					Released |= Down;
 					Pressed.reset();
 					Down.reset();
-					MouseDeltaX = MouseDeltaY = 0;
 				}
 				continue;
 			}
@@ -61,6 +59,9 @@ public:
 				Released[Key] = true;
 			}
 		}
+		// The transport has already discarded motion preceding a focus loss.
+		MouseDeltaX = bFocused ? Frame.MouseDeltaX : 0;
+		MouseDeltaY = bFocused ? Frame.MouseDeltaY : 0;
 	}
 
 private:
@@ -68,18 +69,22 @@ private:
 	bool bFocused = true;
 };
 
-struct FScheduledKey
+struct FScheduledInput
 {
 	std::uint64_t FrameNumber = 0; // One-based simulation step, independent of the host frame.
 	std::uint32_t KeyCode = 0;
 	EInputEventType Type = EInputEventType::KeyDown;
+	bool bFocused = false;
+	float MouseDeltaX = 0, MouseDeltaY = 0; // Scheduled MouseMove is always relative.
 };
+
+using FScheduledKey = FScheduledInput;
 
 class FSimulationInput
 {
 public:
 	/// Timeline must outlive this reader. Source order is the tie-breaker for same-step events.
-	explicit FSimulationInput(std::vector<FScheduledKey>& Timeline, bool bUseReplay)
+	explicit FSimulationInput(std::vector<FScheduledInput>& Timeline, bool bUseReplay)
 		: bReplay(bUseReplay)
 	{
 		if (bReplay)
@@ -107,8 +112,19 @@ public:
 		Pending.MouseX = Frame.MouseX;
 		Pending.MouseY = Frame.MouseY;
 		Pending.bCursorLocked = Frame.bCursorLocked;
-		Pending.MouseDeltaX += Frame.MouseDeltaX;
-		Pending.MouseDeltaY += Frame.MouseDeltaY;
+		// The platform exposes one aggregate per pump, not per-event deltas. Treat it
+		// as preceding the pump's focus edges so a transition cannot leak stale motion.
+		if (!AddMotion(Pending, Frame.MouseDeltaX, Frame.MouseDeltaY))
+		{
+			return false;
+		}
+		for (const auto& Event : Frame.Events)
+		{
+			if (Event.Type == EInputEventType::WindowFocus)
+			{
+				Focus(Pending, Event.bFocused);
+			}
+		}
 		Pending.Events.insert(Pending.Events.end(), Frame.Events.begin(), Frame.Events.end());
 		return true;
 	}
@@ -125,12 +141,29 @@ public:
 		Current.Events.clear();
 		if (bReplay)
 		{
+			Current.MouseDeltaX = Current.MouseDeltaY = 0;
 			while (!Remaining.empty() && Remaining.front().FrameNumber == Step)
 			{
-				auto& Event = Current.Events.emplace_back();
-				Event.Type = Remaining.front().Type;
-				Event.KeyCode = Remaining.front().KeyCode;
+				const auto& Command = Remaining.front();
 				Remaining = Remaining.subspan(1);
+				if (Command.Type == EInputEventType::MouseMove)
+				{
+					// Native MouseMove.X/Y are absolute. Publish replay motion only in
+					// the relative frame totals shared by Lua and character controls.
+					if (!AddMotion(Current, Command.MouseDeltaX, Command.MouseDeltaY))
+					{
+						return false;
+					}
+					continue;
+				}
+				auto& Event = Current.Events.emplace_back();
+				Event.Type = Command.Type;
+				Event.KeyCode = Command.KeyCode;
+				if (Event.Type == EInputEventType::WindowFocus)
+				{
+					Event.bFocused = Command.bFocused;
+					Focus(Current, Command.bFocused);
+				}
 			}
 		}
 		else
@@ -154,8 +187,28 @@ public:
 	[[nodiscard]] const FSimulationControls& GetControls() const noexcept { return Controls; }
 
 private:
+	void Focus(FInputFrame& Frame, bool Active) noexcept
+	{
+		bAcceptMotion = Active;
+		if (!Active)
+		{
+			Frame.MouseDeltaX = Frame.MouseDeltaY = 0;
+		}
+	}
+
+	[[nodiscard]] bool AddMotion(FInputFrame& Frame, float X, float Y) const noexcept
+	{
+		if (bAcceptMotion)
+		{
+			Frame.MouseDeltaX += X;
+			Frame.MouseDeltaY += Y;
+		}
+		return std::isfinite(Frame.MouseDeltaX) && std::isfinite(Frame.MouseDeltaY);
+	}
+
+	bool bAcceptMotion = true;
 	const bool bReplay;
-	std::span<const FScheduledKey> Remaining;
+	std::span<const FScheduledInput> Remaining;
 	std::uint64_t LastSourceFrame = 0;
 	FInputFrame Current, Pending;
 	FSimulationControls Controls;

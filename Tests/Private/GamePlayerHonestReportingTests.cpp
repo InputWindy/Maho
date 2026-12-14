@@ -1241,6 +1241,65 @@ end
 		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "pendingSimulationSteps", Steps) && Steps == 0);
 	}
 
+	// Relative motion and focus edges share one ordered stream, including on frames
+	// that lose and regain focus. Verify the simulation and performance descriptors agree.
+	{
+		const auto ScriptPath = ScriptsDirectory / "mouse.lua";
+		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
+function OnTick(dt)
+	local n = Time.GetFrame()
+	assert(Input.IsKeyDown(68) == (n == 1 or n == 3))
+	assert(Input.WasKeyPressed(68) == (n == 1 or n == 3))
+	assert(Input.GetMouseDelta(0) == ({4, 0, 1, 4})[n])
+	assert(Input.GetMouseDelta(1) == ({-3, 0, 2, 6})[n])
+end
+)LUA"));
+		const auto Path = Root / "motion.trace";
+		const auto Perf = Root / "motion.json";
+		const std::string Spec =
+			"3:mouse:5:5,3:focus:gained,3:mouse:1.5:-2,3:mouse:-0.5:4,3:D,"
+			"1:mouse:4:-3,1:D,2:mouse:7:0,2:focus:lost,2:focus:lost,2:mouse:10:11,2:D,"
+			"4:mouse:300:300,4:focus:lost,4:focus:gained,4:mouse:4:6";
+		const auto Replay = RunChildProcess(PlayerPath, { "--demo", "--simulate", "--frames=4",
+			"--input-events=" + Spec, "--require-script", "--script=" + WideToUtf8(ScriptPath.wstring()),
+			"--save-file=" + WideToUtf8((Root / "motion.mscene").wstring()),
+			"--world-record=" + WideToUtf8(Path.wstring()), "--perf-mode=steps",
+			"--perf-report=" + WideToUtf8(Perf.wstring()) }, Root, "mouse_replay", 120000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Replay.Succeeded(), Replay.Combined());
+		std::string Digest;
+		MAHO_TEST_REQUIRE(Context, TryReadJsonString(ReadFileText(Perf), "scheduledInputSha256", Digest));
+		MAHO_TEST_CHECK(Context, Digest.size() == 64 && ContainsFold(ReadFileText(Path), "input=" + Digest));
+
+		const auto File = Root / "motion.txt";
+		for (const bool ChangeFocus : { false, true })
+		{
+			auto Changed = Spec;
+			if (ChangeFocus)
+			{
+				Changed.replace(Changed.find("focus:lost"), 10, "focus:gained");
+			}
+			else
+			{
+				Changed.replace(Changed.find("10:11"), 5, "10:12");
+			}
+			MAHO_TEST_REQUIRE(Context, WriteFileText(File, Changed));
+			const auto Other = RunChildProcess(PlayerPath, { "--demo", "--simulate", "--frames=4",
+				"--input-script=" + WideToUtf8(File.wstring()), "--perf-mode=steps",
+				"--perf-report=" + WideToUtf8(Perf.wstring()) }, Root, "mouse_digest", 120000u);
+			MAHO_TEST_REQUIRE_MSG(Context, Other.Succeeded(), Other.Combined());
+			std::string OtherDigest;
+			MAHO_TEST_CHECK(Context, TryReadJsonString(ReadFileText(Perf), "scheduledInputSha256", OtherDigest)
+				&& OtherDigest != Digest);
+		}
+		for (const auto* Bad : { "1:focus:blur", "1:focus:lost:", "1:mouse:1", "1:mouse::2",
+			"1:mouse:1:nan", "1:mouse:1:1e99", "1:mouse:1:2:3", "1:D:up:extra" })
+		{
+			const auto Invalid = RunChildProcess(PlayerPath, { "--demo", "--simulate", "--frames=1",
+				std::string("--input-events=") + Bad }, Root, "bad_input", 120000u);
+			MAHO_TEST_CHECK_MSG(Context, !Invalid.Succeeded() && ContainsFold(Invalid.Combined(), "CliInvalidValue"), Bad);
+		}
+	}
+
 	// ══════════════════════════════════════════════════════════════════════════════════════════════
 	// (9) a Lua TICK ERROR halts the run, and a STALE screenshot is never claimed as this run's capture
 	// ══════════════════════════════════════════════════════════════════════════════════════════════

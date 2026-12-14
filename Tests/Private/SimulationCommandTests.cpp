@@ -90,6 +90,44 @@ void CheckStepCommands(Test::FCaseContext& Context)
 	Device.FrameNumber = 5;
 	Device.Events.front().bFocused = true;
 	MAHO_TEST_CHECK(Context, Live.PushLive(Device) && Live.BeginStep(5) && State.WasPressed(Key));
+	// A pending focus transition discards old motion, preserving later live pumps.
+	Device.FrameNumber = 6;
+	Device.Events.front().bFocused = false;
+	MAHO_TEST_REQUIRE(Context, Live.PushLive(Device));
+	Device.FrameNumber = 7;
+	Device.Events.front().bFocused = true;
+	MAHO_TEST_REQUIRE(Context, Live.PushLive(Device));
+	Device.FrameNumber = 8;
+	Device.Events.clear();
+	Device.MouseDeltaX = 8;
+	MAHO_TEST_REQUIRE(Context, Live.PushLive(Device) && Live.BeginStep(6));
+	MAHO_TEST_CHECK(Context, State.MouseDeltaX == 8 && State.IsDown(Key));
+
+	constexpr auto Mouse = EInputEventType::MouseMove;
+	constexpr auto Focus = EInputEventType::WindowFocus;
+	std::vector<FScheduledInput> Commands{
+		{ 2, 0, Mouse, false, 20, 30 }, { 1, Key, Down }, { 1, 0, Mouse, false, 1, -1 },
+		{ 2, 0, Focus }, { 2, Key, Down }, { 2, 0, Mouse, false, 40, 50 },
+		{ 3, 0, Mouse, false, 60, 70 }, { 3, 0, Focus, true }, { 3, 0, Mouse, false, -0.5f, 1.5f },
+		{ 3, Key, Down }, { 3, 0, Mouse, false, 2.5f, 0.5f }
+	};
+	FSimulationInput Playback(Commands, true);
+	const auto& Player = Playback.GetControls();
+	FSimulationControls Script;
+	for (std::uint64_t I = 1; I <= 4; ++I)
+	{
+		MAHO_TEST_REQUIRE(Context, Playback.BeginStep(I));
+		Script.Apply(Playback.GetFrame());
+		MAHO_TEST_CHECK(Context, Player.MouseDeltaX == Script.MouseDeltaX && Player.MouseDeltaY == Script.MouseDeltaY);
+		MAHO_TEST_CHECK(Context, Player.MouseDeltaX == (I == 1 ? 1 : I == 3 ? 2 : 0));
+		MAHO_TEST_CHECK(Context, Player.MouseDeltaY == (I == 1 ? -1 : I == 3 ? 2 : 0));
+		MAHO_TEST_CHECK(Context, Player.IsDown(Key) == (I != 2) && Script.IsDown(Key) == Player.IsDown(Key));
+		MAHO_TEST_CHECK(Context, Player.WasReleased(Key) == (I == 2) && Script.WasReleased(Key) == Player.WasReleased(Key));
+	}
+	const float Large = (std::numeric_limits<float>::max)();
+	std::vector<FScheduledInput> Overflow{ { 1, 0, Mouse, false, Large }, { 1, 0, Mouse, false, Large } };
+	FSimulationInput Bad(Overflow, true);
+	MAHO_TEST_CHECK(Context, !Bad.BeginStep(1));
 }
 } // namespace
 
