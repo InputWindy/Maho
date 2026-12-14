@@ -12,6 +12,7 @@
 #include <format>
 #include <numeric>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -84,9 +85,11 @@ bool CheckColumn(const FEntityChunkView& View, std::size_t& Alignment)
 }
 
 template <typename... TS>
-void Fill(FContext& Context, IECSRegistry& Registry, std::size_t Chunks, FLayout& Layout)
+void Fill(FContext& Context, IECSRegistry& Registry, std::size_t Chunks, FLayout& Layout,
+	std::span<const FComponentTypeDesc> Tags = {})
 {
-	const std::array Types{ MakeComponentDesc<TS>()... };
+	std::vector Types{ MakeComponentDesc<TS>()... };
+	Types.insert(Types.end(), Tags.begin(), Tags.end());
 	Registry.BeginFrame(1);
 	// Discover capacity from the first completed chunk, without duplicating
 	// the private layout formula. Do not retain views across structural edits.
@@ -297,6 +300,66 @@ void CheckArchetypes(FContext& Context, IECSRegistry& Registry, FLayout Layout)
 	}
 }
 
+template <std::size_t I> struct TTag {};
+
+// Tags increase the signature width without changing the four data columns.
+template <std::size_t... Is>
+void CheckSignature(FContext& Context, IECSService& Service, std::string_view Name, std::index_sequence<Is...>)
+{
+	auto* Registry = Service.CreateRegistry(Name);
+	MAHO_TEST_REQUIRE(Context, Registry);
+	const std::array Tags{ MakeComponentDesc<TTag<Is>>()... };
+	FLayout Layout{ Name, 0, 0, 0, 0 };
+	Fill<A, B, C, D>(Context, *Registry, 64, Layout, Tags);
+	if (!Context.IsAborted())
+	{
+		MeasurePacked(Context, *Registry, Layout);
+	}
+	if (!Context.IsAborted())
+	{
+		std::array Signature{ TypeToken<A>(), TypeToken<B>(), TypeToken<C>(), TypeToken<D>(), TypeToken<TTag<Is>>()... };
+		std::sort(Signature.begin(), Signature.end());
+		std::array<FChangeFilterDesc, 4 + sizeof...(Is)> Changed{};
+		for (std::size_t I = 0; I < Signature.size(); ++I)
+		{
+			Changed[I] = { Signature[I], 0 };
+		}
+
+		FViews Views;
+		Collect(Context, *Registry, Layout, "changedAll", { {}, {}, {}, Changed, {} }, Views, Layout.LiveChunks);
+		MAHO_TEST_REQUIRE(Context, Views.size() == Layout.LiveChunks);
+		Measure(Context, *Registry, Layout, "bindMissing", 0, [&](std::size_t)
+		{
+			std::size_t Bound = 0;
+			for (const auto& View : Views)
+			{
+				Bound += View.ReadColumn<FWide>().size();
+			}
+			return Bound == 0;
+		});
+
+		// One physical chunk uses the direct query lookup. Recreate exactly
+		// the same signature, keeping its measured full capacity for occupancy.
+		Views.clear();
+		Registry->Clear();
+		const std::array Types{ MakeComponentDesc<A>(), MakeComponentDesc<B>(), MakeComponentDesc<C>(),
+			MakeComponentDesc<D>(), MakeComponentDesc<TTag<Is>>()... };
+		MAHO_TEST_REQUIRE(Context, Registry->CreateEntityRaw(Types, {}).IsValid()
+			&& Registry->GetChunkCount() == 1 && Registry->GetEntityCount() == 1);
+		Layout.LiveChunks = 1;
+		const auto Probe = [&](std::string_view Path, const void* Token, std::size_t Hits)
+		{
+			const FChangeFilterDesc Filter{ Token, 0 };
+			Collect(Context, *Registry, Layout, Path, { {}, {}, {}, { &Filter, 1 }, {} }, Views, Hits);
+		};
+		Probe("first", Signature.front(), 1);
+		Probe("middle", Signature[Signature.size() / 2], 1);
+		Probe("last", Signature.back(), 1);
+		Probe("missing", TypeToken<FWide>(), 0);
+	}
+	MAHO_TEST_REQUIRE(Context, Service.DestroyRegistry(Registry));
+}
+
 void CheckQueryScale(FContext& Context)
 {
 	FEngineRuntime Runtime;
@@ -335,7 +398,17 @@ void CheckQueryScale(FContext& Context)
 	auto* Many = Service->CreateRegistry("Many");
 	MAHO_TEST_REQUIRE(Context, Many);
 	CheckArchetypes(Context, *Many, Packed);
-	MAHO_TEST_REQUIRE(Context, Service->DestroyRegistry(Many));
+	MAHO_TEST_REQUIRE(Context, Service->DestroyRegistry(Many) && !Context.IsAborted());
+
+	CheckSignature(Context, *Service, "sig8", std::make_index_sequence<8 - 4>{});
+	if (!Context.IsAborted())
+	{
+		CheckSignature(Context, *Service, "sig9", std::make_index_sequence<9 - 4>{});
+	}
+	if (!Context.IsAborted())
+	{
+		CheckSignature(Context, *Service, "sig32", std::make_index_sequence<32 - 4>{});
+	}
 }
 } // namespace
 
