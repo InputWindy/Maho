@@ -8,8 +8,10 @@
 #include <Runtime/EngineRuntime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <format>
+#include <utility>
 #include <vector>
 
 namespace
@@ -92,6 +94,11 @@ void CheckScale(Test::FCaseContext& Context, IECSRegistry& Registry, std::uint32
 		CheckRows(Context, Registry, Handles);
 		if (Pass == 1)
 		{
+#if defined(MAHO_BUILD_RELEASE)
+			// No payload churn or growth remains in this single-threaded, prewarmed phase.
+			MAHO_TEST_CHECK(Context, Empty.TotalAllocCount == Filled.TotalAllocCount);
+			MAHO_TEST_CHECK(Context, Refilled.TotalAllocCount == Empty.TotalAllocCount);
+#endif
 			Context.Report(std::format("chunkReuse rows={} chunks={} createMs={:.4f} removeMs={:.4f} refillMs={:.4f}"
 				" createBytes={} createAllocs={} removeAllocs={} refillAllocs={}", Count, ChunkCount,
 				CreateMs, RemoveMs, RefillMs, Built.TotalCurrentBytes - Before.TotalCurrentBytes,
@@ -142,6 +149,45 @@ void CheckScale(Test::FCaseContext& Context, IECSRegistry& Registry, std::uint32
 	MAHO_TEST_CHECK(Context, Registry.IsAlive(Reused) && Registry.GetChunkCount() == 1);
 }
 
+template<std::size_t I>
+struct TTag {};
+
+void CheckSignatures(Test::FCaseContext& Context, IECSRegistry& Registry)
+{
+	const auto Empty = Registry.CreateEntity();
+	const auto OtherEmpty = Registry.CreateEntity();
+	MAHO_TEST_REQUIRE(Context, Empty.IsValid() && OtherEmpty.IsValid() && Registry.GetArchetypeCount() == 1);
+
+	// Caller storage, order and duplicate count are not part of the signature.
+	std::array Types{ MakeComponentDesc<FRow>(), MakeComponentDesc<FMoved>() };
+	const auto First = Registry.CreateEntityRaw(Types, {});
+	Types.fill(MakeComponentDesc<FSingleRow>());
+	MAHO_TEST_REQUIRE(Context, First.IsValid() && Registry.HasComponent<FRow>(First));
+	MAHO_TEST_REQUIRE(Context, Registry.CreateEntityRaw(Types, {}).IsValid());
+	const auto Second = Registry.CreateEntity(FMoved{}, FRow{ 1 }, FRow{ 2 });
+	MAHO_TEST_REQUIRE(Context, Second.IsValid() && Registry.GetArchetypeCount() == 3);
+	MAHO_TEST_REQUIRE(Context, Registry.HasComponent<FRow>(Second) && Registry.GetComponent<FRow>(Second)->Id == 2);
+	MAHO_TEST_REQUIRE(Context, Registry.RemoveComponent<FMoved>(Second) && Registry.AddTag<FMoved>(Second));
+	MAHO_TEST_REQUIRE(Context, Registry.GetArchetypeCount() == 4 && Registry.HasComponent<FRow>(Second));
+	MAHO_TEST_CHECK(Context, Registry.GetComponent<FRow>(Second)->Id == 2);
+
+	auto Tags = []<std::size_t... I>(std::index_sequence<I...>)
+	{
+		return std::array{ MakeComponentDesc<TTag<I>>()... };
+	}(std::make_index_sequence<KMaxArchetypeComponents + 1>{});
+	MAHO_TEST_CHECK(Context, !Registry.CreateEntityRaw(Tags, {}).IsValid());
+	MAHO_TEST_CHECK(Context, Registry.GetArchetypeCount() == 4);
+	Tags.back() = Tags.front();
+	MAHO_TEST_REQUIRE(Context, Registry.CreateEntityRaw(Tags, {}).IsValid());
+	std::reverse(Tags.begin(), Tags.end());
+	MAHO_TEST_REQUIRE(Context, Registry.CreateEntityRaw(Tags, {}).IsValid());
+	MAHO_TEST_CHECK(Context, Registry.GetArchetypeCount() == 5);
+	Registry.Clear();
+	MAHO_TEST_REQUIRE(Context, Registry.CreateEntityRaw(Tags, {}).IsValid());
+	MAHO_TEST_REQUIRE(Context, Registry.CreateEntity().IsValid());
+	MAHO_TEST_CHECK(Context, Registry.GetArchetypeCount() == 5);
+}
+
 void CheckChunkReuse(Test::FCaseContext& Context)
 {
 	FEngineRuntime Runtime;
@@ -151,6 +197,10 @@ void CheckChunkReuse(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
 	auto* Service = GetECSService();
 	MAHO_TEST_REQUIRE(Context, Service != nullptr);
+	auto* Signatures = Service->CreateRegistry("Signatures");
+	MAHO_TEST_REQUIRE(Context, Signatures != nullptr);
+	CheckSignatures(Context, *Signatures);
+	MAHO_TEST_REQUIRE(Context, Service->DestroyRegistry(Signatures));
 	for (std::uint32_t Count : { 1000u, 10000u, 100000u })
 	{
 		auto* Registry = Service->CreateRegistry("ChunkReuse");
