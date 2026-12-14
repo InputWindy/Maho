@@ -227,7 +227,7 @@ private:
 
 	// ── Entity bookkeeping ──────────────────────────────────────────────────────────────────
 
-	[[nodiscard]] FEntity AllocateSlot();
+	[[nodiscard]] FEntity AllocateSlot(std::uint32_t Generation);
 	void ReleaseSlot(FEntity Entity);
 
 	/// @brief Swap-and-pop `Row` out of `Chunk`, keeping the moved entity's location table in sync.
