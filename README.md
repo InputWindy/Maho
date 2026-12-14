@@ -54,6 +54,14 @@ ctest --preset editor-release --output-on-failure --no-tests=error
 .\build\runtime\bin\Shipping\MahoGamePlayer.exe --headless --content-dir=<package_dir> --require-script --fixed-dt=0.0166667 --input-events=2:Space:press --save-file=save.mscene --width=640 --height=360 --frames=12 --capture=frame.png --runtime-report=report.json
 ```
 
+## CPU simulation and performance
+
+See the [simulation and measurement guide](docs/ME02_RUNTIME_GUIDE.md) for a minimal CPU-only package, fixed-step execution, profiling and the interpretation of capture windows.
+
+```powershell
+.\build\runtime\bin\Release\MahoGamePlayer.exe --simulate --demo --frames=300 --runtime-report=cpu.json
+```
+
 ## Engineering Contracts
 
 [ME-02 world simulation and 3C contract](docs/ME02_WORLD_SIMULATION.md) defines the planned simulation and rendering boundary. The current `--headless` mode still renders off-screen.

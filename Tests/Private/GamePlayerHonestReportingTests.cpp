@@ -814,6 +814,69 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptsDirectory / "boom.lua", KThrowingScript));
 	MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptsDirectory / "quiet.lua", KQuietScript));
 
+	// Start the real player from an isolated CPU distribution. A transitive graphics
+	// dependency or a shader requirement would make even the first invocation fail.
+	{
+		const auto Cpu = Root / "cpu";
+		MAHO_TEST_REQUIRE(Context, std::filesystem::create_directory(Cpu));
+		for (const char* File : { "MahoGamePlayer.exe", "MahoCore.dll", "MahoRuntime.dll", "Paths.dll",
+			"Name.dll", "Config.dll", "Log.dll", "VFS.dll", "Reflect.dll", "Archive.dll", "Asset.dll",
+			"StandardAssets.dll", "ECS.dll", "WorldPartition.dll", "GameWorld.dll", "ProjectImporter.dll" })
+		{
+			MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+		}
+		const auto Exe = Cpu / "MahoGamePlayer.exe";
+		const auto Demo = RunChildProcess(Exe,
+			{ "--simulate", "--demo", "--frames=30", "--runtime-report=demo.json",
+				"--perf-report=perf.json", "--perf-warmup=2" }, Cpu, "cpu_demo", 120000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Demo.Succeeded(), Demo.Combined());
+		const auto Report = ReadFileText(Cpu / "demo.json");
+		bool Flag = false;
+		std::int64_t Number = 0;
+		std::string Mode;
+		MAHO_TEST_CHECK(Context, TryReadJsonBool(Report, "simulationOnly", Flag) && Flag);
+		MAHO_TEST_CHECK(Context, TryReadJsonBool(Report, "vulkanLoadedAtFinalization", Flag) && !Flag);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "modulesAfterShutdown", Number) && Number == 0);
+		MAHO_TEST_CHECK(Context, TryReadJsonString(Report, "shaderMode", Mode) && Mode == "none");
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "entityCount", Number) && Number == 49);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "instanceCount", Number) && Number == 48);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "framesCompleted", Number) && Number == 30);
+		MAHO_TEST_CHECK(Context, !ContainsFold(Report, "\"RHI\"") && !ContainsFold(Report, "\"Platform\""));
+		const auto Perf = ReadFileText(Cpu / "perf.json");
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "sampleCount", Number) && Number == 28);
+		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "\"requested\":false"));
+		const auto Native = RunChildProcess(Exe,
+			{ "--simulate", "--content-dir=" + WideToUtf8(InputDirectory.wstring()),
+				"--frames=3", "--runtime-report=native.json" }, Cpu, "cpu_native", 120000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Native.Succeeded(), Native.Combined());
+		MAHO_TEST_CHECK(Context, TryReadJsonString(ReadFileText(Cpu / "native.json"), "worldModeType", Mode)
+			&& Mode == "EmptyWorld");
+		CheckTreeUnchanged(Context, InputDirectory, InputBefore, "CPU world import");
+
+		for (const char* File : { "Script.dll", "LuaScript.dll", "ScriptBindings.dll" })
+		{
+			MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+		}
+		const auto Game = RunChildProcess(Exe,
+			{ "--simulate", "--demo", "--script=" + WideToUtf8((ScriptsDirectory / "quiet.lua").wstring()),
+				"--frames=3", "--save-file=cpu.mscene", "--runtime-report=script.json" },
+			Cpu, "cpu_script", 120000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Game.Succeeded(), Game.Combined());
+		MAHO_TEST_CHECK(Context, TryReadJsonBool(ReadFileText(Cpu / "script.json"), "saveLoadRoundTrip", Flag)
+			&& Flag);
+
+		for (const char* Option : { "--headless", "--capture=forbidden.png", "--shader-library=missing.bin",
+			"--pipeline-cache=forbidden.cache", "--hdr" })
+		{
+			const auto Invalid = RunChildProcess(Exe, { "--simulate", "--demo", Option, "--frames=1" },
+				Cpu, "cpu_invalid", 120000u);
+			MAHO_TEST_CHECK(Context, Invalid.bStarted && !Invalid.Succeeded()
+				&& ContainsFold(Invalid.Combined(), "CliConflictingSources"));
+		}
+		MAHO_TEST_CHECK(Context, !std::filesystem::exists(Cpu / "forbidden.png"));
+		MAHO_TEST_CHECK(Context, !std::filesystem::exists(Cpu / "forbidden.cache"));
+	}
+
 	const std::string InputArgument = WideToUtf8(InputDirectory.wstring());
 	const std::string ShaderArgument = WideToUtf8(RealShaderLibrary.wstring());
 	const std::string ThrowingScriptPath = WideToUtf8((ScriptsDirectory / "boom.lua").wstring());
@@ -1079,6 +1142,35 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "\"trace\":null"));
 		MAHO_TEST_CHECK_MSG(Context, std::filesystem::exists(CapturePath),
 			"and the run must still produce the frame it was asked for");
+	}
+
+	// Verify the production parser, sorted replay cursor and Lua snapshots together.
+	{
+		const auto ScriptPath = ScriptsDirectory / "replay.lua";
+		const auto ReportPath = Root / "replay.json";
+		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
+local n = 0
+function OnTick(dt)
+	n = n + 1
+	assert(Time.GetFrame() == n and Time.GetElapsed() == (n - 1) * 0.125)
+	assert(dt == 0.125 and Time.GetFixedDelta() == dt and Time.GetDelta() == dt)
+	assert(Input.IsKeyDown(68) == (n == 2 or n == 3))
+	assert(Input.WasKeyPressed(68) == (n == 1 or n == 2))
+	assert(Input.GetMoveAxis(0) == ((n == 2 or n == 3) and 1 or 0))
+end
+)LUA"));
+		const FChildResult Replay = RunChildProcess(PlayerPath,
+			{ "--demo", "--headless", "--width=64", "--height=64", "--frames=4", "--fixed-dt=0.125",
+				"--input-events=4:D:up,1:D:down,1:D:up,2:D:down,3:D:hold",
+				"--script=" + WideToUtf8(ScriptPath.wstring()), "--require-script",
+				"--save-file=" + WideToUtf8((Root / "replay.mscene").wstring()),
+				"--shader-library=" + ShaderArgument, "--runtime-report=" + WideToUtf8(ReportPath.wstring()) },
+			Root, "command_replay", 300000u);
+		MAHO_TEST_REQUIRE_MSG(Context, Replay.Succeeded(), Replay.Combined());
+		const auto Report = ReadFileText(ReportPath);
+		std::int64_t Steps = 0;
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "simulationSteps", Steps) && Steps == 4);
+		MAHO_TEST_CHECK(Context, TryReadJsonNumber(Report, "pendingSimulationSteps", Steps) && Steps == 0);
 	}
 
 	// ══════════════════════════════════════════════════════════════════════════════════════════════
