@@ -56,6 +56,7 @@ maho_add_plugin(
 		Public/GameWorld/WorldDocumentTypes.h
 		Public/GameWorld/SimulationCharacter.h
 		Public/GameWorld/SimulationView.h
+		Public/GameWorld/WorldActivity.h
 		Private/EntityGuidRegistry.h
 		Private/MiniJson.h
 		Private/WorldDocumentLoader.h
