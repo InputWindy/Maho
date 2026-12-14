@@ -305,7 +305,8 @@ constexpr std::string_view KSupportedScriptLanguage = "Lua";
 		Error.clear();
 		Canonical = Working.lexically_normal();
 	}
-	std::string Text = Canonical.generic_string();
+	const std::u8string Utf8 = Canonical.generic_u8string();
+	std::string Text(reinterpret_cast<const char*>(Utf8.data()), Utf8.size());
 	for (char& Character : Text)
 	{
 		if (Character >= 'A' && Character <= 'Z')
@@ -441,25 +442,26 @@ constexpr std::string_view KSupportedScriptLanguage = "Lua";
 		std::filesystem::create_directories(Parent, Error);
 		if (Error)
 		{
-			OutError = "cannot create '" + Parent.generic_string() + "': " + Error.message();
+			OutError = "cannot create '" + Maho::ProjectImport::ToUtf8Text(Parent) + "': " + Error.message();
 			return false;
 		}
 	}
 
-	const std::filesystem::path Temp = Parent
-		/ (Path.stem().generic_string() + ".tmp-" + AttemptTag + Path.extension().generic_string());
+	std::filesystem::path Temp = Parent / Path.stem();
+	Temp += ".tmp-" + AttemptTag;
+	Temp += Path.extension();
 	{
 		std::ofstream Stream(Temp, std::ios::binary | std::ios::trunc);
 		if (!Stream)
 		{
-			OutError = "cannot open '" + Temp.generic_string() + "' for writing";
+			OutError = "cannot open '" + Maho::ProjectImport::ToUtf8Text(Temp) + "' for writing";
 			return false;
 		}
 		Stream.write(Text.data(), static_cast<std::streamsize>(Text.size()));
 		Stream.flush();
 		if (!Stream)
 		{
-			OutError = "cannot write '" + Temp.generic_string() + "'";
+			OutError = "cannot write '" + Maho::ProjectImport::ToUtf8Text(Temp) + "'";
 			Stream.close();
 			std::filesystem::remove(Temp, Error);
 			return false;
@@ -477,7 +479,7 @@ constexpr std::string_view KSupportedScriptLanguage = "Lua";
 		std::filesystem::rename(Temp, Path, Error);
 		if (Error)
 		{
-			OutError = "cannot move '" + Temp.generic_string() + "' onto '" + Path.generic_string()
+			OutError = "cannot move '" + Maho::ProjectImport::ToUtf8Text(Temp) + "' onto '" + Maho::ProjectImport::ToUtf8Text(Path)
 				+ "': " + Error.message();
 			std::error_code Cleanup;
 			std::filesystem::remove(Temp, Cleanup);
@@ -504,14 +506,14 @@ struct FFileFacts
 	const std::uintmax_t Size = std::filesystem::file_size(Path, Error);
 	if (Error)
 	{
-		OutError = "cannot stat '" + Path.generic_string() + "': " + Error.message();
+		OutError = "cannot stat '" + Maho::ProjectImport::ToUtf8Text(Path) + "': " + Error.message();
 		return false;
 	}
 
 	std::ifstream Stream(Path, std::ios::binary);
 	if (!Stream)
 	{
-		OutError = "cannot open '" + Path.generic_string() + "' for reading";
+		OutError = "cannot open '" + Maho::ProjectImport::ToUtf8Text(Path) + "' for reading";
 		return false;
 	}
 
@@ -541,7 +543,7 @@ struct FFileFacts
 	}
 	if (!Stream.eof() && Stream.fail())
 	{
-		OutError = "cannot read '" + Path.generic_string() + "' to its end";
+		OutError = "cannot read '" + Maho::ProjectImport::ToUtf8Text(Path) + "' to its end";
 		return false;
 	}
 
@@ -2952,6 +2954,9 @@ bool FPlayer::RunFrames()
 				}
 			}
 
+			// Lua and the character motor can create or modify ECS data before
+			// any system is scheduled. Stamp those writes with this step too.
+			const auto WorldAdvance = World ? World->BeginSimulationStep(Advance, Step) : Advance;
 			if (bScripted && bTickPresent && Script != nullptr)
 			{
 				MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
@@ -2978,9 +2983,6 @@ bool FPlayer::RunFrames()
 			if (World != nullptr)
 			{
 				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
-				// Only the world version follows the step. Task slots and trace IDs belong to Runtime.
-				auto WorldAdvance = Advance;
-				WorldAdvance.Frame = Step;
 				World->BuildFrame(*Tasks, WorldAdvance, FixedDelta);
 				Tasks->Wait();
 			}
@@ -3904,7 +3906,7 @@ void FPlayer::PrintSummary()
 // Entry point
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-int main(int Argc, char** Argv)
+static int RunPlayer(int Argc, char** Argv)
 {
 	// The attempt tag makes this process's temp files unique (a capture attempt, a report flush). It is
 	// derived from the clock and the process id so two concurrent runs can never collide.
@@ -3925,3 +3927,37 @@ int main(int Argc, char** Argv)
 	FPlayer Player{ std::string(TagBuffer) };
 	return Player.Execute(Argc, Argv);
 }
+
+#if defined(_WIN32)
+// The narrow Windows CRT entry point uses the active code page. The parser,
+// runtime and project paths all expect UTF-8, including the executable name.
+int wmain(int Argc, wchar_t** WideArgv)
+{
+	std::vector<std::string> Storage(static_cast<std::size_t>(Argc));
+	std::vector<char*> Argv(Storage.size() + 1, nullptr);
+	for (std::size_t I = 0; I < Storage.size(); ++I)
+	{
+		const int Bytes = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1,
+			nullptr, 0, nullptr, nullptr);
+		if (Bytes <= 0)
+		{
+			std::fprintf(stderr, "[MahoGamePlayer] error: invalid UTF-16 argument %zu\n", I);
+			return 1;
+		}
+		Storage[I].resize(static_cast<std::size_t>(Bytes));
+		Argv[I] = Storage[I].data();
+		if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1,
+			Argv[I], Bytes, nullptr, nullptr) != Bytes)
+		{
+			std::fprintf(stderr, "[MahoGamePlayer] error: cannot encode argument %zu as UTF-8\n", I);
+			return 1;
+		}
+	}
+	return RunPlayer(Argc, Argv.data());
+}
+#else
+int main(int Argc, char** Argv)
+{
+	return RunPlayer(Argc, Argv);
+}
+#endif

@@ -69,7 +69,7 @@ namespace
 	return Seed ^ (Value + 0x9E3779B97F4A7C15ull + (Seed << 6) + (Seed >> 2));
 }
 
-[[nodiscard]] std::size_t HashTypes(const std::vector<const void*>& Types, std::size_t Seed) noexcept
+[[nodiscard]] std::size_t HashTypes(std::span<const void* const> Types, std::size_t Seed) noexcept
 {
 	for (const void* TypeId : Types)
 	{
@@ -81,9 +81,15 @@ namespace
 } // namespace
 
 std::size_t FArchetypeStorage::FSignatureHash::operator()(
-	const std::vector<const void*>& Signature) const noexcept
+	std::span<const void* const> Signature) const noexcept
 {
 	return HashTypes(Signature, 0xCBF29CE484222325ull);
+}
+
+bool FArchetypeStorage::FSignatureEqual::operator()(
+	std::span<const void* const> A, std::span<const void* const> B) const noexcept
+{
+	return std::ranges::equal(A, B);
 }
 
 std::size_t FArchetypeStorage::FQueryKeyHash::operator()(const FQueryKey& Key) const noexcept
@@ -264,7 +270,7 @@ std::uint32_t FArchetypeStorage::ComputeCapacity(const std::vector<std::uint32_t
 
 // ── Archetypes / chunks ─────────────────────────────────────────────────────────────────────
 
-std::uint32_t FArchetypeStorage::FindOrCreateArchetype(const std::vector<const void*>& SortedTypes)
+std::uint32_t FArchetypeStorage::FindOrCreateArchetype(std::span<const void* const> SortedTypes)
 {
 	const auto Existing = ArchetypeIndex.find(SortedTypes);
 	if (Existing != ArchetypeIndex.end())
@@ -272,9 +278,8 @@ std::uint32_t FArchetypeStorage::FindOrCreateArchetype(const std::vector<const v
 		return Existing->second;
 	}
 
-	auto Archetype = std::make_unique<FArchetype>();
+	auto Archetype = std::make_unique<FArchetype>(SortedTypes);
 	Archetype->Id    = static_cast<std::uint32_t>(Archetypes.size());
-	Archetype->Types = SortedTypes;
 	Archetype->Sizes.reserve(SortedTypes.size());
 	Archetype->Alignments.reserve(SortedTypes.size());
 
@@ -303,7 +308,8 @@ std::uint32_t FArchetypeStorage::FindOrCreateArchetype(const std::vector<const v
 
 	const std::uint32_t Id = Archetype->Id;
 	Archetypes.push_back(std::move(Archetype));
-	ArchetypeIndex.emplace(SortedTypes, Id);
+	// Never store SortedTypes: a caller may have supplied a stack or migration scratch view.
+	ArchetypeIndex.emplace(Archetypes.back()->Types, Id);
 	return Id;
 }
 
@@ -466,8 +472,9 @@ void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkInde
 FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Types,
 	std::span<const void* const> InitialData)
 {
-	std::vector<const void*> Sorted;
-	Sorted.reserve(Types.size());
+	std::array<const void*, KMaxArchetypeComponents> Sorted;
+	auto End = Sorted.begin();
+	bool bOverflow = false;
 
 	for (const FComponentTypeDesc& Desc : Types)
 	{
@@ -475,19 +482,32 @@ FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Type
 		{
 			return KInvalidEntity;
 		}
-		Sorted.push_back(Desc.TypeId);
+		// The limit is on distinct types, not on raw descriptors. Only overlength
+		// inputs need early duplicate elimination. Payload writes retain input order.
+		if (Types.size() > Sorted.size())
+		{
+			if (bOverflow || std::find(Sorted.begin(), End, Desc.TypeId) != End)
+			{
+				continue;
+			}
+			if (End == Sorted.end())
+			{
+				bOverflow = true;
+				continue;
+			}
+		}
+		*End++ = Desc.TypeId;
 	}
 
-	std::sort(Sorted.begin(), Sorted.end());
-	Sorted.erase(std::unique(Sorted.begin(), Sorted.end()), Sorted.end());
-
-	if (Sorted.size() > KMaxArchetypeComponents)
+	if (bOverflow)
 	{
 		ReportError("ECS: CreateEntity exceeds KMaxArchetypeComponents components");
 		return KInvalidEntity;
 	}
 
-	const std::uint32_t ArchetypeId = FindOrCreateArchetype(Sorted);
+	std::sort(Sorted.begin(), End);
+	End = std::unique(Sorted.begin(), End);
+	const std::uint32_t ArchetypeId = FindOrCreateArchetype({ Sorted.begin(), End });
 	FArchetype&         Archetype  = *Archetypes[ArchetypeId];
 	if (Archetype.Capacity == 0)
 	{

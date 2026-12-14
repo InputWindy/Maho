@@ -427,6 +427,57 @@ private:
 // 1) The gameplay scenario: input -> spawn / move / destroy, then the save/load round trip
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+// One task frame can contain several simulation steps. Inspect changes before
+// BuildFrame as well as afterwards, including a step whose Lua code only reads.
+void CheckSimulationWriteVersions(Test::FCaseContext& Context, IScriptService& Script,
+	IGameWorld& World, FTaskSystem& Tasks)
+{
+	const auto Host = Tasks.Advance(1);
+	const auto Changed = [&](std::uint64_t Since)
+	{
+		return World.Query().WithAll<FTransformComponent>().WithChanged<FTransformComponent>(Since).Count();
+	};
+	constexpr std::string_view Commands[] = {
+		"assert(World.SpawnEntity('first'))",
+		"assert(World.SetPosition(World.FindEntityByName('first'), 3, 4, 5))",
+		R"LUA(
+			local entity = assert(World.FindEntityByName("first"))
+			assert(World.GetPosition(entity, 0) == 3)
+			assert(World.GetRotation(entity, 1) == 0)
+			assert(World.GetScale(entity, 2) == 1)
+		)LUA",
+		"assert(World.SpawnEntity('second'))"
+	};
+	std::uint64_t Step = 0;
+	for (const auto Command : Commands)
+	{
+		const auto Advance = World.BeginSimulationStep(Host, ++Step);
+		MAHO_TEST_REQUIRE(Context, Advance.Frame == Step && Advance.Slot == Host.Slot
+			&& Advance.RetiredFrame == Host.RetiredFrame && Host.Frame == 1);
+		MAHO_TEST_CHECK(Context, World.GetWriteVersion() == Step && World.GetCurrentFrame() == Step);
+		const auto Result = Script.ExecuteString(Command, "write-version");
+		MAHO_TEST_REQUIRE_MSG(Context, Result.bSucceeded, Result.ErrorMessage);
+		// WithChanged selects whole chunks, not individual rows. A creation
+		// in an existing chunk can return both entities at step four.
+		MAHO_TEST_CHECK(Context, (Changed(Step - 1) > 0) == (Step != 3));
+		MAHO_TEST_CHECK(Context, Changed(Step) == 0);
+		World.BuildFrame(Tasks, Advance, KFixedDeltaSeconds);
+		Tasks.Wait();
+		MAHO_TEST_CHECK(Context, World.GetWriteVersion() == Step);
+		MAHO_TEST_CHECK(Context, (Changed(Step - 1) > 0) == (Step != 3));
+	}
+	auto Standalone = Host;
+	Standalone.Frame = 5;
+	World.BuildFrame(Tasks, Standalone, KFixedDeltaSeconds);
+	Tasks.Wait();
+	MAHO_TEST_CHECK(Context, World.GetWriteVersion() == 5 && Changed(4) == 0);
+	const auto Cleanup = Script.ExecuteString(R"LUA(
+		assert(World.DestroyEntity(World.FindEntityByName("first")))
+		assert(World.DestroyEntity(World.FindEntityByName("second")))
+	)LUA", "version-cleanup");
+	MAHO_TEST_REQUIRE_MSG(Context, Cleanup.bSucceeded, Cleanup.ErrorMessage);
+}
+
 void CheckGameplayScenario(::Maho::Test::FCaseContext& Context, IScriptService& Script,
 	IScriptBindingsService& Bindings, IGameWorld& World, const std::filesystem::path& ScriptPath)
 {
@@ -859,6 +910,13 @@ void RunScriptGameplayContract(::Maho::Test::FCaseContext& Context)
 
 	const auto ContentBefore = ReadTree(ContentRoot);
 	MAHO_TEST_REQUIRE(Context, ContentBefore.size() == 2u);
+
+	MAHO_TEST_REQUIRE(Context, Runtime.GetTaskSystem() != nullptr);
+	CheckSimulationWriteVersions(Context, *Script, *World, *Runtime.GetTaskSystem());
+	if (Context.IsAborted())
+	{
+		return;
+	}
 
 	// ── the gameplay scenario ────────────────────────────────────────────────────────────────────
 	CheckGameplayScenario(Context, *Script, *Bindings, *World, GameplayPath);

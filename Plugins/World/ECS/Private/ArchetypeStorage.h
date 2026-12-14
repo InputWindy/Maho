@@ -59,10 +59,13 @@ static_assert(alignof(FChunk) == KChunkAlignment, "A chunk is 64 B (one cache li
 ///       headers keep a raw `Owner` back-pointer into it).
 struct FArchetype
 {
+	explicit FArchetype(std::span<const void* const> Signature)
+		: Types(Signature.begin(), Signature.end()) {}
+
 	std::uint32_t Id = 0;
 
-	/// @brief Sorted, de-duplicated component type ids (the canonical signature).
-	std::vector<const void*> Types;
+	/// @brief Owns the immutable signature borrowed by the storage's archetype index.
+	const std::vector<const void*> Types;
 
 	/// @brief Per-type column byte size (`0` for a zero-byte tag) / natural alignment.
 	std::vector<std::uint32_t> Sizes;
@@ -185,7 +188,12 @@ private:
 	/// @brief Hasher of a canonical component signature (an archetype's sorted type list).
 	struct FSignatureHash
 	{
-		[[nodiscard]] std::size_t operator()(const std::vector<const void*>& Signature) const noexcept;
+		[[nodiscard]] std::size_t operator()(std::span<const void* const> Signature) const noexcept;
+	};
+
+	struct FSignatureEqual
+	{
+		[[nodiscard]] bool operator()(std::span<const void* const> A, std::span<const void* const> B) const noexcept;
 	};
 
 	struct FQueryCacheEntry
@@ -208,7 +216,7 @@ private:
 
 	// ── Archetypes / chunks ──────────────────────────────────────────────────────────────────
 
-	[[nodiscard]] std::uint32_t FindOrCreateArchetype(const std::vector<const void*>& SortedTypes);
+	[[nodiscard]] std::uint32_t FindOrCreateArchetype(std::span<const void* const> SortedTypes);
 	[[nodiscard]] std::uint32_t FindOrAllocateChunk(FArchetype& Archetype);
 	static void CommitRow(FArchetype& Archetype, FChunkHeader& Header) noexcept;
 
@@ -245,7 +253,8 @@ private:
 
 	std::unordered_map<const void*, FComponentRecord> Components;
 	std::vector<std::unique_ptr<FArchetype>>          Archetypes;
-	std::unordered_map<std::vector<const void*>, std::uint32_t, FSignatureHash> ArchetypeIndex;
+	// Destroyed before Archetypes. Clear() discards chunks but retains both signatures and index.
+	std::unordered_map<std::span<const void* const>, std::uint32_t, FSignatureHash, FSignatureEqual> ArchetypeIndex;
 	std::unordered_map<FQueryKey, FQueryCacheEntry, FQueryKeyHash>             QueryCache;
 
 	std::vector<FEntityLocation> Locations;
