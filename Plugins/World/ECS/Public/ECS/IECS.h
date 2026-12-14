@@ -156,6 +156,9 @@ struct FEntityQueryDesc
 };
 
 class IECSRegistry;
+struct FChangeLocation;
+struct FChangeCursor;
+struct FChangeWindow;
 
 // Defined in the two sibling headers included at the bottom of this file; only pointers / references
 // to them appear in declarations here, so a forward declaration is enough.
@@ -242,6 +245,25 @@ public:
 
 	/// @brief Deterministically replays every recorded command (slot 0..N-1, in recording order).
 	virtual void Playback(FEntityCommandBuffer& Buffer) = 0;
+
+	/// Optional reconstruction log. Capacity zero disables tracking and releases its storage.
+	/// A successful reconfiguration starts a new session. Borrow no spans across a writer,
+	/// reconfiguration, registry destruction or plugin unload. Discard cursors on unload.
+	/// One owner records all writes and query declarations. Jobs only write declared columns.
+	[[nodiscard]] virtual bool ConfigureChanges(std::size_t Capacity) = 0;
+
+	/// Call only after all writers finish and any structural commands are applied.
+	/// Independent of BeginFrame. Disabled and unchanged logs are successful no-ops.
+	[[nodiscard]] virtual bool PublishChanges() noexcept = 0;
+
+	/// Read only in a quiescent phase. Start with {}. Rebuild from live state when requested,
+	/// then advance each consumer's own cursor to Upper only after its work succeeds.
+	[[nodiscard]] virtual FChangeWindow ReadChanges(FChangeCursor After) const noexcept = 0;
+
+	/// Current occupants of a dirtied chunk. Process all structural records as well,
+	/// since a writer's original occupants may have moved or left before publication.
+	[[nodiscard]] virtual std::span<const FEntity> ResolveChangedChunk(FChangeCursor Upper,
+		FChangeLocation Location) const noexcept = 0;
 
 	// ── Typed convenience wrappers (all inline: zero cross-DLL link) ───────────────────────────
 
@@ -380,5 +402,6 @@ public:
 // The fluent query builder and the entity command buffer are defined in their own headers; both need
 // the ABI above, and IECSRegistry::Query() (defined at the bottom of EntityQuery.h) needs the complete
 // builder, so they are included HERE, after the class definition.
+#include <ECS/EntityPublication.h>
 #include <ECS/EntityCommandBuffer.h>
 #include <ECS/EntityQuery.h>

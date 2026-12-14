@@ -155,6 +155,7 @@ maho_add_contract_test("Math.GeometryBoundaries"            Private/MathGeometry
 maho_add_contract_test("Simulation.Character"               Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("Simulation.Camera"                  Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("Simulation.StepCommands"            Private/SimulationCommandTests.cpp)
+maho_add_contract_test("World.ECSPublication"               Private/ECSPublicationTests.cpp)
 maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)
 maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePluginLifecycleTests.cpp)

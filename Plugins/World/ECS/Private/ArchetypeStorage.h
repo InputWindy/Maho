@@ -6,6 +6,8 @@
 ///       column offset: the public contract is the value ABI in `ECS/IECS.h`.
 #pragma once
 
+#include "ChangeJournal.h"
+
 #include <ECS/IECS.h>
 
 #include <array>
@@ -151,6 +153,15 @@ public:
 	[[nodiscard]] std::size_t GetEntityCount() const noexcept { return AliveCount; }
 	void Clear();
 
+	[[nodiscard]] bool ConfigureChanges(std::size_t Capacity);
+	[[nodiscard]] bool PublishChanges() noexcept { return !Journal || Journal->Publish(); }
+	[[nodiscard]] FChangeWindow ReadChanges(FChangeCursor After) const noexcept
+	{
+		return Journal ? Journal->Read(After) : FChangeWindow{};
+	}
+	[[nodiscard]] std::span<const FEntity> ResolveChangedChunk(FChangeCursor Upper,
+		FChangeLocation Location) const noexcept;
+
 	bool AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data);
 	bool RemoveComponent(FEntity Entity, const void* TypeId);
 	[[nodiscard]] bool HasComponent(FEntity Entity, const void* TypeId) const noexcept;
@@ -231,12 +242,12 @@ private:
 	void ReleaseSlot(FEntity Entity);
 
 	/// @brief Swap-and-pop `Row` out of `Chunk`, keeping the moved entity's location table in sync.
-	void RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row);
+	[[nodiscard]] FEntity RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row);
 
 	/// @brief Moves an entity from its current archetype into `TargetArchetypeId`, copying the shared
 	///        columns and writing `NewTypeId`'s payload (`NewTypeId` may be null for a pure removal).
 	bool MigrateEntity(FEntity Entity, std::uint32_t TargetArchetypeId, const void* NewTypeId,
-		const void* NewData);
+		const void* NewData, const void* RemovedTypeId = nullptr);
 
 	[[nodiscard]] bool IsAliveIndex(std::uint32_t Index, std::uint32_t Generation) const noexcept;
 
@@ -257,6 +268,7 @@ private:
 	std::unordered_map<std::span<const void* const>, std::uint32_t, FSignatureHash, FSignatureEqual> ArchetypeIndex;
 	std::unordered_map<FQueryKey, FQueryCacheEntry, FQueryKeyHash>             QueryCache;
 
+	std::unique_ptr<FChangeJournal> Journal;
 	std::vector<FEntityLocation> Locations;
 	std::vector<std::uint32_t>   FreeIndices;
 	std::size_t                  AliveCount   = 0;
