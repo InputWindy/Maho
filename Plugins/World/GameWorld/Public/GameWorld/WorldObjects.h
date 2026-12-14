@@ -375,6 +375,8 @@ public:
 	}
 
 private:
+	friend class FSpatialObjectBridge;
+
 	template<class T>
 	static bool HasAll(const IECSRegistry& Registry, std::span<const FEntity> Parts)
 	{
