@@ -659,7 +659,6 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 	// without a second linear lookup by id or retaining pixel data for simulation.
 	const auto DecodeImage = [&](const FProjectTextureDesc& Texture, FDecodedTexture& Entry) -> bool
 	{
-		const std::string& TextureId = Texture.TextureId;
 		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Texture.PngPath);
 		std::vector<std::byte>      Bytes;
 		if (!ReadBinaryFile(Path, Bytes))
@@ -691,7 +690,7 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 			++Stats.TexturesDownsampled;
 			MAHO_LOG_INFO("ProjectImporter",
 				"texture '{}': {}x{} source -> {}x{} (host budget {} texels)",
-				TextureId, Width, Height, UploadWidth, UploadHeight, Config.MaxTextureEdge);
+				Texture.TextureId, Width, Height, UploadWidth, UploadHeight, Config.MaxTextureEdge);
 		}
 		Stats.TextureUploadMaxEdge =
 			(std::max)(Stats.TextureUploadMaxEdge, (std::max)(UploadWidth, UploadHeight));
