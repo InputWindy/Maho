@@ -248,6 +248,30 @@ public:
 	[[nodiscard]] FEntityGuid World() const noexcept { return WorldId; }
 	[[nodiscard]] std::uint64_t Revision() const noexcept { return Version; }
 
+	/// Copy the complete loaded direct set for a reader crossing a barrier.
+	/// Reject a mixed owner or a partial span. Output is valid only on success.
+	[[nodiscard]] bool ReadShapes(FEntityGuid Owner, std::span<FSpatialShape> Out) const noexcept
+	{
+		const auto Binding = std::lower_bound(Instances.begin(), Instances.end(), Owner,
+			[](const auto& B, FEntityGuid Id) { return B.Value.Id < Id; });
+		for (auto It = Binding; It != Instances.end() && It->Value.Id == Owner; ++It)
+		{
+			if (Loaded[Items.size() + static_cast<std::size_t>(It - Instances.begin())]) { return false; }
+		}
+		const auto First = std::lower_bound(Items.begin(), Items.end(), Owner,
+			[](const auto& Shape, FEntityGuid Id) { return Shape.Id < Id; });
+		std::size_t Count{};
+		for (auto It = First; It != Items.end() && It->Id == Owner; ++It)
+		{
+			if (Loaded.empty() || Loaded[static_cast<std::size_t>(It - Items.begin())])
+			{
+				if (Count == Out.size()) { return false; }
+				Out[Count++] = *It;
+			}
+		}
+		return Count == Out.size();
+	}
+
 	[[nodiscard]] std::uint8_t GeometryMask() const noexcept
 	{
 		return static_cast<std::uint8_t>((NumBoxes ? static_cast<int>(ESpatialGeometryType::Box) : 0)

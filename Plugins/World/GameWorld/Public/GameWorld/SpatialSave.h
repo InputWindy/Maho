@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -171,9 +172,11 @@ public:
 	}
 
 	/// Transfer preallocated nodes under exclusive access. No callbacks, allocation or I/O.
-	[[nodiscard]] bool Commit(FBatch& Batch) noexcept
+	/// A joint publication may skip revisions consumed by independent systems.
+	/// Ordinary changes still advance once and an empty batch never advances.
+	[[nodiscard]] bool Commit(FBatch& Batch, std::optional<std::uint64_t> WorldRevision = {}) noexcept
 	{
-		if (Batch.Epoch != Epoch || Batch.Revision != Current)
+		if (Batch.Epoch != Epoch || Batch.Revision != Current || (WorldRevision && *WorldRevision <= Current))
 		{
 			return false;
 		}
@@ -212,7 +215,7 @@ public:
 		Dirty.merge(Batch.Before);
 		Children.merge(Batch.Children);
 		Referrers.merge(Batch.Referrers);
-		++Current;
+		Current = WorldRevision.value_or(Current + 1);
 		return true;
 	}
 

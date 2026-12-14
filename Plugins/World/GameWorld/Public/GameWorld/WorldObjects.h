@@ -365,7 +365,9 @@ public:
 		// Orphan children in place, preserving their last world transform.
 		for (auto Id : Node->Children)
 		{
-			Objects.at(Id).Parent = {};
+			auto& Child = Objects.at(Id);
+			Child.Parent = {};
+			Child.Local = {};
 		}
 		Detach(*Node);
 		Names.erase(Node->Name);

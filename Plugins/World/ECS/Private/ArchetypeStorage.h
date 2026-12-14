@@ -10,6 +10,7 @@
 
 #include <ECS/IECS.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -168,6 +169,23 @@ public:
 	void Clear();
 
 	[[nodiscard]] bool ConfigureChanges(std::size_t Capacity);
+	[[nodiscard]] bool PrepareChanges(std::size_t Writes, std::size_t Destructions)
+	{
+		if (Destructions > AliveCount || (Journal && !Journal->Fits(Writes, Destructions)))
+		{
+			return false;
+		}
+		// Single removals must retain amortized vector growth. Locations
+		// already bounds the number of indices this registry can return.
+		const auto Needed = FreeIndices.size() + Destructions;
+		const auto Capacity = FreeIndices.capacity();
+		if (Needed > Capacity)
+		{
+			const auto Growth = (std::min)(Capacity / 2, Locations.size() - Capacity);
+			FreeIndices.reserve((std::max)(Needed, Capacity + Growth));
+		}
+		return true;
+	}
 	[[nodiscard]] bool PublishChanges() noexcept { return !Journal || Journal->Publish(); }
 	[[nodiscard]] FChangeWindow ReadChanges(FChangeCursor After) const noexcept
 	{
