@@ -2,11 +2,13 @@
 #include "TestFramework.h"
 
 #include <Core/Memory/Memory.h>
+#include <Core/Task/WorkerPool.h>
 #include <Runtime/EngineRuntime.h>
 #include <WorldPartition/IWorldPartition.h>
 
 #include <algorithm>
 #include <array>
+#include <latch>
 #include <limits>
 #include <vector>
 
@@ -24,6 +26,7 @@ FCellDescriptor Cell(FCellKey Key, FBox3d Bounds)
 
 void CheckPartitionQuery(Test::FCaseContext& Context)
 {
+	std::latch WorkerReady(1);
 	struct FFixture
 	{
 		FEngineRuntime Runtime;
@@ -33,6 +36,14 @@ void CheckPartitionQuery(Test::FCaseContext& Context)
 	Config.NumWorkers = 1;
 	Config.StartupModules = { "WorldPartition" };
 	MAHO_TEST_REQUIRE(Context, Fixture.Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	// The process-wide FMemory counters include worker startup (notably the
+	// Windows thread name). Wait for the only worker to enter its task loop
+	// before measuring any queries. The latch outlives the runtime.
+	auto* Pool = Fixture.Runtime.GetWorkerPool();
+	MAHO_TEST_REQUIRE(Context, Pool && Pool->GetWorkerCount() == 1);
+	Pool->Enqueue({ [](void* State) { static_cast<std::latch*>(State)->count_down(); }, &WorkerReady });
+	WorkerReady.wait();
+
 	auto* World = GetWorldPartitionService();
 	MAHO_TEST_REQUIRE(Context, World);
 	FGridDesc Grid;
