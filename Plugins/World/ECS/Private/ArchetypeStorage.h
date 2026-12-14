@@ -77,6 +77,10 @@ struct FArchetype
 
 	std::vector<std::unique_ptr<FChunk>> Chunks;
 
+	/// Each non-full chunk appears exactly once. Min-heap order preserves the old first-fit
+	/// placement. Capacity covers all chunks, so removing rows never grows this index.
+	std::vector<std::uint32_t> NonFullChunks;
+
 	/// @brief Cached archetype-transition edges: `(this, add/remove TypeId) -> target archetype`.
 	std::unordered_map<const void*, std::uint32_t> AddEdges;
 	std::unordered_map<const void*, std::uint32_t> RemoveEdges;
@@ -206,7 +210,7 @@ private:
 
 	[[nodiscard]] std::uint32_t FindOrCreateArchetype(const std::vector<const void*>& SortedTypes);
 	[[nodiscard]] std::uint32_t FindOrAllocateChunk(FArchetype& Archetype);
-	[[nodiscard]] std::size_t   FindChunkWithSpace(const FArchetype& Archetype) const noexcept;
+	static void CommitRow(FArchetype& Archetype, FChunkHeader& Header) noexcept;
 
 	[[nodiscard]] static FEntity* ChunkEntities(const FArchetype& Archetype, FChunk& Chunk) noexcept;
 
@@ -219,7 +223,7 @@ private:
 	void ReleaseSlot(FEntity Entity);
 
 	/// @brief Swap-and-pop `Row` out of `Chunk`, keeping the moved entity's location table in sync.
-	void RemoveRow(FArchetype& Archetype, FChunk& Chunk, std::uint32_t Row);
+	void RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row);
 
 	/// @brief Moves an entity from its current archetype into `TargetArchetypeId`, copying the shared
 	///        columns and writing `NewTypeId`'s payload (`NewTypeId` may be null for a pure removal).
