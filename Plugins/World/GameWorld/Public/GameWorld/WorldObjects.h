@@ -3,6 +3,7 @@
 #pragma once
 
 #include <GameWorld/IGameWorld.h>
+#include <GameWorld/WorldPartDirectory.h>
 
 #include <algorithm>
 #include <cmath>
@@ -52,14 +53,41 @@ struct FLogicalObject
 class FWorldObjects
 {
 public:
+	FWorldObjects() = default;
+	FWorldObjects(FWorldObjects&&) = default;
+	FWorldObjects& operator=(FWorldObjects&&) = default;
+
+	// Owners borrow addresses of stable std::map nodes. Rebuild them on
+	// copy and leave the transient transform staging buffer behind.
+	FWorldObjects(const FWorldObjects& Other)
+		: Objects(Other.Objects), Names(Other.Names), SpawnSequence(Other.SpawnSequence)
+	{
+		for (const auto& Pair : Objects)
+		{
+			for (const auto Part : Pair.second.Parts)
+			{
+				(void)Owners.Add(Part, Pair.second);
+			}
+		}
+	}
+
+	FWorldObjects& operator=(const FWorldObjects& Other)
+	{
+		if (this != &Other)
+		{
+			*this = FWorldObjects(Other);
+		}
+		return *this;
+	}
+
 	// Handles and aliases expire together. Keep the monotonic spawn counter for
 	// the entire run so a reload cannot accidentally resurrect a former GUID.
 	void Clear()
 	{
-		Objects.clear();
-		Names.clear();
-		Owners.clear();
 		Pending.clear();
+		Owners.Clear();
+		Names.clear();
+		Objects.clear();
 	}
 
 	[[nodiscard]] const auto& Ordered() const { return Objects; }
@@ -78,8 +106,7 @@ public:
 
 	[[nodiscard]] const FLogicalObject* Find(FEntity Part) const
 	{
-		const auto It = Owners.find(Key(Part));
-		return It == Owners.end() ? nullptr : Find(It->second);
+		return Owners.Find(Part);
 	}
 
 	/// Reacquire the logical row for one exclusive step. Only the GUID and
@@ -87,8 +114,9 @@ public:
 	/// the same GUID cannot redirect an active session to a replacement object.
 	[[nodiscard]] const FLogicalObject* ResolveRoot(FEntityGuid Id, FEntity Primary) const
 	{
-		const auto* Object = Find(Id);
-		return Object && !Object->Parent.IsValid() && Object->Parts.front() == Primary ? Object : nullptr;
+		const auto* Object = Owners.Find(Primary);
+		return Object && Object->Id == Id && !Object->Parent.IsValid() && Object->Parts.front() == Primary
+			? Object : nullptr;
 	}
 
 	[[nodiscard]] bool Add(const IGameWorld& World, FEntityGuid Id, std::string Name, std::vector<FEntity> Parts)
@@ -97,24 +125,38 @@ public:
 		{
 			return false;
 		}
+		const auto It = Objects.emplace(Id, FLogicalObject{ Id, std::move(Name), std::move(Parts), {}, {}, {} }).first;
+		const auto& Object = It->second;
 		std::size_t Added = 0;
-		for (const auto Entity : Parts)
+		const auto Rollback = [&]()
 		{
-			if (!World.IsAlive(Entity) || !Owners.emplace(Key(Entity), Id).second)
+			while (Added > 0)
 			{
-				while (Added > 0)
-				{
-					Owners.erase(Key(Parts[--Added]));
-				}
-				return false;
+				Owners.Remove(Object.Parts[--Added]);
 			}
-			++Added;
-		}
-		if (!Name.empty())
+			Objects.erase(It);
+		};
+		try
 		{
-			Names.emplace(Name, Id);
+			for (const auto Entity : Object.Parts)
+			{
+				if (!World.IsAlive(Entity) || !Owners.Add(Entity, Object))
+				{
+					Rollback();
+					return false;
+				}
+				++Added;
+			}
+			if (!Object.Name.empty())
+			{
+				Names.emplace(Object.Name, Id);
+			}
 		}
-		Objects.emplace(Id, FLogicalObject{ Id, std::move(Name), std::move(Parts), {}, {}, {} });
+		catch (...)
+		{
+			Rollback();
+			throw;
+		}
 		return true;
 	}
 
@@ -318,7 +360,7 @@ public:
 			{
 				return false;
 			}
-			Owners.erase(Key(Part));
+			Owners.Remove(Part);
 		}
 		// Orphan children in place, preserving their last world transform.
 		for (auto Id : Node->Children)
@@ -409,11 +451,6 @@ private:
 		Pending.clear();
 	}
 
-	[[nodiscard]] static std::uint64_t Key(FEntity Entity)
-	{
-		return (std::uint64_t{ Entity.Generation } << 32u) | Entity.Index;
-	}
-
 	void Detach(const FLogicalObject& Child)
 	{
 		if (Child.Parent.IsValid())
@@ -424,7 +461,7 @@ private:
 
 	std::map<FEntityGuid, FLogicalObject> Objects;
 	std::map<std::string, FEntityGuid, std::less<>> Names;
-	std::map<std::uint64_t, FEntityGuid> Owners;
+	WorldDetail::FPartDirectory Owners;
 	std::vector<FPlacement> Pending;
 	std::uint64_t SpawnSequence = 0;
 };

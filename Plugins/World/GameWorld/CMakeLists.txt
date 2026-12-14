@@ -47,6 +47,7 @@ maho_add_plugin(
 		Public/GameWorld/SimulationGeometry.h
 		Public/GameWorld/SimulationSpatial.h
 		Public/GameWorld/IGameWorld.h
+		Public/GameWorld/WorldPartDirectory.h
 		Public/GameWorld/WorldObjects.h
 		Public/GameWorld/WorldObservation.h
 		Public/GameWorld/SimulationClock.h

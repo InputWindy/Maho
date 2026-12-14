@@ -1,5 +1,7 @@
 #include "EntityGuidRegistry.h"
 
+#include <iterator>
+
 namespace Maho::WorldDetail
 {
 
@@ -24,40 +26,54 @@ bool CEntityGuidRegistry::Register(const FEntityGuid& Guid, FEntity Entity)
 
 	const std::uint64_t Packed = PackEntity(Entity);
 
-	// ── Refuse to overwrite: this GUID already names a DIFFERENT entity ───────────────────────────
-	//
-	// A handle is `{Index, Generation}` with a PROCESS-UNIQUE generation stamp (`FArchetypeStorage`
-	// mints one per allocation), so "a different handle" always means "a different entity" -- a live
-	// one, or one that has been destroyed. The table itself cannot tell those two apart, and it must
-	// not try: it is a pure bidirectional map with no access to a container. The ONE caller that can
-	// answer "is the current owner still alive" is `FGameWorldModule`, which owns the `IECSService`
-	// and therefore prunes a binding whose part is GONE before it calls this (see
-	// `RegisterEntityGuid`). By the time a conflict reaches this function, the owner is live and the
-	// registration is a duplicate identity for a second live part -- never a legal state.
-	if (const auto Existing = ByGuid.find(Guid);
-		Existing != ByGuid.end() && Existing->second != Entity)
+	// GameWorld checks liveness across registries before rebinding a GUID.
+	// Equal multimap keys retain insertion order, so the last alias wins
+	// reverse lookup. Re-registering an alias moves its node to the end.
+	const auto [Entry, Inserted] = ByGuid.try_emplace(Guid, Entity);
+	if (!Inserted)
 	{
+		if (Entry->second != Entity)
+		{
+			return false;
+		}
+		const auto [First, Last] = ByEntity.equal_range(Packed);
+		for (auto It = First; It != Last; ++It)
+		{
+			if (It->second == Guid)
+			{
+				if (std::next(It) != Last)
+				{
+					ByEntity.insert(ByEntity.extract(It));
+				}
+				return true;
+			}
+		}
 		return false;
 	}
-
-	ByGuid.insert_or_assign(Guid, Entity);
-	// One runtime part may own more than one identity (a master GUID plus a per-material-slot GUID), so
-	// the reverse row keeps the MOST RECENT binding: `FindGuid` answers "which identity does this part
-	// answer to now", and re-pointing it cannot orphan the other GUID (it stays in `ByGuid`).
-	ByEntity.insert_or_assign(Packed, Guid);
+	try
+	{
+		ByEntity.emplace(Packed, Guid);
+	}
+	catch (...)
+	{
+		ByGuid.erase(Entry);
+		throw;
+	}
 	return true;
 }
 
 bool CEntityGuidRegistry::UnregisterEntity(FEntity Entity)
 {
-	const auto Found = ByEntity.find(PackEntity(Entity));
-	if (Found == ByEntity.end())
+	const auto [First, Last] = ByEntity.equal_range(PackEntity(Entity));
+	if (First == Last)
 	{
 		return false;
 	}
-	const FEntityGuid Guid = Found->second;
-	ByEntity.erase(Found);
-	ByGuid.erase(Guid);
+	for (auto It = First; It != Last; ++It)
+	{
+		ByGuid.erase(It->second);
+	}
+	ByEntity.erase(First, Last);
 	return true;
 }
 
@@ -74,12 +90,12 @@ bool CEntityGuidRegistry::FindEntity(const FEntityGuid& Guid, FEntity& OutEntity
 
 bool CEntityGuidRegistry::FindGuid(FEntity Entity, FEntityGuid& OutGuid) const noexcept
 {
-	const auto Found = ByEntity.find(PackEntity(Entity));
-	if (Found == ByEntity.end())
+	const auto [First, Last] = ByEntity.equal_range(PackEntity(Entity));
+	if (First == Last)
 	{
 		return false;
 	}
-	OutGuid = Found->second;
+	OutGuid = std::prev(Last)->second;
 	return true;
 }
 
