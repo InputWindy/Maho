@@ -177,6 +177,7 @@ maho_add_contract_test("Material.SsboCapacityContract"      Private/MaterialSsbo
 # `GamePlayer.HonestReporting` `MahoGamePlayer.exe` as a child process: the honest-failure and
 #                             input-protection matrix, end to end, with the shipped CLI.
 maho_add_contract_test("World.EntityIdentity"          Private/EntityIdentityContractTests.cpp)
+maho_add_contract_test("Simulation.Spatial"            Private/SimulationSpatialTests.cpp)
 maho_add_contract_test("Importer.SimulationOnly"       Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Importer.ProjectIntegrity"     Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Simulation.StepMetrics"       Private/SimulationMetricsTests.cpp)

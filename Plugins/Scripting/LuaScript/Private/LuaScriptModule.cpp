@@ -56,6 +56,32 @@
 #include <utility>
 #include <vector>
 
+namespace Maho
+{
+
+/// sol2's stack customization point (sol/stack_core.hpp). sol::as_args visits the
+/// caller's span synchronously, so nested calls need no shared argument storage.
+/// Each value contributes exactly one Lua slot, including a trailing nil.
+static int sol_lua_push(lua_State* Lua, const FScriptValue& Value)
+{
+	switch (Value.Type)
+	{
+	case EScriptValueType::Bool:
+		return sol::stack::push(Lua, Value.BoolValue);
+	case EScriptValueType::Int64:
+		return sol::stack::push(Lua, static_cast<lua_Integer>(Value.IntValue));
+	case EScriptValueType::Double:
+		return sol::stack::push(Lua, Value.DoubleValue);
+	case EScriptValueType::String:
+		return sol::stack::push(Lua, Value.StringValue);
+	case EScriptValueType::Nil:
+	default:
+		return sol::stack::push(Lua, sol::lua_nil);
+	}
+}
+
+} // namespace Maho
+
 namespace
 {
 
@@ -118,27 +144,6 @@ namespace fs = std::filesystem;
 	}
 	default:
 		return Maho::FScriptValue::MakeNil();
-	}
-}
-
-/// @brief Converts one `FScriptValue` into a Lua value sol2 can hand back to the VM.
-[[nodiscard]] sol::object ToLua(sol::state_view Lua, const Maho::FScriptValue& Value)
-{
-	switch (Value.Type)
-	{
-	case Maho::EScriptValueType::Bool:
-		return sol::make_object(Lua, Value.BoolValue);
-	case Maho::EScriptValueType::Int64:
-		return sol::make_object(Lua, static_cast<lua_Integer>(Value.IntValue));
-	case Maho::EScriptValueType::Double:
-		return sol::make_object(Lua, Value.DoubleValue);
-	case Maho::EScriptValueType::String:
-		return sol::make_object(Lua, Value.StringValue);
-	case Maho::EScriptValueType::Nil:
-	default:
-		// A default-constructed `sol::object` is a state-less nil reference: pushing it emits Lua `nil`.
-		// (Building it through `make_object` would push a registry reference we do not need.)
-		return sol::object{};
 	}
 }
 
@@ -452,8 +457,7 @@ public:
 		}
 
 		sol::protected_function Function = Entry.as<sol::protected_function>();
-		const std::vector<sol::object> ArgObjects = MakeArguments(Args);
-		sol::protected_function_result Result    = Function(sol::as_args(ArgObjects));
+		sol::protected_function_result Result = Function(sol::as_args(Args));
 		return ResultToCallResult(Result, Name);
 	}
 
@@ -487,14 +491,7 @@ public:
 
 		// Lua's colon convention: `Table:Method(Args...)` passes the table as the first argument (self),
 		// which is what `function M:OnUpdate(Dt)` expects -- so a script never special-cases its driver.
-		std::vector<sol::object> ArgObjects;
-		ArgObjects.reserve(Args.size());
-		for (const Maho::FScriptValue& Value : Args)
-		{
-			ArgObjects.push_back(ToLua(Impl->Lua, Value));
-		}
-
-		sol::protected_function_result Result = Function(Table, sol::as_args(ArgObjects));
+		sol::protected_function_result Result = Function(Table, sol::as_args(Args));
 		return ResultToCallResult(Result, Name);
 	}
 
@@ -711,17 +708,6 @@ private:
 		return Maho::FScriptCallResult::Success(FromLua(Impl->Lua.lua_state(), Result.stack_index()));
 	}
 
-	[[nodiscard]] std::vector<sol::object> MakeArguments(std::span<const Maho::FScriptValue> Args) const
-	{
-		std::vector<sol::object> Objects;
-		Objects.reserve(Args.size());
-		for (const Maho::FScriptValue& Value : Args)
-		{
-			Objects.push_back(ToLua(Impl->Lua, Value));
-		}
-		return Objects;
-	}
-
 	/// @brief Executes module source and parks its top-level value in a fresh slot.
 	[[nodiscard]] Maho::FScriptHandle ExecuteModuleSource(const std::string& Source, const std::string& Chunk,
 		std::string* OutError)
@@ -879,7 +865,7 @@ private:
 					It->second.FunctionName);
 				return sol::object{};
 			}
-			return ToLua(Impl->Lua, Returned);
+			return Returned.IsNil() ? sol::object{} : sol::make_object(Impl->Lua, Returned);
 		};
 
 		if (Binding.ModuleName.empty())
