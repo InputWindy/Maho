@@ -2,9 +2,9 @@
 
 #include <Components/StandardComponents.h>
 #include <Log/ILog.h>
+#include <WorldPartition/WorldSpace.h>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -53,32 +53,6 @@ constexpr std::uint32_t KInvalidGridIndex = std::numeric_limits<std::uint32_t>::
 		}
 	}
 	return KInvalidGridIndex;
-}
-
-/// @brief 层 L 的格边长（与第 3 层的推导保持一致；这里是它唯一的消费点）。
-[[nodiscard]] double CellSizeAtLevel(const FGridDesc& Grid, std::int32_t Level) noexcept
-{
-	if (!(Grid.CellSize > 0.0) || Level < 0 || Level > 31)
-	{
-		return Grid.CellSize;
-	}
-	return Grid.CellSize * static_cast<double>(std::uint64_t{ 1 } << static_cast<unsigned>(Level));
-}
-
-/// @brief 世界坐标 → 层 `L` 的格坐标。
-[[nodiscard]] std::int64_t QuantizeComponent(double Coordinate, double CellSize, double Origin) noexcept
-{
-	if (!std::isfinite(Coordinate) || !(CellSize > 0.0))
-	{
-		return 0;
-	}
-	const double Relative = Coordinate - Origin;
-	const double Index    = std::floor(Relative / CellSize);
-	if (!std::isfinite(Index))
-	{
-		return 0;
-	}
-	return static_cast<std::int64_t>(std::clamp(Index, -4.0e15, 4.0e15));
 }
 
 } // namespace
@@ -150,9 +124,9 @@ FCellKey CWorldStreamingBridge::CellKeyOfPosition(std::uint32_t GridIndex,
 	if (GridIndex < static_cast<std::uint32_t>(Package.Grids.size()))
 	{
 		const FGridDesc& Grid = Package.Grids[GridIndex];
-		const double     Size = CellSizeAtLevel(Grid, 0);
-		Key.CoordX = QuantizeComponent(Position.X, Size, Grid.OriginX);
-		Key.CoordY = QuantizeComponent(Position.Y, Size, Grid.OriginY);
+		const double     Size = GridCellSizeAtLevel(Grid, 0);
+		Key.CoordX = QuantizePartitionAxis(Position.X, Size, Grid.OriginX);
+		Key.CoordY = QuantizePartitionAxis(Position.Y, Size, Grid.OriginY);
 	}
 	return Key;
 }
@@ -164,7 +138,7 @@ FBox3d CWorldStreamingBridge::CellBoundsOfKey(std::uint32_t GridIndex, std::int6
 	if (GridIndex < static_cast<std::uint32_t>(Package.Grids.size()))
 	{
 		const FGridDesc& Grid = Package.Grids[GridIndex];
-		const double     Size = CellSizeAtLevel(Grid, 0);
+		const double     Size = GridCellSizeAtLevel(Grid, 0);
 		const double     MinX = Grid.OriginX + static_cast<double>(CoordX) * Size;
 		const double     MinY = Grid.OriginY + static_cast<double>(CoordY) * Size;
 		Bounds.Min.X = MinX;
@@ -669,7 +643,7 @@ std::size_t CWorldStreamingBridge::RegisterPackageCells(IWorldPartitionService& 
 		if (Key.GridIndex < static_cast<std::uint32_t>(Package.Grids.size()))
 		{
 			const FGridDesc& Grid = Package.Grids[Key.GridIndex];
-			const double     Size = CellSizeAtLevel(Grid, Key.Level);
+			const double     Size = GridCellSizeAtLevel(Grid, Key.Level);
 			const double     MinX = Grid.OriginX + static_cast<double>(Key.CoordX) * Size;
 			const double     MinY = Grid.OriginY + static_cast<double>(Key.CoordY) * Size;
 			Bounds.Min.X = MinX;
@@ -719,9 +693,9 @@ std::size_t CWorldStreamingBridge::RegisterPackageCells(IWorldPartitionService& 
 		if (GridIndex < static_cast<std::uint32_t>(Package.Grids.size()))
 		{
 			const FGridDesc& Grid = Package.Grids[GridIndex];
-			const double     Size = CellSizeAtLevel(Grid, 0);
-			Key.CoordX = QuantizeComponent(Record.Translation.X, Size, Grid.OriginX);
-			Key.CoordY = QuantizeComponent(Record.Translation.Y, Size, Grid.OriginY);
+			const double     Size = GridCellSizeAtLevel(Grid, 0);
+			Key.CoordX = QuantizePartitionAxis(Record.Translation.X, Size, Grid.OriginX);
+			Key.CoordY = QuantizePartitionAxis(Record.Translation.Y, Size, Grid.OriginY);
 		}
 		RegisterKey(Key, MaskOf(Record.DataLayerNames));
 	}
@@ -740,9 +714,9 @@ std::size_t CWorldStreamingBridge::RegisterPackageCells(IWorldPartitionService& 
 		if (GridIndex < static_cast<std::uint32_t>(Package.Grids.size()))
 		{
 			const FGridDesc& Grid = Package.Grids[GridIndex];
-			const double     Size = CellSizeAtLevel(Grid, 0);
-			Key.CoordX = QuantizeComponent(Instance.Translation.X, Size, Grid.OriginX);
-			Key.CoordY = QuantizeComponent(Instance.Translation.Y, Size, Grid.OriginY);
+			const double     Size = GridCellSizeAtLevel(Grid, 0);
+			Key.CoordX = QuantizePartitionAxis(Instance.Translation.X, Size, Grid.OriginX);
+			Key.CoordY = QuantizePartitionAxis(Instance.Translation.Y, Size, Grid.OriginY);
 		}
 		std::vector<std::string> Names;
 		if (!Instance.DataLayer.empty())

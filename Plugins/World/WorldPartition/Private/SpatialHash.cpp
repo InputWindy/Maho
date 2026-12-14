@@ -1,36 +1,15 @@
 #include "SpatialHash.h"
 
+#include <WorldPartition/WorldSpace.h>
+
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <limits>
 
 namespace Maho::WorldPartitionDetail
 {
 namespace
 {
-
-/// @brief 量化时把世界坐标夹在一个安全区间内：`floor` 之后再转 `int64` 绝不溢出。
-/// @note 1e15 m 是 1 拍米（约 105 光年），远超任何"大世界"；夹紧只是为了让一个恶意 / 损坏文档
-///       里的 `1e308` 不能引发未定义行为。
-constexpr double KMaxQuantizeExtent = 1.0e15;
-
-/// @brief 量化结果的绝对值上限。
-constexpr double KMaxQuantizeIndex = 4.0e15;
-
-[[nodiscard]] std::int64_t QuantizeComponent(double Coordinate, double CellSize,
-	double Origin) noexcept
-{
-	if (!std::isfinite(Coordinate) || !(CellSize > 0.0))
-	{
-		return 0;
-	}
-	const double Relative = std::clamp(Coordinate - Origin, -KMaxQuantizeExtent, KMaxQuantizeExtent);
-	const double Index    = std::floor(Relative / CellSize);
-	// Division by a very small positive size may overflow. Saturate both tails
-	// to keep the mapping monotone for all finite input positions.
-	return static_cast<std::int64_t>(std::clamp(Index, -KMaxQuantizeIndex, KMaxQuantizeIndex));
-}
 
 // Distances between signed keys can need all 64 bits. Unsigned arithmetic
 // represents that difference exactly even when the interval crosses zero.
@@ -66,8 +45,8 @@ FCellCoord2 QuantizeToLevel(const FGridDesc& Grid, std::int32_t Level, double Wo
 	double WorldY) noexcept
 {
 	const double CellSize = GridCellSizeAtLevel(Grid, Level);
-	return FCellCoord2{ QuantizeComponent(WorldX, CellSize, Grid.OriginX),
-		QuantizeComponent(WorldY, CellSize, Grid.OriginY) };
+	return FCellCoord2{ QuantizePartitionAxis(WorldX, CellSize, Grid.OriginX),
+		QuantizePartitionAxis(WorldY, CellSize, Grid.OriginY) };
 }
 
 void QuantizeRangeToLevel(const FGridDesc& Grid, std::int32_t Level, const FBox3d& Region,

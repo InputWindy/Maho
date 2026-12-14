@@ -28,11 +28,10 @@ public:
 	/// @brief 环容量：一次原点重定至少间隔"走过一个吸附格"，64 条足够覆盖任何诊断窗口。
 	static constexpr std::uint32_t KCapacity = 64;
 
-	/// @brief 清空事件并复位序号（`Reset` 是唯一的"换世界"入口）。
+	/// @brief 清空事件，保留单调递增的序号（`Reset` 是唯一的"换世界"入口）。
 	void Reset() noexcept
 	{
 		Events.clear();
-		NextSequence = 1;
 	}
 
 	/// @brief 追加一条事件（`Sequence` 由环分配）。环满时丢掉最旧的一条。
@@ -62,14 +61,7 @@ public:
 			return 0;
 		}
 
-		// 落后超过容量：从最旧的一条保留事件恢复（不重放、不丢序）。
 		std::uint64_t Cursor = InOutCursor;
-		const std::uint64_t Oldest = Events.front().Sequence;
-		if (Cursor + 1 < Oldest)
-		{
-			Cursor = Oldest - 1;
-		}
-
 		for (const FWorldOriginRebaseEvent& Event : Events)
 		{
 			if (Event.Sequence <= Cursor)
@@ -85,7 +77,7 @@ public:
 
 	[[nodiscard]] std::uint64_t GetLatestSequence() const noexcept
 	{
-		return (NextSequence > 1) ? (NextSequence - 1) : 0;
+		return Events.empty() ? 0 : Events.back().Sequence;
 	}
 
 	[[nodiscard]] std::uint32_t GetCount() const noexcept

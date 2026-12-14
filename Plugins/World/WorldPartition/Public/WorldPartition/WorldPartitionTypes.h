@@ -844,7 +844,7 @@ struct FWorldOriginRebaseEvent
 	std::uint64_t Sequence    = 0;
 	FVec3d        OldOrigin{};
 	FVec3d        NewOrigin{};
-	FVec3d        Delta{}; ///< `NewOrigin - OldOrigin`（D1 绝对域；相对坐标消费者必须加上它）
+	FVec3d        Delta{}; ///< `NewOrigin - OldOrigin`（D1 绝对域；相对坐标消费者必须减去它）
 	FVec3d        Focus{}; ///< 触发这次重定的视点
 	std::uint64_t RebaseCount = 0; ///< 重定后的累计次数（`FWorldOriginState::RebaseCount`）
 };

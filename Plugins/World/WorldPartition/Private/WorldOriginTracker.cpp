@@ -15,11 +15,21 @@ namespace
 /// @brief `floor(Value / Snap) * Snap`：向 -inf 吸附，保证原点在负坐标侧也对称。
 [[nodiscard]] double SnapComponent(double Value, double Snap) noexcept
 {
-	if (!(Snap > 0.0) || !std::isfinite(Value))
+	const double Index = std::floor(Value / Snap);
+	return (Index == 0.0 && Value < 0.0) ? -Snap : Index * Snap;
+}
+
+/// @brief 配置已保证吸附步长有限且为正。只有可表示的实际位移才变更原点。
+bool MoveOrigin(const FVec3d& Target, double Snap, FVec3d& Origin) noexcept
+{
+	const FVec3d Next{ SnapComponent(Target.X, Snap), SnapComponent(Target.Y, Snap),
+		SnapComponent(Target.Z, Snap) };
+	if (Next == Origin || !Next.IsFinite() || !(Next - Origin).IsFinite())
 	{
-		return Value;
+		return false;
 	}
-	return std::floor(Value / Snap) * Snap;
+	Origin = Next;
+	return true;
 }
 
 } // namespace
@@ -53,7 +63,7 @@ bool CWorldOriginTracker::Update(const FVec3d& FocusWorldPos)
 		return false;
 	}
 
-	// XY 是分区维度；Z 也参与重定（高度可以到 4 km，但同样不该溢出 f32 的相对精度）。
+	// 原点重定独立于旧 XY 分区，三轴共用同一相对精度预算。
 	const double DeltaX = FocusWorldPos.X - State.Origin.X;
 	const double DeltaY = FocusWorldPos.Y - State.Origin.Y;
 	const double DeltaZ = FocusWorldPos.Z - State.Origin.Z;
@@ -64,9 +74,10 @@ bool CWorldOriginTracker::Update(const FVec3d& FocusWorldPos)
 		return false;
 	}
 
-	State.Origin = FVec3d{ SnapComponent(FocusWorldPos.X, SnapCellSize),
-		SnapComponent(FocusWorldPos.Y, SnapCellSize),
-		SnapComponent(FocusWorldPos.Z, SnapCellSize) };
+	if (!MoveOrigin(FocusWorldPos, SnapCellSize, State.Origin))
+	{
+		return false;
+	}
 	++State.RebaseCount;
 	return true;
 }
@@ -82,9 +93,7 @@ void CWorldOriginTracker::SetOrigin(const FVec3d& Origin) noexcept
 	{
 		return;
 	}
-	State.Origin = FVec3d{ SnapComponent(Origin.X, SnapCellSize),
-		SnapComponent(Origin.Y, SnapCellSize),
-		SnapComponent(Origin.Z, SnapCellSize) };
+	MoveOrigin(Origin, SnapCellSize, State.Origin);
 }
 
 double CWorldOriginTracker::GetTileSize() const noexcept

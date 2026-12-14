@@ -23,6 +23,7 @@ maho_add_plugin(
 	HEADERS
 		Public/WorldPartition/WorldPartitionTypes.h
 		Public/WorldPartition/IWorldPartition.h
+		Public/WorldPartition/WorldSpace.h
 		# Wave 2C / W2C.2: the LevelInstance / PackedLevelActor cluster packer. Header-only and pure
 		# (Math + the standard library), so `WorldPartition.Interfaces` stays include-paths-only and
 		# `GameWorld.dll` reuses the same instancing-merge math without a new `.lib` import.
