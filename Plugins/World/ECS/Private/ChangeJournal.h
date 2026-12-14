@@ -76,6 +76,16 @@ public:
 		return true;
 	}
 
+	[[nodiscard]] bool Fits(std::size_t Writes, std::size_t Destructions) const noexcept
+	{
+		if (bExhausted || Committed.Revision == KEnd || Tail != Committed.Sequence)
+		{
+			return false;
+		}
+		const auto Space = (std::min<std::uint64_t>)(Records.size(), KEnd - Tail);
+		return Writes <= Space && Destructions <= (Space - Writes) / 2;
+	}
+
 	[[nodiscard]] bool IsCurrent(FChangeCursor Cursor) const noexcept
 	{
 		return !bExhausted && Tail == Committed.Sequence && Committed == Cursor;

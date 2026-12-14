@@ -165,6 +165,11 @@ public:
 		return Storage.PublishChanges();
 	}
 
+	bool PrepareChanges(std::size_t Writes, std::size_t Destructions) override
+	{
+		return Storage.PrepareChanges(Writes, Destructions);
+	}
+
 	Maho::FChangeWindow ReadChanges(Maho::FChangeCursor After) const noexcept override
 	{
 		return Storage.ReadChanges(After);

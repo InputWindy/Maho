@@ -439,6 +439,16 @@ public:
 			? FActivityTarget3d{ Id, Entity, It->second.Binding } : FActivityTarget3d{};
 	}
 
+	/// Verify a binding against its source residency without borrowing an index node.
+	[[nodiscard]] bool Matches(const FActivityMember3d& Expected) const noexcept
+	{
+		const auto It = Members.find(Expected.Entity);
+		return It != Members.end() && Source.IsAlive(Expected.Entity)
+			&& It->second.Key == Expected.Key && It->second.Bounds.Min == Expected.Bounds.Min
+			&& It->second.Bounds.Max == Expected.Bounds.Max
+			&& Cells.find(Expected.Key)->second.Request == Expected.Request;
+	}
+
 	/// Partition describes the desired state after this publication. The owner
 	/// supplies every changed residency or registration envelope exactly once.
 	/// Success borrows no input. Exclusive until CommitPublish or CancelPublish.

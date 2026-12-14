@@ -379,6 +379,14 @@ private:
 	[[nodiscard]] virtual bool QuerySelectedChunkRaw(const FEntityQueryDesc& Desc,
 		std::span<const FChangeLocation> Rows, FEntityChunkView& OutChunk) noexcept = 0;
 
+public:
+	/// Exclusive barrier. Reserve free slots and check the optional journal before
+	/// acquiring any mutable columns. Each destruction may also relocate one row.
+	/// No other writer may intervene before the bounded batch is published.
+	[[nodiscard]] virtual bool PrepareChanges(std::size_t WriteIntents, std::size_t Destructions) = 0;
+
+private:
+
 	template <CComponent T>
 	[[nodiscard]] static const void* MakeInitialDataPointer(const T& Value) noexcept
 	{
