@@ -2952,6 +2952,9 @@ bool FPlayer::RunFrames()
 				}
 			}
 
+			// Lua and the character motor can create or modify ECS data before
+			// any system is scheduled. Stamp those writes with this step too.
+			const auto WorldAdvance = World ? World->BeginSimulationStep(Advance, Step) : Advance;
 			if (bScripted && bTickPresent && Script != nullptr)
 			{
 				MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
@@ -2978,9 +2981,6 @@ bool FPlayer::RunFrames()
 			if (World != nullptr)
 			{
 				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
-				// Only the world version follows the step. Task slots and trace IDs belong to Runtime.
-				auto WorldAdvance = Advance;
-				WorldAdvance.Frame = Step;
 				World->BuildFrame(*Tasks, WorldAdvance, FixedDelta);
 				Tasks->Wait();
 			}

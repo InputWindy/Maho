@@ -146,12 +146,8 @@ constexpr const char* KBoundModules[] = { "World", "Input", "Time", "Log" };
 /// @brief The transform of `Entity` for READING (`nullptr` when the entity is dead / has no transform).
 [[nodiscard]] const FTransformComponent* GetTransformReadable(const FEntity& Entity) noexcept
 {
-	Maho::IGameWorld* World = GetWorld();
-	if (World == nullptr || !Entity.IsValid() || !World->IsAlive(Entity))
-	{
-		return nullptr;
-	}
-	return World->GetComponent<FTransformComponent>(Entity);
+	const auto* World = GetWorld();
+	return World ? World->GetComponent<FTransformComponent>(Entity) : nullptr;
 }
 
 /// @brief Reads a vector argument group: `[X, Y, Z]` starting at `FirstArg`.
@@ -506,7 +502,7 @@ bool FScriptBindingsModule::BindAll()
 	{
 		auto* World = GetWorld();
 		const auto Entity = UnpackEntity(Args, 0);
-		const auto* Mesh = World && World->IsAlive(Entity) ? World->GetComponent<FMeshRenderComponent>(Entity) : nullptr;
+		const auto* Mesh = World ? std::as_const(*World).GetComponent<FMeshRenderComponent>(Entity) : nullptr;
 		if (Mesh == nullptr)
 		{
 			return FScriptValue::MakeBool(false);

@@ -189,8 +189,21 @@ public:
 
 	[[nodiscard]] virtual std::size_t GetSystemCount() const noexcept = 0;
 
+	/// Hosts that run game code before BuildFrame must stamp those writes with
+	/// the pending simulation step. Reuse the host's task slot and retirement
+	/// token even when a single display callback drains several fixed steps.
+	/// The data clock is a write stamp, independent of successful step publication.
+	[[nodiscard]] FFrameAdvance BeginSimulationStep(FFrameAdvance Advance, std::uint64_t Step)
+	{
+		Advance.Frame = Step;
+		GetRegistry()->BeginFrame(Step);
+		return Advance;
+	}
+
 	/// @brief Drives one frame: `BeginFrame` on the active container, then every system in
 	///        `Simulation` -> `PostSimulation` order (registration order inside a phase).
+	///        Setting the same data clock again is idempotent. Standalone callers
+	///        that have no earlier writers can keep calling BuildFrame directly.
 	virtual void BuildFrame(FTaskSystem& Tasks, const FFrameAdvance& Adv, double Dt) = 0;
 
 	// ── Project-level prefab instantiation ────────────────────────────────────────────────────
