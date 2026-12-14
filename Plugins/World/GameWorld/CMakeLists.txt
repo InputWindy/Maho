@@ -44,6 +44,9 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/GameWorld/SimulationSpatialTypes.h
+		Public/GameWorld/SpatialSaveFormat.h
+		Public/GameWorld/SpatialSave.h
+		Public/GameWorld/SpatialSaveObjects.h
 		Public/GameWorld/SimulationGeometry.h
 		Public/GameWorld/SimulationSpatialTree.h
 		Public/GameWorld/SimulationSpatial.h
