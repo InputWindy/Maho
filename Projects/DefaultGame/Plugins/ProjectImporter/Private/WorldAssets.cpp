@@ -1075,10 +1075,10 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		}
 		if (Slots.empty())
 		{
-			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Upload,
+			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Decode,
 				Maho::EProjectImportValidationType::CorruptFile, /*bRequired=*/true, Mesh.MeshId, Mesh.MeshId,
 				Mesh.GlbPath, 0,
-				"mesh '" + Mesh.MeshId + "' decoded but no material slot could be uploaded to the GPU");
+				"mesh '" + Mesh.MeshId + "' has no usable decoded material slots");
 			++FailedMeshes;
 			continue;
 		}
@@ -1772,21 +1772,9 @@ bool FProjectImporterModule::SpawnInstances()
 		IdentifiedParts += static_cast<std::uint32_t>(Identity.SlotGuids.size());
 		return &IdentitiesById.emplace(Instance.InstanceId, std::move(Identity)).first->second;
 	};
-	// ── W2B.4c: ONE spawner for BOTH instance arrays ────────────────────────────────────────────
-	//
-	// `instances[]` and `skeletalInstances[]` say the same thing to this importer: a world transform plus a
-	// list of material slots to bind. The converted factory's 33 skeletal objects (the truck cockpit
-	// `SK_Truck_Cockpit` with its ten material slots, plus `SK_Dummy`, `SK_IndustrialRobot`, the two
-	// scissors lifts, the cargo cart, the drone, the clutch, the robot arm and the fire-equipment box) are
-	// therefore imported through THIS one path -- so a skeletal object can never drift from a static one
-	// (same backdrop / blockout / budget filters, same per-slot material resolution, same ECS arm).
-	//
-	// The `UE` bind pose is what the `.glb` carries: `GlbLoader.h` composes every node's local matrix down
-	// the parent chain and the export flattens the skeleton into ONE mesh node per file, so the geometry
-	// arrives already in the object's bind space and needs no separate skinning state here.
-	//
-	// @return How many ECS entities this ONE instance produced (`0` = filtered out or unresolvable), which
-	//         is what the skeletal log line counts against the manifest's own array length.
+	// One spawner for CPU and presentation. Both profiles resolve identical logical owners
+	// and part handles from the same decoded material slots. The mesh is appearance data
+	// only: a package without authored collision never acquires an implicit collider.
 	const auto SpawnOneInstance = [&](std::size_t Index) -> std::uint32_t
 	{
 		const FProjectInstanceDesc& Instance = Manifest.Instances[Index];
@@ -1887,7 +1875,12 @@ bool FProjectImporterModule::SpawnInstances()
 			if (Spawned >= KMaxWorldEntities)
 			{
 				++Stats.SkippedEntityCount;
-				continue;
+				IdentityFailure = "instance " + std::to_string(Index)
+					+ " exceeds the world entity budget; refusing a partial object";
+				ReportIssue(EProjectAssetReferenceType::Instance, EProjectImportStageType::Spawn,
+					EProjectImportValidationType::UnsupportedCapability, true, Instance.InstanceId, Instance.MeshId,
+					Manifest.ManifestPath, static_cast<std::uint32_t>(Index), IdentityFailure);
+				return SpawnedHere;
 			}
 			const Maho::FProjectMeshSlot& Slot = Slots[SlotOrdinal];
 
@@ -1999,6 +1992,9 @@ bool FProjectImporterModule::SpawnInstances()
 							+ ") is already bound to another live object; the import was refused instead of "
 							  "overwriting that binding";
 					}
+					ReportIssue(EProjectAssetReferenceType::Instance, EProjectImportStageType::Spawn,
+						EProjectImportValidationType::DuplicateId, true, Instance.InstanceId, Instance.MeshId,
+						Manifest.ManifestPath, static_cast<std::uint32_t>(Index), IdentityFailure);
 					return SpawnedHere;
 				}
 			}
@@ -2123,22 +2119,22 @@ bool FProjectImporterModule::SpawnInstances()
 	// The budget statement: a level that grew past the renderer's instance / cluster arena must SAY so
 	// instead of silently dropping its far half.
 	//
-	// The honest arena is the one this world actually publishes into: a WHOLE-MESH world spends ONE
-	// instance per object (so only the object count matters), while a cluster-LOD world spends one per
-	// cluster. Asserting the wrong one would either pass a truncated level or fail a healthy one.
-	const std::uint32_t InstanceBudget = KMaxWorldEntities;
-	const bool bFitsArena = Spawned <= InstanceBudget
-		&& (Result.bWholeMeshWorld || Stats.ClusterEstimate <= KMaxWorldClusters);
-	Checks.push_back(Maho::FProjectCheck{ bFitsArena,
-		"the spawned scene fits the renderer's instance arena (" + std::to_string(Spawned) + " / "
-			+ std::to_string(InstanceBudget) + " instances, "
-			+ (Result.bWholeMeshWorld
-					? std::string("whole-mesh: 1 instance per object, so cluster count is irrelevant")
-					: ("~" + std::to_string(Stats.ClusterEstimate) + " / "
-						+ std::to_string(KMaxWorldClusters) + " clusters"))
-			+ "; " + std::to_string(Stats.SubMeshCount) + " slot meshes from "
-			+ std::to_string(Stats.MeshAssetCount) + " files, widest "
-			+ std::to_string(Stats.MaxMaterialSlots) + " slots)" });
+	if (!Config.bSimulationOnly)
+	{
+		const std::uint32_t InstanceBudget = KMaxWorldEntities;
+		const bool bFitsArena = Spawned <= InstanceBudget
+			&& (Result.bWholeMeshWorld || Stats.ClusterEstimate <= KMaxWorldClusters);
+		Checks.push_back(Maho::FProjectCheck{ bFitsArena,
+			"the spawned scene fits the renderer's instance arena (" + std::to_string(Spawned) + " / "
+				+ std::to_string(InstanceBudget) + " instances, "
+				+ (Result.bWholeMeshWorld
+						? std::string("whole-mesh: 1 instance per object, so cluster count is irrelevant")
+						: ("~" + std::to_string(Stats.ClusterEstimate) + " / "
+							+ std::to_string(KMaxWorldClusters) + " clusters"))
+				+ "; " + std::to_string(Stats.SubMeshCount) + " slot meshes from "
+				+ std::to_string(Stats.MeshAssetCount) + " files, widest "
+				+ std::to_string(Stats.MaxMaterialSlots) + " slots)" });
+	}
 	Checks.push_back(Maho::FProjectCheck{ Stats.BenchmarkCameraCount > 0,
 		"benchmark cameras read from the manifest (" + std::to_string(Stats.BenchmarkCameraCount) + ")" });
 	// The TRANSLUCENT / MASKED routing statement. Both halves are published because they answer two

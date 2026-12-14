@@ -1269,6 +1269,7 @@ void RunSimulationImport(::Maho::Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, World->RegisterEntityGuid(Existing, Conflict));
 	MAHO_TEST_REQUIRE(Context, !Importer->ImportWorld(Config, Result, &Error));
 	MAHO_TEST_CHECK(Context, Error.find("already bound") != std::string::npos);
+	MAHO_TEST_CHECK(Context, Result.Stats.RequiredAssetFailures == 1u);
 	MAHO_TEST_CHECK(Context, Result.LogicalInstances.empty() && Result.MeshSlots.empty());
 	MAHO_TEST_CHECK(Context, !Importer->IsWorldImported() && World->GetEntityCount() == 1u);
 	FEntity Resolved;
@@ -1296,7 +1297,8 @@ void RunSimulationImport(::Maho::Test::FCaseContext& Context)
 	Png[41] = std::byte{0}; // zlib method byte of the first IDAT chunk
 	MAHO_TEST_REQUIRE(Context, Bundle.WriteBytes("textures/T_Base.png", Png));
 	MAHO_TEST_CHECK(Context, !Importer->ImportWorld(Config, Result, &Error));
-	MAHO_TEST_CHECK(Context, Result.Stats.RequiredAssetFailures > 0u);
+	MAHO_TEST_REQUIRE(Context, Result.Stats.RequiredAssetFailures > 0u);
+	MAHO_TEST_CHECK(Context, Error.find("RGBA8 decode") != std::string::npos);
 	MAHO_TEST_CHECK(Context, World->GetEntityCount() == 0u);
 	Runtime.Shutdown();
 }
