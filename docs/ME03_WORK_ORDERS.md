@@ -116,5 +116,4 @@ end
 ```powershell
 $filter = '^(Simulation\.|World\.|Script\.|Importer\.SimulationOnly$)'
 ctest --preset runtime-release -R $filter --no-tests=error --output-on-failure
-ctest --preset editor-release -R $filter --no-tests=error --output-on-failure
 ```

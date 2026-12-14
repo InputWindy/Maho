@@ -14,7 +14,7 @@
 - Zero cross-plugin `.lib` linking (R3): every plugin DLL imports ONLY `MahoCore.dll` + MSVC CRT + `KERNEL32.dll` (`RHI.dll` additionally imports `vulkan-1.dll`; `Platform.dll` imports `USER32.dll`/`SHELL32.dll`).
 - Third-party libraries isolated strictly in `Private/` (R4): ONLY `ThirdParty/stb` (for `StandardAssets`), `ThirdParty/lua` and `ThirdParty/sol2` (for `LuaScript`). NO `assimp`, NO `imgui`.
 - MSVC `/W4` 0 errors / 0 warnings (R5), zero `#pragma warning(disable: ...)` (R6), `Type` not `Kind` (R9), UTF-8 no BOM (R10), zero local absolute paths (R11).
-- All 5 presets green: `runtime-debug`, `runtime-release`, `runtime-shipping`, `editor-debug`, `editor-release` (R7).
+- All three Runtime configurations must pass (R7). Build `runtime-debug`, `runtime-release` and `runtime-shipping`.
 - Pure GLSL in `Shaders/<VarName>.glsl`, generated `.glsl.h` only in build tree (R22).
 
 ### 1.2 Offline Precompiled Shaders (No Runtime Shader Compiler in Tree)

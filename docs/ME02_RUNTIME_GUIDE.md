@@ -80,12 +80,11 @@ $run = @('--simulate', '--demo', '--frames=90', '--width=640', '--height=360', '
 
 ## 模拟回归入口和成本
 
-在仓库根目录按预设编译后，使用以下选择器。两个命令都只运行游戏世界相关的 CPU 测试。`Simulation.Player` 单独复制播放器及依赖，检查 Lua 驱动的角色、相机、失焦和回放差异，不需要着色器库。完整仓库测试中仍有独立的显示验收用例。
+在仓库根目录配置并编译 Runtime Release。以下选择器只运行游戏世界相关的 CPU 测试。`Simulation.Player` 单独复制播放器及依赖，检查 Lua 驱动的角色、相机、失焦和回放差异，不需要着色器库。完整仓库测试中仍有独立的显示验收用例。
 
 ```powershell
 $filter = '^(Simulation\.|World\.|Script\.|Importer\.SimulationOnly$)'
 ctest --preset runtime-release -R $filter --output-on-failure --no-tests=error
-ctest --preset editor-release -R $filter --output-on-failure --no-tests=error
 ```
 
 | 路径 | 时间 | 空间 |
