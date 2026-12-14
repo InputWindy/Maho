@@ -9,7 +9,7 @@
 # WHY `EXCLUDE_FROM_ALL` (hard requirement, not a preference):
 #   `MahoEngineContractTests.exe` is an acceptance instrument, not a shipped artefact. The `runtime-shipping`
 #   preset builds `ALL_BUILD` only, so a target excluded from it can never appear in a distribution
-#   directory -- while `runtime-{debug,release}` / `editor-{debug,release}` name it explicitly in their
+#   directory. The `runtime-debug` and `runtime-release` presets name it explicitly in their
 #   `buildPresets.targets`. If it were built by default, a shipped game would carry a test binary whose
 #   presence silently contradicts "the presentation build has no acceptance harness in it".
 #
@@ -188,8 +188,7 @@ maho_add_contract_test("Material.SsboCapacityContract"      Private/MaterialSsbo
 # ── ME-01 new mechanisms (R15: a new mechanism ships with its own case) ─────────────────────────
 #
 # `World.EntityIdentity`      the stable 128-bit identity: derivation, the bidirectional table, duplicate
-#                             refusal and preservation across a partition switch (no per-entity EDIT
-#                             REVISION: that mechanism was removed with the editor surface).
+#                             refusal and preservation across a partition switch.
 # `Importer.ProjectIntegrity` the ME-01 §5 matrix: document refusal + binary payload refusal + a full
 #                             `ReleaseWorld` rollback (GPU live handles AND entities back to baseline).
 # `Script.GameplayContract`   Lua gameplay through `Script` + `LuaScript` + `ScriptBindings`: a real input

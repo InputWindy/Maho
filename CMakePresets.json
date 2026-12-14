@@ -18,17 +18,7 @@
       "displayName": "Runtime - Visual Studio 2022 (Debug / Release / Shipping)",
       "inherits": "vs-base",
       "cacheVariables": {
-        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping",
-        "MAHO_TARGET_TYPE": "Runtime"
-      }
-    },
-    {
-      "name": "editor",
-      "displayName": "Editor - Visual Studio 2022 (Debug / Release)",
-      "inherits": "vs-base",
-      "cacheVariables": {
-        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
-        "MAHO_TARGET_TYPE": "Editor"
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping"
       }
     },
     {
@@ -42,17 +32,7 @@
       "displayName": "Runtime - Ninja Multi-Config (requires Ninja + compiler in PATH)",
       "inherits": "ninja-base",
       "cacheVariables": {
-        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping",
-        "MAHO_TARGET_TYPE": "Runtime"
-      }
-    },
-    {
-      "name": "ninja-editor",
-      "displayName": "Editor - Ninja Multi-Config (requires Ninja + compiler in PATH)",
-      "inherits": "ninja-base",
-      "cacheVariables": {
-        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
-        "MAHO_TARGET_TYPE": "Editor"
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release;Shipping"
       }
     }
   ],
@@ -84,33 +64,8 @@
       "configuration": "Shipping"
     },
     {
-      "name": "editor-debug",
-      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
-      "configurePreset": "editor",
-      "configuration": "Debug",
-      "targets": [
-        "ALL_BUILD",
-        "MahoEngineContractTests"
-      ]
-    },
-    {
-      "name": "editor-release",
-      "description": "Builds everything, then the engine contract suite (which is EXCLUDE_FROM_ALL so the Shipping configuration ships no test binary).",
-      "configurePreset": "editor",
-      "configuration": "Release",
-      "targets": [
-        "ALL_BUILD",
-        "MahoEngineContractTests"
-      ]
-    },
-    {
       "name": "ninja-runtime-debug",
       "configurePreset": "ninja-runtime",
-      "configuration": "Debug"
-    },
-    {
-      "name": "ninja-editor-debug",
-      "configurePreset": "ninja-editor",
       "configuration": "Debug"
     }
   ],
@@ -131,30 +86,6 @@
       "name": "runtime-release",
       "displayName": "Runtime Release - ctest (engine contract suite)",
       "configurePreset": "runtime",
-      "configuration": "Release",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error"
-      }
-    },
-    {
-      "name": "editor-debug",
-      "displayName": "Editor Debug - ctest (engine contract suite)",
-      "configurePreset": "editor",
-      "configuration": "Debug",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error"
-      }
-    },
-    {
-      "name": "editor-release",
-      "displayName": "Editor Release - ctest (engine contract suite)",
-      "configurePreset": "editor",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true
