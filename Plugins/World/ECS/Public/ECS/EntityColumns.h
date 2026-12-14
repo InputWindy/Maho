@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ECS/EntityActiveSet.h>
+#include <ECS/EntityGrouping.h>
 #include <ECS/EntityQuery.h>
 
 namespace Maho
@@ -15,7 +16,7 @@ struct FEntityColumnStats
 	std::size_t BoundChunks = 0;
 	std::size_t Ranges = 0;
 	std::size_t Rows = 0;
-	std::size_t ReservedBytes = 0; ///< Plan-owned vector capacities, excluding the registry cache.
+	std::size_t ReservedBytes = 0; ///< Plan-owned dynamic storage, excluding the registry cache.
 };
 
 /// One owner per plan. Serialize collection and journal access, and keep the
@@ -26,13 +27,16 @@ template <typename... TAccesses> requires Detail::CChunkAccesses<TAccesses...>
 class TEntityColumns
 {
 	using FBuilder = FEntityQueryBuilder;
+	using FGrouping = Detail::FColumnGrouping;
 
 public:
-	explicit TEntityColumns(const FBuilder& Query)
+	explicit TEntityColumns(const FBuilder& Query,
+		EColumnGroupingType InGrouping = EColumnGroupingType::Comparison)
 		: Registry(*Query.Registry)
 		, All(Query.WithAllTypes)
 		, None(Query.WithNoneTypes)
 		, Any(Query.WithAnyTypes)
+		, Grouping(InGrouping)
 	{
 		(FBuilder::AppendChunkAccess<TAccesses>(All, Written), ...);
 		Changed.reserve(Query.ChangedTypes.size());
@@ -100,7 +104,7 @@ public:
 		while (!Remaining.empty())
 		{
 			std::size_t Count = 1;
-			while (Count < Remaining.size() && SameChunk(Remaining.front(), Remaining[Count]))
+			while (Count < Remaining.size() && FGrouping::SameChunk(Remaining.front(), Remaining[Count]))
 			{
 				++Count;
 			}
@@ -146,26 +150,13 @@ private:
 	{
 		return (All.capacity() + None.capacity() + Any.capacity() + Written.capacity()) * sizeof(const void*)
 			+ Changed.capacity() * sizeof(FChangeFilterDesc)
-			+ Locations.capacity() * sizeof(FChangeLocation) + Views.capacity() * sizeof(FEntityChunkView);
+			+ Locations.capacity() * sizeof(FChangeLocation) + Views.capacity() * sizeof(FEntityChunkView)
+			+ Grouping.ReservedBytes();
 	}
 
 	[[nodiscard]] FEntityQueryDesc Description() const noexcept
 	{
 		return { All, None, Any, Changed, Written };
-	}
-
-	static bool SameChunk(const FChangeLocation& A, const FChangeLocation& B) noexcept
-	{
-		return A.ArchetypeId == B.ArchetypeId && A.ChunkIndex == B.ChunkIndex;
-	}
-
-	static bool Before(const FChangeLocation& A, const FChangeLocation& B) noexcept
-	{
-		if (A.ArchetypeId != B.ArchetypeId)
-		{
-			return A.ArchetypeId < B.ArchetypeId;
-		}
-		return A.ChunkIndex != B.ChunkIndex ? A.ChunkIndex < B.ChunkIndex : A.RowIndex < B.RowIndex;
 	}
 
 	void Locate(std::span<const FActiveEntity> Selection)
@@ -178,7 +169,7 @@ private:
 			FChangeLocation Current;
 			if (Registry.LocateEntity(Input.Entity, Current))
 			{
-				if (bStrictlyOrdered && !Locations.empty() && !Before(Locations.back(), Current))
+				if (bStrictlyOrdered && !Locations.empty() && !FGrouping::Before(Locations.back(), Current))
 				{
 					bStrictlyOrdered = false;
 				}
@@ -188,17 +179,7 @@ private:
 		Metrics.LocatedRows = Locations.size();
 		if (!bStrictlyOrdered)
 		{
-			if (!std::is_sorted(Locations.begin(), Locations.end(), Before))
-			{
-				std::sort(Locations.begin(), Locations.end(), Before);
-			}
-			// A stable physical row identifies exactly one live entity.
-			const auto Last = std::unique(Locations.begin(), Locations.end(),
-				[](const FChangeLocation& A, const FChangeLocation& B)
-				{
-					return SameChunk(A, B) && A.RowIndex == B.RowIndex;
-				});
-			Locations.erase(Last, Locations.end());
+			Grouping.Order(Locations);
 		}
 	}
 
@@ -241,6 +222,7 @@ private:
 	std::vector<FChangeFilterDesc> Changed;
 	std::vector<FChangeLocation> Locations;
 	std::vector<FEntityChunkView> Views;
+	FGrouping Grouping;
 	FEntityColumnStats Metrics;
 	bool bBusy = false;
 };
