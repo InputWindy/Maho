@@ -1151,6 +1151,26 @@ bool FArchetypeStorage::QuerySelectedChunk(const FEntityQueryDesc& Desc,
 		&& CollectChunk<false>(Desc, Archetype, First.ChunkIndex, Rows, OutChunk, nullptr);
 }
 
+std::size_t FArchetypeStorage::FindQueryColumn(const FArchetype& Archetype, const void* TypeId) noexcept
+{
+	// A short signature occupies at most a cache line's worth of pointers
+	// on x64. Compare for equality without dependent binary-search steps.
+	constexpr std::size_t KShortSignatureBytes = 64;
+	const auto Count = Archetype.Types.size();
+	if (Count <= KShortSignatureBytes / sizeof(const void*))
+	{
+		for (std::size_t I = 0; I < Count; ++I)
+		{
+			if (Archetype.Types[I] == TypeId)
+			{
+				return I;
+			}
+		}
+		return Count;
+	}
+	return FindTypeIndex(Archetype, TypeId);
+}
+
 template <bool bBound>
 bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
 	std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
@@ -1165,7 +1185,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 
 	for (const FChangeFilterDesc& Filter : Desc.ChangedFilters)
 	{
-		const std::size_t Column = bBound ? *Columns++ : FindTypeIndex(Archetype, Filter.TypeId);
+		const std::size_t Column = bBound ? *Columns++ : FindQueryColumn(Archetype, Filter.TypeId);
 		if (Column >= Archetype.Types.size() || Header.LastWriteFrames[Column] <= Filter.SinceFrame)
 		{
 			return false;
@@ -1183,7 +1203,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 	const bool bFull = Rows.empty() || Rows.size() == Header.Count;
 	for (const void* WriteType : Desc.WriteTypes)
 	{
-		const std::size_t Column = bBound ? *Columns++ : FindTypeIndex(Archetype, WriteType);
+		const std::size_t Column = bBound ? *Columns++ : FindQueryColumn(Archetype, WriteType);
 		if (Column >= Archetype.Types.size())
 		{
 			continue;
@@ -1222,13 +1242,11 @@ void* FArchetypeStorage::ResolveColumn(const void* ChunkHandle, const void* Type
 		return nullptr;
 	}
 
-	const std::size_t Column = FindTypeIndex(*Archetype, TypeId);
-	if (Column >= Archetype->Types.size() || Archetype->Sizes[Column] == 0)
-	{
-		return nullptr;
-	}
-
-	return const_cast<std::byte*>(Chunk->Storage + Archetype->ColumnOffsets[Column]);
+	const std::size_t Column = FindQueryColumn(*Archetype, TypeId);
+	// ComputeLayout reserves offset zero for tags. A data column always
+	// follows the chunk header and the entity array.
+	const auto Offset = Column < Archetype->Types.size() ? Archetype->ColumnOffsets[Column] : 0u;
+	return Offset ? const_cast<std::byte*>(Chunk->Storage + Offset) : nullptr;
 }
 
 } // namespace Detail

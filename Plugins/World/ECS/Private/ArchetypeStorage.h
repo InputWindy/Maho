@@ -272,6 +272,7 @@ private:
 	[[nodiscard]] const std::vector<std::uint32_t>& GetCachedMatches(const FEntityQueryDesc& Desc);
 	void CollectMultiple(const FEntityQueryDesc& Desc, FArchetype& Archetype,
 		std::vector<FEntityChunkView>& OutChunks);
+	[[nodiscard]] static std::size_t FindQueryColumn(const FArchetype& Archetype, const void* TypeId) noexcept;
 	template <bool bBound>
 	[[nodiscard]] bool CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
 		std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
