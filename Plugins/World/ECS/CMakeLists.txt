@@ -12,6 +12,8 @@ maho_add_plugin(
 	NAME ECS
 	TYPE Runtime
 	HEADERS
+		Public/ECS/EntityPublication.h
+		Private/ChangeJournal.h
 		Public/ECS/IECS.h
 		Public/ECS/EntityQuery.h
 		Public/ECS/EntityCommandBuffer.h

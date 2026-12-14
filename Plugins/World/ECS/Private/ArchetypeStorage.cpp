@@ -99,6 +99,49 @@ FArchetypeStorage::FArchetypeStorage() = default;
 
 FArchetypeStorage::~FArchetypeStorage() = default;
 
+bool FArchetypeStorage::ConfigureChanges(std::size_t Capacity)
+{
+	if (Capacity == 0)
+	{
+		Journal.reset();
+		return true;
+	}
+	if (Capacity > std::vector<FEntityChange>().max_size())
+	{
+		return false;
+	}
+	const auto Session = FChangeJournal::NewSession();
+	if (Session == 0)
+	{
+		return false;
+	}
+	try
+	{
+		Journal = std::make_unique<FChangeJournal>(Capacity, Session);
+	}
+	catch (const std::bad_alloc&)
+	{
+		return false;
+	}
+	return true;
+}
+
+std::span<const FEntity> FArchetypeStorage::ResolveChangedChunk(FChangeCursor Upper,
+	FChangeLocation Location) const noexcept
+{
+	if (!Journal || !Journal->IsCurrent(Upper) || Location.ArchetypeId >= Archetypes.size())
+	{
+		return {};
+	}
+	const FArchetype& Archetype = *Archetypes[Location.ArchetypeId];
+	if (Location.ChunkIndex >= Archetype.Chunks.size())
+	{
+		return {};
+	}
+	FChunk& Chunk = *Archetype.Chunks[Location.ChunkIndex];
+	return { ChunkEntities(Archetype, Chunk), Chunk.Header()->Count };
+}
+
 std::size_t FArchetypeStorage::GetChunkCount() const noexcept
 {
 	std::size_t Total = 0;
@@ -406,14 +449,15 @@ void FArchetypeStorage::ReleaseSlot(FEntity Entity)
 	}
 }
 
-void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row)
+FEntity FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row)
 {
 	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
 	FChunkHeader& Header = *Chunk.Header();
 	if (Header.Count == 0 || Row >= Header.Count)
 	{
-		return;
+		return {};
 	}
+	FEntity Moved{};
 
 	const std::uint32_t Last = Header.Count - 1u;
 	if (Row != Last)
@@ -434,7 +478,7 @@ void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkInde
 		}
 
 		// The entity we just moved into `Row` must learn its new row, or its handle dangles.
-		const FEntity Moved = Entities[Row];
+		Moved = Entities[Row];
 		if (Moved.Index < Locations.size() && Locations[Moved.Index].bAlive
 			&& Locations[Moved.Index].Generation == Moved.Generation)
 		{
@@ -449,6 +493,7 @@ void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkInde
 		std::push_heap(Available.begin(), Available.end(), std::greater<>{});
 	}
 	Header.Count = Last;
+	return Moved;
 }
 
 // ── Creation / destruction ──────────────────────────────────────────────────────────────────
@@ -556,6 +601,10 @@ FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Type
 	Location.ChunkIndex  = ChunkIndex;
 	Location.RowIndex    = Row;
 	++AliveCount;
+	if (Journal)
+	{
+		Journal->Append(EEntityChangeType::Created, Entity, nullptr, {}, { ArchetypeId, ChunkIndex, Row });
+	}
 
 	return Entity;
 }
@@ -569,8 +618,14 @@ bool FArchetypeStorage::DestroyEntity(FEntity Entity)
 
 	FEntityLocation& Location  = Locations[Entity.Index];
 	FArchetype&      Archetype = *Archetypes[Location.ArchetypeId];
-	RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
+	const FChangeLocation Before{ Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex };
+	const FEntity Moved = RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
 	ReleaseSlot(Entity);
+	if (Journal)
+	{
+		Journal->Leave(EEntityChangeType::Destroyed, Entity, nullptr, Before, {}, Moved,
+			Archetype.Chunks[Before.ChunkIndex]->Header()->Count);
+	}
 	return true;
 }
 
@@ -603,6 +658,10 @@ void FArchetypeStorage::Clear()
 		FreeIndices.push_back(Index);
 	}
 	AliveCount = 0;
+	if (Journal)
+	{
+		Journal->Invalidate();
+	}
 }
 
 // ── Component access ───────────────────────────────────────────────────────────────────────
@@ -641,6 +700,11 @@ bool FArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
 			}
 		}
 		Chunk.Header()->LastWriteFrames[Column] = WriteVersion;
+		if (Journal)
+		{
+			Journal->Append(EEntityChangeType::WriteIntent, Entity, Desc.TypeId, {},
+				{ Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex });
+		}
 		return true;
 	}
 
@@ -698,11 +762,11 @@ bool FArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
 		Archetype.RemoveEdges.emplace(TypeId, TargetArchetypeId);
 	}
 
-	return MigrateEntity(Entity, TargetArchetypeId, nullptr, nullptr);
+	return MigrateEntity(Entity, TargetArchetypeId, nullptr, nullptr, TypeId);
 }
 
 bool FArchetypeStorage::MigrateEntity(FEntity Entity, std::uint32_t TargetArchetypeId,
-	const void* NewTypeId, const void* NewData)
+	const void* NewTypeId, const void* NewData, const void* RemovedTypeId)
 {
 	FEntityLocation& Location = Locations[Entity.Index];
 	if (Location.ArchetypeId == KNoArchetype || TargetArchetypeId == Location.ArchetypeId)
@@ -780,11 +844,18 @@ bool FArchetypeStorage::MigrateEntity(FEntity Entity, std::uint32_t TargetArchet
 	CommitRow(Target, TargetHeader);
 
 	// 4) Vacate the source row (swap-and-pop keeps every other entity's location intact).
-	RemoveRow(Source, Location.ChunkIndex, SourceRow);
+	const FChangeLocation Before{ Location.ArchetypeId, Location.ChunkIndex, SourceRow };
+	const FEntity Moved = RemoveRow(Source, Location.ChunkIndex, SourceRow);
 
 	Location.ArchetypeId = TargetArchetypeId;
 	Location.ChunkIndex  = TargetChunkIndex;
 	Location.RowIndex    = TargetRow;
+	if (Journal)
+	{
+		Journal->Leave(NewTypeId ? EEntityChangeType::Added : EEntityChangeType::Removed,
+			Entity, NewTypeId ? NewTypeId : RemovedTypeId, Before, { TargetArchetypeId, TargetChunkIndex, TargetRow },
+			Moved, SourceChunk.Header()->Count);
+	}
 	return true;
 }
 
@@ -831,6 +902,11 @@ void* FArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool b
 		return nullptr;
 	}
 	Chunk.Header()->LastWriteFrames[Column] = WriteVersion;
+	if (Journal)
+	{
+		Journal->Append(EEntityChangeType::WriteIntent, Entity, TypeId, {},
+			{ Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex });
+	}
 
 	return Chunk.Storage + Archetype.ColumnOffsets[Column]
 		+ static_cast<std::size_t>(Location.RowIndex) * Archetype.Sizes[Column];
@@ -1011,6 +1087,11 @@ void FArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc,
 				if (Column < Archetype.Types.size())
 				{
 					Header.LastWriteFrames[Column] = WriteVersion;
+					if (Journal)
+					{
+						Journal->Append(EEntityChangeType::ColumnIntent, {}, WriteType, {},
+							{ ArchetypeId, ChunkIndex, 0 });
+					}
 				}
 			}
 		}

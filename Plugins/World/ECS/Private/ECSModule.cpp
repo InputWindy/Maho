@@ -153,6 +153,29 @@ public:
 		Storage.SetWriteVersion(FrameNumber);
 	}
 
+	// Optional change tracking
+
+	bool ConfigureChanges(std::size_t Capacity) override
+	{
+		return Storage.ConfigureChanges(Capacity);
+	}
+
+	bool PublishChanges() noexcept override
+	{
+		return Storage.PublishChanges();
+	}
+
+	Maho::FChangeWindow ReadChanges(Maho::FChangeCursor After) const noexcept override
+	{
+		return Storage.ReadChanges(After);
+	}
+
+	std::span<const Maho::FEntity> ResolveChangedChunk(Maho::FChangeCursor Upper,
+		Maho::FChangeLocation Location) const noexcept override
+	{
+		return Storage.ResolveChangedChunk(Upper, Location);
+	}
+
 	// ── Entity command buffer playback ────────────────────────────────────────────────────
 
 	void Playback(Maho::FEntityCommandBuffer& Buffer) override

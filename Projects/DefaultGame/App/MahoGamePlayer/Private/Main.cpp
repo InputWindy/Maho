@@ -2991,6 +2991,12 @@ bool FPlayer::RunFrames()
 				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
 				World->BuildFrame(*Tasks, WorldAdvance, FixedDelta);
 				Tasks->Wait();
+				if (!World->GetRegistry()->PublishChanges())
+				{
+					Fail("SimulationPublicationFailed: ECS change sequence exhausted");
+					bFrameError = true;
+					break;
+				}
 			}
 			if (!Clock.CommitStep())
 			{
