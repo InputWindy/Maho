@@ -187,6 +187,8 @@ maho_add_contract_test("Simulation.Spatial"            Private/SimulationSpatial
 maho_add_contract_test("Importer.SimulationOnly"       Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Importer.ProjectIntegrity"     Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Simulation.StepMetrics"       Private/SimulationMetricsTests.cpp)
+maho_add_contract_test("World.CommandOrder"            Private/WorldCommandOrderTests.cpp)
+maho_add_contract_test("World.HierarchyCommit"         Private/WorldHierarchyCommitTests.cpp)
 maho_add_contract_test("Script.GameplayContract"       Private/ScriptGameplayContractTests.cpp)
 maho_add_contract_test("Simulation.Player"             Private/GamePlayerHonestReportingTests.cpp)
 maho_add_contract_test("GamePlayer.HonestReporting"    Private/GamePlayerHonestReportingTests.cpp)
