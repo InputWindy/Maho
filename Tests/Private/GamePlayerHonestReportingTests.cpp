@@ -799,9 +799,9 @@ void CopyCpuScripting(FCaseContext& Context, const std::filesystem::path& Binary
 void CheckThirdPerson(FCaseContext& Context, const std::filesystem::path& PlayerPath,
 	const std::filesystem::path& Root, const std::string* RenderShaders)
 {
-	const auto ScriptPath = Root / "third_person.lua";
-	const auto Path = Root / "third_person.world";
-	const auto ReportPath = Root / "third_person.json";
+	const auto ScriptPath = Root / (RenderShaders ? L"third_person.lua" : L"角色.lua");
+	const auto Path = Root / (RenderShaders ? L"third_person.world" : L"记录.world");
+	const auto ReportPath = Root / (RenderShaders ? L"third_person.json" : L"报告.json");
 	MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
 local actor, lens
 function OnStart()
@@ -840,7 +840,8 @@ end
 		const bool bRender = bCompare && RenderShaders != nullptr;
 		std::vector<std::string> Args{ "--demo", bRender ? "--headless" : "--simulate",
 			"--frames=24", "--width=128", "--height=72",
-			"--script=third_person.lua", "--input-events=1:D:down,19:D:up,19:Space:down,20:Space:up,"
+			"--script=" + WideToUtf8((RenderShaders ? ScriptPath.filename() : ScriptPath).wstring()),
+			"--input-events=1:D:down,19:D:up,19:Space:down,20:Space:up,"
 				"21:mouse:125:-50,22:focus:lost,22:mouse:500:500,23:focus:gained",
 			"--save-file=" + WideToUtf8((Root / "third_person.mscene").wstring()),
 			"--runtime-report=" + WideToUtf8(ReportPath.wstring()),
@@ -910,7 +911,9 @@ void RunSimulationPlayer(FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, !BinaryDirectory.empty());
 	FScopedTempDirectory Scratch;
 	MAHO_TEST_REQUIRE(Context, !Scratch.Get().empty());
-	const auto Cpu = Scratch.Get() / "cpu";
+	// Run the isolated player from a directory containing spaces and non-ASCII
+	// characters, with absolute script, report and record/replay arguments.
+	const auto Cpu = Scratch.Get() / L"回归 测试";
 	CopyCpuPlayer(Context, BinaryDirectory, Cpu);
 	if (Context.IsAborted())
 	{
