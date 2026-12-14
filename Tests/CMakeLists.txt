@@ -169,6 +169,7 @@ maho_add_contract_test("World.IdentityAccess"               Private/WorldIdentit
 maho_add_contract_test("World.ActiveSet"                    Private/WorldActiveSetTests.cpp)
 maho_add_contract_test("World.SharedDispatch"               Private/WorldSharedDispatchTests.cpp)
 maho_add_contract_test("World.ColumnTraversal"              Private/WorldColumnTraversalTests.cpp)
+maho_add_contract_test("World.ColumnKernel"                 Private/WorldColumnKernelTests.cpp)
 maho_add_contract_test("Importer.ManifestAtmosphereAndLux"  Private/ManifestAtmosphereAndLuxTests.cpp)
 maho_add_contract_test("RenderKit.DebugViewBypassesExposure" Private/DebugViewExposureTests.cpp)
 maho_add_contract_test("Atmosphere.GroundRayRadiance"       Private/AtmosphereGroundRayTests.cpp)

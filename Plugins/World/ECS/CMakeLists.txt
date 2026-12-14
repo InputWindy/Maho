@@ -18,7 +18,9 @@ maho_add_plugin(
 		Private/ChangeJournal.h
 		Public/ECS/IECS.h
 		Public/ECS/EntityQuery.h
+		Public/ECS/EntityGrouping.h
 		Public/ECS/EntityColumns.h
+		Public/ECS/ColumnKernel.h
 		Public/ECS/EntityCommandBuffer.h
 		Public/ECS/OrderedEntityCommands.h
 		Private/ArchetypeStorage.h
