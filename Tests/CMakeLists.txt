@@ -176,6 +176,7 @@ maho_add_contract_test("Material.SsboCapacityContract"      Private/MaterialSsbo
 # `Script.GameplayContract`   Lua gameplay through `Script` + `LuaScript` + `ScriptBindings`: a real input
 #                             snapshot, a fixed timestep, spawn/move/destroy, the save/load round trip and
 #                             clean teardown.
+# `Simulation.Player`         Isolated CPU-only Lua 3C recording, replay and first-difference diagnosis.
 # `GamePlayer.HonestReporting` `MahoGamePlayer.exe` as a child process: the honest-failure and
 #                             input-protection matrix, end to end, with the shipped CLI.
 maho_add_contract_test("World.EntityIdentity"          Private/EntityIdentityContractTests.cpp)
@@ -184,6 +185,7 @@ maho_add_contract_test("Importer.SimulationOnly"       Private/ProjectImporterIn
 maho_add_contract_test("Importer.ProjectIntegrity"     Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Simulation.StepMetrics"       Private/SimulationMetricsTests.cpp)
 maho_add_contract_test("Script.GameplayContract"       Private/ScriptGameplayContractTests.cpp)
+maho_add_contract_test("Simulation.Player"             Private/GamePlayerHonestReportingTests.cpp)
 maho_add_contract_test("GamePlayer.HonestReporting"    Private/GamePlayerHonestReportingTests.cpp)
 
 # The two acceptance cases own the long budget; everything else keeps the mechanism budget.

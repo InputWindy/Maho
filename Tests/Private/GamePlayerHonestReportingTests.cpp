@@ -773,6 +773,157 @@ end
 // 6) The case
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+void CopyCpuPlayer(FCaseContext& Context, const std::filesystem::path& BinaryDirectory,
+	const std::filesystem::path& Cpu)
+{
+	MAHO_TEST_REQUIRE(Context, std::filesystem::create_directory(Cpu));
+	for (const char* File : { "MahoGamePlayer.exe", "MahoCore.dll", "MahoRuntime.dll", "Paths.dll",
+		"Name.dll", "Config.dll", "Log.dll", "VFS.dll", "Reflect.dll", "Archive.dll", "Asset.dll",
+		"StandardAssets.dll", "ECS.dll", "WorldPartition.dll", "GameWorld.dll", "ProjectImporter.dll" })
+	{
+		MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+	}
+}
+
+void CopyCpuScripting(FCaseContext& Context, const std::filesystem::path& BinaryDirectory,
+	const std::filesystem::path& Cpu)
+{
+	for (const char* File : { "Script.dll", "LuaScript.dll", "ScriptBindings.dll" })
+	{
+		MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+	}
+}
+
+// Record with the CPU player. The simulation-only case supplies no renderer,
+// while the full acceptance case checks the same trajectory against offscreen rendering.
+void CheckThirdPerson(FCaseContext& Context, const std::filesystem::path& PlayerPath,
+	const std::filesystem::path& Root, const std::string* RenderShaders)
+{
+	const auto ScriptPath = Root / "third_person.lua";
+	const auto Path = Root / "third_person.world";
+	const auto ReportPath = Root / "third_person.json";
+	MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
+local actor, lens
+function OnStart()
+	actor = assert(World.FindEntityByName("Cube_0"))
+	lens = assert(World.FindEntityByName("Camera"))
+	assert(World.SetPosition(actor, 0, 0.75, 0))
+	assert(Simulation.Box("ground", -100,-1,-100, 100,0,100))
+	assert(Simulation.Box("wall", 1.65,0,-1, 1.75,5,1, 1))
+	assert(Simulation.Box("camera-stop", -10,0,2, 10,5,2.2, 2))
+	assert(Simulation.Trigger("sensor", 0.4,0,-1, 0.5,2,1))
+	assert(Simulation.Character("Cube_0", 0.25,0.5,5,5,9.81,0.3,0.785398))
+	assert(Simulation.Follow("Camera", 4,0.2,0,0.2,0.002,2))
+end
+function OnTick(dt)
+	local n = Time.GetFrame()
+	if n == 2 then
+		assert(Simulation.Grounded())
+		assert(World.GetPosition(lens, 2) > 0 and World.GetPosition(lens, 2) < 2)
+	elseif n == 6 then
+		assert(Simulation.InTrigger("sensor"))
+	elseif n == 13 then
+		assert(not Simulation.InTrigger("sensor"))
+	elseif n == 19 then
+		assert(math.abs(World.GetPosition(actor, 0) - 1.4) < 0.001)
+	elseif n == 22 then
+		assert(not Simulation.Grounded() and World.GetPosition(actor, 1) > 0.8)
+	elseif n == 24 then
+		-- Step 21 rotated the lens. The unfocused step 22 must leave it there.
+		assert(math.abs(World.GetRotation(lens, 1) + 0.25) < 0.00001)
+		assert(math.abs(World.GetRotation(lens, 0) + 0.1) < 0.00001)
+	end
+end
+)LUA"));
+	const auto Run = [&](bool bCompare, std::string_view Tag)
+	{
+		const bool bRender = bCompare && RenderShaders != nullptr;
+		std::vector<std::string> Args{ "--demo", bRender ? "--headless" : "--simulate",
+			"--frames=24", "--width=128", "--height=72",
+			"--script=third_person.lua", "--input-events=1:D:down,19:D:up,19:Space:down,20:Space:up,"
+				"21:mouse:125:-50,22:focus:lost,22:mouse:500:500,23:focus:gained",
+			"--save-file=" + WideToUtf8((Root / "third_person.mscene").wstring()),
+			"--runtime-report=" + WideToUtf8(ReportPath.wstring()),
+			(bCompare ? "--world-compare=" : "--world-record=") + WideToUtf8(Path.wstring()) };
+		if (bRender)
+		{
+			Args.push_back("--shader-library=" + *RenderShaders);
+		}
+		return RunChildProcess(PlayerPath, Args, Root, Tag, 300000u);
+	};
+	const auto CPU = Run(false, "third_person_cpu");
+	MAHO_TEST_REQUIRE_MSG(Context, CPU.Succeeded(), CPU.Combined());
+	const auto Data = ReadFileText(Path);
+	for (const auto* Field : { "u entered 1", "u exited 1", "u grounded 1", "u grounded 0",
+		"u probeHit 1", "u nearIntrusion 0", "u inView 1", "u s1.clear 1", "f contact.x " })
+	{
+		MAHO_TEST_CHECK_MSG(Context, Data.find(Field) != std::string::npos, Field);
+	}
+	const auto Report = ReadFileText(ReportPath);
+	MAHO_TEST_CHECK(Context, ContainsFold(Report, "\"sweeps\"") && ContainsFold(Report, "\"visibilityRays\"")
+		&& Data.find("u sweeps ") == std::string::npos);
+	const auto Replay = Run(true, RenderShaders ? "third_person_render" : "third_person_cpu_replay");
+	MAHO_TEST_CHECK_MSG(Context, Replay.Succeeded(), Replay.Combined());
+	if (!RenderShaders)
+	{
+		const auto ReplayReport = ReadFileText(ReportPath);
+		for (const auto* Json : { &Report, &ReplayReport })
+		{
+			bool Flag = false;
+			std::int64_t Number = 0;
+			std::string Mode;
+			MAHO_TEST_CHECK(Context, TryReadJsonBool(*Json, "simulationOnly", Flag) && Flag);
+			MAHO_TEST_CHECK(Context, TryReadJsonBool(*Json, "vulkanLoadedAtFinalization", Flag) && !Flag);
+			MAHO_TEST_CHECK(Context, TryReadJsonNumber(*Json, "modulesAfterShutdown", Number) && Number == 0);
+			MAHO_TEST_CHECK(Context, TryReadJsonNumber(*Json, "simulationSteps", Number) && Number == 24);
+			MAHO_TEST_CHECK(Context, TryReadJsonString(*Json, "shaderMode", Mode) && Mode == "none");
+			MAHO_TEST_CHECK(Context, !ContainsFold(*Json, "\"RHI\"") && !ContainsFold(*Json, "\"Platform\"")
+				&& !ContainsFold(*Json, "\"Render\""));
+		}
+		MAHO_TEST_CHECK(Context, ContainsFold(ReplayReport, "\"modeType\":\"compare\""));
+
+		// Change just one camera angle. The comparison must fail on this
+		// field before digest verification or any later frame can mask it.
+		const auto Angle = Data.find("f yaw ", Data.find("\nstep 21\n"));
+		MAHO_TEST_REQUIRE(Context, Angle != std::string::npos);
+		auto Corrupt = Data;
+		Corrupt.replace(Angle, Data.find('\n', Angle) - Angle, "f yaw 1.75");
+		MAHO_TEST_REQUIRE(Context, WriteFileText(Path, Corrupt));
+		const auto Drift = Run(true, "third_person_cpu_drift");
+		MAHO_TEST_CHECK_MSG(Context, Drift.bStarted && !Drift.Succeeded()
+			&& ContainsFold(Drift.Combined(), "step=21 object=")
+			&& ContainsFold(Drift.Combined(), "expected=f yaw 1.75 actual=f yaw"), Drift.Combined());
+		MAHO_TEST_REQUIRE(Context, WriteFileText(Path, Data));
+	}
+
+	// An incomplete declaration fails before the first step and cannot
+	// replace the last complete run.
+	MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, "Simulation.Character('Cube_0',0.25,0.5,5,5,9.81,0.3,0.78)\n"));
+	const auto Invalid = Run(false, "missing_geometry");
+	MAHO_TEST_CHECK(Context, Invalid.bStarted && !Invalid.Succeeded()
+		&& ContainsFold(Invalid.Combined(), "GameplayConfigurationFailed") && ReadFileText(Path) == Data);
+}
+
+void RunSimulationPlayer(FCaseContext& Context)
+{
+	const auto BinaryDirectory = GetExecutableDirectory();
+	MAHO_TEST_REQUIRE(Context, !BinaryDirectory.empty());
+	FScopedTempDirectory Scratch;
+	MAHO_TEST_REQUIRE(Context, !Scratch.Get().empty());
+	const auto Cpu = Scratch.Get() / "cpu";
+	CopyCpuPlayer(Context, BinaryDirectory, Cpu);
+	if (Context.IsAborted())
+	{
+		return;
+	}
+	CopyCpuScripting(Context, BinaryDirectory, Cpu);
+	if (Context.IsAborted())
+	{
+		return;
+	}
+	CheckThirdPerson(Context, Cpu / "MahoGamePlayer.exe", Cpu, nullptr);
+}
+
 void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 {
 #if !defined(_WIN32)
@@ -818,12 +969,10 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 	// dependency or a shader requirement would make even the first invocation fail.
 	{
 		const auto Cpu = Root / "cpu";
-		MAHO_TEST_REQUIRE(Context, std::filesystem::create_directory(Cpu));
-		for (const char* File : { "MahoGamePlayer.exe", "MahoCore.dll", "MahoRuntime.dll", "Paths.dll",
-			"Name.dll", "Config.dll", "Log.dll", "VFS.dll", "Reflect.dll", "Archive.dll", "Asset.dll",
-			"StandardAssets.dll", "ECS.dll", "WorldPartition.dll", "GameWorld.dll", "ProjectImporter.dll" })
+		CopyCpuPlayer(Context, BinaryDirectory, Cpu);
+		if (Context.IsAborted())
 		{
-			MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+			return;
 		}
 		const auto Exe = Cpu / "MahoGamePlayer.exe";
 		const auto Demo = RunChildProcess(Exe,
@@ -853,9 +1002,10 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 			&& Mode == "EmptyWorld");
 		CheckTreeUnchanged(Context, InputDirectory, InputBefore, "CPU world import");
 
-		for (const char* File : { "Script.dll", "LuaScript.dll", "ScriptBindings.dll" })
+		CopyCpuScripting(Context, BinaryDirectory, Cpu);
+		if (Context.IsAborted())
 		{
-			MAHO_TEST_REQUIRE(Context, std::filesystem::copy_file(BinaryDirectory / File, Cpu / File));
+			return;
 		}
 		const auto Game = RunChildProcess(Exe,
 			{ "--simulate", "--demo", "--script=" + WideToUtf8((ScriptsDirectory / "quiet.lua").wstring()),
@@ -1212,75 +1362,10 @@ end
 		MAHO_TEST_CHECK(Context, !Long.Succeeded() && ContainsFold(Long.Combined(), "trailing data"));
 	}
 
-	// A scripted third-person game uses the same input and committed actor
-	// transforms in CPU simulation and through the offscreen frame graph.
+	CheckThirdPerson(Context, PlayerPath, Root, &ShaderArgument);
+	if (Context.IsAborted())
 	{
-		const auto ScriptPath = Root / "third_person.lua";
-		const auto Path = Root / "third_person.world";
-		const auto ReportPath = Root / "third_person.json";
-		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
-local actor, lens
-function OnStart()
-	actor = assert(World.FindEntityByName("Cube_0"))
-	lens = assert(World.FindEntityByName("Camera"))
-	assert(World.SetPosition(actor, 0, 0.75, 0))
-	assert(Simulation.Box("ground", -100,-1,-100, 100,0,100))
-	assert(Simulation.Box("wall", 1.65,0,-1, 1.75,5,1, 1))
-	assert(Simulation.Box("camera-stop", -10,0,2, 10,5,2.2, 2))
-	assert(Simulation.Trigger("sensor", 0.4,0,-1, 0.5,2,1))
-	assert(Simulation.Character("Cube_0", 0.25,0.5,5,5,9.81,0.3,0.785398))
-	assert(Simulation.Follow("Camera", 4,0.2,0,0.2,0.002,2))
-end
-function OnTick(dt)
-	local n = Time.GetFrame()
-	if n == 2 then
-		assert(Simulation.Grounded())
-		assert(World.GetPosition(lens, 2) > 0 and World.GetPosition(lens, 2) < 2)
-	elseif n == 6 then
-		assert(Simulation.InTrigger("sensor"))
-	elseif n == 13 then
-		assert(not Simulation.InTrigger("sensor"))
-	elseif n == 19 then
-		assert(math.abs(World.GetPosition(actor, 0) - 1.4) < 0.001)
-	elseif n == 22 then
-		assert(not Simulation.Grounded() and World.GetPosition(actor, 1) > 0.8)
-	end
-end
-)LUA"));
-		const auto Run = [&](bool bRender, std::string_view Tag)
-		{
-			std::vector<std::string> Args{ "--demo", bRender ? "--headless" : "--simulate",
-				"--frames=24", "--width=128", "--height=72",
-				"--script=third_person.lua", "--input-events=1:D:down,19:D:up,19:Space:down,20:Space:up",
-				"--save-file=" + WideToUtf8((Root / "third_person.mscene").wstring()),
-				"--runtime-report=" + WideToUtf8(ReportPath.wstring()),
-				(bRender ? "--world-compare=" : "--world-record=") + WideToUtf8(Path.wstring()) };
-			if (bRender)
-			{
-				Args.push_back("--shader-library=" + ShaderArgument);
-			}
-			return RunChildProcess(PlayerPath, Args, Root, Tag, 300000u);
-		};
-		const auto CPU = Run(false, "third_person_cpu");
-		MAHO_TEST_REQUIRE_MSG(Context, CPU.Succeeded(), CPU.Combined());
-		const auto Data = ReadFileText(Path);
-		for (const auto* Field : { "u entered 1", "u exited 1", "u grounded 1", "u grounded 0",
-			"u probeHit 1", "u nearIntrusion 0", "u inView 1", "u s1.clear 1", "f contact.x " })
-		{
-			MAHO_TEST_CHECK_MSG(Context, Data.find(Field) != std::string::npos, Field);
-		}
-		const auto Report = ReadFileText(ReportPath);
-		MAHO_TEST_CHECK(Context, ContainsFold(Report, "\"sweeps\"") && ContainsFold(Report, "\"visibilityRays\"")
-			&& Data.find("u sweeps ") == std::string::npos);
-		const auto Render = Run(true, "third_person_render");
-		MAHO_TEST_CHECK_MSG(Context, Render.Succeeded(), Render.Combined());
-
-		// An incomplete declaration fails before the first step and cannot
-		// replace the last complete run.
-		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, "Simulation.Character('Cube_0',0.25,0.5,5,5,9.81,0.3,0.78)\n"));
-		const auto Invalid = Run(false, "missing_geometry");
-		MAHO_TEST_CHECK(Context, Invalid.bStarted && !Invalid.Succeeded()
-			&& ContainsFold(Invalid.Combined(), "GameplayConfigurationFailed") && ReadFileText(Path) == Data);
+		return;
 	}
 
 	// Verify the production parser, sorted replay cursor and Lua snapshots together.
@@ -1500,4 +1585,5 @@ end
 
 } // namespace
 
+MAHO_TEST_CASE("Simulation.Player", RunSimulationPlayer)
 MAHO_TEST_CASE("GamePlayer.HonestReporting", RunGamePlayerHonestReporting)
