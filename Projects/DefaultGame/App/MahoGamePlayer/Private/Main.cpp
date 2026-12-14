@@ -1101,13 +1101,19 @@ struct FPlayerPerf
 			}
 		}
 
+		// ObserveWorld runs before the sample ends. Opening the stream, step
+		// zero and final flush/close are outside these per-step measurements.
+		const auto ObservationScope = !Options.RecordPath.empty()
+			? " + per-step observation and recording (including buffered write I/O)"
+			: !Options.ComparePath.empty()
+				? " + per-step observation and comparison (including buffered read I/O)" : "";
 		std::string Json = std::format(
 			"{{\"schemaVersion\":1,\"complete\":{},\"warmupSteps\":{},\"requestedSteps\":{},"
 			"\"context\":{{\"buildType\":\"{}\",\"workerCount\":{},\"worldModeType\":{},"
 			"\"scriptModeType\":{},\"scheduledInputSha256\":\"{}\",\"shaderRevision\":{},"
 			"\"width\":{},\"height\":{},\"headless\":{},\"simulationOnly\":{},\"startupMs\":{},\"framesCompleted\":{},"
 			"\"fixedDeltaSeconds\":{},\"timeBudgetMs\":null,\"memoryBudgetBytes\":null}},"
-			"\"simulationScope\":\"input + script + world through post-simulation barrier\","
+			"\"simulationScope\":\"input + script + world through post-simulation barrier{}\","
 			"\"memoryScope\":\"process FMemory including measurement and rendering\","
 			"\"traceScope\":\"whole host frames including rendering and any final teardown\","
 			"\"metrics\":",
@@ -1120,7 +1126,7 @@ struct FPlayerPerf
 			WorkerCount, JsonQuoted(WorldModeName(Report.WorldMode)), JsonQuoted(ScriptModeName(Report.ScriptMode)),
 			ScheduledInputDigest(Input), JsonQuoted(Report.ShaderRevision),
 			Options.Width, Options.Height, Options.bHeadless, Options.bSimulate, Report.StartupMs, Report.FramesCompleted,
-			Options.FixedDeltaSeconds);
+			Options.FixedDeltaSeconds, ObservationScope);
 		Json += Metrics.ToJson();
 		Json += ",\"trace\":";
 		Json += Options.bTrace ? Maho::SimulationPerf::BuildTraceJson() : "null";

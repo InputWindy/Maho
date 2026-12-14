@@ -850,6 +850,11 @@ end
 		{
 			Args.push_back("--shader-library=" + *RenderShaders);
 		}
+		if (!RenderShaders)
+		{
+			Args.emplace_back("--perf-mode=steps");
+			Args.push_back("--perf-report=" + std::string(Tag) + ".json");
+		}
 		return RunChildProcess(PlayerPath, Args, Root, Tag, 300000u);
 	};
 	const auto CPU = Run(false, "third_person_cpu");
@@ -867,6 +872,19 @@ end
 	MAHO_TEST_CHECK_MSG(Context, Replay.Succeeded(), Replay.Combined());
 	if (!RenderShaders)
 	{
+		const auto CheckScope = [&](const char* File, std::string_view Expected)
+		{
+			const auto Perf = ReadFileText(Root / File);
+			std::string Scope;
+			std::int64_t Count = 0;
+			bool Complete = false;
+			MAHO_TEST_CHECK(Context, TryReadJsonBool(Perf, "complete", Complete) && Complete);
+			MAHO_TEST_CHECK(Context, TryReadJsonNumber(Perf, "sampleCount", Count) && Count == 24);
+			MAHO_TEST_CHECK(Context, TryReadJsonString(Perf, "simulationScope", Scope)
+				&& Scope.find(Expected) != std::string::npos);
+		};
+		CheckScope("third_person_cpu.json", "observation and recording (including buffered write I/O)");
+		CheckScope("third_person_cpu_replay.json", "observation and comparison (including buffered read I/O)");
 		const auto ReplayReport = ReadFileText(ReportPath);
 		for (const auto* Json : { &Report, &ReplayReport })
 		{
@@ -924,6 +942,13 @@ void RunSimulationPlayer(FCaseContext& Context)
 	{
 		return;
 	}
+	const auto Plain = RunChildProcess(Cpu / "MahoGamePlayer.exe",
+		{ "--simulate", "--demo", "--frames=1", "--perf-mode=steps", "--perf-report=plain.json" },
+		Cpu, "plain_cpu", 120000u);
+	MAHO_TEST_REQUIRE_MSG(Context, Plain.Succeeded(), Plain.Combined());
+	std::string Scope;
+	MAHO_TEST_CHECK(Context, TryReadJsonString(ReadFileText(Cpu / "plain.json"), "simulationScope", Scope)
+		&& Scope == "input + script + world through post-simulation barrier");
 	CheckThirdPerson(Context, Cpu / "MahoGamePlayer.exe", Cpu, nullptr);
 }
 
