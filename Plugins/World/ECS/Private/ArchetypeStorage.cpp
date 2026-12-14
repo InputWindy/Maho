@@ -1054,81 +1054,87 @@ void FArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc,
 		if (Archetype.Chunks.size() == 1)
 		{
 			FEntityChunkView View{};
-			if (CollectChunk<false>(Desc, Archetype, ArchetypeId, 0, {}, View, nullptr))
+			if (CollectChunk<false>(Desc, Archetype, 0, {}, View, nullptr))
 			{
 				OutChunks.push_back(View);
 			}
 			continue;
 		}
 
-		// The structural cache is shared by queries with different stamps and
-		// write sets. Bind in caller order for this archetype and this call only.
-		// Both lists can repeat types, even beyond the unique component bound.
-		static_assert(KMaxArchetypeComponents <= UINT8_MAX);
-		std::array<std::uint8_t, 2 * KMaxArchetypeComponents> LocalColumns;
-		auto* Columns = LocalColumns.data();
-		const auto Count = Desc.ChangedFilters.size() + Desc.WriteTypes.size();
-		if (Count > LocalColumns.size())
-		{
-			if (OverflowColumns.size() < Count)
-			{
-				OverflowColumns.resize(Count);
-			}
-			Columns = OverflowColumns.data();
-		}
-		std::size_t Next = 0;
-		for (const auto& Filter : Desc.ChangedFilters)
-		{
-			const auto Column = FindTypeIndex(Archetype, Filter.TypeId);
-			if (Column == Archetype.Types.size())
-			{
-				break;
-			}
-			Columns[Next++] = static_cast<std::uint8_t>(Column);
-		}
-		if (Next != Desc.ChangedFilters.size())
-		{
-			continue;
-		}
-		for (const void* Type : Desc.WriteTypes)
-		{
-			// The type count serves as the sentinel for an absent write.
-			Columns[Next++] = static_cast<std::uint8_t>(FindTypeIndex(Archetype, Type));
-		}
+		CollectMultiple(Desc, Archetype, OutChunks);
+	}
+}
 
-		const auto Visit = [&](std::uint32_t ChunkIndex)
+void FArchetypeStorage::CollectMultiple(const FEntityQueryDesc& Desc, FArchetype& Archetype,
+	std::vector<FEntityChunkView>& OutChunks)
+{
+	// The structural cache is shared by queries with different stamps and
+	// write sets. Bind in caller order for this archetype and this call only.
+	// Both lists can repeat types, even beyond the unique component bound.
+	static_assert(KMaxArchetypeComponents <= UINT8_MAX);
+	std::array<std::uint8_t, 2 * KMaxArchetypeComponents> LocalColumns;
+	auto* Columns = LocalColumns.data();
+	const auto Count = Desc.ChangedFilters.size() + Desc.WriteTypes.size();
+	if (Count > LocalColumns.size())
+	{
+		if (OverflowColumns.size() < Count)
 		{
-			FEntityChunkView View{};
-			if (CollectChunk<true>(Desc, Archetype, ArchetypeId, ChunkIndex, {}, View, Columns))
-			{
-				OutChunks.push_back(View);
-			}
-		};
-		if (Archetype.OccupiedCount == Archetype.Chunks.size())
-		{
-			for (std::uint32_t I = 0; I < Archetype.OccupiedCount; ++I)
-			{
-				Visit(I);
-			}
-			continue;
+			OverflowColumns.resize(Count);
 		}
+		Columns = OverflowColumns.data();
+	}
+	std::size_t Next = 0;
+	for (const auto& Filter : Desc.ChangedFilters)
+	{
+		const auto Column = FindTypeIndex(Archetype, Filter.TypeId);
+		if (Column == Archetype.Types.size())
+		{
+			break;
+		}
+		Columns[Next++] = static_cast<std::uint8_t>(Column);
+	}
+	if (Next != Desc.ChangedFilters.size())
+	{
+		return;
+	}
+	for (const void* Type : Desc.WriteTypes)
+	{
+		// The type count serves as the sentinel for an absent write.
+		Columns[Next++] = static_cast<std::uint8_t>(FindTypeIndex(Archetype, Type));
+	}
 
-		// Enumerate set bits in ascending index order as in EntityGrouping.h.
-		std::uint32_t Base = 0;
-		const auto VisitWord = [&](std::uint64_t Word)
+	const auto Visit = [&](std::uint32_t ChunkIndex)
+	{
+		FEntityChunkView View{};
+		if (CollectChunk<true>(Desc, Archetype, ChunkIndex, {}, View, Columns))
 		{
-			while (Word)
-			{
-				Visit(Base + static_cast<std::uint32_t>(std::countr_zero(Word)));
-				Word &= Word - 1;
-			}
-			Base += 64;
-		};
-		VisitWord(Archetype.FirstOccupied);
-		for (const auto Word : Archetype.MoreOccupied)
-		{
-			VisitWord(Word);
+			OutChunks.push_back(View);
 		}
+	};
+	if (Archetype.OccupiedCount == Archetype.Chunks.size())
+	{
+		for (std::uint32_t I = 0; I < Archetype.OccupiedCount; ++I)
+		{
+			Visit(I);
+		}
+		return;
+	}
+
+	// Enumerate set bits in ascending index order as in EntityGrouping.h.
+	std::uint32_t Base = 0;
+	const auto VisitWord = [&](std::uint64_t Word)
+	{
+		while (Word)
+		{
+			Visit(Base + static_cast<std::uint32_t>(std::countr_zero(Word)));
+			Word &= Word - 1;
+		}
+		Base += 64;
+	};
+	VisitWord(Archetype.FirstOccupied);
+	for (const auto Word : Archetype.MoreOccupied)
+	{
+		VisitWord(Word);
 	}
 }
 
@@ -1142,12 +1148,12 @@ bool FArchetypeStorage::QuerySelectedChunk(const FEntityQueryDesc& Desc,
 	const auto First = Rows.front();
 	FArchetype& Archetype = *Archetypes[First.ArchetypeId];
 	return ArchetypeMatches(Archetype, Desc.WithAll, Desc.WithNone, Desc.WithAny)
-		&& CollectChunk<false>(Desc, Archetype, First.ArchetypeId, First.ChunkIndex, Rows, OutChunk, nullptr);
+		&& CollectChunk<false>(Desc, Archetype, First.ChunkIndex, Rows, OutChunk, nullptr);
 }
 
 template <bool bBound>
 bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
-	std::uint32_t ArchetypeId, std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
+	std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
 	FEntityChunkView& OutChunk, const std::uint8_t* Columns) noexcept
 {
 	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
@@ -1169,7 +1175,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 	OutChunk.ChunkHandle     = &Chunk;
 	OutChunk.Entities        = ChunkEntities(Archetype, Chunk);
 	OutChunk.EntityCount     = Header.Count;
-	OutChunk.ArchetypeId     = ArchetypeId;
+	OutChunk.ArchetypeId     = Archetype.Id;
 	OutChunk.GetColumnDataFn = &FArchetypeStorage::ResolveColumn;
 
 	// Empty here denotes a full query. Selected queries always supply at
@@ -1189,7 +1195,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 		}
 		if (bFull)
 		{
-			Journal->Append(EEntityChangeType::ColumnIntent, {}, WriteType, {}, { ArchetypeId, ChunkIndex, 0 });
+			Journal->Append(EEntityChangeType::ColumnIntent, {}, WriteType, {}, { Archetype.Id, ChunkIndex, 0 });
 		}
 		else
 		{

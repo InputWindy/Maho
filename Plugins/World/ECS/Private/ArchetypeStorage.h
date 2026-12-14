@@ -64,7 +64,16 @@ struct FArchetype
 	explicit FArchetype(std::span<const void* const> Signature)
 		: Types(Signature.begin(), Signature.end()) {}
 
+	// Keep the fields used for collection together. Cold layout metadata and
+	// migration edges need not be read when traversing matching archetypes.
 	std::uint32_t Id = 0;
+	std::uint32_t OccupiedCount = 0;
+
+	/// @brief Rows per chunk (validated to fit in `KChunkBytes`), and the entity array's offset.
+	std::uint32_t Capacity       = 0;
+	std::uint32_t EntitiesOffset = 0;
+
+	std::vector<std::unique_ptr<FChunk>> Chunks;
 
 	/// @brief Owns the immutable signature borrowed by the storage's archetype index.
 	const std::vector<const void*> Types;
@@ -76,15 +85,8 @@ struct FArchetype
 	/// @brief Per-type byte offset of the column base inside a chunk (`0` for tags).
 	std::vector<std::uint32_t> ColumnOffsets;
 
-	/// @brief Rows per chunk (validated to fit in `KChunkBytes`), and the entity array's offset.
-	std::uint32_t Capacity       = 0;
-	std::uint32_t EntitiesOffset = 0;
-
-	std::vector<std::unique_ptr<FChunk>> Chunks;
-
 	/// One occupancy bit per chunk. Keep the first word inline so small archetypes
 	/// need no allocation. Higher words are added only when allocating chunks.
-	std::uint32_t OccupiedCount = 0;
 	std::uint64_t FirstOccupied = 0;
 	std::vector<std::uint64_t> MoreOccupied;
 
@@ -268,9 +270,11 @@ private:
 	// ── Query helpers ───────────────────────────────────────────────────────────────────────
 
 	[[nodiscard]] const std::vector<std::uint32_t>& GetCachedMatches(const FEntityQueryDesc& Desc);
+	void CollectMultiple(const FEntityQueryDesc& Desc, FArchetype& Archetype,
+		std::vector<FEntityChunkView>& OutChunks);
 	template <bool bBound>
 	[[nodiscard]] bool CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
-		std::uint32_t ArchetypeId, std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
+		std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
 		FEntityChunkView& OutChunk, const std::uint8_t* Columns) noexcept;
 	[[nodiscard]] static bool ArchetypeMatches(const FArchetype& Archetype,
 		std::span<const void* const> WithAll, std::span<const void* const> WithNone,
