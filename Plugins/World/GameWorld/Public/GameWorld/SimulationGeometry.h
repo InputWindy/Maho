@@ -273,15 +273,12 @@ template<std::size_t N, std::size_t F, std::size_t E>
 	return Best;
 }
 
-[[nodiscard]] inline FContact Cast(const FSegment& Path, const FSpatialShape& Shape,
+[[nodiscard]] inline FContact Cast(const FSegment& Path, ESpatialShapeType Type, V A, V B, V C,
 	double Radius, double HalfSegment, double Entry, int FaceAxis) noexcept
 {
-	const V A = V::FromFloat(Shape.A);
-	const V B = V::FromFloat(Shape.B);
 	const V Offset{ 0, HalfSegment, 0 };
-	if (Shape.Type == ESpatialShapeType::Triangle)
+	if (Type == ESpatialShapeType::Triangle)
 	{
-		const V C = V::FromFloat(Shape.C);
 		const FVertex Vertices[] = {
 			{ A - Offset, A }, { B - Offset, B }, { C - Offset, C },
 			{ A + Offset, A }, { B + Offset, B }, { C + Offset, C }
@@ -412,11 +409,11 @@ struct FPolygon
 
 /// Clip the rectangle to an AABB, or a triangle to the rectangle's four side
 /// planes and intersect its remaining polygon with the rectangle's plane.
-[[nodiscard]] inline FContact NearPlane(const FSpatialShape& Shape, V Origin, V U, V W) noexcept
+[[nodiscard]] inline FContact NearPlane(ESpatialShapeType Type, V A, V B, V C,
+	V Origin, V U, V W) noexcept
 {
-	const V A = V::FromFloat(Shape.A), B = V::FromFloat(Shape.B);
 	const V N = Cross(U, W).Normalized();
-	if (Shape.Type == ESpatialShapeType::Box)
+	if (Type == ESpatialShapeType::Box)
 	{
 		FPolygon P{ { Origin - U - W, Origin + U - W, Origin + U + W, Origin - U + W }, 4 };
 		for (const V AxisVector : { V{1,0,0}, V{0,1,0}, V{0,0,1} })
@@ -426,7 +423,6 @@ struct FPolygon
 		}
 		return P.Count > 0 ? FContact{ 0, 0, N, P.Points.front() } : FContact{};
 	}
-	const V C = V::FromFloat(Shape.C);
 	FPolygon P{ { A, B, C }, 3 };
 	const V X = Cross(W, N), Y = Cross(N, U);
 	P.Clip(Origin + U, X);
