@@ -156,6 +156,7 @@ maho_add_contract_test("Simulation.Character"               Private/SimulationGa
 maho_add_contract_test("Simulation.Camera"                  Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("Simulation.StepCommands"            Private/SimulationCommandTests.cpp)
 maho_add_contract_test("World.ECSPublication"               Private/ECSPublicationTests.cpp)
+maho_add_contract_test("World.ShapeQueries"                 Private/WorldShapeQueriesTests.cpp)
 maho_add_contract_test("World.SpaceScale"                   Private/WorldSpaceScaleTests.cpp)
 maho_add_contract_test("World.CapacityScale"                Private/WorldCapacityScaleTests.cpp)
 maho_add_contract_test("World.QueryScale"                   Private/WorldQueryScaleTests.cpp)

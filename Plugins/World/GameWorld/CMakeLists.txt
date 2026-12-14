@@ -45,7 +45,9 @@ maho_add_plugin(
 	HEADERS
 		Public/GameWorld/SimulationSpatialTypes.h
 		Public/GameWorld/SimulationGeometry.h
+		Public/GameWorld/SimulationSpatialTree.h
 		Public/GameWorld/SimulationSpatial.h
+		Public/GameWorld/SimulationShapeQueries.h
 		Public/GameWorld/IGameWorld.h
 		Public/GameWorld/WorldPartDirectory.h
 		Public/GameWorld/WorldObjects.h
