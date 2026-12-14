@@ -64,6 +64,6 @@ See the [simulation and measurement guide](docs/ME02_RUNTIME_GUIDE.md) for a min
 
 ## Engineering Contracts
 
-[ME-02 world simulation and 3C contract](docs/ME02_WORLD_SIMULATION.md) defines the planned simulation and rendering boundary. The current `--headless` mode still renders off-screen.
+[ME-02 world simulation and 3C contract](docs/ME02_WORLD_SIMULATION.md) defines the boundary. Run gameplay with `--simulate` and no graphics modules. The separate `--headless` mode renders off-screen.
 
 See [`AGENTS.md`](AGENTS.md), [`docs/MAHO_ENGINEERING_RED_LINES.md`](docs/MAHO_ENGINEERING_RED_LINES.md), and [`docs/ME01_MIGRATION_AND_ACCEPTANCE_LEDGER.md`](docs/ME01_MIGRATION_AND_ACCEPTANCE_LEDGER.md).
