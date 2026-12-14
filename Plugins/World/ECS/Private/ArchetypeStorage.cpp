@@ -434,30 +434,14 @@ FEntity FArchetypeStorage::AllocateSlot(std::uint32_t Generation)
 	return FEntity{ Index, Location.Generation };
 }
 
-void FArchetypeStorage::ReleaseSlot(FEntity Entity)
-{
-	FEntityLocation& Location = Locations[Entity.Index];
-	Location.bAlive     = false;
-	Location.ArchetypeId = KNoArchetype;
-	Location.ChunkIndex  = 0;
-	Location.RowIndex    = 0;
-	Location.Generation = 0; // Reuse always takes a fresh generation from the shared domain.
-	FreeIndices.push_back(Entity.Index);
-	if (AliveCount > 0)
-	{
-		--AliveCount;
-	}
-}
-
-FEntity FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row)
+void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row)
 {
 	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
 	FChunkHeader& Header = *Chunk.Header();
 	if (Header.Count == 0 || Row >= Header.Count)
 	{
-		return {};
+		return;
 	}
-	FEntity Moved{};
 
 	const std::uint32_t Last = Header.Count - 1u;
 	if (Row != Last)
@@ -478,7 +462,7 @@ FEntity FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkI
 		}
 
 		// The entity we just moved into `Row` must learn its new row, or its handle dangles.
-		Moved = Entities[Row];
+		const FEntity Moved = Entities[Row];
 		if (Moved.Index < Locations.size() && Locations[Moved.Index].bAlive
 			&& Locations[Moved.Index].Generation == Moved.Generation)
 		{
@@ -493,7 +477,6 @@ FEntity FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkI
 		std::push_heap(Available.begin(), Available.end(), std::greater<>{});
 	}
 	Header.Count = Last;
-	return Moved;
 }
 
 // ── Creation / destruction ──────────────────────────────────────────────────────────────────
@@ -618,13 +601,26 @@ bool FArchetypeStorage::DestroyEntity(FEntity Entity)
 
 	FEntityLocation& Location  = Locations[Entity.Index];
 	FArchetype&      Archetype = *Archetypes[Location.ArchetypeId];
-	const FChangeLocation Before{ Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex };
-	const FEntity Moved = RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
-	ReleaseSlot(Entity);
+	// Grow the free list before mutating the chunk. RemoveRow uses pre-reserved
+	// space for the non-full index. The old location is valid until we clear it.
+	FreeIndices.push_back(Entity.Index);
+	RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
 	if (Journal)
 	{
-		Journal->Leave(EEntityChangeType::Destroyed, Entity, nullptr, Before, {}, Moved,
-			Archetype.Chunks[Before.ChunkIndex]->Header()->Count);
+		const FChangeLocation Before{ Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex };
+		FChunk& Chunk = *Archetype.Chunks[Location.ChunkIndex];
+		const auto Last = Chunk.Header()->Count;
+		const auto Moved = Location.RowIndex < Last ? ChunkEntities(Archetype, Chunk)[Location.RowIndex] : FEntity{};
+		Journal->Leave(EEntityChangeType::Destroyed, Entity, nullptr, Before, {}, Moved, Last);
+	}
+	Location.bAlive     = false;
+	Location.ArchetypeId = KNoArchetype;
+	Location.ChunkIndex  = 0;
+	Location.RowIndex    = 0;
+	Location.Generation = 0; // Reuse always takes a fresh generation from the shared domain.
+	if (AliveCount > 0)
+	{
+		--AliveCount;
 	}
 	return true;
 }
@@ -845,16 +841,18 @@ bool FArchetypeStorage::MigrateEntity(FEntity Entity, std::uint32_t TargetArchet
 
 	// 4) Vacate the source row (swap-and-pop keeps every other entity's location intact).
 	const FChangeLocation Before{ Location.ArchetypeId, Location.ChunkIndex, SourceRow };
-	const FEntity Moved = RemoveRow(Source, Location.ChunkIndex, SourceRow);
+	RemoveRow(Source, Location.ChunkIndex, SourceRow);
 
 	Location.ArchetypeId = TargetArchetypeId;
 	Location.ChunkIndex  = TargetChunkIndex;
 	Location.RowIndex    = TargetRow;
 	if (Journal)
 	{
+		const auto Last = SourceChunk.Header()->Count;
+		const auto Moved = SourceRow < Last ? ChunkEntities(Source, SourceChunk)[SourceRow] : FEntity{};
 		Journal->Leave(NewTypeId ? EEntityChangeType::Added : EEntityChangeType::Removed,
 			Entity, NewTypeId ? NewTypeId : RemovedTypeId, Before, { TargetArchetypeId, TargetChunkIndex, TargetRow },
-			Moved, SourceChunk.Header()->Count);
+			Moved, Last);
 	}
 	return true;
 }

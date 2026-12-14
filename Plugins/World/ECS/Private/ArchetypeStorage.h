@@ -239,10 +239,9 @@ private:
 	// ── Entity bookkeeping ──────────────────────────────────────────────────────────────────
 
 	[[nodiscard]] FEntity AllocateSlot(std::uint32_t Generation);
-	void ReleaseSlot(FEntity Entity);
 
 	/// @brief Swap-and-pop `Row` out of `Chunk`, keeping the moved entity's location table in sync.
-	[[nodiscard]] FEntity RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row);
+	void RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row);
 
 	/// @brief Moves an entity from its current archetype into `TargetArchetypeId`, copying the shared
 	///        columns and writing `NewTypeId`'s payload (`NewTypeId` may be null for a pure removal).
