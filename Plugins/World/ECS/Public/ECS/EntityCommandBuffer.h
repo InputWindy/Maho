@@ -1,11 +1,11 @@
 /// @file
-/// @brief Per-worker, lock-free entity command buffer (ECB): record structural changes from inside a
-///        parallel query, then replay them deterministically at the frame boundary.
+/// @brief Single-writer command streams replayed by slot at a structural barrier.
+///        Use OrderedEntityCommands.h for results independent of task scheduling.
 ///
 /// Why it exists: `CreateEntity` / `DestroyEntity` / `Add*` / `Remove*` MOVE entities between 16 KB
 /// chunks, so they can never run inside a `ScheduleParallel` body. The DOTS answer is to record the
-/// intent into a per-worker bucket (no locks, no allocation in the hot path beyond the bucket's own
-/// byte arena) and let `IECSRegistry::Playback` apply everything afterwards, slot 0..N-1, in order.
+/// intent into an exclusive bucket and let `IECSRegistry::Playback` apply everything afterwards,
+/// slot 0..N-1, in order. All writers must finish before inspection, playback, or clearing.
 ///
 /// Layout of one bucket: a `std::vector<FEcbCommand>` of POD headers plus one linear
 /// `std::vector<std::byte>` payload arena. `CreateEntity<Ts...>` writes the descriptor table
@@ -16,10 +16,12 @@
 #include <ECS/IECS.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace Maho
@@ -50,10 +52,20 @@ struct FEcbCommand
 };
 
 /// @brief Rounds `Value` up to `Alignment` (a power of two); `Alignment <= 1` is a no-op.
-[[nodiscard]] inline std::size_t EcbAlignUp(std::size_t Value, std::size_t Alignment) noexcept
+[[nodiscard]] constexpr std::size_t EcbAlignUp(std::size_t Value, std::size_t Alignment) noexcept
 {
 	return (Alignment <= 1u) ? Value : ((Value + Alignment - 1u) / Alignment) * Alignment;
 }
+
+/// Per stream, including descriptor bytes and alignment padding. Smaller budgets
+/// let callers reject oversized recordings before they reach the playback ABI.
+struct FEcbLimits
+{
+	std::uint32_t MaxPayloadBytes = UINT32_MAX;
+	std::size_t MaxCommands = SIZE_MAX;
+};
+
+class FOrderedEntityCommands;
 
 class FEntityCommandBuffer
 {
@@ -61,24 +73,26 @@ public:
 	class FParallelWriter;
 
 	/// @brief Creates a buffer with one bucket per parallel recording slot.
-	/// @param ParallelSlots must be at least the pool's parallel slot count for true lock freedom.
-	explicit FEntityCommandBuffer(std::size_t ParallelSlots = 1)
+	/// @param ParallelSlots must cover every slot if binding a pool.
+	explicit FEntityCommandBuffer(std::size_t ParallelSlots = 1, FEcbLimits InLimits = {})
+		: Buckets(ParallelSlots == 0 ? 1u : ParallelSlots)
+		, Limits(InLimits)
 	{
-		Buckets.resize((ParallelSlots == 0) ? 1u : ParallelSlots);
 	}
 
 	/// @brief Sizes the buffer for `Pool` so every worker (and the submitting thread) owns a bucket.
-	explicit FEntityCommandBuffer(const FWorkerPool& Pool)
-		: FEntityCommandBuffer(Pool.GetParallelSlotCount())
+	explicit FEntityCommandBuffer(const FWorkerPool& Pool, FEcbLimits InLimits = {})
+		: FEntityCommandBuffer(Pool.GetParallelSlotCount(), InLimits)
 	{
+		BoundPool.store(&Pool, std::memory_order_relaxed);
 	}
 
 	FEntityCommandBuffer(const FEntityCommandBuffer&) = delete;
 	FEntityCommandBuffer& operator=(const FEntityCommandBuffer&) = delete;
 
 	/// @brief Writer bound to this thread's own bucket (`Pool.GetCurrentParallelSlot()`).
-	/// @warning The caller must have sized the buffer for that pool, otherwise two threads share a
-	///          bucket (the slot is taken modulo the bucket count to keep the index in range).
+	/// The bound pool must outlive this buffer. Concurrent external producers must
+	/// use distinct explicit slots instead of sharing the pool's external slot.
 	[[nodiscard]] FParallelWriter AsParallelWriter(const FWorkerPool& Pool) noexcept;
 
 	/// @brief Writer bound to an explicit bucket (single-threaded use passes 0).
@@ -108,12 +122,31 @@ public:
 
 	[[nodiscard]] std::size_t SlotCount() const noexcept { return Buckets.size(); }
 
+	/// The driver checks this after the producer barrier, before raw Playback.
+	[[nodiscard]] bool CanPlayback() const noexcept
+	{
+		if (Rejected.load(std::memory_order_relaxed))
+		{
+			return false;
+		}
+		for (const auto& Stream : Buckets)
+		{
+			if (Stream.Claimed.test(std::memory_order_acquire))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
 	void Clear() noexcept
 	{
+		Rejected.store(false, std::memory_order_relaxed);
 		for (FCommandStream& Stream : Buckets)
 		{
 			Stream.Commands.clear();
 			Stream.Payload.clear();
+			Stream.Sealed = false;
 		}
 	}
 
@@ -135,9 +168,13 @@ public:
 	{
 		std::vector<FEcbCommand> Commands;
 		std::vector<std::byte>   Payload;
+		std::atomic_flag Claimed{};
+		bool Sealed = false;
 	};
 
 private:
+	friend class FOrderedEntityCommands;
+
 	/// @brief Appends `Bytes` to the bucket's arena and returns the offset it landed at.
 	std::uint32_t AppendPayload(std::size_t Slot, const void* Source, std::size_t Bytes)
 	{
@@ -153,32 +190,62 @@ private:
 	}
 
 	std::vector<FCommandStream> Buckets;
+	FEcbLimits Limits;
+	std::atomic<const FWorkerPool*> BoundPool{};
+	std::atomic_bool Rejected{};
 };
 
-/// @brief Recording handle for ONE bucket: no locks, no atomics, no cross-thread sharing.
+/// @brief Scoped, thread-bound lease on one bucket. Claims are per writer,
+/// not per command. Rejection remains visible to the driver until Clear().
 class FEntityCommandBuffer::FParallelWriter
 {
 public:
 	FParallelWriter(FEntityCommandBuffer& InBuffer, std::size_t InSlot) noexcept
-		: Buffer(&InBuffer)
-		, Slot(InSlot)
+		: FParallelWriter(InBuffer, InSlot, false)
 	{
 	}
 
-	/// @brief Records "destroy this entity" (a later command on a dead entity is silently ignored).
-	void DestroyEntity(FEntity Entity)
+	FParallelWriter(const FParallelWriter&) = delete;
+	FParallelWriter& operator=(const FParallelWriter&) = delete;
+
+	~FParallelWriter()
 	{
+		if (Buffer)
+		{
+			auto& Stream = Buffer->Buckets[Slot];
+			Stream.Sealed = bSeal;
+			Stream.Claimed.clear(std::memory_order_release);
+		}
+	}
+
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		return Buffer && Owner == std::this_thread::get_id();
+	}
+
+	/// @brief Records "destroy this entity" (a later command on a dead entity is silently ignored).
+	bool DestroyEntity(FEntity Entity)
+	{
+		if (!CanAppend(0))
+		{
+			return false;
+		}
 		FEcbCommand Command{};
 		Command.Type   = EEcbCommandType::DestroyEntity;
 		Command.Entity = Entity;
 		Buffer->Buckets[Slot].Commands.push_back(Command);
+		return true;
 	}
 
 	/// @brief Records "add (or overwrite) component T with this value".
 	template <CComponent T>
-	void AddComponent(FEntity Entity, const T& Value)
+	bool AddComponent(FEntity Entity, const T& Value)
 	{
 		static_assert(!std::is_empty_v<T>, "Use AddTag<T>() for zero-byte tag components");
+		if (!CanAppend(sizeof(FComponentTypeDesc) + sizeof(T)))
+		{
+			return false;
+		}
 		FEcbCommand Command{};
 		Command.Type          = EEcbCommandType::AddComponent;
 		Command.Entity        = Entity;
@@ -189,13 +256,18 @@ public:
 		(void)Buffer->AppendPayload(Slot, &Value, sizeof(T));
 		Command.PayloadOffset = Offset;
 		Buffer->Buckets[Slot].Commands.push_back(Command);
+		return true;
 	}
 
 	/// @brief Records "add zero-byte tag component T".
 	template <CComponent T>
-	void AddTag(FEntity Entity)
+	bool AddTag(FEntity Entity)
 	{
 		static_assert(std::is_empty_v<T>, "AddTag<T> requires an empty (tag) component struct");
+		if (!CanAppend(sizeof(FComponentTypeDesc)))
+		{
+			return false;
+		}
 		FEcbCommand Command{};
 		Command.Type           = EEcbCommandType::AddComponent;
 		Command.Entity         = Entity;
@@ -204,12 +276,17 @@ public:
 		const std::array<FComponentTypeDesc, 1> Descs{ MakeComponentDesc<T>() };
 		Command.PayloadOffset = Buffer->AppendPayload(Slot, Descs.data(), sizeof(FComponentTypeDesc));
 		Buffer->Buckets[Slot].Commands.push_back(Command);
+		return true;
 	}
 
 	/// @brief Records "remove component T".
 	template <CComponent T>
-	void RemoveComponent(FEntity Entity)
+	bool RemoveComponent(FEntity Entity)
 	{
+		if (!CanAppend(sizeof(FComponentTypeDesc)))
+		{
+			return false;
+		}
 		FEcbCommand Command{};
 		Command.Type           = EEcbCommandType::RemoveComponent;
 		Command.Entity         = Entity;
@@ -218,13 +295,24 @@ public:
 		const std::array<FComponentTypeDesc, 1> Descs{ MakeComponentDesc<T>() };
 		Command.PayloadOffset = Buffer->AppendPayload(Slot, Descs.data(), sizeof(FComponentTypeDesc));
 		Buffer->Buckets[Slot].Commands.push_back(Command);
+		return true;
 	}
 
 	/// @brief Records "create an entity holding exactly these components" (tags are allowed inline).
 	template <CComponent... Ts>
-	void CreateEntity(const Ts&... Values)
+	bool CreateEntity(const Ts&... Values)
 	{
 		constexpr std::size_t Count = sizeof...(Ts);
+		constexpr auto Required = []()
+		{
+			std::size_t Bytes = Count * sizeof(FComponentTypeDesc);
+			((Bytes = std::is_empty_v<Ts> ? Bytes : EcbAlignUp(Bytes, alignof(Ts)) + sizeof(Ts)), ...);
+			return Bytes;
+		}();
+		if (!CanAppend(Required))
+		{
+			return false;
+		}
 		const std::array<FComponentTypeDesc, Count> Descs{ MakeComponentDesc<Ts>()... };
 		const std::array<const void*, Count>        Data{ PayloadOf(Values)... };
 
@@ -261,9 +349,48 @@ public:
 		Command.PayloadOffset = Offset;
 		Command.PayloadSize   = static_cast<std::uint32_t>(Cursor);
 		Buffer->Buckets[Slot].Commands.push_back(Command);
+		return true;
 	}
 
 private:
+	friend class FOrderedEntityCommands;
+
+	FParallelWriter(FEntityCommandBuffer& InBuffer, std::size_t InSlot, bool bInSeal) noexcept
+		: Slot(InSlot)
+		, bSeal(bInSeal)
+	{
+		if (Slot < InBuffer.Buckets.size())
+		{
+			auto& Stream = InBuffer.Buckets[Slot];
+			if (!Stream.Claimed.test_and_set(std::memory_order_acquire))
+			{
+				if (!Stream.Sealed)
+				{
+					Buffer = &InBuffer;
+					return;
+				}
+				Stream.Claimed.clear(std::memory_order_release);
+			}
+		}
+		InBuffer.Rejected.store(true, std::memory_order_relaxed);
+	}
+
+	bool CanAppend(std::size_t Bytes) const noexcept
+	{
+		if (!Buffer)
+		{
+			return false;
+		}
+		const auto& Stream = Buffer->Buckets[Slot];
+		if (!IsValid() || Stream.Commands.size() >= Buffer->Limits.MaxCommands
+			|| Bytes > Buffer->Limits.MaxPayloadBytes - Stream.Payload.size())
+		{
+			Buffer->Rejected.store(true, std::memory_order_relaxed);
+			return false;
+		}
+		return true;
+	}
+
 	template <CComponent T>
 	[[nodiscard]] static const void* PayloadOf(const T& Value) noexcept
 	{
@@ -272,18 +399,32 @@ private:
 
 	FEntityCommandBuffer* Buffer = nullptr;
 	std::size_t           Slot   = 0;
+	std::thread::id       Owner  = std::this_thread::get_id();
+	bool                  bSeal  = false;
 };
 
 inline FEntityCommandBuffer::FParallelWriter FEntityCommandBuffer::AsParallelWriter(
 	const FWorkerPool& Pool) noexcept
 {
-	return AsParallelWriter(Pool.GetCurrentParallelSlot());
+	if (Pool.GetParallelSlotCount() <= Buckets.size())
+	{
+		const auto* Expected = BoundPool.load(std::memory_order_relaxed);
+		if (Expected == nullptr)
+		{
+			BoundPool.compare_exchange_strong(Expected, &Pool, std::memory_order_relaxed);
+		}
+		if (!Expected || Expected == &Pool)
+		{
+			return AsParallelWriter(Pool.GetCurrentParallelSlot());
+		}
+	}
+	return AsParallelWriter(Buckets.size());
 }
 
 inline FEntityCommandBuffer::FParallelWriter FEntityCommandBuffer::AsParallelWriter(
 	std::size_t SlotIndex) noexcept
 {
-	return FParallelWriter(*this, SlotIndex % Buckets.size());
+	return FParallelWriter(*this, SlotIndex);
 }
 
 } // namespace Maho

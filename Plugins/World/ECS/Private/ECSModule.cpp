@@ -157,6 +157,12 @@ public:
 
 	void Playback(Maho::FEntityCommandBuffer& Buffer) override
 	{
+		// Leave an unfinished recording for a later barrier. A rejected pass
+		// must be discarded explicitly, never replay its accepted prefix.
+		if (!Buffer.CanPlayback())
+		{
+			return;
+		}
 		const std::size_t SlotCount = Buffer.SlotCount();
 		for (std::size_t Slot = 0; Slot < SlotCount; ++Slot)
 		{

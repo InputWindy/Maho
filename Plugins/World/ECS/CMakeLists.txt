@@ -15,6 +15,7 @@ maho_add_plugin(
 		Public/ECS/IECS.h
 		Public/ECS/EntityQuery.h
 		Public/ECS/EntityCommandBuffer.h
+		Public/ECS/OrderedEntityCommands.h
 		Private/ArchetypeStorage.h
 	SOURCES
 		Private/ArchetypeStorage.cpp

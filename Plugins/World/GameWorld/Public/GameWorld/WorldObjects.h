@@ -198,8 +198,7 @@ public:
 	{
 		const auto* C = Find(Child);
 		const auto* P = Find(Parent);
-		if (!C || !P || !World.IsAlive(Parent) || !World.IsAlive(Child)
-			|| !World.HasComponent<FTransformComponent>(Parent) || !World.HasComponent<FTransformComponent>(Child))
+		if (!C || !P)
 		{
 			return false;
 		}
@@ -210,12 +209,30 @@ public:
 				return false;
 			}
 		}
+		auto& Registry = *World.GetRegistry();
+		if (!StageAttachment(Registry, *C, *P, Local))
+		{
+			return false;
+		}
 		auto& Node = Objects.at(C->Id);
-		Detach(Node);
-		Node.Parent = P->Id;
+		auto& Children = Objects.at(P->Id).Children;
+		if (Node.Parent == P->Id)
+		{
+			// Reattach at the end as before. Erasing first leaves enough capacity.
+			std::erase(Children, Node.Id);
+			Children.push_back(Node.Id);
+		}
+		else
+		{
+			// Grow the destination before unlinking. No structural changes or
+			// observers can intervene during this exclusive commit.
+			Children.push_back(Node.Id);
+			Detach(Node);
+			Node.Parent = P->Id;
+		}
 		Node.Local = Local;
-		Objects.at(P->Id).Children.push_back(C->Id);
-		return Propagate(World, Parent);
+		CommitDescendants(Registry);
+		return true;
 	}
 
 	/// Iterative parent-first traversal. Work scales with the affected subtree.
@@ -239,14 +256,46 @@ public:
 
 	bool SetVector(IGameWorld& World, FEntity Entity, FVec3 FTransformComponent::*Field, FVec3 Value)
 	{
-		if (auto* Object = Find(Entity); Object && Object->Parent.IsValid())
+		const auto* Object = Find(Entity);
+		if (!Object)
 		{
-			// For attached children this is the local transform.
-			Objects.at(Object->Id).Local.*Field = Value;
-			return Propagate(World, Objects.at(Object->Parent).Parts.front());
+			return Edit<FTransformComponent>(World, Entity, [&](auto& T) { T.*Field = Value; });
 		}
-		return Edit<FTransformComponent>(World, Entity, [&](auto& T) { T.*Field = Value; })
-			&& Propagate(World, Entity);
+		auto& Registry = *World.GetRegistry();
+		if (Object->Parent.IsValid())
+		{
+			auto Local = Object->Local;
+			Local.*Field = Value;
+			const auto* Parent = Find(Object->Parent);
+			if (!Parent || !StageAttachment(Registry, *Object, *Parent, Local))
+			{
+				return false;
+			}
+			Objects.at(Object->Id).Local = Local;
+		}
+		else
+		{
+			if (!HasAll<FTransformComponent>(Registry, Object->Parts))
+			{
+				return false;
+			}
+			Pending.clear();
+			if (!Object->Children.empty())
+			{
+				auto Candidate = *std::as_const(Registry).GetComponent<FTransformComponent>(Object->Parts.front());
+				Candidate.*Field = Value;
+				if (!StageChildren(Registry, *Object, Candidate) || !StageDescendants(Registry))
+				{
+					return false;
+				}
+			}
+			for (const auto Part : Object->Parts)
+			{
+				Registry.GetComponent<FTransformComponent>(Part)->*Field = Value;
+			}
+		}
+		CommitDescendants(Registry);
+		return true;
 	}
 
 	bool Destroy(IGameWorld& World, FEntity Entity)
@@ -303,6 +352,20 @@ private:
 		const FLogicalObject* Object;
 		FTransformComponent Transform;
 	};
+
+	bool StageAttachment(const IECSRegistry& Registry, const FLogicalObject& Child,
+		const FLogicalObject& Parent, const FTransformComponent& Local)
+	{
+		Pending.clear();
+		if (!HasAll<FTransformComponent>(Registry, Parent.Parts)
+			|| !HasAll<FTransformComponent>(Registry, Child.Parts))
+		{
+			return false;
+		}
+		const auto* Transform = Registry.GetComponent<FTransformComponent>(Parent.Parts.front());
+		Pending.push_back({ &Child, ComposeWorldTransform(*Transform, Local) });
+		return StageDescendants(Registry);
+	}
 
 	bool StageChildren(const IECSRegistry& Registry, const FLogicalObject& Parent,
 		const FTransformComponent& Transform)
