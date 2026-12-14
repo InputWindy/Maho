@@ -1,19 +1,20 @@
 /// @file
-/// @brief The ONE public contract of `ProjectImporter.dll`: "turn a converted UE project directory into
-///        a loaded, lit, collidable, streamed Maho world -- in a single call".
+/// @brief The ONE public contract of `ProjectImporter.dll`: "turn a native scene package directory into a
+///        loaded, lit, streamed Maho world -- in a single call".
 ///
 /// The whole point of this plugin is that a host does not have to know HOW a converted world is
 /// assembled. It says WHERE the bundle is (a directory holding `world_scene_manifest.json` and the
-/// `.glb` / `.png` files the manifest names) and WHAT it wants baked (play-mode collision, the editor
-/// white-box DataLayer shown or hidden, the WorldPartition streaming mounted, a texture ceiling), and it
-/// gets back:
+/// `.glb` / `.png` / `.mcmat` files the manifest names) and WHAT it wants mounted (the WorldPartition
+/// streaming package, a texture ceiling, whether an explicit empty world is acceptable), and it gets back:
 ///   1. a READ-ONLY description of the world (`Manifest`) -- the host's own gameplay layer places
 ///      player starts, beacons and benchmark poses from it;
 ///   2. the numbers it prints (`Stats`) and the falsifiable gate rows (`Checks`) the acceptance run
 ///      replays into its own tracker;
 ///   3. the engine-side handle maps (`FindTexture` / `FindSubMesh` / `FindSurface`), so a host that wants
 ///      to reuse the uploaded GPU textures or a resolved PBR surface can ask for them by IDENTITY
-///      instead of importing anything twice.
+///      instead of importing anything twice;
+///   4. the structured per-reference diagnostics (`Manifest.AssetDiagnostics`), so a REFUSED bundle says
+///      exactly which reference was bad, in which stage, at which array index.
 ///
 /// Why the interface is this small: every step of the import is a deterministic function of the bundle.
 /// There is deliberately NO "load the meshes, then let me spawn" half-API, because a host that could
@@ -49,17 +50,6 @@ struct FProjectImportConfig
 	/// @brief The converted-project directory (holds `world_scene_manifest.json`; searched recursively).
 	std::filesystem::path ProjectDir;
 
-	/// @brief Bake the collision / mount the walkable world (`--play-world`).
-	bool bPlayMode = false;
-
-	/// @brief Render the leftover EDITOR white-box instances and their white-box material slots.
-	///
-	/// Default `false` is the shipping behaviour: the white-box DataLayer overlaps the real art at the
-	/// same coordinates, so showing it produces grey boxes biting through the buildings.
-
-	/// @brief Bake triangle-mesh collision (`true` in play mode; an inspection load leaves it off).
-	bool bBuildPhysics = false;
-
 	/// @brief Mount the `.mworld` package on the WorldPartition streaming layer.
 	bool bMountStreaming = true;
 
@@ -72,6 +62,17 @@ struct FProjectImportConfig
 	/// The reduction itself is an AREA BOX FILTER, so a downsampled checker plate reads as the same
 	/// material at a lower resolution instead of aliasing into moire.
 	std::uint32_t MaxTextureEdge = ProjectImport::KDefaultTextureEdgeBudget;
+
+	/// @brief Whether a bundle that declares an EXPLICIT empty world may import successfully.
+	///
+	/// An empty world is a legal package: a level whose props are all streamed in later, or a benchmark
+	/// bundle that only ships an environment. It is also the exact shape a BROKEN manifest used to take,
+	/// so the two are separated by the bundle's own statement and never by counting instances
+	/// (`FProjectManifest::bEmptyWorld` is only set from "both arrays are present and empty" or "a named
+	/// world with no content at all"). With this `false` (the default) such a bundle is REFUSED with an
+	/// `EmptyWorldNotAllowed` diagnostic, because a host that expected a level must not silently get an
+	/// empty one; a host that accepts one sets it to `true` and gets a successful, honest empty import.
+	bool bAllowEmptyWorld = false;
 };
 
 /// @brief What the import produced: the host reads this and never has to assemble anything itself.
@@ -111,8 +112,8 @@ struct FProjectImportResult
 	///
 	/// Only instances whose manifest entry carries an `instanceId` appear here: a legacy bundle declares no
 	/// identity, and the importer does not invent one. Every listed identity is registered in
-	/// `IGameWorld`'s GUID table at revision 1, so a project document can address an imported object by
-	/// identity immediately after the load -- and can recompute the same GUIDs itself
+	/// `IGameWorld`'s GUID table before the load returns, so a project document can address an imported
+	/// object by identity immediately after the load -- and can recompute the same GUIDs itself
 	/// (`ProjectImport::DeriveInstanceSlotGuid`), which is why this list is a receipt rather than a second
 	/// source of truth.
 	std::vector<FProjectInstanceIdentity> InstanceIdentities;
@@ -170,28 +171,40 @@ struct FProjectImportResult
 
 /// @brief The importer service: one import, one release, one per-frame light re-rank.
 ///
-/// Lifetime / ownership rule: this plugin owns NO service's lifetime. Every renderer / ECS / physics /
-/// partition pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a CLI process
-/// with no `RenderKit.dll` still runs the whole import path minus the GPU handles), and `ReleaseWorld`
-/// only frees what `ImportWorld` itself created.
+/// Lifetime / ownership rule: this plugin owns NO service's lifetime. Every renderer / ECS / partition
+/// pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a CLI process with no
+/// `RenderKit.dll` still runs the whole import path minus the GPU handles), and `ReleaseWorld` only frees
+/// what `ImportWorld` itself created.
 class IProjectImporter
 {
 public:
 	virtual ~IProjectImporter() = default;
 
-	/// @brief One-shot import: manifest -> textures -> meshes -> materials -> entities -> environment ->
-	///        collision -> streaming mount.
+	/// @brief One-shot import: manifest -> strict reference validation -> textures -> meshes -> materials
+	///        -> entities -> environment -> streaming mount.
 	///
-	/// @param Config    Where the bundle is and what to bake (the host's command line).
+	/// EVERY referenced asset is validated BEFORE anything is uploaded or spawned, and a required failure
+	/// anywhere (a missing / empty id, a dangling reference, a wrong JSON array type, a duplicate id, an
+	/// unsupported skeletal instance, an unreadable / truncated / corrupt `.glb` or `.png`, a corrupt or
+	/// wrong-revision `.mcmat`) REFUSES the import: `ReleaseWorld()` then destroys every texture, mesh and
+	/// entity it had created, so the engine is back at its pre-import baseline instead of half loaded.
+	///
+	/// @param Config    Where the bundle is and what to mount (the host's command line).
 	/// @param OutResult The import's result; it must outlive `ReleaseWorld` (see `FProjectImportResult`).
 	/// @param OutError  A human-readable reason on failure (`nullptr` is allowed).
-	/// @return `true` only when the world is COMPLETE. Every failure path fills `OutResult.Checks` with
-	///         the rows it managed to evaluate and leaves the engine in an "empty world" state -- it never
-	///         half-loads (a half-loaded world renders holes, which is worse than an honest failure).
+	/// @return `true` only when the world is COMPLETE. Every failure path fills
+	///         `OutResult.Manifest.AssetDiagnostics` with the structured cause and leaves the engine in an
+	///         "empty world" state -- it never half-loads (a half-loaded world renders holes, which is worse
+	///         than an honest failure).
 	virtual bool ImportWorld(const FProjectImportConfig& Config,
 	                         FProjectImportResult& OutResult, std::string* OutError) = 0;
 
-	/// @brief Releases every GPU / ECS / physics resource this import created. IDEMPOTENT.
+	/// @brief Releases every GPU / ECS / material resource this import created. IDEMPOTENT.
+	///
+	/// "Back to baseline" is the contract, not "mostly free": every texture uploaded through the render
+	/// kit, every static mesh uploaded into the render mesh pool, every material instance / master
+	/// registered with the material service and every ECS entity this import created is handed back, so a
+	/// failed import can be followed by another import in the same process without leaking a single handle.
 	virtual void ReleaseWorld() = 0;
 
 	/// @brief Re-ranks the local-light table around `Focus` and publishes the environment.
@@ -230,7 +243,13 @@ public:
 	/// @param ProjectDir The bundle directory (the manifest is searched recursively, like the import).
 	/// @param OutManifest Replaced with the parsed manifest (`FProjectManifest{}` on failure).
 	/// @param OutError A human-readable reason on failure (`nullptr` is allowed).
-	/// @return `true` when a `world_scene_manifest.json` was found, read and parsed.
+	/// @return `true` when a `world_scene_manifest.json` was found, read, parsed AND is structurally valid.
+	///
+	/// This door runs the SAME parser (and therefore the same structural validation) `ImportWorld` runs, so
+	/// a document whose required keys are missing / empty / of the wrong JSON type, whose ids collide, or
+	/// that names an unsupported capability answers `false` here too -- with the exact cause in
+	/// `OutManifest.AssetDiagnostics`. It deliberately does NOT touch a binary payload: no `.glb` / `.png` /
+	/// `.mcmat` is opened, so a tool with no device can grade the document alone.
 	virtual bool LoadWorldManifest(const std::filesystem::path& ProjectDir, FProjectManifest& OutManifest,
 		std::string* OutError) = 0;
 };

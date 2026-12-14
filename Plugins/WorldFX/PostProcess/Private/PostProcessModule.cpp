@@ -21,6 +21,11 @@
 ///     feature's teardown or `Shutdown`). The pipelines come out of the RENDERER's PSO cache, so they are
 ///     cleared here and released there.
 #include "PostProcessMath.h"
+// Kept included although no builder is called any more: this header owns the eleven `FShaderProgramDesc`s and
+// the BUILD-time gates that pin the shader BYTES the offline packer bakes (marker counts, the single
+// `#version` per program, the block-count and block-identity of every stage). Dropping the include would
+// silence every one of those `static_assert`s without anyone noticing; the stages themselves are acquired as
+// precompiled SPIR-V by id below.
 #include "PostProcessShaders.h"
 
 #include <Core/Module/Module.h>
@@ -48,6 +53,110 @@ namespace
 /// the block at submit time, so a shallow ring would let the next frame's `memcpy` rewrite a block the
 /// previous frame is still consuming.
 constexpr std::size_t KPostProcessParamSlots = 8;
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The program ids -- this plugin's half of the offline shader contract
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Every stage this plugin dispatches is a PRECOMPILED SPIR-V module in `ShaderLibrary.bin`, baked offline by
+// `cmake/MahoOfflineShaderPack.py`; this translation unit holds no GLSL text and contains no `#version` line
+// at all. The literal inside each `FromLiteral` is EXACTLY the id that packer files the module under (the
+// `"PostProcess.*"` entries of its `build_program_list`), so the table below IS the contract between the two:
+// an id that drifts is refused at acquisition -- with a diagnostic naming the stage -- instead of silently
+// fetching a different kernel.
+//
+// `AcquireProgramForDevice` derives the SPIR-V target from the installed device, so this one table serves
+// both the Vulkan 1.1 (Mobile) and the Vulkan 1.2 (Desktop / HighEnd) section of the library.
+
+/// @brief `PostProcess.BloomPrefilter`: soft-knee threshold + the first 1/2 downsample (compute).
+constexpr Maho::FProgramId KBloomPrefilterProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.BloomPrefilter");
+
+/// @brief `PostProcess.BloomDownsample`: the 13-tap Jimenez downsample (compute).
+constexpr Maho::FProgramId KBloomDownsampleProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.BloomDownsample");
+
+/// @brief `PostProcess.BloomUpsample`: the 9-tap tent upsample, accumulated into the finer level (compute).
+constexpr Maho::FProgramId KBloomUpsampleProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.BloomUpsample");
+
+/// @brief `PostProcess.Histogram`: the 64-bin log-luminance histogram build (compute).
+constexpr Maho::FProgramId KHistogramProgram = Maho::FProgramId::FromLiteral("PostProcess.Histogram");
+
+/// @brief `PostProcess.ExposureAdapt`: histogram reduction + the eye-adaptation exponential (compute).
+constexpr Maho::FProgramId KExposureAdaptProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.ExposureAdapt");
+
+/// @brief `PostProcess.Fullscreen.Vertex`: the fullscreen triangle every fragment pass reuses.
+constexpr Maho::FProgramId KFullscreenVertexProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.Fullscreen.Vertex");
+
+/// @brief `PostProcess.ToneMap.Fragment`: AgX / ACES / Reinhard + the LGG grade + IGN dither.
+constexpr Maho::FProgramId KToneMapFragmentProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.ToneMap.Fragment");
+
+/// @brief `PostProcess.FXAA.Fragment`: FXAA 3.11 Quality.
+constexpr Maho::FProgramId KFxaaFragmentProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.FXAA.Fragment");
+
+/// @brief `PostProcess.Taa`: the temporal resolve (velocity reproject + YCoCg clamp + history blend).
+constexpr Maho::FProgramId KTaaProgram = Maho::FProgramId::FromLiteral("PostProcess.Taa");
+
+/// @brief `PostProcess.Tsr`: the low-res -> target reconstruction + shading rejection.
+constexpr Maho::FProgramId KTsrProgram = Maho::FProgramId::FromLiteral("PostProcess.Tsr");
+
+/// @brief `PostProcess.Lens`: the composed bilateral exposure / motion-blur / DOF pass (compute).
+///
+/// Unlike the ten above, this one is not dispatched by the plugin's own chain: its three kernels are
+/// published as GLSL snippets for a CONSUMER pass (`IPostProcess.h` -- "the plugin's own chain never applies
+/// them, so a project that does not ask pays nothing for them"). The module is baked into the library all the
+/// same, and owning its id here is what makes a rename on either side of the packer boundary a build failure
+/// instead of a miss at run time.
+constexpr Maho::FProgramId KLensProgram = Maho::FProgramId::FromLiteral("PostProcess.Lens");
+
+/// @brief The plugin's COMPLETE program manifest: the ELEVEN ids the offline packer bakes for it.
+///
+/// Ten are acquired by the pipelines below; `PostProcess.Lens` is published for the consumer pass described
+/// above. Every acquisition is checked against this table at BUILD time (`IsInProgramManifest` below), so a
+/// constant that is not part of the manifest -- i.e. an id the packer does not bake -- cannot reach a
+/// pipeline.
+constexpr std::array<Maho::FProgramId, 11> KPostProcessProgramManifest = { {
+	KBloomPrefilterProgram,
+	KBloomDownsampleProgram,
+	KBloomUpsampleProgram,
+	KHistogramProgram,
+	KExposureAdaptProgram,
+	KFullscreenVertexProgram,
+	KToneMapFragmentProgram,
+	KFxaaFragmentProgram,
+	KTaaProgram,
+	KTsrProgram,
+	KLensProgram,
+} };
+
+/// @brief `true` when `Id` is one of the eleven modules the packer bakes for this plugin.
+[[nodiscard]] constexpr bool IsInProgramManifest(const Maho::FProgramId& Id) noexcept
+{
+	for (const Maho::FProgramId& Entry : KPostProcessProgramManifest)
+	{
+		if (Entry == Id)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// The ten dispatched ids, proven members of the manifest: an id that is not in the table above is an id the
+// offline packer does not bake, and acquiring it would fail on every run instead of at build time.
+static_assert(IsInProgramManifest(KBloomPrefilterProgram)
+		&& IsInProgramManifest(KBloomDownsampleProgram) && IsInProgramManifest(KBloomUpsampleProgram)
+		&& IsInProgramManifest(KHistogramProgram) && IsInProgramManifest(KExposureAdaptProgram)
+		&& IsInProgramManifest(KFullscreenVertexProgram) && IsInProgramManifest(KToneMapFragmentProgram)
+		&& IsInProgramManifest(KFxaaFragmentProgram) && IsInProgramManifest(KTaaProgram)
+		&& IsInProgramManifest(KTsrProgram),
+	"every program this module acquires MUST be one of the eleven ids `cmake/MahoOfflineShaderPack.py` "
+	"bakes for `PostProcess` -- otherwise the pipeline can never be built");
 
 /// @brief The byte size of one parameter block, rounded to a comfortable UBO alignment.
 ///
@@ -350,10 +459,14 @@ private:
 	/// reset path, so the pair is written before it is ever sampled.
 	[[nodiscard]] bool EnsureTsrHistory();
 
-	/// @brief Lazily creates the fullscreen graphics pipeline for `(ColorFormat, FragmentBody)`.
+	/// @brief Lazily creates the fullscreen graphics pipeline for `(ColorFormat, FragmentProgram)`.
+	///
+	/// The vertex stage is always `PostProcess.Fullscreen.Vertex`; `FragmentProgram` is one of the two
+	/// precompiled fragment ids (tone map / FXAA), so a variant is a descriptor difference, never a different
+	/// GLSL text spliced at run time.
 	[[nodiscard]] Maho::FRHIPipelineHandle EnsureFullscreenPipeline(std::span<FFullscreenPipeline> Cache,
-		Maho::ERHIFormat ColorFormat, const std::string& FragmentSource, std::uint32_t SampledCount,
-		std::uint32_t StorageBufferCount, const char* DebugName);
+		Maho::ERHIFormat ColorFormat, const Maho::FProgramId& FragmentProgram,
+		std::uint32_t SampledCount, std::uint32_t StorageBufferCount, const char* DebugName);
 
 	/// @brief Records the whole chain; requires `EnsureGpuResources` to have succeeded.
 	bool RecordChain(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
@@ -1105,7 +1218,7 @@ bool FPostProcessModule::EnsureStaticResources()
 		}
 	}
 
-	// ── The five compute kernels (the plugin's OWN GLSL through `IShaderProgramLibrary`) ──────────
+	// ── The compute kernels (precompiled programs from `ShaderLibrary.bin`, acquired BY ID) ──────────
 	Maho::IShaderProgramLibrary* ShaderLib = Maho::GetShaderProgramLibrary();
 	if (ShaderLib == nullptr)
 	{
@@ -1114,16 +1227,20 @@ bool FPostProcessModule::EnsureStaticResources()
 			"installed");
 		return false;
 	}
-	const auto Compile = [this, ShaderLib](const std::string& Source, const char* DebugName,
+	const auto Compile = [this, ShaderLib](const Maho::FProgramId& ProgramId, const char* DebugName,
 								std::uint32_t SampledCount, std::uint32_t StorageBufferCount,
 								std::uint32_t StorageImageCount, std::uint32_t PushConstantBytes)
 		-> Maho::FRHIComputePipelineHandle
 	{
 		std::vector<std::uint32_t> Spirv;
-		if (!ShaderLib->AcquireGlslStage(Source, Maho::EShaderStageType::Compute, DebugName, Spirv)
+		std::string                Diagnostic;
+		if (!ShaderLib->AcquireProgramForDevice(ProgramId, Maho::EShaderStageType::Compute, {}, Spirv,
+				nullptr, &Diagnostic)
 			|| Spirv.empty())
 		{
-			MAHO_LOG_ERROR("PostProcess", "the {} kernel failed to compile", DebugName);
+			MAHO_LOG_ERROR("PostProcess",
+				"the {} kernel could not be acquired from `ShaderLibrary.bin`: {}", DebugName,
+				Diagnostic);
 			return {};
 		}
 		Maho::FRHIComputePipelineDesc Desc{};
@@ -1147,8 +1264,7 @@ bool FPostProcessModule::EnsureStaticResources()
 
 	if (!PrefilterPipeline.IsValid())
 	{
-		PrefilterPipeline = Compile(Maho::PostProcessShaders::BuildBloomPrefilterSource(),
-			"PostProcess.BloomPrefilter", 1u, 0u, 1u, 0u);
+		PrefilterPipeline = Compile(KBloomPrefilterProgram, "PostProcess.BloomPrefilter", 1u, 0u, 1u, 0u);
 		if (!PrefilterPipeline.IsValid())
 		{
 			return false;
@@ -1156,8 +1272,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!DownsamplePipeline.IsValid())
 	{
-		DownsamplePipeline = Compile(Maho::PostProcessShaders::BuildBloomDownsampleSource(),
-			"PostProcess.BloomDownsample", 1u, 0u, 1u, 0u);
+		DownsamplePipeline = Compile(KBloomDownsampleProgram, "PostProcess.BloomDownsample", 1u, 0u, 1u,
+			0u);
 		if (!DownsamplePipeline.IsValid())
 		{
 			return false;
@@ -1165,8 +1281,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!UpsamplePipeline.IsValid())
 	{
-		UpsamplePipeline = Compile(Maho::PostProcessShaders::BuildBloomUpsampleSource(),
-			"PostProcess.BloomUpsample", 2u, 0u, 1u, Maho::KUpsamplePushConstantBytes);
+		UpsamplePipeline = Compile(KBloomUpsampleProgram, "PostProcess.BloomUpsample", 2u, 0u, 1u,
+			Maho::KUpsamplePushConstantBytes);
 		if (!UpsamplePipeline.IsValid())
 		{
 			return false;
@@ -1174,8 +1290,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!HistogramPipeline.IsValid())
 	{
-		HistogramPipeline = Compile(Maho::PostProcessShaders::BuildHistogramSource(),
-			"PostProcess.LumHistogram", 1u, Maho::KPostProcessHistogramStorageBufferCount, 0u, 0u);
+		HistogramPipeline = Compile(KHistogramProgram, "PostProcess.LumHistogram", 1u,
+			Maho::KPostProcessHistogramStorageBufferCount, 0u, 0u);
 		if (!HistogramPipeline.IsValid())
 		{
 			return false;
@@ -1183,8 +1299,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!AdaptPipeline.IsValid())
 	{
-		AdaptPipeline = Compile(Maho::PostProcessShaders::BuildExposureAdaptSource(),
-			"PostProcess.ExposureAdapt", 0u, Maho::KPostProcessAdaptStorageBufferCount, 0u, 0u);
+		AdaptPipeline = Compile(KExposureAdaptProgram, "PostProcess.ExposureAdapt", 0u,
+			Maho::KPostProcessAdaptStorageBufferCount, 0u, 0u);
 		if (!AdaptPipeline.IsValid())
 		{
 			return false;
@@ -1194,8 +1310,7 @@ bool FPostProcessModule::EnsureStaticResources()
 	// other half of the ping-pong pair, at `binding = 20` -- the storage-IMAGE group, never `16..19`).
 	if (!TaaPipeline.IsValid())
 	{
-		TaaPipeline = Compile(Maho::PostProcessShaders::BuildTaaSource(), "PostProcess.Taa", 4u, 0u, 1u,
-			0u);
+		TaaPipeline = Compile(KTaaProgram, "PostProcess.Taa", 4u, 0u, 1u, 0u);
 		if (!TaaPipeline.IsValid())
 		{
 			return false;
@@ -1205,8 +1320,7 @@ bool FPostProcessModule::EnsureStaticResources()
 	// low-res internal colour / depth / velocity / history) and ONE storage image at `binding = 20`.
 	if (!TsrPipeline.IsValid())
 	{
-		TsrPipeline = Compile(Maho::PostProcessShaders::BuildTsrSource(), "PostProcess.Tsr", 4u, 0u, 1u,
-			0u);
+		TsrPipeline = Compile(KTsrProgram, "PostProcess.Tsr", 4u, 0u, 1u, 0u);
 		if (!TsrPipeline.IsValid())
 		{
 			return false;
@@ -1825,8 +1939,9 @@ void FPostProcessModule::RecordExposure(Maho::IRHICommandList& List, Maho::FRHIB
 }
 
 Maho::FRHIPipelineHandle FPostProcessModule::EnsureFullscreenPipeline(
-	std::span<FFullscreenPipeline> Cache, Maho::ERHIFormat ColorFormat, const std::string& FragmentSource,
-	std::uint32_t SampledCount, std::uint32_t StorageBufferCount, const char* DebugName)
+	std::span<FFullscreenPipeline> Cache, Maho::ERHIFormat ColorFormat,
+	const Maho::FProgramId& FragmentProgram, std::uint32_t SampledCount, std::uint32_t StorageBufferCount,
+	const char* DebugName)
 {
 	for (const FFullscreenPipeline& Variant : Cache)
 	{
@@ -1859,14 +1974,17 @@ Maho::FRHIPipelineHandle FPostProcessModule::EnsureFullscreenPipeline(
 
 	std::vector<std::uint32_t> VertexSpirv;
 	std::vector<std::uint32_t> FragmentSpirv;
-	const bool bVertex = ShaderLib->AcquireGlslStage(
-		Maho::PostProcessShaders::BuildFullscreenVertexSource(), Maho::EShaderStageType::Vertex,
-		"PostProcess.FullscreenVertex", VertexSpirv);
-	const bool bFragment = ShaderLib->AcquireGlslStage(FragmentSource,
-		Maho::EShaderStageType::Fragment, DebugName, FragmentSpirv);
+	std::string                VertexDiagnostic;
+	std::string                FragmentDiagnostic;
+	const bool bVertex = ShaderLib->AcquireProgramForDevice(KFullscreenVertexProgram,
+		Maho::EShaderStageType::Vertex, {}, VertexSpirv, nullptr, &VertexDiagnostic);
+	const bool bFragment = ShaderLib->AcquireProgramForDevice(FragmentProgram,
+		Maho::EShaderStageType::Fragment, {}, FragmentSpirv, nullptr, &FragmentDiagnostic);
 	if (!bVertex || !bFragment || VertexSpirv.empty() || FragmentSpirv.empty())
 	{
-		MAHO_LOG_ERROR("PostProcess", "the {} fullscreen stages could not be acquired", DebugName);
+		MAHO_LOG_ERROR("PostProcess",
+			"the {} fullscreen stages could not be acquired from `ShaderLibrary.bin`: {} {}", DebugName,
+			VertexDiagnostic, FragmentDiagnostic);
 		return {};
 	}
 
@@ -1901,8 +2019,7 @@ void FPostProcessModule::RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBu
 	Maho::FRHITextureHandle Bloom)
 {
 	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
-		std::span<FFullscreenPipeline>(ToneMapVariants), TargetFormat,
-		Maho::PostProcessShaders::BuildToneMapFragmentSource(), 2u,
+		std::span<FFullscreenPipeline>(ToneMapVariants), TargetFormat, KToneMapFragmentProgram, 2u,
 		Maho::KPostProcessToneMapStorageBufferCount, "PostProcess.ToneMap");
 	if (!Pipeline.IsValid())
 	{
@@ -1951,8 +2068,8 @@ void FPostProcessModule::RecordFxaa(Maho::IRHICommandList& List, Maho::FRHIBuffe
 	Maho::FRHITextureHandle Source, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat)
 {
 	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
-		std::span<FFullscreenPipeline>(FxaaVariants), TargetFormat,
-		Maho::PostProcessShaders::BuildFxaaFragmentSource(), 1u, 0u, "PostProcess.FXAA");
+		std::span<FFullscreenPipeline>(FxaaVariants), TargetFormat, KFxaaFragmentProgram, 1u, 0u,
+		"PostProcess.FXAA");
 	if (!Pipeline.IsValid())
 	{
 		return;

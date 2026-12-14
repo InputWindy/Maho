@@ -457,6 +457,29 @@ public:
 		return BlockingReadbackCounter.load(std::memory_order_relaxed);
 	}
 
+	// ── R14: live-handle / leak observability ─────────────────────────────────────────────
+	//
+	// The four handle pools are the ONLY place a live handle can be, because every `Create*` inserts into
+	// one of them and every `Destroy*` removes from it. Counting them is therefore the definition of "what
+	// the device still owns", not a heuristic over a second bookkeeping table that could drift.
+
+	/// @brief Buffers + textures + graphics pipelines + compute pipelines currently alive.
+	///
+	/// @note Thread safe (each pool is read under its own shared lock) but NOT atomic as a group: the four
+	///       numbers are sampled one after the other, so a creation racing this call can make the sum
+	///       briefly disagree with any single instant. That is exactly what a leak gate wants -- it
+	///       compares two samples across a frame window, it never asserts on one instantaneous value.
+	[[nodiscard]] std::uint64_t LiveResourceCount() const;
+
+	/// @brief How many still-live handles the MOST RECENT `Shutdown` reclaimed (`0` == no leak).
+	///
+	/// Survives the `Shutdown` that produced it on purpose: the host reads it AFTER `ShutdownDevice`, and
+	/// the next `Shutdown` (which the next `Initialize` starts with) is what overwrites it.
+	[[nodiscard]] std::uint64_t LastReclaimedLeakCount() const noexcept
+	{
+		return LastReclaimedLeaks.load(std::memory_order_acquire);
+	}
+
 private:
 	enum class EDeferredType : std::uint8_t
 	{
@@ -614,6 +637,13 @@ private:
 	/// @brief The two blocking-operation counters (see the accessors above).
 	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };
 	std::atomic<std::uint64_t> BlockingReadbackCounter{ 0 };
+
+	/// @brief Handles the most recent `Shutdown` had to reclaim (the R14 leak read; see the accessor).
+	///
+	/// Atomic rather than a plain integer for one reason: the host reads it right after `ShutdownDevice`
+	/// returned, while the RHI submission thread still owns the object it lives in -- and nothing
+	/// guarantees the reading thread's ordering against that write without the acquire / release pair.
+	std::atomic<std::uint64_t> LastReclaimedLeaks{ 0 };
 
 	/// @brief Pipeline-cache observables (Wave 2C / W2C.3), written on the RHI thread only.
 	///

@@ -63,60 +63,162 @@ inline constexpr std::uint8_t KVertexAuxSlotCount = 4u;
 /// while one with `0xFF` must not be touched at all.
 inline constexpr std::uint8_t KUnboundVertexAuxSlot = 0xFFu;
 
-/// @brief The most collision-proxy boxes ONE mesh may declare.
-///
-/// A convex decomposition of a real object is a handful of boxes (an L-shaped console is 2, a forklift
-/// with its mast is 4-6); a physics authoring tool's simple-collision element list is small for the same
-/// reason. The ceiling exists so a corrupted or hostile manifest cannot turn one mesh into a million
-/// colliders (a million boxes is 240 MB of physics storage and a load that never finishes), and it is
-/// deliberately generous: 64 boxes already describe a shape far more intricate than anything a level
-/// author draws as simple collision.
-inline constexpr std::size_t KMaxCollisionProxiesPerMesh = 64u;
-
 } // namespace ProjectImport
 
+// ── The per-reference validation vocabulary ────────────────────────────────────────────────────
+
+/// @brief WHICH kind of reference a diagnostic is about.
+///
+/// The distinction is what makes a report actionable: "the instance named a mesh that does not exist" and
+/// "the mesh's `.glb` is truncated" are both import-blocking, but only the second one is a corrupted
+/// file. A consumer filters on this field, so it must be exhaustive over the things a bundle references.
+enum class EProjectAssetReferenceType : std::uint8_t
+{
+	None             = 0,
+	Manifest         = 1, ///< the `world_scene_manifest.json` document itself.
+	Mesh             = 2, ///< a `meshes[]` record (and the `.glb` it names).
+	Instance         = 3, ///< an `instances[]` record.
+	SkeletalInstance = 4, ///< a `skeletalInstances[]` record (an UNSUPPORTED capability here).
+	Material         = 5, ///< a `materials[]` record.
+	Texture          = 6, ///< a `textures[]` record (and the `.png` it names).
+	MaterialAsset    = 7, ///< a cooked `.mcmat` / authoring `.mmat` file.
+	ScenePackage     = 8, ///< the optional `.mworld` streaming package.
+	Light            = 9, ///< a `lights[]` record (environment data, not a drawable reference).
+};
+
+/// @brief HOW FAR the import got before a reference failed.
+///
+/// Recorded per diagnostic rather than reported once, because a bundle with nine bad textures and one bad
+/// `.glb` produces ten diagnostics and the operator needs to see that the textures failed at Decode while
+/// the mesh failed at Validate -- one aggregate stage would hide exactly that.
+enum class EProjectImportStageType : std::uint8_t
+{
+	None             = 0,
+	Locate           = 1, ///< finding the manifest / bundle directory.
+	Parse            = 2, ///< reading the manifest document.
+	ValidateStructure = 3, ///< the manifest's own shape (required keys, array types, duplicate ids).
+	ValidateReference = 4, ///< the cross-reference closure (dangling ids, unsupported capabilities).
+	Decode           = 5, ///< decoding a `.glb` / `.png` / `.mcmat` payload.
+	Upload           = 6, ///< creating the GPU texture / mesh.
+	Spawn            = 7, ///< creating the ECS entity.
+	Environment      = 8, ///< publishing the sun / sky / fog / light table.
+	Streaming        = 9, ///< mounting the optional `.mworld` package.
+};
+
+/// @brief WHAT was wrong with one reference.
+///
+/// A closed list instead of free text alone: `Reason` carries the human sentence, this field carries the
+/// machine-testable classification (a contract test asserts "this bundle must produce exactly one
+/// `WrongFieldType` at `instances`", which free text cannot express).
+enum class EProjectImportValidationType : std::uint8_t
+{
+	None                 = 0,
+	MissingField         = 1, ///< a REQUIRED key is absent.
+	EmptyField           = 2, ///< a required key is present but empty.
+	WrongFieldType       = 3, ///< present, but not the JSON type the schema declares (e.g. an object where an array is required).
+	MalformedRecord      = 4, ///< an array element that is not the object the schema declares.
+	DuplicateId          = 5, ///< two records claim one id.
+	DanglingReference    = 6, ///< a record names an id no other record declares.
+	UnsupportedCapability = 7, ///< a legal-but-unsupported reference (a skeletal instance without the skeletal runtime).
+	UnreadableFile       = 8, ///< the referenced file is absent or cannot be opened.
+	TruncatedFile        = 9, ///< the referenced file is shorter than its own header declares.
+	CorruptFile          = 10, ///< the file is present and long enough but its payload does not decode.
+	UnsupportedRevision  = 11, ///< a cooked payload whose version / ABI this build does not read.
+	EmptyWorldNotAllowed = 12, ///< the bundle IS a legal empty world, but the host did not permit one.
+};
+
+/// @brief ONE structured, machine-testable import diagnostic.
+///
+/// `bRequired` is the field a caller acts on: a required failure refuses the import (and rolls the world
+/// back to its pre-import baseline), an optional one is reported and skipped. Nothing about the report is
+/// inferred from the message text, which is what lets the acceptance suite assert on the exact case a
+/// bundle was constructed to trigger.
+struct FProjectAssetDiagnostic
+{
+	/// @brief What the reference IS (a mesh, an instance, a texture, ...).
+	EProjectAssetReferenceType ReferenceType = EProjectAssetReferenceType::None;
+
+	/// @brief How far the import got when it failed.
+	EProjectImportStageType StageType = EProjectImportStageType::None;
+
+	/// @brief The machine-testable classification of the failure.
+	EProjectImportValidationType ValidationType = EProjectImportValidationType::None;
+
+	/// @brief `true` when this failure refuses the import; `false` when it is reported and skipped.
+	bool bRequired = true;
+
+	/// @brief The id the bundle itself used (`""` when the record carried none).
+	std::string AssetId;
+
+	/// @brief The id of the record that OWNS the reference (`""` for a top-level record).
+	std::string OwnerId;
+
+	/// @brief The path the reference resolved to, relative to the bundle (`""` when it names no file).
+	std::string ResolvedPath;
+
+	/// @brief The raw ARRAY INDEX of the offending record (`0` for a document-level diagnostic).
+	///
+	/// The index is the one number that survives a filter: section 5 of the plan exists because a parser
+	/// that drops a bad record can no longer say which record it was, so the index is recorded BEFORE any
+	/// filtering happens.
+	std::uint32_t RecordIndex = 0;
+
+	/// @brief The human-readable sentence (`"instance 'x' names mesh 'y' that the manifest does not declare"`).
+	std::string Reason;
+};
+
+/// @brief The ordered diagnostic list of one import, plus the two failure counters a caller asks about.
+struct FProjectAssetDiagnostics
+{
+	/// @brief Every diagnostic in the order the import produced them (first failure first).
+	std::vector<FProjectAssetDiagnostic> Items;
+
+	/// @brief How many REQUIRED references the import checked at all.
+	std::uint32_t RequiredAssetChecks = 0;
+
+	/// @brief How many of those checks failed (`> 0` means the import was refused).
+	std::uint32_t RequiredAssetFailures = 0;
+
+	/// @brief How many OPTIONAL references failed (reported and skipped; never refuses the import).
+	std::uint32_t OptionalAssetFailures = 0;
+
+	/// @brief Appends one diagnostic and keeps the two counters in step with it.
+	void Add(FProjectAssetDiagnostic Diagnostic)
+	{
+		if (Diagnostic.bRequired)
+		{
+			++RequiredAssetFailures;
+		}
+		else
+		{
+			++OptionalAssetFailures;
+		}
+		Items.push_back(std::move(Diagnostic));
+	}
+
+	/// @brief Records one REQUIRED reference that was checked and passed.
+	void CountPassedRequired() noexcept
+	{
+		++RequiredAssetChecks;
+	}
+
+	/// @brief `true` when at least one required reference failed.
+	[[nodiscard]] bool HasRequiredFailure() const noexcept
+	{
+		return RequiredAssetFailures > 0u;
+	}
+
+	/// @brief Clears every item and every counter (one import, one report).
+	void Reset()
+	{
+		Items.clear();
+		RequiredAssetChecks    = 0;
+		RequiredAssetFailures  = 0;
+		OptionalAssetFailures  = 0;
+	}
+};
+
 // ── The manifest, parsed into exactly the fields the importer consumes ───────────────────────────
-
-/// @brief The collision surface the AUTHOR authored for one mesh — the compiled scene's trace flag.
-///
-/// The four spellings are the compiled scene package's own collision-trace names
-/// (`SimpleAndComplex` / `SimpleAsComplex` / `ComplexAsSimple` / `NoCollision`), so the compiler writes the
-/// name of its own model and nothing here is invented or re-derived. `NoCollision` is the absence of a
-/// collision body on the mesh, i.e. the compiler's own answer for "this mesh never collides at all", which
-/// is why the bake treats it as "never collide" instead of inventing a collider for a sky dome.
-///
-/// Why this enum replaced 29 name substrings: whether a mesh is a floor or a barrel is DATA the artist
-/// already authored. A substring table in the importer could only ever approximate it, and it silently
-/// mis-classified every asset whose name did not contain one of the words.
-enum class EProjectCollisionType : std::uint8_t
-{
-	Default          = 0, ///< absent field: the PROJECT default (`SimpleAndComplex`).
-	NoCollision      = 1, ///< no collision body: this mesh never becomes collision.
-	SimpleAndComplex = 2, ///< simple primitives for queries + a trimesh.
-	SimpleAsComplex  = 3, ///< simple primitives are the ONLY shape.
-	ComplexAsSimple  = 4, ///< the triangle soup is the ONLY shape.
-};
-
-/// @brief ONE authored collision proxy of one mesh: an axis-aligned box in the mesh's OWN local space.
-///
-/// This is the DCC's own answer to "how does this object collide" (`MahoStudio`'s
-/// `op.mesh.build_collision_proxies`), transported verbatim: a list of boxes the compiler fitted to the
-/// authored geometry, each one an `(Min, Max)` corner pair in the mesh's local frame. The importer
-/// transforms them by the instance's own transform, so a machine placed at 40 m with a 90 degrees yaw
-/// collides where it is DRAWN instead of where a name-based guess thought it was.
-///
-/// Why a LIST and not one box: a real object is not a box (an L-shaped console, a forklift with a mast,
-/// a stair with a landing). A multi-box convex decomposition is the standard answer to that -- it is what
-/// a physics authoring tool's "simple collision" element list carries for exactly the same reason -- and
-/// it is the cheapest representation that keeps a player from walking through the gap of an L.
-struct FProjectBoxProxy
-{
-	/// @brief The box's negative corner, in the mesh's local space (metres).
-	Maho::FVec3 Min{ 0.0f, 0.0f, 0.0f };
-
-	/// @brief The box's positive corner, in the mesh's local space (metres).
-	Maho::FVec3 Max{ 0.0f, 0.0f, 0.0f };
-};
 
 /// @brief One `meshes[].vertexSlotBindings[]` entry: which glTF attribute feeds which generic `AuxSlot`.
 ///
@@ -158,42 +260,12 @@ struct FProjectMeshDesc
 	std::string GlbPath;
 	std::string Name;
 
-	// ── The AUTHORED collision surface (APPENDED, every default == "the bundle said nothing") ─────
-	//
-	// `Default` + `0` + `false` reproduce the pre-field behaviour exactly: the bake still collides
-	// with the mesh, it just has no authored simple-collision information to prioritise it with.
-
-	/// @brief The compiled scene's collision trace flag for this mesh (see `EProjectCollisionType`).
-	EProjectCollisionType CollisionType = EProjectCollisionType::Default;
-
-	/// @brief How many hand-authored SIMPLE collision primitives this mesh carries.
+	/// @brief `true` when the author states this mesh never becomes WORLD GEOMETRY.
 	///
-	/// It is the compiler's own "how many simple shapes does this mesh have" number, and it is the ONLY
-	/// thing that decides the bake's Tier 0: a mesh whose author drew simple collision is architecture (a
-	/// floor / wall / stair the artist expected the player to walk on), while a mesh that only has a
-	/// triangle soup is a prop. `0` means "the bundle did not report it".
-	std::uint32_t CollisionPrimitiveCount = 0;
-
-	/// @brief `true` when the author states this mesh NEVER becomes collision.
-	///
-	/// This is the data source that replaces the `sky` / `cloud` / `backdrop` name substrings: a sky
-	/// dome, a cloud shell or a world-sized matte painting is exactly what an artist marks that way.
+	/// This is the data source that replaces the `sky` / `cloud` / `backdrop` name substrings: a sky dome, a
+	/// cloud shell or a world-sized matte painting is exactly what an artist marks that way, and the
+	/// spawner hands it to the physical sky instead of drawing a flat world-sized sphere over it.
 	bool bBackdrop = false;
-
-	// ── The DCC's own SIMPLE COLLISION + generic VERTEX SLOT declarations (APPENDED) ─────────────
-	//
-	// Both default to EMPTY, and empty means exactly the pre-field behaviour: a mesh with no proxies is
-	// collided from its triangle soup (the two-tier bake), and a mesh with no bindings is loaded through
-	// the DEFAULT generic-slot mapping. Neither field is a guess: they are the compiler's declarations.
-
-	/// @brief The authored convex-box decomposition of this mesh, in its local space (see `FProjectBoxProxy`).
-	///
-	/// Non-empty REPLACES the triangle-soup bake for every instance of this mesh: the author stated the
-	/// collision shape, so the importer must use it instead of re-deriving one from 120 000 triangles. The
-	/// one exception is a mesh whose `CollisionType` says `ComplexAsSimple` -- that flag states the simple
-	/// shapes are IGNORED, and honouring the proxies there would overrule the author with the author's own
-	/// other field.
-	std::vector<FProjectBoxProxy> CollisionProxies;
 
 	/// @brief The declared mapping from `.glb` attributes to the renderer's generic `AuxSlot0..3`.
 	std::vector<FProjectVertexSlotBinding> VertexSlotBindings;
@@ -223,9 +295,9 @@ struct FProjectMaterialDesc
 
 	// ── Stage 3 / 3A-2: the SHADING MODEL surface (APPENDED, every default == the old surface) ────
 	//
-	// The ordinals are the `EGPUDrivenShadingModelType` / `EGPUDrivenBlendModeType` values the render
-	// plugin's ABI defines. They are spelled as plain numbers here because this header is game-side and
-	// must not include a render plugin; `SceneRendererModule.cpp` asserts the two agree.
+	// The ordinals are the `EShadingModelType` / `EMaterialBlendModeType` values the render plugin's ABI
+	// defines. They are spelled as plain numbers here because this header is game-side and must not include
+	// a render plugin; `SceneRendererModule.cpp` asserts the two agree.
 	//
 	// The OLD pipeline collapsed `STYLIZE_UNLIT` (421 of the level's 453 materials!) onto
 	// `bUnlit = true`, then hand-wrote `Emissive = BaseColor * 0.10` and `Roughness = 0.9`. That is the
@@ -242,7 +314,7 @@ struct FProjectMaterialDesc
 	/// @brief `true` when this material is rendered on BOTH faces (UE `Two Sided`).
 	///
 	/// Gap #1 / 1.2: the flag travels the WHOLE chain (`FProjectSurface` -> `FMeshRenderComponent` ->
-	/// `FRenderPrimitive` -> `FGPUDrivenMaterialDesc`) and is what makes the fragment stage flip the world
+	/// `FRenderPrimitive` -> the material record) and is what makes the fragment stage flip the world
 	/// normal on a back face. Without it a leaf card / a curtain / a chain-link fence drawn from behind
 	/// interpolates the FRONT normal, `N.L` clamps to zero and the surface renders as a black silhouette.
 	bool bTwoSided = false;
@@ -285,7 +357,7 @@ struct FProjectMaterialDesc
 
 	/// @brief `true` when `blendModeType == "Modulate"` (the engine's multiplicative decal blend).
 	///
-	/// This is NOT one of the five `EGPUDrivenBlendModeType` ordinals: a modulate decal is still a
+	/// This is NOT one of the five `EMaterialBlendModeType` ordinals: a modulate decal is still a
 	/// translucent surface, but it must be drawn with `ERHIBlendModeType::Modulate` (`DstColor / Zero`)
 	/// instead of `AlphaBlend`, and its fragment variant writes `mix(vec3(1), Albedo.rgb, Opacity)`.
 	bool bModulate = false;
@@ -324,7 +396,7 @@ struct FProjectMaterialDesc
 	// The converter writes them next to the PNG / GLB payloads and names them in the manifest. They are what
 	// lets the importer register a REAL Master Material + Material Instance with `IMaterialService` instead of
 	// only publishing a handful of scalar overrides. Both are optional: an older bundle omits them and the
-	// importer simply registers no material-service entry for that surface (the GPUDriven path is unchanged).
+	// importer simply registers no material-service entry for that surface (the render path is unchanged).
 	std::string MmatPath;
 	std::string MmatInstPath;
 
@@ -345,8 +417,9 @@ struct FProjectMaterialDesc
 	///        `Glass`, `Fabric`, `Foliage`, `Terrain`, `Water`, `Emissive`, `Plastic`, `Decal`).
 	///
 	/// It is the DCC's closed vocabulary (`MahoStudio`'s `SEMANTIC_SURFACE_TYPES`), carried as text so a
-	/// project may add a surface without a C++ enum change. `WorldCollision.cpp` maps it onto the engine's
-	/// seven `ESurfaceType` ordinals; nothing else in this plugin interprets it.
+	/// project may add a surface without a C++ enum change. It is PARSED AND PUBLISHED, never interpreted
+	/// here: a consumer that needs a physical surface classification maps it itself, and a second mapping
+	/// living in this importer is exactly the kind of duplicate truth this file exists to avoid.
 	std::string SemanticSurfaceType;
 
 	/// @brief The toon ramp LUT this material samples (`""` == the shading model builds no ramp).
@@ -408,25 +481,13 @@ struct FProjectInstanceDesc
 	/// bundle that predates the flag is still filtered. `--show-blockout` renders them on demand.
 	bool bBlockout = false;
 
-	// ── The RESOLVED collision surface (APPENDED; every default == "inherit the mesh record") ─────
+	// ── The RESOLVED world-geometry flags (APPENDED; every default == "inherit the mesh record") ──
 	//
-	// The manifest authors collision ONCE per mesh (`meshes[].collisionType` / `collisionPrimitiveCount`
-	// / `isBackdrop`) and lets an INSTANCE override it (`instances[].collisionType` / `isBackdrop`, which
-	// is what a `UActorComponent`'s own collision profile says). `ManifestParser.cpp` performs that join
-	// exactly once, at load, so every consumer of an instance — the collision bake AND the spawner's
-	// backdrop filter — reads ONE value instead of re-deriving it per file and drifting apart.
-	//
-	// Why the resolved values live on the INSTANCE and not only on the mesh: an instance-level override
-	// (`SET COLLISION PROFILE = NoCollision` on one placed actor) is real author intent that the mesh
-	// record cannot express, and the importer's two consumers both work on instances.
+	// The manifest authors `isBackdrop` on the MESH and lets an INSTANCE override it, which is what a placed
+	// actor's own profile says. `ManifestParser.cpp` performs that join exactly once, at load, so the
+	// spawner reads ONE value instead of re-deriving it per file and drifting apart.
 
-	/// @brief The collision trace flag to bake with (the mesh's value, overridden by the instance's).
-	EProjectCollisionType CollisionType = EProjectCollisionType::Default;
-
-	/// @brief The simple-collision primitive count of the instance's mesh (`0` = none reported).
-	std::uint32_t CollisionPrimitiveCount = 0;
-
-	/// @brief `true` when this instance must never become collision (nor be drawn as world geometry).
+	/// @brief `true` when this instance must never be drawn as world geometry (a sky dome / a shell).
 	bool bBackdrop = false;
 };
 
@@ -720,21 +781,35 @@ struct FProjectManifest
 	Maho::FVec3 BoundsMin{ 0.0f, 0.0f, 0.0f };
 	Maho::FVec3 BoundsMax{ 0.0f, 0.0f, 0.0f };
 
+	/// @brief `true` when this bundle is an EXPLICIT, LEGAL empty world (see `FProjectImportConfig::bAllowEmptyWorld`).
+	///
+	/// A bundle states that in exactly one way and this flag is only ever set from that statement: both
+	/// `meshes[]` and `instances[]` are PRESENT and EMPTY arrays (the author said "nothing here"), or the
+	/// document carries a non-empty `worldName` and no content array at all (a named, content-free world a
+	/// streaming layer will fill later). An ABSENT array is not the same fact as an empty one, and a field
+	/// of the wrong JSON type is not an empty world at all -- that is a `WrongFieldType` diagnostic, which
+	/// is the exact defect a bundle whose `instances` is an object used to slip through.
+	bool bEmptyWorld = false;
+
+	/// @brief Every structured, per-reference diagnostic this parse produced (see `FProjectAssetDiagnostic`).
+	///
+	/// Published on the MANIFEST because the manifest is what the parse is about: a caller that only used
+	/// the manifest-only door (`IProjectImporter::LoadWorldManifest`) sees the same report the import does.
+	FProjectAssetDiagnostics AssetDiagnostics;
+
 	std::vector<FProjectMeshDesc>            Meshes;
 	std::vector<FProjectTextureDesc>         Textures;
 	std::vector<FProjectMaterialDesc>        Materials;
 	std::vector<FProjectInstanceDesc>        Instances;
-	/// @brief `skeletalInstances[]` -- the SAME value type as `instances[]`, on purpose (W2B.4c).
+	/// @brief `skeletalInstances[]` -- the SAME value type as `instances[]`, on purpose, and the capability
+	///        this build does NOT have.
 	///
-	/// A skeletal object reaches this importer as exactly what a static one carries: a world transform, a
-	/// `meshId` naming a `.glb`, a material-slot list to bind, and the shadow / mirror hints. The bind pose
-	/// is in the file (the exporter flattens the skeleton into ONE mesh node), so there is nothing
-	/// skeletal-specific to parse -- and keeping ONE array type is what stops the two lists from growing
-	/// different defaults, clamps and filters over time.
-	///
-	/// The factory's bundle declares 33 of them (the truck cockpit `SK_Truck_Cockpit` with its ten material
-	/// slots, `SK_Dummy`, `SK_IndustrialRobot`, the scissors lifts, the cargo cart, the drone, ...), and
-	/// before this field existed they were parsed into nothing and never spawned.
+	/// The array is PARSED (so the report can state what the bundle declared, with the raw index of every
+	/// entry) and then REFUSED: this engine has no skeletal runtime, so a skinned object cannot be posed or
+	/// drawn. Refusing honestly is the whole point of keeping the field -- the previous behaviour spawned a
+	/// skeletal object as a static bind-pose mesh and reported success, which is a wrong picture that looks
+	/// like a right one. One `UnsupportedCapability` diagnostic per declared entry is what makes the
+	/// missing capability visible instead of silently ignored.
 	std::vector<FProjectInstanceDesc>        SkeletalInstances;
 	std::vector<FProjectLightDesc>           Lights;
 	std::vector<FProjectPlayerStartDesc>     PlayerStarts;
@@ -751,7 +826,7 @@ struct FProjectManifest
 /// @brief T08: the persistent identities ONE logical instance owns after an import.
 ///
 /// Why this is published rather than left implicit in the world's GUID table: a project document records
-/// "instance X exists at revision 1 and owns these runtime parts", and it must be able to reconstruct
+/// "instance X owns these runtime parts", and it must be able to reconstruct
 /// that from the import without re-deriving anything. `MasterGuid` names the LOGICAL instance (the
 /// project object); `SlotGuids[n]` names the runtime part that draws material slot `n`, which is the
 /// entity an editor actually patches. The relation is also recomputable by anyone from
@@ -817,7 +892,7 @@ struct FProjectSurface
 	/// @brief The `IMaterialService` instance this surface resolved, or `0` when the plugin is absent.
 	///
 	/// Gap #1 / 1.3: `PackMaterialInstanceId(Index, Generation)` of the `.mmatinst` the importer registered, so
-	/// the render bridge can publish the REAL engine material instance instead of a GPUDriven-only id. `0`
+	/// the render bridge can publish the REAL engine material instance instead of a scalar-only id. `0`
 	/// (the default) means "no material-service instance" -- every existing behaviour is unchanged.
 	std::uint32_t MaterialInstanceId = 0u;
 
@@ -887,8 +962,6 @@ struct FProjectImportStats
 	std::uint32_t LightCount           = 0;
 	std::uint32_t PlayerStartCount     = 0;
 	std::uint32_t BenchmarkCameraCount = 0;
-	std::uint32_t PhysicsMeshCount     = 0;
-	std::uint64_t PhysicsTriangleCount = 0;
 	std::uint32_t BeaconCount          = 0;
 	std::uint32_t ActivatedBeacons     = 0;
 	std::uint32_t EnvironmentLights    = 0;
@@ -908,16 +981,23 @@ struct FProjectImportStats
 	std::uint32_t MaxMaterialSlots   = 0; ///< the widest slot list any one `.glb` declared.
 	std::uint32_t SkippedEntityCount = 0; ///< instances (or slot entities) dropped by a budget guard.
 	std::uint32_t ClusterEstimate    = 0; ///< `sum(ceil(triangles / 128))` over the spawned entities.
-	std::uint32_t PhysicsSkippedTiny = 0; ///< meshes too small to be worth colliding.
-	std::uint32_t PhysicsSkippedBudget = 0; ///< instances dropped once the triangle budget was spent.
 
-	// ── W2B.4c: the SKELETAL census (APPENDED) ─────────────────────────────────────────────────────
+	// ── The per-reference validation census (APPENDED) ───────────────────────────────────────────
+	//
+	// The two numbers a strict import reports: how many REQUIRED references it really checked (so "0
+	// failures" can never be confused with "0 checks") and how many of them failed (a non-zero value is
+	// the refusal itself; the structured cause is `FProjectManifest::AssetDiagnostics`).
+	std::uint32_t RequiredAssetChecks   = 0;
+	std::uint32_t RequiredAssetFailures = 0;
+
+	// ── The SKELETAL census (APPENDED) ─────────────────────────────────────────────────────────────
 	//
 	// Four numbers instead of one, because they answer four different questions: how many the MANIFEST
-	// promised, how many really became entities, how many sub-mesh entities those produced (a ten-slot
-	// truck cockpit is ten of them) and how many entities the STATIC half produced (so the total can be
-	// split without re-deriving it). A bundle that declares 33 and spawns 0 is the "the truck cockpit is
-	// missing" bug, and it must be visible in the summary line rather than inferred from a screenshot.
+	// declared, how many really became entities, how many sub-mesh entities those produced and how many
+	// entities the STATIC half produced (so the total can be split without re-deriving it). This build has
+	// no skeletal runtime, so `SkeletalInstancesSpawned` is always `0` and `SkeletalInstanceCount > 0` is
+	// the refusal a bundle triggers -- the pair is published together so the report can never read as
+	// "the manifest declared none" when it declared many.
 	std::uint32_t SkeletalInstanceCount    = 0; ///< `skeletalInstances[]` entries the manifest declared.
 	std::uint32_t SkeletalInstancesSpawned = 0; ///< of those, the ones that produced at least one entity.
 	std::uint32_t SkeletalSubMeshEntities  = 0; ///< ECS entities the skeletal half created (per material slot).
@@ -1030,51 +1110,30 @@ inline constexpr std::uint32_t KDefaultTextureEdgeBudget = 0;
 /// exactly the condition under which a real ORM map must own the channel instead.
 inline constexpr float KDefaultSurfaceRoughness = 0.6f;
 
-/// @brief A hard ceiling on the physics bake, so a pathological world cannot stall the load forever.
+/// @brief The entity ceiling this importer refuses to exceed (`1u << 18`, the renderer's instance arena).
 ///
-/// Raised from `900000` to `2000000` for the multi-material industrial level: a `Demonstration` factory
-/// bakes ~1.2M triangles of real collision (floors, walls, stairs, platforms, every machine), and the old
-/// ceiling silently cut the bake off mid-level -- so the character fell through whatever came after the
-/// truncation point. The budget only bites on a pathological world; the load stays fast because the
-/// per-mesh triangles are cooked by the SAME arrays the renderer already uploaded.
-inline constexpr std::size_t KMaxPhysicsTriangles = 4000000;
-
-/// @brief Meshes smaller than this in EVERY axis are decorative (a screw, a decal, a bolt) and are NOT
-///        baked as collision.
-///
-/// A 15 cm box cannot be walked on, cannot block a 1.8 m capsule, and a converted level carries hundreds
-/// of them as greeble; baking them costs BVH build time and adds noise to every character sweep without
-/// changing a single gameplay outcome. Everything a player can stand on or bump into is far above this.
-inline constexpr float KMinPhysicsExtent = 0.15f;
-
-/// @brief The GPU-driven instance ceiling this importer refuses to exceed (`KGPUDrivenMaxInstances`).
-///
-/// `IGPUDriven.h` hard-codes `1u << 18` (262144) instances because the instance table is a 32-bit index
-/// space. Splitting every multi-slot mesh into one entity per slot multiplies the object count, so the
-/// spawner checks the budget explicitly and REPORTS it instead of letting the renderer truncate silently.
-/// The value is mirrored here (not included) because this header must stay free of render-plugin headers.
+/// The renderer's instance table is a 32-bit index space, i.e. `1u << 18` (262144) instances. Splitting
+/// every multi-slot mesh into one entity per slot multiplies the object count, so the spawner checks the
+/// budget explicitly and REPORTS it instead of letting the renderer truncate silently. The value is
+/// mirrored here (not included) because this header must stay free of render-plugin headers.
 inline constexpr std::uint32_t KMaxWorldEntities = 1u << 18;
 
-/// @brief The NanoMesh cluster ceiling the write-up budget is measured against (`262144` clusters).
+/// @brief The cluster ceiling the spawner's budget statement is measured against (`262144`).
 inline constexpr std::uint32_t KMaxWorldClusters = 1u << 18;
 
-/// @brief The cluster arena's nominal triangles per cluster (`KNanoMeshMaxClusterTriangles`), used ONLY
-///        to print an honest cluster estimate for a world this importer never cooks itself.
+/// @brief The cluster arena's nominal triangles per cluster, used ONLY to print an honest cluster estimate
+///        for a world this importer never cooks itself.
 inline constexpr std::uint32_t KClusterTrianglesEstimate = 128u;
 
-/// @brief Above this many manifest instances a world is loaded through the WHOLE-MESH path.
+/// @brief Above this many manifest instances a world is loaded through the WHOLE-MESH upload path.
 ///
-/// The CPU Cluster-LOD cook is `ceil(triangles / 128)` clusters PER SUB-MESH, serially, at load time. On
-/// the converted `Demonstration` factory that is 757 sub-meshes and **1,307,359** clusters, which cost
-/// ~100 s of the load, saturated the plugin's 131,072-slot range table (171 meshes REJECTED, drawn as
-/// 1 m cubes) and then overflowed its 524,288-instance scene table (the tail 60% of the level silently
-/// truncated -- the "holes everywhere" defect).
-///
-/// `GPUDriven`'s whole-mesh path draws the SAME geometry as ONE range + ONE instance per object, so a
-/// large level is strictly better off on it: 757 ranges and ~11k instances is 0.1% of the budget, the
-/// load drops to seconds, and nothing can be truncated. Small scenes (the 48-cube demo, the unit tests,
-/// a handful of props) stay on the Cluster-LOD path, which is what keeps their LOD behaviour and their
-/// assertions exactly as they were. 1500 is the documented crossover.
+/// A cluster-LOD cook is `ceil(triangles / 128)` clusters PER SUB-MESH, serially, at load time: on a
+/// 757-sub-mesh level that is ~1.3M clusters and ~100 s of the load, against a range table that would
+/// reject most of the meshes. The whole-mesh path draws the SAME geometry as ONE range + ONE instance per
+/// object, so a large level is strictly better off on it (757 ranges, ~11k instances, a load measured in
+/// seconds, and nothing truncated). Small scenes (the 48-cube demo, the unit tests, a handful of props)
+/// stay on the cluster-LOD path, which is what keeps their LOD behaviour exactly as it was. 1500 is the
+/// documented crossover.
 inline constexpr std::size_t KLargeWorldInstanceThreshold = 1500u;
 
 /// @brief The tone mapper the importer asks for: `1` = ACES fitted (the UE default filmic curve).

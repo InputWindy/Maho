@@ -430,7 +430,7 @@ enum class ERHIVertexFormat : std::uint8_t
 	/// APPENDED (its numeric value is new, so no existing pipeline / vertex layout changes). It exists for
 	/// UVs that TILE: `UNorm16x2` can only express `[0, 1]`, so a floor whose UVs span `[-3.98, +4.46]`
 	/// was clamped to the border texel and read back as a clamp-to-edge smear. A binary16 pair keeps the
-	/// 4-byte stride (so `FGPUDrivenVisVertex` stays 16 B) while carrying `[-65504, +65504]`.
+	/// 4-byte stride (so a 16-byte visibility vertex stays 16 B) while carrying `[-65504, +65504]`.
 	Half2,
 };
 
@@ -695,7 +695,7 @@ struct FRHIGraphicsPipelineDesc
 	///
 	/// `ColorFormat` above is attachment 0 and stays the primary colour target, so every existing single-target
 	/// caller keeps its exact pipeline. This span adds the attachments AFTER it, in `location` order: a
-	/// `SurfaceCacheCapture` pass that writes albedo / normal / depth / emissive is `ColorFormat = R8G8B8A8_UNorm`
+	/// gbuffer pass that writes albedo / normal / roughness / emissive is `ColorFormat = R8G8B8A8_UNorm`
 	/// plus three extra formats, and the fragment shader's `layout(location = 1..3) out` then really lands in
 	/// them.
 	///
@@ -717,9 +717,9 @@ struct FRHIGraphicsPipelineDesc
 
 /// @brief How many EXTRA colour attachments `FRHIGraphicsPipelineDesc::ExtraColorFormats` may carry (3).
 ///
-/// Three, not "whatever the device allows": the four-target shape the `SurfaceCacheCapture` pass needs is
-/// attachment 0 (sqrt(albedo) + opacity) plus albedo / normal / emissive, and bounding it at the documented
-/// number is what lets the backend use fixed-size arrays instead of heap-allocating per pipeline.
+/// Three, not "whatever the device allows": the four-target gbuffer shape is attachment 0 (sqrt(albedo) +
+/// opacity) plus albedo / normal / emissive, and bounding it at the documented number is what lets the
+/// backend use fixed-size arrays instead of heap-allocating per pipeline.
 inline constexpr std::uint32_t KMaxExtraColorAttachments = 3u;
 
 /// @brief Compute pipeline description (dispatch-only: no vertex input, no attachments, no blend state).
@@ -1004,7 +1004,7 @@ public:
 	//
 	// Appended at the END of this class on purpose: inserting a virtual anywhere else would shift the
 	// vtable slot of every method declared after it, and every already-built plugin that holds an
-	// `IRHICommandList*` (RDG / GPUDriven / project features) would then dispatch into the wrong body.
+	// `IRHICommandList*` (RDG / render features) would then dispatch into the wrong body.
 
 	/// @brief Records `vkCmdCopyBufferToImage` into the frame's command list (NON-BLOCKING, zero WaitIdle).
 	///
@@ -2232,6 +2232,54 @@ public:
 	///
 	/// @note Marshalled onto the RHI thread. Implies `DisablePipelinePrewarm`.
 	virtual void ResetPipelinePrewarm() = 0;
+
+	// ── R14: live-handle / leak observability (the acceptance read) ───────────────────────────
+	//
+	// Appended at the very END of `IRHI` for the same reason every block above was: inserting a virtual
+	// anywhere earlier would move the vtable slot of every method declared after it, and every already
+	// built plugin holding an `IRHI*` would dispatch into the wrong body.
+	//
+	// The pair is the machine-checkable half of R14 ("0 GPU handle leaks") -- the two numbers an
+	// acceptance run reads instead of eyeballing a task manager:
+	//
+	//   1. BEFORE `ShutdownDevice()`: `GetLiveResourceCount()` must have fallen back to the RHI's own
+	//      baseline (zero in a headless run). Everything above the device has already released what it
+	//      created, so a non-zero number names a live handle whose owner forgot it -- on THIS frame, not
+	//      after the process exits.
+	//   2. AFTER `ShutdownDevice()`: `GetLastReclaimedLeakCount()` is how many of those handles the
+	//      shutdown path had to free on the caller's behalf. `0` is the healthy answer; anything else is
+	//      a leak, and the RHI logs one warning that names the first few survivors.
+	//
+	// Neither call touches the GPU: the live count is the length of the four handle pools (each read
+	// under its own shared lock) and the reclaimed count is a counter the shutdown path already
+	// computed. That is what makes them usable from a test, a CLI and the player's exit path.
+
+	/// @brief How many GPU handles the device currently owns: buffers + textures + graphics pipelines +
+	///        compute pipelines.
+	///
+	/// A handle returned by a `Create*` call is counted from the moment it succeeds until the matching
+	/// `Destroy*` invalidates it (deferred destruction included: the HANDLE is gone as soon as it is
+	/// destroyed, even while the underlying `VkBuffer` / `VkImage` / `VkPipeline` is still waiting out the
+	/// in-flight ring).
+	/// @return The four pool sizes added together. `0` before `InitializeForPlatform` and after
+	///         `ShutdownDevice` (the shutdown path drains every pool, so a leak can never hide here).
+	/// @note Safe to call from ANY thread while the device runs. The four pools are read one after the
+	///       other, so a creation racing this call can make the sum briefly disagree with any single
+	///       instant; that is harmless for the leak gate, which compares two numbers across a frame
+	///       window rather than sampling one exact instant.
+	[[nodiscard]] virtual std::uint64_t GetLiveResourceCount() const = 0;
+
+	/// @brief How many still-live handles the MOST RECENT `ShutdownDevice` had to reclaim on the caller's
+	///        behalf (`0` == every buffer / texture / pipeline was destroyed by its owner).
+	///
+	/// The RHI frees the survivors through the normal deferred path -- VMA's "all allocations must be
+	/// freed before the allocator" assert would otherwise fire in the last line of `vmaDestroyAllocator`
+	/// with no clue which resource leaked -- and reports the count, so the leak stays VISIBLE instead of
+	/// being silently absorbed.
+	/// @note Readable AFTER `ShutdownDevice` returned, which is the whole point: a host reads it next to
+	///       `GetValidationErrorCount()` to decide its exit code. A re-`InitializeForPlatform` generation
+	///       starts from its own shutdown, and a shutdown that reclaimed nothing reports `0`.
+	[[nodiscard]] virtual std::uint64_t GetLastReclaimedLeakCount() const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the RHI service (`nullptr` when `RHI` is not installed).

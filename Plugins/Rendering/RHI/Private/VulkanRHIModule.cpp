@@ -169,6 +169,9 @@ public:
 		return Context.Capabilities();
 	}
 	[[nodiscard]] FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept override;
+	// The two validation counters live in `FVulkanContext` and are reset ONLY by `Initialize`, so a host can
+	// still read the final numbers AFTER `ShutdownDevice` -- which is exactly what the exit-code decision
+	// needs (a validation error raised by the teardown itself must not be swallowed).
 	[[nodiscard]] std::uint64_t           GetValidationErrorCount() const noexcept override
 	{
 		return Context.ValidationErrorCount();
@@ -268,6 +271,22 @@ public:
 	void GetPipelinePrewarmStats(FRHIPipelinePrewarmStats& OutStats) override;
 	bool GetPipelinePrewarmMissedKeys(std::vector<FPSOKey>& OutKeys) override;
 	void ResetPipelinePrewarm() override;
+
+	// ── IRHI R14 live-handle / leak observability ─────────────────────────────────────────
+	//
+	// Both read state the resource manager already keeps, so neither marshals onto the server thread:
+	// the live count walks four mutex-protected pools, and the reclaimed count is an atomic the shutdown
+	// path published. That is what makes them callable from a host's exit path AFTER `ShutdownDevice`,
+	// when the server thread would refuse further work.
+
+	[[nodiscard]] std::uint64_t GetLiveResourceCount() const override
+	{
+		return Resources.LiveResourceCount();
+	}
+	[[nodiscard]] std::uint64_t GetLastReclaimedLeakCount() const noexcept override
+	{
+		return Resources.LastReclaimedLeakCount();
+	}
 
 private:
 	[[nodiscard]] bool InitializeOnServer(std::size_t FramesInFlight,

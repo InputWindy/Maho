@@ -107,6 +107,18 @@ FVulkanResourceManager::~FVulkanResourceManager()
 	Shutdown();
 }
 
+std::uint64_t FVulkanResourceManager::LiveResourceCount() const
+{
+	// The four pools are the ONLY holders of a live handle (every `Create*` inserts into exactly one of
+	// them and every `Destroy*` removes from it), so their sizes ARE what the device still owns. Read one
+	// after the other: a creation racing this call can make the sum briefly disagree with any single
+	// instant, which is harmless for a gate that compares two samples across a frame window.
+	return static_cast<std::uint64_t>(Buffers.LiveCount())
+		+ static_cast<std::uint64_t>(Textures.LiveCount())
+		+ static_cast<std::uint64_t>(Pipelines.LiveCount())
+		+ static_cast<std::uint64_t>(ComputePipelines.LiveCount());
+}
+
 void FVulkanResourceManager::Initialize(FVulkanContext& InContext, std::size_t FramesInFlight)
 {
 	Shutdown();
@@ -635,6 +647,11 @@ void FVulkanResourceManager::Shutdown()
 		MAHO_LOG_WARN("RHI.Resources", "Shutdown reclaimed {} leaked GPU resource handle(s) still alive{}",
 			Leaked, LeakDetail);
 	}
+
+	// R14: publish the number for the host's exit path. Written UNCONDITIONALLY (a clean shutdown
+	// publishes `0`), because the reader cannot tell "nothing leaked" from "the store never happened"
+	// otherwise, and both would be `0` in the memory it observes.
+	LastReclaimedLeaks.store(static_cast<std::uint64_t>(Leaked), std::memory_order_release);
 
 	if (Device != VK_NULL_HANDLE)
 	{

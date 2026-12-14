@@ -6,9 +6,7 @@
 ///   - This plugin is the FORMAT half of the asset chain. `Asset.dll` is pure mechanism (bytes in, a
 ///     caller-supplied codec, an owned payload out); every concrete image / mesh byte format lives
 ///     HERE, and the standard asset TYPES (`FTexture2DAsset`, `FStaticMeshAsset`, `FMaterialAsset`,
-///     `FPrefabAsset` in `<StandardAssets/StandardAssets.h>`, plus the P0 skeletal trio
-///     `FSkeletonAsset` / `FSkeletalMeshAsset` / `FAnimSequenceAsset` in
-///     `<StandardAssets/SkeletalAssets.h>`) are header-only values.
+///     `FPrefabAsset` in `<StandardAssets/StandardAssets.h>`) are header-only values.
 ///   - `stb_image.h` / `stb_image_write.h` are compiled into exactly TWO translation units of this
 ///     DLL (`Private/ImageDecoder.cpp` for the implementation, `Private/ImageDecoder.h` stays a
 ///     third-party-free declaration). No other target has that include path, so no other plugin can
@@ -18,19 +16,19 @@
 ///     `MahoCore.dll + CRT + KERNEL32.dll` only.
 ///   - `Asset` / `Log` are declared module dependencies: the codecs are meaningless without the asset
 ///     service that drives them, and a failed decode is logged through the shared log.
-///   - **The Hub registration (Step 4.4).** `Startup` publishes the seven standard types into
-///     `IAssetService`'s runtime codec registry and `Shutdown` withdraws them in reverse order. That is
-///     what makes a `.masset` loadable by TYPE NAME (the only thing a dependency-closure request has),
-///     and the reverse order is what keeps the hosted closures from outliving this DLL's code. The three
-///     skeletal value types (`FSkeletonAsset`, `FSkeletalMeshAsset`, `FAnimSequenceAsset`, P0 Wave A)
-///     join the original four so that a streaming request can pull a skinned character by guid only.
+///   - **The Hub registration.** `Startup` publishes the four standard types into `IAssetService`'s
+///     runtime codec registry and `Shutdown` withdraws them in reverse order. That is what makes a
+///     `.masset` loadable by TYPE NAME (the only thing a dependency-closure request has), and the
+///     reverse order is what keeps the hosted closures from outliving this DLL's code.
+///   - Scope red line: this plugin carries image + static-mesh codecs ONLY. The character-pipeline
+///     authoring helpers have no consumer in this build, so they are neither included nor registered
+///     here.
 
 #include <Asset/IAsset.h>
 
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <Reflect/IReflect.h>
-#include <StandardAssets/SkeletalAssets.h>
 #include <StandardAssets/StandardAssets.h>
 
 #include "ImageDecoder.h"
@@ -60,14 +58,13 @@ public:
 			return false;
 		}
 
-		// ── The Hub registration (Step 4.4) ─────────────────────────────────────────────────
+		// ── The Hub registration ────────────────────────────────────────────────────────────
 		//
 		// Until this call the asset service could only load a `.masset` through a call site that NAMED
 		// the C++ type (`ImportByGuidAsync<T>`). A streaming request only has a guid and the header's
-		// type NAME, so the seven standard types are published into the runtime codec registry here --
+		// type NAME, so the four standard types are published into the runtime codec registry here --
 		// that single act is what lets `IAssetService::RequestLoadAsync` pull a whole
-		// prefab -> mesh -> material -> texture (or skeleton -> skinned mesh -> clip) closure without
-		// knowing a single concrete type.
+		// prefab -> mesh -> material -> texture closure without knowing a single concrete type.
 		//
 		// The lambdas are built INSIDE this module (that is the whole point of the extension point), so
 		// `Shutdown` must unregister them before this DLL unloads: a leftover registration would be a
@@ -79,11 +76,6 @@ public:
 			RegisteredTypeCount += Asset->RegisterAssetType<FStaticMeshAsset>() ? 1u : 0u;
 			RegisteredTypeCount += Asset->RegisterAssetType<FLegacyMaterialAsset>() ? 1u : 0u;
 			RegisteredTypeCount += Asset->RegisterAssetType<FPrefabAsset>() ? 1u : 0u;
-			// P0 character pipeline: the three skeletal value types (Wave A). They are registered after
-			// the container types so `Shutdown` can withdraw them first, in strict reverse order.
-			RegisteredTypeCount += Asset->RegisterAssetType<FSkeletonAsset>() ? 1u : 0u;
-			RegisteredTypeCount += Asset->RegisterAssetType<FSkeletalMeshAsset>() ? 1u : 0u;
-			RegisteredTypeCount += Asset->RegisterAssetType<FAnimSequenceAsset>() ? 1u : 0u;
 		}
 
 		// ── B2: the reflection metadata (an OPTIONAL plugin, probed at run time) ──────────
@@ -97,8 +89,8 @@ public:
 
 		MAHO_LOG_INFO("StandardAssets",
 			"standard codecs ready (stb_image: png/jpg/tga/bmp/gif/psd/hdr, stb_image_write: png, "
-			"wavefront obj, skeletal: skeleton/skinned mesh/anim sequence); {} of 7 types registered "
-			"with the asset hub, {} of 3 with the reflection registry",
+			"wavefront obj); {} of 4 types registered with the asset hub, {} of 3 with the reflection "
+			"registry",
 			RegisteredTypeCount, RegisteredReflectTypeCount);
 		return true;
 	}
@@ -114,10 +106,6 @@ public:
 		// `GetStandardAssetCodecs()`, so it must be gone while this module is still fully alive.
 		if (IAssetService* Asset = GetAssetService())
 		{
-			// The three skeletal types registered last are withdrawn first (strict reverse order).
-			(void)Asset->UnregisterAssetType(TAssetCodec<FAnimSequenceAsset>::KTypeName);
-			(void)Asset->UnregisterAssetType(TAssetCodec<FSkeletalMeshAsset>::KTypeName);
-			(void)Asset->UnregisterAssetType(TAssetCodec<FSkeletonAsset>::KTypeName);
 			(void)Asset->UnregisterAssetType(TAssetCodec<FPrefabAsset>::KTypeName);
 			(void)Asset->UnregisterAssetType(TAssetCodec<FLegacyMaterialAsset>::KTypeName);
 			(void)Asset->UnregisterAssetType(TAssetCodec<FStaticMeshAsset>::KTypeName);
@@ -236,7 +224,7 @@ private:
 		(void)Reflect->UnregisterType(TypeToken<FPrefabNode>());
 	}
 
-	/// @brief How many of the seven standard types THIS module registered with the asset hub.
+	/// @brief How many of the four standard types THIS module registered with the asset hub.
 	std::size_t RegisteredTypeCount = 0;
 
 	/// @brief How many of the three standard types it registered with the reflection table (B2).

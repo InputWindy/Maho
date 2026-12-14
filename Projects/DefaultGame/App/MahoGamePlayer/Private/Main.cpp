@@ -1,2732 +1,3361 @@
 /// @file
-/// @brief `MahoGamePlayer`: the ZERO-RESIDUE pure Runtime shipping game host (M-F4-A).
+/// @brief `MahoGamePlayer` -- the ONE DefaultGame host executable, in both of its modes.
 ///
-/// What it is: the executable a SHIPPED self-built Maho game boots from. It is the runtime counterpart of
-/// `MahoAgentHost.exe` (which is `TYPE Editor` and deliberately carries the whole MCP / agent-bus /
-/// DCC-import surface), and it is built to a much stricter contract:
+/// PRESENTATION (zero script DLLs on disk):
+///   boots the Runtime presentation modules only (`Paths` .. `ProjectImporter`), loads a native Studio
+///   scene package (`--content-dir` / `--pak`) or the explicit `--demo` 48-cube benchmark, renders, and
+///   captures an honest frame. `Script.dll` / `LuaScript.dll` / `ScriptBindings.dll` are PROBED on disk
+///   (next to this executable) and are added to the startup batch only when all three are present and
+///   `--no-scripts` was not passed -- so a standalone presentation bundle that simply deletes the three
+///   files starts with zero load errors.
 ///
-///   1. **Zero cross-plugin `.lib` import.** The ONLY import library this executable links is
-///      `MahoRuntime` (plus the header-only `*.Interfaces` include paths and `Math` / `Components`), so
-///      `dumpbin /DEPENDENTS` answers exactly `MahoRuntime.dll + MahoCore.dll + CRT + KERNEL32.dll`.
-///      Every capability below -- the ECS, the world, the renderer, the kit, the VFS, the script VM --
-///      is resolved through `Maho::GetService<T>()` at run time, never through a load-time import.
-///   2. **Zero editor residue.** `Config.StartupModules` names ONLY `TYPE Runtime` plugins: no
-///      `MahoMCP`, no `MahoAgentBus`, no `AssimpImporter`, no `MahoAgentHost`. A `runtime` configure
-///      therefore cannot even produce those DLLs, and the shipping output directory stays clean.
-///   3. **Content, not source tree.** The game's assets live in a `Content.mpak` next to the executable
-///      (or in a `--content-dir=<path>`), mounted read-only on the VFS at `/Game`. Nothing here reads a
-///      project source directory, so the same binary runs from `dist/<Game>/` on any machine.
-///   4. **Working directory independence.** `<exe>/Content.mpak` is found through
-///      `IPaths::GetExecutableDir()`, and a relative `--capture` / `--pak` / `--content-dir` is resolved
-///      against that same directory, exactly like every other `Saved/...` artefact this engine writes.
-///      `cd` wherever you like: the game still boots its own content.
-///   5. **No black screens.** The OFPA world restored from `/Game/World/` is checked for a primary
-///      camera and re-framed around its own bounding box when it has none; a package that carries no
-///      world at all gets a small, real demo scene (checkerboard ground + rotating cubes + sun + sky),
-///      so a double-click always shows geometry instead of an empty backdrop.
-///   6. **The game's Lua is the game.** `/Game/game_manifest.json` names the module order and an
-///      optional authored camera pose; without a manifest every `.lua` under `/Game/Scripts/` is loaded
-///      in lexicographic order. Each script is read straight out of the VFS and executed through
-///      `IScriptService::ExecuteString`, so a `.mpak` entry executes exactly like a loose file. A tiny
-///      host-side VFS `require` searcher is installed in Lua so multi-file game logic (`require`
-///      "Systems.Movement") also resolves out of the mount instead of the working directory.
-///   7. **Real 3D PBR content, imported by a plugin it does not link (M-F5-A).** When the package
-///      carries `world_scene_manifest.json` (a converted project bundle: real `.glb` meshes with
-///      multi-material slots, PNG PBR maps, a 3A HDR sky / sun / local industrial lamps and
-///      triangle-mesh collision), the host stages `/Game/**` into a process-private directory and hands
-///      it to `ProjectImporter.dll` through `Maho::GetProjectImporter()::ImportWorld` -- one call, no
-///      half-loaded state, no plugin `.lib`. The local-light table then follows the camera every frame
-///      (`RefreshEnvironmentLights`), and the staged tree plus every GPU handle the import created are
-///      released BEFORE the renderer / device teardown. A package without that manifest is untouched:
-///      it restores its OFPA world (`.mworld` / `.mentity`) exactly as it did before M-F5-A.
+/// SCRIPTED GAME (the three DLLs present):
+///   additionally loads project Lua (`--script=<file>` or `<content-dir>/Scripts/Main.lua`), publishes
+///   `World.*` / `Input.*` / `Time.*` / `Log.*` through `IScriptBindingsService`, feeds a DETERMINISTIC
+///   input schedule, advances the world at a fixed timestep, and verifies a `.mscene` save / load round
+///   trip against an isolated save path (never a source content file).
 ///
-/// Automation switches (all of them work headless AND on a real window):
-///   - `--headless`                     no OS window (automated acceptance / CI);
-///   - `--autoplay`                     drives the Lua convention `OnAutoplayTick(dt, frameIndex)`;
-///   - `--frames=N`                     render N frames and exit (`--headless` defaults to 60, a window
-///                                      to 0 == run until ESC / the close button);
-///   - `--capture=<pngPath>`            writes a REAL presented frame through
-///                                      `IRenderKitService::CaptureFrameToPng` on the second-to-last
-///                                      frame (relative paths resolve against the executable directory);
-///   - `--pak=<path>`                   explicit `.mpak` (a mount failure is a hard, non-zero exit);
-///   - `--content-dir=<path>`           mount a loose content directory read-only at `/Game` instead;
-///   - `--feature-level=desktop|mobile|highend`  the `r.RHI.MaxFeatureLevel` ceiling before the device
-///                                      is created (`mobile` maps onto this engine's `Desktop` tier);
-///   - `--version`                      prints ONE machine-readable self-proof line and exits `0` with no
-///                                      window, no device and no content:
-///                                      `MahoGamePlayer buildType=<Debug|Release|Shipping>
-///                                       shaderMode=<spirv-only|dev-fallback> shaderRevision=<16-hex>`;
-///   - `--shader-library=<path>`         explicit baked `ShaderLibrary.bin` (default `<exe>/ShaderLibrary.bin`).
-///                                      A `MAHO_SPIRV_ONLY` (Shipping) build REQUIRES it and exits `1` when
-///                                      it is missing or its revision is not `KShaderRevision`;
-///   - `--pipeline-cache=<path>`         explicit persisted PSO container (default `<exe>/PipelineCache.bin`),
-///                                      merged into the live `VkPipelineCache` and replayed as a boot-time
-///                                      prewarm pass (`IRHI::LoadPipelineCacheBytes` + the F5r pass).
+/// HONESTY RULES THIS FILE ENFORCES (ME-01 §5):
+///   * the CLI gate runs BEFORE any device is created and BEFORE any output file is touched, and it
+///     registers EVERY declared input (`--content-dir` / `--pak` / `--script` / `--shader-library` /
+///     `--input-script` / `--pipeline-cache`) into one protected-input list FIRST -- so even the
+///     conflicting argument combinations (`--pak` + `--content-dir`, `--demo` + `--content-dir`,
+///     `--demo` + `--pak`) can never write a report or a screenshot over a declared input;
+///   * an output (`--capture` / `--runtime-report` / `--save-file` / `--pipeline-cache`) may not alias
+///     another output, may not target or sit inside a protected input, and may not name a directory;
+///   * a capture is written to a UNIQUE attempt temp file, re-read for its exact byte size and SHA-256
+///     (through `Maho::FContentHasher`), and only THEN promoted over `--capture` -- and only when the
+///     whole run succeeded. Any failure deletes the temp file and removes a stale image at the
+///     destination, so `captured=true` can never describe a picture from an earlier run;
+///   * an ABSENT optional script callback is not an error; a DEFINED callback that throws is (the run
+///     halts immediately with `scriptErrorStage` / `scriptError` / `framesCompleted` recorded);
+///   * Vulkan validation counters and the GPU live-handle / reclaimed-leak counts are read at the only
+///     two instants that make them meaningful (after every owner released its handles, and again AFTER
+///     `ShutdownDevice`), and a non-zero value of any of them fails the run.
 ///
-/// Every frame is exactly: poll input -> publish the `Input.*` snapshot -> optional Lua autoplay / play
-/// tick -> `IGameWorld::BuildFrame` -> `IRenderService::BuildFrame` -> wait for the submit task.
+/// LIFECYCLE NOTE (load-bearing): `FEngineRuntime::Run` unloads every module before it returns, so the
+/// whole honest teardown -- world release, service shutdowns, the R13/R14 counter reads, the capture
+/// promotion and the report -- happens INSIDE the final frame callback, while the services are still
+/// loaded. Nothing in this file touches a service pointer after `Run` returns.
 ///
-/// Teardown order is load-bearing and is asserted by the run itself:
-/// `ScriptBindings->UnbindAll()` -> `IRenderService::Shutdown()` -> `IRHI::ShutdownDevice()` ->
-/// `FEngineRuntime::Shutdown()`. The one-line summary
-/// `[MahoGamePlayer] pakMounted=... entities=... scripts=... frames=... captured=... autoplayCompleted=...
-/// validationErrors=... failures=...` is printed to `stdout` at the very end, and the process exits `0`
-/// only when `failures == 0`.
+/// Everything the player drives is resolved through `Maho::GetService<T>()` on a header-only
+/// `*.Interfaces` target, so this executable links NO plugin import library (R3).
+
+#include <Runtime/CommandLine.h>
+#include <Runtime/EngineRuntime.h>
 
 #include <Asset/IAsset.h>
+#include <Atmosphere/IAtmosphere.h>
 #include <Components/StandardComponents.h>
 #include <Config/IConfig.h>
-#include <Core/MahoCore.h>
-#include <Core/Task/TaskSystem.h>
+#include <ECS/IECS.h>
 #include <GameWorld/IGameWorld.h>
-#include <Material/IMaterial.h>
 #include <Math/IMath.h>
+#include <Material/IMaterial.h>
 #include <Paths/IPaths.h>
 #include <Platform/IPlatform.h>
-// M-F5-A: INCLUDE PATH ONLY. `IProjectImporter.h` is header-only (`ProjectImporter.Interfaces`), the
-// service is resolved through `Maho::GetProjectImporter()` at run time, so this host never imports
-// `ProjectImporter.dll` at load time -- a build without it degrades to "no project bundle" instead of
-// failing to start.
+#include <PostProcess/IPostProcess.h>
 #include <ProjectImporter/IProjectImporter.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <RenderKit/IRenderKit.h>
-#include <Runtime/EngineRuntime.h>
 #include <SceneMirror/ISceneMirror.h>
 #include <Script/IScript.h>
 #include <ScriptBindings/IScriptBindings.h>
-// F3-F7 / M5-2: INCLUDE PATH ONLY (`ShaderProgram.Interfaces`). `IShaderProgramLibrary` is installed from
-// `Config.StartupModules` exactly like every other plugin and reached through `Maho::GetShaderProgramLibrary()`,
-// so `ShaderProgram.dll` is never linked here. This host is the one place a SHIPPED build proves the baked
-// library is what it draws from: it loads `ShaderLibrary.bin` with `KShaderRevision` and refuses to start
-// (exit 1) when a `MAHO_SPIRV_ONLY` build has none.
+#include <Shader/ContentHash.h>
 #include <Shader/IShaderProgramLibrary.h>
-// The build-time deterministic revision (`cmake/MahoShaderRevision.cmake`): a single 64-bit value derived
-// from every `.glsl` / `.block` / compiler source byte in the tree, exposed as both the integer and its
-// 16-hex spelling. It is what a `MHSL` container must match and what `--version` prints.
 #include <ShaderRevision.generated.h>
-#include <StandardAssets/StandardAssets.h>
 #include <VFS/IVFS.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
-#include <set>
-#include <span>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#	ifndef WIN32_LEAN_AND_MEAN
+#		define WIN32_LEAN_AND_MEAN
+#	endif
+#	ifndef NOMINMAX
+#		define NOMINMAX
+#	endif
+#	include <Windows.h>
+// `Windows.h` defines `CreateWindow` as a macro while `IPlatform::CreateWindow` is a member of our own
+// interface, so the macro must go before the first `Platform->CreateWindow(...)` call.
+#	ifdef CreateWindow
+#		undef CreateWindow
+#	endif
+#endif
+
 namespace
 {
 
-// ── The virtual key codes this host reacts to (the Platform plugin publishes raw Win32 `VK_*`) ──────
-constexpr std::uint32_t KVkEscape = 0x1Bu;
+using FClock     = std::chrono::steady_clock;
+using FTimePoint = FClock::time_point;
 
-/// @brief `VK_TAB`: releases the cursor lock, so a windowed game never traps the mouse.
-constexpr std::uint32_t KVkTab = 0x09u;
+constexpr const char* KAppName = "MahoGamePlayer";
 
-/// @brief Frames a `--headless` run renders when the caller gave no explicit `--frames=N`.
-constexpr std::uint64_t KDefaultHeadlessFrames = 60;
+/// @brief How many bytes of a file's header the capture verification inspects (the PNG signature).
+constexpr std::size_t KCaptureSignatureBytes = 8u;
 
-/// @brief The VFS mount point every content lookup goes through.
-constexpr std::string_view KContentMountPoint = "/Game";
+/// @brief The eight bytes every PNG starts with, so a capture can never be a text file that a failed
+///        write left behind.
+constexpr std::array<std::uint8_t, KCaptureSignatureBytes> KPngSignature{ 0x89u, 0x50u, 0x4Eu,
+	0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
 
-/// @brief A mount priority that beats every other mount of the same point (patch / mod layering).
-constexpr std::int32_t KContentMountPriority = 100;
+/// @brief Upper bound on a requested viewport edge. The device probes its real limit later; this only
+///        rejects an argument that cannot be a real extent.
+constexpr std::int64_t KMaxViewportEdge = 16384;
 
-/// @brief Log / summary prefix, so a line is attributable in a merged CI transcript.
-constexpr const char* KHostTag = "[MahoGamePlayer]";
-
-// ── `--version`'s two build-shape facts (M5-2) ────────────────────────────────────────────────────
-//
-// Both are read from the SAME per-configuration macros `cmake/MahoBuildConfig.cmake` defines, which is what
-// makes the printed line evidence about this binary rather than a string someone typed:
-//   * `buildType`  <- `MAHO_BUILD_SHIPPING` / `MAHO_BUILD_RELEASE` / `MAHO_BUILD_DEBUG`
-//                     (`$<CONFIG:...>`, so it is the configuration that was really compiled);
-//   * `shaderMode` <- `MAHO_SPIRV_ONLY`. `spirv-only` means the fallback-compiler path was COMPILED OUT of
-//     `ShaderProgram.dll` / `Material.dll` and no compiler module is started; `dev-fallback` means this
-//     build can still compile GLSL in process.
-//
-// They are queried independently on purpose: a build that claimed `Shipping` but kept the fallback would be
-// a real (and fatal) inconsistency, and printing both is what makes it visible instead of assumed away.
-#if defined(MAHO_BUILD_SHIPPING) && MAHO_BUILD_SHIPPING
-constexpr const char* KBuildTypeName = "Shipping";
-#elif defined(MAHO_BUILD_RELEASE) && MAHO_BUILD_RELEASE
-constexpr const char* KBuildTypeName = "Release";
-#elif defined(MAHO_BUILD_DEBUG) && MAHO_BUILD_DEBUG
-constexpr const char* KBuildTypeName = "Debug";
-#else
-// A configuration that defines none of them is not one of the three presets R7 allows; naming it keeps
-// `--version` honest instead of silently reporting the wrong build shape.
-constexpr const char* KBuildTypeName = "Unknown";
-#endif
-
-#if defined(MAHO_SPIRV_ONLY) && MAHO_SPIRV_ONLY
-constexpr const char* KShaderModeName = "spirv-only";
-#else
-constexpr const char* KShaderModeName = "dev-fallback";
-#endif
+/// @brief The script backend this player can drive (and probe for optional callbacks).
+constexpr std::string_view KSupportedScriptLanguage = "Lua";
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// Path / text helpers (UTF-8 in, native `std::filesystem::path` out, never throwing)
+// 0) Small, dependency-free helpers (time, text, numbers, paths, files, hashing)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-[[nodiscard]] std::string ToUtf8(const std::filesystem::path& Path)
+[[nodiscard]] FTimePoint Now() noexcept
 {
-	const std::u8string Utf8 = Path.u8string();
-	return std::string(reinterpret_cast<const char*>(Utf8.data()), Utf8.size());
+	return FClock::now();
 }
 
-/// @brief Converts UTF-8 text into a native path WITHOUT ever throwing.
-///
-/// Two spellings reach this function and both must work: UTF-8 (anything the engine built, e.g.
-/// `Paths->GetExecutableDir() / "Saved"`) and the process's own narrow encoding (a `--capture=<path>`
-/// handed in through `argv`, which on a CJK install is NOT valid UTF-8). The UTF-8 constructor is tried
-/// first and a malformed sequence falls back to the narrow one -- a path argument must never abort a
-/// run, and a workspace under `.../书架/...` is exactly the case that used to.
-[[nodiscard]] std::filesystem::path PathFromUtf8(std::string_view Text)
+[[nodiscard]] double ElapsedMs(FTimePoint Begin, FTimePoint End) noexcept
 {
-	const std::u8string Utf8(reinterpret_cast<const char8_t*>(Text.data()), Text.size());
-	try
-	{
-		return std::filesystem::path(Utf8);
-	}
-	catch (const std::exception&)
-	{
-		return std::filesystem::path(std::string(Text));
-	}
+	const std::chrono::duration<double, std::milli> Span = End - Begin;
+	return Span.count();
 }
 
-[[nodiscard]] bool EqualsIgnoreCase(std::string_view Lhs, std::string_view Rhs) noexcept
+[[nodiscard]] std::string_view TrimAscii(std::string_view Text) noexcept
 {
-	if (Lhs.size() != Rhs.size())
+	auto IsSpace = [](char Character) noexcept
 	{
-		return false;
-	}
-	for (std::size_t Index = 0; Index < Lhs.size(); ++Index)
-	{
-		const auto Left       = static_cast<unsigned char>(Lhs[Index]);
-		const auto Right      = static_cast<unsigned char>(Rhs[Index]);
-		const auto LowerLeft  = static_cast<unsigned char>((Left >= 'A' && Left <= 'Z') ? Left + 32 : Left);
-		const auto LowerRight = static_cast<unsigned char>((Right >= 'A' && Right <= 'Z') ? Right + 32 : Right);
-		if (LowerLeft != LowerRight)
-		{
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] bool EndsWith(std::string_view Text, std::string_view Suffix) noexcept
-{
-	return Text.size() >= Suffix.size() && Text.compare(Text.size() - Suffix.size(), Suffix.size(), Suffix) == 0;
-}
-
-/// @brief `Scripts\Systems\Movement.lua` -> `Scripts/Systems/Movement.lua` (mount-relative form).
-///
-/// A manifest authored on Windows, a `.mpak` TOC entry authored on Linux and a hand-written CLI argument
-/// all have to land on the same virtual path, so every separator is normalized here -- the ONE place
-/// that decides what a "relative content path" means.
-[[nodiscard]] std::string NormalizeContentRelativePath(std::string_view Path)
-{
-	std::string Out;
-	Out.reserve(Path.size() + 1);
-	bool bPreviousWasSlash = true; // collapses a leading '/' as well as a duplicated one
-	for (const char Character : Path)
-	{
-		const char Normalized = (Character == '\\') ? '/' : Character;
-		if (Normalized == '/')
-		{
-			if (bPreviousWasSlash)
-			{
-				continue;
-			}
-			bPreviousWasSlash = true;
-			Out.push_back('/');
-			continue;
-		}
-		bPreviousWasSlash = false;
-		Out.push_back(Normalized);
-	}
-	if (Out.size() > 2 && Out[0] == '.' && Out[1] == '/')
-	{
-		Out.erase(0, 2);
-	}
-	return Out;
-}
-
-/// @brief The canonical virtual path of one mount-relative content path
-///        (`"Scripts/a.lua"` -> `"/Game/Scripts/a.lua"`).
-[[nodiscard]] std::string ToContentVirtualPath(std::string_view RelativePath)
-{
-	std::string Virtual(KContentMountPoint);
-	const std::string Normalized = NormalizeContentRelativePath(RelativePath);
-	if (!Normalized.empty())
-	{
-		Virtual.push_back('/');
-		Virtual.append(Normalized);
-	}
-	return Virtual;
-}
-
-/// @brief Reads one file out of the VFS as UTF-8 text, dropping a UTF-8 BOM.
-///
-/// The BOM matters: a Lua chunk that starts with `EF BB BF` fails to compile with a message that looks
-/// like a syntax error in the game's own first line, so the host strips it instead of forwarding it.
-[[nodiscard]] bool ReadContentText(Maho::IVirtualFileSystem& Vfs, std::string_view VirtualPath,
-	std::string& OutText)
-{
-	std::vector<std::byte> Bytes;
-	if (!Vfs.ReadFile(VirtualPath, Bytes))
-	{
-		OutText.clear();
-		return false;
-	}
-
-	std::size_t Start = 0;
-	if (Bytes.size() >= 3 && std::to_integer<unsigned char>(Bytes[0]) == 0xEF
-		&& std::to_integer<unsigned char>(Bytes[1]) == 0xBB
-		&& std::to_integer<unsigned char>(Bytes[2]) == 0xBF)
-	{
-		Start = 3;
-	}
-	if (Start >= Bytes.size())
-	{
-		OutText.clear();
-		return true;
-	}
-	OutText.assign(reinterpret_cast<const char*>(Bytes.data()) + Start, Bytes.size() - Start);
-	return true;
-}
-
-[[nodiscard]] bool WritePhysicalFile(const std::filesystem::path& Destination,
-	std::span<const std::byte> Bytes)
-{
-	std::error_code ErrorCode;
-	if (!Destination.parent_path().empty())
-	{
-		std::filesystem::create_directories(Destination.parent_path(), ErrorCode);
-	}
-	std::ofstream File(Destination, std::ios::binary | std::ios::trunc);
-	if (!File.is_open())
-	{
-		return false;
-	}
-	if (!Bytes.empty())
-	{
-		File.write(reinterpret_cast<const char*>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()));
-	}
-	return !File.fail();
-}
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// A minimal, string-aware JSON reader (the `game_manifest.json` subset)
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-//
-// Deliberately NOT a general parser: the manifest format this host has to read is tiny and fixed-shape,
-// and pulling a full JSON engine into a shipping executable for two fields would be the kind of
-// dependency a zero-residue host exists to avoid. Every scanner below is string-literal aware, so a
-// `"camera"` inside a description string can never be mistaken for the key.
-
-/// @brief Cuts the raw JSON value that starts at `Begin` (quotes / brackets included).
-[[nodiscard]] std::string_view JsonScanValue(std::string_view Text, std::size_t Begin)
-{
-	if (Begin >= Text.size())
-	{
-		return {};
-	}
-	const char First = Text[Begin];
-	if (First == '"')
-	{
-		std::size_t End = Begin + 1;
-		while (End < Text.size())
-		{
-			if (Text[End] == '\\')
-			{
-				End += 2;
-				continue;
-			}
-			if (Text[End] == '"')
-			{
-				++End;
-				break;
-			}
-			++End;
-		}
-		return Text.substr(Begin, End - Begin);
-	}
-	if (First == '{' || First == '[')
-	{
-		int         Depth   = 0;
-		bool        bString = false;
-		std::size_t End     = Begin;
-		for (; End < Text.size(); ++End)
-		{
-			const char Character = Text[End];
-			if (bString)
-			{
-				if (Character == '\\')
-				{
-					++End;
-				}
-				else if (Character == '"')
-				{
-					bString = false;
-				}
-				continue;
-			}
-			if (Character == '"')
-			{
-				bString = true;
-				continue;
-			}
-			if (Character == '{' || Character == '[')
-			{
-				++Depth;
-				continue;
-			}
-			if (Character == '}' || Character == ']')
-			{
-				--Depth;
-				if (Depth == 0)
-				{
-					++End;
-					break;
-				}
-			}
-		}
-		return Text.substr(Begin, End - Begin);
-	}
-	std::size_t End = Begin;
-	while (End < Text.size() && Text[End] != ',' && Text[End] != '}' && Text[End] != ']')
-	{
-		++End;
-	}
-	while (End > Begin && (Text[End - 1] == ' ' || Text[End - 1] == '\n' || Text[End - 1] == '\r'
-			|| Text[End - 1] == '\t'))
-	{
-		--End;
-	}
-	return Text.substr(Begin, End - Begin);
-}
-
-/// @brief The raw value of `Key` anywhere in the document (first match, string-aware).
-[[nodiscard]] std::string_view JsonFindRaw(std::string_view Object, std::string_view Key)
-{
-	if (Key.empty())
-	{
-		return {};
-	}
-	bool bInString = false;
-	for (std::size_t Cursor = 0; Cursor < Object.size(); ++Cursor)
-	{
-		const char Character = Object[Cursor];
-		if (bInString)
-		{
-			if (Character == '\\')
-			{
-				++Cursor;
-			}
-			else if (Character == '"')
-			{
-				bInString = false;
-			}
-			continue;
-		}
-		if (Character != '"')
-		{
-			continue;
-		}
-		const std::size_t KeyEnd = Cursor + 1 + Key.size();
-		if (KeyEnd < Object.size() && Object.compare(Cursor + 1, Key.size(), Key) == 0
-			&& Object[KeyEnd] == '"')
-		{
-			std::size_t After = KeyEnd + 1;
-			while (After < Object.size() && (Object[After] == ' ' || Object[After] == '\t'
-					|| Object[After] == '\n' || Object[After] == '\r'))
-			{
-				++After;
-			}
-			if (After < Object.size() && Object[After] == ':')
-			{
-				++After;
-				while (After < Object.size() && (Object[After] == ' ' || Object[After] == '\t'
-						|| Object[After] == '\n' || Object[After] == '\r'))
-				{
-					++After;
-				}
-				return JsonScanValue(Object, After);
-			}
-		}
-		bInString = true; // skip to the closing quote of this non-matching string
-	}
-	return {};
-}
-
-/// @brief Decodes one quoted JSON string (`RawQuoted` includes the surrounding quotes).
-[[nodiscard]] std::string JsonDecodeString(std::string_view RawQuoted)
-{
-	if (RawQuoted.size() < 2 || RawQuoted.front() != '"')
-	{
-		return std::string(RawQuoted);
-	}
-	std::string Out;
-	Out.reserve(RawQuoted.size());
-	for (std::size_t Index = 1; Index + 1 < RawQuoted.size(); ++Index)
-	{
-		const char Character = RawQuoted[Index];
-		if (Character != '\\' || Index + 2 >= RawQuoted.size())
-		{
-			Out.push_back(Character);
-			continue;
-		}
-		const char Escape = RawQuoted[++Index];
-		switch (Escape)
-		{
-		case '"':  Out.push_back('"'); break;
-		case '\\': Out.push_back('\\'); break;
-		case '/':  Out.push_back('/'); break;
-		case 'b':  Out.push_back('\b'); break;
-		case 'f':  Out.push_back('\f'); break;
-		case 'n':  Out.push_back('\n'); break;
-		case 'r':  Out.push_back('\r'); break;
-		case 't':  Out.push_back('\t'); break;
-		default:   Out.push_back(Escape); break;
-		}
-	}
-	return Out;
-}
-
-/// @brief Every string item of a raw JSON array (`{}` / non-array answers an empty list).
-[[nodiscard]] std::vector<std::string> JsonStringArray(std::string_view Array)
-{
-	std::vector<std::string> Items;
-	if (Array.size() < 2 || Array.front() != '[')
-	{
-		return Items;
-	}
-	std::size_t Cursor = 1;
-	while (Cursor < Array.size())
-	{
-		while (Cursor < Array.size() && (Array[Cursor] == ' ' || Array[Cursor] == ',' || Array[Cursor] == '\n'
-				|| Array[Cursor] == '\r' || Array[Cursor] == '\t'))
-		{
-			++Cursor;
-		}
-		if (Cursor >= Array.size() || Array[Cursor] == ']')
-		{
-			break;
-		}
-		const std::string_view Item = JsonScanValue(Array, Cursor);
-		if (Item.empty())
-		{
-			break;
-		}
-		if (Item.front() == '"')
-		{
-			Items.push_back(JsonDecodeString(Item));
-		}
-		Cursor += Item.size();
-	}
-	return Items;
-}
-
-/// @brief The three numbers of a raw JSON `[x, y, z]` array (`false` when it is not one).
-[[nodiscard]] bool JsonNumberTriple(std::string_view Raw, double& OutX, double& OutY, double& OutZ)
-{
-	if (Raw.size() < 2 || Raw.front() != '[')
-	{
-		return false;
-	}
-	std::array<double, 3> Values{};
-	std::size_t           Cursor = 1;
-	std::size_t           Found  = 0;
-	while (Cursor < Raw.size() && Found < 3)
-	{
-		while (Cursor < Raw.size() && (Raw[Cursor] == ' ' || Raw[Cursor] == ',' || Raw[Cursor] == '\n'
-				|| Raw[Cursor] == '\r' || Raw[Cursor] == '\t'))
-		{
-			++Cursor;
-		}
-		if (Cursor >= Raw.size() || Raw[Cursor] == ']')
-		{
-			break;
-		}
-		const std::string_view Item = JsonScanValue(Raw, Cursor);
-		if (Item.empty())
-		{
-			break;
-		}
-		Values[Found++] = std::strtod(std::string(Item).c_str(), nullptr);
-		Cursor += Item.size();
-	}
-	if (Found < 3)
-	{
-		return false;
-	}
-	OutX = Values[0];
-	OutY = Values[1];
-	OutZ = Values[2];
-	return true;
-}
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// `game_manifest.json`: the game's own table of contents
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-
-/// @brief What `/Game/game_manifest.json` says about the game (every field optional).
-struct FGameManifest
-{
-	/// @brief Lua module order, mount-relative (`"Scripts/Systems/Movement.lua"`).
-	std::vector<std::string> ScriptPaths;
-
-	/// @brief `true` when the manifest authored a camera pose (the host then uses it verbatim).
-	bool bHasCamera = false;
-
-	/// @brief The authored camera eye (`camera.position`).
-	Maho::FVec3 CameraPosition{ 14.0f, 3.0f, 14.0f };
-
-	/// @brief The authored camera target (`camera.target`).
-	Maho::FVec3 CameraTarget{ 0.0f, 1.0f, 0.0f };
-};
-
-[[nodiscard]] FGameManifest ParseGameManifest(std::string_view Text)
-{
-	FGameManifest Manifest;
-
-	for (const std::string& Entry : JsonStringArray(JsonFindRaw(Text, "scripts")))
-	{
-		const std::string Normalized = NormalizeContentRelativePath(Entry);
-		if (!Normalized.empty())
-		{
-			Manifest.ScriptPaths.push_back(Normalized);
-		}
-	}
-
-	const std::string_view Camera = JsonFindRaw(Text, "camera");
-	if (Camera.size() >= 2 && Camera.front() == '{')
-	{
-		double X = 0.0;
-		double Y = 0.0;
-		double Z = 0.0;
-		if (JsonNumberTriple(JsonFindRaw(Camera, "position"), X, Y, Z))
-		{
-			Manifest.CameraPosition = Maho::FVec3{ static_cast<float>(X), static_cast<float>(Y),
-				static_cast<float>(Z) };
-			Manifest.bHasCamera = true;
-		}
-		if (JsonNumberTriple(JsonFindRaw(Camera, "target"), X, Y, Z))
-		{
-			Manifest.CameraTarget = Maho::FVec3{ static_cast<float>(X), static_cast<float>(Y),
-				static_cast<float>(Z) };
-			Manifest.bHasCamera = true;
-		}
-	}
-	return Manifest;
-}
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// The demo scene's own gameplay system
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-
-/// @brief Integrates every `FVelocityComponent` into its transform -- the "something is alive" signal.
-///
-/// It exists for the ZERO-CONTENT case only (a bare `MahoGamePlayer.exe` double-clicked out of the build
-/// directory): with no `.mpak` and no `--content-dir` there is no game logic to run, and a static picture
-/// would make "did the frame loop really tick?" impossible to see. The parallel task it schedules also
-/// proves the ECS ledger + the host task system are live in the shipping build.
-class FDemoSpinSystem final : public Maho::IGameWorldSystem
-{
-public:
-	[[nodiscard]] std::string_view GetName() const noexcept override { return "MahoGamePlayer.DemoSpin"; }
-
-	void RegisterTasks(Maho::FTaskSystem& Tasks, Maho::IGameWorld& World, const Maho::FFrameAdvance& Adv,
-		double Dt) override
-	{
-		(void)Adv;
-		const float Delta = static_cast<float>(Dt);
-		(void)World.Query().WithAll<Maho::FTransformComponent, Maho::FVelocityComponent>()
-			.ScheduleParallel(Tasks, "MahoGamePlayer.DemoSpin",
-				[Delta](Maho::FTransformComponent& Transform, const Maho::FVelocityComponent& Velocity)
-				{
-					Transform.RotationEuler = Transform.RotationEuler + Velocity.AngularVelocity * Delta;
-				});
-	}
-};
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// The scene helpers: framing, the guaranteed primary camera, the zero-content demo scene
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-
-/// @brief Axis-aligned bounds of every entity that owns a transform (a `scale/2` box per entity).
-struct FSceneBounds
-{
-	bool        bValid = false;
-	Maho::FVec3 Min{ 0.0f, 0.0f, 0.0f };
-	Maho::FVec3 Max{ 0.0f, 0.0f, 0.0f };
-};
-
-[[nodiscard]] FSceneBounds ComputeSceneBounds(Maho::IGameWorld& World)
-{
-	FSceneBounds Bounds;
-	(void)World.Query().WithAll<Maho::FTransformComponent>().ForEach(
-		[&Bounds](Maho::FEntity Entity, const Maho::FTransformComponent& Transform)
-		{
-			(void)Entity;
-			const Maho::FVec3 Half{ std::fabs(Transform.Scale.X) * 0.5f,
-				std::fabs(Transform.Scale.Y) * 0.5f, std::fabs(Transform.Scale.Z) * 0.5f };
-			const Maho::FVec3 Low  = Transform.Position - Half;
-			const Maho::FVec3 High = Transform.Position + Half;
-			if (!Bounds.bValid)
-			{
-				Bounds.bValid = true;
-				Bounds.Min    = Low;
-				Bounds.Max    = High;
-				return;
-			}
-			Bounds.Min = Maho::FVec3{ (std::min)(Bounds.Min.X, Low.X), (std::min)(Bounds.Min.Y, Low.Y),
-				(std::min)(Bounds.Min.Z, Low.Z) };
-			Bounds.Max = Maho::FVec3{ (std::max)(Bounds.Max.X, High.X), (std::max)(Bounds.Max.Y, High.Y),
-				(std::max)(Bounds.Max.Z, High.Z) };
-		});
-	return Bounds;
-}
-
-[[nodiscard]] bool HasPrimaryCamera(Maho::IGameWorld& World)
-{
-	bool bFound = false;
-	(void)World.Query().WithAll<Maho::FCameraComponent>().ForEach(
-		[&bFound](Maho::FEntity Entity, const Maho::FCameraComponent& Camera)
-		{
-			(void)Entity;
-			if (Camera.bPrimary)
-			{
-				bFound = true;
-			}
-		});
-	return bFound;
-}
-
-/// @brief Creates the guaranteed primary camera and returns its entity.
-///
-/// The default framing is the documented `(14, 3, 14) -> (0, 1, 0)` eye. A world whose content is NOT
-/// around the origin (a converted level's coordinates are routinely hundreds of metres out) would be
-/// completely off screen at that fixed pose, so the bounds the caller already measured decide: a far or
-/// large scene is framed from its own centre at a distance proportional to its radius, which is what
-/// makes "the first frame shows the real geometry" true for ANY shipped content, not just for the demo.
-[[nodiscard]] Maho::FEntity CreatePrimaryCamera(Maho::IGameWorld& World, const FSceneBounds& Bounds,
-	bool bUseFixedPose, const Maho::FVec3& FixedPosition, const Maho::FVec3& FixedTarget)
-{
-	Maho::FVec3 Position{ 14.0f, 3.0f, 14.0f };
-	Maho::FVec3 Target{ 0.0f, 1.0f, 0.0f };
-
-	if (bUseFixedPose)
-	{
-		Position = FixedPosition;
-		Target   = FixedTarget;
-	}
-	else if (Bounds.bValid)
-	{
-		const Maho::FVec3 Center = (Bounds.Min + Bounds.Max) * 0.5f;
-		const Maho::FVec3 Extent = (Bounds.Max - Bounds.Min) * 0.5f;
-		const float       Radius = (std::max)(Extent.Length(), 1.0f);
-		if (Radius > 12.0f || Center.Length() > 8.0f)
-		{
-			const Maho::FVec3 Direction = Maho::FVec3{ 0.62f, 0.42f, 0.62f }.Normalized();
-			const float       Distance  = std::clamp(Radius * 2.6f, 16.0f, 900.0f);
-			Position = Center + Direction * Distance;
-			Target   = Center;
-		}
-	}
-
-	Maho::FTransformComponent Pose;
-	Pose.Position = Position;
-
-	Maho::FCameraComponent Lens;
-	Lens.Target      = Target;
-	Lens.Up          = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
-	Lens.FovYRadians = 60.0f * Maho::KDegToRad;
-	Lens.NearZ       = 0.1f;
-	Lens.FarZ        = 500.0f;
-	Lens.bPrimary    = true;
-
-	const Maho::FEntity Camera =
-		World.CreateEntity<Maho::FTransformComponent, Maho::FCameraComponent>(Pose, Lens);
-	if (!Camera.IsValid())
-	{
-		return Camera;
-	}
-	std::printf("%s camera=created position=(%.2f, %.2f, %.2f) target=(%.2f, %.2f, %.2f)\n", KHostTag,
-		static_cast<double>(Position.X), static_cast<double>(Position.Y), static_cast<double>(Position.Z),
-		static_cast<double>(Target.X), static_cast<double>(Target.Y), static_cast<double>(Target.Z));
-	return Camera;
-}
-
-/// @brief Builds the zero-content demo scene: checkerboard ground + coloured objects + a real sun / sky.
-///
-/// Nothing here is a placeholder shape: the ground samples a procedurally registered albedo texture and
-/// the objects carry distinct per-object colours and angular velocities, so the very first frame has
-/// colour, lighting, a horizon and motion -- i.e. a person who double-clicks the executable can tell
-/// within one second that the engine, the device, the pipeline and the frame loop are all alive.
-void BuildDemoScene(Maho::IGameWorld& World, Maho::IAssetService* Asset, Maho::IRenderKitService& Kit)
-{
-	Maho::FRHITextureHandle CheckerTexture{};
-	if (Asset != nullptr)
-	{
-		const Maho::FAssetHandle CheckerAsset = Asset->RegisterAsset("procedural://MahoGamePlayerChecker",
-			Maho::MakeCheckerTextureAsset(128, 128, 16));
-		if (CheckerAsset.IsValid())
-		{
-			CheckerTexture = Kit.ResolveTextureAsset(CheckerAsset);
-		}
-	}
-
-	Maho::FTransformComponent GroundPose;
-	GroundPose.Position = Maho::FVec3{ 0.0f, -1.0f, 0.0f };
-	GroundPose.Scale    = Maho::FVec3{ 40.0f, 1.0f, 40.0f };
-	Maho::FMeshRenderComponent GroundMesh;
-	GroundMesh.MeshId        = static_cast<std::uint32_t>(Maho::EBuiltinMesh::Plane);
-	GroundMesh.BaseColor     = Maho::FVec4{ 0.34f, 0.36f, 0.40f, 1.0f };
-	GroundMesh.AlbedoTexture = CheckerTexture;
-	GroundMesh.bVisible      = true;
-	(void)World.CreateEntity<Maho::FTransformComponent, Maho::FMeshRenderComponent>(GroundPose, GroundMesh);
-
-	// Nine objects in a 3x3 grid: cubes and spheres, each with its own colour and spin. The palette is a
-	// FIXED table rather than an HSV sweep so the demo frame is byte-deterministic across runs.
-	struct FDemoSwatch
-	{
-		Maho::EBuiltinMesh Mesh;
-		Maho::FVec4        Color;
+		return Character == ' ' || Character == '\t' || Character == '\r' || Character == '\n'
+			|| Character == '\v' || Character == '\f';
 	};
-	static constexpr FDemoSwatch KSwatches[] = {
-		{ Maho::EBuiltinMesh::Cube,   Maho::FVec4{ 0.90f, 0.28f, 0.22f, 1.0f } },
-		{ Maho::EBuiltinMesh::Cube,   Maho::FVec4{ 0.95f, 0.62f, 0.16f, 1.0f } },
-		{ Maho::EBuiltinMesh::Sphere, Maho::FVec4{ 0.88f, 0.86f, 0.28f, 1.0f } },
-		{ Maho::EBuiltinMesh::Cube,   Maho::FVec4{ 0.32f, 0.72f, 0.32f, 1.0f } },
-		{ Maho::EBuiltinMesh::Sphere, Maho::FVec4{ 0.22f, 0.66f, 0.72f, 1.0f } },
-		{ Maho::EBuiltinMesh::Cube,   Maho::FVec4{ 0.24f, 0.42f, 0.86f, 1.0f } },
-		{ Maho::EBuiltinMesh::Sphere, Maho::FVec4{ 0.56f, 0.32f, 0.84f, 1.0f } },
-		{ Maho::EBuiltinMesh::Cube,   Maho::FVec4{ 0.86f, 0.34f, 0.66f, 1.0f } },
-		{ Maho::EBuiltinMesh::Sphere, Maho::FVec4{ 0.78f, 0.78f, 0.86f, 1.0f } },
-	};
-	constexpr int KDemoObjectCount = static_cast<int>(std::size(KSwatches));
-
-	for (int Index = 0; Index < KDemoObjectCount; ++Index)
+	while (!Text.empty() && IsSpace(Text.front()))
 	{
-		const int Column = Index % 3;
-		const int Row    = Index / 3;
-
-		Maho::FTransformComponent Transform;
-		Transform.Position = Maho::FVec3{ (static_cast<float>(Column) - 1.0f) * 3.2f, 0.9f,
-			(static_cast<float>(Row) - 1.0f) * 3.2f };
-		Transform.RotationEuler = Maho::FVec3{ 0.0f, static_cast<float>(Index) * 0.41f, 0.0f };
-
-		Maho::FVelocityComponent Velocity;
-		Velocity.AngularVelocity = Maho::FVec3{ 0.10f * static_cast<float>((Index % 3) + 1),
-			0.55f + 0.05f * static_cast<float>(Index % 4), 0.12f * static_cast<float>((Index % 2) + 1) };
-
-		Maho::FMeshRenderComponent Mesh;
-		Mesh.MeshId    = static_cast<std::uint32_t>(KSwatches[Index].Mesh);
-		Mesh.BaseColor = KSwatches[Index].Color;
-		Mesh.bVisible  = true;
-		if (Index % 2 == 0)
-		{
-			Mesh.AlbedoTexture = CheckerTexture;
-		}
-
-		(void)World.CreateEntity<Maho::FTransformComponent, Maho::FVelocityComponent,
-			Maho::FMeshRenderComponent>(Transform, Velocity, Mesh);
+		Text.remove_prefix(1);
 	}
+	while (!Text.empty() && IsSpace(Text.back()))
+	{
+		Text.remove_suffix(1);
+	}
+	return Text;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// The OFPA world restore: `/Game/World/**` -> a private temp directory -> the official loader
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-//
-// `IGameWorld::LoadWorldPackageFromDirectory` is the ONLY supported reader of the `.mworld` /
-// `.mentity` / `.mcluster` / `.mlayer` / `world_scene_manifest.json` family, and it is the exact code
-// path `MahoSandbox` grades, so re-parsing those documents here would be a second, diverging format
-// implementation. The host therefore extracts the packaged bytes into a disposable directory, hands that
-// directory to the loader, and deletes it IMMEDIATELY after the package has been spawned -- which reuses
-// 100% of the official parsing logic with zero duplicated format code.
-
-/// @brief `true` when a content file is part of the OFPA world document family.
-[[nodiscard]] bool IsWorldDocumentPath(std::string_view Path) noexcept
+[[nodiscard]] std::string ToLowerAscii(std::string_view Text)
 {
-	if (EndsWith(Path, ".mworldfx.json") || EndsWith(Path, "world_scene_manifest.json")
-		|| EndsWith(Path, "benchmark_cameras.json"))
+	std::string Result(Text);
+	for (char& Character : Result)
 	{
-		return true;
-	}
-	return EndsWith(Path, ".mworld") || EndsWith(Path, ".mentity") || EndsWith(Path, ".mcluster")
-		|| EndsWith(Path, ".mlayer");
-}
-
-/// @brief What the world restore produced (`SpawnedEntities == 0` means "no world content at all").
-struct FWorldRestoreResult
-{
-	bool        bDocumentsFound = false;
-	bool        bPackageLoaded  = false;
-	std::size_t SpawnedEntities = 0;
-	std::string WorldName;
-	std::string ErrorText;
-};
-
-/// @brief Restores `/Game/World/**` (or a flat `/Game/*` world) into the active ECS container.
-/// @param TempRoot Disposable directory the packaged documents are materialized in; removed before return.
-[[nodiscard]] FWorldRestoreResult RestoreWorldFromContent(Maho::IVirtualFileSystem& Vfs,
-	Maho::IGameWorld& World, const std::filesystem::path& TempRoot)
-{
-	FWorldRestoreResult Result;
-
-	std::vector<Maho::FVFSFileInfo> Candidates;
-	Vfs.EnumerateFiles("/Game/World", true, Candidates);
-	if (Candidates.empty())
-	{
-		// A flat package (`main.mworld` + `Regions/...` directly at the content root) is equally legal.
-		Vfs.EnumerateFiles("/Game", true, Candidates);
-	}
-
-	std::vector<std::string> Documents;
-	Documents.reserve(Candidates.size());
-	for (const Maho::FVFSFileInfo& File : Candidates)
-	{
-		if (IsWorldDocumentPath(File.VirtualPath))
+		if (Character >= 'A' && Character <= 'Z')
 		{
-			Documents.push_back(File.VirtualPath);
+			Character = static_cast<char>(Character - 'A' + 'a');
 		}
 	}
-	if (Documents.empty())
-	{
-		return Result;
-	}
-	Result.bDocumentsFound = true;
-
-	std::error_code ErrorCode;
-	std::filesystem::remove_all(TempRoot, ErrorCode);
-	std::filesystem::create_directories(TempRoot, ErrorCode);
-	if (ErrorCode)
-	{
-		Result.ErrorText = "cannot create the world staging directory '" + ToUtf8(TempRoot) + "'";
-		return Result;
-	}
-
-	std::size_t Extracted = 0;
-	for (const std::string& VirtualPath : Documents)
-	{
-		const std::string Relative =
-			NormalizeContentRelativePath(std::string_view(VirtualPath).substr(KContentMountPoint.size()));
-		if (Relative.empty())
-		{
-			continue;
-		}
-
-		std::vector<std::byte> Bytes;
-		if (!Vfs.ReadFile(VirtualPath, Bytes))
-		{
-			Result.ErrorText = "cannot read '" + VirtualPath + "' from the content mount";
-			std::filesystem::remove_all(TempRoot, ErrorCode);
-			return Result;
-		}
-		// A UTF-8 BOM makes the world-document JSON parser reject the file at offset 0, and a BOM is exactly
-		// what a hand-authored / agent-authored document written by a Windows editor carries. The host is
-		// the layer that stages these bytes, so it is the layer that normalizes them: shipped content and a
-		// hand-edited `.mentity` then load through the SAME official parser.
-		if (Bytes.size() >= 3 && std::to_integer<unsigned char>(Bytes[0]) == 0xEF
-			&& std::to_integer<unsigned char>(Bytes[1]) == 0xBB
-			&& std::to_integer<unsigned char>(Bytes[2]) == 0xBF)
-		{
-			Bytes.erase(Bytes.begin(), Bytes.begin() + 3);
-		}
-		if (!WritePhysicalFile(TempRoot / PathFromUtf8(Relative), Bytes))
-		{
-			Result.ErrorText = "cannot stage '" + Relative + "' into '" + ToUtf8(TempRoot) + "'";
-			std::filesystem::remove_all(TempRoot, ErrorCode);
-			return Result;
-		}
-		++Extracted;
-	}
-
-	Maho::FLoadedWorldPackage Package;
-	std::string                 LoadError;
-	if (!World.LoadWorldPackageFromDirectory(ToUtf8(TempRoot), Package, &LoadError))
-	{
-		Result.ErrorText = "LoadWorldPackageFromDirectory rejected the staged world: " + LoadError;
-		std::filesystem::remove_all(TempRoot, ErrorCode);
-		return Result;
-	}
-
-	Result.bPackageLoaded = Package.HasAnyContent();
-	Result.WorldName      = Package.WorldName;
-	if (Result.bPackageLoaded)
-	{
-		Result.SpawnedEntities = World.SpawnWorldPackage(Package, true);
-	}
-
-	// The staged copy exists for EXACTLY one call: once the package is in the ECS container the documents
-	// are gone from disk, so a shipped game never leaves a mirrored world tree behind in `Saved/`.
-	std::filesystem::remove_all(TempRoot, ErrorCode);
-
-	std::printf("%s world: documents=%zu worldName='%s' packageLoaded=%d entities=%llu\n", KHostTag,
-		Extracted, Result.WorldName.c_str(), Result.bPackageLoaded ? 1 : 0,
-		static_cast<unsigned long long>(Result.SpawnedEntities));
 	return Result;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// M-F5-A: the REAL 3D PBR project bundle -- `/Game/**` -> a private staging tree -> ProjectImporter
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-//
-// `ProjectImporter.dll` is the ONLY supported reader of a converted project bundle (manifest -> `.glb`
-// material slots -> PNG textures -> PBR surfaces -> instances -> 3A HDR environment -> triangle-mesh
-// collision), and its contract is "tell me WHERE the bundle is": it reads PHYSICAL files. A shipped
-// game's bundle lives inside `Content.mpak`, so this host does the one thing the importer cannot -- it
-// materializes the packaged payload into a process-private staging directory, preserving the relative
-// structure (`/Game/World/world_scene_manifest.json` -> `<StagingRoot>/World/world_scene_manifest.json`,
-// `/Game/Library/...` -> `<StagingRoot>/Library/...`), hands that directory over, and deletes it at
-// teardown. That reuses 100% of the official import pipeline with zero duplicated format code.
-//
-// The host itself reads exactly TWO things out of the manifest JSON: `windowTitle` (a window is created
-// before the importer runs) and the set of asset paths it uses to decide WHICH staged directory is the
-// bundle's project root. Nothing else is re-parsed here.
-
-/// @brief `true` when `Text` ends with `Suffix`, comparing ASCII letters case-insensitively.
-[[nodiscard]] bool EndsWithIgnoreCase(std::string_view Text, std::string_view Suffix) noexcept
+/// @brief Parses a decimal / `0x`-prefixed unsigned integer (used for frame numbers and key codes).
+[[nodiscard]] bool ParseUnsignedToken(std::string_view Text, std::uint64_t& OutValue) noexcept
 {
-	if (Text.size() < Suffix.size())
+	const std::string_view Trimmed = TrimAscii(Text);
+	if (Trimmed.empty())
 	{
 		return false;
 	}
-	return EqualsIgnoreCase(Text.substr(Text.size() - Suffix.size()), Suffix);
+	std::string_view Digits = Trimmed;
+	int              Base   = 10;
+	if (Digits.size() > 2u && Digits[0] == '0' && (Digits[1] == 'x' || Digits[1] == 'X'))
+	{
+		Digits.remove_prefix(2);
+		Base = 16;
+	}
+	if (Digits.empty())
+	{
+		return false;
+	}
+	std::uint64_t Value = 0;
+	const auto [Ptr, Ec] = std::from_chars(Digits.data(), Digits.data() + Digits.size(), Value, Base);
+	if (Ec != std::errc{} || Ptr != Digits.data() + Digits.size())
+	{
+		return false;
+	}
+	OutValue = Value;
+	return true;
 }
 
-/// @brief The content path of the bundle's `world_scene_manifest.json` (`""` when the package has none).
-///
-/// The search mirrors `ProjectImporter`'s own `FindManifestFile`: the SHALLOWEST manifest wins, so a
-/// bundle that also ships a fixture / benchmark copy under a deeper directory still imports its world.
-/// Both documented layouts resolve through this one rule -- `/Game/World/world_scene_manifest.json`
-/// (a `Content/`-rooted bundle) and `/Game/world_scene_manifest.json` (a flat one).
-[[nodiscard]] std::string FindProjectManifestPath(Maho::IVirtualFileSystem& Vfs)
+[[nodiscard]] bool ParseSignedToken(std::string_view Text, std::int64_t& OutValue) noexcept
 {
-	std::vector<Maho::FVFSFileInfo> Files;
-	Vfs.EnumerateFiles(KContentMountPoint, true, Files);
-
-	std::string Best;
-	for (const Maho::FVFSFileInfo& File : Files)
+	const std::string_view Trimmed = TrimAscii(Text);
+	if (Trimmed.empty())
 	{
-		if (!EndsWithIgnoreCase(File.VirtualPath, "world_scene_manifest.json"))
-		{
-			continue;
-		}
-		// `/Game` is a prefix of every candidate, so the shorter string is the shallower path.
-		if (Best.empty() || File.VirtualPath.size() < Best.size())
-		{
-			Best = File.VirtualPath;
-		}
+		return false;
 	}
-	return Best;
+	std::int64_t Value = 0;
+	const auto [Ptr, Ec] = std::from_chars(Trimmed.data(), Trimmed.data() + Trimmed.size(), Value);
+	if (Ec != std::errc{} || Ptr != Trimmed.data() + Trimmed.size())
+	{
+		return false;
+	}
+	OutValue = Value;
+	return true;
 }
 
-/// @brief Appends EVERY decoded string value of `Key` in the document (first-match is not enough here).
-///
-/// The scanner is string-literal aware exactly like `JsonFindRaw`, so a `"glbPath"` inside a
-/// description string can never be mistaken for the key; unlike `JsonFindRaw` it continues AFTER the
-/// value it consumed, which is what turns one key into its whole array of occurrences.
-void CollectJsonStringValues(std::string_view Text, std::string_view Key, std::vector<std::string>& Out)
+[[nodiscard]] bool ParseDoubleToken(std::string_view Text, double& OutValue) noexcept
 {
-	if (Key.empty())
+	const std::string_view Trimmed = TrimAscii(Text);
+	if (Trimmed.empty())
 	{
-		return;
+		return false;
 	}
-	bool bInString = false;
-	for (std::size_t Cursor = 0; Cursor < Text.size(); ++Cursor)
+	double Value = 0.0;
+	const auto [Ptr, Ec] = std::from_chars(Trimmed.data(), Trimmed.data() + Trimmed.size(), Value,
+		std::chars_format::general);
+	if (Ec != std::errc{} || Ptr != Trimmed.data() + Trimmed.size())
 	{
-		const char Character = Text[Cursor];
-		if (bInString)
-		{
-			if (Character == '\\')
-			{
-				++Cursor;
-			}
-			else if (Character == '"')
-			{
-				bInString = false;
-			}
-			continue;
-		}
-		if (Character != '"')
-		{
-			continue;
-		}
-		const std::size_t KeyEnd = Cursor + 1 + Key.size();
-		if (KeyEnd < Text.size() && Text.compare(Cursor + 1, Key.size(), Key) == 0 && Text[KeyEnd] == '"')
-		{
-			std::size_t After = KeyEnd + 1;
-			while (After < Text.size() && (Text[After] == ' ' || Text[After] == '\t' || Text[After] == '\n'
-					|| Text[After] == '\r'))
-			{
-				++After;
-			}
-			if (After < Text.size() && Text[After] == ':')
-			{
-				++After;
-				while (After < Text.size() && (Text[After] == ' ' || Text[After] == '\t'
-						|| Text[After] == '\n' || Text[After] == '\r'))
-				{
-					++After;
-				}
-				const std::string_view Value = JsonScanValue(Text, After);
-				if (Value.size() >= 2 && Value.front() == '"')
-				{
-					const std::string Decoded = JsonDecodeString(Value);
-					if (!Decoded.empty())
-					{
-						Out.push_back(Decoded);
-					}
-				}
-				if (!Value.empty())
-				{
-					Cursor = After + Value.size() - 1;
-				}
-				continue;
-			}
-		}
-		bInString = true; // skip to the closing quote of this non-matching string
+		return false;
 	}
+	OutValue = Value;
+	return true;
 }
 
-/// @brief Every bundle-relative asset path the manifest itself names, normalized, sorted, deduplicated.
-///
-/// These are the paths `ProjectImporter` resolves against `FProjectImportConfig::ProjectDir`, so they
-/// are also the ONLY honest evidence of where that directory is (see `ResolveStagedProjectDir`).
-[[nodiscard]] std::vector<std::string> CollectManifestAssetPaths(std::string_view ManifestText)
+[[nodiscard]] std::string FormatFixed(double Value, int Decimals)
 {
-	static constexpr std::string_view KPathKeys[] = { "glbPath", "pngPath", "relativePath", "mmatPath",
-		"mmatinstPath" };
-
-	std::vector<std::string> Collected;
-	for (const std::string_view Key : KPathKeys)
-	{
-		CollectJsonStringValues(ManifestText, Key, Collected);
-	}
-
-	std::vector<std::string> Paths;
-	Paths.reserve(Collected.size());
-	for (const std::string& Entry : Collected)
-	{
-		const std::string Normalized = NormalizeContentRelativePath(Entry);
-		// An ABSOLUTE path says nothing about the bundle root (the importer passes it through
-		// untouched), and staging cannot reproduce a drive letter -- it is not a candidate.
-		if (Normalized.empty() || PathFromUtf8(Normalized).is_absolute())
-		{
-			continue;
-		}
-		Paths.push_back(Normalized);
-	}
-	std::sort(Paths.begin(), Paths.end());
-	Paths.erase(std::unique(Paths.begin(), Paths.end()), Paths.end());
-	return Paths;
+	char Buffer[64] = {};
+	std::snprintf(Buffer, sizeof(Buffer), "%.*f", Decimals, Value);
+	return std::string(Buffer);
 }
 
-/// @brief `true` for the extensions whose staged copy must not keep a UTF-8 BOM.
+/// @brief The running executable's own path (`{}` when the platform cannot answer).
 ///
-/// A BOM makes the world / manifest JSON parsers reject the file at offset 0, and a BOM is exactly what
-/// a Windows-authored document carries. Binary payloads (`.glb`, `.png`) are written verbatim always.
-[[nodiscard]] bool IsStagedTextDocument(std::string_view Path) noexcept
+/// The player resolves `ShaderLibrary.bin`, its plugin DLLs and every derived default output relative to
+/// THIS directory -- never relative to the process working directory, which a debugger, a shortcut and a
+/// shipped launcher each set to something different.
+[[nodiscard]] std::filesystem::path QueryExecutablePath()
 {
-	return EndsWithIgnoreCase(Path, ".json") || EndsWithIgnoreCase(Path, ".mworld")
-		|| EndsWithIgnoreCase(Path, ".mentity") || EndsWithIgnoreCase(Path, ".mcluster")
-		|| EndsWithIgnoreCase(Path, ".mlayer") || EndsWithIgnoreCase(Path, ".mmat")
-		|| EndsWithIgnoreCase(Path, ".mat") || EndsWithIgnoreCase(Path, ".txt")
-		|| EndsWithIgnoreCase(Path, ".ini");
-}
-
-/// @brief The first REAL directory segment of one manifest path (`"../Library/x.glb"` -> `"Library"`).
-///
-/// The leading `.` / `..` segments of a manifest-relative path say "relative to the manifest" and carry no
-/// directory name of their own, so they must not become a staging root (`/Game/..` enumerates nothing).
-[[nodiscard]] std::string FirstStagedDirectory(std::string_view DeclaredPath)
-{
-	std::size_t Begin = 0;
-	while (Begin < DeclaredPath.size())
+#if defined(_WIN32)
+	// `GetModuleFileNameW` truncates instead of failing on a short buffer, so the buffer grows until the
+	// answer fits.
+	std::wstring Buffer(512u, L'\0');
+	for (int Attempt = 0; Attempt < 8; ++Attempt)
 	{
-		const std::size_t End = DeclaredPath.find('/', Begin);
-		if (End == std::string_view::npos)
+		const DWORD Written = ::GetModuleFileNameW(nullptr, Buffer.data(), static_cast<DWORD>(Buffer.size()));
+		if (Written == 0u)
 		{
-			return {}; // a bare file name names no directory to stage
+			return {};
 		}
-		const std::string_view Segment = DeclaredPath.substr(Begin, End - Begin);
-		if (!Segment.empty() && Segment != "." && Segment != "..")
+		if (static_cast<std::size_t>(Written) < Buffer.size())
 		{
-			return std::string(Segment);
+			Buffer.resize(static_cast<std::size_t>(Written));
+			return std::filesystem::path(Buffer);
 		}
-		Begin = End + 1;
+		Buffer.resize(Buffer.size() * 2u, L'\0');
 	}
 	return {};
+#else
+	return {};
+#endif
 }
 
-/// @brief What the staging pass wrote (the count is part of the host's own diagnostics).
-struct FProjectStagingResult
+/// @brief A case-folded, separator-normalised, `.`/`..`-resolved comparison key for a path.
+///
+/// Windows paths are case insensitive, so a raw string comparison would let `--capture=<ROOT>/OUT/f.png`
+/// overwrite `--content-dir=<root>/out`. The key is what every protection check compares: absolute,
+/// canonical where the prefix exists, `/`-separated, lower-cased, without a trailing separator.
+[[nodiscard]] std::string NormalizeComparePath(const std::filesystem::path& Path)
 {
-	bool        bOk       = false;
-	std::size_t FileCount = 0;
-	std::string ErrorText;
-};
+	std::error_code Error;
+	std::filesystem::path Working = Path;
+	if (!Working.is_absolute())
+	{
+		const std::filesystem::path Absolute = std::filesystem::absolute(Working, Error);
+		if (!Error)
+		{
+			Working = Absolute;
+		}
+		Error.clear();
+	}
+	std::filesystem::path Canonical = std::filesystem::weakly_canonical(Working, Error);
+	if (Error)
+	{
+		Error.clear();
+		Canonical = Working.lexically_normal();
+	}
+	std::string Text = Canonical.generic_string();
+	for (char& Character : Text)
+	{
+		if (Character >= 'A' && Character <= 'Z')
+		{
+			Character = static_cast<char>(Character - 'A' + 'a');
+		}
+	}
+	while (Text.size() > 1u && Text.back() == '/')
+	{
+		Text.pop_back();
+	}
+	return Text;
+}
 
-/// @brief Extracts the bundle's virtual directories into `StagingRoot`, preserving relative structure.
-/// @param ManifestVirtualPath The manifest itself (staged unconditionally: it may live anywhere).
-/// @param DeclaredPaths The asset paths the manifest names; their top-level directories are staged too,
-///        so a bundle that keeps its payloads under a prefix this host never heard of still loads.
-[[nodiscard]] FProjectStagingResult StageProjectContent(Maho::IVirtualFileSystem& Vfs,
-	const std::filesystem::path& StagingRoot, const std::string& ManifestVirtualPath,
-	const std::vector<std::string>& DeclaredPaths)
+/// @brief `true` when the comparison keys name the same path or `Child` sits inside `Parent`.
+[[nodiscard]] bool PathIsSameOrUnder(std::string_view Child, std::string_view Parent) noexcept
 {
-	FProjectStagingResult Result;
-
-	std::error_code ErrorCode;
-	std::filesystem::remove_all(StagingRoot, ErrorCode);
-	ErrorCode.clear();
-	std::filesystem::create_directories(StagingRoot, ErrorCode);
-	if (ErrorCode)
+	if (Parent.empty() || Child.empty())
 	{
-		Result.ErrorText = "cannot create the staging directory '" + ToUtf8(StagingRoot) + "'";
-		return Result;
+		return false;
 	}
-
-	// The three documented payload roots, plus every top-level directory the MANIFEST names. The second
-	// half is what makes a bundle rooted at `Content/` (or at a project name) stage correctly instead of
-	// guessing a path convention -- the manifest already states it.
-	std::vector<std::string> Roots{ std::string(KContentMountPoint) + "/World",
-		std::string(KContentMountPoint) + "/Library", std::string(KContentMountPoint) + "/Assets" };
-	for (const std::string& Declared : DeclaredPaths)
+	if (Child == Parent)
 	{
-		const std::string Directory = FirstStagedDirectory(Declared);
-		if (Directory.empty())
-		{
-			continue;
-		}
-		Roots.push_back(std::string(KContentMountPoint) + "/" + Directory);
-	}
-	std::sort(Roots.begin(), Roots.end());
-	Roots.erase(std::unique(Roots.begin(), Roots.end()), Roots.end());
-
-	std::set<std::string>           Staged;
-	std::vector<Maho::FVFSFileInfo> Files;
-
-	const auto StageOne = [&](const std::string& VirtualPath) -> bool
-	{
-		const std::string Relative = NormalizeContentRelativePath(
-			std::string_view(VirtualPath).substr(KContentMountPoint.size()));
-		if (Relative.empty() || !Staged.insert(Relative).second)
-		{
-			return true;
-		}
-
-		std::vector<std::byte> Bytes;
-		if (!Vfs.ReadFile(VirtualPath, Bytes))
-		{
-			Result.ErrorText = "cannot read '" + VirtualPath + "' from the content mount";
-			return false;
-		}
-		if (IsStagedTextDocument(Relative) && Bytes.size() >= 3
-			&& std::to_integer<unsigned char>(Bytes[0]) == 0xEF
-			&& std::to_integer<unsigned char>(Bytes[1]) == 0xBB
-			&& std::to_integer<unsigned char>(Bytes[2]) == 0xBF)
-		{
-			Bytes.erase(Bytes.begin(), Bytes.begin() + 3);
-		}
-		if (!WritePhysicalFile(StagingRoot / PathFromUtf8(Relative), Bytes))
-		{
-			Result.ErrorText = "cannot stage '" + Relative + "' into '" + ToUtf8(StagingRoot) + "'";
-			return false;
-		}
-		++Result.FileCount;
 		return true;
-	};
-
-	for (const std::string& Root : Roots)
+	}
+	if (Child.size() <= Parent.size())
 	{
-		Files.clear();
-		Vfs.EnumerateFiles(Root, true, Files);
-		for (const Maho::FVFSFileInfo& File : Files)
+		return false;
+	}
+	if (Child.compare(0, Parent.size(), Parent) != 0)
+	{
+		return false;
+	}
+	return Child[Parent.size()] == '/';
+}
+
+// ── JSON text ───────────────────────────────────────────────────────────────────────────────────
+
+[[nodiscard]] std::string JsonEscape(std::string_view Text)
+{
+	std::string Result;
+	Result.reserve(Text.size() + 8u);
+	for (const char Character : Text)
+	{
+		switch (Character)
 		{
-			if (!StageOne(File.VirtualPath))
+		case '"':  Result += "\\\""; break;
+		case '\\': Result += "\\\\"; break;
+		case '\n': Result += "\\n"; break;
+		case '\r': Result += "\\r"; break;
+		case '\t': Result += "\\t"; break;
+		default:
+		{
+			const unsigned char Byte = static_cast<unsigned char>(Character);
+			if (Byte < 0x20u)
 			{
-				return Result;
+				char Buffer[8] = {};
+				std::snprintf(Buffer, sizeof(Buffer), "\\u%04x", static_cast<unsigned int>(Byte));
+				Result += Buffer;
 			}
+			else
+			{
+				Result += Character;
+			}
+			break;
+		}
 		}
 	}
-	// The manifest rides along explicitly: a bundle may keep it at the content root, outside every
-	// directory above, and the importer finds it by SEARCHING the staged tree.
-	if (!StageOne(ManifestVirtualPath))
-	{
-		return Result;
-	}
-
-	Result.bOk = true;
 	return Result;
 }
 
-/// @brief Chooses the directory the manifest's relative paths resolve against.
-///
-/// WHY THIS IS A DECISION AND NOT A CONSTANT: `ProjectImporter` resolves every `glbPath` / `pngPath`
-/// against `FProjectImportConfig::ProjectDir` (NOT against the manifest's own directory), and the
-/// manifest JSON never says where that root is. Two conventions are in real use and both must load:
-///   - paths relative to the CONTENT ROOT (`Library/Meshes/x.glb` with the manifest under `World/`),
-///     which wants `ProjectDir == StagingRoot`;
-///   - paths written relative to the MANIFEST (`../Library/Meshes/x.glb`, or a bundle whose assets sit
-///     beside it), which wants `ProjectDir == <the manifest's directory>`.
-///
-/// So every directory between the staging root and the manifest's own directory is scored by how many
-/// of the manifest's OWN declared paths actually exist under it, and the best one wins (the shallowest
-/// on a tie). A bundle that authors neither convention still falls back to the staging root, which is
-/// the documented default.
-[[nodiscard]] std::filesystem::path ResolveStagedProjectDir(const std::filesystem::path& StagingRoot,
-	const std::filesystem::path& ManifestDirectory, const std::vector<std::string>& DeclaredPaths)
+[[nodiscard]] std::string JsonQuoted(std::string_view Text)
 {
-	const std::filesystem::path Root = StagingRoot.lexically_normal();
-
-	std::vector<std::filesystem::path> Candidates{ Root };
-	{
-		std::vector<std::filesystem::path> Chain; // deepest first, then reversed into the candidate order
-		for (std::filesystem::path Current = ManifestDirectory.lexically_normal();
-			Current != Root && !Current.empty() && Chain.size() < 8;
-			Current = Current.parent_path())
-		{
-			Chain.push_back(Current);
-		}
-		for (auto It = Chain.rbegin(); It != Chain.rend(); ++It)
-		{
-			Candidates.push_back(*It);
-		}
-	}
-
-	std::size_t           BestHits = 0;
-	std::filesystem::path Best     = Root;
-	std::error_code       ErrorCode;
-	for (const std::filesystem::path& Candidate : Candidates)
-	{
-		std::size_t Hits = 0;
-		for (const std::string& Declared : DeclaredPaths)
-		{
-			const std::filesystem::path Resolved = (Candidate / PathFromUtf8(Declared)).lexically_normal();
-			ErrorCode.clear();
-			if (std::filesystem::is_regular_file(Resolved, ErrorCode) && !ErrorCode)
-			{
-				++Hits;
-			}
-		}
-		if (Hits > BestHits)
-		{
-			BestHits = Hits;
-			Best     = Candidate;
-		}
-	}
-	return Best;
+	return std::string("\"") + JsonEscape(Text) + "\"";
 }
 
-/// @brief Reads the world's primary-camera position: the eye every per-frame light / streaming decision
-///        follows (the game's own Lua moves that camera, the host only reads it).
-class FCameraFocusProbe
+[[nodiscard]] std::string JsonStringArray(const std::vector<std::string>& Items)
 {
-public:
-	/// @brief The camera's CURRENT world position (`Last` while the world still has no camera).
-	[[nodiscard]] Maho::FVec3 Resolve(Maho::IGameWorld& World)
+	std::string Result = "[";
+	for (std::size_t Index = 0; Index < Items.size(); ++Index)
 	{
-		if (!bResolved)
+		if (Index != 0u)
 		{
-			bResolved = true; // one sweep: the camera entity is created once and then moved, never replaced
-			(void)World.Query().WithAll<Maho::FCameraComponent, Maho::FTransformComponent>().ForEach(
-				[this](Maho::FEntity Entity, const Maho::FCameraComponent& Camera,
-					const Maho::FTransformComponent& Pose)
-				{
-					if (Camera.bPrimary && !Entity_.IsValid())
-					{
-						Entity_ = Entity;
-						Last    = Pose.Position;
-					}
-				});
+			Result += ", ";
 		}
-		if (Entity_.IsValid())
-		{
-			if (const Maho::FTransformComponent* Pose =
-					World.GetComponent<Maho::FTransformComponent>(Entity_);
-				Pose != nullptr)
-			{
-				Last = Pose->Position;
-			}
-		}
-		return Last;
+		Result += JsonQuoted(Items[Index]);
 	}
-
-private:
-	Maho::FEntity Entity_{};
-	Maho::FVec3   Last{};
-	bool          bResolved = false;
-};
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// Lua: the VFS `require` searcher + the autoplay result probe
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-
-/// @brief A pure-Lua `package.searchers` entry that resolves `require` out of the content mount.
-///
-/// Why this is installed by the HOST and not by a plugin: the Lua backend points `package.path` at its
-/// own `ScriptsDirectory`, which is a working-directory-relative string created long before this process
-/// knows where its content lives. A shipped game must be able to `require("Systems.Movement")` from a
-/// `.mpak` regardless of the working directory, so the host publishes one native reader
-/// (`MahoVfs.ReadText`) and installs -- from a Lua chunk, i.e. with zero `<lua.h>` in this executable --
-/// the searcher that uses it. The candidates mirror Lua's own rule (`a/b.lua`, then `a/b/init.lua`).
-constexpr const char* KVfsRequireShim = R"LUA(
--- Installed by MahoGamePlayer: `require` resolves through the content VFS (`/Game/Scripts/...`).
-local read = MahoVfs and MahoVfs.ReadText
-if type(read) ~= 'function' then
-	return false
-end
-
-local roots = { '/Game/Scripts/', '/Game/' }
-
-table.insert(package.searchers, 2, function(name)
-	local relative = tostring(name):gsub('%.', '/')
-	local tried = ''
-	for rootIndex = 1, #roots do
-		local root = roots[rootIndex]
-		local candidates = { root .. relative .. '.lua', root .. relative .. '/init.lua' }
-		for candidateIndex = 1, #candidates do
-			local path = candidates[candidateIndex]
-			local source = read(path)
-			if type(source) == 'string' and #source > 0 then
-				local loader, compileError = load(source, '@' .. path)
-				if loader == nil then
-					error(compileError, 0)
-				end
-				return loader, path
-			end
-			tried = tried .. "\n\tno file '" .. path .. "'"
-		end
-	end
-	return tried
-end)
-
-return true
-)LUA";
-
-/// @brief Reads a Lua global's completion state as one boolean, tolerating every shape a game may use.
-///
-/// The probe is a Lua chunk (`ExecuteString` returns its top-level value) because `IScriptService` has no
-/// "read a global variable" verb -- and it accepts ALL of the documented shapes: a table with
-/// `completed`, a plain boolean, a status string, or a `GetMissionState()` function returning any of
-/// those. A game that defines nothing answers `false`, which is what a non-autoplay run reports.
-constexpr const char* KAutoplayResultProbe = R"LUA(
-local value = nil
-
-if type(MahoAutoplayResult) == 'table' then
-	if MahoAutoplayResult.completed ~= nil then
-		value = MahoAutoplayResult.completed and true or false
-	elseif MahoAutoplayResult.status ~= nil then
-		value = tostring(MahoAutoplayResult.status)
-	elseif MahoAutoplayResult.state ~= nil then
-		value = tostring(MahoAutoplayResult.state)
-	end
-elseif MahoAutoplayResult ~= nil then
-	value = MahoAutoplayResult
-end
-
-if value == nil and type(GetMissionState) == 'function' then
-	local state = GetMissionState()
-	if type(state) == 'table' then
-		if state.completed ~= nil then
-			value = state.completed and true or false
-		elseif state.state ~= nil then
-			value = tostring(state.state)
-		elseif state.status ~= nil then
-			value = tostring(state.status)
-		end
-	elseif state ~= nil then
-		value = state
-	end
-end
-
-if type(value) == 'boolean' then
-	return value
-end
-if type(value) == 'string' then
-	return value
-end
-if type(value) == 'number' then
-	return value ~= 0
-end
-return false
-)LUA";
-
-/// @brief `true` for every spelling of "the mission finished" a game might answer with.
-[[nodiscard]] bool IsCompletedState(const Maho::FScriptValue& Value)
-{
-	switch (Value.Type)
-	{
-	case Maho::EScriptValueType::Bool:   return Value.BoolValue;
-	case Maho::EScriptValueType::Int64:  return Value.IntValue != 0;
-	case Maho::EScriptValueType::Double: return Value.DoubleValue != 0.0;
-	case Maho::EScriptValueType::String:
-		return EqualsIgnoreCase(Value.StringValue, "completed") || EqualsIgnoreCase(Value.StringValue, "true")
-			|| EqualsIgnoreCase(Value.StringValue, "succeeded") || EqualsIgnoreCase(Value.StringValue, "success")
-			|| EqualsIgnoreCase(Value.StringValue, "passed") || EqualsIgnoreCase(Value.StringValue, "won")
-			|| EqualsIgnoreCase(Value.StringValue, "finished");
-	default: return false;
-	}
+	Result += "]";
+	return Result;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
-// The baked artefacts a SHIPPED run boots from (F3-F7 / M5-2): `ShaderLibrary.bin` + `PipelineCache.bin`
-// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// ── Files ───────────────────────────────────────────────────────────────────────────────────────
 
-/// @brief Default file name of the baked shader library (`MahoShaderCook --out-library`).
-///
-/// It sits NEXT TO the executable, exactly like `Content.mpak`: `dist/<Game>/<Game>.exe`,
-/// `dist/<Game>/ShaderLibrary.bin`. No path inside the game's assets is involved, so the binary is
-/// relocatable and a `--shader-library=<path>` only exists for the acceptance harness.
-constexpr const char* KShaderLibraryFileName = "ShaderLibrary.bin";
-
-/// @brief `Maho::KShaderRevisionHex` as a NUL-terminated C string, for `printf("%s")`.
-///
-/// The generated constant (`cmake/MahoShaderRevision.cmake`) is a `std::string_view`, because it also has to
-/// serve `std::string` callers -- and a `string_view` promises no terminator. It is materialized ONCE into a
-/// function-local string: the value is a compile-time literal of exactly 16 lower-case hex digits, so this is
-/// a copy, never a conversion, and the printed line and the `MHSL` header byte comparison stay the same number.
-[[nodiscard]] const char* ShaderRevisionHex()
-{
-	static const std::string Text(Maho::KShaderRevisionHex);
-	return Text.c_str();
-}
-
-/// @brief Default file name of the persisted PSO container (`IRHI::SavePipelineCacheBytes`'s output).
-constexpr const char* KPipelineCacheFileName = "PipelineCache.bin";
-
-/// @brief Pipelines one `IRHI::RunPipelinePrewarmBatch` may build during the boot-time drain.
-///
-/// The pass exists to move driver compilations OUT of the first frames, so the boot drain is deliberately
-/// bounded: 64 per call (inside `KPipelinePrewarmMaxBatchSize`) keeps a load screen responsive while a
-/// mid-sized catalog still finishes in a handful of calls.
-constexpr std::uint32_t KPipelinePrewarmBatchSize = 64u;
-
-/// @brief Ceiling on the number of boot-time batches, i.e. `KPipelinePrewarmBatchSize * this` keys.
-///
-/// A pathological demand (a container baked for a completely different game) must never turn startup into
-/// an unbounded stall: after this many calls the remaining keys are simply reported as `remaining` and the
-/// frame loop starts. The next arming (a level load) picks them up.
-constexpr std::uint32_t KPipelinePrewarmMaxBatches = 256u;
-
-/// @brief Reads a whole file into bytes; `false` when it cannot be opened, `OutBytes` is then empty.
-///
-/// Used for the two baked artefacts, both of which are read ONCE at startup: a `ShaderLibrary.bin` is
-/// parsed by `LoadLibraryFromFile` itself, so only `PipelineCache.bin` travels through here (its container
-/// is a byte span by contract -- the RHI validates magic / version / device / CRCs and needs no path).
-[[nodiscard]] bool ReadAllBytes(const std::filesystem::path& Path, std::vector<std::byte>& OutBytes)
+/// @brief Reads a whole file (`false` when it cannot be opened or is larger than `MaxBytes`).
+[[nodiscard]] bool ReadWholeFile(const std::filesystem::path& Path, std::uintmax_t MaxBytes,
+	std::vector<std::byte>& OutBytes)
 {
 	OutBytes.clear();
+	std::error_code Error;
+	const std::uintmax_t Size = std::filesystem::file_size(Path, Error);
+	if (Error || Size > MaxBytes)
+	{
+		return false;
+	}
 	std::ifstream Stream(Path, std::ios::binary);
 	if (!Stream)
 	{
 		return false;
 	}
-	const std::vector<char> RawBytes((std::istreambuf_iterator<char>(Stream)),
-		std::istreambuf_iterator<char>());
-	OutBytes.resize(RawBytes.size());
-	for (std::size_t Index = 0; Index < RawBytes.size(); ++Index)
+	OutBytes.resize(static_cast<std::size_t>(Size));
+	if (Size > 0u)
 	{
-		OutBytes[Index] = static_cast<std::byte>(static_cast<unsigned char>(RawBytes[Index]));
+		Stream.read(reinterpret_cast<char*>(OutBytes.data()), static_cast<std::streamsize>(Size));
+		if (!Stream)
+		{
+			OutBytes.clear();
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief Writes `Text` to `Path` through a sibling temp file, then renames it into place.
+///
+/// The temp step is what makes a half-written report impossible to mistake for a complete one.
+[[nodiscard]] bool WriteTextFileAtomic(const std::filesystem::path& Path, std::string_view Text,
+	const std::string& AttemptTag, std::string& OutError)
+{
+	std::error_code Error;
+	const std::filesystem::path Parent = Path.parent_path();
+	if (!Parent.empty())
+	{
+		std::filesystem::create_directories(Parent, Error);
+		if (Error)
+		{
+			OutError = "cannot create '" + Parent.generic_string() + "': " + Error.message();
+			return false;
+		}
+	}
+
+	const std::filesystem::path Temp = Parent
+		/ (Path.stem().generic_string() + ".tmp-" + AttemptTag + Path.extension().generic_string());
+	{
+		std::ofstream Stream(Temp, std::ios::binary | std::ios::trunc);
+		if (!Stream)
+		{
+			OutError = "cannot open '" + Temp.generic_string() + "' for writing";
+			return false;
+		}
+		Stream.write(Text.data(), static_cast<std::streamsize>(Text.size()));
+		Stream.flush();
+		if (!Stream)
+		{
+			OutError = "cannot write '" + Temp.generic_string() + "'";
+			Stream.close();
+			std::filesystem::remove(Temp, Error);
+			return false;
+		}
+	}
+
+	std::filesystem::rename(Temp, Path, Error);
+	if (Error)
+	{
+		// A pre-existing destination cannot be replaced by `rename` on Windows: remove it explicitly and
+		// retry once. The temp file is already complete by then.
+		Error.clear();
+		std::filesystem::remove(Path, Error);
+		Error.clear();
+		std::filesystem::rename(Temp, Path, Error);
+		if (Error)
+		{
+			OutError = "cannot move '" + Temp.generic_string() + "' onto '" + Path.generic_string()
+				+ "': " + Error.message();
+			std::error_code Cleanup;
+			std::filesystem::remove(Temp, Cleanup);
+			return false;
+		}
+	}
+	return true;
+}
+
+/// @brief Measured facts about one file on disk (the capture verification's evidence).
+struct FFileFacts
+{
+	std::uint64_t                                    SizeBytes = 0;
+	Maho::FContentHash256                            Sha256{};
+	std::array<std::uint8_t, KCaptureSignatureBytes> Signature{};
+	bool                                             bSignatureValid = false;
+};
+
+/// @brief Hashes a file in 64 KiB blocks and captures its signature, WITHOUT trusting its name.
+[[nodiscard]] bool InspectFile(const std::filesystem::path& Path, FFileFacts& OutFacts,
+	std::string& OutError)
+{
+	std::error_code Error;
+	const std::uintmax_t Size = std::filesystem::file_size(Path, Error);
+	if (Error)
+	{
+		OutError = "cannot stat '" + Path.generic_string() + "': " + Error.message();
+		return false;
+	}
+
+	std::ifstream Stream(Path, std::ios::binary);
+	if (!Stream)
+	{
+		OutError = "cannot open '" + Path.generic_string() + "' for reading";
+		return false;
+	}
+
+	Maho::FContentHasher     Hasher;
+	std::array<char, 65536>  Block{};
+	std::uint64_t            Total = 0;
+	while (Stream)
+	{
+		Stream.read(Block.data(), static_cast<std::streamsize>(Block.size()));
+		const std::streamsize Read = Stream.gcount();
+		if (Read <= 0)
+		{
+			break;
+		}
+		if (Total < KCaptureSignatureBytes)
+		{
+			const std::uint64_t Wanted = (std::min)(static_cast<std::uint64_t>(KCaptureSignatureBytes)
+					- Total, static_cast<std::uint64_t>(Read));
+			for (std::uint64_t Index = 0; Index < Wanted; ++Index)
+			{
+				OutFacts.Signature[static_cast<std::size_t>(Total + Index)] =
+					static_cast<std::uint8_t>(static_cast<unsigned char>(Block[static_cast<std::size_t>(Index)]));
+			}
+		}
+		Hasher.AppendBytes(Block.data(), static_cast<std::size_t>(Read));
+		Total += static_cast<std::uint64_t>(Read);
+	}
+	if (!Stream.eof() && Stream.fail())
+	{
+		OutError = "cannot read '" + Path.generic_string() + "' to its end";
+		return false;
+	}
+
+	OutFacts.SizeBytes       = static_cast<std::uint64_t>(Size);
+	OutFacts.Sha256          = Hasher.Finalize256();
+	OutFacts.bSignatureValid = (OutFacts.SizeBytes >= KCaptureSignatureBytes)
+		&& (OutFacts.Signature == KPngSignature);
+	return true;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 1) Report vocabulary (every classification field is spelled `Type`, per the engine-wide rule)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+enum class EWorldModeType : std::uint8_t
+{
+	None = 0,
+	Demo48Cube,
+	NativePackage,
+	EmptyWorld,
+	LoadFailed,
+};
+
+enum class ECameraSourceType : std::uint8_t
+{
+	None = 0,
+	Authored,
+	BoundsDiagnostic,
+	DemoDefault,
+};
+
+enum class EScriptModeType : std::uint8_t
+{
+	None = 0,
+	Scripted,
+};
+
+[[nodiscard]] const char* WorldModeName(EWorldModeType Type) noexcept
+{
+	switch (Type)
+	{
+	case EWorldModeType::Demo48Cube:    return "Demo48Cube";
+	case EWorldModeType::NativePackage: return "NativePackage";
+	case EWorldModeType::EmptyWorld:    return "EmptyWorld";
+	case EWorldModeType::LoadFailed:    return "LoadFailed";
+	case EWorldModeType::None:          break;
+	}
+	return "None";
+}
+
+[[nodiscard]] const char* CameraSourceName(ECameraSourceType Type) noexcept
+{
+	switch (Type)
+	{
+	case ECameraSourceType::Authored:         return "Authored";
+	case ECameraSourceType::BoundsDiagnostic: return "BoundsDiagnostic";
+	case ECameraSourceType::DemoDefault:      return "DemoDefault";
+	case ECameraSourceType::None:             break;
+	}
+	return "None";
+}
+
+[[nodiscard]] const char* ScriptModeName(EScriptModeType Type) noexcept
+{
+	return (Type == EScriptModeType::Scripted) ? "Scripted" : "None";
+}
+
+[[nodiscard]] const char* AssetReferenceTypeName(Maho::EProjectAssetReferenceType Type) noexcept
+{
+	switch (Type)
+	{
+	case Maho::EProjectAssetReferenceType::Manifest:         return "Manifest";
+	case Maho::EProjectAssetReferenceType::Mesh:             return "Mesh";
+	case Maho::EProjectAssetReferenceType::Instance:         return "Instance";
+	case Maho::EProjectAssetReferenceType::SkeletalInstance: return "SkeletalInstance";
+	case Maho::EProjectAssetReferenceType::Material:         return "Material";
+	case Maho::EProjectAssetReferenceType::Texture:          return "Texture";
+	case Maho::EProjectAssetReferenceType::MaterialAsset:    return "MaterialAsset";
+	case Maho::EProjectAssetReferenceType::ScenePackage:     return "ScenePackage";
+	case Maho::EProjectAssetReferenceType::Light:            return "Light";
+	case Maho::EProjectAssetReferenceType::None:             break;
+	}
+	return "None";
+}
+
+[[nodiscard]] const char* AssetStageTypeName(Maho::EProjectImportStageType Type) noexcept
+{
+	switch (Type)
+	{
+	case Maho::EProjectImportStageType::Locate:            return "Locate";
+	case Maho::EProjectImportStageType::Parse:             return "Parse";
+	case Maho::EProjectImportStageType::ValidateStructure: return "ValidateStructure";
+	case Maho::EProjectImportStageType::ValidateReference: return "ValidateReference";
+	case Maho::EProjectImportStageType::Decode:            return "Decode";
+	case Maho::EProjectImportStageType::Upload:            return "Upload";
+	case Maho::EProjectImportStageType::Spawn:             return "Spawn";
+	case Maho::EProjectImportStageType::Environment:       return "Environment";
+	case Maho::EProjectImportStageType::Streaming:         return "Streaming";
+	case Maho::EProjectImportStageType::None:              break;
+	}
+	return "None";
+}
+
+[[nodiscard]] const char* AssetValidationTypeName(Maho::EProjectImportValidationType Type) noexcept
+{
+	switch (Type)
+	{
+	case Maho::EProjectImportValidationType::MissingField:          return "MissingField";
+	case Maho::EProjectImportValidationType::EmptyField:            return "EmptyField";
+	case Maho::EProjectImportValidationType::WrongFieldType:        return "WrongFieldType";
+	case Maho::EProjectImportValidationType::MalformedRecord:       return "MalformedRecord";
+	case Maho::EProjectImportValidationType::DuplicateId:           return "DuplicateId";
+	case Maho::EProjectImportValidationType::DanglingReference:     return "DanglingReference";
+	case Maho::EProjectImportValidationType::UnsupportedCapability: return "UnsupportedCapability";
+	case Maho::EProjectImportValidationType::UnreadableFile:        return "UnreadableFile";
+	case Maho::EProjectImportValidationType::TruncatedFile:         return "TruncatedFile";
+	case Maho::EProjectImportValidationType::CorruptFile:           return "CorruptFile";
+	case Maho::EProjectImportValidationType::UnsupportedRevision:   return "UnsupportedRevision";
+	case Maho::EProjectImportValidationType::EmptyWorldNotAllowed:  return "EmptyWorldNotAllowed";
+	case Maho::EProjectImportValidationType::None:                  break;
+	}
+	return "None";
+}
+
+/// @brief One falsifiable row this host itself grades (the demo's structural checks live here).
+struct FPlayerCheck
+{
+	std::string Label;
+	bool        bPassed = false;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 2) Deterministic input schedule (`--input-events` / `--input-script`)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief One scripted keyboard edge, addressed by the RUNTIME's own frame number (1-based).
+struct FInputEventSpec
+{
+	std::uint64_t         FrameNumber = 0;
+	std::uint32_t         KeyCode     = 0;
+	Maho::EInputEventType Type        = Maho::EInputEventType::KeyDown;
+};
+
+/// @brief Maps a symbolic key name onto its virtual-key code.
+[[nodiscard]] bool ParseKeyToken(std::string_view Token, std::uint32_t& OutKey) noexcept
+{
+	const std::string Name = ToLowerAscii(TrimAscii(Token));
+	if (Name.empty())
+	{
+		return false;
+	}
+	if (Name.size() == 1u)
+	{
+		const char Character = Name[0];
+		if (Character >= 'a' && Character <= 'z')
+		{
+			OutKey = static_cast<std::uint32_t>(Character - 'a' + 'A');
+			return true;
+		}
+		if (Character >= '0' && Character <= '9')
+		{
+			OutKey = static_cast<std::uint32_t>(Character);
+			return true;
+		}
+	}
+
+	struct FNamedKey
+	{
+		const char*   Name;
+		std::uint32_t Code;
+	};
+	static constexpr FNamedKey KNamedKeys[] = {
+		{ "space", 0x20u },   { "escape", 0x1Bu }, { "esc", 0x1Bu },  { "enter", 0x0Du },
+		{ "return", 0x0Du },  { "tab", 0x09u },    { "shift", 0x10u },
+		{ "control", 0x11u }, { "ctrl", 0x11u },   { "alt", 0x12u },  { "up", 0x26u },
+		{ "down", 0x28u },    { "left", 0x25u },   { "right", 0x27u },
+		{ "backspace", 0x08u },
+	};
+	for (const FNamedKey& Key : KNamedKeys)
+	{
+		if (Name == Key.Name)
+		{
+			OutKey = Key.Code;
+			return true;
+		}
+	}
+
+	std::uint64_t Raw = 0;
+	if (!ParseUnsignedToken(Name, Raw) || Raw == 0u || Raw > 0xFFu)
+	{
+		return false;
+	}
+	OutKey = static_cast<std::uint32_t>(Raw);
+	return true;
+}
+
+/// @brief Maps an edge name onto the event type the bindings service folds into its DOWN / PRESSED sets.
+[[nodiscard]] bool ParseEdgeToken(std::string_view Token, Maho::EInputEventType& OutType) noexcept
+{
+	const std::string Name = ToLowerAscii(TrimAscii(Token));
+	if (Name.empty() || Name == "down" || Name == "press" || Name == "hold")
+	{
+		OutType = Maho::EInputEventType::KeyDown;
+		return true;
+	}
+	if (Name == "up" || Name == "release")
+	{
+		OutType = Maho::EInputEventType::KeyUp;
+		return true;
+	}
+	return false;
+}
+
+/// @brief Appends every `<frame>:<key>[:<edge>]` entry of one spec text (`,`, `;` and newlines split).
+[[nodiscard]] bool ParseInputSpec(std::string_view Text, std::vector<FInputEventSpec>& OutSpecs,
+	std::string& OutError)
+{
+	std::size_t Begin = 0;
+	while (Begin <= Text.size())
+	{
+		std::size_t End = Begin;
+		while (End < Text.size() && Text[End] != ',' && Text[End] != ';' && Text[End] != '\n'
+			&& Text[End] != '\r')
+		{
+			++End;
+		}
+		const std::string_view Entry = TrimAscii(Text.substr(Begin, End - Begin));
+		Begin = End + 1u;
+		if (Entry.empty() || Entry.front() == '#')
+		{
+			continue; // blank line or a comment line in an `--input-script` file
+		}
+
+		std::string_view Fields[3]  = {};
+		std::size_t      FieldCount = 0;
+		std::size_t      Cursor     = 0;
+		while (Cursor <= Entry.size() && FieldCount < 3u)
+		{
+			const std::size_t Colon = Entry.find(':', Cursor);
+			const std::size_t Stop  = (Colon == std::string_view::npos) ? Entry.size() : Colon;
+			Fields[FieldCount]      = TrimAscii(Entry.substr(Cursor, Stop - Cursor));
+			++FieldCount;
+			Cursor = (Colon == std::string_view::npos) ? (Entry.size() + 1u) : (Colon + 1u);
+		}
+		if (FieldCount < 2u)
+		{
+			OutError = "input event '" + std::string(Entry) + "' is not '<frame>:<key>[:<edge>]'";
+			return false;
+		}
+
+		std::uint64_t FrameNumber = 0;
+		if (!ParseUnsignedToken(Fields[0], FrameNumber) || FrameNumber == 0u)
+		{
+			OutError = "input event '" + std::string(Entry) + "' has no valid 1-based frame number";
+			return false;
+		}
+		std::uint32_t KeyCode = 0;
+		if (!ParseKeyToken(Fields[1], KeyCode))
+		{
+			OutError = "input event '" + std::string(Entry) + "' names an unknown key '"
+				+ std::string(Fields[1]) + "'";
+			return false;
+		}
+		Maho::EInputEventType EventType = Maho::EInputEventType::KeyDown;
+		if (FieldCount >= 3u && !ParseEdgeToken(Fields[2], EventType))
+		{
+			OutError = "input event '" + std::string(Entry) + "' names an unknown edge '"
+				+ std::string(Fields[2]) + "' (expected down/up)";
+			return false;
+		}
+
+		FInputEventSpec Spec;
+		Spec.FrameNumber = FrameNumber;
+		Spec.KeyCode     = KeyCode;
+		Spec.Type        = EventType;
+		OutSpecs.push_back(Spec);
 	}
 	return true;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// CLI helpers
+// 3) Options + the strict CLI / input-protection gate
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
-/// @brief The `r.RHI.MaxFeatureLevel` spelling of `--feature-level=<text>`.
-///
-/// This engine ships two tiers (`Desktop` / `HighEnd`), so `mobile` -- the vocabulary a shipping pipeline
-/// uses for "the low tier" -- maps onto `Desktop`, the lowest tier that exists. Anything unknown keeps the
-/// shipped default (`HighEnd`), which is what makes a bare run the highest-quality run.
-[[nodiscard]] const char* ParseFeatureLevelCVar(std::string_view Text) noexcept
+/// @brief One declared INPUT of this run. Every one of them is registered BEFORE any conflict check, so
+///        an argument combination that is refused later still cannot let an output overwrite an input.
+struct FProtectedInput
 {
-	if (EqualsIgnoreCase(Text, "desktop") || EqualsIgnoreCase(Text, "mobile")
-		|| EqualsIgnoreCase(Text, "low") || EqualsIgnoreCase(Text, "es"))
+	std::string Flag;        ///< the argument that declared it (`--content-dir`, ...)
+	std::string Raw;         ///< the text the caller wrote (for diagnostics)
+	std::string Compare;     ///< the canonical comparison key
+	bool        bDirectory = false;
+};
+
+/// @brief One output this run is asked to produce.
+struct FOutputRequest
+{
+	std::string           Flag;
+	std::string           Raw;
+	std::string           Compare;
+	std::filesystem::path Path;
+};
+
+/// @brief Everything the gate resolved. Nothing here is written to disk.
+struct FRunOptions
+{
+	bool bDemo          = false;
+	bool bHeadless      = false;
+	bool bHdrPipeline   = true;
+	bool bNoScripts     = false;
+	bool bRequireScript = false;
+	bool bShadowCopy    = false;
+
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+
+	std::uint64_t FramesRequested  = 0; ///< `0` == unlimited (windowed only)
+	bool          bFramesUnlimited = false;
+
+	double FixedDeltaSeconds = 1.0 / 60.0;
+
+	std::filesystem::path ContentDir;
+	std::filesystem::path PakPath;
+	std::filesystem::path ScriptPath;
+	std::filesystem::path ShaderLibraryPath;
+	std::filesystem::path CapturePath;
+	std::filesystem::path ReportPath;
+	std::filesystem::path SaveFilePath;
+	std::filesystem::path PipelineCachePath;
+	std::filesystem::path InputScriptPath;
+
+	std::string InputEventsInline;
+
+	EScriptModeType ScriptMode      = EScriptModeType::None;
+	bool            bScripted       = false;
+	bool            bScriptDllsComplete = false;
+	bool            bBuildScriptModules = false;
+	bool            bInputScheduleGiven = false;
+
+	/// @brief `--script` names a path INSIDE the `--pak` archive (staged out before the import).
+	bool            bScriptRelativeToPak = false;
+
+	std::string ContentDirText;
+	std::string PakText;
+	std::string ScriptText;
+	std::string ShaderLibraryText;
+	std::string CaptureText;
+	std::string ReportText;
+	std::string SaveFileText;
+	std::string PipelineCacheText;
+	std::string InputScriptText;
+
+	std::string ProgramDirectoryText;
+	std::string AttemptTag;
+
+	std::vector<std::string>     StartupModules;
+	std::vector<FProtectedInput> ProtectedInputs;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 4) The report
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+struct FReport
+{
+	std::string Status = "Failed";
+	std::string Error;
+
+	EWorldModeType    WorldMode    = EWorldModeType::None;
+	ECameraSourceType CameraSource = ECameraSourceType::None;
+	EScriptModeType   ScriptMode   = EScriptModeType::None;
+
+	std::string ShaderMode;
+	std::string ShaderRevision;
+	std::string ShaderLibraryPath;
+
+	std::uint64_t FramesRequested  = 0;
+	std::uint64_t FramesCompleted  = 0;
+	bool          bFramesUnlimited = false;
+
+	std::uint64_t EntityCount   = 0;
+	std::uint64_t MeshCount     = 0;
+	std::uint64_t InstanceCount = 0;
+	std::uint64_t DemoCubeCount = 0;
+
+	bool          bCaptured            = false;
+	std::uint64_t CaptureBytes         = 0;
+	std::string   CaptureSha256;
+	std::string   CapturePath;
+	bool          bStaleCaptureRemoved = false;
+
+	std::uint64_t ValidationErrors               = 0;
+	std::uint64_t ValidationWarnings             = 0;
+	std::uint64_t LiveGpuResourcesBeforeShutdown = 0;
+	std::uint64_t ReclaimedGpuLeaks              = 0;
+
+	double StartupMs  = 0.0;
+	double AvgFrameMs = 0.0;
+
+	bool        bHdrEnabled       = false;
+	double      FixedDeltaSeconds = 1.0 / 60.0;
+	std::string ScriptPath;
+	std::string ScriptStartCallback;
+	std::string ScriptTickCallback;
+	std::string ScriptStopCallback;
+	std::string ScriptErrorStage;
+	std::string ScriptError;
+
+	bool          bSaveLoadPerformed = false;
+	bool          bSaveLoadRoundTrip = false;
+	std::uint64_t SavedEntityCount   = 0;
+	std::uint64_t LoadedEntityCount  = 0;
+	std::string   SaveFilePath;
+
+	std::uint32_t WindowWidth  = 0;
+	std::uint32_t WindowHeight = 0;
+
+	std::string ContentDir;
+	std::string PakPath;
+	std::string PipelineCachePath;
+	bool        bPipelineCacheUsed  = false;
+	bool        bPipelineCacheSaved = false;
+
+	std::vector<std::string>     Failures;
+	std::vector<std::string>     Notes;
+	std::vector<FPlayerCheck>    Checks;
+	std::vector<FProtectedInput> ProtectedInputs;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 5) The service bundle (every entry optional: each phase checks what it actually got)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+struct FServices
+{
+	Maho::IRHI*                   Rhi        = nullptr;
+	Maho::IRenderService*         Render     = nullptr;
+	Maho::IRenderKitService*      Kit        = nullptr;
+	Maho::IMaterialService*       Material   = nullptr;
+	Maho::IPostProcessService*    Post       = nullptr;
+	Maho::IAtmosphereService*     Atmosphere = nullptr;
+	Maho::IAssetService*          Asset      = nullptr;
+	Maho::IGameWorld*             World      = nullptr;
+	Maho::ISceneMirror*           Mirror     = nullptr;
+	Maho::IVirtualFileSystem*     Vfs        = nullptr;
+	Maho::IPlatform*              Platform   = nullptr;
+	Maho::IScriptService*         Script     = nullptr;
+	Maho::IScriptBindingsService* Bindings   = nullptr;
+	Maho::IProjectImporter*       Importer   = nullptr;
+	Maho::IShaderProgramLibrary*  Shaders    = nullptr;
+};
+
+/// @brief One optional script callback, resolved ONCE by an existence probe (never by catching an error
+///        that a defined-but-throwing callback would produce).
+struct FScriptCallback
+{
+	bool        bPresent = false;
+	std::string Name;
+};
+
+struct FScriptCallbacks
+{
+	FScriptCallback Start;
+	FScriptCallback Tick;
+	FScriptCallback Stop;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// 6) The player
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+class FPlayer
+{
+public:
+	explicit FPlayer(std::string AttemptTag)
 	{
-		return "Desktop";
+		Options.AttemptTag = std::move(AttemptTag);
 	}
-	return "HighEnd";
+
+	/// @brief Runs one complete invocation and returns the process exit code (0 == success).
+	[[nodiscard]] int Execute(int Argc, char** Argv);
+
+private:
+	// ── The gate (touches NO output file and creates NO device) ────────────────────────────────
+	[[nodiscard]] bool BuildOptions(const Maho::FCommandLine& CommandLine);
+	[[nodiscard]] bool ResolveScriptCapability();
+	[[nodiscard]] bool ValidateOutputs();
+	void                 RegisterProtectedInput(std::string Flag, std::string Raw,
+		const std::filesystem::path& Path, bool bDirectory);
+
+	// ── Phases ─────────────────────────────────────────────────────────────────────────────────
+	void                 ResolveServices();
+	[[nodiscard]] bool LoadShaderLibrary();
+	[[nodiscard]] bool CreatePlatformWindow();
+	[[nodiscard]] bool CreateDevice();
+	[[nodiscard]] bool CreateRenderStack();
+	[[nodiscard]] bool LoadContent();
+	[[nodiscard]] bool LoadDemoWorld();
+	[[nodiscard]] bool LoadImportedWorld(const std::filesystem::path& ProjectDir);
+	[[nodiscard]] bool StagePakContent();
+	[[nodiscard]] bool ResolveCameraFromManifest();
+	[[nodiscard]] bool LoadScripts();
+	[[nodiscard]] bool RunFrames();
+
+	// ── The single honest teardown (called INSIDE the final frame callback) ───────────────────
+	void FinalizeRun();
+	void SnapshotSceneCounters();
+	void Teardown();
+	[[nodiscard]] bool RunScriptStopCallback();
+	[[nodiscard]] bool SaveLoadRoundTrip();
+	[[nodiscard]] bool CaptureToTemp();
+	[[nodiscard]] bool PromoteCapture();
+	[[nodiscard]] bool WriteReport();
+
+	// ── Helpers ────────────────────────────────────────────────────────────────────────────────
+	void Fail(std::string Message);
+	void Note(std::string Message);
+	void AddCheck(std::string Label, bool bPassed);
+	void PrintSummary();
+	[[nodiscard]] bool ProbeScriptCallback(std::string_view Preferred, std::string_view Fallback,
+		FScriptCallback& OutCallback);
+	[[nodiscard]] Maho::FInputFrame BuildInputFrame(std::uint64_t FrameNumber);
+	[[nodiscard]] std::string ModuleDllPath(std::string_view ModuleName) const;
+
+	FRunOptions           Options;
+	FServices             Services;
+	FReport               Report;
+	FScriptCallbacks      Callbacks;
+	Maho::FEngineRuntime  Runtime;
+
+	// The importer's result must OUTLIVE `ReleaseWorld()` (the importer writes live statistics into it).
+	Maho::FProjectImportResult ImportResult;
+
+	std::vector<FInputEventSpec> InputSchedule;
+
+	Maho::FVFSMountHandle ContentMount{};
+	std::filesystem::path PakStagingDir;
+	std::string           CaptureTempPath;
+	FFileFacts            CaptureFacts;
+
+	std::uint64_t InputCursor    = 0;
+	std::uint64_t LastSlot       = 0;
+	double        ElapsedSeconds = 0.0;
+
+	bool bProceed        = false;
+	bool bRuntimeStarted = false;
+	bool bAssetStarted   = false;
+	bool bRhiStarted     = false;
+	bool bRenderStarted  = false;
+	bool bKitStarted     = false;
+	bool bMaterialStarted = false;
+	bool bPostStarted    = false;
+	bool bScriptStarted  = false;
+	bool bClosedByUser   = false;
+	bool bFrameError     = false;
+	bool bFramesAttempted = false;
+	bool bFinalized      = false;
+	bool bReportWritten  = false;
+
+	std::uint64_t FramesCompleted = 0;
+	double        TotalFrameMs    = 0.0;
+};
+
+// ── Diagnostics ────────────────────────────────────────────────────────────────────────────────
+
+void FPlayer::Fail(std::string Message)
+{
+	if (Report.Error.empty())
+	{
+		Report.Error = Message;
+	}
+	Report.Failures.push_back(std::move(Message));
 }
 
-/// @brief Resolves a CLI path argument: absolute stays as given, relative joins the executable directory.
-[[nodiscard]] std::filesystem::path ResolveAgainstExecutableDir(const std::filesystem::path& ExecutableDir,
-	std::string_view Text)
+void FPlayer::Note(std::string Message)
 {
-	const std::filesystem::path Given = PathFromUtf8(Text);
-	if (Given.is_absolute() || ExecutableDir.empty())
+	Report.Notes.push_back(std::move(Message));
+}
+
+void FPlayer::AddCheck(std::string Label, bool bPassed)
+{
+	FPlayerCheck Check;
+	Check.Label   = std::move(Label);
+	Check.bPassed = bPassed;
+	Report.Checks.push_back(Check);
+	if (!bPassed)
 	{
-		return Given;
+		Fail("CheckFailed: " + Report.Checks.back().Label);
 	}
-	return ExecutableDir / Given;
+}
+
+std::string FPlayer::ModuleDllPath(std::string_view ModuleName) const
+{
+	return Options.ProgramDirectoryText + "/" + std::string(ModuleName) + ".dll";
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The CLI / input-protection gate
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+void FPlayer::RegisterProtectedInput(std::string Flag, std::string Raw,
+	const std::filesystem::path& Path, bool bDirectory)
+{
+	if (Raw.empty() || Path.empty())
+	{
+		return;
+	}
+	FProtectedInput Input;
+	Input.Flag       = std::move(Flag);
+	Input.Raw        = std::move(Raw);
+	Input.Compare    = NormalizeComparePath(Path);
+	Input.bDirectory = bDirectory;
+	Options.ProtectedInputs.push_back(std::move(Input));
+}
+
+bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
+{
+	// ── (1) Explicit empty / whitespace values are REFUSED, for every value-taking option ───────
+	//
+	// A `--content-dir=` is not "the default": it is a caller mistake that would otherwise degrade into
+	// "some other content, silently". This list is the complete set of value-taking options, so a new one
+	// cannot be added without landing in the gate.
+	struct FValueOption
+	{
+		const char* Key;
+		const char* Flag;
+	};
+	static constexpr FValueOption KValueOptions[] = {
+		{ "content-dir", "--content-dir" },
+		{ "pak", "--pak" },
+		{ "capture", "--capture" },
+		{ "runtime-report", "--runtime-report" },
+		{ "shader-library", "--shader-library" },
+		{ "pipeline-cache", "--pipeline-cache" },
+		{ "width", "--width" },
+		{ "height", "--height" },
+		{ "frames", "--frames" },
+		{ "script", "--script" },
+		{ "save-file", "--save-file" },
+		{ "input-script", "--input-script" },
+		{ "input-events", "--input-events" },
+		{ "fixed-dt", "--fixed-dt" },
+	};
+	for (const FValueOption& Option : KValueOptions)
+	{
+		if (CommandLine.Has(Option.Key) && TrimAscii(CommandLine.Get(Option.Key)).empty())
+		{
+			Fail(std::string("CliEmptyArgument: ") + Option.Flag
+				+ " was given an empty / whitespace value");
+			return false;
+		}
+	}
+
+	// ── (2) Register EVERY declared input FIRST, before a conflict is even considered ──────────
+	//
+	// This is the load-bearing ordering: `--pak` + `--content-dir` is refused BELOW, but by then both
+	// paths are already protected, so even the refused combination cannot let an output land on one.
+	const std::filesystem::path ProgramDirectory =
+		Maho::ProjectImport::PathFromText(Options.ProgramDirectoryText);
+	if (Options.ProgramDirectoryText.empty() || ProgramDirectory.empty())
+	{
+		Fail("ExecutableDirectoryUnknown: the host cannot determine its own directory");
+		return false;
+	}
+	if (!std::filesystem::is_directory(ProgramDirectory))
+	{
+		Fail("ExecutableDirectoryUnknown: '" + Options.ProgramDirectoryText + "' is not a directory");
+		return false;
+	}
+
+	if (CommandLine.Has("content-dir"))
+	{
+		Options.ContentDirText = CommandLine.Get("content-dir");
+		Options.ContentDir     = Maho::ProjectImport::PathFromText(Options.ContentDirText);
+		RegisterProtectedInput("--content-dir", Options.ContentDirText, Options.ContentDir, true);
+	}
+	if (CommandLine.Has("pak"))
+	{
+		Options.PakText = CommandLine.Get("pak");
+		Options.PakPath = Maho::ProjectImport::PathFromText(Options.PakText);
+		RegisterProtectedInput("--pak", Options.PakText, Options.PakPath, false);
+	}
+	if (CommandLine.Has("script"))
+	{
+		Options.ScriptText = CommandLine.Get("script");
+		Options.ScriptPath = Maho::ProjectImport::PathFromText(Options.ScriptText);
+		RegisterProtectedInput("--script", Options.ScriptText, Options.ScriptPath, false);
+	}
+	if (CommandLine.Has("input-script"))
+	{
+		Options.InputScriptText = CommandLine.Get("input-script");
+		Options.InputScriptPath = Maho::ProjectImport::PathFromText(Options.InputScriptText);
+		RegisterProtectedInput("--input-script", Options.InputScriptText, Options.InputScriptPath, false);
+	}
+	if (CommandLine.Has("shader-library"))
+	{
+		Options.ShaderLibraryText = CommandLine.Get("shader-library");
+		Options.ShaderLibraryPath = Maho::ProjectImport::PathFromText(Options.ShaderLibraryText);
+	}
+	else
+	{
+		Options.ShaderLibraryPath = ProgramDirectory / "ShaderLibrary.bin";
+		Options.ShaderLibraryText = Maho::ProjectImport::ToUtf8Text(Options.ShaderLibraryPath);
+	}
+	// The shader library is a declared INPUT either way (it is read before the device exists), so an
+	// output can never be pointed at it.
+	RegisterProtectedInput("--shader-library", Options.ShaderLibraryText, Options.ShaderLibraryPath, false);
+
+	if (CommandLine.Has("pipeline-cache"))
+	{
+		Options.PipelineCacheText = CommandLine.Get("pipeline-cache");
+		Options.PipelineCachePath = Maho::ProjectImport::PathFromText(Options.PipelineCacheText);
+	}
+	if (CommandLine.Has("capture"))
+	{
+		Options.CaptureText = CommandLine.Get("capture");
+		Options.CapturePath = Maho::ProjectImport::PathFromText(Options.CaptureText);
+	}
+	if (CommandLine.Has("runtime-report"))
+	{
+		Options.ReportText = CommandLine.Get("runtime-report");
+		Options.ReportPath = Maho::ProjectImport::PathFromText(Options.ReportText);
+	}
+
+	// ── (3) Conflicting sources are REFUSED (never resolved by a silent preference) ────────────
+	Options.bDemo = CommandLine.GetBool("demo", false);
+	if (Options.bDemo && CommandLine.Has("content-dir"))
+	{
+		Fail("CliConflictingSources: --demo and --content-dir name two different worlds");
+		return false;
+	}
+	if (Options.bDemo && CommandLine.Has("pak"))
+	{
+		Fail("CliConflictingSources: --demo and --pak name two different worlds");
+		return false;
+	}
+	if (CommandLine.Has("content-dir") && CommandLine.Has("pak"))
+	{
+		Fail("CliConflictingSources: --content-dir and --pak name two different content sources");
+		return false;
+	}
+	if (!Options.bDemo && !CommandLine.Has("content-dir") && !CommandLine.Has("pak"))
+	{
+		Fail("CliMissingWorldSource: pass --demo, --content-dir=<dir> or --pak=<file>");
+		return false;
+	}
+	if (CommandLine.Has("input-events") && CommandLine.Has("input-script"))
+	{
+		Fail("CliConflictingSources: --input-events and --input-script both declare an input schedule");
+		return false;
+	}
+
+	// ── (4) Flags / numbers, with every conversion checked ────────────────────────────────────
+	Options.bHeadless      = CommandLine.GetBool("headless", false);
+	Options.bHdrPipeline   = CommandLine.GetBool("hdr", true);
+	Options.bNoScripts     = CommandLine.GetBool("no-scripts", false);
+	Options.bShadowCopy    = CommandLine.GetBool("shadow-copy", false);
+	Options.bRequireScript = CommandLine.GetBool("require-script", false)
+		|| CommandLine.GetBool("script-mode", false);
+
+	if (Options.bNoScripts && Options.bRequireScript)
+	{
+		Fail("CliConflictingSources: --no-scripts and --script-mode/--require-script contradict each other");
+		return false;
+	}
+	if (Options.bNoScripts && CommandLine.Has("script"))
+	{
+		Fail("CliConflictingSources: --script names a script while --no-scripts forbids loading one");
+		return false;
+	}
+
+	std::int64_t Width = 0;
+	if (CommandLine.Has("width"))
+	{
+		if (!ParseSignedToken(CommandLine.Get("width"), Width) || Width <= 0 || Width > KMaxViewportEdge)
+		{
+			Fail("CliInvalidValue: --width must be an integer in 1.." + std::to_string(KMaxViewportEdge));
+			return false;
+		}
+	}
+	else
+	{
+		Width = Options.bHeadless ? 640 : 1280;
+	}
+	std::int64_t Height = 0;
+	if (CommandLine.Has("height"))
+	{
+		if (!ParseSignedToken(CommandLine.Get("height"), Height) || Height <= 0
+			|| Height > KMaxViewportEdge)
+		{
+			Fail("CliInvalidValue: --height must be an integer in 1.." + std::to_string(KMaxViewportEdge));
+			return false;
+		}
+	}
+	else
+	{
+		Height = Options.bHeadless ? 360 : 720;
+	}
+	Options.Width  = static_cast<std::uint32_t>(Width);
+	Options.Height = static_cast<std::uint32_t>(Height);
+
+	if (CommandLine.Has("frames"))
+	{
+		std::int64_t Frames = 0;
+		if (!ParseSignedToken(CommandLine.Get("frames"), Frames) || Frames < 0)
+		{
+			Fail("CliInvalidValue: --frames must be a non-negative integer (0 == unlimited)");
+			return false;
+		}
+		Options.FramesRequested  = static_cast<std::uint64_t>(Frames);
+		Options.bFramesUnlimited = (Frames == 0);
+	}
+	else if (Options.bHeadless)
+	{
+		// A headless run must terminate: the documented benchmark default.
+		Options.FramesRequested  = 30u;
+		Options.bFramesUnlimited = false;
+	}
+	else
+	{
+		Options.FramesRequested  = 0u;
+		Options.bFramesUnlimited = true;
+	}
+	if (Options.bFramesUnlimited && Options.bHeadless)
+	{
+		Fail("CliInvalidValue: --frames=0 (unlimited) cannot be combined with --headless: an unbounded "
+			"headless run can never terminate");
+		return false;
+	}
+
+	if (CommandLine.Has("fixed-dt"))
+	{
+		double FixedDelta = 0.0;
+		if (!ParseDoubleToken(CommandLine.Get("fixed-dt"), FixedDelta) || !(FixedDelta > 0.0)
+			|| !(FixedDelta <= 1.0) || !std::isfinite(FixedDelta))
+		{
+			Fail("CliInvalidValue: --fixed-dt must be a finite step in (0, 1] seconds");
+			return false;
+		}
+		Options.FixedDeltaSeconds = FixedDelta;
+	}
+
+	// ── (5) Script capability: probed on disk, never assumed ──────────────────────────────────
+	//
+	// A `--script` path that does not exist as a PHYSICAL file is resolved INSIDE the `--pak` archive
+	// (staged out before the import), which is the only way a packaged project can name its own entry
+	// point. Without a `--pak` such a path is a plain input error and the gate refuses it.
+	if (!Options.PakPath.empty() && !Options.ScriptPath.empty())
+	{
+		std::error_code ScriptFileError;
+		Options.bScriptRelativeToPak =
+			!std::filesystem::is_regular_file(Options.ScriptPath, ScriptFileError);
+	}
+	if (!ResolveScriptCapability())
+	{
+		return false;
+	}
+
+	// ── (6) The deterministic input schedule (inline spec or a file of the same grammar) ───────
+	if (CommandLine.Has("input-events"))
+	{
+		Options.InputEventsInline = CommandLine.Get("input-events");
+		std::string ParseError;
+		if (!ParseInputSpec(Options.InputEventsInline, InputSchedule, ParseError))
+		{
+			Fail("CliInvalidValue: " + ParseError);
+			return false;
+		}
+		Options.bInputScheduleGiven = true;
+	}
+	if (!Options.InputScriptPath.empty())
+	{
+		std::vector<std::byte> Bytes;
+		if (!ReadWholeFile(Options.InputScriptPath, 4u * 1024u * 1024u, Bytes))
+		{
+			Fail("CliInvalidValue: --input-script '" + Options.InputScriptText + "' cannot be read");
+			return false;
+		}
+		const std::string Text = Bytes.empty()
+			? std::string()
+			: std::string(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
+		std::string ParseError;
+		if (!ParseInputSpec(Text, InputSchedule, ParseError))
+		{
+			Fail("CliInvalidValue: --input-script " + ParseError);
+			return false;
+		}
+		Options.bInputScheduleGiven = true;
+	}
+	if (Options.bInputScheduleGiven && !Options.bScripted)
+	{
+		Fail("CliInvalidValue: a deterministic input schedule needs the scripted game path "
+			"(--script=<file> or <content-dir>/Scripts/Main.lua with the script DLLs installed)");
+		return false;
+	}
+
+	// ── (7) The save file: only the scripted game produces one, and never inside content ───────
+	if (CommandLine.Has("save-file"))
+	{
+		Options.SaveFileText = CommandLine.Get("save-file");
+		Options.SaveFilePath = Maho::ProjectImport::PathFromText(Options.SaveFileText);
+	}
+	else if (Options.bScripted)
+	{
+		const std::filesystem::path SaveRoot = ProgramDirectory / "Saved" / KAppName;
+		Options.SaveFilePath = SaveRoot / "GameState.mscene";
+		Options.SaveFileText = Maho::ProjectImport::ToUtf8Text(Options.SaveFilePath);
+	}
+
+	// ── (8) Every output is validated against every input and every other output ──────────────
+	if (!ValidateOutputs())
+	{
+		return false;
+	}
+
+	// ── (9) The startup batch: presentation modules always, script modules only when present ──
+	static constexpr const char* KPresentationModules[] = {
+		"Paths", "Name", "Config", "Log", "Platform", "VFS", "Reflect", "Archive", "Asset",
+		"StandardAssets", "RHI", "ShaderProgram", "Render", "Material", "Atmosphere", "PostProcess",
+		"ECS", "WorldPartition", "GameWorld", "SceneMirror", "RenderKit", "SceneRenderer",
+		"ProjectImporter",
+	};
+	for (const char* ModuleName : KPresentationModules)
+	{
+		Options.StartupModules.push_back(ModuleDllPath(ModuleName));
+	}
+	if (Options.bBuildScriptModules)
+	{
+		Options.StartupModules.push_back(ModuleDllPath("Script"));
+		Options.StartupModules.push_back(ModuleDllPath("LuaScript"));
+		Options.StartupModules.push_back(ModuleDllPath("ScriptBindings"));
+	}
+	else
+	{
+		Note("script plugins are not in the startup batch: Presentation mode (zero script DLLs loaded)");
+	}
+	return true;
+}
+
+bool FPlayer::ResolveScriptCapability()
+{
+	const std::filesystem::path ProgramDirectory =
+		Maho::ProjectImport::PathFromText(Options.ProgramDirectoryText);
+
+	const std::filesystem::path ScriptDll         = ProgramDirectory / "Script.dll";
+	const std::filesystem::path LuaScriptDll      = ProgramDirectory / "LuaScript.dll";
+	const std::filesystem::path ScriptBindingsDll = ProgramDirectory / "ScriptBindings.dll";
+
+	std::size_t PresentCount = 0;
+	std::error_code Error;
+	if (std::filesystem::is_regular_file(ScriptDll, Error))
+	{
+		++PresentCount;
+	}
+	Error.clear();
+	if (std::filesystem::is_regular_file(LuaScriptDll, Error))
+	{
+		++PresentCount;
+	}
+	Error.clear();
+	if (std::filesystem::is_regular_file(ScriptBindingsDll, Error))
+	{
+		++PresentCount;
+	}
+
+	Options.bScriptDllsComplete = (PresentCount == 3u);
+	const bool bPartialInstall   = (PresentCount != 0u) && (PresentCount != 3u);
+	if (bPartialInstall)
+	{
+		// A partial script install is a BROKEN deployment, not a presentation bundle: running it as
+		// Presentation would silently drop scripting the operator believes is shipped.
+		Fail("CapabilityMissing: the script plugin set is INCOMPLETE (" + std::to_string(PresentCount)
+			+ " of 3 present: Script.dll / LuaScript.dll / ScriptBindings.dll). Ship all three or none.");
+		return false;
+	}
+
+	// Does the CONTENT ask for a script? A `<content-dir>/Scripts/Main.lua` is the project's own entry
+	// point, so its presence is a request -- `--no-scripts` is the explicit opt-out.
+	bool bContentHasScript = false;
+	if (!Options.ContentDir.empty())
+	{
+		std::error_code ScriptError;
+		bContentHasScript = std::filesystem::is_regular_file(Options.ContentDir / "Scripts" / "Main.lua",
+			ScriptError);
+	}
+
+	const bool bScriptRequested = Options.bRequireScript || !Options.ScriptPath.empty()
+		|| (bContentHasScript && !Options.bNoScripts);
+
+	if (!Options.bScriptDllsComplete)
+	{
+		if (bScriptRequested)
+		{
+			const char* Reason = Options.bRequireScript
+				? "--script-mode/--require-script"
+				: (!Options.ScriptPath.empty() ? "--script" : "content Scripts/Main.lua");
+			Fail(std::string("CapabilityMissing: this run requires scripting (") + Reason
+				+ ") but Script.dll / LuaScript.dll / ScriptBindings.dll are absent from '"
+				+ Options.ProgramDirectoryText + "'");
+			return false;
+		}
+		Options.ScriptMode          = EScriptModeType::None;
+		Options.bBuildScriptModules = false;
+		Options.bScripted           = false;
+		return true;
+	}
+
+	if (Options.bNoScripts)
+	{
+		Options.ScriptMode          = EScriptModeType::None;
+		Options.bBuildScriptModules = false;
+		Options.bScripted           = false;
+		Note("--no-scripts: the script plugins are present but deliberately NOT loaded (Presentation)");
+		return true;
+	}
+
+	const bool bHasEntryPoint = !Options.ScriptPath.empty() || bContentHasScript
+		// A `--pak` bundle's entry point can only be inspected AFTER the archive is mounted and staged, so a
+		// `--require-script` run against an archive DEFERS that decision to `LoadScripts` (which refuses
+		// with `ScriptLoadFailed` when the staged tree really has no entry point).
+		|| (!Options.PakPath.empty() && Options.bRequireScript);
+	Options.bBuildScriptModules = true;
+	Options.ScriptMode          = bHasEntryPoint ? EScriptModeType::Scripted : EScriptModeType::None;
+	Options.bScripted           = bHasEntryPoint;
+
+	if (Options.bRequireScript && !bHasEntryPoint)
+	{
+		Fail("CapabilityMissing: --script-mode/--require-script was requested but no script entry point "
+			"exists (--script=<file> or <content-dir>/Scripts/Main.lua)");
+		return false;
+	}
+	return true;
+}
+
+bool FPlayer::ValidateOutputs()
+{
+	std::vector<FOutputRequest> Outputs;
+	auto AddOutput = [&Outputs](const char* Flag, const std::string& Raw,
+		const std::filesystem::path& Path)
+	{
+		if (Raw.empty() || Path.empty())
+		{
+			return;
+		}
+		FOutputRequest Request;
+		Request.Flag    = Flag;
+		Request.Raw     = Raw;
+		Request.Path    = Path;
+		Request.Compare = NormalizeComparePath(Path);
+		Outputs.push_back(std::move(Request));
+	};
+
+	AddOutput("--capture", Options.CaptureText, Options.CapturePath);
+	AddOutput("--runtime-report", Options.ReportText, Options.ReportPath);
+	AddOutput("--save-file", Options.SaveFileText, Options.SaveFilePath);
+	AddOutput("--pipeline-cache", Options.PipelineCacheText, Options.PipelineCachePath);
+
+	// (a) two outputs may never name the same file.
+	for (std::size_t Left = 0; Left < Outputs.size(); ++Left)
+	{
+		for (std::size_t Right = Left + 1u; Right < Outputs.size(); ++Right)
+		{
+			if (Outputs[Left].Compare == Outputs[Right].Compare)
+			{
+				Fail("OutputAliases: " + Outputs[Left].Flag + " and " + Outputs[Right].Flag
+					+ " name the same path '" + Outputs[Left].Raw + "'");
+				return false;
+			}
+		}
+	}
+
+	// (b) an output may never target or sit inside a protected INPUT. `--pipeline-cache` is compared
+	//     against every input EXCEPT its own registration (it is the same file on purpose).
+	for (const FOutputRequest& Output : Outputs)
+	{
+		for (const FProtectedInput& Input : Options.ProtectedInputs)
+		{
+			if (Output.Flag == Input.Flag)
+			{
+				continue;
+			}
+			const bool bAliases = Input.bDirectory ? PathIsSameOrUnder(Output.Compare, Input.Compare)
+												   : (Output.Compare == Input.Compare);
+			if (bAliases)
+			{
+				Fail("OutputInsideInput: " + Output.Flag + " '" + Output.Raw + "' "
+					+ (Input.bDirectory ? "sits inside" : "aliases") + " the declared input " + Input.Flag
+					+ " '" + Input.Raw + "'");
+				return false;
+			}
+		}
+	}
+
+	// (c) an output may never name an EXISTING directory (a capture written "into" a directory is a
+	//     silent no-op the operator would read as success), and its parent must not be a plain file.
+	for (const FOutputRequest& Output : Outputs)
+	{
+		std::error_code Error;
+		if (std::filesystem::is_directory(Output.Path, Error))
+		{
+			Fail("OutputIsDirectory: " + Output.Flag + " '" + Output.Raw + "' names an existing directory");
+			return false;
+		}
+		Error.clear();
+		const std::filesystem::path Parent = Output.Path.parent_path();
+		if (!Parent.empty() && std::filesystem::exists(Parent, Error)
+			&& !std::filesystem::is_directory(Parent, Error))
+		{
+			Fail("OutputParentNotDirectory: " + Output.Flag + " '" + Output.Raw
+				+ "' has a parent that is not a directory");
+			return false;
+		}
+	}
+
+	// (d) inputs that must EXIST are checked here (still before any device or output is touched).
+	if (!Options.ContentDir.empty())
+	{
+		std::error_code Error;
+		if (!std::filesystem::is_directory(Options.ContentDir, Error))
+		{
+			Fail("InputMissing: --content-dir '" + Options.ContentDirText + "' is not a directory");
+			return false;
+		}
+	}
+	if (!Options.PakPath.empty())
+	{
+		std::error_code Error;
+		if (!std::filesystem::is_regular_file(Options.PakPath, Error))
+		{
+			Fail("InputMissing: --pak '" + Options.PakText + "' is not a file");
+			return false;
+		}
+	}
+	if (!Options.ScriptPath.empty() && !Options.bScriptRelativeToPak)
+	{
+		std::error_code Error;
+		if (!std::filesystem::is_regular_file(Options.ScriptPath, Error))
+		{
+			Fail("InputMissing: --script '" + Options.ScriptText + "' is not a file");
+			return false;
+		}
+	}
+
+	Report.ProtectedInputs = Options.ProtectedInputs;
+	return true;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Services / shader library / window / device / render stack
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+void FPlayer::ResolveServices()
+{
+	Services.Rhi        = Maho::GetRHI();
+	Services.Render     = Maho::GetRenderService();
+	Services.Kit        = Maho::GetRenderKit();
+	Services.Material   = Maho::GetMaterialService();
+	Services.Post       = Maho::GetPostProcess();
+	Services.Atmosphere = Maho::GetAtmosphere();
+	Services.Asset      = Maho::GetAssetService();
+	Services.World      = Maho::GetGameWorld();
+	Services.Mirror     = Maho::GetSceneMirror();
+	Services.Vfs        = Maho::GetVFS();
+	Services.Platform   = Maho::GetPlatform();
+	Services.Script     = Maho::GetScriptService();
+	Services.Bindings   = Maho::GetScriptBindings();
+	Services.Importer   = Maho::GetProjectImporter();
+	Services.Shaders    = Maho::GetShaderProgramLibrary();
+}
+
+bool FPlayer::LoadShaderLibrary()
+{
+	Report.ShaderLibraryPath = Options.ShaderLibraryText;
+	if (Services.Shaders == nullptr)
+	{
+		Fail("ShaderLibraryLoadFailed: the ShaderProgram service is absent");
+		return false;
+	}
+
+	std::error_code Error;
+	if (!std::filesystem::is_regular_file(Options.ShaderLibraryPath, Error))
+	{
+		Fail("ShaderLibraryLoadFailed: '" + Options.ShaderLibraryText
+			+ "' does not exist (pass --shader-library=<path>)");
+		return false;
+	}
+
+	std::string Diagnostic;
+	if (!Services.Shaders->LoadLibraryFromFile(Options.ShaderLibraryText, Maho::KShaderRevision,
+			&Diagnostic))
+	{
+		Fail("ShaderLibraryLoadFailed: '" + Options.ShaderLibraryText + "' was refused: "
+			+ (Diagnostic.empty() ? std::string("no diagnostic") : Diagnostic));
+		return false;
+	}
+
+	Report.ShaderRevision = std::string(Maho::KShaderRevisionHex);
+	Report.ShaderMode     = "spirv-only";
+	return true;
+}
+
+bool FPlayer::CreatePlatformWindow()
+{
+	Maho::FWindowDesc Desc;
+	Desc.Title     = KAppName;
+	Desc.Width     = Options.Width;
+	Desc.Height    = Options.Height;
+	Desc.bHeadless = Options.bHeadless;
+
+	if (Services.Platform == nullptr)
+	{
+		if (!Options.bHeadless)
+		{
+			Fail("PlatformMissing: Platform.dll is not installed, so no window can be created "
+				"(--headless renders off-screen instead)");
+			return false;
+		}
+		Note("Platform.dll is absent: the device renders headless (the documented CLI shape)");
+		return true;
+	}
+
+	if (!Services.Platform->CreateWindow(Desc))
+	{
+		Fail("WindowCreationFailed: IPlatform::CreateWindow refused the window descriptor");
+		return false;
+	}
+
+	Report.WindowWidth  = Services.Platform->GetWidth();
+	Report.WindowHeight = Services.Platform->GetHeight();
+	if (Report.WindowWidth == 0u || Report.WindowHeight == 0u)
+	{
+		Fail("WindowCreationFailed: the platform reports a zero-sized window");
+		return false;
+	}
+	return true;
+}
+
+bool FPlayer::CreateDevice()
+{
+	if (Services.Rhi == nullptr)
+	{
+		Fail("DeviceInitFailed: RHI.dll is not installed (Maho::GetRHI() == nullptr)");
+		return false;
+	}
+	Maho::FTaskSystem* const Tasks = Runtime.GetTaskSystem();
+	if (Tasks == nullptr)
+	{
+		Fail("DeviceInitFailed: the runtime has no task system");
+		return false;
+	}
+
+	// `K` is the DEVICE's own ring depth, read from the task system the runtime created for it, so the
+	// renderer's ring and the device's ring can never disagree.
+	const std::size_t FramesInFlight = Tasks->FramesInFlight();
+	const std::size_t WorkerSlots    = (Runtime.GetWorkerPool() != nullptr)
+		? Runtime.GetWorkerPool()->GetParallelSlotCount()
+		: 1u;
+
+	if (!Services.Rhi->InitializeForPlatform(FramesInFlight, WorkerSlots))
+	{
+		Fail("DeviceInitFailed: IRHI::InitializeForPlatform failed (see the log for the driver's reason)");
+		return false;
+	}
+	bRhiStarted = true;
+
+	if (Options.PipelineCachePath.empty())
+	{
+		return true;
+	}
+
+	std::vector<std::byte> CacheBytes;
+	if (ReadWholeFile(Options.PipelineCachePath, 64u * 1024u * 1024u, CacheBytes))
+	{
+		// A rejected blob is NOT fatal: the device simply recompiles its PSOs, and the RHI logs why.
+		Report.bPipelineCacheUsed = Services.Rhi->LoadPipelineCacheBytes(
+			std::span<const std::byte>(CacheBytes.data(), CacheBytes.size()));
+		if (!Report.bPipelineCacheUsed)
+		{
+			Note("--pipeline-cache: the device refused the cached blob (it recompiles from scratch)");
+		}
+	}
+	else
+	{
+		Note("--pipeline-cache: '" + Options.PipelineCacheText
+			+ "' does not exist yet; this run creates it");
+	}
+	return true;
+}
+
+bool FPlayer::CreateRenderStack()
+{
+	if (Services.Render == nullptr)
+	{
+		Fail("RenderInitFailed: Render.dll is not installed");
+		return false;
+	}
+	if (Runtime.GetWorkerPool() == nullptr)
+	{
+		Fail("RenderInitFailed: the host has no worker pool");
+		return false;
+	}
+
+	const std::size_t FramesInFlight = Services.Rhi->GetFramesInFlight();
+	if (FramesInFlight == 0u)
+	{
+		Fail("RenderInitFailed: the device reports a ring depth of 0");
+		return false;
+	}
+	if (!Services.Render->Initialize(*Runtime.GetWorkerPool(), FramesInFlight))
+	{
+		Fail("RenderInitFailed: IRenderService::Initialize refused the ring depth "
+			+ std::to_string(FramesInFlight));
+		return false;
+	}
+	bRenderStarted = true;
+
+	if (Services.Asset != nullptr)
+	{
+		if (!Services.Asset->Initialize())
+		{
+			Fail("AssetInitFailed: IAssetService::Initialize failed");
+			return false;
+		}
+		bAssetStarted = true;
+	}
+
+	if (Services.Post != nullptr)
+	{
+		Maho::FPostProcessConfig PostConfig;
+		const Maho::FRHIExtent2D Extent = Services.Render->GetSwapchainExtent();
+		PostConfig.InitialWidth  = (Extent.Width != 0u) ? Extent.Width : Options.Width;
+		PostConfig.InitialHeight = (Extent.Height != 0u) ? Extent.Height : Options.Height;
+		// `SceneColorTargetName` / `LdrColorTargetName` stay nullptr ON PURPOSE: `RenderKit`'s HDR resolve
+		// feature is the ONE place that drives the chain (the kit owns the transfer function), so
+		// registering the chain twice would resolve the same image twice.
+		if (!Services.Post->Initialize(PostConfig))
+		{
+			Fail("PostProcessInitFailed: IPostProcessService::Initialize failed");
+			return false;
+		}
+		bPostStarted = true;
+	}
+
+	if (Services.Material != nullptr)
+	{
+		if (!Services.Material->Initialize(Maho::FMaterialServiceConfig{}))
+		{
+			Fail("MaterialInitFailed: IMaterialService::Initialize failed");
+			return false;
+		}
+		bMaterialStarted = true;
+	}
+
+	if (Services.Kit == nullptr)
+	{
+		Fail("RenderKitMissing: RenderKit.dll is not installed (no built-in geometry or 3D targets)");
+		return false;
+	}
+	if (!Services.Kit->Initialize())
+	{
+		Fail("RenderKitInitFailed: IRenderKitService::Initialize failed");
+		return false;
+	}
+	bKitStarted = true;
+
+	Services.Kit->SetHdrPipelineEnabled(Options.bHdrPipeline);
+	Report.bHdrEnabled = Services.Kit->IsHdrPipelineEnabled();
+	return true;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// World loading
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+bool FPlayer::LoadDemoWorld()
+{
+	if (Services.World == nullptr || Services.Kit == nullptr)
+	{
+		Fail("DemoInitFailed: the world or the render kit is unavailable");
+		return false;
+	}
+
+	const std::uint32_t CubeMeshId = Services.Kit->GetBuiltinMeshId(0); // 0 == `EBuiltinMesh::Cube`
+	if (CubeMeshId == Maho::KInvalidMeshId)
+	{
+		Fail("DemoInitFailed: the render kit has no built-in cube mesh");
+		return false;
+	}
+
+	// The documented benchmark layout: an 8 x 6 grid of 48 cubes, deterministic in position, scale and
+	// colour, so two runs of the same build are comparable by eye and by hash.
+	constexpr std::uint32_t KColumns = 8u;
+	constexpr std::uint32_t KRows    = 6u;
+	constexpr float         KSpacing = 2.6f;
+
+	std::uint32_t Spawned = 0;
+	for (std::uint32_t Row = 0; Row < KRows; ++Row)
+	{
+		for (std::uint32_t Column = 0; Column < KColumns; ++Column)
+		{
+			Maho::FTransformComponent Transform;
+			Transform.Position = Maho::FVec3{
+				(static_cast<float>(Column) - 0.5f * static_cast<float>(KColumns - 1u)) * KSpacing,
+				0.75f,
+				-(static_cast<float>(Row) - 0.5f * static_cast<float>(KRows - 1u)) * KSpacing };
+			Transform.RotationEuler = Maho::FVec3{ 0.0f, 0.0f, 0.0f };
+			Transform.Scale         = Maho::FVec3{ 0.9f, 0.9f, 0.9f };
+
+			// A deterministic hue ramp: identical on every run and every machine.
+			const float Hue = static_cast<float>(Spawned) / 48.0f;
+			const float R   = 0.35f + 0.6f * ((std::sin(Hue * 6.2831853f) + 1.0f) * 0.5f);
+			const float G   = 0.35f + 0.6f * ((std::sin(Hue * 6.2831853f + 2.0943951f) + 1.0f) * 0.5f);
+			const float B   = 0.35f + 0.6f * ((std::sin(Hue * 6.2831853f + 4.1887902f) + 1.0f) * 0.5f);
+
+			Maho::FMeshRenderComponent Mesh;
+			Mesh.MeshId      = CubeMeshId;
+			Mesh.BaseColor   = Maho::FVec4{ R, G, B, 1.0f };
+			Mesh.Roughness   = 0.35f;
+			Mesh.Metallic    = 0.0f;
+			Mesh.bVisible    = true;
+			Mesh.bCastShadow = true;
+
+			if (!Services.World->CreateEntity(Transform, Mesh).IsValid())
+			{
+				Fail("DemoInitFailed: the world refused cube entity " + std::to_string(Spawned));
+				return false;
+			}
+			++Spawned;
+		}
+	}
+
+	// The demo camera is part of the benchmark scenery and it is reported as `DemoDefault` -- never as an
+	// authored camera, because no manifest authored it.
+	Maho::FTransformComponent CameraTransform;
+	CameraTransform.Position = Maho::FVec3{ 0.0f, 7.5f, 18.0f };
+	Maho::FCameraComponent Camera;
+	Camera.Target      = Maho::FVec3{ 0.0f, 0.6f, 0.0f };
+	Camera.Up          = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+	Camera.FovYRadians = 55.0f * Maho::KDegToRad;
+	Camera.NearZ       = 0.1f;
+	Camera.FarZ        = 250.0f;
+	Camera.bPrimary    = true;
+	if (!Services.World->CreateEntity(CameraTransform, Camera).IsValid())
+	{
+		Fail("DemoInitFailed: the world refused the demo camera entity");
+		return false;
+	}
+
+	if (Services.Mirror != nullptr)
+	{
+		// A physical mid-day key light + sky, in the engine's own units. The values are the documented
+		// defaults of `FRenderSceneEnvironment`, written out so a reader sees what the benchmark is lit by.
+		Maho::FRenderSceneEnvironment Environment;
+		Environment.SunDirection        = Maho::FVec3{ 0.35f, 0.86f, 0.36f }.Normalized();
+		Environment.SunColor            = Maho::FVec3{ 1.0f, 0.96f, 0.88f };
+		Environment.SunIntensity        = 3.14f;
+		Environment.SkyColor            = Maho::FVec3{ 0.55f, 0.72f, 0.95f };
+		Environment.SkyIntensity        = 0.55f;
+		Environment.GroundBounceColor   = Maho::FVec3{ 0.22f, 0.20f, 0.18f };
+		Environment.FogDensity          = 0.0f;
+		Environment.ExposureBias        = 0.0f;
+		Environment.BloomIntensity      = 0.675f;
+		Environment.ToneMapperType      = Maho::ProjectImport::KToneMapperAces;
+		Environment.bEnableSky          = true;
+		Environment.bAutoExposure       = false;
+		Environment.AutoExposureMinEv100 = -4.0f;
+		Environment.AutoExposureMaxEv100 = 12.0f;
+		Environment.SunVolumetricScatteringIntensity = 1.0f;
+		Services.Mirror->SetEnvironment(Environment);
+	}
+
+	Report.WorldMode     = EWorldModeType::Demo48Cube;
+	Report.CameraSource  = ECameraSourceType::DemoDefault;
+	Report.DemoCubeCount = Spawned;
+	return true;
+}
+
+bool FPlayer::StagePakContent()
+{
+	if (Services.Vfs == nullptr)
+	{
+		Fail("PakStageFailed: --pak needs the VFS service, and VFS.dll is not installed");
+		return false;
+	}
+
+	const Maho::FVFSMountHandle Mount = Services.Vfs->MountPak("/", Options.PakText, 0);
+	if (!Mount.IsValid())
+	{
+		Fail("PakStageFailed: VFS refused to mount '" + Options.PakText
+			+ "' (absent, or its header / table of contents is corrupt)");
+		return false;
+	}
+	ContentMount = Mount;
+
+	std::vector<Maho::FVFSFileInfo> Files;
+	Services.Vfs->EnumerateFiles("/", true, Files);
+	if (Files.empty())
+	{
+		Fail("PakStageFailed: '" + Options.PakText + "' contains no file");
+		return false;
+	}
+
+	// The importer consumes a DIRECTORY (physical `.glb` / `.png` / `.mcmat` payloads), so an archive is
+	// staged into an isolated scratch directory derived from this run's tag. Nothing is ever written back
+	// into the archive or next to it.
+	const std::filesystem::path Staging = Maho::ProjectImport::PathFromText(Options.ProgramDirectoryText)
+		/ "Saved" / KAppName / "PakStaging" / Options.AttemptTag;
+
+	std::error_code Error;
+	std::filesystem::remove_all(Staging, Error);
+	Error.clear();
+	std::filesystem::create_directories(Staging, Error);
+	if (Error)
+	{
+		Fail("PakStageFailed: cannot create the staging directory '" + Staging.generic_string()
+			+ "': " + Error.message());
+		return false;
+	}
+
+	for (const Maho::FVFSFileInfo& File : Files)
+	{
+		std::vector<std::byte> Bytes;
+		if (!Services.Vfs->ReadFile(File.VirtualPath, Bytes))
+		{
+			Fail("PakStageFailed: cannot read '" + File.VirtualPath + "' out of the archive");
+			return false;
+		}
+		std::string Relative = File.VirtualPath;
+		while (!Relative.empty() && Relative.front() == '/')
+		{
+			Relative.erase(Relative.begin());
+		}
+		const std::filesystem::path Destination =
+			Staging / Maho::ProjectImport::PathFromText(Relative);
+		std::error_code DirectoryError;
+		if (!Destination.parent_path().empty())
+		{
+			std::filesystem::create_directories(Destination.parent_path(), DirectoryError);
+		}
+		if (DirectoryError)
+		{
+			Fail("PakStageFailed: cannot create '" + Destination.parent_path().generic_string() + "'");
+			return false;
+		}
+		std::ofstream Stream(Destination, std::ios::binary | std::ios::trunc);
+		if (!Stream)
+		{
+			Fail("PakStageFailed: cannot write '" + Destination.generic_string() + "'");
+			return false;
+		}
+		if (!Bytes.empty())
+		{
+			Stream.write(reinterpret_cast<const char*>(Bytes.data()),
+				static_cast<std::streamsize>(Bytes.size()));
+		}
+		Stream.flush();
+		if (!Stream)
+		{
+			Fail("PakStageFailed: cannot write '" + Destination.generic_string() + "' to its end");
+			return false;
+		}
+	}
+
+	PakStagingDir = Staging;
+	return true;
+}
+
+bool FPlayer::LoadImportedWorld(const std::filesystem::path& ProjectDir)
+{
+	if (Services.Importer == nullptr)
+	{
+		Fail("WorldLoadFailed: ProjectImporter.dll is not installed");
+		Report.WorldMode = EWorldModeType::LoadFailed;
+		return false;
+	}
+
+	Maho::FProjectImportConfig Config;
+	Config.ProjectDir      = ProjectDir;
+	Config.bMountStreaming = true;
+	// The host ACCEPTS a legal empty world (a benchmark bundle that only ships an environment), and the
+	// import still reports `Manifest.bEmptyWorld` so the run states which world it really got.
+	Config.bAllowEmptyWorld = true;
+
+	std::string ImportError;
+	if (!Services.Importer->ImportWorld(Config, ImportResult, &ImportError))
+	{
+		Report.WorldMode = EWorldModeType::LoadFailed;
+		Fail("WorldLoadFailed: "
+			+ (ImportError.empty() ? std::string("the importer refused the bundle") : ImportError));
+		return false;
+	}
+
+	Report.WorldMode = ImportResult.Manifest.bEmptyWorld ? EWorldModeType::EmptyWorld
+														: EWorldModeType::NativePackage;
+	return true;
+}
+
+bool FPlayer::ResolveCameraFromManifest()
+{
+	if (Services.World == nullptr)
+	{
+		return false;
+	}
+
+	const Maho::FProjectManifest& Manifest = ImportResult.Manifest;
+
+	Maho::FTransformComponent Transform;
+	Maho::FCameraComponent    Camera;
+	Camera.Up       = Maho::FVec3{ 0.0f, 1.0f, 0.0f };
+	Camera.bPrimary = true;
+
+	if (!Manifest.BenchmarkCameras.empty())
+	{
+		const Maho::FProjectBenchmarkCameraDesc& Authored = Manifest.BenchmarkCameras.front();
+		Transform.Position  = Authored.Position;
+		Camera.Target       = Authored.Target;
+		Camera.FovYRadians  = Authored.FovYRadians;
+		Camera.NearZ        = Authored.NearZ;
+		Camera.FarZ         = Authored.FarZ;
+		Report.CameraSource = ECameraSourceType::Authored;
+	}
+	else if (!Manifest.PlayerStarts.empty())
+	{
+		const Maho::FProjectPlayerStartDesc& Start = Manifest.PlayerStarts.front();
+		// Eye height above the authored spawn point: a player start names FEET, a camera sits at the eyes.
+		Transform.Position = Maho::FVec3{ Start.Position.X, Start.Position.Y + 1.6f, Start.Position.Z };
+		const float Sin    = std::sin(Start.YawRadians);
+		const float Cos    = std::cos(Start.YawRadians);
+		Camera.Target      = Maho::FVec3{ Transform.Position.X + Sin, Transform.Position.Y,
+			Transform.Position.Z + Cos };
+		Camera.FovYRadians  = 60.0f * Maho::KDegToRad;
+		Report.CameraSource = ECameraSourceType::Authored;
+	}
+	else
+	{
+		const Maho::FVec3 Extent = Manifest.BoundsMax - Manifest.BoundsMin;
+		if (Extent.Length() <= 1.0e-3f)
+		{
+			// No authored camera and no usable bounds: report "no camera" instead of inventing a work
+			// camera nobody authored.
+			Report.CameraSource = ECameraSourceType::None;
+			Note("the bundle authored no camera and declares no usable bounds: cameraSourceType=None");
+			return true;
+		}
+
+		// A DIAGNOSTIC view derived from the world's own bounds. Reported as `BoundsDiagnostic`, never as
+		// `Authored`, because no author placed it.
+		const Maho::FVec3 Center = (Manifest.BoundsMin + Manifest.BoundsMax) * 0.5f;
+		const float       Reach  = Extent.Length();
+		const Maho::FVec3 Direction = Maho::FVec3{ 0.62f, 0.55f, 0.56f }.Normalized();
+		Transform.Position = Maho::FVec3{ Center.X + Direction.X * Reach, Center.Y + Direction.Y * Reach,
+			Center.Z + Direction.Z * Reach };
+		Camera.Target       = Center;
+		Camera.FovYRadians  = 60.0f * Maho::KDegToRad;
+		Camera.NearZ        = 0.1f;
+		Camera.FarZ         = (std::max)(500.0f, Reach * 8.0f);
+		Report.CameraSource = ECameraSourceType::BoundsDiagnostic;
+	}
+
+	if (!Services.World->CreateEntity(Transform, Camera).IsValid())
+	{
+		Fail("WorldLoadFailed: the world refused the camera entity");
+		return false;
+	}
+
+	if (Services.Importer != nullptr)
+	{
+		// The local-light table is ranked around the CAMERA, not around the spawn point.
+		Services.Importer->RefreshEnvironmentLights(Transform.Position);
+	}
+	return true;
+}
+
+bool FPlayer::LoadContent()
+{
+	if (Options.bDemo)
+	{
+		return LoadDemoWorld();
+	}
+
+	std::filesystem::path ProjectDir = Options.ContentDir;
+	if (!Options.PakPath.empty())
+	{
+		if (!StagePakContent())
+		{
+			return false;
+		}
+		ProjectDir = PakStagingDir;
+		if (!Options.bScripted)
+		{
+			std::error_code ScriptError;
+			if (std::filesystem::is_regular_file(PakStagingDir / "Scripts" / "Main.lua", ScriptError))
+			{
+				// Never a silent drop: the archive's own entry point is published as a note, with the exact
+				// argument that would run it.
+				Note("the archive carries 'Scripts/Main.lua' but this run is Presentation; pass "
+					 "--script=Scripts/Main.lua (or --require-script) to run it as the scripted game");
+			}
+		}
+	}
+
+	if (Services.Vfs != nullptr && !Options.ContentDir.empty())
+	{
+		// A real VFS mount of the content directory: the project's own `Scripts/` tree is reachable through
+		// the same mount table every other consumer reads. A refused mount is not fatal (the import reads
+		// the physical path directly).
+		ContentMount = Services.Vfs->MountPhysical("/Game",
+			Maho::ProjectImport::ToUtf8Text(Options.ContentDir), 0, /*bReadOnly=*/true);
+		if (!ContentMount.IsValid())
+		{
+			Note("VFS refused to mount the content directory at '/Game' (the import uses the physical path)");
+		}
+	}
+
+	if (!LoadImportedWorld(ProjectDir))
+	{
+		return false;
+	}
+	if (ImportResult.Manifest.bEmptyWorld)
+	{
+		Report.CameraSource = ECameraSourceType::None;
+		Note("the bundle declared an explicit EMPTY world (worldModeType=EmptyWorld)");
+		return true;
+	}
+	return ResolveCameraFromManifest();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Scripting
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+bool FPlayer::ProbeScriptCallback(std::string_view Preferred, std::string_view Fallback,
+	FScriptCallback& OutCallback)
+{
+	OutCallback = FScriptCallback{};
+	if (Services.Script == nullptr)
+	{
+		return true;
+	}
+
+	Maho::IScriptLanguage* Language = Services.Script->GetActiveLanguage();
+	if (Language == nullptr)
+	{
+		Note("no active script language: optional callbacks are treated as absent");
+		return true;
+	}
+
+	if (Language->GetName() != KSupportedScriptLanguage)
+	{
+		// The absent-vs-throwing distinction needs a language-level existence probe (`type(f)` in Lua). A
+		// backend without one cannot answer the question, and guessing would either swallow a real error
+		// or report a missing optional callback as a failure -- both dishonest. So it is refused.
+		Fail("ScriptCapabilityUnsupported: the active script language '"
+			+ std::string(Language->GetName())
+			+ "' has no existence probe, so an absent optional callback cannot be told apart from a "
+			  "throwing one");
+		return false;
+	}
+
+	const std::string_view Candidates[2] = { Preferred, Fallback };
+	for (const std::string_view Candidate : Candidates)
+	{
+		if (Candidate.empty())
+		{
+			continue;
+		}
+		const std::string Code = "return type(" + std::string(Candidate) + ")";
+		const Maho::FScriptCallResult Result = Services.Script->ExecuteString(Code, "maho_probe");
+		if (!Result.bSucceeded)
+		{
+			// The PROBE failing means the VM is broken: that is a real error, not "absent".
+			Report.ScriptErrorStage = "Probe";
+			Report.ScriptError      = Result.ErrorMessage;
+			Fail("ScriptError: probing '" + std::string(Candidate) + "' failed: " + Result.ErrorMessage);
+			return false;
+		}
+		const bool bIsFunction = (Result.ReturnValue.Type == Maho::EScriptValueType::String)
+			&& (Result.ReturnValue.AsString() == "function");
+		if (bIsFunction)
+		{
+			OutCallback.bPresent = true;
+			OutCallback.Name     = std::string(Candidate);
+			return true;
+		}
+	}
+	OutCallback.bPresent = false;
+	return true;
+}
+
+bool FPlayer::LoadScripts()
+{
+	if (!Options.bScripted)
+	{
+		Report.ScriptMode = EScriptModeType::None;
+		return true;
+	}
+	if (Services.Script == nullptr || Services.Bindings == nullptr)
+	{
+		Fail("CapabilityMissing: the script service or the script bindings are absent");
+		return false;
+	}
+
+	std::filesystem::path ScriptPath = Options.ScriptPath;
+	if (!ScriptPath.empty() && Options.bScriptRelativeToPak)
+	{
+		ScriptPath = PakStagingDir / ScriptPath;
+	}
+	if (ScriptPath.empty())
+	{
+		// A project's own entry point: `<content-dir>/Scripts/Main.lua`, or the same path inside a `--pak`
+		// bundle once the archive has been staged out.
+		ScriptPath = (PakStagingDir.empty() ? Options.ContentDir : PakStagingDir) / "Scripts" / "Main.lua";
+	}
+	std::error_code Error;
+	if (!std::filesystem::is_regular_file(ScriptPath, Error))
+	{
+		Report.ScriptErrorStage = "Load";
+		Fail("ScriptLoadFailed: the script entry point '" + Maho::ProjectImport::ToUtf8Text(ScriptPath)
+			+ "' does not exist");
+		return false;
+	}
+	Report.ScriptPath = Maho::ProjectImport::ToUtf8Text(ScriptPath);
+	Report.ScriptMode = EScriptModeType::Scripted;
+
+	const std::filesystem::path ScriptsDirectory = ScriptPath.parent_path();
+	if (!Services.Script->Initialize(Maho::ProjectImport::ToUtf8Text(ScriptsDirectory)))
+	{
+		Report.ScriptErrorStage = "Load";
+		Fail("ScriptLoadFailed: IScriptService::Initialize('"
+			+ Maho::ProjectImport::ToUtf8Text(ScriptsDirectory) + "') failed");
+		return false;
+	}
+	bScriptStarted = true;
+
+	// The bindings publish `World.*` / `Input.*` / `Time.*` / `Log.*`. `BindAll` is idempotent, and it is
+	// called AFTER `Initialize` because the service replays whatever was registered before the VM existed.
+	if (!Services.Bindings->BindAll())
+	{
+		Note("IScriptBindingsService::BindAll reported no script service; the script API is unavailable");
+	}
+
+	const Maho::FScriptCallResult LoadResult = Services.Script->ExecuteFile(Report.ScriptPath);
+	if (!LoadResult.bSucceeded)
+	{
+		Report.ScriptErrorStage = "Load";
+		Report.ScriptError      = LoadResult.ErrorMessage;
+		Fail("ScriptError: loading '" + Report.ScriptPath + "' failed: " + LoadResult.ErrorMessage);
+		return false;
+	}
+
+	if (!ProbeScriptCallback("OnPlayStart", "OnStart", Callbacks.Start)
+		|| !ProbeScriptCallback("OnPlayTick", "OnTick", Callbacks.Tick)
+		|| !ProbeScriptCallback("OnPlayStop", "OnShutdown", Callbacks.Stop))
+	{
+		return false;
+	}
+	Report.ScriptStartCallback = Callbacks.Start.bPresent ? Callbacks.Start.Name : std::string("<absent>");
+	Report.ScriptTickCallback  = Callbacks.Tick.bPresent ? Callbacks.Tick.Name : std::string("<absent>");
+	Report.ScriptStopCallback  = Callbacks.Stop.bPresent ? Callbacks.Stop.Name : std::string("<absent>");
+
+	if (Callbacks.Start.bPresent)
+	{
+		const Maho::FScriptCallResult Result = Services.Script->CallGlobal(Callbacks.Start.Name);
+		if (!Result.bSucceeded)
+		{
+			Report.ScriptErrorStage = "Start";
+			Report.ScriptError      = Result.ErrorMessage;
+			Fail("ScriptError: " + Callbacks.Start.Name + "() failed: " + Result.ErrorMessage);
+			return false;
+		}
+	}
+	return true;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Frames
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+Maho::FInputFrame FPlayer::BuildInputFrame(std::uint64_t FrameNumber)
+{
+	Maho::FInputFrame Frame;
+	Frame.FrameNumber = FrameNumber;
+
+	if (Options.bScripted)
+	{
+		// DETERMINISTIC: the schedule names the exact frame and key, so a replay is identical.
+		for (const FInputEventSpec& Spec : InputSchedule)
+		{
+			if (Spec.FrameNumber != FrameNumber)
+			{
+				continue;
+			}
+			Maho::FInputEvent Event;
+			Event.Type    = Spec.Type;
+			Event.KeyCode = Spec.KeyCode;
+			Frame.Events.push_back(Event);
+		}
+		return Frame;
+	}
+
+	// PRESENTATION: the platform's real, frame-tagged snapshots (the newest one for this frame).
+	if (Services.Platform != nullptr)
+	{
+		std::vector<Maho::FInputFrame> Frames;
+		std::uint64_t                 Cursor = InputCursor;
+		Services.Platform->ReadInputFrames(Cursor, Frames);
+		InputCursor = Cursor;
+		if (!Frames.empty())
+		{
+			Frame             = Frames.back();
+			Frame.FrameNumber = FrameNumber;
+		}
+	}
+	return Frame;
+}
+
+bool FPlayer::RunFrames()
+{
+	Maho::FTaskSystem* const           Tasks    = Runtime.GetTaskSystem();
+	Maho::IGameWorld* const            World    = Services.World;
+	Maho::IRenderService* const        Render   = Services.Render;
+	Maho::IPlatform* const             Platform = Services.Platform;
+	Maho::IScriptBindingsService* const Bindings = Services.Bindings;
+	Maho::IScriptService* const        Script   = Services.Script;
+
+	if (Tasks == nullptr)
+	{
+		Fail("FrameLoopFailed: the runtime has no task system");
+		return false;
+	}
+
+	const bool         bScripted    = Options.bScripted;
+	const bool         bTickPresent = Callbacks.Tick.bPresent;
+	const std::string  TickName     = Callbacks.Tick.Name;
+	const double       FixedDelta   = Options.FixedDeltaSeconds;
+	const std::uint64_t Requested   = Options.FramesRequested;
+	const bool         bUnlimited   = Options.bFramesUnlimited;
+
+	bFramesAttempted = true;
+
+	Runtime.Run([&](Maho::FEngineRuntime& RuntimeRef, const Maho::FFrameAdvance& Advance,
+		double DeltaSeconds)
+	{
+		const FTimePoint FrameBegin = Now();
+
+		if (Platform != nullptr)
+		{
+			Platform->PollEvents(Advance.Frame);
+			if (Platform->ShouldClose())
+			{
+				bClosedByUser = true;
+				RuntimeRef.RequestExit();
+			}
+		}
+
+		// A fixed-step game advances by ITS step; a presentation run advances by the wall clock the runtime
+		// measured. Either way the world and the bindings see exactly one dt.
+		const double DeltaTime = bScripted ? FixedDelta : DeltaSeconds;
+
+		if (Bindings != nullptr)
+		{
+			Bindings->UpdateInputSnapshot(BuildInputFrame(Advance.Frame));
+			Maho::FScriptTimeFrame TimeFrame;
+			TimeFrame.FrameNumber       = Advance.Frame;
+			TimeFrame.DeltaSeconds      = DeltaTime;
+			TimeFrame.ElapsedSeconds    = ElapsedSeconds;
+			TimeFrame.FixedDeltaSeconds = bScripted ? FixedDelta : 0.0;
+			Bindings->UpdateTimeSnapshot(TimeFrame);
+		}
+
+		if (bScripted && bTickPresent && Script != nullptr)
+		{
+			const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(DeltaTime) };
+			const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
+			if (!Result.bSucceeded)
+			{
+				// A DEFINED callback that threw halts the run right here: the picture of this frame would be
+				// a picture of a world the script had already refused to advance.
+				Report.ScriptErrorStage = "Tick";
+				Report.ScriptError      = Result.ErrorMessage;
+				Fail("ScriptError: " + TickName + "() failed on frame " + std::to_string(Advance.Frame)
+					+ ": " + Result.ErrorMessage);
+				bFrameError = true;
+				RuntimeRef.RequestExit();
+			}
+		}
+
+		if (!bFrameError)
+		{
+			// 1) The world: simulation systems, then the snapshot publisher (`PostSimulation`). Waiting here
+			//    is the frame's one game-thread barrier, and it is what makes the renderer read THIS frame's
+			//    snapshot instead of the previous one.
+			if (World != nullptr)
+			{
+				World->BuildFrame(*Tasks, Advance, DeltaTime);
+				Tasks->Wait();
+			}
+
+			// 2) The frame graph: every feature's passes plus the present / submit task.
+			if (Render != nullptr)
+			{
+				Render->BuildFrame(*Tasks, Advance);
+				Tasks->Wait(Render->GetLastSubmitTaskHandle());
+			}
+
+			LastSlot = Advance.Slot;
+			ElapsedSeconds += DeltaTime;
+			++FramesCompleted;
+			TotalFrameMs += ElapsedMs(FrameBegin, Now());
+		}
+
+		const bool bLastFrame = bFrameError || bClosedByUser
+			|| (!bUnlimited && Advance.Frame >= Requested);
+		if (bLastFrame)
+		{
+			// The WHOLE honest teardown happens here, while every service is still loaded: the runtime
+			// unloads its module batch as soon as this callback returns.
+			FinalizeRun();
+			RuntimeRef.RequestExit();
+		}
+	});
+
+	// No service pointer may be touched past this point: `Run` has already unloaded the module batch.
+	if (!bFinalized)
+	{
+		Fail("FrameLoopFailed: the frame loop ended without reaching its finalization boundary");
+	}
+	return Report.Failures.empty();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The single honest teardown
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+void FPlayer::SnapshotSceneCounters()
+{
+	if (Services.World != nullptr)
+	{
+		Report.EntityCount = static_cast<std::uint64_t>(Services.World->GetEntityCount());
+	}
+	if (Services.Render != nullptr)
+	{
+		Report.MeshCount = static_cast<std::uint64_t>(Services.Render->GetLiveMeshGeometryCount());
+	}
+	if (Services.Mirror != nullptr)
+	{
+		const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
+			Services.Mirror->AcquireLatestSnapshot();
+		Report.InstanceCount = (Snapshot != nullptr)
+			? static_cast<std::uint64_t>(Snapshot->Primitives.size())
+			: 0u;
+	}
+}
+
+bool FPlayer::RunScriptStopCallback()
+{
+	if (!Options.bScripted || !Callbacks.Stop.bPresent || Services.Script == nullptr)
+	{
+		return true;
+	}
+	const Maho::FScriptCallResult Result = Services.Script->CallGlobal(Callbacks.Stop.Name);
+	if (!Result.bSucceeded)
+	{
+		Report.ScriptErrorStage = "Stop";
+		Report.ScriptError      = Result.ErrorMessage;
+		Fail("ScriptError: " + Callbacks.Stop.Name + "() failed: " + Result.ErrorMessage);
+		return false;
+	}
+	return true;
+}
+
+bool FPlayer::SaveLoadRoundTrip()
+{
+	if (Options.SaveFilePath.empty() || Services.World == nullptr)
+	{
+		return true;
+	}
+
+	Report.bSaveLoadPerformed = true;
+	Report.SaveFilePath       = Options.SaveFileText;
+
+	if (!Services.World->SaveSceneFile(Options.SaveFileText))
+	{
+		Fail("SaveLoadFailed: SaveSceneFile('" + Options.SaveFileText + "') failed");
+		return false;
+	}
+	Report.SavedEntityCount = static_cast<std::uint64_t>(Services.World->GetEntityCount());
+
+	if (!Services.World->LoadSceneFile(Options.SaveFileText, /*bClearFirst=*/true))
+	{
+		Fail("SaveLoadFailed: LoadSceneFile('" + Options.SaveFileText + "') failed");
+		return false;
+	}
+	Report.LoadedEntityCount = static_cast<std::uint64_t>(Services.World->GetEntityCount());
+
+	Report.bSaveLoadRoundTrip = (Report.SavedEntityCount == Report.LoadedEntityCount)
+		&& (Report.SavedEntityCount > 0u);
+	AddCheck("saveLoad.roundTrip", Report.bSaveLoadRoundTrip);
+	return Report.bSaveLoadRoundTrip;
+}
+
+bool FPlayer::CaptureToTemp()
+{
+	if (Options.CapturePath.empty())
+	{
+		return true;
+	}
+	if (Services.Kit == nullptr)
+	{
+		Fail("CaptureFailed: RenderKit.dll is not installed, so no frame can be captured");
+		return false;
+	}
+
+	// A UNIQUE attempt-scoped sibling of the requested path: a previous run's file can never be mistaken
+	// for this run's attempt, and a failed attempt can never be promoted by accident.
+	const std::filesystem::path Capture = Options.CapturePath;
+	const std::filesystem::path Temp    = Capture.parent_path()
+		/ (Capture.stem().generic_string() + ".attempt-" + Options.AttemptTag
+			+ Capture.extension().generic_string());
+
+	const std::string TempText = Maho::ProjectImport::ToUtf8Text(Temp);
+	std::error_code   Cleanup;
+
+	if (!Services.Kit->CaptureFrameToPng(LastSlot, TempText))
+	{
+		std::filesystem::remove(Temp, Cleanup);
+		Fail("CaptureFailed: RenderKit could not capture ring slot " + std::to_string(LastSlot)
+			+ " into '" + TempText + "'");
+		return false;
+	}
+
+	FFileFacts  Facts;
+	std::string Error;
+	if (!InspectFile(Temp, Facts, Error))
+	{
+		std::filesystem::remove(Temp, Cleanup);
+		Fail("CaptureVerificationFailed: " + Error);
+		return false;
+	}
+	if (Facts.SizeBytes == 0u)
+	{
+		std::filesystem::remove(Temp, Cleanup);
+		Fail("CaptureVerificationFailed: the attempt file is empty");
+		return false;
+	}
+	if (!Facts.bSignatureValid)
+	{
+		std::filesystem::remove(Temp, Cleanup);
+		Fail("CaptureVerificationFailed: the attempt file is not a PNG (its 8-byte signature is wrong)");
+		return false;
+	}
+
+	CaptureTempPath = TempText;
+	CaptureFacts    = Facts;
+	Note("capture verified at the attempt path: " + std::to_string(Facts.SizeBytes) + " bytes, sha256="
+		+ Facts.Sha256.ToHexString());
+	return true;
+}
+
+void FPlayer::Teardown()
+{
+	// 1) Release the imported world while the GPU is unquestionably alive (the importer's own rollback
+	//    contract, and what returns its textures / meshes / entities).
+	if (Services.Importer != nullptr && Services.Importer->IsWorldImported())
+	{
+		Services.Importer->ReleaseWorld();
+	}
+
+	// 2) Scripts: every published function is a closure that captures the module instance, so the VM goes
+	//    away BEFORE any script plugin is unloaded.
+	if (Services.Bindings != nullptr)
+	{
+		Services.Bindings->UnbindAll();
+	}
+	if (Services.Script != nullptr && bScriptStarted)
+	{
+		Services.Script->Shutdown();
+		bScriptStarted = false;
+	}
+
+	// 3) The graphics stack, in the reverse order of construction. Every feature's GPU objects are
+	//    released through `IRenderService::Shutdown` (which calls `ReleaseResources` on every registered
+	//    feature, the scene renderer's uniform buffers included).
+	if (Services.Post != nullptr && bPostStarted)
+	{
+		Services.Post->Shutdown();
+		bPostStarted = false;
+	}
+	if (Services.Atmosphere != nullptr)
+	{
+		// `RenderKit` initializes the atmosphere lazily (it is the only sky owner); releasing it here keeps
+		// its five LUT textures out of the live-handle count below.
+		Services.Atmosphere->Shutdown();
+	}
+	if (Services.Kit != nullptr && bKitStarted)
+	{
+		Services.Kit->Shutdown();
+		bKitStarted = false;
+	}
+	if (Services.Render != nullptr && bRenderStarted)
+	{
+		Services.Render->Shutdown();
+		bRenderStarted = false;
+	}
+	if (Services.Material != nullptr && bMaterialStarted)
+	{
+		Services.Material->Shutdown();
+		bMaterialStarted = false;
+	}
+	if (Services.Asset != nullptr && bAssetStarted)
+	{
+		Services.Asset->Shutdown();
+		bAssetStarted = false;
+	}
+
+	// 4) This run's own scratch tree and its VFS mounts.
+	if (Services.Vfs != nullptr && ContentMount.IsValid())
+	{
+		(void)Services.Vfs->Unmount(ContentMount);
+		ContentMount = Maho::FVFSMountHandle{};
+	}
+	if (!PakStagingDir.empty())
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(PakStagingDir, Error);
+		PakStagingDir.clear();
+	}
+
+	// 5) The device's own pipeline cache (an OPTIONAL, REQUESTED output), serialized while the device is
+	//    still alive -- the only legal moment.
+	if (!Options.PipelineCachePath.empty() && bRhiStarted && Services.Rhi != nullptr)
+	{
+		std::vector<std::byte> CacheBytes;
+		if (Services.Rhi->SavePipelineCacheBytes(CacheBytes))
+		{
+			std::error_code DirectoryError;
+			if (!Options.PipelineCachePath.parent_path().empty())
+			{
+				std::filesystem::create_directories(Options.PipelineCachePath.parent_path(),
+					DirectoryError);
+			}
+			std::ofstream Stream(Options.PipelineCachePath, std::ios::binary | std::ios::trunc);
+			if (Stream)
+			{
+				if (!CacheBytes.empty())
+				{
+					Stream.write(reinterpret_cast<const char*>(CacheBytes.data()),
+						static_cast<std::streamsize>(CacheBytes.size()));
+				}
+				Stream.flush();
+				Report.bPipelineCacheSaved = static_cast<bool>(Stream);
+			}
+			if (!Report.bPipelineCacheSaved)
+			{
+				Fail("PipelineCacheWriteFailed: '" + Options.PipelineCacheText
+					+ "' could not be written");
+			}
+		}
+		else
+		{
+			Fail("PipelineCacheWriteFailed: the device produced no pipeline-cache container");
+		}
+	}
+
+	// 6) THE R14 READ, BEFORE shutdown: every owner above has released what it created, so anything still
+	//    live names a handle whose owner forgot it.
+	if (Services.Rhi != nullptr && bRhiStarted)
+	{
+		Report.LiveGpuResourcesBeforeShutdown = Services.Rhi->GetLiveResourceCount();
+		Services.Rhi->ShutdownDevice();
+		// 7) THE R13/R14 READ, AFTER shutdown: the counters stay readable through the teardown, and
+		//    `GetLastReclaimedLeakCount` only has a value once the shutdown path drained the pools.
+		Report.ValidationErrors   = Services.Rhi->GetValidationErrorCount();
+		Report.ValidationWarnings = Services.Rhi->GetValidationWarningCount();
+		Report.ReclaimedGpuLeaks  = Services.Rhi->GetLastReclaimedLeakCount();
+		bRhiStarted               = false;
+	}
+
+	// 8) The honest verdict on the machine-checkable rows.
+	if (Report.ValidationErrors > 0u)
+	{
+		Fail("ValidationErrors: " + std::to_string(Report.ValidationErrors)
+			+ " Vulkan validation error(s) were reported");
+	}
+	if (Report.ValidationWarnings > 0u)
+	{
+		Fail("ValidationWarnings: " + std::to_string(Report.ValidationWarnings)
+			+ " Vulkan validation warning(s) were reported");
+	}
+	if (Report.LiveGpuResourcesBeforeShutdown > 0u)
+	{
+		Fail("GpuLeak: " + std::to_string(Report.LiveGpuResourcesBeforeShutdown)
+			+ " GPU handle(s) were still live before ShutdownDevice()");
+	}
+	if (Report.ReclaimedGpuLeaks > 0u)
+	{
+		Fail("GpuLeakReclaimed: ShutdownDevice() had to reclaim " + std::to_string(Report.ReclaimedGpuLeaks)
+			+ " leaked GPU handle(s)");
+	}
+}
+
+bool FPlayer::PromoteCapture()
+{
+	if (Options.CapturePath.empty())
+	{
+		return true;
+	}
+
+	const std::filesystem::path Capture = Options.CapturePath;
+	const std::filesystem::path Temp    = CaptureTempPath.empty()
+		? std::filesystem::path{}
+		: Maho::ProjectImport::PathFromText(CaptureTempPath);
+	const bool bRunSucceeded = Report.Failures.empty();
+
+	if (!bRunSucceeded || Temp.empty())
+	{
+		// STALE-SCREENSHOT PROTECTION: the run failed, so its attempt file is deleted AND a pre-existing
+		// image at the destination is removed. A stale file left in place is exactly the lie this rule
+		// prevents ("captured=true" describing last week's picture).
+		if (!Temp.empty())
+		{
+			std::error_code Cleanup;
+			std::filesystem::remove(Temp, Cleanup);
+			CaptureTempPath.clear();
+		}
+		std::error_code Error;
+		if (std::filesystem::is_regular_file(Capture, Error))
+		{
+			Error.clear();
+			const bool bRemoved = std::filesystem::remove(Capture, Error);
+			if (bRemoved && !Error)
+			{
+				Report.bStaleCaptureRemoved = true;
+				Note("a stale capture at '" + Options.CaptureText
+					+ "' was removed: this run failed, so it must not be able to describe that image");
+			}
+		}
+		return false;
+	}
+
+	std::error_code Error;
+	std::filesystem::rename(Temp, Capture, Error);
+	if (Error)
+	{
+		// A pre-existing destination cannot be replaced by `rename` on Windows: remove it and retry once.
+		// The attempt file is already complete and verified at this point.
+		Error.clear();
+		std::filesystem::remove(Capture, Error);
+		Error.clear();
+		std::filesystem::rename(Temp, Capture, Error);
+		if (Error)
+		{
+			std::error_code Cleanup;
+			std::filesystem::remove(Temp, Cleanup);
+			CaptureTempPath.clear();
+			Fail("CaptureVerificationFailed: the verified attempt file could not be promoted onto '"
+				+ Options.CaptureText + "': " + Error.message());
+			return false;
+		}
+	}
+	CaptureTempPath.clear();
+
+	// Re-read the DESTINATION: the report must describe the file a consumer will actually open.
+	FFileFacts  Final;
+	std::string InspectError;
+	if (!InspectFile(Capture, Final, InspectError))
+	{
+		Fail("CaptureVerificationFailed: " + InspectError);
+		return false;
+	}
+	if (Final.SizeBytes != CaptureFacts.SizeBytes || Final.Sha256 != CaptureFacts.Sha256)
+	{
+		Fail("CaptureVerificationFailed: the promoted file differs from the verified attempt");
+		return false;
+	}
+
+	Report.bCaptured     = true;
+	Report.CaptureBytes  = Final.SizeBytes;
+	Report.CaptureSha256 = Final.Sha256.ToHexString();
+	Report.CapturePath   = Options.CaptureText;
+	return true;
+}
+
+void FPlayer::FinalizeRun()
+{
+	if (bFinalized)
+	{
+		return;
+	}
+	bFinalized = true;
+
+	// The counters describe the frame that was really drawn, so they are read before the save / load
+	// round trip replaces the world.
+	SnapshotSceneCounters();
+	Report.FramesCompleted = FramesCompleted;
+	Report.AvgFrameMs = (FramesCompleted > 0u) ? (TotalFrameMs / static_cast<double>(FramesCompleted)) : 0.0;
+
+	if (bFramesAttempted && FramesCompleted == 0u)
+	{
+		Fail("FrameLoopFailed: the run completed no frame");
+	}
+	else if (bFramesAttempted && !Options.bFramesUnlimited && FramesCompleted < Options.FramesRequested
+		&& !bClosedByUser)
+	{
+		Fail("FrameLoopFailed: only " + std::to_string(FramesCompleted) + " of "
+			+ std::to_string(Options.FramesRequested) + " requested frames ran");
+	}
+	else if (bFramesAttempted && bClosedByUser && !Options.bHeadless)
+	{
+		Note("the window was closed after " + std::to_string(FramesCompleted) + " of "
+			+ std::to_string(Options.FramesRequested) + " requested frames");
+	}
+
+	// The demo's structural checks are graded on the frames that really ran.
+	if (Options.bDemo && bFramesAttempted)
+	{
+		AddCheck("demo.cubeCount==48", Report.DemoCubeCount == 48u);
+		AddCheck("demo.entityCount==49", Report.EntityCount == 49u);
+		AddCheck("demo.instanceCount>=48", Report.InstanceCount >= 48u);
+		AddCheck("demo.cameraSource==DemoDefault", Report.CameraSource == ECameraSourceType::DemoDefault);
+	}
+
+	// A script that advanced frames gets its stop callback; a run that never started or already threw is
+	// not driven further.
+	if (Report.Failures.empty() && Report.ScriptError.empty())
+	{
+		(void)RunScriptStopCallback();
+	}
+
+	// The capture is taken while the frame is still on the device, but it is promoted only after every
+	// teardown check below passed.
+	if (Report.Failures.empty())
+	{
+		(void)CaptureToTemp();
+	}
+
+	// The save / load round trip runs against the live world (the only moment it exists).
+	if (Report.Failures.empty())
+	{
+		(void)SaveLoadRoundTrip();
+	}
+
+	Teardown();
+
+	if (Options.CapturePath.empty())
+	{
+		Report.bCaptured = false;
+	}
+	else
+	{
+		(void)PromoteCapture();
+	}
+
+	Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
+	bReportWritten = WriteReport();
+	if (!bReportWritten)
+	{
+		Report.Status = "Failed";
+	}
+}
+
+bool FPlayer::WriteReport()
+{
+	if (Options.ReportPath.empty())
+	{
+		return true;
+	}
+
+	Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
+	if (Report.ShaderMode.empty())
+	{
+		Report.ShaderMode = "spirv-only";
+	}
+	if (Report.ShaderRevision.empty())
+	{
+		Report.ShaderRevision = std::string(Maho::KShaderRevisionHex);
+	}
+
+	std::string Json;
+	Json.reserve(4096u);
+	Json += "{\n";
+	Json += "  \"status\": " + JsonQuoted(Report.Status) + ",\n";
+	Json += "  \"error\": " + JsonQuoted(Report.Error) + ",\n";
+	Json += "  \"worldModeType\": " + JsonQuoted(WorldModeName(Report.WorldMode)) + ",\n";
+	Json += "  \"cameraSourceType\": " + JsonQuoted(CameraSourceName(Report.CameraSource)) + ",\n";
+	Json += "  \"scriptModeType\": " + JsonQuoted(ScriptModeName(Report.ScriptMode)) + ",\n";
+	Json += "  \"shaderMode\": " + JsonQuoted(Report.ShaderMode) + ",\n";
+	Json += "  \"shaderRevision\": " + JsonQuoted(Report.ShaderRevision) + ",\n";
+	Json += "  \"shaderLibrary\": " + JsonQuoted(Report.ShaderLibraryPath) + ",\n";
+	Json += "  \"framesRequested\": " + std::to_string(Report.FramesRequested) + ",\n";
+	Json += "  \"framesUnlimited\": " + std::string(Report.bFramesUnlimited ? "true" : "false") + ",\n";
+	Json += "  \"framesCompleted\": " + std::to_string(Report.FramesCompleted) + ",\n";
+	Json += "  \"entityCount\": " + std::to_string(Report.EntityCount) + ",\n";
+	Json += "  \"meshCount\": " + std::to_string(Report.MeshCount) + ",\n";
+	Json += "  \"instanceCount\": " + std::to_string(Report.InstanceCount) + ",\n";
+	Json += "  \"demoCubeCount\": " + std::to_string(Report.DemoCubeCount) + ",\n";
+	Json += "  \"captured\": " + std::string(Report.bCaptured ? "true" : "false") + ",\n";
+	Json += "  \"capturePath\": " + JsonQuoted(Report.CapturePath) + ",\n";
+	Json += "  \"captureBytes\": " + std::to_string(Report.CaptureBytes) + ",\n";
+	Json += "  \"captureSha256\": " + JsonQuoted(Report.CaptureSha256) + ",\n";
+	Json += "  \"staleCaptureRemoved\": " + std::string(Report.bStaleCaptureRemoved ? "true" : "false")
+		+ ",\n";
+	Json += "  \"validationErrors\": " + std::to_string(Report.ValidationErrors) + ",\n";
+	Json += "  \"validationWarnings\": " + std::to_string(Report.ValidationWarnings) + ",\n";
+	Json += "  \"liveGpuResourcesBeforeShutdown\": "
+		+ std::to_string(Report.LiveGpuResourcesBeforeShutdown) + ",\n";
+	Json += "  \"reclaimedGpuLeaks\": " + std::to_string(Report.ReclaimedGpuLeaks) + ",\n";
+	Json += "  \"startupMs\": " + FormatFixed(Report.StartupMs, 3) + ",\n";
+	Json += "  \"avgFrameMs\": " + FormatFixed(Report.AvgFrameMs, 3) + ",\n";
+	Json += "  \"hdrEnabled\": " + std::string(Report.bHdrEnabled ? "true" : "false") + ",\n";
+	Json += "  \"fixedDt\": " + FormatFixed(Report.FixedDeltaSeconds, 6) + ",\n";
+	Json += "  \"windowWidth\": " + std::to_string(Report.WindowWidth) + ",\n";
+	Json += "  \"windowHeight\": " + std::to_string(Report.WindowHeight) + ",\n";
+	Json += "  \"contentDir\": " + JsonQuoted(Report.ContentDir) + ",\n";
+	Json += "  \"pak\": " + JsonQuoted(Report.PakPath) + ",\n";
+	Json += "  \"scriptPath\": " + JsonQuoted(Report.ScriptPath) + ",\n";
+	Json += "  \"scriptStartCallback\": " + JsonQuoted(Report.ScriptStartCallback) + ",\n";
+	Json += "  \"scriptTickCallback\": " + JsonQuoted(Report.ScriptTickCallback) + ",\n";
+	Json += "  \"scriptStopCallback\": " + JsonQuoted(Report.ScriptStopCallback) + ",\n";
+	Json += "  \"scriptErrorStage\": " + JsonQuoted(Report.ScriptErrorStage) + ",\n";
+	Json += "  \"scriptError\": " + JsonQuoted(Report.ScriptError) + ",\n";
+	Json += "  \"saveFile\": " + JsonQuoted(Report.SaveFilePath) + ",\n";
+	Json += "  \"saveLoadPerformed\": " + std::string(Report.bSaveLoadPerformed ? "true" : "false") + ",\n";
+	Json += "  \"saveLoadRoundTrip\": " + std::string(Report.bSaveLoadRoundTrip ? "true" : "false") + ",\n";
+	Json += "  \"savedEntityCount\": " + std::to_string(Report.SavedEntityCount) + ",\n";
+	Json += "  \"loadedEntityCount\": " + std::to_string(Report.LoadedEntityCount) + ",\n";
+	Json += "  \"pipelineCache\": " + JsonQuoted(Report.PipelineCachePath) + ",\n";
+	Json += "  \"pipelineCacheUsed\": " + std::string(Report.bPipelineCacheUsed ? "true" : "false") + ",\n";
+	Json += "  \"pipelineCacheSaved\": " + std::string(Report.bPipelineCacheSaved ? "true" : "false")
+		+ ",\n";
+
+	Json += "  \"protectedInputs\": [";
+	for (std::size_t Index = 0; Index < Report.ProtectedInputs.size(); ++Index)
+	{
+		if (Index != 0u)
+		{
+			Json += ", ";
+		}
+		Json += "{\"flag\": " + JsonQuoted(Report.ProtectedInputs[Index].Flag) + ", \"path\": "
+			+ JsonQuoted(Report.ProtectedInputs[Index].Raw) + ", \"directory\": "
+			+ std::string(Report.ProtectedInputs[Index].bDirectory ? "true" : "false") + "}";
+	}
+	Json += "],\n";
+
+	Json += "  \"failures\": " + JsonStringArray(Report.Failures) + ",\n";
+	Json += "  \"notes\": " + JsonStringArray(Report.Notes) + ",\n";
+
+	Json += "  \"checks\": [";
+	for (std::size_t Index = 0; Index < Report.Checks.size(); ++Index)
+	{
+		if (Index != 0u)
+		{
+			Json += ", ";
+		}
+		Json += "{\"label\": " + JsonQuoted(Report.Checks[Index].Label) + ", \"passed\": "
+			+ std::string(Report.Checks[Index].bPassed ? "true" : "false") + "}";
+	}
+	Json += "],\n";
+
+	Json += "  \"assetDiagnostics\": [";
+	const std::vector<Maho::FProjectAssetDiagnostic>& Diagnostics =
+		ImportResult.Manifest.AssetDiagnostics.Items;
+	for (std::size_t Index = 0; Index < Diagnostics.size(); ++Index)
+	{
+		const Maho::FProjectAssetDiagnostic& Diagnostic = Diagnostics[Index];
+		if (Index != 0u)
+		{
+			Json += ", ";
+		}
+		Json += "{\"ReferenceType\": " + JsonQuoted(AssetReferenceTypeName(Diagnostic.ReferenceType));
+		Json += ", \"StageType\": " + JsonQuoted(AssetStageTypeName(Diagnostic.StageType));
+		Json += ", \"ValidationType\": " + JsonQuoted(AssetValidationTypeName(Diagnostic.ValidationType));
+		Json += ", \"Required\": " + std::string(Diagnostic.bRequired ? "true" : "false");
+		Json += ", \"AssetId\": " + JsonQuoted(Diagnostic.AssetId);
+		Json += ", \"OwnerId\": " + JsonQuoted(Diagnostic.OwnerId);
+		Json += ", \"ResolvedPath\": " + JsonQuoted(Diagnostic.ResolvedPath);
+		Json += ", \"RecordIndex\": " + std::to_string(Diagnostic.RecordIndex);
+		Json += ", \"Reason\": " + JsonQuoted(Diagnostic.Reason) + "}";
+	}
+	Json += "]\n";
+	Json += "}\n";
+
+	std::string WriteError;
+	if (!WriteTextFileAtomic(Options.ReportPath, Json, Options.AttemptTag, WriteError))
+	{
+		std::fprintf(stderr, "[%s] error: --runtime-report could not be written: %s\n", KAppName,
+			WriteError.c_str());
+		Fail("ReportWriteFailed: " + WriteError);
+		return false;
+	}
+	return true;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The one orchestration
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+int FPlayer::Execute(int Argc, char** Argv)
+{
+	const FTimePoint ProcessStart = Now();
+
+	Maho::FCommandLine CommandLine;
+	CommandLine.Parse(Argc, Argv);
+
+	// `--version`: one machine-readable line, no device, no file, exit 0.
+	if (CommandLine.Has("version"))
+	{
+#if defined(MAHO_SPIRV_ONLY) && (MAHO_SPIRV_ONLY != 0)
+		const char* Mode = "spirv-only";
+#else
+		const char* Mode = "compiler";
+#endif
+		std::printf("%s shaderMode=%s shaderRevision=%s\n", KAppName, Mode,
+			std::string(Maho::KShaderRevisionHex).c_str());
+		std::fflush(stdout);
+		return 0;
+	}
+
+	// The executable's own directory: the anchor for the plugin DLLs, `ShaderLibrary.bin` and every derived
+	// default output. It is resolved BEFORE the gate, because the gate must know where the three script
+	// DLLs are.
+	std::filesystem::path ProgramPath = QueryExecutablePath();
+	if (ProgramPath.empty() && Argc > 0 && Argv != nullptr && Argv[0] != nullptr && Argv[0][0] != '\0')
+	{
+		std::error_code Error;
+		const std::filesystem::path Absolute =
+			std::filesystem::absolute(Maho::ProjectImport::PathFromText(Argv[0]), Error);
+		if (!Error)
+		{
+			ProgramPath = Absolute;
+		}
+	}
+	if (ProgramPath.empty())
+	{
+		std::fprintf(stderr, "[%s] error: cannot determine the executable path\n", KAppName);
+		return 1;
+	}
+	Options.ProgramDirectoryText = Maho::ProjectImport::ToUtf8Text(ProgramPath.parent_path());
+
+	// ── The gate: no device, no output file, no report ─────────────────────────────────────────
+	if (!BuildOptions(CommandLine))
+	{
+		for (const std::string& Failure : Report.Failures)
+		{
+			std::fprintf(stderr, "[%s] error: %s\n", KAppName, Failure.c_str());
+		}
+		std::fflush(stderr);
+		return 1;
+	}
+
+	Report.FramesRequested   = Options.FramesRequested;
+	Report.bFramesUnlimited  = Options.bFramesUnlimited;
+	Report.ScriptMode        = Options.ScriptMode;
+	Report.FixedDeltaSeconds = Options.FixedDeltaSeconds;
+	Report.ContentDir        = Options.ContentDirText;
+	Report.PakPath           = Options.PakText;
+	Report.PipelineCachePath = Options.PipelineCacheText;
+	Report.ShaderLibraryPath = Options.ShaderLibraryText;
+	Report.WindowWidth       = Options.Width;
+	Report.WindowHeight      = Options.Height;
+	Report.ShaderMode        = "spirv-only";
+	Report.ShaderRevision    = std::string(Maho::KShaderRevisionHex);
+
+	// ── Boot the process: the startup batch already reflects the probed capability ─────────────
+	{
+		Maho::FEngineConfig Config;
+		Config.StartupModules        = Options.StartupModules;
+		Config.MaxFrames             = Options.FramesRequested;
+		Config.MaxDeltaTime          = 0.1;
+		Config.bEnableShadowCopy     = Options.bShadowCopy;
+		Config.ResolveFramesInFlight = [](Maho::FEngineRuntime& RuntimeRef) -> std::size_t
+		{
+			(void)RuntimeRef;
+			if (Maho::ICVarRegistry* CVars = Maho::GetCVarRegistry())
+			{
+				if (Maho::IConsoleVariable* Variable = CVars->Find("r.FramesInFlight"))
+				{
+					const int Value = Variable->GetInt();
+					if (Value > 0)
+					{
+						return static_cast<std::size_t>(Value);
+					}
+				}
+			}
+			return 0u;
+		};
+
+		if (!Runtime.Initialize(Argc, Argv, Config))
+		{
+			Fail("ModuleLoadFailed: the startup module batch could not be installed ('"
+				+ Options.ProgramDirectoryText
+				+ "'). A Runtime plugin DLL is missing or failed its Startup().");
+			Report.StartupMs = ElapsedMs(ProcessStart, Now());
+			// This is a RUNTIME failure, so the report is the one file that must still describe it.
+			bReportWritten = WriteReport();
+			PrintSummary();
+			return 1;
+		}
+		bRuntimeStarted = true;
+	}
+
+	ResolveServices();
+
+	bProceed = LoadShaderLibrary();
+	if (bProceed)
+	{
+		bProceed = CreatePlatformWindow();
+	}
+	if (bProceed)
+	{
+		bProceed = CreateDevice();
+	}
+	if (bProceed)
+	{
+		bProceed = CreateRenderStack();
+	}
+	if (bProceed)
+	{
+		bProceed = LoadContent();
+	}
+	if (bProceed)
+	{
+		bProceed = LoadScripts();
+	}
+
+	Report.StartupMs = ElapsedMs(ProcessStart, Now());
+
+	if (bProceed)
+	{
+		// `RunFrames` finalizes the run from inside its last frame callback, while the module batch is
+		// still loaded.
+		(void)RunFrames();
+	}
+
+	if (!bFinalized)
+	{
+		if (bRuntimeStarted && Runtime.IsInitialized())
+		{
+			FinalizeRun();
+		}
+		else
+		{
+			// Defensive: the runtime already unloaded its modules, so no service may be touched. The report
+			// still records why the run could not finish.
+			if (bRuntimeStarted)
+			{
+				Fail("FrameLoopFailed: the frame loop ended without reaching its finalization boundary");
+			}
+			Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
+			bReportWritten = WriteReport();
+		}
+	}
+
+	PrintSummary();
+
+	const bool bOk = Report.Failures.empty() && bReportWritten;
+	return bOk ? 0 : 1;
+}
+
+void FPlayer::PrintSummary()
+{
+	if (!Report.Error.empty())
+	{
+		std::fprintf(stderr, "[%s] error: %s\n", KAppName, Report.Error.c_str());
+	}
+	std::fflush(stderr);
+
+	// A summary line a CI log can grep, printed exactly once.
+	std::printf("[%s] status=%s world=%s camera=%s script=%s frames=%llu/%llu captured=%s "
+				"validation=%llu/%llu liveGpu=%llu reclaimed=%llu\n",
+		KAppName, Report.Status.c_str(), WorldModeName(Report.WorldMode),
+		CameraSourceName(Report.CameraSource), ScriptModeName(Report.ScriptMode),
+		static_cast<unsigned long long>(Report.FramesCompleted),
+		static_cast<unsigned long long>(Report.FramesRequested),
+		Report.bCaptured ? "true" : "false",
+		static_cast<unsigned long long>(Report.ValidationErrors),
+		static_cast<unsigned long long>(Report.ValidationWarnings),
+		static_cast<unsigned long long>(Report.LiveGpuResourcesBeforeShutdown),
+		static_cast<unsigned long long>(Report.ReclaimedGpuLeaks));
+
+	// The STRUCTURED stats block: the numbers a benchmark log is read for, one line, stable key order.
+	std::printf("[%s] stats entities=%llu meshes=%llu instances=%llu cubes=%llu hdr=%s "
+				"startupMs=%s avgFrameMs=%s captureBytes=%llu captureSha256=%s\n",
+		KAppName, static_cast<unsigned long long>(Report.EntityCount),
+		static_cast<unsigned long long>(Report.MeshCount),
+		static_cast<unsigned long long>(Report.InstanceCount),
+		static_cast<unsigned long long>(Report.DemoCubeCount), Report.bHdrEnabled ? "true" : "false",
+		FormatFixed(Report.StartupMs, 3).c_str(), FormatFixed(Report.AvgFrameMs, 3).c_str(),
+		static_cast<unsigned long long>(Report.CaptureBytes),
+		Report.CaptureSha256.empty() ? "<none>" : Report.CaptureSha256.c_str());
+	for (const FPlayerCheck& Check : Report.Checks)
+	{
+		std::printf("[%s] check %s=%s\n", KAppName, Check.Label.c_str(), Check.bPassed ? "PASS" : "FAIL");
+	}
+	for (const std::string& Failure : Report.Failures)
+	{
+		std::printf("[%s] failure %s\n", KAppName, Failure.c_str());
+	}
+	std::fflush(stdout);
 }
 
 } // namespace
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// main
+// Entry point
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
 int main(int Argc, char** Argv)
 {
-	// ── 1. Command line ───────────────────────────────────────────────────────────────────────────
-	Maho::FCommandLine Preview;
-	Preview.Parse(Argc, Argv);
-
-	// ── 1a. `--version`: the ship self-proof, before anything is initialized (M5-2) ───────────────
-	//
-	// Deliberately the FIRST thing handled: the line describes what THIS BINARY was compiled as, so it needs
-	// no window, no Vulkan device, no content mount and no `ShaderLibrary.bin` on disk -- it is cheap enough
-	// to run on a build machine with no GPU at all, which is exactly where the ship gate runs it.
-	//
-	// The acceptance contract is exact: a Shipping build prints `buildType=Shipping shaderMode=spirv-only`,
-	// and `shaderRevision` is the same 16-hex value `MahoShaderCook --revision-file` bakes into the `MHSL`
-	// header, so "this exe and this ShaderLibrary.bin belong together" is checkable from two one-line
-	// outputs instead of a manual diff.
-	if (Preview.GetBool("version", false))
-	{
-		std::printf("MahoGamePlayer buildType=%s shaderMode=%s shaderRevision=%s\n", KBuildTypeName,
-			KShaderModeName, ShaderRevisionHex());
-		return 0;
-	}
-
-	const bool        bHeadless     = Preview.GetBool("headless", false);
-	const bool        bAutoplay     = Preview.GetBool("autoplay", false);
-	const std::string CaptureArg    = Preview.Get("capture", "");
-	const std::string PakArg        = Preview.Get("pak", "");
-	const std::string ContentDirArg = Preview.Get("content-dir", "");
-	const std::string FeatureText   = Preview.Get("feature-level", "highend");
-	// The two baked artefacts (M5-2). `Get` returns `Default` for an absent OR bare flag, so `IsEmpty()`
-	// is the one test for "the caller named no path" and the default probe takes over.
-	const std::string ShaderLibraryArg = Preview.Get("shader-library", "");
-	const std::string PipelineCacheArg = Preview.Get("pipeline-cache", "");
-
-	// `--frames=N` is parsed by `FEngineRuntime` itself; the host only needs the DEFAULT it applies when
-	// the switch is absent (a window runs until the user closes it, a headless acceptance run is bounded).
-	const std::int64_t FramesArg = Preview.GetInt64("frames", -1);
-	std::uint64_t      FrameBudget = 0;
-	if (FramesArg >= 0)
-	{
-		FrameBudget = static_cast<std::uint64_t>(FramesArg);
-	}
-	else if (bHeadless)
-	{
-		FrameBudget = KDefaultHeadlessFrames;
-	}
-
-	std::printf("%s booting (headless=%d autoplay=%d frames=%llu featureLevel=%s)\n", KHostTag,
-		bHeadless ? 1 : 0, bAutoplay ? 1 : 0, static_cast<unsigned long long>(FrameBudget),
-		ParseFeatureLevelCVar(FeatureText));
-
-	// ── 2. Runtime + the pure-Runtime plugin batch ────────────────────────────────────────────────
-	//
-	// EXACTLY the shipping set: foundation (`Paths`/`Name`/`Config`/`Log`/`Platform`), the project chain
-	// (`ECS` -> `GameWorld` -> `SceneMirror` -> `Render` -> `SceneRenderer`), the asset/kit/UI trio, the
-	// script pair plus the game control surface, the serialization pair plus `VFS`, and the optional
-	// gameplay / highest-quality render providers. Every one of them is `TYPE Runtime`.
-	//
-	// Deliberately ABSENT: `MahoMCP` (the agent wire), `MahoAgentBus` (the IOCP bus), `AssimpImporter`
-	// (the DCC half) and `MahoAgentHost` -- a shipping game cannot load an editor plugin even by accident.
-	Maho::FEngineConfig Config;
-	Config.StartupModules = { "Reflect", "Archive", "VFS", "LuaScript", "Script", "UIFeature", "UI",
-		"SceneRenderer", "RenderKit", "StandardAssets", "Asset", "Render", "RHI", "SceneMirror", "GameWorld",
-		"ECS", "Platform", "Log", "Config", "Name", "Paths", "NanoMesh", "GPUDriven", "Material", "Physics",
-		"WorldPartition", "ProjectImporter", "ScriptBindings", "Atmosphere", "SurfaceCache", "PostProcess",
-		"SpatialAccel", "VoxelSDF",
-		// F3-F7 / M0: the shader IDENTITY layer (`ShaderProgram`, TYPE Runtime). `InstallBatch` sorts it
-		// before `Render`, which declares `"ShaderProgram"` as a dependency. It is ALWAYS in the list: a
-		// shipped build reads its cooked programs from this module.
-		"ShaderProgram" };
-
-	// ── F3-F7 / M5-1: the DEV-ONLY compiler modules ────────────────────────────────────────────────
-	//
-	// `ShaderProgramCompiler` and `MaterialCompiler` are `TYPE Compiler`: they own `shaderc` and the GLSL /
-	// `.mmat` front ends, they exist so a Debug / Release developer run can compile in process, and they
-	// must NOT exist in a shipped build. `MAHO_SPIRV_ONLY` is exactly the "this is a ship build" fact
-	// (`cmake/MahoBuildConfig.cmake` sets it for the `Shipping` configuration), so the two names are added
-	// only when it is 0.
-	//
-	// The `#if` is what makes the guarantee STRUCTURAL rather than a comment: in a Shipping build these two
-	// string literals are not even in the binary's table, so no path through this host can ask
-	// `FModuleManager` for a compiler. It also stays correct under `-DMAHO_BUILD_COMPILER=OFF` (no such DLL
-	// is built at all) because the names are simply never requested.
-#if !defined(MAHO_SPIRV_ONLY) || !MAHO_SPIRV_ONLY
-	// M0..M4 transition entries: `Render` forwards `CompileGlsl*` into `ShaderProgram`, which forwards them to
-	// whichever `IShaderFallbackCompiler` registered itself; `Material` does the same for `.mmat` source.
-	// `InstallBatch` sorts them ahead of `Render` / `Material`, which name them as dependencies.
-	Config.StartupModules.push_back("ShaderProgramCompiler");
-	Config.StartupModules.push_back("MaterialCompiler");
+	// The attempt tag makes this process's temp files unique (a capture attempt, a report flush). It is
+	// derived from the clock and the process id so two concurrent runs can never collide.
+	std::uint64_t TagSource = static_cast<std::uint64_t>(
+		std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()
+			.time_since_epoch())
+			.count());
+#if defined(_WIN32)
+	TagSource ^= static_cast<std::uint64_t>(::GetCurrentProcessId()) << 32u;
 #endif
-	Config.ResolveFramesInFlight = [](Maho::FEngineRuntime&) -> std::size_t
-	{
-		// `r.FramesInFlight` is the single source of truth (the same rule every other Maho host follows);
-		// the CVar is registered by `Config.dll` with a default of 2, so a missing one answers 2.
-		constexpr std::size_t KFallback = 2;
-		Maho::ICVarRegistry*  CVars     = Maho::GetCVarRegistry();
-		if (CVars == nullptr)
-		{
-			return KFallback;
-		}
-		Maho::IConsoleVariable* Variable = CVars->Find("r.FramesInFlight");
-		if (Variable == nullptr)
-		{
-			return KFallback;
-		}
-		const int Value = Variable->GetInt();
-		return (Value > 0) ? static_cast<std::size_t>(Value) : KFallback;
-	};
-	Config.MaxFrames         = FrameBudget;
-	Config.bEnableShadowCopy = false; // a shipped host never hot-reloads a module under itself
+	char TagBuffer[32] = {};
+	std::snprintf(TagBuffer, sizeof(TagBuffer), "%016llx", static_cast<unsigned long long>(TagSource));
 
-	Maho::FEngineRuntime Runtime;
-	if (!Runtime.Initialize(Argc, Argv, Config))
-	{
-		std::fprintf(stderr, "%s FEngineRuntime initialization failed\n", KHostTag);
-		return 1;
-	}
-
-	Maho::IPlatform*              Platform = Maho::GetPlatform();
-	Maho::ICVarRegistry*          CVars    = Maho::GetCVarRegistry();
-	Maho::IRHI*                   RHI      = Maho::GetRHI();
-	Maho::IGameWorld*             World    = Maho::GetGameWorld();
-	Maho::IRenderService*         Render   = Maho::GetRenderService();
-	Maho::IRenderKitService*      Kit      = Maho::GetRenderKit();
-	Maho::IAssetService*          Asset    = Maho::GetAssetService();
-	Maho::IMaterialService*       Material = Maho::GetMaterialService();
-	Maho::IScriptService*         Script   = Maho::GetScriptService();
-	Maho::IScriptBindingsService* Bindings = Maho::GetScriptBindings();
-	Maho::IVirtualFileSystem*     Vfs      = Maho::GetVFS();
-	Maho::IPaths*                 Paths    = Maho::GetPaths();
-	Maho::FTaskSystem*            Tasks    = Runtime.GetTaskSystem();
-	Maho::FWorkerPool*            Pool     = Runtime.GetWorkerPool();
-	Maho::FFrameClock*            Clock    = &Runtime.GetClock();
-
-	if (Platform == nullptr || CVars == nullptr || RHI == nullptr || World == nullptr || Render == nullptr
-		|| Kit == nullptr || Asset == nullptr || Script == nullptr || Vfs == nullptr || Paths == nullptr
-		|| Tasks == nullptr || Pool == nullptr)
-	{
-		std::fprintf(stderr,
-			"%s bootstrap failure: a required Runtime service is missing (platform=%d rhi=%d world=%d "
-			"render=%d kit=%d asset=%d script=%d vfs=%d paths=%d)\n",
-			KHostTag, Platform != nullptr ? 1 : 0, RHI != nullptr ? 1 : 0, World != nullptr ? 1 : 0,
-			Render != nullptr ? 1 : 0, Kit != nullptr ? 1 : 0, Asset != nullptr ? 1 : 0,
-			Script != nullptr ? 1 : 0, Vfs != nullptr ? 1 : 0, Paths != nullptr ? 1 : 0);
-		Runtime.Shutdown();
-		return 1;
-	}
-
-	const std::filesystem::path ExecutableDir = Paths->GetExecutableDir();
-	std::printf("%s exe=%s\n", KHostTag, ToUtf8(ExecutableDir).c_str());
-
-	// ── 2b. The baked shader library (F3-F7 / M5-2) ────────────────────────────────────────────────
-	//
-	// A shipped Maho draws ONLY what `MahoShaderCook` baked: `ShaderLibrary.bin` next to the executable IS
-	// the program catalog, and `KShaderRevision` is the build-time fingerprint of every `.glsl` / `.block` /
-	// compiler source byte in the tree, so a container baked from DIFFERENT sources is refused by the reader
-	// instead of silently resolving keys to programs nobody compiled.
-	//
-	// It is loaded HERE -- before a window exists, before `IRHI::InitializeForPlatform`, and before the
-	// renderer -- because it is the first thing that decides whether this process can draw at all: a build
-	// that is missing its shaders must fail immediately and readably, not after a device init and half a
-	// frame. The load itself needs no device and no GPU (the `MHSL` reader is pure CPU), which is what lets
-	// the same code path run on a build machine.
-	//
-	// Three cases, all explicit:
-	//   * `MAHO_SPIRV_ONLY` (Shipping): the file is REQUIRED. Missing, unreadable, corrupt or baked for
-	//     another revision is a hard `exit 1`, because a compiler-less build has nothing to fall back to and
-	//     a shipped game that quietly renders nothing is far worse than one that refuses to start;
-	//   * Debug / Release with the file present: load it, so a developer runs the SAME cooked data the ship
-	//     runs; a stale or corrupt one is a WARNING and the in-process compiler serves the frame instead;
-	//   * Debug / Release with no file: an ordinary dev run, nothing to say.
-	//
-	// `Failures` is declared HERE because this gate is the first step that can fail, and it must report
-	// through the same running counter the one-line summary prints at the end.
-	int Failures = 0;
-
-	const std::filesystem::path ShaderLibraryPath = ShaderLibraryArg.empty()
-		? (ExecutableDir / KShaderLibraryFileName)
-		: ResolveAgainstExecutableDir(ExecutableDir, ShaderLibraryArg);
-	bool        bShaderLibraryLoaded = false;
-	std::string ShaderLibraryError;
-	{
-		Maho::IShaderProgramLibrary* const ShaderLib = Maho::GetShaderProgramLibrary();
-		std::error_code                    ProbeError;
-		const bool bLibraryFileExists = std::filesystem::is_regular_file(ShaderLibraryPath, ProbeError);
-		if (ShaderLib == nullptr)
-		{
-			ShaderLibraryError = "the ShaderProgram service is not installed";
-		}
-		else if (!bLibraryFileExists)
-		{
-			ShaderLibraryError = "the file does not exist";
-		}
-		else if (ShaderLib->LoadLibraryFromFile(ToUtf8(ShaderLibraryPath), Maho::KShaderRevision,
-					 &ShaderLibraryError))
-		{
-			bShaderLibraryLoaded = true;
-		}
-		// else: `LoadLibraryFromFile` already wrote the reader's precise rejection reason (wrong magic,
-		// unsupported version, header/section SHA-256 mismatch, or a different `KShaderRevision`).
-	}
-
-#if defined(MAHO_SPIRV_ONLY) && MAHO_SPIRV_ONLY
-	if (!bShaderLibraryLoaded)
-	{
-		++Failures;
-		std::fprintf(stderr,
-			"%s FATAL: ShaderLibrary.bin required in spirv-only shipping build (path='%s' "
-			"shaderRevision=%s reason: %s)\n"
-			"%s        bake it with `MahoShaderCook --enumerate --platform=Vulkan11,Vulkan12 "
-			"--out-library=<dir>/ShaderLibrary.bin` and ship it next to the executable\n",
-			KHostTag, ToUtf8(ShaderLibraryPath).c_str(), ShaderRevisionHex(),
-			ShaderLibraryError.c_str(), KHostTag);
-		std::printf(
-			"%s pakMounted=false entities=0 scripts=0 frames=0 captured=false autoplayCompleted=false "
-			"validationErrors=0 failures=%d\n",
-			KHostTag, Failures);
-		Runtime.Shutdown();
-		return 1;
-	}
-	std::printf("%s shaderLibrary=%s shaderRevision=%s mode=spirv-only\n", KHostTag,
-		ToUtf8(ShaderLibraryPath).c_str(), ShaderRevisionHex());
-#else
-	if (bShaderLibraryLoaded)
-	{
-		std::printf("%s shaderLibrary=%s shaderRevision=%s mode=dev-fallback\n", KHostTag,
-			ToUtf8(ShaderLibraryPath).c_str(), ShaderRevisionHex());
-	}
-	else if (!ShaderLibraryArg.empty())
-	{
-		// A caller that NAMED a library meant it -- exactly like `--pak=` below, an explicit path that
-		// cannot be used is a hard failure rather than a silent fall-through to the dev compiler.
-		++Failures;
-		std::fprintf(stderr, "%s FATAL: --shader-library='%s' could not be loaded: %s\n", KHostTag,
-			ToUtf8(ShaderLibraryPath).c_str(), ShaderLibraryError.c_str());
-		std::printf(
-			"%s pakMounted=false entities=0 scripts=0 frames=0 captured=false autoplayCompleted=false "
-			"validationErrors=0 failures=%d\n",
-			KHostTag, Failures);
-		Runtime.Shutdown();
-		return 1;
-	}
-	else
-	{
-		// A library is present but was refused in a dev build: not fatal (the in-process compiler is the
-		// fallback), but never silent either -- "why is this run not using the baked data?" must have an
-		// answer. A library that is simply ABSENT stays silent: that is every ordinary dev run.
-		std::error_code ExistsProbe;
-		if (std::filesystem::is_regular_file(ShaderLibraryPath, ExistsProbe))
-		{
-			std::fprintf(stderr,
-				"%s WARNING: '%s' was not loaded (%s); this dev run compiles its shaders in process\n",
-				KHostTag, ToUtf8(ShaderLibraryPath).c_str(), ShaderLibraryError.c_str());
-		}
-	}
-#endif
-
-	// ── 3. Content mount: `/Game` is the one place the game's data comes from ──────────────────────
-	//
-	// Precedence is explicit and documented, because "which content did the process actually load?" is
-	// the first question a failed ship has to answer:
-	//   `--pak=<path>`         wins outright; a mount failure is FATAL (a caller that named an archive
-	//                          must never silently fall back to a demo scene);
-	//   `--content-dir=<path>` the loose-content path (a project checkout, a QA bundle);
-	//   <exe>/Content.mpak     the shipped layout (`dist/<Game>/<Game>.exe` + `Content.mpak`);
-	//   <exe>/Content          the loose equivalent of the same shipped layout.
-	// `Failures` is already live (declared by the shader-library gate in section 2b).
-	bool        bPakMounted        = false;
-	bool        bContentMounted    = false;
-	std::string ContentDescription = "none";
-
-	if (!PakArg.empty())
-	{
-		const std::filesystem::path    PakPath = ResolveAgainstExecutableDir(ExecutableDir, PakArg);
-		const Maho::FVFSMountHandle    Handle =
-			Vfs->MountPak(KContentMountPoint, ToUtf8(PakPath), KContentMountPriority);
-		bPakMounted        = Handle.IsValid();
-		bContentMounted    = bPakMounted;
-		ContentDescription = "pak:" + ToUtf8(PakPath);
-		if (!bPakMounted)
-		{
-			++Failures;
-			std::fprintf(stderr,
-				"%s FATAL: --pak='%s' could not be mounted at '/Game' (missing file, or a corrupt header / "
-				"table of contents)\n",
-				KHostTag, ToUtf8(PakPath).c_str());
-			std::printf(
-				"%s pakMounted=false entities=0 scripts=0 frames=0 captured=false autoplayCompleted=false "
-				"validationErrors=0 failures=%d\n",
-				KHostTag, Failures);
-			Runtime.Shutdown();
-			return 1;
-		}
-	}
-	else if (!ContentDirArg.empty())
-	{
-		const std::filesystem::path ContentDir = ResolveAgainstExecutableDir(ExecutableDir, ContentDirArg);
-		std::error_code             ErrorCode;
-		if (!std::filesystem::is_directory(ContentDir, ErrorCode))
-		{
-			++Failures;
-			std::fprintf(stderr, "%s FATAL: --content-dir='%s' is not a directory\n", KHostTag,
-				ToUtf8(ContentDir).c_str());
-			std::printf(
-				"%s pakMounted=false entities=0 scripts=0 frames=0 captured=false autoplayCompleted=false "
-				"validationErrors=0 failures=%d\n",
-				KHostTag, Failures);
-			Runtime.Shutdown();
-			return 1;
-		}
-		const Maho::FVFSMountHandle Handle =
-			Vfs->MountPhysical(KContentMountPoint, ToUtf8(ContentDir), KContentMountPriority, true);
-		bContentMounted    = Handle.IsValid();
-		ContentDescription = "dir:" + ToUtf8(ContentDir);
-		if (!bContentMounted)
-		{
-			++Failures;
-			std::fprintf(stderr, "%s FATAL: --content-dir='%s' could not be mounted at '/Game'\n", KHostTag,
-				ToUtf8(ContentDir).c_str());
-			std::printf(
-				"%s pakMounted=false entities=0 scripts=0 frames=0 captured=false autoplayCompleted=false "
-				"validationErrors=0 failures=%d\n",
-				KHostTag, Failures);
-			Runtime.Shutdown();
-			return 1;
-		}
-	}
-	else
-	{
-		const std::filesystem::path ShippedPak = ExecutableDir / "Content.mpak";
-		const std::filesystem::path ShippedDir = ExecutableDir / "Content";
-		std::error_code             ErrorCode;
-		if (std::filesystem::is_regular_file(ShippedPak, ErrorCode))
-		{
-			const Maho::FVFSMountHandle Handle =
-				Vfs->MountPak(KContentMountPoint, ToUtf8(ShippedPak), KContentMountPriority);
-			bPakMounted        = Handle.IsValid();
-			bContentMounted    = bPakMounted;
-			ContentDescription = "pak:" + ToUtf8(ShippedPak);
-			if (!bPakMounted)
-			{
-				++Failures;
-				std::fprintf(stderr,
-					"%s WARNING: the shipped '%s' could not be mounted (corrupt archive); running the demo "
-					"scene\n",
-					KHostTag, ToUtf8(ShippedPak).c_str());
-			}
-		}
-		else if (std::filesystem::is_directory(ShippedDir, ErrorCode))
-		{
-			const Maho::FVFSMountHandle Handle =
-				Vfs->MountPhysical(KContentMountPoint, ToUtf8(ShippedDir), KContentMountPriority, true);
-			bContentMounted    = Handle.IsValid();
-			ContentDescription = "dir:" + ToUtf8(ShippedDir);
-		}
-	}
-	std::printf("%s content=%s pakMounted=%d mounted=%d\n", KHostTag, ContentDescription.c_str(),
-		bPakMounted ? 1 : 0, bContentMounted ? 1 : 0);
-
-	// ── 3b. The project-bundle probe (M-F5-A) ─────────────────────────────────────────────────────
-	//
-	// A package that carries `world_scene_manifest.json` is a REAL converted project bundle. The window
-	// title is authored inside it, and the window is created BEFORE the importer runs, so the JSON is
-	// read once here for exactly two things -- the title, and the asset paths that tell the staging pass
-	// where the bundle's project root is. Every other field stays the importer's business.
-	std::string              ProjectManifestVirtualPath;
-	std::string              ProjectManifestText;
-	std::vector<std::string> ProjectAssetPaths;
-	std::string              WindowTitle = "Maho Game Player";
-	if (bContentMounted)
-	{
-		ProjectManifestVirtualPath = FindProjectManifestPath(*Vfs);
-		if (!ProjectManifestVirtualPath.empty()
-			&& !ReadContentText(*Vfs, ProjectManifestVirtualPath, ProjectManifestText))
-		{
-			ProjectManifestVirtualPath.clear();
-			ProjectManifestText.clear();
-		}
-		if (!ProjectManifestVirtualPath.empty())
-		{
-			ProjectAssetPaths                = CollectManifestAssetPaths(ProjectManifestText);
-			const std::string_view RawTitle  = JsonFindRaw(ProjectManifestText, "windowTitle");
-			const bool             bAuthored = RawTitle.size() >= 2 && RawTitle.front() == '"';
-			if (bAuthored)
-			{
-				const std::string AuthoredTitle = JsonDecodeString(RawTitle);
-				if (!AuthoredTitle.empty())
-				{
-					WindowTitle = AuthoredTitle;
-				}
-			}
-			std::printf("%s project: manifest='%s' authoredWindowTitle=%d assetPaths=%zu\n", KHostTag,
-				ProjectManifestVirtualPath.c_str(), bAuthored ? 1 : 0, ProjectAssetPaths.size());
-		}
-	}
-
-	// ── 4. Window / device / renderer / kit ────────────────────────────────────────────────────────
-	Maho::FWindowDesc WindowDesc;
-	WindowDesc.Title      = WindowTitle;
-	WindowDesc.Width      = 1280;
-	WindowDesc.Height     = 720;
-	WindowDesc.bHeadless  = bHeadless;
-	WindowDesc.bResizable = true;
-	if (!Platform->CreateWindow(WindowDesc))
-	{
-		std::fprintf(stderr, "%s FATAL: Platform window creation failed\n", KHostTag);
-		Runtime.Shutdown();
-		return 1;
-	}
-
-	// `--feature-level` has to be in effect BEFORE the device is created: the RHI resolves its
-	// capabilities (and the CVar is the operator's documented ceiling switch) exactly once, here.
-	if (Maho::IConsoleVariable* LevelVariable = CVars->Find("r.RHI.MaxFeatureLevel"))
-	{
-		(void)LevelVariable->SetString(ParseFeatureLevelCVar(FeatureText));
-	}
-
-	const std::size_t FramesInFlight = Tasks->FramesInFlight();
-	if (!RHI->InitializeForPlatform(FramesInFlight, Pool->GetParallelSlotCount()))
-	{
-		std::fprintf(stderr, "%s FATAL: IRHI::InitializeForPlatform failed\n", KHostTag);
-		Runtime.Shutdown();
-		return 1;
-	}
-
-	// ── 4a. The persisted PSO container (F5 / W2C.3) ───────────────────────────────────────────────
-	//
-	// `PipelineCache.bin` is the container `IRHI::SavePipelineCacheBytes` writes: the driver's own
-	// `vkGetPipelineCacheData` payload PLUS the recorded `PSOKeySet` section, with a 32-byte header naming the
-	// GPU and CRCs over both halves. Loading it is the one thing that makes a warm start actually warm: the
-	// driver's compiled blobs are merged into the live `VkPipelineCache` (`vkMergePipelineCacheData`), so the
-	// PSOs a level creates are found instead of compiled during the first frames.
-	//
-	// It MUST happen after `InitializeForPlatform` (the merge is marshalled onto the RHI thread and needs the
-	// device's cache handle) and it is deliberately NOT fatal on failure: `LoadPipelineCacheBytes` validates
-	// magic / version / device identity / both CRCs and rejects the whole blob, which is exactly the
-	// cross-GPU crash this gate exists for -- a stale file simply recompiles the PSOs. The keyset half is the
-	// DEMAND side of the prewarm pass, drained at the first safe point below.
-	bool        bPipelineCacheLoaded  = false;
-	std::size_t PipelineCacheFileSize = 0;
-	{
-		const std::filesystem::path CachePath = PipelineCacheArg.empty()
-			? (ExecutableDir / KPipelineCacheFileName)
-			: ResolveAgainstExecutableDir(ExecutableDir, PipelineCacheArg);
-		std::error_code CacheProbe;
-		if (!std::filesystem::is_regular_file(CachePath, CacheProbe))
-		{
-			if (!PipelineCacheArg.empty())
-			{
-				// Same rule as `--pak` / `--shader-library`: an explicitly named artefact that is not there
-				// is the caller's mistake, not something to paper over with a silently cold cache.
-				std::fprintf(stderr, "%s WARNING: --pipeline-cache='%s' does not exist; the run starts with a "
-					"cold PSO cache\n", KHostTag, ToUtf8(CachePath).c_str());
-			}
-		}
-		else
-		{
-			std::vector<std::byte> CacheBytes;
-			if (!ReadAllBytes(CachePath, CacheBytes))
-			{
-				std::fprintf(stderr, "%s WARNING: '%s' could not be read; the run starts with a cold PSO "
-					"cache\n", KHostTag, ToUtf8(CachePath).c_str());
-			}
-			else if (!RHI->LoadPipelineCacheBytes(std::span<const std::byte>(CacheBytes)))
-			{
-				std::fprintf(stderr,
-					"%s WARNING: '%s' was REJECTED by IRHI::LoadPipelineCacheBytes (stale container, another "
-					"GPU, or a truncated file); the run starts with a cold PSO cache\n",
-					KHostTag, ToUtf8(CachePath).c_str());
-			}
-			else
-			{
-				bPipelineCacheLoaded  = true;
-				PipelineCacheFileSize = CacheBytes.size();
-				Maho::FRHIPipelineCacheStats CacheStats;
-				RHI->GetPipelineCacheStats(CacheStats);
-				std::printf("%s pipelineCache=%s fileBytes=%zu acceptedPayloadBytes=%u device=%04x:%04x\n",
-					KHostTag, ToUtf8(CachePath).c_str(), PipelineCacheFileSize,
-					static_cast<unsigned int>(CacheStats.LoadedPayloadBytes),
-					static_cast<unsigned int>(CacheStats.VendorId),
-					static_cast<unsigned int>(CacheStats.DeviceId));
-			}
-		}
-	}
-
-	if (!Render->Initialize(*Pool, FramesInFlight) || !Kit->Initialize() || !Asset->Initialize())
-	{
-		std::fprintf(stderr, "%s FATAL: renderer / render kit / asset service initialization failed\n",
-			KHostTag);
-		RHI->ShutdownDevice();
-		Runtime.Shutdown();
-		return 1;
-	}
-	// The typed material system is OPTIONAL (it is reached anonymously), but once the module is installed
-	// its GPU half has to be brought up: `Initialize` only BINDS the live RHI / Render services, which is
-	// why it happens after the device and the renderer exist. Its `MaterialParamSSBO` ring is then owned
-	// by the service and released by `Material->Shutdown()` in the teardown below.
-	if (Material != nullptr)
-	{
-		(void)Material->Initialize();
-	}
-	std::printf("%s device=%s framesInFlight=%zu material=%d\n", KHostTag,
-		Maho::ToString(RHI->GetFeatureLevel()), FramesInFlight,
-		(Material != nullptr && Material->IsGpuReady()) ? 1 : 0);
-
-	// ── 5. The world: an imported project bundle, the game's OFPA content, or the demo scene ────────
-	(void)World->RegisterComponent<Maho::FTransformComponent>();
-	(void)World->RegisterComponent<Maho::FVelocityComponent>();
-	(void)World->RegisterComponent<Maho::FMeshRenderComponent>();
-	(void)World->RegisterComponent<Maho::FCameraComponent>();
-
-	// The staging directory is unique per process AND lives under the executable's own `Saved/` tree, so
-	// two concurrent runs can never stage into each other and nothing is ever written next to the game's
-	// read-only content. It hosts BOTH the project bundle's payload and the OFPA documents (never at the
-	// same time: the two world paths are mutually exclusive, and the OFPA restore owns the directory for
-	// exactly one call).
-	const auto                  UniqueStamp = static_cast<unsigned long long>(
-		std::chrono::steady_clock::now().time_since_epoch().count());
-	const std::filesystem::path StagingRoot =
-		ExecutableDir / "Saved" / "MahoGamePlayer" / ("world_" + std::to_string(UniqueStamp));
-
-	// `ImportedProject` is DECLARED HERE, in `main`'s scope, and not inside the branch: the importer keeps
-	// a borrowed pointer to it and writes the LIVE local-light statistics into it on every
-	// `RefreshEnvironmentLights`, so it has to outlive the last refresh AND `ReleaseWorld`.
-	Maho::IProjectImporter* const Importer         = Maho::GetProjectImporter();
-	Maho::FProjectImportResult    ImportedProject;
-	bool                          bProjectImported = false;
-
-	FWorldRestoreResult WorldResult;
-	if (bContentMounted)
-	{
-		// An EMPTY manifest path is the M-F4 package: it goes straight to the OFPA restore below, byte
-		// for byte the pre-M-F5-A behaviour.
-		if (!ProjectManifestVirtualPath.empty())
-		{
-			if (Importer == nullptr)
-			{
-				std::fprintf(stderr,
-					"%s WARNING: '%s' is packaged but ProjectImporter.dll is not installed; falling back to "
-					"the OFPA world restore\n",
-					KHostTag, ProjectManifestVirtualPath.c_str());
-			}
-			else if (const FProjectStagingResult Staged =
-					StageProjectContent(*Vfs, StagingRoot, ProjectManifestVirtualPath, ProjectAssetPaths);
-				!Staged.bOk)
-			{
-				++Failures;
-				std::fprintf(stderr, "%s FAIL: project staging failed: %s\n", KHostTag,
-					Staged.ErrorText.c_str());
-			}
-			else
-			{
-				// The importer resolves every manifest path against `ProjectDir` (NOT against the
-				// manifest's own directory), and the JSON never says which one it is -- so the decision is
-				// made from the manifest's OWN declared paths. See `ResolveStagedProjectDir`.
-				const std::string           ManifestRelative = NormalizeContentRelativePath(
-					std::string_view(ProjectManifestVirtualPath).substr(KContentMountPoint.size()));
-				const std::filesystem::path ManifestStaged = StagingRoot / PathFromUtf8(ManifestRelative);
-				const std::filesystem::path ProjectDir =
-					ResolveStagedProjectDir(StagingRoot, ManifestStaged.parent_path(), ProjectAssetPaths);
-				std::printf("%s project: staged %zu file(s), projectDir='%s'\n", KHostTag, Staged.FileCount,
-					ToUtf8(ProjectDir).c_str());
-
-				Maho::FProjectImportConfig ImportConfig;
-				ImportConfig.ProjectDir       = ProjectDir;
-				ImportConfig.bPlayMode        = true;  // bake the walkable world (collision + play framing)
-				ImportConfig.bBuildPhysics    = true;  // REAL triangle-mesh collision, baked from the .glb CPU data
-				ImportConfig.bMountStreaming  = false; // one frame, full load: no streaming pop-in on the first frame
-				// A6: an explicit `0` states the policy -- every map is uploaded at its AUTHORED extent.
-				// The old `1024` here was a second copy of the importer constant, i.e. a resolution ceiling
-				// that silently halved every authored 2K map before it ever reached the GPU.
-				ImportConfig.MaxTextureEdge   = Maho::ProjectImport::KDefaultTextureEdgeBudget;
-
-				std::string ImportError;
-				if (Importer->ImportWorld(ImportConfig, ImportedProject, &ImportError))
-				{
-					bProjectImported = true;
-					const Maho::FProjectImportStats& Stats = ImportedProject.Stats;
-					std::printf("%s projectImported=1 meshes=%u textures=%u materials=%u instances=%u "
-								"lights=%u physicsTriangles=%llu\n",
-						KHostTag, static_cast<unsigned int>(Stats.MeshAssetCount),
-						static_cast<unsigned int>(Stats.TextureCount),
-						static_cast<unsigned int>(Stats.MaterialCount),
-						static_cast<unsigned int>(Stats.InstanceCount),
-						static_cast<unsigned int>(Stats.LightCount),
-						static_cast<unsigned long long>(Stats.PhysicsTriangleCount));
-					if (Stats.InstanceCount == 0u)
-					{
-						std::fprintf(stderr,
-							"%s WARNING: the imported bundle declared no spawnable instance; the frame will "
-							"show the environment only\n",
-							KHostTag);
-					}
-					std::printf("%s world: worldName='%s' sourceEngine='%s' hdr=%d\n", KHostTag,
-						ImportedProject.Manifest.WorldName.c_str(),
-						ImportedProject.Manifest.SourceEngine.c_str(), Stats.bHdrEnabled ? 1 : 0);
-				}
-				else
-				{
-					++Failures;
-					std::fprintf(stderr, "%s FAIL: ProjectImporter rejected '%s': %s\n", KHostTag,
-						ToUtf8(ProjectDir).c_str(), ImportError.c_str());
-					// The failing rows are the importer's own, and they are the only place the real reason
-					// (a missing texture, an unreadable `.glb`) is stated instead of "it failed".
-					for (const Maho::FProjectCheck& Check : ImportedProject.Checks)
-					{
-						if (!Check.bPassed)
-						{
-							std::fprintf(stderr, "%s   - %s\n", KHostTag, Check.Label.c_str());
-						}
-					}
-				}
-			}
-		}
-
-		if (!bProjectImported)
-		{
-			// Either no project bundle at all (the M-F4 path) or a bundle the importer refused: the OFPA
-			// restore is still the fallback, and a package that carries neither leaves
-			// `SpawnedEntities == 0`, which is exactly what selects the demo scene below.
-			WorldResult = RestoreWorldFromContent(*Vfs, *World, StagingRoot);
-			if (!WorldResult.ErrorText.empty())
-			{
-				++Failures;
-				std::fprintf(stderr, "%s WARNING: world restore failed: %s\n", KHostTag,
-					WorldResult.ErrorText.c_str());
-			}
-		}
-	}
-
-	FDemoSpinSystem DemoSpin;
-	bool             bDemoScene = false;
-	if (!bProjectImported && WorldResult.SpawnedEntities == 0)
-	{
-		bDemoScene = true;
-		BuildDemoScene(*World, Asset, *Kit);
-		(void)World->RegisterSystem(&DemoSpin);
-		std::printf("%s world: no packaged world content -> the demo scene was built (entities=%llu)\n",
-			KHostTag, static_cast<unsigned long long>(World->GetEntityCount()));
-	}
-
-	// ── 6. The primary camera: the content's own, or a framing of what the content actually contains ──
-	FGameManifest Manifest;
-	{
-		std::string ManifestText;
-		if (bContentMounted && ReadContentText(*Vfs, "/Game/game_manifest.json", ManifestText))
-		{
-			Manifest = ParseGameManifest(ManifestText);
-			std::printf("%s manifest: scripts=%zu authoredCamera=%d\n", KHostTag,
-				Manifest.ScriptPaths.size(), Manifest.bHasCamera ? 1 : 0);
-		}
-	}
-
-	if (!HasPrimaryCamera(*World))
-	{
-		// The DEMO scene is authored HERE, so it gets the documented `(14, 3, 14) -> (0, 1, 0)` eye: its
-		// ground plane is deliberately 80 m wide, and framing THAT bounding box would push the camera 52 m
-		// out and shrink the nine objects to specks. Real packaged content gets the measured framing
-		// instead, because a converted level's coordinates are usually nowhere near the origin and its
-		// bounds are the only honest answer to "where is the picture?". An IMPORTED bundle goes one better:
-		// it authored where the player stands, so the shot starts at that start's eye looking down its own
-		// yaw -- guaranteed to be inside the level and pointing at the geometry that matters.
-		const FSceneBounds Bounds = ComputeSceneBounds(*World);
-		bool               bFixedPose = bDemoScene || Manifest.bHasCamera;
-		Maho::FVec3        FixedPosition = Manifest.bHasCamera ? Manifest.CameraPosition
-			: Maho::FVec3{ 14.0f, 3.0f, 14.0f };
-		Maho::FVec3        FixedTarget = Manifest.bHasCamera ? Manifest.CameraTarget
-			: Maho::FVec3{ 0.0f, 1.0f, 0.0f };
-		if (!bFixedPose && bProjectImported && !ImportedProject.Manifest.PlayerStarts.empty())
-		{
-			const Maho::FProjectPlayerStartDesc& Start = ImportedProject.Manifest.PlayerStarts.front();
-			bFixedPose    = true;
-			FixedPosition = Start.Position + Maho::FVec3{ 0.0f, 1.7f, 0.0f };
-			FixedTarget   = FixedPosition
-				+ Maho::FVec3{ -std::sin(Start.YawRadians) * 40.0f, 0.0f,
-					  -std::cos(Start.YawRadians) * 40.0f };
-		}
-		(void)CreatePrimaryCamera(*World, Bounds, bFixedPose, FixedPosition, FixedTarget);
-	}
-	else
-	{
-		std::printf("%s camera=content-provided (a primary camera already exists)\n", KHostTag);
-	}
-
-	// ── 7. The game's Lua systems ─────────────────────────────────────────────────────────────────
-	//
-	// Order is the manifest's, because a game's modules routinely depend on the ones loaded before them
-	// (`Movement` before `Beacon`, `Beacon` before `Mission`). Without a manifest every `.lua` under
-	// `/Game/Scripts/` runs in LEXICOGRAPHIC path order -- deterministic, and therefore reproducible
-	// between a packaged run and a loose one.
-	std::size_t LoadedScripts = 0;
-	if (bContentMounted)
-	{
-		(void)Script->Initialize("/Game/Scripts");
-
-		// The host's own reader, published so the pure-Lua `require` searcher below can see the mount.
-		// It is `MahoVfs`-namespaced on purpose: the game's own `World.*` / `Input.*` surface belongs to
-		// `ScriptBindings.dll` and this host never adds a second opinion to it.
-		(void)Script->RegisterNativeFunction("MahoVfs", "ReadText",
-			[Vfs](std::span<const Maho::FScriptValue> Args) -> Maho::FScriptValue
-			{
-				if (Args.empty() || Args[0].Type != Maho::EScriptValueType::String)
-				{
-					return Maho::FScriptValue::MakeNil();
-				}
-				std::string Text;
-				if (!ReadContentText(*Vfs, Args[0].StringValue, Text))
-				{
-					return Maho::FScriptValue::MakeNil();
-				}
-				return Maho::FScriptValue::MakeString(Text);
-			});
-
-		if (!Script->ExecuteString(KVfsRequireShim, "@MahoGamePlayer/require_shim.lua").bSucceeded)
-		{
-			// Not fatal: a game that uses no `require` runs identically without the searcher. It is
-			// reported because it is the difference between "modules load" and "modules silently miss".
-			std::fprintf(stderr,
-				"%s WARNING: the VFS `require` searcher could not be installed; `require` will only see "
-				"physical scripts\n",
-				KHostTag);
-		}
-
-		std::vector<std::string> ScriptPaths = Manifest.ScriptPaths;
-		if (ScriptPaths.empty())
-		{
-			std::vector<Maho::FVFSFileInfo> ScriptFiles;
-			Vfs->EnumerateFiles("/Game/Scripts", true, ScriptFiles);
-			for (const Maho::FVFSFileInfo& File : ScriptFiles)
-			{
-				if (!EndsWith(File.VirtualPath, ".lua"))
-				{
-					continue;
-				}
-				ScriptPaths.push_back(NormalizeContentRelativePath(
-					std::string_view(File.VirtualPath).substr(KContentMountPoint.size())));
-			}
-			// `EnumerateFiles` already sorts by virtual path; the sort re-states the contract for the
-			// no-manifest fallback. A manifest-supplied list is order-sensitive BY DESIGN and never sorted.
-			std::sort(ScriptPaths.begin(), ScriptPaths.end());
-		}
-
-		for (const std::string& ScriptPath : ScriptPaths)
-		{
-			const std::string VirtualPath = ToContentVirtualPath(ScriptPath);
-			std::string       Source;
-			if (!ReadContentText(*Vfs, VirtualPath, Source))
-			{
-				++Failures;
-				std::fprintf(stderr, "%s FAIL: script '%s' is declared but unreadable in the content mount\n",
-					KHostTag, VirtualPath.c_str());
-				continue;
-			}
-
-			const Maho::FScriptCallResult Result = Script->ExecuteString(Source, VirtualPath);
-			if (!Result.bSucceeded)
-			{
-				++Failures;
-				std::fprintf(stderr, "%s FAIL: script '%s' failed: %s\n", KHostTag, VirtualPath.c_str(),
-					Result.ErrorMessage.c_str());
-				continue;
-			}
-			++LoadedScripts;
-			std::printf("%s script: loaded '%s'\n", KHostTag, VirtualPath.c_str());
-		}
-	}
-	std::printf("%s scripts=%zu\n", KHostTag, LoadedScripts);
-
-	// ── 7b. The PSO prewarm drain (F5r) -- the boot-time safe point ─────────────────────────────────
-	//
-	// The two halves of a prewarm meet here, and they come from different places by contract:
-	//   * the DEMAND is the `PSOKeySet` the container carried. `LoadPipelineCacheBytes` filed it when it
-	//     accepted the blob above, and arming SNAPSHOTS it (which is why arming must follow the load);
-	//   * the SUPPLY is the catalog the CONTENT registers (`RegisterPrewarm*Pipelines`: descriptor + the
-	//     SPIR-V to build it with). A key with no catalogued descriptor is `SkippedCount` -- never guessed
-	//     at, because inventing a descriptor from a hash is precisely the "bypass the real mechanism"
-	//     failure the engine's red lines forbid.
-	//
-	// The drain runs HERE -- after the world, the renderer and the game's scripts exist and before the
-	// first frame -- because `RunPipelinePrewarmBatch` is a SAFE-POINT call that performs real driver
-	// compilations: a load screen is exactly where that cost belongs. It is bounded twice over (batch size
-	// and batch count) so a container baked for a different game can never stall startup; whatever is left
-	// is reported and simply stays demanded for the next arming.
-	//
-	// An empty catalog is legal and prints as `skipped == demand`: that is the honest answer for a build
-	// whose content registers no precache descriptors, and it is far more useful than hiding the pass.
-	if (bPipelineCacheLoaded)
-	{
-		Maho::FRHIPipelinePrewarmConfig PrewarmConfig;
-		PrewarmConfig.BatchSize = KPipelinePrewarmBatchSize;
-		if (!RHI->EnablePipelinePrewarm(PrewarmConfig))
-		{
-			std::fprintf(stderr,
-				"%s WARNING: IRHI::EnablePipelinePrewarm refused (no device); the %zu-byte PSO container is "
-				"merged but nothing was prewarmed\n",
-				KHostTag, PipelineCacheFileSize);
-		}
-		else
-		{
-			std::uint32_t ProcessedKeys = 0;
-			std::uint32_t Batches       = 0;
-			for (std::uint32_t BatchIndex = 0; BatchIndex < KPipelinePrewarmMaxBatches; ++BatchIndex)
-			{
-				// The return value counts BUILT pipelines, and a batch of skipped keys builds none -- so
-				// progress is measured on `ProcessedKeyCount` instead. A batch that moves nothing is the
-				// "demand exhausted / pass disarmed" case and ends the drain.
-				(void)RHI->RunPipelinePrewarmBatch();
-				++Batches;
-				Maho::FRHIPipelinePrewarmStats Progress;
-				RHI->GetPipelinePrewarmStats(Progress);
-				if (Progress.bComplete || Progress.ProcessedKeyCount == ProcessedKeys)
-				{
-					break;
-				}
-				ProcessedKeys = Progress.ProcessedKeyCount;
-			}
-
-			Maho::FRHIPipelinePrewarmStats PrewarmStats;
-			RHI->GetPipelinePrewarmStats(PrewarmStats);
-			std::printf("%s pipelinePrewarm demand=%u catalog=%u processed=%u built=%u failed=%u skipped=%u "
-						"remaining=%u batches=%u\n",
-				KHostTag, static_cast<unsigned int>(PrewarmStats.DemandKeyCount),
-				static_cast<unsigned int>(PrewarmStats.CatalogRecordCount),
-				static_cast<unsigned int>(PrewarmStats.ProcessedKeyCount),
-				static_cast<unsigned int>(PrewarmStats.BuiltCount),
-				static_cast<unsigned int>(PrewarmStats.FailedCount),
-				static_cast<unsigned int>(PrewarmStats.SkippedCount),
-				static_cast<unsigned int>(PrewarmStats.RemainingKeyCount),
-				static_cast<unsigned int>(Batches));
-			if (PrewarmStats.FailedCount > 0u)
-			{
-				// A demanded PSO the catalog could not rebuild is a WARM-START miss, not a correctness
-				// failure: the real creation path still builds the pipeline (and reports its own error if it
-				// cannot). Turning it into a non-zero exit here would make one stale cache entry an
-				// unlaunchable game, which is the wrong trade -- so it is loud, and it is not fatal.
-				std::fprintf(stderr,
-					"%s WARNING: %u demanded PSO(s) could not be rebuilt from the registered catalog (the "
-					"container and the content disagree); they will be compiled on first use instead\n",
-					KHostTag, static_cast<unsigned int>(PrewarmStats.FailedCount));
-			}
-			// The pass stays ARMED after a complete drain: the `VkPipelineCache` entries it built survive,
-			// the catalog it read is still the content's, and a later level load re-arms (which re-snapshots
-			// the demand) without paying for the keys it already built.
-		}
-	}
-
-	// ── 8. The frame loop ─────────────────────────────────────────────────────────────────────────
-	const std::uint64_t MaxFrames = Runtime.GetMaxFrames();
-	// The capture lands on the SECOND-TO-LAST frame of a bounded run: by then every system has ticked at
-	// least once and the 3D + UI passes have both been recorded, so the PNG is a real presented frame and
-	// not the first, partially-initialized one. An UNBOUNDED windowed run has no second-to-last frame, so
-	// the capture there happens a couple of frames in.
-	const std::uint64_t CaptureFrame = (MaxFrames > 2) ? (MaxFrames - 1) : ((MaxFrames > 0) ? MaxFrames : 2);
-
-	std::filesystem::path CaptureDestination;
-	bool                  bCaptured = false;
-	if (!CaptureArg.empty())
-	{
-		CaptureDestination = ResolveAgainstExecutableDir(ExecutableDir, CaptureArg);
-		std::printf("%s capture -> %s (frame %llu)\n", KHostTag, ToUtf8(CaptureDestination).c_str(),
-			static_cast<unsigned long long>(CaptureFrame));
-	}
-
-	std::uint64_t InputCursor     = 0;
-	std::uint64_t FrameCount      = 0;
-	std::uint64_t AutoplayTicks   = 0;
-	bool          bAutoplayDone   = false;
-
-	std::vector<Maho::FInputFrame> InputFrames;
-	Maho::FInputFrame              Snapshot;
-
-	// ── M-F5-A: the windowed mouse contract ───────────────────────────────────────────────────────
-	//
-	// A game that ships a first/third-person camera owns the mouse while it has a window: the cursor is
-	// locked (raw relative deltas reach `Input.GetMouseDeltaX/Y`), `Tab` RELEASES it so the player can
-	// use the desktop, and a click inside the view locks it again -- which is exactly what the game's own
-	// Lua `Input.SetCursorLocked(true)` does, so the two never fight. A headless run, and a run that
-	// loaded no project bundle, never touch the cursor at all.
-	const bool bCursorOwned = !bHeadless && bProjectImported;
-	if (bCursorOwned)
-	{
-		Platform->SetCursorLocked(true);
-	}
-	// The per-frame eye: the imported world's local-light table is ranked around it (see
-	// `RefreshEnvironmentLights`), so a 200 m level is always lit by the lamps nearest the CAMERA.
-	FCameraFocusProbe CameraFocus;
-	float             LastMouseX = 0.0f;
-	float             LastMouseY = 0.0f;
-
-	while (!Runtime.IsExitRequested())
-	{
-		Clock->Tick();
-		const std::uint64_t       Frame = Clock->GetFrameNumber();
-		const Maho::FFrameAdvance Adv   = Tasks->Advance(Frame);
-
-		Platform->PollEvents(Frame);
-		if (Platform->ShouldClose())
-		{
-			break;
-		}
-
-		// ── Input: ESC exits, everything else is published to the game's `Input.*` surface ─────────
-		InputFrames.clear();
-		Platform->ReadInputFrames(InputCursor, InputFrames);
-
-		Snapshot                       = Maho::FInputFrame{};
-		Snapshot.FrameNumber           = Frame;
-		Snapshot.WindowWidth           = Platform->GetWidth();
-		Snapshot.WindowHeight          = Platform->GetHeight();
-		for (const Maho::FInputFrame& InputFrame : InputFrames)
-		{
-			Snapshot.MouseX += InputFrame.MouseX;
-			Snapshot.MouseY += InputFrame.MouseY;
-			Snapshot.MouseDeltaX += InputFrame.MouseDeltaX;
-			Snapshot.MouseDeltaY += InputFrame.MouseDeltaY;
-			Snapshot.Events.insert(Snapshot.Events.end(), InputFrame.Events.begin(), InputFrame.Events.end());
-		}
-		if (!InputFrames.empty())
-		{
-			// Several OS frames coalesced into one simulation frame: the pointer POSITION is the last word,
-			// while the deltas above are already accumulated.
-			Snapshot.MouseX = InputFrames.back().MouseX;
-			Snapshot.MouseY = InputFrames.back().MouseY;
-			LastMouseX      = Snapshot.MouseX;
-			LastMouseY      = Snapshot.MouseY;
-		}
-		else
-		{
-			// A frame with no OS input keeps the LAST pointer position (`Input.GetMouseX/Y` is a position,
-			// not a delta) while `MouseDeltaX/Y` correctly stays zero.
-			Snapshot.MouseX = LastMouseX;
-			Snapshot.MouseY = LastMouseY;
-		}
-		// The lock state is a live platform fact, not a per-frame accumulation: an FPS camera has to know
-		// whether THIS frame is running with raw relative deltas or with a visible cursor.
-		Snapshot.bCursorLocked = Platform->IsCursorLocked();
-
-		for (const Maho::FInputEvent& Event : Snapshot.Events)
-		{
-			if (Event.Type == Maho::EInputEventType::KeyDown && Event.KeyCode == KVkEscape)
-			{
-				Runtime.RequestExit();
-			}
-			if (!bCursorOwned)
-			{
-				continue;
-			}
-			if (Event.Type == Maho::EInputEventType::KeyDown && Event.KeyCode == KVkTab)
-			{
-				Platform->SetCursorLocked(false);
-				std::printf("%s cursor=unlocked (Tab) -- click the view to re-lock it\n", KHostTag);
-			}
-			else if (Event.Type == Maho::EInputEventType::MouseButtonDown)
-			{
-				Platform->SetCursorLocked(true);
-				std::printf("%s cursor=locked (click)\n", KHostTag);
-			}
-		}
-		if (Bindings != nullptr)
-		{
-			Bindings->UpdateInputSnapshot(Snapshot);
-		}
-
-		const double DeltaSeconds = (std::max)(0.0, Clock->GetDeltaTime());
-
-		// ── Lua: the autoplay tick, then the play tick ─────────────────────────────────────────────
-		//
-		// Both are OPTIONAL conventions: `CallGlobal` answers "not defined" without logging, so a game that
-		// defines neither costs one failed lookup per frame and nothing else -- while a game that defines
-		// them gets exactly one call per rendered frame, before `BuildFrame`, so whatever it moves or
-		// spawns is consumed by THIS frame's systems.
-		if (bAutoplay)
-		{
-			const std::array<Maho::FScriptValue, 2> AutoplayArgs{
-				Maho::FScriptValue::MakeDouble(DeltaSeconds),
-				Maho::FScriptValue::MakeInt(static_cast<std::int64_t>(FrameCount))
-			};
-			if (Script->CallGlobal("OnAutoplayTick", AutoplayArgs).bSucceeded)
-			{
-				++AutoplayTicks;
-			}
-		}
-		{
-			const std::array<Maho::FScriptValue, 1> PlayTickArgs{
-				Maho::FScriptValue::MakeDouble(DeltaSeconds)
-			};
-			(void)Script->CallGlobal("OnPlayTick", PlayTickArgs);
-		}
-
-		// ── M-F5-A: the local industrial light table follows the eye, every frame ────────────────
-		//
-		// The importer's table is the `KMaxEnvironmentLights` NEAREST local lights to a focus point. A
-		// converted factory holds hundreds of lamps over 200 m, so a table ranked once at spawn would
-		// light every hall with whatever stood next to the door. Re-ranking around the MAIN CAMERA's
-		// current position (which the game's own Lua moves) is what makes the hall the player walks into
-		// light itself -- and it happens BEFORE `BuildFrame`, so this frame already consumes it.
-		if (bProjectImported && Importer != nullptr)
-		{
-			Importer->RefreshEnvironmentLights(CameraFocus.Resolve(*World));
-		}
-
-		World->BuildFrame(*Tasks, Adv, DeltaSeconds);
-		Render->BuildFrame(*Tasks, Adv);
-		Tasks->Wait(Render->GetLastSubmitTaskHandle());
-		++FrameCount;
-
-		// ── The capture: a real presented frame, read back through the kit's own eye ────────────────
-		if (!CaptureArg.empty() && !bCaptured && Frame == CaptureFrame)
-		{
-			bCaptured = true;
-			std::error_code ErrorCode;
-			if (!CaptureDestination.parent_path().empty())
-			{
-				std::filesystem::create_directories(CaptureDestination.parent_path(), ErrorCode);
-			}
-			const std::size_t Slot = static_cast<std::size_t>(
-				Adv.Slot % (std::max)(std::size_t{ 1 }, Render->GetFramesInFlight()));
-			if (Kit->CaptureFrameToPng(Slot, ToUtf8(CaptureDestination)))
-			{
-				const auto Bytes = std::filesystem::file_size(CaptureDestination, ErrorCode);
-				if (!ErrorCode && Bytes > 0)
-				{
-					std::printf("%s captured frame %llu -> %s (%llu bytes)\n", KHostTag,
-						static_cast<unsigned long long>(Frame), ToUtf8(CaptureDestination).c_str(),
-						static_cast<unsigned long long>(Bytes));
-				}
-				else
-				{
-					++Failures;
-					std::fprintf(stderr, "%s FAIL: the capture file '%s' is empty or unreadable\n", KHostTag,
-						ToUtf8(CaptureDestination).c_str());
-					bCaptured = false;
-				}
-			}
-			else
-			{
-				++Failures;
-				std::fprintf(stderr, "%s FAIL: IRenderKitService::CaptureFrameToPng could not write '%s'\n",
-					KHostTag, ToUtf8(CaptureDestination).c_str());
-				bCaptured = false;
-			}
-		}
-
-		if (MaxFrames > 0 && Frame >= MaxFrames)
-		{
-			Runtime.RequestExit();
-		}
-	}
-
-	// ── 9. The final autoplay verdict (queried while the VM is still alive) ─────────────────────────
-	if (bAutoplay)
-	{
-		const Maho::FScriptCallResult Probe =
-			Script->ExecuteString(KAutoplayResultProbe, "@MahoGamePlayer/autoplay_result.lua");
-		if (Probe.bSucceeded)
-		{
-			bAutoplayDone = IsCompletedState(Probe.ReturnValue);
-		}
-		else
-		{
-			// A game whose autoplay state probe itself fails is a real defect in the game's Lua, not a
-			// hosting problem, but it must not be swallowed.
-			++Failures;
-			std::fprintf(stderr, "%s FAIL: the autoplay result probe failed: %s\n", KHostTag,
-				Probe.ErrorMessage.c_str());
-		}
-		std::printf("%s autoplayTicks=%llu completed=%d\n", KHostTag,
-			static_cast<unsigned long long>(AutoplayTicks), bAutoplayDone ? 1 : 0);
-	}
-
-	// ── 10. Teardown, in the ONE order that is legal ───────────────────────────────────────────────
-	//
-	// Script owned state first (the bindings are the last owner of native functions that close over
-	// module code), then the renderer, then the device, then the modules -- exactly the order this host's
-	// header documents. The validation counters are read BEFORE the device goes away, so the summary line
-	// reports what the run really produced instead of whatever survives a torn-down RHI.
-	Tasks->Wait();
-	// Snapshot everything the summary reports BEFORE a single module is uninstalled: reading it through a
-	// service pointer after `Runtime.Shutdown()` would dereference an unmapped DLL.
-	const std::size_t   FinalEntityCount = World->GetEntityCount();
-	const std::uint64_t ValidationErrors = RHI->GetValidationErrorCount();
-
-	if (bDemoScene)
-	{
-		(void)World->UnregisterSystem(&DemoSpin);
-	}
-	(void)Script->UnregisterNativeModule("MahoVfs");
-	if (Bindings != nullptr)
-	{
-		Bindings->UnbindAll();
-	}
-
-	// ── M-F5-A release, in the ONE place it is legal ─────────────────────────────────────────────
-	//
-	// The imported world's GPU textures / entity containers / physics bodies belong to OTHER modules, so
-	// they may only be handed back while the renderer, the kit and the device are all still alive -- i.e.
-	// HERE, after the task system has quiesced and before `IRenderService::Shutdown()` /
-	// `IRHI::ShutdownDevice()`. Releasing only from the importer's own module shutdown (which runs AFTER
-	// `Runtime.Shutdown()`) would leave every uploaded texture to be reclaimed as a leaked handle.
-	//
-	// The staged bundle exists for exactly one import: the importer has already read everything it needs
-	// during `ImportWorld`, so the entire temporary tree is deleted here and a shipped game never leaves
-	// an unpacked copy of its own `Content.mpak` behind.
-	if (bProjectImported && Importer != nullptr)
-	{
-		Importer->ReleaseWorld();
-		std::printf("%s project: imported world released (GPU textures returned to the render kit)\n",
-			KHostTag);
-	}
-	std::error_code CleanupError;
-	std::filesystem::remove_all(StagingRoot, CleanupError);
-	if (std::filesystem::exists(StagingRoot, CleanupError))
-	{
-		++Failures;
-		std::fprintf(stderr, "%s FAIL: the staging directory '%s' could not be removed (%s)\n", KHostTag,
-			ToUtf8(StagingRoot).c_str(), CleanupError.message().c_str());
-	}
-
-	if (Material != nullptr)
-	{
-		// The material ring is the service's own GPU state: releasing it here (renderer still up, device
-		// still alive) is what keeps `RHI::ShutdownDevice()` from reclaiming it as a leaked handle.
-		Material->Shutdown();
-	}
-	Asset->Shutdown();
-	Kit->Shutdown();
-	Render->Shutdown();
-	RHI->WaitIdle();
-	RHI->ShutdownDevice();
-	Runtime.Shutdown();
-
-	// ── 11. The one-line summary (stdout, machine-readable, always printed) ─────────────────────────
-	std::printf(
-		"%s pakMounted=%s entities=%llu scripts=%zu frames=%llu captured=%s autoplayCompleted=%s "
-		"validationErrors=%llu failures=%d\n",
-		KHostTag, bPakMounted ? "true" : "false", static_cast<unsigned long long>(FinalEntityCount),
-		LoadedScripts, static_cast<unsigned long long>(FrameCount), bCaptured ? "true" : "false",
-		bAutoplayDone ? "true" : "false", static_cast<unsigned long long>(ValidationErrors), Failures);
-
-	return (Failures == 0) ? 0 : 1;
+	// Brace initialisation, NOT `FPlayer Player(std::string(TagBuffer))`: the parenthesised form is the
+	// classic most-vexing parse -- `std::string (TagBuffer)` reads as a parameter DECLARATION, so the line
+	// declares a FUNCTION named `Player` and the very next statement (`Player.Execute(...)`) then reports
+	// `C2228: left of '.Execute' must have class/struct/union` instead of the intended constructor call.
+	FPlayer Player{ std::string(TagBuffer) };
+	return Player.Execute(Argc, Argv);
 }

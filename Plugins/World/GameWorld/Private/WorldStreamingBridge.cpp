@@ -1,7 +1,6 @@
 #include "WorldStreamingBridge.h"
 
 #include <Components/StandardComponents.h>
-#include <GameWorld/EntityEditContract.h>
 #include <Log/ILog.h>
 
 #include <algorithm>
@@ -251,9 +250,9 @@ FEntity CWorldStreamingBridge::SpawnEntity(const FEntityGuid& Guid, const FVec3d
 
 	if (Entity.IsValid() && Guid.IsValid())
 	{
-		// A streamed-in entity is a project object from the moment it materialises: it gets its persistent
-		// identity AND its first edit revision in one call (T08), exactly like an imported instance.
-		(void)GuidRegistry.Register(Guid, Entity, KInitialEntityEditRevision);
+		// A streamed-in entity is a project object from the moment it materialises: it gets its stable
+		// identity in one call, exactly like an imported instance.
+		(void)GuidRegistry.Register(Guid, Entity);
 	}
 	return Entity;
 }

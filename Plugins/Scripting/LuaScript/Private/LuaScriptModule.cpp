@@ -165,6 +165,27 @@ struct FNativeBinding
 struct FImpl
 {
 	sol::state                                      Lua;
+
+	/// @brief The environment of the CURRENT ENTRY SCRIPT (`ExecuteFile`), or an invalid environment
+	///        before the first one / after `ShutdownVm`.
+	///
+	/// WHY AN ENTRY SCRIPT GETS ITS OWN ENVIRONMENT (R0: this must hold for any project, not for one run).
+	/// `ExecuteFile` loads the game's MAIN script, and a main script is not a `require` module: its
+	/// top-level `function OnTick() ... end` is the host's callback table, not a library. If those
+	/// definitions went into the ONE global table, loading a second entry script into the same process
+	/// would inherit the first one's `OnTick` / `OnStart` -- the exact defect that makes "which script is
+	/// running" unanswerable, and that silently turns an ABSENT optional callback into a stale one.
+	///
+	/// So each entry script runs in a fresh table whose `__index` chain is the shared global table:
+	///   - the script reads `World` / `Log` / `require` / every other native module as before;
+	///   - its OWN definitions live in its own environment, so a later entry script starts clean;
+	///   - `ExecuteString` / `CallGlobal` resolve against this environment FIRST, which is what makes
+	///     `type(OnStart)` and `CallGlobal("OnStart")` answer about the script that is actually loaded.
+	///
+	/// A project that spans several files shares code through `require` (the Lua module system), not
+	/// through global side effects -- which is the only spelling that survives a reload.
+	sol::environment                                 EntryEnv{};
+
 	std::vector<FModuleSlot>                        Slots;
 	std::vector<std::uint32_t>                      FreeSlots;
 	std::unordered_map<std::string, FNativeBinding> Bindings;
@@ -271,8 +292,11 @@ public:
 		}
 
 		const std::string Name = ChunkName.empty() ? std::string("maho_chunk") : std::string(ChunkName);
-		sol::protected_function_result Result =
-			Impl->Lua.safe_script(Code, sol::script_pass_on_error, Name);
+		// A string runs in the CURRENT entry script's environment (when one is loaded), so a probe like
+		// `return type(OnStart)` asks about the script the host is driving -- see `FImpl::EntryEnv`.
+		sol::protected_function_result Result = Impl->EntryEnv.valid()
+			? Impl->Lua.safe_script(Code, Impl->EntryEnv, sol::script_pass_on_error, Name)
+			: Impl->Lua.safe_script(Code, sol::script_pass_on_error, Name);
 		return ResultToCallResult(Result, Name);
 	}
 
@@ -290,8 +314,18 @@ public:
 			return Maho::FScriptCallResult::Failure("cannot read script file '" + Chunk + "'");
 		}
 
+		// A new entry script: a NEW environment (`__index` = the shared global table), so nothing the
+		// previous entry script defined survives -- see the note on `FImpl::EntryEnv`.
+		Impl->EntryEnv = MakeEntryEnvironment();
 		sol::protected_function_result Result =
-			Impl->Lua.safe_script(Source, sol::script_pass_on_error, Chunk);
+			Impl->Lua.safe_script(Source, Impl->EntryEnv, sol::script_pass_on_error, Chunk);
+		if (!Result.valid())
+		{
+			// A file that failed to load defines nothing worth keeping: dropping the half-built
+			// environment keeps `CallGlobal` honest ("nothing is callable under that name") instead of
+			// answering from a chunk that stopped in the middle.
+			Impl->EntryEnv = sol::environment{};
+		}
 		return ResultToCallResult(Result, Chunk);
 	}
 
@@ -394,10 +428,27 @@ public:
 		}
 
 		const std::string  Name = std::string(FunctionName);
-		const sol::object  Entry = Impl->Lua[Name];
+		// Resolve against the CURRENT entry script's environment first (it inherits the global table, so
+		// every native module is still reachable), then report an ABSENT function the way the VM itself
+		// would: "attempt to call a nil value". That wording is the host's only signal for "an optional
+		// callback is not defined", so it is deliberately the VM's vocabulary rather than a private one.
+		sol::object Entry = sol::lua_nil;
+		if (Impl->EntryEnv.valid())
+		{
+			Entry = Impl->EntryEnv[Name];
+		}
+		if (Entry.get_type() == sol::type::nil || Entry.get_type() == sol::type::none)
+		{
+			Entry = Impl->Lua[Name];
+		}
 		if (Entry.get_type() != sol::type::function)
 		{
-			return Maho::FScriptCallResult::Failure("global function '" + Name + "' is not defined");
+			const std::string ActualType = (Entry.get_type() == sol::type::nil
+					|| Entry.get_type() == sol::type::none)
+				? std::string("nil")
+				: std::string(sol::type_name(Impl->Lua, Entry.get_type()));
+			return Maho::FScriptCallResult::Failure(
+				"attempt to call a " + ActualType + " value (global '" + Name + "'; it is not a function)");
 		}
 
 		sol::protected_function Function = Entry.as<sol::protected_function>();
@@ -571,6 +622,23 @@ private:
 	}
 
 	// ── helpers ─────────────────────────────────────────────────────────────────────────────
+	/// @brief A fresh entry-script environment whose `__index` chain is the ONE shared global table.
+	///
+	/// Built explicitly (new table + a metatable holding `__index` at the globals) rather than by copying
+	/// the globals: a script must READ `World` / `Log` / `require` through the live table -- a snapshot
+	/// would freeze a module that is (re)bound later, which is exactly what `UnbindAll` must not do -- and
+	/// must WRITE its own definitions into its own table so the next entry script starts clean.
+	/// No `__newindex` is installed: a write inside a script creates the key in its own environment,
+	/// which is what "this script's callbacks" means.
+	[[nodiscard]] sol::environment MakeEntryEnvironment()
+	{
+		sol::environment Environment(Impl->Lua, sol::create);
+		sol::table       Meta = Impl->Lua.create_table(0, 1);
+		Meta[sol::meta_function::index] = Impl->Lua.globals();
+		Environment.set(sol::metatable_key, Meta);
+		return Environment;
+	}
+
 	[[nodiscard]] fs::path ResolvePath(std::string_view VirtualOrPhysicalPath) const
 	{
 		const fs::path Given = PathFromUtf8(VirtualOrPhysicalPath);

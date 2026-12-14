@@ -4,16 +4,19 @@
 ///
 /// What it adds over the engine mechanism:
 ///   - it OWNS a default container (`"DefaultGameWorld"`) and tracks the ACTIVE one, so
-///     `SetActiveRegistry` swaps the whole downstream (editor state <-> PIE <-> preview) in one call;
+///     `SetActiveRegistry` swaps the whole downstream (level <-> preview <-> test) in one call;
 ///   - it defines the project's `EGameWorldSystemPhase` order (Simulation -> PostSimulation) and
 ///     dispatches every registered `IGameWorldSystem` in it, flat, into the host's `FTaskSystem`;
 ///   - it turns an imported `FPrefabAsset` into entities with composed world transforms, resolving
 ///     GPU mesh / material / texture handles when `Asset` + `RenderKit` happen to be installed;
-///   - it owns the STANDARD COMPONENT VOCABULARY (`Components/StandardComponents.h`): the eight standard
+///   - it owns the STANDARD COMPONENT VOCABULARY (`Components/StandardComponents.h`): the six standard
 ///     layouts are registered together (`RegisterAllStandardComponents`), so the default container, the
-///     prefab / `.mscene` / world-package spawn paths and the play-mode clone all speak the same
-///     vocabulary, and `EnterPlayMode` clones the four Wave-B2a / C1 components with their attachment
-///     parent handles re-addressed onto the play container.
+///     prefab / `.mscene` / world-package spawn paths and the streaming bridge all speak the same
+///     vocabulary;
+///   - it owns the stable identity table (`CEntityGuidRegistry`) that makes `FEntityGuid` resolution
+///     survive a cell unload / reload, and the READ-ONLY large-world layer (`WorldDocumentLoader` +
+///     `WorldStreamingBridge`): this plugin never writes a world document, never arbitrates an edit and
+///     never keeps a revision number.
 ///
 /// Dependency red lines:
 ///   - `Dependencies = { "ECS", "Asset", "StandardAssets", "Log" }` (runtime install order only).
@@ -34,7 +37,6 @@
 
 #include "EntityGuidRegistry.h"
 #include "WorldDocumentLoader.h"
-#include "WorldDocumentWriter.h"
 #include "WorldStreamingBridge.h"
 
 #include <algorithm>
@@ -49,7 +51,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -259,90 +260,25 @@ struct FMeshRenderScalarOffsets
 	return Reflect.RegisterType(std::move(Desc));
 }
 
-/// @brief Publishes the four Wave-B2a / C1 component descriptors (`FSkeletalMeshComponent` /
-///        `FAttachmentComponent` / `FWorldTransformComponent` / `FCharacterControllerComponent`).
+/// @brief Is `Entity` live in ANY ECS container this process holds?
 ///
-/// Same fluent builder as the four original components. Every field the descriptors leave out is left
-/// out because `IReflect.h` has no field type that could carry it WITHOUT lying about its layout -- not
-/// because it was inconvenient:
-///   - `FAttachmentComponent::SocketName` is a `char[32]`; the builder's only array path REQUIRES a
-///     resizable `std::vector`. Publishing 32 bytes as `String` would make a codec reinterpret them as a
-///     `std::string` (a type-confused read, not a truncation), so the socket name stays ECS-only.
-///   - `FWorldTransformComponent::World` is an `FMat4` (there is no matrix field type), and it is a value
-///     the resolver produces every frame -- metadata for it would have nothing to persist anyway.
-///   - `FCharacterControllerComponent::State` / `Config` are `IPhysics`' value structs (`Physics.dll`'s
-///     contract, deliberately not reflected types): a `Struct` field would name a `SubTypeId` that is not
-///     in the table, which no codec could decode.
-/// `FAttachmentComponent::RelativeRotation` IS published: an `FQuat` is 4 contiguous floats (`X, Y, Z, W`
-/// at +0/+4/+8/+12), which is exactly the `Vec4` byte layout, so the codec round-trips the quaternion.
-/// @return How many of the four the registry accepted.
-[[nodiscard]] std::size_t RegisterSkeletalAndCharacterComponentDescriptors(
-	Maho::IReflectRegistry& Reflect)
+/// The identity table is WORLD-WIDE while a handle is allocated by ONE container, so the question "is the
+/// current owner of this identity still alive" can only be answered by the factory that owns every
+/// container (`IECSService::IsEntityAlive`). Asking the ACTIVE container instead is the defect this
+/// helper exists to remove: a live owner in another container would be reported dead, and a live
+/// identity would be silently re-bound to a second part.
+///
+/// A missing `IECSService` (the plugin is not installed) answers `false`: with no container there is no
+/// live row, and "no container" must never be mistaken for "alive".
+[[nodiscard]] bool IsEntityAliveAnywhere(Maho::FEntity Entity) noexcept
 {
-	const bool bSkeletal = Maho::TReflectTypeBuilder<Maho::FSkeletalMeshComponent>(
-							   "FSkeletalMeshComponent", 1)
-							   .FieldGuid("SkeletonGuid",
-								   &Maho::FSkeletalMeshComponent::SkeletonGuid)
-							   .FieldGuid("MeshGuid", &Maho::FSkeletalMeshComponent::MeshGuid)
-							   .FieldGuid("SequenceGuid", &Maho::FSkeletalMeshComponent::SequenceGuid)
-							   .Field("PlayRate", &Maho::FSkeletalMeshComponent::PlayRate)
-							   .Field("bLooping", &Maho::FSkeletalMeshComponent::bLooping)
-							   .Field("bPaused", &Maho::FSkeletalMeshComponent::bPaused)
-							   .Field("bVisible", &Maho::FSkeletalMeshComponent::bVisible)
-							   // runtime -> ECS write-backs: a saved scene must never resurrect them.
-							   .Field("BoneMatrixRevision",
-								   &Maho::FSkeletalMeshComponent::BoneMatrixRevision,
-								   { .bTransient = true })
-							   .Field("TimeSeconds", &Maho::FSkeletalMeshComponent::TimeSeconds,
-								   { .bTransient = true })
-							   .Register(Reflect);
-
-	const bool bAttachment = Maho::TReflectTypeBuilder<Maho::FAttachmentComponent>(
-								 "FAttachmentComponent", 1)
-								 .Field("ParentIndex", &Maho::FAttachmentComponent::ParentIndex)
-								 .Field("ParentGeneration",
-									 &Maho::FAttachmentComponent::ParentGeneration)
-								 .FieldVec3("RelativePosition",
-									 &Maho::FAttachmentComponent::RelativePosition)
-								 .FieldVec4("RelativeRotation",
-									 &Maho::FAttachmentComponent::RelativeRotation)
-								 .FieldVec3("RelativeScale", &Maho::FAttachmentComponent::RelativeScale)
-								 .Register(Reflect);
-
-	const bool bWorldTransform = Maho::TReflectTypeBuilder<Maho::FWorldTransformComponent>(
-									 "FWorldTransformComponent", 1)
-									 // the resolver's own monotone clock, never authoring data.
-									 .Field("FrameNumber",
-										 &Maho::FWorldTransformComponent::FrameNumber,
-										 { .bTransient = true })
-									 .Register(Reflect);
-
-	const bool bCharacter = Maho::TReflectTypeBuilder<Maho::FCharacterControllerComponent>(
-								"FCharacterControllerComponent", 1)
-								.FieldVec3("DesiredVelocity",
-									&Maho::FCharacterControllerComponent::DesiredVelocity)
-								// the ONE authority for the jump impulse (copied into `Config.JumpSpeed`
-								// by the bridge, so the two can never disagree).
-								.Field("JumpSpeed", &Maho::FCharacterControllerComponent::JumpSpeed)
-								// a one-shot input EDGE: a save must not replay it.
-								.Field("bJumpRequested",
-									&Maho::FCharacterControllerComponent::bJumpRequested)
-								.FieldVec3("MeshFootOffset",
-									&Maho::FCharacterControllerComponent::MeshFootOffset)
-								// runtime write-back (diagnostics / animation state).
-								.Field("bOnGround", &Maho::FCharacterControllerComponent::bOnGround,
-									{ .bTransient = true })
-								.Register(Reflect);
-
-	return (bSkeletal ? 1u : 0u) + (bAttachment ? 1u : 0u) + (bWorldTransform ? 1u : 0u)
-		+ (bCharacter ? 1u : 0u);
+	const Maho::IECSService* ECS = Maho::GetECSService();
+	return (ECS != nullptr) && ECS->IsEntityAlive(Entity);
 }
-
 
 /// @brief The anonymous `GameWorld` module: `IModule` + the project `IGameWorld` service.
 class FGameWorldModule final : public Maho::IModule, public Maho::IGameWorld
-{
-public:
+{public:
 	// ── IModule ────────────────────────────────────────────────────────────────────────────
 
 	bool Startup(Maho::FModuleContext& Context) override
@@ -387,12 +323,16 @@ public:
 		// format: `SaveSceneToString` serializes `FSceneDocument` through `IArchiveService`, which reads
 		// exactly these descriptors.
 		//
-		// Ten records: the four STANDARD components, the four Wave-B2a / C1 skeletal-character components,
-		// plus the two records that make up the document itself. `FMeshRenderComponent` is published by
+		// Six records: the four components a `.mscene` record can carry, plus the two records that make up
+		// the document itself. `FMeshRenderComponent` is published by
 		// `RegisterMeshRenderComponentDescriptor`, which also adds the Stage-4 multi-MaterialSlot fields
 		// (`MaterialSlotGuids` / `MaterialSlotCount`). `AlbedoTexture` is marked `bTransient` on purpose: it
 		// is a device handle, so the codecs skip it in BOTH directions and the persistent identities
 		// (`MeshAssetGuid` / `AlbedoAssetGuid` / `MaterialSlotGuids`) are what travel.
+		//
+		// `FNameComponent` / `FLightComponent` have NO descriptor on purpose: a `.mscene` record's
+		// vocabulary is the four payloads above (`ESceneComponentMask`), and extending the on-disk schema
+		// for a component no document carries yet would be a format change with no producer.
 		if (Maho::IReflectRegistry* Reflect = Maho::GetReflectRegistry())
 		{
 			const bool bTransform = Maho::TReflectTypeBuilder<Maho::FTransformComponent>(
@@ -435,14 +375,10 @@ public:
 									   .FieldArray("Entities", &Maho::FSceneDocument::Entities)
 									   .Register(*Reflect);
 
-			const std::size_t PublishedExtra =
-				RegisterSkeletalAndCharacterComponentDescriptors(*Reflect);
-
 			const std::size_t Published = (bTransform ? 1u : 0u) + (bVelocity ? 1u : 0u)
-				+ (bMesh ? 1u : 0u) + (bCamera ? 1u : 0u) + (bRecord ? 1u : 0u) + (bDocument ? 1u : 0u)
-				+ PublishedExtra;
+				+ (bMesh ? 1u : 0u) + (bCamera ? 1u : 0u) + (bRecord ? 1u : 0u) + (bDocument ? 1u : 0u);
 			MAHO_LOG_INFO("GameWorld",
-				"reflection metadata published: {} of 10 component / scene types", Published);
+				"reflection metadata published: {} of 6 component / scene types", Published);
 			(void)Published; // a Shipping build strips the log body, so the value must stay "used"
 		}
 		return true;
@@ -455,13 +391,6 @@ public:
 		// Reverse registration order, exactly like `Reflect`'s own contract states.
 		if (Maho::IReflectRegistry* Reflect = Maho::GetReflectRegistry())
 		{
-			// Wave B2a / C1 first: their registration happens LAST, so they are withdrawn FIRST below
-			// (the table's contract is strict reverse order, module-lifecycle-wise).
-			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FCharacterControllerComponent>());
-			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FWorldTransformComponent>());
-			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FAttachmentComponent>());
-			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FSkeletalMeshComponent>());
-
 			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FSceneDocument>());
 			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FSceneEntityRecord>());
 			(void)Reflect->UnregisterType(Maho::TypeToken<Maho::FCameraComponent>());
@@ -474,24 +403,12 @@ public:
 
 		Systems.clear();
 
-		// Wave A: the streaming bridge destroys its entities through the ACTIVE registry, so it must go
-		// away BEFORE either container is destroyed -- otherwise it would call into a dead registry.
+		// The streaming bridge destroys its entities through the ACTIVE registry, so it must go away
+		// BEFORE that container is destroyed -- otherwise it would call into a dead registry.
 		TeardownStreamingWorld();
 
-		// A play-mode clone is this module's own temporary container: it must never outlive the module.
-		if (PlayRegistry != nullptr)
-		{
-			if (Maho::IECSService* ECS = Maho::GetECSService())
-			{
-				(void)ECS->DestroyRegistry(PlayRegistry);
-			}
-			PlayRegistry = nullptr;
-			EditRegistry = nullptr;
-			bInPlayMode  = false;
-		}
-
-		// Only the container THIS module created is destroyed: an externally created registry (editor /
-		// PIE / preview) belongs to its own owner and must survive a GameWorld uninstall.
+		// Only the container THIS module created is destroyed: an externally created registry (a level /
+		// preview / test world) belongs to its own owner and must survive a GameWorld uninstall.
 		if (DefaultRegistry != nullptr)
 		{
 			if (Maho::IECSService* ECS = Maho::GetECSService())
@@ -989,160 +906,7 @@ public:
 		return LoadSceneFromString(Json, bClearFirst);
 	}
 
-	// ── Play mode: an isolated `"PlayWorld"` clone of the edit state ────────────────────────
-
-	bool EnterPlayMode() override
-	{
-		if (bInPlayMode)
-		{
-			return true; // idempotent: a second Play press is not an error
-		}
-
-		// Wave A: the streaming bridge holds a registry reference. Re-pointing the active container
-		// without tearing it down would leave it writing into `PlayWorld`'s predecessor forever.
-		TeardownStreamingWorld();
-
-		Maho::IECSService* ECS = Maho::GetECSService();
-		if (ECS == nullptr || ActiveRegistry == nullptr)
-		{
-			return false;
-		}
-
-		Maho::IECSRegistry* Play = ECS->CreateRegistry("PlayWorld");
-		if (Play == nullptr)
-		{
-			MAHO_LOG_ERROR("GameWorld", "EnterPlayMode: the ECS factory refused 'PlayWorld'");
-			return false;
-		}
-
-		// A play clone must carry the SAME vocabulary as the edit state: every standard layout has to be
-		// registered BEFORE the sweep, because the clone adds the skeletal / attachment / world-transform /
-		// character components through `AddComponent` -- an unregistered layout would silently drop them.
-		RegisterAllStandardComponents(*Play);
-
-		// The container play mode was entered FROM. It is captured here, not re-derived on exit, so an
-		// application that had switched to a preview world still comes back to exactly that one.
-		Maho::IECSRegistry* const Source = ActiveRegistry;
-
-		std::vector<Maho::FEntityChunkView> Chunks;
-		Source->Query().CollectChunks(Chunks);
-
-		// `FAttachmentComponent` stores its parent as a (slot, generation) pair OWNED BY ONE REGISTRY, so
-		// every parent reference has to be re-addressed from the edit world onto the play clone. The map is
-		// built while the clone is created and consumed in a SECOND pass, because chunk-sweep order says
-		// nothing about parent-before-child (a parent may be cloned after its children).
-		std::unordered_map<std::uint64_t, Maho::FEntity>    PlayBySource;
-		std::vector<std::pair<Maho::FEntity, Maho::FEntity>> ClonePairs;
-		PlayBySource.reserve(Source->GetEntityCount());
-		ClonePairs.reserve(Source->GetEntityCount());
-
-		std::size_t Cloned = 0;
-		for (const Maho::FEntityChunkView& Chunk : Chunks)
-		{
-			for (std::uint32_t Row = 0; Row < Chunk.EntityCount; ++Row)
-			{
-				const Maho::FEntity Entity = Chunk.Entities[Row];
-
-				Maho::FSceneEntityRecord Record;
-				std::uint32_t             Mask = 0;
-				if (const auto* Transform = static_cast<const Maho::FTransformComponent*>(
-						Source->GetComponentConstRaw(Entity, Maho::TypeToken<Maho::FTransformComponent>())))
-				{
-					Record.Transform = *Transform;
-					Mask |= static_cast<std::uint32_t>(Maho::ESceneComponentMask::Transform);
-				}
-				if (const auto* Velocity = static_cast<const Maho::FVelocityComponent*>(
-						Source->GetComponentConstRaw(Entity, Maho::TypeToken<Maho::FVelocityComponent>())))
-				{
-					Record.Velocity = *Velocity;
-					Mask |= static_cast<std::uint32_t>(Maho::ESceneComponentMask::Velocity);
-				}
-				if (const auto* Mesh = static_cast<const Maho::FMeshRenderComponent*>(
-						Source->GetComponentConstRaw(Entity, Maho::TypeToken<Maho::FMeshRenderComponent>())))
-				{
-					Record.Mesh = *Mesh;
-					Mask |= static_cast<std::uint32_t>(Maho::ESceneComponentMask::Mesh);
-				}
-				if (const auto* Camera = static_cast<const Maho::FCameraComponent*>(
-						Source->GetComponentConstRaw(Entity, Maho::TypeToken<Maho::FCameraComponent>())))
-				{
-					Record.Camera = *Camera;
-					Mask |= static_cast<std::uint32_t>(Maho::ESceneComponentMask::Camera);
-				}
-				Record.ComponentMask = Mask;
-
-				const Maho::FEntity PlayEntity = CreateEntityFromRecord(*Play, Record);
-				if (!PlayEntity.IsValid())
-				{
-					continue; // the source entity has no clone, so it must not appear in the parent map
-				}
-
-				// The four Wave-B2a / C1 components are NOT part of `FSceneEntityRecord` (their shape is a
-				// frozen `.mscene` contract): they are copied straight from the live source row, and only
-				// when the source really owns them -- a clone never grows a default-valued component.
-				ClonePlayComponents(*Source, Entity, *Play, PlayEntity);
-				ClonePairs.emplace_back(Entity, PlayEntity);
-				PlayBySource.emplace(PackEntityKey(Entity), PlayEntity);
-				++Cloned;
-			}
-		}
-
-		// Second pass, still BEFORE the container becomes active: no system, no bridge tick and no caller
-		// can observe a play entity whose attachment still names an edit-world handle.
-		const std::size_t Orphaned = RemapClonedAttachmentParents(*Play, ClonePairs, PlayBySource);
-
-		EditRegistry = Source;
-		PlayRegistry = Play;
-		ActiveRegistry = Play;
-		bInPlayMode    = true;
-
-		if (Orphaned > 0u)
-		{
-			MAHO_LOG_WARN("GameWorld",
-				"play mode: {} cloned attachment(s) named a parent that was not cloned; they became world "
-				"roots instead of pointing at an edit-world handle",
-				Orphaned);
-		}
-
-		MAHO_LOG_INFO("GameWorld", "play mode entered: {} entities cloned into '{}' ({} containers live)",
-			Cloned, Play->GetName(), ECS->GetRegistryCount());
-		return true;
-	}
-
-	bool ExitPlayMode() override
-	{
-		if (!bInPlayMode)
-		{
-			return false;
-		}
-
-		// `PlayRegistry` is about to be destroyed: the streaming bridge must let go of it first.
-		TeardownStreamingWorld();
-
-		Maho::IECSService* ECS = Maho::GetECSService();
-		if (PlayRegistry != nullptr)
-		{
-			if (ECS == nullptr || !ECS->DestroyRegistry(PlayRegistry))
-			{
-				MAHO_LOG_ERROR("GameWorld", "ExitPlayMode: 'PlayWorld' could not be destroyed");
-				return false;
-			}
-		}
-
-		PlayRegistry   = nullptr;
-		ActiveRegistry = EditRegistry;
-		EditRegistry   = nullptr;
-		bInPlayMode    = false;
-
-		MAHO_LOG_INFO("GameWorld", "play mode exited: back on '{}' ({} containers live)",
-			ActiveRegistry != nullptr ? ActiveRegistry->GetName() : "none",
-			ECS != nullptr ? ECS->GetRegistryCount() : 0u);
-		return true;
-	}
-
-	[[nodiscard]] bool IsInPlayMode() const noexcept override { return bInPlayMode; }
-
-	// ── Wave A: `.mworld` / OFPA / LWC large-world streaming ───────────────────────────────
+	// ── The large-world layer: read-only document loading + streaming ─────────────────────────
 
 	bool LoadWorldPackageFromDirectory(std::string_view ProjectDir,
 		Maho::FLoadedWorldPackage& OutPackage, std::string* OutError) override
@@ -1260,24 +1024,43 @@ public:
 	[[nodiscard]] bool FindEntityByGuid(const Maho::FEntityGuid& Guid,
 		Maho::FEntity& OutEntity) const noexcept override
 	{
-		return GuidRegistry.FindEntity(Guid, OutEntity);
+		Maho::FEntity Candidate{};
+		if (!GuidRegistry.FindEntity(Guid, Candidate))
+		{
+			return false;
+		}
+		// A binding whose runtime part is GONE answers nothing: "the identity exists but has no live row"
+		// is `false` (the GUID was never instantiated in the current streaming/loading state), never a
+		// handle that a container has already released.
+		if (!IsEntityAliveAnywhere(Candidate))
+		{
+			return false;
+		}
+		OutEntity = Candidate;
+		return true;
 	}
 
 	[[nodiscard]] bool FindGuidByEntity(Maho::FEntity Entity,
 		Maho::FEntityGuid& OutGuid) const noexcept override
 	{
+		// The same rule in the other direction, and it is what makes "a recycled slot inherits somebody
+		// else's object" unrepresentable: a destroyed handle has no identity even if a stale row still
+		// names it, because the handle itself is no longer live anywhere.
+		if (!IsEntityAliveAnywhere(Entity))
+		{
+			return false;
+		}
 		return GuidRegistry.FindGuid(Entity, OutGuid);
 	}
 
-	// ── T08: the persistent identity + edit revision of a logical instance ──────────────────────
+	// ── The stable cross-container identity ────────────────────────────────────────────────────
 	//
-	// The whole revision story of this world is these three functions plus the one table they share with
-	// the identity map (`CEntityGuidRegistry`): there is no second place a revision is stored, so a
-	// consumer can never observe "the transport thinks 3, the world thinks 1". Every caller that wants to
-	// EDIT an object asks `GetEntityEditRevision`, decides with `AdmitEntityEdit` (the pure rule in
-	// `GameWorld/EntityEditContract.h`) and then commits here.
+	// One table (`CEntityGuidRegistry`) is the ONLY place an identity is stored, so no consumer can ever
+	// observe "the transport says one guid, the world says another". There is deliberately no revision
+	// number and no write-conflict arbitration here: the identity is engine mechanism, the edit protocol
+	// is not.
 
-	[[nodiscard]] bool RegisterEntityIdentity(Maho::FEntity Entity,
+	[[nodiscard]] bool RegisterEntityGuid(Maho::FEntity Entity,
 		const Maho::FEntityGuid& Guid) override
 	{
 		// A dead handle has nothing to identify: registering it would bind a GUID to a row that the next
@@ -1289,44 +1072,30 @@ public:
 
 		// ── Re-binding an identity whose runtime part is GONE ────────────────────────────────────────
 		//
-		// The identity belongs to the logical instance, the handle belongs to one runtime part of it, and
-		// a part can be destroyed without the object ceasing to exist (`ReleaseWorld` + a re-import, a
+		// The identity belongs to the logical object, the handle belongs to one runtime part of it, and
+		// a part can be destroyed without the object ceasing to exist (a released world + a re-import, a
 		// streamed cell unloading and re-loading). Without this step the second registration would be
-		// refused as a conflict against a handle the container has already recycled -- i.e. a released
+		// refused as a conflict against a handle that no container is using any more -- i.e. a released
 		// world could never take its own identities back.
 		//
-		// A LIVE owner is still a conflict (the table below refuses it): "two live parts, one identity" is
+		// The liveness question is asked of the SERVICE, not of `ActiveRegistry`, and that distinction is
+		// the whole point: the identity table is world-wide, so the current owner may live in a DIFFERENT
+		// container (an editor edit-state registry next to a PIE one, or the two containers this
+		// contract case opens). Asking the active container would declare a live owner dead and silently
+		// steal its identity.
+		//
+		// A LIVE owner is still a conflict (the table refuses it): "two live parts, one identity" is
 		// never a legal state.
 		Maho::FEntity PreviousOwner{};
 		if (GuidRegistry.FindEntity(Guid, PreviousOwner) && PreviousOwner != Entity
-			&& !ActiveRegistry->IsAlive(PreviousOwner))
+			&& !IsEntityAliveAnywhere(PreviousOwner))
 		{
 			(void)GuidRegistry.UnregisterEntity(PreviousOwner);
 		}
-		return GuidRegistry.Register(Guid, Entity, Maho::KInitialEntityEditRevision);
+		return GuidRegistry.Register(Guid, Entity);
 	}
 
-	[[nodiscard]] bool GetEntityEditRevision(Maho::FEntity Entity,
-		std::uint64_t& OutRevision) const noexcept override
-	{
-		if (ActiveRegistry == nullptr || !ActiveRegistry->IsAlive(Entity))
-		{
-			return false;
-		}
-		return GuidRegistry.TryGetRevision(Entity, OutRevision);
-	}
-
-	[[nodiscard]] bool CommitEntityEditRevision(Maho::FEntity Entity,
-		std::uint64_t& OutNewRevision) override
-	{
-		if (ActiveRegistry == nullptr || !ActiveRegistry->IsAlive(Entity))
-		{
-			return false;
-		}
-		return GuidRegistry.CommitRevision(Entity, OutNewRevision);
-	}
-
-	// ── Wave 2C / W2C.2: HLOD proxy + LevelInstance cluster diagnostics (APPEND-ONLY) ─────────
+	// ── Wave 2C / W2C.2: HLOD proxy + LevelInstance cluster diagnostics ───────────────────────
 	//
 	// A zeroed snapshot when nothing is mounted: a caller never has to guard for "is there a world".
 	// The HLOD half comes from the partition service (it owns the decision), the cluster half from the
@@ -1338,127 +1107,6 @@ public:
 			return Maho::FWorldStreamingClusterStats{};
 		}
 		return Streaming->GetClusterStats();
-	}
-
-	// ── M-F1: OFPA partition incremental writer + package instantiation (APPEND-ONLY) ─────────
-
-	bool SaveWorldEntitiesToDirectory(std::string_view WorldDir,
-		std::span<const Maho::FWorldEntitySaveEntry> Entries, double CellSizeMetres,
-		bool bSaveAllWhenEmpty, Maho::FWorldRegionSaveResult& OutResult,
-		std::string* OutError) override
-	{
-		OutResult = Maho::FWorldRegionSaveResult{};
-
-		if (WorldDir.empty())
-		{
-			if (OutError != nullptr)
-			{
-				*OutError = "SaveWorldEntitiesToDirectory: empty world directory";
-			}
-			return false;
-		}
-
-		Maho::IECSRegistry* Registry = ActiveRegistry;
-		if (Registry == nullptr)
-		{
-			if (OutError != nullptr)
-			{
-				*OutError = "SaveWorldEntitiesToDirectory: no active container";
-			}
-			return false;
-		}
-
-		// ── 1. 源实体集合：显式列表，或"整个世界" ──────────────────────────────────────────
-		std::vector<Maho::FWorldEntitySaveEntry> Local;
-		if (!Entries.empty())
-		{
-			Local.assign(Entries.begin(), Entries.end());
-		}
-		else if (bSaveAllWhenEmpty)
-		{
-			// 全量扫描走裸 chunk：空 archetype 也算，因此"当前容器里的每一个实体"都被覆盖到。
-			std::vector<Maho::FEntityChunkView> Chunks;
-			Registry->Query().CollectChunks(Chunks);
-			for (const Maho::FEntityChunkView& Chunk : Chunks)
-			{
-				for (std::uint32_t Row = 0; Row < Chunk.EntityCount; ++Row)
-				{
-					Maho::FWorldEntitySaveEntry Entry;
-					Entry.Entity = Chunk.Entities[Row];
-					Local.push_back(std::move(Entry));
-				}
-			}
-		}
-
-		// ── 2. ECS 状态 → 写盘输入（GUID 在这里确定并登记，因此二次保存是同一个文件名）─────
-		std::vector<Maho::WorldDetail::FWorldWriteEntity> Writes;
-		Writes.reserve(Local.size());
-		std::size_t Skipped = 0;
-
-		for (const Maho::FWorldEntitySaveEntry& Entry : Local)
-		{
-			const Maho::FEntity Entity = Entry.Entity;
-			if (!Entity.IsValid() || !Registry->IsAlive(Entity))
-			{
-				++Skipped; // 已销毁的句柄不落盘：绝不为一个不存在的实体凭空造文件
-				continue;
-			}
-
-			Maho::WorldDetail::FWorldWriteEntity Write;
-			Write.Guid = EnsureEntityGuid(Entity);
-			if (!Write.Guid.IsValid())
-			{
-				++Skipped; // 极端情况：确定性生成器在 1024 个 salt 内都撞车，宁可不写也不写错
-				continue;
-			}
-			Write.DisplayName = Entry.DisplayName;
-			Write.LayerName   = Entry.LayerName;
-
-			if (const auto* Transform = Registry->GetComponent<Maho::FTransformComponent>(Entity))
-			{
-				Write.Translation          = Maho::FVec3d::FromFloat(Transform->Position);
-				Write.RotationEulerRadians = Maho::FVec3d::FromFloat(Transform->RotationEuler);
-				Write.Scale                = Maho::FVec3d::FromFloat(Transform->Scale);
-			}
-			if (const auto* Mesh = Registry->GetComponent<Maho::FMeshRenderComponent>(Entity))
-			{
-				Write.MeshAssetGuid     = Mesh->MeshAssetGuid;
-				Write.MaterialSlotGuids = Mesh->MaterialSlotGuids;
-				Write.MaterialSlotCount = Mesh->MaterialSlotCount;
-				Write.bVisible          = Mesh->bVisible;
-			}
-			Writes.push_back(std::move(Write));
-		}
-
-		// ── 3. 落盘（只写本次涉及的 .mentity / .mlayer；main.mworld 缺失时才创建）───────────
-		Maho::WorldDetail::FWorldWriteOptions Options;
-		Options.WorldDir         = std::string(WorldDir);
-		Options.CellSizeMetres   = CellSizeMetres;
-		Options.DefaultLayerName = "Default";
-
-		Maho::WorldDetail::FWorldWriteResult WriteResult;
-		std::string                          WriteError;
-		if (!Maho::WorldDetail::CWorldDocumentWriter::WriteWorld(Options, Writes, WriteResult,
-				&WriteError))
-		{
-			if (OutError != nullptr)
-			{
-				*OutError = WriteError;
-			}
-			MAHO_LOG_ERROR("GameWorld", "SaveWorldEntitiesToDirectory failed: {}", WriteError);
-			return false;
-		}
-
-		OutResult.SavedEntityCount     = WriteResult.SavedEntityCount;
-		OutResult.SavedRegionCount     = WriteResult.SavedRegionCount;
-		OutResult.SavedLayerCount      = WriteResult.SavedLayerCount;
-		OutResult.WrittenRelativePaths = std::move(WriteResult.WrittenRelativePaths);
-
-		MAHO_LOG_INFO("GameWorld",
-			"world saved into '{}': {} entities / {} regions / {} layers ({} files written, {} skipped)",
-			WorldDir, OutResult.SavedEntityCount, OutResult.SavedRegionCount,
-			OutResult.SavedLayerCount, OutResult.WrittenRelativePaths.size(), Skipped);
-		return true;
 	}
 
 	std::size_t SpawnWorldPackage(const Maho::FLoadedWorldPackage& Package,
@@ -1476,8 +1124,8 @@ public:
 		if (bClearFirst)
 		{
 			// A mounted streaming bridge owns entities of the world that is about to disappear, so it
-			// is torn down FIRST -- exactly like `EnterPlayMode` / `ExitPlayMode` do. Leaving it alive
-			// would mean pumping cells into handles the `Clear()` just invalidated.
+			// is torn down FIRST. Leaving it alive would mean pumping cells into handles the `Clear()`
+			// just invalidated.
 			TeardownStreamingWorld();
 			Registry->Clear();
 			GuidRegistry.Reset(); // 容器清空后旧句柄的反查必须一起失效
@@ -1528,13 +1176,10 @@ public:
 				continue;
 			}
 
-			// 持久身份 → ECS 句柄：`FindEntityByGuid` 立刻可查，下一次保存写回同一个文件名。
-			// T08：身份与"第 1 修订"是同一次登记（见 `EntityEditContract.h`），所以一条回读出来的
-			// `.mentity` 记录也不会以 revision 0 出现在编辑器总线上。
+			// 持久身份 → ECS 句柄：`FindEntityByGuid` 立刻可查。
 			if (Record.EntityGuid.IsValid())
 			{
-				(void)GuidRegistry.Register(Record.EntityGuid, Entity,
-					Maho::KInitialEntityEditRevision);
+				(void)GuidRegistry.Register(Record.EntityGuid, Entity);
 			}
 			++Created;
 		}
@@ -1549,189 +1194,26 @@ public:
 private:
 	/// @brief Registers EVERY standard component this world can create, idempotently.
 	///
-	/// ONE place instead of the six copies that used to be scattered over the entry points (default
-	/// container, `.mscene` loader, prefab spawn, world-package spawn, play-mode clone, streaming mount):
-	/// those paths create entities through different code, but they all need the same layouts registered
-	/// BEFORE their first entity, so a `Query()` lead-in is always safe and the archetype set is
-	/// deterministic. Adding a standard component means adding it HERE -- every entry point then sees the
-	/// same vocabulary, which is what keeps a play clone from silently dropping a component the edit
-	/// entity owns.
+	/// ONE place instead of the copies that used to be scattered over the entry points (default
+	/// container, `.mscene` loader, prefab spawn, world-package spawn, streaming mount): those paths
+	/// create entities through different code, but they all need the same layouts registered BEFORE
+	/// their first entity, so a `Query()` lead-in is always safe and the archetype set is deterministic.
+	/// Adding a standard component means adding it HERE, which is what keeps every entry point speaking
+	/// the same vocabulary.
+	/// @note `FNameComponent` / `FLightComponent` are registered even though no path in THIS plugin
+	///       creates them: they belong to the project vocabulary (an authored label, an authored lamp),
+	///       and a project system that adds one through `AddComponent` must find its layout already
+	///       present -- an unregistered layout would silently drop the component.
 	/// @note `RegisterComponent` is idempotent for the same `TypeId`, so the repeated calls from the
 	///       different entry points are no-ops rather than layout conflicts.
 	static void RegisterAllStandardComponents(Maho::IECSRegistry& Registry)
 	{
 		(void)Registry.RegisterComponent<Maho::FTransformComponent>();
 		(void)Registry.RegisterComponent<Maho::FVelocityComponent>();
+		(void)Registry.RegisterComponent<Maho::FNameComponent>();
 		(void)Registry.RegisterComponent<Maho::FMeshRenderComponent>();
 		(void)Registry.RegisterComponent<Maho::FCameraComponent>();
-		// Wave B2a / C1: the skeletal-instance / attachment / world-transform / capsule-character
-		// vocabulary. A container that holds ONE of these entities must know all four layouts, because
-		// `SkeletalWorldBridge` and `SceneMirror` sweep them with `WithAll<...>`, and a query is only
-		// valid against registered layouts.
-		(void)Registry.RegisterComponent<Maho::FSkeletalMeshComponent>();
-		(void)Registry.RegisterComponent<Maho::FAttachmentComponent>();
-		(void)Registry.RegisterComponent<Maho::FWorldTransformComponent>();
-		(void)Registry.RegisterComponent<Maho::FCharacterControllerComponent>();
-	}
-
-	/// @brief Packs an entity handle into one 64-bit map key (`Index` high, `Generation` low).
-	///
-	/// The play-mode clone needs "source entity -> play entity" lookups by HANDLE: `FEntity` has no
-	/// `std::hash`, and both halves are 32-bit, so the packed pair is exact (no aliasing between a slot's
-	/// generations) and needs no custom hasher.
-	[[nodiscard]] static constexpr std::uint64_t PackEntityKey(const Maho::FEntity Entity) noexcept
-	{
-		return (static_cast<std::uint64_t>(Entity.Index) << 32u) | Entity.Generation;
-	}
-
-	/// @brief `PackEntityKey` from the two raw halves of a handle (an `FAttachmentComponent` parent).
-	[[nodiscard]] static constexpr std::uint64_t PackEntityKey(std::uint32_t Index,
-		std::uint32_t Generation) noexcept
-	{
-		return (static_cast<std::uint64_t>(Index) << 32u) | Generation;
-	}
-
-	/// @brief Copies the four Wave-B2a / C1 components a source entity owns onto its play-mode clone.
-	///
-	/// Reads through `GetComponentConstRaw`, never through the mutable `GetComponent<T>`: the latter
-	/// stamps the SOURCE column's `LastWriteFrame`, so merely entering play mode would fake a gameplay
-	/// write into the edit state and every `WithChanged<T>` consumer would see it. A component the source
-	/// does not own is NOT created on the clone -- the clone reproduces the edit entity's vocabulary
-	/// instead of acquiring a default-valued component the author never added.
-	///
-	/// The values are copied VERBATIM, runtime write-backs included (`BoneMatrixRevision` /
-	/// `TimeSeconds` / `FWorldTransformComponent::World` with its `FrameNumber`). That is the rule the
-	/// clone already follows for `FMeshRenderComponent` (it copies `MeshId` and the GPU `AlbedoTexture`
-	/// handle): the values describe the very entity being copied, and the owning runtime overwrites them
-	/// on its next tick (`FSkeletalWorldBridgeService::WriteWorld` writes `World` and `FrameNumber`
-	/// together, so a reader never sees half of one frame's resolution).
-	///
-	/// The attachment's parent handle is still an EDIT-world handle when it lands here; the second pass
-	/// (`RemapClonedAttachmentParents`) is what makes it a play-world handle.
-	static void ClonePlayComponents(const Maho::IECSRegistry& Source, Maho::FEntity SourceEntity,
-		Maho::IECSRegistry& Play, Maho::FEntity PlayEntity)
-	{
-		if (const auto* Skeletal = static_cast<const Maho::FSkeletalMeshComponent*>(
-				Source.GetComponentConstRaw(SourceEntity,
-					Maho::TypeToken<Maho::FSkeletalMeshComponent>())))
-		{
-			(void)Play.AddComponent<Maho::FSkeletalMeshComponent>(PlayEntity, *Skeletal);
-		}
-		if (const auto* Attachment = static_cast<const Maho::FAttachmentComponent*>(
-				Source.GetComponentConstRaw(SourceEntity,
-					Maho::TypeToken<Maho::FAttachmentComponent>())))
-		{
-			(void)Play.AddComponent<Maho::FAttachmentComponent>(PlayEntity, *Attachment);
-		}
-		if (const auto* World = static_cast<const Maho::FWorldTransformComponent*>(
-				Source.GetComponentConstRaw(SourceEntity,
-					Maho::TypeToken<Maho::FWorldTransformComponent>())))
-		{
-			(void)Play.AddComponent<Maho::FWorldTransformComponent>(PlayEntity, *World);
-		}
-		if (const auto* Character = static_cast<const Maho::FCharacterControllerComponent*>(
-				Source.GetComponentConstRaw(SourceEntity,
-					Maho::TypeToken<Maho::FCharacterControllerComponent>())))
-		{
-			(void)Play.AddComponent<Maho::FCharacterControllerComponent>(PlayEntity, *Character);
-		}
-	}
-
-	/// @brief Rewrites every cloned `FAttachmentComponent` parent handle from edit world onto play world.
-	///
-	/// An edit-world handle is meaningless inside the play container: `FEntity` is a (slot, generation)
-	/// pair owned by ONE registry, so an unremapped parent either names nothing (its children silently
-	/// become origin-attached world roots) or -- the dangerous case -- names an UNRELATED play entity that
-	/// happens to reuse that slot. Every parent therefore goes through the source -> play map, and a
-	/// parent that was not cloned is turned into an explicit world root (`ParentGeneration == 0`, which
-	/// the resolver reports) rather than left pointing into another container.
-	/// @return How many clones were orphaned that way (0 for a well-formed scene; the caller logs it).
-	static std::size_t RemapClonedAttachmentParents(Maho::IECSRegistry& Play,
-		const std::vector<std::pair<Maho::FEntity, Maho::FEntity>>& ClonePairs,
-		const std::unordered_map<std::uint64_t, Maho::FEntity>& PlayBySource)
-	{
-		std::size_t Orphaned = 0;
-		for (const std::pair<Maho::FEntity, Maho::FEntity>& Clone : ClonePairs)
-		{
-			Maho::FAttachmentComponent* const Attachment =
-				Play.GetComponent<Maho::FAttachmentComponent>(Clone.second);
-			if (Attachment == nullptr)
-			{
-				continue; // this clone carries no attachment: nothing to re-address
-			}
-
-			if (Attachment->ParentGeneration == 0u)
-			{
-				// The source already declared "no parent" (generation 0 IS the world-root sentinel in this
-				// component's contract): there is nothing to re-address, and it is not a clone anomaly.
-				Attachment->ParentIndex = 0;
-				continue;
-			}
-
-			const auto Found = PlayBySource.find(
-				PackEntityKey(Attachment->ParentIndex, Attachment->ParentGeneration));
-			if (Found == PlayBySource.end() || !Found->second.IsValid())
-			{
-				Attachment->ParentIndex      = 0;
-				Attachment->ParentGeneration = 0;
-				++Orphaned;
-				continue;
-			}
-
-			Attachment->ParentIndex      = Found->second.Index;
-			Attachment->ParentGeneration = Found->second.Generation;
-		}
-		return Orphaned;
-	}
-
-	/// @brief M-F1: `Entity` 的稳定 GUID —— 已有就复用，没有就**确定性**生成并登记。
-	///
-	/// 为什么必须是确定性的而不是随机的：`.mentity` 的文件名就是 GUID 的 32 位十六进制文本。随机数
-	/// 会让"同一个实体保存两次"在磁盘上留下两个文件（一个变成永久垃圾，而且回读会出现两份实体）。
-	/// 这里用 `FromName(容器名#实体的 Index:Generation, salt)`，同一容器里的同一句柄永远得到同一个
-	/// GUID；只有（天文尺度的）撞车才会递增 salt，且只在撞到的 GUID 已经属于**另一个实体**时才让路。
-	///
-	/// 登记进 `GuidRegistry` 是本函数的另一半职责：`FindGuidByEntity` / `FindEntityByGuid` 从此都能
-	/// 反查这个实体，回读（`SpawnWorldPackage`）拿到的还是同一个身份。
-	[[nodiscard]] Maho::FEntityGuid EnsureEntityGuid(Maho::FEntity Entity)
-	{
-		Maho::FEntityGuid Guid;
-		if (GuidRegistry.FindGuid(Entity, Guid) && Guid.IsValid())
-		{
-			return Guid; // 流送 / 回读登记过的实体：文件名从此固定
-		}
-
-		const std::string_view RegistryName = (ActiveRegistry != nullptr)
-			? ActiveRegistry->GetName()
-			: std::string_view("GameWorld");
-		std::string Seed(RegistryName);
-		Seed += "#entity/";
-		Seed += std::to_string(Entity.Index);
-		Seed += ':';
-		Seed += std::to_string(Entity.Generation);
-
-		Maho::FEntityGuid Candidate{};
-		for (std::uint64_t Salt = 0; Salt < 1024; ++Salt)
-		{
-			const Maho::FEntityGuid Try = Maho::FEntityGuid::FromName(Seed, Salt);
-			if (!Try.IsValid())
-			{
-				continue;
-			}
-			Maho::FEntity Owner{};
-			if (!GuidRegistry.FindEntity(Try, Owner) || Owner == Entity)
-			{
-				Candidate = Try;
-				break;
-			}
-		}
-		if (!Candidate.IsValid())
-		{
-			return Maho::FEntityGuid{};
-		}
-
-		(void)GuidRegistry.Register(Candidate, Entity, Maho::KInitialEntityEditRevision);
-		return Candidate;
+		(void)Registry.RegisterComponent<Maho::FLightComponent>();
 	}
 
 	/// @brief 把 `.mentity` 的持久身份（网格 / 材质槽 GUID）解析成 GPU 侧的 `MeshId` / 基色。
@@ -2034,10 +1516,10 @@ private:
 		return Asset.ImportByGuidAsync<TAsset>(Guid);
 	}
 
-	/// @brief 拆除 Wave A 流送：先销毁它创建的实体，再丢掉桥本身。
+	/// @brief 拆除大世界流送：先销毁它创建的实体，再丢掉桥本身。
 	///
 	/// 顺序不能反：桥通过**活动容器**的引用销毁实体，容器一旦先死，桥就成了悬垂引用（这正是
-	/// `EnterPlayMode` / `ExitPlayMode` / `Shutdown` 都必须先调用它的原因）。
+	/// `Shutdown` 与 `SpawnWorldPackage(bClearFirst=true)` 都必须先调用它的原因）。
 	void TeardownStreamingWorld()
 	{
 		if (Streaming)
@@ -2056,19 +1538,10 @@ private:
 	/// @brief The container every accessor forwards to (default until `SetActiveRegistry` says otherwise).
 	Maho::IECSRegistry* ActiveRegistry = nullptr;
 
-	/// @brief The isolated play-mode clone (`"PlayWorld"`); `nullptr` while play mode is off.
-	Maho::IECSRegistry* PlayRegistry = nullptr;
-
-	/// @brief The container `EnterPlayMode` cloned FROM; `ExitPlayMode` restores exactly this one.
-	Maho::IECSRegistry* EditRegistry = nullptr;
-
-	/// @brief Whether `PlayWorld` is the active container.
-	bool bInPlayMode = false;
-
 	/// @brief Registered project systems, in registration order (phase decides the dispatch order).
 	std::vector<Maho::IGameWorldSystem*> Systems;
 
-	// ── Wave A state ────────────────────────────────────────────────────────────────────────────
+	// ── The mounted world's state ────────────────────────────────────────────────────────────────
 	//
 	// DECLARATION ORDER IS LOAD-BEARING: the bridge stores references to `StreamingPackage` and
 	// `GuidRegistry`, so both must be declared BEFORE it (members are destroyed in reverse order).
@@ -2076,7 +1549,12 @@ private:
 	/// @brief The mounted package (a COPY: the caller's `FLoadedWorldPackage` is never mutated).
 	Maho::FLoadedWorldPackage StreamingPackage;
 
-	/// @brief `FEntityGuid` <-> `FEntity` registry of the mounted package.
+	/// @brief The bidirectional `FEntityGuid` <-> `FEntity` table of the ACTIVE container.
+	///
+	/// One truth for the whole world: the streaming bridge, `SpawnWorldPackage` and the public
+	/// `RegisterEntityGuid` all write here. It is reset exactly when the entity set it describes is
+	/// replaced (a re-mount, a clearing spawn, shutdown), because after that every handle it holds is
+	/// dead by construction.
 	Maho::WorldDetail::CEntityGuidRegistry GuidRegistry;
 
 	/// @brief The `ICellActivationSink` implementation (`nullptr` = no world mounted).

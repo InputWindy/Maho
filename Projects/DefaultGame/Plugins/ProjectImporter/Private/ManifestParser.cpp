@@ -1,18 +1,23 @@
 /// @file
 /// @brief `world_scene_manifest.json` -> `Maho::FProjectManifest`: the ONE input format of this plugin.
 ///
-/// The manifest is the converter's own contract and this file reads it EXACTLY, field for field, with
-/// the same defaults, the same clamps and the same retroactive re-derivations the pre-plugin loader had:
-///   - the file is found RECURSIVELY (a converter run can nest it a directory or two down) and the
-///     shallowest hit wins, so two bundles on one machine can never shadow each other;
-///   - every array is optional and every absent field keeps the C++ default, which is what makes an
-///     older bundle (predating a field) load with the pre-field behaviour instead of a zeroed one;
-///   - `isBlockoutMaterial` / `isBlockout` are CONSUMED as the booleans the Bundle already carries (the
-///     exporter decides them from the DataLayer initial runtime state and the project's editor-tool
-///     material rule table); this parser never re-derives them from a NAME, because two implementations
-///     of one criterion is how the importer and the converter disagreed about the same asset;
-///   - every scalar a shader multiplies with is clamped here, once, so no downstream step has to
-///     defend against a hostile `0` (a zero UV tiling collapses a whole surface onto one texel).
+/// The manifest is the native scene package's own contract and this file reads it EXACTLY, field for field,
+/// with the same defaults and the same clamps every consumer was written against:
+///   - the file is found RECURSIVELY (a package can nest it a directory or two down) and the shallowest hit
+///     wins, so two bundles on one machine can never shadow each other;
+///   - every array is optional and every absent field keeps the C++ default, which is what makes an older
+///     bundle (predating a field) load with the pre-field behaviour instead of a zeroed one;
+///   - `isBlockoutMaterial` / `isBlockout` are CONSUMED as the booleans the package already carries (the
+///     DCC pipeline decides them from the DataLayer initial runtime state and the project's editor-tool
+///     material rule table); this parser never re-derives them from a NAME, because two implementations of
+///     one criterion is how the importer and the pipeline disagreed about the same asset;
+///   - every scalar a shader multiplies with is clamped here, once, so no downstream step has to defend
+///     against a hostile `0` (a zero UV tiling collapses a whole surface onto one texel);
+///   - **SECTION 5: nothing is filtered before it is reported.** A record with a missing / empty required
+///     key, a collection of the wrong JSON type, a duplicate id or a dangling reference produces a
+///     structured `FProjectAssetDiagnostic` carrying its RAW array index, and only then is it kept out of
+///     the parsed lists. The verdict at the end of this function is `AssetDiagnostics.HasRequiredFailure()`,
+///     never a count of what survived.
 ///
 /// No engine service is touched: this step is pure text -> values, which is why it can report a readable
 /// error for a bundle a renderer-less process cannot draw.
@@ -38,6 +43,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -329,8 +335,8 @@ constexpr float KAtmosphereAnisotropyMax  = 9.99e-1f; ///< `g`: `+/-1` is a delt
 /// @brief Maps a native `shadingModelType` name onto the renderer's shading-model ordinal.
 ///
 /// The ordinals are NOT this file's private numbering: they are `Maho::EShadingModelType` (the
-/// `Plugins/Rendering/Material` authority, `MaterialTypes.h:106-116`), which `EGPUDrivenShadingModelType`
-/// mirrors value for value and `Private/GPUDrivenMaterialBridge.h` pins with a `static_assert`.
+/// `Plugins/Rendering/Material` authority, `MaterialTypes.h:106-116`), which the render bridge pins value
+/// for value with a `static_assert`.
 ///
 /// WHY THIS IS AN EXACT NAME TABLE AND NOT A SUBSTRING LADDER. `MahoStudio` -- the only asset source this
 /// engine consumes -- writes the ENGINE's OWN enum spellings into `materials[].shadingModelType`, because
@@ -379,7 +385,7 @@ constexpr float KAtmosphereAnisotropyMax  = 9.99e-1f; ///< `g`: `+/-1` is a delt
 /// @brief Maps a native `blendModeType` name onto the authority's five ordinals.
 ///
 /// Same rule as `ParseShadingModelType`: exact, case-insensitive equality against the ENGINE's own five
-/// `EMaterialBlendModeType` / `EGPUDrivenBlendModeType` names, never a substring search. The retired
+/// `EMaterialBlendModeType` names, never a substring search. The retired
 /// ladder mapped `additive` onto `Translucent` and caught `premultipliedalpha` with an `alpha` test,
 /// which threw away the one fact the draw stage needs: an additive card ACCUMULATES onto the frame
 /// (`SrcAlpha + One`) while a translucent one occludes it (`SrcAlpha + OneMinusSrcAlpha`).
@@ -420,86 +426,6 @@ constexpr float KAtmosphereAnisotropyMax  = 9.99e-1f; ///< `g`: `+/-1` is a delt
 [[nodiscard]] bool IsModulateBlendName(std::string_view Name)
 {
 	return ToLowerAscii(Name) == "modulate";
-}
-
-/// @brief Reads one `[x,y,z]` corner of a collision proxy (`false` when it is not a usable triple).
-[[nodiscard]] bool ReadProxyCorner(const MahoProjectImportJson::FJsonValue* Node, Maho::FVec3& Out)
-{
-	if (Node == nullptr || !Node->IsArray() || Node->Items.size() < 3)
-	{
-		return false;
-	}
-	if (!Node->Items[0].IsNumber() || !Node->Items[1].IsNumber() || !Node->Items[2].IsNumber())
-	{
-		return false;
-	}
-	const Maho::FVec3 Corners = ReadVectorArray(Node);
-	if (!std::isfinite(Corners.X) || !std::isfinite(Corners.Y) || !std::isfinite(Corners.Z))
-	{
-		return false;
-	}
-	Out = Corners;
-	return true;
-}
-
-/// @brief Normalises one authored proxy box so `Min < Max` on every axis (`false` when it has no volume).
-///
-/// The DCC fits a box with a `min` / `max` pair, and a purely axis-order mistake (a writer that emits the
-/// far corner first) must not turn a real collider into a rejected one -- `FPhysicsBoxDesc` normalises its
-/// corners for the same reason. A box that is genuinely flat on an axis (a decal plane, a paper sheet) is
-/// REFUSED here: a zero-thickness collider stops nothing, and baking one only costs a BVH node.
-[[nodiscard]] bool NormalizeProxyBox(Maho::FProjectBoxProxy& Proxy)
-{
-	const auto FixAxis = [](float& Low, float& High) noexcept
-	{
-		if (Low > High)
-		{
-			const float Swap = Low;
-			Low               = High;
-			High              = Swap;
-		}
-		return (High - Low) > 1.0e-5f;
-	};
-	const bool bX = FixAxis(Proxy.Min.X, Proxy.Max.X);
-	const bool bY = FixAxis(Proxy.Min.Y, Proxy.Max.Y);
-	const bool bZ = FixAxis(Proxy.Min.Z, Proxy.Max.Z);
-	return bX && bY && bZ;
-}
-
-/// @brief Parses `meshes[].collisionProxies[]` into `Out` (an absent / empty array parses to nothing).
-void ParseCollisionProxies(const MahoProjectImportJson::FJsonValue& MeshNode,
-	std::vector<Maho::FProjectBoxProxy>& Out)
-{
-	const MahoProjectImportJson::FJsonValue* Proxies = MeshNode.Find("collisionProxies");
-	if (Proxies == nullptr || !Proxies->IsArray())
-	{
-		return;
-	}
-	Out.reserve(Proxies->Items.size());
-	for (const MahoProjectImportJson::FJsonValue& Node : Proxies->Items)
-	{
-		if (Out.size() >= Maho::ProjectImport::KMaxCollisionProxiesPerMesh)
-		{
-			break; // see `KMaxCollisionProxiesPerMesh`: a real decomposition is a handful of boxes
-		}
-		if (!Node.IsObject())
-		{
-			continue;
-		}
-		Maho::FProjectBoxProxy Proxy;
-		// `min` / `max` is the compiler's own spelling; the two aliases are the ones a hand-authored or
-		// re-exported bundle has shipped under, and a box is unambiguous under either name.
-		if (!ReadProxyCorner(Node.FindAny({ "min", "localMin", "boundsMin" }), Proxy.Min)
-			|| !ReadProxyCorner(Node.FindAny({ "max", "localMax", "boundsMax" }), Proxy.Max))
-		{
-			continue;
-		}
-		if (!NormalizeProxyBox(Proxy))
-		{
-			continue;
-		}
-		Out.push_back(Proxy);
-	}
 }
 
 /// @brief Parses `meshes[].vertexSlotBindings[]` into `Out` (an absent / empty array parses to nothing).
@@ -591,59 +517,60 @@ void ParseVertexSlotBindings(const MahoProjectImportJson::FJsonValue& MeshNode,
 	return DefaultValue;
 }
 
-/// @brief The compiled scene's collision-trace name -> this importer's ordinal.
-///
-/// The compiler writes the SAME four spellings its own collision model uses (`"SimpleAndComplex"`,
-/// `"SimpleAsComplex"`, `"ComplexAsSimple"`, `"NoCollision"`), so they are matched literally and an unknown
-/// spelling stays `Default` (= the project default), never a guessed collision mode. `"NoCollision"` means
-/// the mesh was compiled without a collision body at all.
-[[nodiscard]] Maho::EProjectCollisionType ParseCollisionType(std::string_view Text) noexcept
-{
-	if (Text == "NoCollision")
-	{
-		return Maho::EProjectCollisionType::NoCollision;
-	}
-	if (Text == "SimpleAndComplex" || Text == "Default")
-	{
-		return Maho::EProjectCollisionType::SimpleAndComplex;
-	}
-	if (Text == "SimpleAsComplex")
-	{
-		return Maho::EProjectCollisionType::SimpleAsComplex;
-	}
-	if (Text == "ComplexAsSimple")
-	{
-		return Maho::EProjectCollisionType::ComplexAsSimple;
-	}
-	return Maho::EProjectCollisionType::Default;
-}
-
-/// `meshId` -> the mesh record the instance arrays inherit their collision surface from.
-using FMeshCollisionById = std::unordered_map<std::string, const Maho::FProjectMeshDesc*>;
-
 /// @brief Parses ONE `instances[]`-shaped array into `Out` (the parser of BOTH instance lists).
 ///
-/// `instances[]` and `skeletalInstances[]` are the same record to this importer -- a world transform, a
-/// `meshId`, a material-slot list and the shadow / mirror hints -- so they are read by ONE function. That is
-/// deliberate: the two lists previously differed only in that the second one was never parsed at all, and a
-/// second copy of this block is how the skeletal half would silently lose the collision-surface join,
-/// the zero-scale guard or a future clamp the static half gained.
+/// `instances[]` and `skeletalInstances[]` are the same record shape -- a world transform, a `meshId`, a
+/// material-slot list and the shadow / mirror hints -- so they are read by ONE function. What differs is
+/// POLICY, and it is the caller's: a skeletal instance is a capability this build does not have, so it is
+/// reported as unsupported instead of being parsed into a static-looking record.
 ///
-/// @param Array               The array node (may be `nullptr`: an absent list parses to nothing).
-/// @param MeshCollisionByMeshId The `meshes[]` records parsed so far, the source of the collision surface.
-void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
-	std::vector<Maho::FProjectInstanceDesc>& Out,
-	const FMeshCollisionById& MeshCollisionByMeshId)
+/// SECTION 5 CONTRACT (this is the whole point of this function's shape): a record that is unreadable, of
+/// the wrong JSON type, missing its `meshId` or carrying an empty one is NOT silently dropped. The RAW ARRAY
+/// INDEX and the owning record's id are recorded in `Out.Diagnostics` first, and only then is the record
+/// kept out of the spawn list. Filtering before reporting is exactly the defect that let a bundle with 33
+/// cleared `meshId`s import as a "successful" empty world.
+///
+/// @param Array        The array node (may be `nullptr`: an absent list parses to nothing).
+/// @param ArrayName    The document key the array came from (`"instances"` / `"skeletalInstances"`).
+/// @param ReferenceType What a record of this array IS (for the diagnostic).
+/// @param MeshBackdropById `meshId -> meshes[].isBackdrop`, the map the instance-level flag inherits from.
+/// @param Diagnostics  The report the raw-index diagnostics are appended to.
+void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array, std::string_view ArrayName,
+	Maho::EProjectAssetReferenceType ReferenceType,
+	const std::unordered_map<std::string, bool>& MeshBackdropById,
+	std::vector<Maho::FProjectInstanceDesc>& Out, Maho::FProjectAssetDiagnostics& Diagnostics)
 {
 	if (Array == nullptr || !Array->IsArray())
 	{
 		return;
 	}
 	Out.reserve(Array->Items.size());
-	for (const MahoProjectImportJson::FJsonValue& Node : Array->Items)
+	const auto Report = [&Diagnostics, ArrayName, ReferenceType](Maho::EProjectImportValidationType Validation,
+		const std::string& OwnerId, std::uint32_t RecordIndex, std::string Reason)
 	{
+		Maho::FProjectAssetDiagnostic Diagnostic;
+		Diagnostic.ReferenceType  = ReferenceType;
+		Diagnostic.StageType      = Maho::EProjectImportStageType::ValidateStructure;
+		Diagnostic.ValidationType = Validation;
+		Diagnostic.bRequired      = true;
+		// The array/index locator is the one fact that survives any later filtering, so it is always
+		// recorded; a record that carries its own id is named by that id in addition.
+		Diagnostic.OwnerId     = OwnerId.empty()
+			? (std::string(ArrayName) + "[" + std::to_string(RecordIndex) + "]")
+			: OwnerId;
+		Diagnostic.RecordIndex = RecordIndex;
+		Diagnostic.Reason      = std::move(Reason);
+		Diagnostics.Add(std::move(Diagnostic));
+	};
+	for (std::size_t Ordinal = 0; Ordinal < Array->Items.size(); ++Ordinal)
+	{
+		const MahoProjectImportJson::FJsonValue& Node = Array->Items[Ordinal];
+		const std::uint32_t RecordIndex = static_cast<std::uint32_t>(Ordinal);
 		if (!Node.IsObject())
 		{
+			Report(Maho::EProjectImportValidationType::MalformedRecord, {}, RecordIndex,
+				"'" + std::string(ArrayName) + "' element " + std::to_string(RecordIndex)
+					+ " is not an object; an instance record must be a JSON object");
 			continue;
 		}
 		Maho::FProjectInstanceDesc Instance;
@@ -662,29 +589,36 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 		// index is exactly the failure this field exists to remove, so it is deliberately not done.
 		(void)Node.GetStringAny({ "instanceId", "entityId" }, Instance.InstanceId);
 		(void)ReadStringArray(Node.Find("materialIds"), Instance.MaterialIds);
-		// ── The collision surface: INHERIT the mesh record, then let this node override it ──────────
+
+		// ── The REQUIRED reference: `meshId` ──────────────────────────────────────────────────────
 		//
-		// `meshes[]` is parsed before the instance arrays (see `ParseWorldManifest`), so the join below is
-		// always complete. An instance that carries neither key inherits the mesh verbatim, which is the
-		// common case; a placed actor whose own collision profile says `NoCollision` wins over its mesh.
-		if (const auto Mesh = MeshCollisionByMeshId.find(Instance.MeshId);
-			Mesh != MeshCollisionByMeshId.end() && Mesh->second != nullptr)
+		// Report FIRST (with the raw index), keep or drop SECOND. A missing key and an empty string are
+		// different diagnostics on purpose: `"meshId": ""` is a writer that meant to name a mesh and lost
+		// it, while an absent key is a writer that never had the concept -- an operator fixes those two
+		// differently, and a test asserts on the exact type.
+		const MahoProjectImportJson::FJsonValue* MeshIdNode = Node.FindAny({ "meshId", "mesh" });
+		if (Instance.MeshId.empty())
 		{
-			Instance.CollisionType           = Mesh->second->CollisionType;
-			Instance.CollisionPrimitiveCount = Mesh->second->CollisionPrimitiveCount;
-			Instance.bBackdrop               = Mesh->second->bBackdrop;
+			const bool bKeyPresent = MeshIdNode != nullptr;
+			Report(bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+							   : Maho::EProjectImportValidationType::MissingField,
+				Instance.InstanceId, RecordIndex,
+				"'" + std::string(ArrayName) + "' element " + std::to_string(RecordIndex)
+					+ (Instance.Name.empty() ? std::string() : (" ('" + Instance.Name + "')"))
+					+ (bKeyPresent ? " carries an EMPTY meshId" : " carries NO meshId")
+					+ "; an instance that names no mesh cannot be imported");
+			continue;
 		}
-		std::string InstanceCollisionType;
-		if (Node.GetStringAny({ "collisionType", "collisionProfileName" }, InstanceCollisionType))
+		// ── The RESOLVED world-geometry flag (mesh default, instance override) ────────────────────
+		//
+		// `meshes[]` is parsed BEFORE the instance arrays (see `ParseWorldManifest`), so the backdrop
+		// statement an instance inherits is available here without a second pass over the document. An
+		// instance that states its own `isBackdrop` wins over the mesh record, which is what a placed actor
+		// with its own profile means.
+		if (const auto Inherited = MeshBackdropById.find(Instance.MeshId);
+			Inherited != MeshBackdropById.end())
 		{
-			// Only a RECOGNISED flag overrides the mesh: a collision PROFILE name that is not `NoCollision`
-			// (`BlockAll`, a project profile) says nothing about collision GEOMETRY, so it must not reset
-			// the mesh's authored trace flag back to the project default.
-			const Maho::EProjectCollisionType Parsed = ParseCollisionType(InstanceCollisionType);
-			if (Parsed != Maho::EProjectCollisionType::Default)
-			{
-				Instance.CollisionType = Parsed;
-			}
+			Instance.bBackdrop = Inherited->second;
 		}
 		bool bInstanceBackdrop = false;
 		if (Node.GetBool("isBackdrop", bInstanceBackdrop))
@@ -721,18 +655,33 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 		// DataLayers (an instance whose every layer starts with the `Unloaded` initial runtime state is
 		// draft geometry, `UDataLayerInstance::GetInitialRuntimeState()` --
 		// `Engine/Source/Runtime/Engine/Public/WorldPartition/DataLayer/DataLayerInstance.h:192`), and
-		// `converter/world_emitter.mjs` only transports it. This parser used to re-derive the same flag
-		// from a SECOND material-name token list, which is how one asset could be white box for the
-		// converter and art for the importer. An absent key means an older Bundle that carries no such
-		// information: nothing is hidden, and nothing is guessed.
+		// `converter/world_emitter.mjs` only transports it. This parser does not re-derive the same flag
+		// from a SECOND material-name token list: one criterion, one implementation, so the importer and
+		// the converter cannot disagree about the same asset. An absent key means an older Bundle that
+		// carries no such information: nothing is hidden, and nothing is guessed.
 		bool bBlockout = false;
 		(void)Node.GetBool("isBlockout", bBlockout);
 		Instance.bBlockout = bBlockout;
-		if (!Instance.MeshId.empty())
-		{
-			Out.push_back(std::move(Instance));
-		}
+		Out.push_back(std::move(Instance));
 	}
+}
+
+/// @brief Records one MANIFEST-level failure (the document itself, before any record was readable).
+///
+/// A file that cannot be found / read / parsed is still a structured diagnostic, not a bare string: the
+/// report is the ONLY thing a host prints, so "which stage failed" must be in it for every failure, not
+/// merely for the ones that happened to reach the per-record checks.
+void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStageType StageType,
+	Maho::EProjectImportValidationType ValidationType, std::string Reason)
+{
+	Maho::FProjectAssetDiagnostic Diagnostic;
+	Diagnostic.ReferenceType  = Maho::EProjectAssetReferenceType::Manifest;
+	Diagnostic.StageType      = StageType;
+	Diagnostic.ValidationType = ValidationType;
+	Diagnostic.bRequired      = true;
+	Diagnostic.OwnerId        = "world_scene_manifest.json";
+	Diagnostic.Reason         = std::move(Reason);
+	Out.AssetDiagnostics.Add(std::move(Diagnostic));
 }
 
 } // namespace
@@ -745,18 +694,24 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 	const std::filesystem::path ManifestPath = FindManifestFile(ProjectDir);
 	if (ManifestPath.empty())
 	{
+		const std::string Reason = "no world_scene_manifest.json found under '" + ToUtf8Text(ProjectDir) + "'";
+		ReportManifestFailure(Out, Maho::EProjectImportStageType::Locate,
+			Maho::EProjectImportValidationType::UnreadableFile, Reason);
 		if (OutError != nullptr)
 		{
-			*OutError = "no world_scene_manifest.json found under '" + ToUtf8Text(ProjectDir) + "'";
+			*OutError = Reason;
 		}
 		return false;
 	}
 	std::string Text;
 	if (!ReadTextFile(ManifestPath, Text))
 	{
+		const std::string Reason = "world_scene_manifest.json could not be read";
+		ReportManifestFailure(Out, Maho::EProjectImportStageType::Parse,
+			Maho::EProjectImportValidationType::UnreadableFile, Reason);
 		if (OutError != nullptr)
 		{
-			*OutError = "world_scene_manifest.json could not be read";
+			*OutError = Reason;
 		}
 		return false;
 	}
@@ -764,9 +719,12 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 	std::string                             ParseError;
 	if (!MahoProjectImportJson::Parse(Text, Root, &ParseError) || !Root.IsObject())
 	{
+		const std::string Reason = "world_scene_manifest.json is not a valid JSON object: " + ParseError;
+		ReportManifestFailure(Out, Maho::EProjectImportStageType::Parse,
+			Maho::EProjectImportValidationType::CorruptFile, Reason);
 		if (OutError != nullptr)
 		{
-			*OutError = "world_scene_manifest.json is not a valid JSON object: " + ParseError;
+			*OutError = Reason;
 		}
 		return false;
 	}
@@ -778,70 +736,137 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 	Out.BoundsMin = ReadVectorArray(Root.Find("worldBoundsMin"));
 	Out.BoundsMax = ReadVectorArray(Root.Find("worldBoundsMax"));
 
-	if (const MahoProjectImportJson::FJsonValue* Meshes = Root.Find("meshes");
-		Meshes != nullptr && Meshes->IsArray())
+	// ── the structural-report helpers (the only writers of `Out.AssetDiagnostics` in this file) ────
+	//
+	// Each of them records the RAW array index and keeps the required-check counters in step, so the
+	// report can never claim "0 failures" after a `continue` dropped a record.
+	const auto Report = [&Out](Maho::EProjectAssetReferenceType ReferenceType,
+		Maho::EProjectImportValidationType ValidationType, std::string AssetId, std::string OwnerId,
+		std::uint32_t RecordIndex, std::string Reason)
+	{
+		Maho::FProjectAssetDiagnostic Diagnostic;
+		Diagnostic.ReferenceType  = ReferenceType;
+		Diagnostic.StageType      = Maho::EProjectImportStageType::ValidateStructure;
+		Diagnostic.ValidationType = ValidationType;
+		Diagnostic.bRequired      = true;
+		Diagnostic.AssetId        = std::move(AssetId);
+		Diagnostic.OwnerId        = std::move(OwnerId);
+		Diagnostic.RecordIndex    = RecordIndex;
+		Diagnostic.Reason         = std::move(Reason);
+		Out.AssetDiagnostics.Add(std::move(Diagnostic));
+	};
+
+	/// @brief Returns the named collection when it is a JSON array, records a diagnostic when it is not.
+	///
+	/// A PRESENT field of the wrong JSON type is a hard structural failure, never an absent one: reading an
+	/// object where the schema declares an array as "no instances" is exactly how a broken bundle used to
+	/// import as a legal empty world.
+	const auto RequireArray = [&Root, &Report](std::string_view Key,
+		Maho::EProjectAssetReferenceType ReferenceType) -> const MahoProjectImportJson::FJsonValue*
+	{
+		if (const MahoProjectImportJson::FJsonValue* Node = Root.Find(Key); Node != nullptr)
+		{
+			if (!Node->IsArray())
+			{
+				Report(ReferenceType, Maho::EProjectImportValidationType::WrongFieldType, std::string(Key),
+					{}, 0, "'" + std::string(Key) + "' is present but is not a JSON ARRAY; the schema "
+						"declares an array, so the document is refused instead of read as an empty list");
+				return nullptr;
+			}
+			return Node;
+		}
+		return nullptr; // absent is legal: every collection in the manifest is optional
+	};
+
+	// A record locator that survives every later filter: `meshes[3]` is the form an operator can act on.
+	const auto Locate = [](std::string_view Array, std::uint32_t Index)
+	{
+		return std::string(Array) + "[" + std::to_string(Index) + "]";
+	};
+
+	if (const MahoProjectImportJson::FJsonValue* Meshes = RequireArray("meshes",
+			Maho::EProjectAssetReferenceType::Mesh))
 	{
 		Out.Meshes.reserve(Meshes->Items.size());
-		for (const MahoProjectImportJson::FJsonValue& Node : Meshes->Items)
+		std::unordered_set<std::string> SeenMeshIds;
+		for (std::size_t Ordinal = 0; Ordinal < Meshes->Items.size(); ++Ordinal)
 		{
+			const std::uint32_t                        Index = static_cast<std::uint32_t>(Ordinal);
+			const MahoProjectImportJson::FJsonValue& Node  = Meshes->Items[Ordinal];
 			if (!Node.IsObject())
 			{
+				Report(Maho::EProjectAssetReferenceType::Mesh,
+					Maho::EProjectImportValidationType::MalformedRecord, {}, Locate("meshes", Index), Index,
+					"a 'meshes' element is not an object; a mesh record must be a JSON object");
 				continue;
 			}
 			Maho::FProjectMeshDesc Mesh;
 			(void)Node.GetStringAny({ "meshId", "id" }, Mesh.MeshId);
 			(void)Node.GetStringAny({ "glbPath", "relativePath", "path" }, Mesh.GlbPath);
 			(void)Node.GetStringAny({ "meshName", "name" }, Mesh.Name);
-			// ── The AUTHORED collision surface (see `FProjectMeshDesc`) ──────────────────────────
-			//
-			// `collisionType` is the compiled scene's own collision-trace declaration (its names are the
-			// four trace-flag spellings the compiler writes), `collisionPrimitiveCount` is how many simple
-			// primitives the author drew, and `isBackdrop` states "this mesh never becomes collision". A
-			// bundle that predates them leaves every default in place, i.e. the mesh keeps colliding
-			// exactly as it did before the fields existed.
-			std::string CollisionType;
-			if (Node.GetStringAny({ "collisionType", "collisionTraceType" }, CollisionType))
-			{
-				Mesh.CollisionType = ParseCollisionType(CollisionType);
-			}
-			double CollisionPrimitiveCount = 0.0;
-			if (Node.GetNumber("collisionPrimitiveCount", CollisionPrimitiveCount)
-				&& CollisionPrimitiveCount > 0.0)
-			{
-				// Domain guard only (a simple-collision element count is an `int32`): a hostile value must not
-				// become an out-of-range `uint32_t` cast, which would be undefined behaviour.
-				const double MaxCount = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
-				const double Saturated = (CollisionPrimitiveCount > MaxCount) ? MaxCount : CollisionPrimitiveCount;
-				Mesh.CollisionPrimitiveCount = static_cast<std::uint32_t>(Saturated);
-			}
+			// `isBackdrop` states "this mesh is never world geometry" (a sky dome, a cloud shell). It is
+			// CONSUMED as the boolean the pipeline authored; `ManifestParser` never re-derives it from a name.
 			bool bBackdrop = false;
 			if (Node.GetBool("isBackdrop", bBackdrop))
 			{
 				Mesh.bBackdrop = bBackdrop;
 			}
-			// ── The compiler's TWO structural declarations (both optional, both carried verbatim) ─────
-			//
-			// `collisionProxies[]` is the authored convex-box decomposition and `vertexSlotBindings[]` is
-			// the attribute -> generic-slot mapping. Neither is derived here: one is the collision shape the
-			// author approved and the other is the physical metadata (interpolation / transform) a QEM and
-			// an object transform must apply. See `FProjectBoxProxy` / `FProjectVertexSlotBinding`.
-			ParseCollisionProxies(Node, Mesh.CollisionProxies);
+			// The DCC's own attribute -> generic-slot mapping, carried verbatim (see `FProjectVertexSlotBinding`).
 			ParseVertexSlotBindings(Node, Mesh.VertexSlotBindings);
-			if (!Mesh.MeshId.empty() && !Mesh.GlbPath.empty())
+
+			// The TWO required keys of a mesh record, reported before the record can be filtered out.
+			if (Mesh.MeshId.empty())
 			{
-				Out.Meshes.push_back(std::move(Mesh));
+				const bool bKeyPresent = Node.FindAny({ "meshId", "id" }) != nullptr;
+				Report(Maho::EProjectAssetReferenceType::Mesh,
+					bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+								: Maho::EProjectImportValidationType::MissingField,
+					{}, Locate("meshes", Index), Index,
+					"a mesh record" + std::string(bKeyPresent ? " carries an EMPTY meshId"
+															  : " carries NO meshId")
+						+ "; nothing can reference a mesh that names no id");
+				continue;
 			}
+			if (Mesh.GlbPath.empty())
+			{
+				const bool bKeyPresent = Node.FindAny({ "glbPath", "relativePath", "path" }) != nullptr;
+				Report(Maho::EProjectAssetReferenceType::Mesh,
+					bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+								: Maho::EProjectImportValidationType::MissingField,
+					Mesh.MeshId, Locate("meshes", Index), Index,
+					"mesh '" + Mesh.MeshId + "'"
+						+ (bKeyPresent ? " carries an EMPTY glbPath" : " carries NO glbPath")
+						+ "; a mesh record must name the .glb it was compiled from");
+				continue;
+			}
+			if (!SeenMeshIds.insert(Mesh.MeshId).second)
+			{
+				Report(Maho::EProjectAssetReferenceType::Mesh,
+					Maho::EProjectImportValidationType::DuplicateId, Mesh.MeshId, Locate("meshes", Index),
+					Index,
+					"mesh id '" + Mesh.MeshId
+						+ "' is declared more than once; an id may name exactly ONE mesh record");
+				continue;
+			}
+			Out.AssetDiagnostics.CountPassedRequired();
+			Out.Meshes.push_back(std::move(Mesh));
 		}
 	}
 
-	if (const MahoProjectImportJson::FJsonValue* Textures = Root.Find("textures");
-		Textures != nullptr && Textures->IsArray())
+	if (const MahoProjectImportJson::FJsonValue* Textures = RequireArray("textures",
+			Maho::EProjectAssetReferenceType::Texture))
 	{
 		Out.Textures.reserve(Textures->Items.size());
-		for (const MahoProjectImportJson::FJsonValue& Node : Textures->Items)
+		std::unordered_set<std::string> SeenTextureIds;
+		for (std::size_t Ordinal = 0; Ordinal < Textures->Items.size(); ++Ordinal)
 		{
+			const std::uint32_t                        Index = static_cast<std::uint32_t>(Ordinal);
+			const MahoProjectImportJson::FJsonValue& Node  = Textures->Items[Ordinal];
 			if (!Node.IsObject())
 			{
+				Report(Maho::EProjectAssetReferenceType::Texture,
+					Maho::EProjectImportValidationType::MalformedRecord, {}, Locate("textures", Index),
+					Index, "a 'textures' element is not an object; a texture record must be a JSON object");
 				continue;
 			}
 			Maho::FProjectTextureDesc Texture;
@@ -849,21 +874,59 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			(void)Node.GetStringAny({ "pngPath", "relativePath", "path" }, Texture.PngPath);
 			(void)Node.GetBool("srgb", Texture.bSrgb);
 			(void)Node.GetBool("isNormalMap", Texture.bNormalMap);
-			if (!Texture.TextureId.empty() && !Texture.PngPath.empty())
+			if (Texture.TextureId.empty())
 			{
-				Out.Textures.push_back(std::move(Texture));
+				const bool bKeyPresent = Node.FindAny({ "textureId", "id" }) != nullptr;
+				Report(Maho::EProjectAssetReferenceType::Texture,
+					bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+								: Maho::EProjectImportValidationType::MissingField,
+					{}, Locate("textures", Index), Index,
+					"a texture record" + std::string(bKeyPresent ? " carries an EMPTY textureId"
+																: " carries NO textureId")
+						+ "; a material could never bind it");
+				continue;
 			}
+			if (Texture.PngPath.empty())
+			{
+				const bool bKeyPresent = Node.FindAny({ "pngPath", "relativePath", "path" }) != nullptr;
+				Report(Maho::EProjectAssetReferenceType::Texture,
+					bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+								: Maho::EProjectImportValidationType::MissingField,
+					Texture.TextureId, Locate("textures", Index), Index,
+					"texture '" + Texture.TextureId
+						+ (bKeyPresent ? " carries an EMPTY pngPath" : " carries NO pngPath")
+						+ "; a texture record must name the .png it was exported to");
+				continue;
+			}
+			if (!SeenTextureIds.insert(Texture.TextureId).second)
+			{
+				Report(Maho::EProjectAssetReferenceType::Texture,
+					Maho::EProjectImportValidationType::DuplicateId, Texture.TextureId,
+					Locate("textures", Index), Index,
+					"texture id '" + Texture.TextureId
+						+ "' is declared more than once; an id may name exactly ONE texture record");
+				continue;
+			}
+			Out.AssetDiagnostics.CountPassedRequired();
+			Out.Textures.push_back(std::move(Texture));
 		}
 	}
 
-	if (const MahoProjectImportJson::FJsonValue* Materials = Root.Find("materials");
-		Materials != nullptr && Materials->IsArray())
+	if (const MahoProjectImportJson::FJsonValue* Materials = RequireArray("materials",
+			Maho::EProjectAssetReferenceType::Material))
 	{
 		Out.Materials.reserve(Materials->Items.size());
-		for (const MahoProjectImportJson::FJsonValue& Node : Materials->Items)
+		std::unordered_set<std::string> SeenMaterialIds;
+		for (std::size_t Ordinal = 0; Ordinal < Materials->Items.size(); ++Ordinal)
 		{
+			const std::uint32_t                        MaterialIndex = static_cast<std::uint32_t>(Ordinal);
+			const MahoProjectImportJson::FJsonValue& Node = Materials->Items[Ordinal];
 			if (!Node.IsObject())
 			{
+				Report(Maho::EProjectAssetReferenceType::Material,
+					Maho::EProjectImportValidationType::MalformedRecord, {},
+					Locate("materials", MaterialIndex), MaterialIndex,
+					"a 'materials' element is not an object; a material record must be a JSON object");
 				continue;
 			}
 			Maho::FProjectMaterialDesc Material;
@@ -914,7 +977,7 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			// ── The compiler's OWN surface semantics + generic slot bindings (native fields) ───────────────
 			//
 			// These replace three name-based guess tables: `semanticSurfaceType` is the surface the author
-			// chose (it decides the collision material / impact response), `rampTextureId` is the toon LUT
+			// chose (the DCC's own surface semantics), `rampTextureId` is the toon LUT
 			// the look-dev pass baked, and the three slot indices say which generic vertex stream this
 			// material reads -- `0xFF` meaning NONE, which is what stops `COLOR_0` semantic masks from being
 			// multiplied into every albedo. An absent field keeps the field's own default, i.e. a bundle that
@@ -1010,26 +1073,126 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 			{
 				Material.UvTiling.Y = 1.0f;
 			}
-			if (!Material.MaterialId.empty())
+			// The material's required `materialId`, reported before the record can be filtered out.
+			if (Material.MaterialId.empty())
 			{
-				Out.Materials.push_back(std::move(Material));
+				const bool bKeyPresent = Node.FindAny({ "materialId", "id" }) != nullptr;
+				Report(Maho::EProjectAssetReferenceType::Material,
+					bKeyPresent ? Maho::EProjectImportValidationType::EmptyField
+								: Maho::EProjectImportValidationType::MissingField,
+					{}, Locate("materials", MaterialIndex), MaterialIndex,
+					"a material record"
+						+ std::string(bKeyPresent ? " carries an EMPTY materialId"
+												  : " carries NO materialId")
+						+ "; an instance slot could never bind it");
+				continue;
 			}
+			if (!SeenMaterialIds.insert(Material.MaterialId).second)
+			{
+				Report(Maho::EProjectAssetReferenceType::Material,
+					Maho::EProjectImportValidationType::DuplicateId, Material.MaterialId,
+					Locate("materials", MaterialIndex), MaterialIndex,
+					"material id '" + Material.MaterialId
+						+ "' is declared more than once; an id may name exactly ONE material record");
+				continue;
+			}
+			Out.AssetDiagnostics.CountPassedRequired();
+			Out.Materials.push_back(std::move(Material));
 		}
 	}
 
-	// The TWO instance arrays are read by ONE parser (see `ParseInstanceArray`): the static half and the
-	// skeletal half are the same record, and the skeletal half used to be dropped on the floor entirely.
+	// ── The TWO instance arrays are read by ONE parser (see `ParseInstanceArray`) ────────────────────
 	//
-	// `meshes[]` is parsed ABOVE (before every instance array), so the collision surface an instance
+	// `meshes[]` is parsed ABOVE (before every instance array), so the backdrop statement an instance
 	// inherits is available here without a second pass over the document.
-	FMeshCollisionById MeshCollisionByMeshId;
-	MeshCollisionByMeshId.reserve(Out.Meshes.size() * 2u + 1u);
+	std::unordered_map<std::string, bool> MeshBackdropById;
+	MeshBackdropById.reserve(Out.Meshes.size() * 2u + 1u);
 	for (const Maho::FProjectMeshDesc& Mesh : Out.Meshes)
 	{
-		MeshCollisionByMeshId.emplace(Mesh.MeshId, &Mesh);
+		MeshBackdropById.emplace(Mesh.MeshId, Mesh.bBackdrop);
 	}
-	ParseInstanceArray(Root.Find("instances"), Out.Instances, MeshCollisionByMeshId);
-	ParseInstanceArray(Root.Find("skeletalInstances"), Out.SkeletalInstances, MeshCollisionByMeshId);
+	ParseInstanceArray(RequireArray("instances", Maho::EProjectAssetReferenceType::Instance), "instances",
+		Maho::EProjectAssetReferenceType::Instance, MeshBackdropById, Out.Instances,
+		Out.AssetDiagnostics);
+	ParseInstanceArray(RequireArray("skeletalInstances", Maho::EProjectAssetReferenceType::SkeletalInstance),
+		"skeletalInstances", Maho::EProjectAssetReferenceType::SkeletalInstance, MeshBackdropById,
+		Out.SkeletalInstances, Out.AssetDiagnostics);
+
+	// ── The SkeletalInstance CAPABILITY REFUSAL that replaces silent support ───────────────────────
+	//
+	// This build has no skeletal runtime: a bind-pose `.glb` is ordinary geometry, but a real skinned
+	// instance (a skeleton, a clip, a pose that changes every frame) cannot be drawn here. A manifest that
+	// DECLARES skeletal instances is therefore refused with one honest diagnostic per entry -- the
+	// alternative is what used to happen: the array was parsed, the entries spawned as static meshes, and
+	// the report claimed success while the object was wrong.
+	for (std::size_t Ordinal = 0; Ordinal < Out.SkeletalInstances.size(); ++Ordinal)
+	{
+		Report(Maho::EProjectAssetReferenceType::SkeletalInstance,
+			Maho::EProjectImportValidationType::UnsupportedCapability, Out.SkeletalInstances[Ordinal].MeshId,
+			Out.SkeletalInstances[Ordinal].InstanceId.empty()
+				? Locate("skeletalInstances", static_cast<std::uint32_t>(Ordinal))
+				: Out.SkeletalInstances[Ordinal].InstanceId,
+			static_cast<std::uint32_t>(Ordinal),
+			"skeletalInstances[" + std::to_string(Ordinal) + "] declares a skeletal object (mesh '"
+				+ Out.SkeletalInstances[Ordinal].MeshId
+				+ "') but this build has no skeletal runtime capability, so the reference cannot be "
+				  "honoured (it is refused instead of being spawned as a static mesh)");
+	}
+
+	// ── The cross-reference closure: every id an instance names must be DECLARED ──────────────────
+	//
+	// This runs on the PARSED lists (each record already passed its own required-key check), and it is the
+	// join that a downstream stage used to discover far too late -- a dangling `meshId` produced "0
+	// entities" and a successful import, which is the "the level is empty and nobody said why" report.
+	{
+		std::unordered_set<std::string> MaterialIds;
+		MaterialIds.reserve(Out.Materials.size() * 2u + 1u);
+		for (const Maho::FProjectMaterialDesc& Material : Out.Materials)
+		{
+			MaterialIds.insert(Material.MaterialId);
+		}
+		std::unordered_set<std::string> MeshIds;
+		MeshIds.reserve(Out.Meshes.size() * 2u + 1u);
+		for (const Maho::FProjectMeshDesc& Mesh : Out.Meshes)
+		{
+			MeshIds.insert(Mesh.MeshId);
+		}
+		const auto CheckInstanceReferences = [&](std::vector<Maho::FProjectInstanceDesc>& Instances,
+			std::string_view ArrayName, Maho::EProjectAssetReferenceType ReferenceType)
+		{
+			for (std::size_t Ordinal = 0; Ordinal < Instances.size(); ++Ordinal)
+			{
+				const Maho::FProjectInstanceDesc& Instance = Instances[Ordinal];
+				const std::uint32_t Index = static_cast<std::uint32_t>(Ordinal);
+				if (MeshIds.find(Instance.MeshId) == MeshIds.end())
+				{
+					Report(ReferenceType, Maho::EProjectImportValidationType::DanglingReference,
+						Instance.MeshId,
+						Instance.InstanceId.empty() ? Locate(ArrayName, Index) : Instance.InstanceId, Index,
+						std::string(ArrayName) + "[" + std::to_string(Index) + "] (instance '"
+							+ Instance.InstanceId + "') names meshId '" + Instance.MeshId
+							+ "' that 'meshes' does not declare");
+					continue;
+				}
+				for (const std::string& MaterialId : Instance.MaterialIds)
+				{
+					if (!MaterialId.empty() && MaterialIds.find(MaterialId) == MaterialIds.end())
+					{
+						Report(ReferenceType, Maho::EProjectImportValidationType::DanglingReference,
+							MaterialId,
+							Instance.InstanceId.empty() ? Locate(ArrayName, Index) : Instance.InstanceId,
+							Index,
+							std::string(ArrayName) + "[" + std::to_string(Index) + "] (instance '"
+								+ Instance.InstanceId + "') binds materialId '" + MaterialId
+								+ "' that 'materials' does not declare");
+					}
+				}
+			}
+		};
+		CheckInstanceReferences(Out.Instances, "instances", Maho::EProjectAssetReferenceType::Instance);
+		CheckInstanceReferences(Out.SkeletalInstances, "skeletalInstances",
+			Maho::EProjectAssetReferenceType::SkeletalInstance);
+	}
 
 	// ── T08: ONE identity namespace, refused at load time if it is claimed twice ─────────────────────
 	//
@@ -1048,25 +1211,23 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 				std::span<const Maho::FProjectInstanceDesc>(Out.SkeletalInstances), &DuplicateId,
 				&DuplicateSource))
 		{
-			if (OutError != nullptr)
-			{
-				*OutError = "duplicate instanceId '" + DuplicateId + "' in " + DuplicateSource
+			Report(Maho::EProjectAssetReferenceType::Instance,
+				Maho::EProjectImportValidationType::DuplicateId, DuplicateId, DuplicateSource, 0,
+				"duplicate instanceId '" + DuplicateId + "' in " + DuplicateSource
 					+ ": a persistent identity may name only ONE logical instance (the manifest was "
-					  "rejected rather than letting two objects share one GUID)";
-			}
-			return false;
+					  "rejected rather than letting two objects share one GUID)");
 		}
 	}
 
-	if (const MahoProjectImportJson::FJsonValue* Lights = Root.Find("lights");
-		Lights != nullptr && Lights->IsArray())
+	if (const MahoProjectImportJson::FJsonValue* Lights = RequireArray("lights",
+			Maho::EProjectAssetReferenceType::Light))
 	{
 		Out.Lights.reserve(Lights->Items.size());
 		for (const MahoProjectImportJson::FJsonValue& Node : Lights->Items)
 		{
 			if (!Node.IsObject())
 			{
-				continue;
+				continue; // a light carries no required reference: an unreadable one is simply absent
 			}
 			Maho::FProjectLightDesc Light;
 			(void)Node.GetStringAny({ "lightId", "id" }, Light.LightId);
@@ -1490,15 +1651,104 @@ void ParseInstanceArray(const MahoProjectImportJson::FJsonValue* Array,
 		}
 	}
 
-	Out.bValid = !Out.Instances.empty() || !Out.Meshes.empty();
-	if (!Out.bValid)
+	// ── The MATERIAL -> TEXTURE closure (the same join, one level down) ──────────────────────────────
+	//
+	// A material that names a texture id the manifest never declares produces a surface whose map handle is
+	// invalid, which the renderer silently replaces with white -- a textureless wall, not an error. The
+	// declaration is where the author's intent lives, so an undeclared id is refused here.
 	{
+		std::unordered_set<std::string> TextureIds;
+		TextureIds.reserve(Out.Textures.size() * 2u + 1u);
+		for (const Maho::FProjectTextureDesc& Texture : Out.Textures)
+		{
+			TextureIds.insert(Texture.TextureId);
+		}
+		const auto CheckTexture = [&](const Maho::FProjectMaterialDesc& Material, const std::string& TextureId,
+			const char* Key)
+		{
+			if (TextureId.empty() || TextureIds.find(TextureId) != TextureIds.end())
+			{
+				return;
+			}
+			Report(Maho::EProjectAssetReferenceType::Texture,
+				Maho::EProjectImportValidationType::DanglingReference, TextureId, Material.MaterialId, 0,
+				"material '" + Material.MaterialId + "' binds " + Key + " '" + TextureId
+					+ "' that 'textures' does not declare");
+		};
+		for (const Maho::FProjectMaterialDesc& Material : Out.Materials)
+		{
+			CheckTexture(Material, Material.AlbedoTextureId, "albedoTextureId");
+			CheckTexture(Material, Material.NormalTextureId, "normalTextureId");
+			CheckTexture(Material, Material.OrmTextureId, "ormTextureId");
+			CheckTexture(Material, Material.EmissiveTextureId, "emissiveTextureId");
+			CheckTexture(Material, Material.RampTextureId, "rampTextureId");
+			CheckTexture(Material, Material.RoughnessTextureId, "roughnessTextureId");
+			CheckTexture(Material, Material.MetallicTextureId, "metallicTextureId");
+			CheckTexture(Material, Material.AmbientOcclusionTextureId, "ambientOcclusionTextureId");
+		}
+		// A decal IS a material projected onto geometry, so a decal naming an undeclared material would
+		// project nothing while the report claimed it was imported.
+		for (const Maho::FProjectDecalDesc& Decal : Out.Decals)
+		{
+			if (Decal.MaterialId.empty())
+			{
+				continue; // a decal with no material is dropped by the environment step, not a dangling ref
+			}
+			bool bDeclared = false;
+			for (const Maho::FProjectMaterialDesc& Material : Out.Materials)
+			{
+				if (Material.MaterialId == Decal.MaterialId)
+				{
+					bDeclared = true;
+					break;
+				}
+			}
+			if (!bDeclared)
+			{
+				Report(Maho::EProjectAssetReferenceType::Material,
+					Maho::EProjectImportValidationType::DanglingReference, Decal.MaterialId, Decal.DecalId,
+					0,
+					"decal '" + Decal.DecalId + "' names materialId '" + Decal.MaterialId
+						+ "' that 'materials' does not declare");
+			}
+		}
+	}
+
+	// ── The explicit-empty-world statement, and the STRICT verdict ─────────────────────────────────
+	//
+	// `bEmptyWorld` is only ever derived from what the document SAYS, never from a count of what survived
+	// the parse: both arrays present and empty, or a named world with no content array at all. A document
+	// whose arrays were of the wrong type already produced a required `WrongFieldType` diagnostic, and the
+	// `HasRequiredFailure()` guard below is what stops it from being mistaken for an empty world.
+	const bool bDeclaresContentArrays = Root.Find("meshes") != nullptr || Root.Find("instances") != nullptr;
+	const bool bContentFree = Out.Meshes.empty() && Out.Instances.empty() && Out.SkeletalInstances.empty()
+		&& Out.Materials.empty() && Out.Textures.empty();
+	Out.bEmptyWorld = bContentFree && !Out.AssetDiagnostics.HasRequiredFailure()
+		&& (bDeclaresContentArrays || !Out.WorldName.empty());
+
+	// A document that declares neither content NOR an empty world is a manifest with nothing in it: it is
+	// reported as a structural failure rather than imported as a silently empty level.
+	if (bContentFree && !Out.bEmptyWorld && !Out.AssetDiagnostics.HasRequiredFailure())
+	{
+		Report(Maho::EProjectAssetReferenceType::Manifest,
+			Maho::EProjectImportValidationType::MissingField, {}, "world_scene_manifest.json", 0,
+			"the manifest declares no meshes, no instances, no materials and no textures, and it states "
+			"neither an explicit empty world (\"meshes\": [] + \"instances\": []) nor a world name; there "
+			"is nothing to import");
+	}
+
+	if (Out.AssetDiagnostics.HasRequiredFailure())
+	{
+		Out.bValid = false;
 		if (OutError != nullptr)
 		{
-			*OutError = "world_scene_manifest.json declares no meshes and no instances";
+			const Maho::FProjectAssetDiagnostic& First = Out.AssetDiagnostics.Items.front();
+			*OutError = First.Reason;
 		}
 		return false;
 	}
+
+	Out.bValid = true;
 	return true;
 }
 

@@ -3,18 +3,21 @@
 ///        release path.
 ///
 /// This file owns the ORDER of the pipeline, and that order is the whole design:
-///   1. parse the manifest                     (nothing else can be attempted without it);
-///   2. prove the render / world / codec stack (a failure here must be ONE readable row, not a crash);
-///   3. arm the 3A HDR chain                   (the resolve path every later frame depends on);
-///   4. mount the WorldPartition package       (so the first spawned entity is already streamable);
+///   1. parse + STRUCTURALLY validate the manifest (nothing else can be attempted without it);
+///   2. refuse an explicit empty world the host did not allow;
+///   3. prove the render / world / codec stack (a failure here must be ONE readable row, not a crash);
+///   4. **validate every referenced payload BEFORE an upload** (`ValidateReferences`);
 ///   5. textures -> meshes -> materials        (each step reads the handle map the previous one filled);
 ///   6. spawn one entity per (instance, material slot);
-///   7. bake collision                         (on the SAME CPU arrays the renderer was handed);
-///   8. build the environment LAST             (its fog base height and light ranking want the world's
+///   7. build the environment LAST             (its fog base height and light ranking want the world's
 ///                                              real ground, not the origin).
 ///
+/// Every step that can fail REQUIRED returns `false`, and the caller then runs `ReleaseWorld()` -- which
+/// hands back every texture, mesh, material and entity this import created. An import therefore either
+/// completes or leaves the engine exactly at its pre-import baseline; there is no half-loaded world.
+///
 /// The game side (player capsule, beacons, HUD, benchmark shots) is deliberately NOT here: it is the one
-/// part of a converted world that is a project decision, and it is the reason this plugin exists at all.
+/// part of a world that is a project decision, and it is the reason this plugin exists at all.
 ///
 /// Dependency red line: `dumpbin /DEPENDENTS ProjectImporter.dll` shows `MahoCore.dll` + the CRT +
 /// `KERNEL32.dll`, and nothing else. Every engine service below is resolved through
@@ -41,9 +44,35 @@ FProjectImporterModule::FImportServices FProjectImporterModule::ResolveServices(
 	Services.Mirror    = Maho::GetService<Maho::ISceneMirror>();
 	Services.Kit       = Maho::GetRenderKit();
 	Services.Codecs    = Maho::GetStandardAssetCodecs();
-	Services.Physics   = Maho::GetPhysicsService();
+	Services.Render    = Maho::GetRenderService();
 	Services.Partition = Maho::GetWorldPartitionService();
 	return Services;
+}
+
+// ── diagnostics ─────────────────────────────────────────────────────────────────────────────────
+
+void FProjectImporterModule::ReportIssue(Maho::EProjectAssetReferenceType ReferenceType,
+	Maho::EProjectImportStageType StageType, Maho::EProjectImportValidationType ValidationType,
+	bool bRequired, std::string AssetId, std::string OwnerId, std::string ResolvedPath,
+	std::uint32_t RecordIndex, std::string Reason)
+{
+	if (ActiveResult == nullptr)
+	{
+		// Nothing to report into (a release-time call): the log line is still worth writing.
+		MAHO_LOG_ERROR("ProjectImporter", "{}", Reason);
+		return;
+	}
+	Maho::FProjectAssetDiagnostic Diagnostic;
+	Diagnostic.ReferenceType  = ReferenceType;
+	Diagnostic.StageType      = StageType;
+	Diagnostic.ValidationType = ValidationType;
+	Diagnostic.bRequired      = bRequired;
+	Diagnostic.AssetId        = std::move(AssetId);
+	Diagnostic.OwnerId        = std::move(OwnerId);
+	Diagnostic.ResolvedPath   = std::move(ResolvedPath);
+	Diagnostic.RecordIndex    = RecordIndex;
+	Diagnostic.Reason         = std::move(Reason);
+	ActiveResult->Manifest.AssetDiagnostics.Add(std::move(Diagnostic));
 }
 
 // ── IModule ─────────────────────────────────────────────────────────────────────────────────────
@@ -57,8 +86,8 @@ bool FProjectImporterModule::Startup(Maho::FModuleContext& Context)
 	}
 
 	MAHO_LOG_INFO("ProjectImporter",
-		"world importer ready (manifest -> textures -> meshes -> materials -> entities -> environment -> "
-		"collision -> streaming; every service resolved at call time)");
+		"world importer ready (manifest -> strict reference validation -> textures -> meshes -> materials "
+		"-> entities -> environment -> streaming; every service resolved at call time)");
 
 	bEngineServicesAlive = true;
 	return true;
@@ -67,9 +96,9 @@ bool FProjectImporterModule::Startup(Maho::FModuleContext& Context)
 void FProjectImporterModule::Shutdown(Maho::FModuleContext& Context)
 {
 	// Release FIRST, while every service this import used is still installed: this is the ONLY point in
-	// the process's life at which the entities / colliders the import created may be handed back (see
-	// `ReleaseWorld`). The flag is cleared immediately afterwards, so the host's own `ReleaseWorld` call
-	// -- which happens after `Runtime.Shutdown()` -- stays a pure no-op.
+	// the process's life at which the entities / textures / meshes the import created may be handed back
+	// (see `ReleaseWorld`). The flag is cleared immediately afterwards, so the host's own `ReleaseWorld`
+	// call -- which happens after `Runtime.Shutdown()` -- stays a pure no-op.
 	ReleaseWorld();
 	bEngineServicesAlive = false;
 
@@ -95,23 +124,68 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	Maho::FProjectImportStats&       Stats  = Result.Stats;
 	std::vector<Maho::FProjectCheck>& Checks = Result.Checks;
 
+	/// @brief Fails the import with the FIRST required diagnostic as the human-readable reason.
+	///
+	/// Every refusal in this function goes through it, so `OutError` and the structured report can never
+	/// tell two different stories about the same failure.
+	const auto RefuseImport = [this, &OutResult, OutError](const std::string& Fallback) -> bool
+	{
+		std::string Reason = Fallback;
+		for (const Maho::FProjectAssetDiagnostic& Diagnostic : OutResult.Manifest.AssetDiagnostics.Items)
+		{
+			if (Diagnostic.bRequired)
+			{
+				Reason = Diagnostic.Reason;
+				break;
+			}
+		}
+		OutResult.Checks.push_back(Maho::FProjectCheck{ false, "world import refused: " + Reason });
+		ReleaseWorld();
+		if (OutError != nullptr)
+		{
+			*OutError = Reason;
+		}
+		return false;
+	};
+
 	std::string Error;
 	if (!ParseWorldManifest(Config.ProjectDir, Result.Manifest, &Error))
 	{
 		Checks.push_back(Maho::FProjectCheck{ false,
-			"world_scene_manifest.json parsed [FAILED: " + Error + "]" });
+			"world_scene_manifest.json parsed + structurally validated [FAILED: " + Error + "]" });
+		ActiveResult = nullptr;
 		if (OutError != nullptr)
 		{
 			*OutError = Error;
 		}
-		ActiveResult = nullptr;
 		return false;
 	}
 	Checks.push_back(Maho::FProjectCheck{ true,
-		"world_scene_manifest.json parsed (world '"
+		"world_scene_manifest.json parsed + structurally validated (world '"
 			+ Result.Manifest.WorldName + "', " + std::to_string(Result.Manifest.Meshes.size())
 			+ " meshes, " + std::to_string(Result.Manifest.Instances.size()) + " instances, "
-			+ std::to_string(Result.Manifest.Textures.size()) + " textures)" });
+			+ std::to_string(Result.Manifest.Textures.size()) + " textures, "
+			+ std::to_string(Result.Manifest.AssetDiagnostics.RequiredAssetChecks)
+			+ " required reference(s) checked)" });
+
+	Stats.RequiredAssetChecks   = Result.Manifest.AssetDiagnostics.RequiredAssetChecks;
+	Stats.RequiredAssetFailures = Result.Manifest.AssetDiagnostics.RequiredAssetFailures;
+
+	// ── the explicit EMPTY WORLD, and the host's permission for one ────────────────────────────────
+	//
+	// An empty world is a legal package, and it is also the shape a BROKEN manifest used to take, so the
+	// two are separated by the bundle's own statement (see `FProjectManifest::bEmptyWorld`) and by the
+	// host saying it accepts one. A host that expected a level must never silently receive an empty one.
+	if (Result.Manifest.bEmptyWorld && !Config.bAllowEmptyWorld)
+	{
+		ReportIssue(Maho::EProjectAssetReferenceType::Manifest,
+			Maho::EProjectImportStageType::ValidateStructure,
+			Maho::EProjectImportValidationType::EmptyWorldNotAllowed, /*bRequired=*/true,
+			Result.Manifest.WorldName, "world_scene_manifest.json", Result.Manifest.ManifestPath, 0,
+			"the manifest is an explicit empty world but the host did not allow one "
+			"(FProjectImportConfig::bAllowEmptyWorld is false)");
+		return RefuseImport("the manifest declares an empty world that the host did not allow");
+	}
 
 	const FImportServices Services = ResolveServices();
 	if (Services.World == nullptr || Services.Kit == nullptr || Services.Mirror == nullptr
@@ -119,38 +193,56 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	{
 		Checks.push_back(Maho::FProjectCheck{ false,
 			"the render / world / codec stack is present [FAILED: a required service is null]" });
+		ReleaseWorld();
+		ActiveResult = nullptr;
 		if (OutError != nullptr)
 		{
 			*OutError = "a required engine service is not installed";
 		}
-		ActiveResult = nullptr;
 		return false;
 	}
 
 	// ── The 3A HDR pipeline: READ it, never OVERRIDE it ────────────────────────────────────────────
 	//
-	// This used to call `Services.Kit->SetHdrPipelineEnabled(true)` unconditionally, which is an importer
-	// reaching into a global renderer switch: it silently defeated a host's `--legacy-ldr`, a CVar
-	// (`r.RenderKit.HdrPipeline=0`) and any explicit `SetHdrPipelineEnabled(false)` a test made before the
-	// import. `RenderKit` already DEFAULTS to the highest-quality HDR stack, so there is nothing for an
-	// importer to "arm": it only reports what the host decided.
+	// The importer must not reach into a global renderer switch: doing so would silently defeat a host's
+	// `--legacy-ldr`, a CVar and any explicit `SetHdrPipelineEnabled(false)` a test made before the import.
+	// `RenderKit` already DEFAULTS to the highest-quality stack, so there is nothing for an importer to
+	// "arm": it only reports what the host decided.
 	Stats.bHdrEnabled = Services.Kit->IsHdrPipelineEnabled();
 	Checks.push_back(Maho::FProjectCheck{ true,
 		std::string("the 3A HDR pipeline state is the HOST's (IsHdrPipelineEnabled() == ")
 			+ (Stats.bHdrEnabled ? "true)" : "false)") });
 
+	// ── the STRICT pre-filter: every referenced payload, BEFORE anything is uploaded ───────────────
+	if (!ValidateReferences())
+	{
+		Stats.RequiredAssetChecks   = Result.Manifest.AssetDiagnostics.RequiredAssetChecks;
+		Stats.RequiredAssetFailures = Result.Manifest.AssetDiagnostics.RequiredAssetFailures;
+		return RefuseImport("a required asset reference could not be resolved");
+	}
+
 	LoadWaveAPackage();
-	LoadTextures();
-	LoadMeshes();
+	if (!LoadTextures())
+	{
+		Stats.RequiredAssetChecks   = Result.Manifest.AssetDiagnostics.RequiredAssetChecks;
+		Stats.RequiredAssetFailures = Result.Manifest.AssetDiagnostics.RequiredAssetFailures;
+		return RefuseImport("a required texture could not be decoded or uploaded");
+	}
+	if (!LoadMeshes())
+	{
+		Stats.RequiredAssetChecks   = Result.Manifest.AssetDiagnostics.RequiredAssetChecks;
+		Stats.RequiredAssetFailures = Result.Manifest.AssetDiagnostics.RequiredAssetFailures;
+		return RefuseImport("a required .glb could not be decoded or uploaded");
+	}
 	BuildMaterials();
-	// Gap #1 / 1.3: the engine material registration runs BETWEEN the two steps that depend on it -- it writes
+	// The engine material registration runs BETWEEN the two steps that depend on it -- it writes
 	// `FProjectSurface::MaterialInstanceId` that `BuildMaterials` just created the slot for, and
 	// `SpawnInstances` copies that into `FMeshRenderComponent::PrimaryMaterialInstanceId`.
 	LoadMaterialAssets();
-	// T08: spawning is the step that binds every runtime part to its persistent identity. A refusal there
-	// (the world already holds ANOTHER live object under that GUID) means an object's edits would land on
-	// somebody else, so the step RELEASES what it created and the import fails with the reason instead of
-	// returning a load that looks complete.
+	// Spawning is the step that binds every runtime part to its persistent identity. A refusal there (the
+	// world already holds ANOTHER live object under that GUID) means an object's edits would land on
+	// somebody else, so the step's failure refuses the import instead of returning a load that looks
+	// complete.
 	if (!SpawnInstances())
 	{
 		std::string Reason = "a persistent instance identity could not be bound";
@@ -161,49 +253,40 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 				Reason = Check.Label;
 			}
 		}
-		ReleaseWorld();
-		if (OutError != nullptr)
-		{
-			*OutError = Reason;
-		}
-		ActiveResult = nullptr;
-		return false;
-	}
-	if (Config.bBuildPhysics)
-	{
-		BakePhysics();
+		return RefuseImport(Reason);
 	}
 	// The environment is built LAST: its fog base height and its local-light ranking both want the
 	// world's real ground, not the origin.
 	BuildEnvironment();
 
-	Checks.push_back(Maho::FProjectCheck{ Stats.MeshAssetCount > 0 && Stats.TextureCount > 0
-			&& Stats.InstanceCount > 0 && Stats.LightCount > 0,
-		"world content non-empty: " + std::to_string(Stats.MeshAssetCount) + " meshes, "
-			+ std::to_string(Stats.TextureCount) + " textures, "
-			+ std::to_string(Stats.InstanceCount) + " instances, "
-			+ std::to_string(Stats.LightCount) + " lights" });
-	if (Config.bPlayMode)
+	if (!Result.Manifest.bEmptyWorld)
 	{
-		Checks.push_back(Maho::FProjectCheck{ Stats.PhysicsTriangleCount > 0,
-			"physics bake registered " + std::to_string(Stats.PhysicsMeshCount)
-				+ " triangle meshes / "
-				+ std::to_string(static_cast<unsigned long long>(Stats.PhysicsTriangleCount))
-				+ " triangles" });
+		Checks.push_back(Maho::FProjectCheck{ Stats.MeshAssetCount > 0 && Stats.InstanceCount > 0,
+			"world content non-empty: " + std::to_string(Stats.MeshAssetCount) + " meshes, "
+				+ std::to_string(Stats.TextureCount) + " textures, "
+				+ std::to_string(Stats.InstanceCount) + " instances, "
+				+ std::to_string(Stats.LightCount) + " lights" });
+	}
+	else
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"world content: explicit EMPTY world accepted by the host "
+			"(FProjectImportConfig::bAllowEmptyWorld)" });
 	}
 
 	bWorldImported = true;
 	MAHO_LOG_INFO("ProjectImporter",
-		"world imported from '{}': {} meshes / {} textures / {} materials / {} entities, {} physics "
-		"meshes, {} cells",
+		"world imported from '{}': {} meshes / {} textures / {} materials / {} entities, {} required "
+		"reference(s) checked, {} cells",
 		Result.Manifest.ProjectDir, Stats.MeshAssetCount, Stats.TextureCount, Stats.MaterialCount,
-		Stats.InstanceCount, Stats.PhysicsMeshCount, Stats.RegisteredCells);
-	// 3A-3 / F3: one line for the emissive chain, because "the lamps are black" is indistinguishable from
-	// "the manifest had no emissive maps" in a picture. Both halves are the numbers the importer itself
-	// resolved, so a level whose maps were dropped between the parser and the component says so here.
+		Stats.InstanceCount, Stats.RequiredAssetChecks, Stats.RegisteredCells);
+	// One line for the emissive chain, because "the lamps are black" is indistinguishable from "the manifest
+	// had no emissive maps" in a picture. Both halves are the numbers the importer itself resolved.
 	MAHO_LOG_INFO("ProjectImporter",
 		"emissive chain: {} of {} materials own an emissive map, {} of {} entities carry it",
 		Stats.EmissiveMaterials, Stats.MaterialCount, Stats.EmissiveEntities, Stats.InstanceCount);
+	// `ActiveResult` deliberately STAYS set: `RefreshEnvironmentLights` writes the live light count into
+	// the caller's stats after this function returned, and `ReleaseWorld` is what clears the borrow.
 	return true;
 }
 
@@ -213,26 +296,22 @@ void FProjectImporterModule::ReleaseWorld()
 	// pointer is NEVER dereferenced here (see the note in `ProjectImporterInternal.h`).
 	//
 	// OWNERSHIP, spelled out because it is the one thing a release path can get fatally wrong: the
-	// entities and colliders this import created live in containers/registries that belong to
-	// `GameWorld` and `Physics`, i.e. to OTHER modules, so they may only be touched while this module's
-	// own `Shutdown` is still on the stack (`bEngineServicesAlive`). A host object destroyed after
+	// entities, textures and meshes this import created live in containers / pools that belong to
+	// `GameWorld`, `RenderKit` and `Render`, i.e. to OTHER modules, so they may only be touched while this
+	// module's own `Shutdown` is still on the stack (`bEngineServicesAlive`). A host object destroyed after
 	// `Runtime.Shutdown()` also calls this function -- with the flag false, which is what makes that call
 	// safe instead of a use-after-free.
 	if (bEngineServicesAlive)
 	{
-		// ── Gap5: the world's GPU textures go back FIRST, while the device is unquestionably alive ───────
+		// ── the world's GPU textures go back FIRST, while the device is unquestionably alive ───────────
 		//
-		// `LoadTextures` created one texture per referenced material map through
-		// `IRenderKitService::CreateTextureFromRgba8` (582 of them on the converted factory). Those handles
-		// are neither asset mirrors nor a feature's resources, so THIS function is the only place that can
-		// hand them back -- and it must do so before the device teardown, or `IRHI::ShutdownDevice` reclaims
-		// them as leaked hardware handles. `Services.Kit` is resolved at CALL time and the
-		// `bEngineServicesAlive` gate above is what makes the post-`Runtime.Shutdown()` call (flag false) skip
-		// this block instead of calling into an already-unloaded `RenderKit.dll`.
-		//
-		// Returning them here (and not only in `RenderKit::Shutdown`) is what makes a long-lived host's
-		// `ImportWorld` / `ReleaseWorld` cycle leak-free: the kit's own registry is a BACKSTOP for a caller
-		// that forgets, not the mechanism this importer relies on.
+		// `LoadTextures` created one texture per referenced material map through the render kit's direct
+		// upload door. Those handles are neither asset mirrors nor a feature's resources, so THIS function
+		// is the only place that can hand them back -- and it must do so before the device teardown, or
+		// `IRHI::ShutdownDevice` reclaims them as leaked hardware handles. Returning them here (and not only
+		// in `RenderKit::Shutdown`) is what makes a long-lived host's `ImportWorld` / `ReleaseWorld` cycle
+		// leak-free: the kit's own registry is a BACKSTOP for a caller that forgets, not the mechanism this
+		// importer relies on.
 		if (const FImportServices Services = ResolveServices(); Services.Kit != nullptr)
 		{
 			std::size_t Released = 0;
@@ -251,6 +330,24 @@ void FProjectImporterModule::ReleaseWorld()
 					Released, Services.Kit->GetOwnedExternalTextureCount());
 			}
 		}
+		// Return uploaded GPU meshes to RenderKit (which frees both CPU mirror and GPU geometry pool).
+		if (const FImportServices Services = ResolveServices(); Services.Kit != nullptr)
+		{
+			std::size_t Released = 0;
+			for (const std::uint32_t MeshId : OwnedMeshIds)
+			{
+				if (MeshId != Maho::KInvalidMeshId && Services.Kit->DestroyStaticMesh(MeshId))
+				{
+					++Released;
+				}
+			}
+			if (Released > 0)
+			{
+				MAHO_LOG_INFO("ProjectImporter",
+					"world released: {} GPU mesh(es) returned to the geometry pool ({} still live)",
+					Released, Services.Render->GetLiveMeshGeometryCount());
+			}
+		}
 		if (const FImportServices Services = ResolveServices(); Services.World != nullptr)
 		{
 			for (const Maho::FEntity Entity : OwnedEntities)
@@ -261,27 +358,17 @@ void FProjectImporterModule::ReleaseWorld()
 				}
 			}
 		}
-		if (const FImportServices Services = ResolveServices(); Services.Physics != nullptr)
-		{
-			for (const Maho::FPhysicsMeshHandle Handle : OwnedPhysicsMeshes)
-			{
-				if (Handle.IsValid())
-				{
-					(void)Services.Physics->RemoveStaticTriangleMesh(Handle);
-				}
-			}
-		}
-		// ── Gap #1 / 1.3: the engine MATERIAL objects go back too, INSTANCES FIRST ─────────────────────
+		// ── the engine MATERIAL objects go back too, INSTANCES FIRST ─────────────────────────────────
 		//
 		// Two reasons for the order and both are hard:
-		//   1. an instance's parameter block lives inside a `MaterialParamSSBO` slot its parent's layout sized
-		//      (`GetInstanceIndex`), so unregistering the parent while a child is live leaves the service holding
-		//      an index into a layout that no longer exists;
-		//   2. `Material->Shutdown()` performs a zero-leak check of its own (the `MaterialParamSSBO` ring and the
-		//      four default textures), and a survivor would be reported as a leak this importer created.
+		//   1. an instance's parameter block lives inside a `MaterialParamSSBO` slot its parent's layout
+		//      sized (`GetInstanceIndex`), so unregistering the parent while a child is live leaves the
+		//      service holding an index into a layout that no longer exists;
+		//   2. `Material->Shutdown()` performs a zero-leak check of its own, and a survivor would be
+		//      reported as a leak this importer created.
 		//
-		// `GetMaterialService()` is a header-only probe, so this is a no-op in a process that never installed
-		// `Material.dll` -- exactly like every other optional service in this function.
+		// `GetMaterialService()` is a header-only probe, so this is a no-op in a process that never
+		// installed `Material.dll` -- exactly like every other optional service in this function.
 		if (Maho::IMaterialService* const Material = Maho::GetMaterialService(); Material != nullptr)
 		{
 			std::size_t ReleasedInstances = 0;
@@ -310,24 +397,20 @@ void FProjectImporterModule::ReleaseWorld()
 		}
 	}
 	OwnedEntities.clear();
-	OwnedPhysicsMeshes.clear();
-	// Whether or not the services were still alive, this import no longer owns a texture: keeping stale
-	// handles would make a second `ReleaseWorld` (or the next `ImportWorld`) hand back a recycled value.
+	// Whether or not the services were still alive, this import no longer owns a GPU handle: keeping stale
+	// values would make a second `ReleaseWorld` (or the next `ImportWorld`) hand back a recycled one.
 	OwnedWorldTextures.clear();
+	OwnedMeshIds.clear();
 	OwnedMaterialMasters.clear();
 	OwnedMaterialInstances.clear();
 	// The synthesised ORM handles are IN `OwnedWorldTextures` (same upload door), so this map is only the
 	// lookup `BuildMaterials` reads: it must not survive the world it describes.
 	SynthesizedOrmByMaterial.clear();
 	SrgbTextureIds.clear();
-
-	// The CPU triangle soup is the single largest block this import allocates, and nothing outside the
-	// collision bake reads a vertex: it dies here.
-	CpuMeshes.clear();
 	BaseEnvironment = Maho::FRenderSceneEnvironment{};
 	SupplementLights.clear();
-	LastLightFocus  = Maho::FVec3{};
-	bWorldImported  = false;
+	LastLightFocus = Maho::FVec3{};
+	bWorldImported = false;
 }
 
 void FProjectImporterModule::RefreshEnvironmentLights(const Maho::FVec3& Focus)
@@ -361,13 +444,14 @@ void FProjectImporterModule::RefreshCellStatistics(const Maho::FVec3& Focus)
 bool FProjectImporterModule::LoadWorldManifest(const std::filesystem::path& ProjectDir,
 	Maho::FProjectManifest& OutManifest, std::string* OutError)
 {
-	// The manifest-only door (R6B). Deliberately a one-line delegation: the parser is the SAME function
+	// The manifest-only door. Deliberately a one-line delegation: the parser is the SAME function
 	// `ImportWorld` runs, so "what this bundle says" and "what the import consumed" cannot diverge -- a
 	// second entry point that re-implemented part of the read would be a second set of defaults, clamps and
-	// re-derivations, which is exactly the drift this plugin exists to prevent.
+	// validations, which is exactly the drift this plugin exists to prevent.
 	//
 	// No engine object and no service is touched here (see `ManifestParser.cpp`'s header), which is why a
-	// tool / test with no device at all can grade the parse path.
+	// tool / test with no device at all can grade the parse path -- and it deliberately opens NO binary
+	// payload, so a bundle is not refused here for a `.glb` the caller never asked it to load.
 	return ParseWorldManifest(ProjectDir, OutManifest, OutError);
 }
 
@@ -375,6 +459,11 @@ bool FProjectImporterModule::LoadWorldManifest(const std::filesystem::path& Proj
 
 void FProjectImporterModule::Fail(const std::string& Label, const std::string& Reason)
 {
+	if (ActiveResult == nullptr)
+	{
+		MAHO_LOG_ERROR("ProjectImporter", "{}: {}", Label, Reason);
+		return;
+	}
 	ActiveResult->Checks.push_back(Maho::FProjectCheck{ false, Label + " [FAILED: " + Reason + "]" });
 }
 

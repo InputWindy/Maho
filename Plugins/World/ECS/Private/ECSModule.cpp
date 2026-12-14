@@ -337,6 +337,24 @@ public:
 		return Registries.size();
 	}
 
+	[[nodiscard]] bool IsEntityAlive(Maho::FEntity Entity) const noexcept override
+	{
+		if (!Entity.IsValid())
+		{
+			return false;
+		}
+		// The service owns every container, so it is the ONE object that can answer a question asked
+		// about a bare handle. The early `IsValid` keeps the null handle (Generation == 0) from scanning.
+		for (const std::unique_ptr<FECSRegistry>& Registry : Registries)
+		{
+			if (Registry->IsAlive(Entity))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 private:
 	/// @brief Every live container, in creation order (`unique_ptr`: handles stay address-stable).
 	std::vector<std::unique_ptr<FECSRegistry>> Registries;

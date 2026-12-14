@@ -351,6 +351,22 @@ public:
 
 	/// @brief Number of live containers.
 	[[nodiscard]] virtual std::size_t GetRegistryCount() const noexcept = 0;
+
+	/// @brief Is `Entity` live in ANY container this service owns?
+	///
+	/// WHY THIS IS ON THE SERVICE AND NOT ON `IECSRegistry`. A handle is `{Index, Generation}` and a
+	/// container allocates `Index` from ITS OWN free list, so `{0, 1}` can name a live entity in two
+	/// containers at once. A WORLD-WIDE table keyed by a handle -- the persistent-identity table
+	/// `IGameWorld` owns (`RegisterEntityGuid` / `FindGuidByEntity`) -- then cannot ask one container
+	/// "is this mine?": a handle whose owner lives in ANOTHER container would be judged dead, and a
+	/// LIVE identity would be silently re-bound to a second part. `IECSRegistry` cannot answer across
+	/// its siblings; the service that owns them all can.
+	///
+	/// @note The generation stamp `CreateEntity` assigns is PROCESS-UNIQUE, so a handle names at most
+	///       one entity for its whole lifetime and this query has one unambiguous answer.
+	/// @note `O(containers)`, allocation-free, `noexcept`: callable from a `const noexcept` lookup on a
+	///       per-entity code path.
+	[[nodiscard]] virtual bool IsEntityAlive(FEntity Entity) const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the ECS factory (`nullptr` when `ECS` is not installed).

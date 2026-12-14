@@ -1,12 +1,9 @@
 /// @file
 /// @brief A zero-dependency Binary glTF 2.0 (`.glb`) reader that produces an engine `FStaticMeshAsset`.
 ///
-/// Why read the `.glb` directly instead of going through the engine importer: the converter has already
-/// normalised coordinate system, metres and CCW winding, so the file IS the mesh. A direct read costs
-/// no COOK, no packed-asset round trip and no second on-disk representation, and -- the reason this
-/// module exists -- it keeps the CPU vertex / index arrays in hand, which are exactly what the physics
-/// bake needs (`IPhysicsService::AddStaticTriangleMesh`) right after the same streams went to
-/// `IRenderKitService::UploadStaticMesh`. One parse, two consumers, zero Assimp runtime latency.
+/// Why read the `.glb` directly: the offline DCC pipeline normalises coordinate system, metres and CCW
+/// winding, so the file IS the mesh. A direct read costs no second on-disk representation and uploads
+/// vertex/index streams directly via `IRenderKitService::UploadStaticMesh` with zero runtime Assimp.
 ///
 /// What it supports (matching what an offline UE bridge actually emits, with strict bounds checking):
 ///   - the 12-byte GLB header + the JSON chunk (`0x4E4F534A`) + the BIN chunk (`0x004E4942`);

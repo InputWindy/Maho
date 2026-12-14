@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -48,6 +49,7 @@ using Maho::ProjectImport::KMaxWorldClusters;
 using Maho::ProjectImport::KMaxWorldEntities;
 using Maho::ProjectImport::PathFromText;
 using Maho::ProjectImport::ReadBinaryFile;
+using Maho::ProjectImport::ToUtf8Text;
 
 /// @brief The byte reader's view of one mesh's declared `vertexSlotBindings[]`.
 ///
@@ -171,7 +173,408 @@ static void DownsampleRgba8IfNeeded(std::vector<std::byte>& Rgba8, std::uint32_t
 
 } // namespace
 
-void FProjectImporterModule::LoadTextures()
+// ── the strict pre-filter ─────────────────────────────────────────────────────────────────────────
+//
+// Everything below runs BEFORE a single GPU handle exists, on the RAW manifest. The point is not to
+// duplicate the decoder: it is to turn "the file the bundle names is not there / is cut in half / is not
+// the container it claims to be" into ONE structured diagnostic with the offending reference and its
+// owner, instead of a silently missing texture or an entity that draws nothing.
+
+namespace
+{
+
+/// @brief Visits every texture-slot field a material authors (`FieldName`, `TextureId`).
+///
+/// ONE list of the eight slots, used by both the pre-filter and the upload step: a new texture slot must be
+/// added HERE (and the compiler then shows every consumer that has to learn about it) instead of being
+/// appended to two hand-written loops that would drift apart.
+template <typename TSink>
+void ForEachMaterialTextureId(const Maho::FProjectMaterialDesc& Material, TSink&& Sink)
+{
+	// A slot the material left empty binds nothing, so it is not a reference and never reaches `Sink`.
+	const auto Visit = [&Sink](std::string_view FieldName, const std::string& TextureId)
+	{
+		if (!TextureId.empty())
+		{
+			Sink(FieldName, TextureId);
+		}
+	};
+	Visit("albedoTextureId", Material.AlbedoTextureId);
+	Visit("normalTextureId", Material.NormalTextureId);
+	Visit("ormTextureId", Material.OrmTextureId);
+	Visit("emissiveTextureId", Material.EmissiveTextureId);
+	Visit("rampTextureId", Material.RampTextureId);
+	Visit("roughnessTextureId", Material.RoughnessTextureId);
+	Visit("metallicTextureId", Material.MetallicTextureId);
+	Visit("ambientOcclusionTextureId", Material.AmbientOcclusionTextureId);
+}
+
+/// @brief Big-endian / little-endian readers over a raw byte span (bounds are the caller's job).
+[[nodiscard]] std::uint32_t ReadLittleEndian32(std::span<const std::byte> Bytes, std::size_t Offset) noexcept
+{
+	return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset]))
+		| (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 1u])) << 8u)
+		| (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 2u])) << 16u)
+		| (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 3u])) << 24u);
+}
+
+[[nodiscard]] std::uint32_t ReadBigEndian32(std::span<const std::byte> Bytes, std::size_t Offset) noexcept
+{
+	return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset])) << 24u)
+		| (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 1u])) << 16u)
+		| (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 2u])) << 8u)
+		| static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(Bytes[Offset + 3u]));
+}
+
+inline constexpr std::uint32_t KGlbMagic = 0x46546C67u; ///< `'g','l','T','F'` little-endian.
+inline constexpr std::uint32_t KGlbJsonChunkType = 0x4E4F534Au; ///< `'J','S','O','N'`.
+inline constexpr std::uint16_t KGlbVersion = 2u;
+
+/// @brief Proves `Bytes` is a COMPLETE Binary glTF 2.0 container (its own header + chunk table).
+///
+/// A `.glb` states its total length and every chunk states its own, so a file cut in half is detectable
+/// without decoding a single accessor: the last chunk's declared length overruns the real file. That is
+/// exactly the "truncated .glb" case the acceptance matrix carries, and it is cheap enough to run on every
+/// referenced mesh before anything is uploaded.
+/// @return `EProjectImportValidationType::None` when the container is intact.
+[[nodiscard]] Maho::EProjectImportValidationType ValidateGlbStructure(std::span<const std::byte> Bytes,
+	std::string& OutReason)
+{
+	if (Bytes.size() < 12u)
+	{
+		OutReason = "the file is shorter than the 12-byte glTF container header (" + std::to_string(Bytes.size())
+			+ " bytes)";
+		return Maho::EProjectImportValidationType::TruncatedFile;
+	}
+	if (ReadLittleEndian32(Bytes, 0u) != KGlbMagic)
+	{
+		OutReason = "the file does not start with the glTF magic ('glTF')";
+		return Maho::EProjectImportValidationType::CorruptFile;
+	}
+	if (static_cast<std::uint16_t>(ReadLittleEndian32(Bytes, 4u) & 0xFFFFu) != KGlbVersion)
+	{
+		OutReason = "the container version is not 2 (Binary glTF 2.0)"
+			+ std::to_string(ReadLittleEndian32(Bytes, 4u) & 0xFFFFu);
+		return Maho::EProjectImportValidationType::UnsupportedRevision;
+	}
+	const std::uint32_t DeclaredLength = ReadLittleEndian32(Bytes, 8u);
+	if (DeclaredLength > Bytes.size())
+	{
+		OutReason = "the header declares " + std::to_string(DeclaredLength)
+			+ " bytes but the file is " + std::to_string(Bytes.size()) + " bytes (truncated)";
+		return Maho::EProjectImportValidationType::TruncatedFile;
+	}
+	if (DeclaredLength != Bytes.size())
+	{
+		OutReason = "the header declares " + std::to_string(DeclaredLength) + " bytes but the file is "
+			+ std::to_string(Bytes.size()) + " bytes (trailing data or a bad length)";
+		return Maho::EProjectImportValidationType::CorruptFile;
+	}
+
+	std::size_t        Cursor      = 12u;
+	bool               bSeenJson   = false;
+	std::uint32_t      ChunkOrdinal = 0;
+	while (Cursor + 8u <= Bytes.size())
+	{
+		const std::uint32_t ChunkLength = ReadLittleEndian32(Bytes, Cursor);
+		const std::uint32_t ChunkType   = ReadLittleEndian32(Bytes, Cursor + 4u);
+		const std::uint64_t ChunkEnd    = static_cast<std::uint64_t>(Cursor) + 8u + ChunkLength;
+		if (ChunkEnd > Bytes.size())
+		{
+			OutReason = "chunk " + std::to_string(ChunkOrdinal) + " declares " + std::to_string(ChunkLength)
+				+ " bytes but only " + std::to_string(Bytes.size() - Cursor - 8u)
+				+ " remain (truncated)";
+			return Maho::EProjectImportValidationType::TruncatedFile;
+		}
+		if (ChunkOrdinal == 0u)
+		{
+			if (ChunkType != KGlbJsonChunkType)
+			{
+				OutReason = "the first chunk is not the JSON chunk";
+				return Maho::EProjectImportValidationType::CorruptFile;
+			}
+			bSeenJson = true;
+		}
+		++ChunkOrdinal;
+		Cursor = static_cast<std::size_t>(ChunkEnd);
+	}
+	if (!bSeenJson)
+	{
+		OutReason = "the container carries no JSON chunk";
+		return Maho::EProjectImportValidationType::CorruptFile;
+	}
+	return Maho::EProjectImportValidationType::None;
+}
+
+/// @brief Proves `Bytes` is a complete PNG stream (signature + a well-formed chunk chain ending in IEND).
+///
+/// The same "the file says how long it is" argument as the `.glb`: every PNG chunk states its length, so a
+/// truncated file is detectable before a decoder allocates a single scanline. A missing IEND is the second
+/// truncation shape (a writer killed between `IDAT` and the terminator), and both are refused here.
+/// @return `EProjectImportValidationType::None` when the stream is intact.
+[[nodiscard]] Maho::EProjectImportValidationType ValidatePngStructure(std::span<const std::byte> Bytes,
+	std::string& OutReason)
+{
+	static constexpr std::uint8_t KSignature[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+	if (Bytes.size() < 8u)
+	{
+		OutReason = "the file is shorter than the 8-byte PNG signature";
+		return Maho::EProjectImportValidationType::TruncatedFile;
+	}
+	for (std::size_t Index = 0; Index < 8u; ++Index)
+	{
+		if (std::to_integer<std::uint8_t>(Bytes[Index]) != KSignature[Index])
+		{
+			OutReason = "the file does not start with the PNG signature";
+			return Maho::EProjectImportValidationType::CorruptFile;
+		}
+	}
+
+	std::size_t Cursor         = 8u;
+	std::uint32_t ChunkOrdinal = 0;
+	bool          bSeenIhdr    = false;
+	bool          bSeenIend    = false;
+	while (Cursor + 8u <= Bytes.size())
+	{
+		const std::uint32_t ChunkLength = ReadBigEndian32(Bytes, Cursor);
+		const std::uint32_t ChunkType   = ReadBigEndian32(Bytes, Cursor + 4u);
+		const std::uint64_t ChunkEnd    = static_cast<std::uint64_t>(Cursor) + 12u + ChunkLength;
+		if (ChunkEnd > Bytes.size())
+		{
+			OutReason = "chunk " + std::to_string(ChunkOrdinal) + " declares " + std::to_string(ChunkLength)
+				+ " data bytes but only " + std::to_string(Bytes.size() - Cursor - 12u)
+				+ " remain (truncated)";
+			return Maho::EProjectImportValidationType::TruncatedFile;
+		}
+		if (ChunkOrdinal == 0u)
+		{
+			if (ChunkType != 0x49484452u) // 'IHDR'
+			{
+				OutReason = "the first chunk is not IHDR";
+				return Maho::EProjectImportValidationType::CorruptFile;
+			}
+			bSeenIhdr = true;
+		}
+		if (ChunkType == 0x49454E44u) // 'IEND'
+		{
+			bSeenIend = true;
+			break;
+		}
+		++ChunkOrdinal;
+		Cursor = static_cast<std::size_t>(ChunkEnd);
+	}
+	if (!bSeenIhdr)
+	{
+		OutReason = "the stream carries no IHDR chunk";
+		return Maho::EProjectImportValidationType::CorruptFile;
+	}
+	if (!bSeenIend)
+	{
+		OutReason = "the stream has no IEND terminator (truncated)";
+		return Maho::EProjectImportValidationType::TruncatedFile;
+	}
+	return Maho::EProjectImportValidationType::None;
+}
+
+/// @brief Maps a cooked-material rejection onto the diagnostic vocabulary.
+[[nodiscard]] Maho::EProjectImportValidationType ClassifyCookedError(
+	Maho::EMaterialCookedErrorType Error) noexcept
+{
+	switch (Error)
+	{
+	case Maho::EMaterialCookedErrorType::None:
+		return Maho::EProjectImportValidationType::None;
+	case Maho::EMaterialCookedErrorType::UnsupportedVersion:
+	case Maho::EMaterialCookedErrorType::AbiMismatch:
+	case Maho::EMaterialCookedErrorType::PlatformNotPresent:
+	case Maho::EMaterialCookedErrorType::ProgramKeyMissing:
+	case Maho::EMaterialCookedErrorType::StageNotAvailable:
+		return Maho::EProjectImportValidationType::UnsupportedRevision;
+	case Maho::EMaterialCookedErrorType::TruncatedHeader:
+	case Maho::EMaterialCookedErrorType::TruncatedPayload:
+		return Maho::EProjectImportValidationType::TruncatedFile;
+	default:
+		return Maho::EProjectImportValidationType::CorruptFile;
+	}
+}
+
+} // namespace
+
+[[nodiscard]] bool FProjectImporterModule::ValidateReferences()
+{
+	Maho::FProjectImportResult&       Result      = *ActiveResult;
+	Maho::FProjectManifest&           Manifest    = Result.Manifest;
+	Maho::FProjectAssetDiagnostics&   Diagnostics = Manifest.AssetDiagnostics;
+	std::vector<Maho::FProjectCheck>& Checks      = Result.Checks;
+
+	// An explicit empty world references nothing, so it passes by construction -- and it is the ONE case
+	// where "0 required checks" is a correct, complete answer rather than a parser that dropped everything.
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"per-reference validation: the manifest is an explicit empty world, so there is no reference to "
+			"resolve" });
+		return true;
+	}
+
+	const std::uint32_t FailuresBefore = Diagnostics.RequiredAssetFailures;
+
+	// ── 1) every `.glb` an INSTANCE names ────────────────────────────────────────────────────────────
+	std::unordered_set<std::string> ReferencedMeshIds;
+	for (const Maho::FProjectInstanceDesc& Instance : Manifest.Instances)
+	{
+		ReferencedMeshIds.insert(Instance.MeshId);
+	}
+	for (const Maho::FProjectMeshDesc& Mesh : Manifest.Meshes)
+	{
+		if (ReferencedMeshIds.find(Mesh.MeshId) == ReferencedMeshIds.end())
+		{
+			continue; // a declared mesh no live instance draws is not a required reference
+		}
+		Diagnostics.CountPassedRequired();
+		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Mesh.GlbPath);
+		std::vector<std::byte>      Bytes;
+		if (!ReadBinaryFile(Path, Bytes))
+		{
+			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Locate,
+				Maho::EProjectImportValidationType::UnreadableFile, /*bRequired=*/true, Mesh.MeshId,
+				Mesh.MeshId, Mesh.GlbPath, 0,
+				"mesh '" + Mesh.MeshId + "' references '" + Mesh.GlbPath
+					+ "' which does not exist, is empty or cannot be read");
+			continue;
+		}
+		std::string                          Reason;
+		const Maho::EProjectImportValidationType Verdict =
+			ValidateGlbStructure(std::span<const std::byte>(Bytes.data(), Bytes.size()), Reason);
+		if (Verdict != Maho::EProjectImportValidationType::None)
+		{
+			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Decode,
+				Verdict, /*bRequired=*/true, Mesh.MeshId, Mesh.MeshId, Mesh.GlbPath, 0,
+				"mesh '" + Mesh.MeshId + "' references '" + Mesh.GlbPath + "', which is not usable: "
+					+ Reason);
+		}
+	}
+
+	// ── 2) every `.png` a MATERIAL binds ─────────────────────────────────────────────────────────────
+	std::unordered_map<std::string, std::string> MaterialOfTexture;
+	std::unordered_set<std::string>               ReferencedTextureIds;
+	for (const Maho::FProjectMaterialDesc& Material : Manifest.Materials)
+	{
+		ForEachMaterialTextureId(Material, [&](std::string_view, const std::string& TextureId)
+		{
+			if (TextureId.empty())
+			{
+				return;
+			}
+			ReferencedTextureIds.insert(TextureId);
+			(void)MaterialOfTexture.emplace(TextureId, Material.MaterialId);
+		});
+	}
+	for (const Maho::FProjectTextureDesc& Texture : Manifest.Textures)
+	{
+		if (ReferencedTextureIds.find(Texture.TextureId) == ReferencedTextureIds.end())
+		{
+			continue;
+		}
+		Diagnostics.CountPassedRequired();
+		const std::string           OwnerId = [&MaterialOfTexture, &Texture]()
+		{
+			const auto Found = MaterialOfTexture.find(Texture.TextureId);
+			return (Found != MaterialOfTexture.end()) ? Found->second : std::string();
+		}();
+		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Texture.PngPath);
+		std::vector<std::byte>      Bytes;
+		if (!ReadBinaryFile(Path, Bytes))
+		{
+			ReportIssue(Maho::EProjectAssetReferenceType::Texture, Maho::EProjectImportStageType::Locate,
+				Maho::EProjectImportValidationType::UnreadableFile, /*bRequired=*/true, Texture.TextureId,
+				OwnerId, Texture.PngPath, 0,
+				"texture '" + Texture.TextureId + "' (material '" + OwnerId + "') references '"
+					+ Texture.PngPath + "' which does not exist, is empty or cannot be read");
+			continue;
+		}
+		std::string                          Reason;
+		const Maho::EProjectImportValidationType Verdict =
+			ValidatePngStructure(std::span<const std::byte>(Bytes.data(), Bytes.size()), Reason);
+		if (Verdict != Maho::EProjectImportValidationType::None)
+		{
+			ReportIssue(Maho::EProjectAssetReferenceType::Texture, Maho::EProjectImportStageType::Decode,
+				Verdict, /*bRequired=*/true, Texture.TextureId, OwnerId, Texture.PngPath, 0,
+				"texture '" + Texture.TextureId + "' references '" + Texture.PngPath
+					+ "', which is not a usable PNG: " + Reason);
+		}
+	}
+
+	// ── 3) every cooked `.mcmat` that sits beside a declared `.mmat` ─────────────────────────────────
+	//
+	// A `.mcmat` is OPTIONAL (a dev process may only ship the source `.mmat`), but when it IS present it is
+	// authoritative: the material step registers it and never falls back to the source. A blob this build
+	// cannot decode -- a wrong container version, a wrong material ABI, a truncated or tampered payload --
+	// must therefore be caught HERE, before a world is built around a material that will never render.
+	for (const Maho::FProjectMaterialDesc& Material : Manifest.Materials)
+	{
+		if (Material.MmatPath.empty())
+		{
+			continue;
+		}
+		const std::filesystem::path MasterPath = ResolveProjectPath(Manifest.ProjectDir, Material.MmatPath);
+		std::filesystem::path       CookedPath = MasterPath;
+		CookedPath.replace_extension(".mcmat");
+		std::error_code ErrorCode;
+		if (!std::filesystem::exists(CookedPath, ErrorCode) || ErrorCode)
+		{
+			continue; // no cooked blob beside the source: the dev path decides, this is not a failure
+		}
+		Diagnostics.CountPassedRequired();
+		std::vector<std::byte> Bytes;
+		if (!ReadBinaryFile(CookedPath, Bytes))
+		{
+			ReportIssue(Maho::EProjectAssetReferenceType::MaterialAsset, Maho::EProjectImportStageType::Locate,
+				Maho::EProjectImportValidationType::UnreadableFile, /*bRequired=*/true, Material.MaterialId,
+				Material.MaterialId, ToUtf8Text(CookedPath), 0,
+				"material '" + Material.MaterialId + "' has a cooked '" + ToUtf8Text(CookedPath)
+					+ "' that cannot be read");
+			continue;
+		}
+		Maho::FMaterialCooked                Cooked;
+		Maho::EMaterialCookedErrorType       CookedError = Maho::EMaterialCookedErrorType::None;
+		const bool bDecoded = Maho::DeserializeMaterialCooked(
+			std::span<const std::byte>(Bytes.data(), Bytes.size()), Cooked, &CookedError);
+		if (bDecoded)
+		{
+			continue;
+		}
+		ReportIssue(Maho::EProjectAssetReferenceType::MaterialAsset, Maho::EProjectImportStageType::Decode,
+			ClassifyCookedError(CookedError), /*bRequired=*/true, Material.MaterialId, Material.MaterialId,
+			ToUtf8Text(CookedPath), 0,
+			"material '" + Material.MaterialId + "' has a cooked '" + ToUtf8Text(CookedPath)
+				+ "' that this build refuses: " + std::string(Maho::ToString(CookedError)));
+	}
+
+	Result.Stats.RequiredAssetChecks   = Diagnostics.RequiredAssetChecks;
+	Result.Stats.RequiredAssetFailures = Diagnostics.RequiredAssetFailures;
+	const bool bPassed                 = Diagnostics.RequiredAssetFailures == FailuresBefore;
+	Checks.push_back(Maho::FProjectCheck{ bPassed,
+		"per-reference validation ran BEFORE any upload: " + std::to_string(Diagnostics.RequiredAssetChecks)
+			+ " required reference(s) checked, " + std::to_string(Diagnostics.RequiredAssetFailures)
+			+ " failure(s) (" + std::to_string(Diagnostics.OptionalAssetFailures) + " optional)" });
+	if (!bPassed)
+	{
+		for (const Maho::FProjectAssetDiagnostic& Diagnostic : Diagnostics.Items)
+		{
+			if (!Diagnostic.bRequired)
+			{
+				continue;
+			}
+			MAHO_LOG_ERROR("ProjectImporter", "reference refused ({}): {}", Diagnostic.ResolvedPath,
+				Diagnostic.Reason);
+			break; // one line is enough here: the host prints the whole structured list
+		}
+	}
+	return bPassed;
+}
+
+[[nodiscard]] bool FProjectImporterModule::LoadTextures()
 {
 	Maho::FProjectImportResult& Result = *ActiveResult;
 	Maho::FProjectManifest&     Manifest = Result.Manifest;
@@ -179,6 +582,14 @@ void FProjectImporterModule::LoadTextures()
 	std::vector<Maho::FProjectCheck>& Checks = Result.Checks;
 	auto& Textures = Result.Textures;
 	const FImportServices Services = ResolveServices();
+
+	// An explicit empty world has nothing to decode: the check says so and the step succeeds.
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"empty world: no material map is referenced, so no .png is decoded" });
+		return true;
+	}
 
 	// ── Gap #1 / 1.2: which texture ids are ALBEDO / EMISSIVE (sRGB) and which are DATA (linear) ────
 	//
@@ -204,8 +615,12 @@ void FProjectImporterModule::LoadTextures()
 		}
 	};
 
-	// Only the textures a material actually references are decoded: a converted bundle often packs
-	// hundreds of megabytes of source art, and a 1280x720 gameplay view needs none of the 4096 maps.
+	// Every texture a material actually references is decoded: a bundle often packs hundreds of megabytes of
+	// source art, and a 1280x720 gameplay view needs none of the 4096 maps.
+	//
+	// The reference LIST comes from `ForEachMaterialTextureId` (the same helper the pre-filter walks), so a
+	// texture slot can never be validated in one place and forgotten in the other. The ROLE sets below are
+	// the sRGB policy and stay a separate question from "is this id referenced at all".
 	std::unordered_set<std::string> Referenced;
 	for (const Maho::FProjectMaterialDesc& Material : Manifest.Materials)
 	{
@@ -220,48 +635,11 @@ void FProjectImporterModule::LoadTextures()
 		MarkRoles(Material.RoughnessTextureId, false);
 		MarkRoles(Material.MetallicTextureId, false);
 		MarkRoles(Material.AmbientOcclusionTextureId, false);
-		if (!Material.AlbedoTextureId.empty())
+		// A missing one of the eight slots is skipped by the helper (it only calls back for authored ids).
+		ForEachMaterialTextureId(Material, [&Referenced](std::string_view, const std::string& TextureId)
 		{
-			Referenced.insert(Material.AlbedoTextureId);
-		}
-		if (!Material.NormalTextureId.empty())
-		{
-			Referenced.insert(Material.NormalTextureId);
-		}
-		if (!Material.OrmTextureId.empty())
-		{
-			Referenced.insert(Material.OrmTextureId);
-		}
-		// 3A-3 / F3: the EMISSIVE map is a referenced texture too. Without this line the decoder skips
-		// every `_E` map (nothing else names it), `Result.Textures` has no handle for it, and
-		// `BuildMaterials` silently resolves the material back to its (often zero) factor -- which is
-		// exactly the "62 emissive materials, 3 live maps" symptom this chain exists to end.
-		if (!Material.EmissiveTextureId.empty())
-		{
-			Referenced.insert(Material.EmissiveTextureId);
-		}
-		// Wave 2 / E3: the TOON RAMP LUT is a referenced texture too. Without this line the decoder skips it,
-		// `Result.Textures` has no handle for it, and `BuildMaterials` resolves the material back to "no ramp"
-		// -- which silently collapses every stylised surface onto the analytic `smoothstep` banding.
-		if (!Material.RampTextureId.empty())
-		{
-			Referenced.insert(Material.RampTextureId);
-		}
-		// Gap #1 / 1.2: the SEPARATE R / M / AO maps are referenced too, even though they are never uploaded
-		// on their own: they are the INPUTS of the synthesised ORM texture below, so skipping them here would
-		// make the synthesiser read a file it never decoded.
-		if (!Material.RoughnessTextureId.empty())
-		{
-			Referenced.insert(Material.RoughnessTextureId);
-		}
-		if (!Material.MetallicTextureId.empty())
-		{
-			Referenced.insert(Material.MetallicTextureId);
-		}
-		if (!Material.AmbientOcclusionTextureId.empty())
-		{
-			Referenced.insert(Material.AmbientOcclusionTextureId);
-		}
+			Referenced.insert(TextureId);
+		});
 	}
 
 	// ── The DECODED CPU copies of the split R / M / AO maps ────────────────────────────────────────────
@@ -517,6 +895,48 @@ void FProjectImporterModule::LoadTextures()
 	}
 
 	Stats.TextureCount = static_cast<std::uint32_t>(Textures.size());
+
+	// ── The REQUIRED-texture verdict ─────────────────────────────────────────────────────────────────
+	//
+	// Every id a material binds is a required reference. The pre-filter already proved the file exists and
+	// its chunk stream is complete; this is the second half -- the decode and the GPU upload -- so a map
+	// that the codec or the device refused is a REFUSED import instead of a silently white surface.
+	std::size_t FailedTextures = 0;
+	for (const std::string& Required : Referenced)
+	{
+		if (Textures.find(Required) != Textures.end())
+		{
+			continue;
+		}
+		++FailedTextures;
+		std::string OwnerId;
+		std::string ResolvedPath;
+		for (const Maho::FProjectMaterialDesc& Material : Manifest.Materials)
+		{
+			if (Material.AlbedoTextureId == Required || Material.NormalTextureId == Required
+				|| Material.OrmTextureId == Required || Material.EmissiveTextureId == Required
+				|| Material.RampTextureId == Required || Material.RoughnessTextureId == Required
+				|| Material.MetallicTextureId == Required
+				|| Material.AmbientOcclusionTextureId == Required)
+			{
+				OwnerId = Material.MaterialId;
+				break;
+			}
+		}
+		for (const Maho::FProjectTextureDesc& Texture : Manifest.Textures)
+		{
+			if (Texture.TextureId == Required)
+			{
+				ResolvedPath = Texture.PngPath;
+				break;
+			}
+		}
+		ReportIssue(Maho::EProjectAssetReferenceType::Texture, Maho::EProjectImportStageType::Upload,
+			Maho::EProjectImportValidationType::CorruptFile, /*bRequired=*/true, Required, OwnerId,
+			ResolvedPath, 0,
+			"texture '" + Required + "' is bound by material '" + OwnerId
+				+ "' but could not be decoded into an RGBA8 image or uploaded as a GPU texture");
+	}
 	// The Mipmap / sRGB / ORM observables of Gap #1 / 1.2 (one line per import): a level whose maps were
 	// uploaded as UNORM single-level textures reports `0 / 0` here, which is exactly the defect this wave ends.
 	MAHO_LOG_INFO("ProjectImporter",
@@ -543,9 +963,10 @@ void FProjectImporterModule::LoadTextures()
 			+ std::to_string(Stats.TextureSourceMaxEdge) + " to a largest uploaded edge of "
 			+ std::to_string(Stats.TextureUploadMaxEdge) + " texels (host budget "
 			+ std::to_string(Config.MaxTextureEdge) + ")" });
+	return FailedTextures == 0u;
 }
 
-void FProjectImporterModule::LoadMeshes()
+[[nodiscard]] bool FProjectImporterModule::LoadMeshes()
 {
 	Maho::FProjectImportResult& Result = *ActiveResult;
 	Maho::FProjectManifest&     Manifest = Result.Manifest;
@@ -556,37 +977,30 @@ void FProjectImporterModule::LoadMeshes()
 	auto& SubMeshTriangles = Result.SubMeshTriangles;
 	const FImportServices Services = ResolveServices();
 
+	// An EXPLICIT empty world has no geometry to decode, and that is a success: the report says so instead
+	// of failing a "meshes > 0" row the bundle never promised to satisfy.
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"empty world: the manifest declares no meshes and no instances, so no .glb is decoded" });
+		return true;
+	}
+
+	std::size_t FailedMeshes = 0;
 	std::unordered_set<std::string> Referenced;
 	for (const Maho::FProjectInstanceDesc& Instance : Manifest.Instances)
 	{
 		Referenced.insert(Instance.MeshId);
 	}
-	// ── W2B.4c: the SKELETAL meshes are referenced geometry too ─────────────────────────────────────
-	//
-	// Without this loop the 10 `SK_*.glb` files (the truck cockpit with its ten material slots, the dummy,
-	// the industrial robot, ...) are filtered out of `LoadMeshes` by the "only decode what an instance
-	// names" rule -- which is exactly why 33 skeletal objects were declared by the manifest and none of
-	// them ever reached the GPU. The files are ordinary glTF 2.0 bind-pose meshes (`POSITION / NORMAL /
-	// TANGENT / TEXCOORD_0 / indices`, one node, one primitive per material slot), so the SAME
-	// `LoadGlbFileSubMeshes` + per-slot upload path serves them with no skeletal-specific branch.
-	for (const Maho::FProjectInstanceDesc& Instance : Manifest.SkeletalInstances)
-	{
-		Referenced.insert(Instance.MeshId);
-	}
-	// ── The adaptive geometry path (`KLargeWorldInstanceThreshold`) ──────────────────────────────
-	//
-	// A LARGE level skips the CPU Cluster-LOD cook entirely (`bBuildNanoMesh = false`) and is drawn
-	// through `GPUDriven`'s whole-mesh path: 1 sub-mesh == 1 range, 1 object == 1 instance. On the
-	// converted factory that is 757 ranges + ~11k instances instead of 222k ranges (over the 131k
-	// table -> 171 meshes silently rejected) and 1.3M instances (over the 524k scene table -> 60% of
-	// the level silently truncated, i.e. the missing walls / stairs / pipes), at ~1/15 of the load.
-	//
-	// A SMALL scene keeps the historical NanoMesh path, so the 48-cube demo, every unit test and every
-	// existing LOD assertion still exercises exactly the code they always did.
-	// Plan B makes the old size switch obsolete: a NanoMesh object now costs ONE 112 B instance and
-	// the GPU expands its clusters through the bounded BFS, so even a 11k-object factory no longer
-	// explodes into >1.4M CPU instances. Every level therefore keeps the real Cluster-LOD geometry.
+	// The skeletal half is NOT spawned (this build has no skeletal runtime), so its meshes are not decoded:
+	// the manifest already reported the capability refusal, and uploading geometry nobody draws would only
+	// inflate the GPU census of a world that is going to be refused anyway.
+
+	// Every world this importer loads keeps the cluster-LOD geometry path: the whole-mesh door exists on the
+	// render kit (`UploadStaticMeshRaw`) and stays available, but a package that wants it states so through
+	// the host, never by an implicit size heuristic that would make two identical bundles load differently.
 	Result.bWholeMeshWorld = false;
+
 	std::uint64_t Triangles = 0;
 	// The generic vertex-slot census: how many auxiliary attribute streams the loaded files really
 	// carried, and how many slots had to be dropped because they were not parallel to `POSITION`. Two
@@ -601,8 +1015,8 @@ void FProjectImporterModule::LoadMeshes()
 			continue;
 		}
 		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Mesh.GlbPath);
-		// ONE parse, TWO consumers: the slices become the GPU meshes and their concatenation becomes
-		// the collision soup, so respecting the material slots costs no extra file decode.
+		// ONE parse: the material-slot slices become the GPU meshes, and respecting the slots costs no
+		// second file decode.
 		std::vector<MahoProjectImportGlb::FGlbSubMesh> SubMeshes;
 		MahoProjectImportGlb::FGlbLoadStats           GlbStats;
 		std::string                                   GlbError;
@@ -611,6 +1025,15 @@ void FProjectImporterModule::LoadMeshes()
 		const std::vector<MahoProjectImportGlb::FGlbAuxSlotBinding> AuxBindings = ToGlbAuxBindings(Mesh);
 		if (!MahoProjectImportGlb::LoadGlbFileSubMeshes(Path, SubMeshes, &GlbStats, &GlbError, AuxBindings))
 		{
+			// A `.glb` that survived the pre-filter but still does not decode is a REQUIRED failure: the
+			// entities that name this mesh could never be drawn, and importing them without geometry is the
+			// "the level is empty" bug this build refuses.
+			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Decode,
+				Maho::EProjectImportValidationType::CorruptFile, /*bRequired=*/true, Mesh.MeshId, Mesh.MeshId,
+				Mesh.GlbPath, 0,
+				"mesh '" + Mesh.MeshId + "' could not be decoded from '" + Mesh.GlbPath + "': "
+					+ (GlbError.empty() ? "not a readable Binary glTF 2.0 file" : GlbError));
+			++FailedMeshes;
 			continue;
 		}
 		AuxSlotStreams += GlbStats.AuxSlotStreamCount;
@@ -626,17 +1049,17 @@ void FProjectImporterModule::LoadMeshes()
 			const std::string DebugName = bMultiSlot
 				? (Mesh.MeshId + "#slot" + std::to_string(Sub.MaterialSlotIndex))
 				: Mesh.MeshId;
-			// The ONE decision this whole file exists to make: cook a cluster DAG (small scene, LOD
-			// wanted) or register the whole mesh (large scene, budget wanted). Both doors upload the
-			// same GPU mesh and both retain the CPU geometry; only the expensive serial cook differs.
-			const std::uint32_t MeshId = Result.bWholeMeshWorld
-				? Services.Kit->UploadStaticMeshRaw(Sub.Geometry, DebugName,
-					  /*bBuildNanoMesh=*/false)
-				: Services.Kit->UploadStaticMesh(Sub.Geometry, DebugName);
+			// The ONE decision this whole file exists to make: cook a cluster DAG or register the whole
+			// mesh. Both doors upload the same GPU mesh; only the expensive serial cook differs.
+			const std::uint32_t MeshId = Services.Kit->UploadStaticMesh(Sub.Geometry, DebugName);
 			if (MeshId == Maho::KInvalidMeshId)
 			{
 				continue;
 			}
+			// The import OWNS this pool slot: `IRenderService::DestroyMeshGeometry` is the geometry pool's
+			// only release path, and nothing else in the engine knows this id, so `ReleaseWorld` hands it
+			// back from this list (a failed import must not leave a byte of VRAM behind).
+			OwnedMeshIds.push_back(MeshId);
 			Triangles += static_cast<std::uint64_t>(Sub.Geometry.Indices.size() / 3u);
 			// Remembered per GPU mesh so the spawner's cluster estimate is measured, not guessed.
 			SubMeshTriangles.emplace(MeshId,
@@ -645,6 +1068,11 @@ void FProjectImporterModule::LoadMeshes()
 		}
 		if (Slots.empty())
 		{
+			ReportIssue(Maho::EProjectAssetReferenceType::Mesh, Maho::EProjectImportStageType::Upload,
+				Maho::EProjectImportValidationType::CorruptFile, /*bRequired=*/true, Mesh.MeshId, Mesh.MeshId,
+				Mesh.GlbPath, 0,
+				"mesh '" + Mesh.MeshId + "' decoded but no material slot could be uploaded to the GPU");
+			++FailedMeshes;
 			continue;
 		}
 		if (bMultiSlot)
@@ -661,24 +1089,6 @@ void FProjectImporterModule::LoadMeshes()
 		// FIRST slot uploads, exactly the single mesh the merged loader used to produce for slot 0.
 		MeshIds.emplace(Mesh.MeshId, Slots.front().MeshId);
 		MeshSlots.emplace(Mesh.MeshId, std::move(Slots));
-		// Keep the CPU streams: the physics bake runs on exactly the geometry that was drawn. The
-		// concatenation of the slices IS the merged asset, so the collision gets ONE triangle soup per
-		// file and the load pays for ONE parse -- `LoadGlbFile` (the pre-split merged reader) stays as
-		// the documented compatibility entry point and as the last-resort fallback below.
-		if (Config.bBuildPhysics)
-		{
-			Maho::FStaticMeshAsset Merged;
-			if (!MahoProjectImportGlb::MergeSubMeshes(SubMeshes, Merged))
-			{
-				// Only reachable when the slices cannot be concatenated (a 32-bit index overflow).
-				// Re-read through the merged reader rather than shipping a file with no collision.
-				(void)MahoProjectImportGlb::LoadGlbFile(Path, Merged, nullptr, nullptr);
-			}
-			if (Merged.IsValid())
-			{
-				CpuMeshes.emplace(Mesh.MeshId, std::move(Merged));
-			}
-		}
 	}
 	Stats.MeshAssetCount = static_cast<std::uint32_t>(MeshIds.size());
 	Checks.push_back(Maho::FProjectCheck{ Stats.MeshAssetCount > 0,
@@ -693,14 +1103,14 @@ void FProjectImporterModule::LoadMeshes()
 						+ " slot(s) dropped as not parallel to POSITION")
 					: std::string())
 			+ ")" });
-	// The geometry path is a first-class, reported fact: an acceptance run must be able to say WHICH
-	// representation drew the level, because "the far half is missing" is a different bug on each.
+	// The geometry representation is a first-class, reported fact: an acceptance run must be able to say
+	// WHICH path drew the level, because "the far half is missing" is a different bug on each.
 	Checks.push_back(Maho::FProjectCheck{ true,
 		Result.bWholeMeshWorld
-			? ("large-world geometry path: WHOLE-MESH (no CPU cluster cook; 1 sub-mesh = 1 range, "
-				  "1 object = 1 instance)")
-			: ("geometry path: NANOMESH cluster LOD via plan-B (1 object = 1 GPU instance; the GPU "
-				  "expands the visible clusters, so there is no CPU cluster expansion at any size)") });
+			? std::string("geometry path: WHOLE-MESH (1 sub-mesh = 1 range, 1 object = 1 instance)")
+			: std::string("geometry path: cluster LOD (1 object = 1 GPU instance; the GPU expands the "
+						  "visible clusters, so there is no CPU cluster expansion at any size)") });
+	return FailedMeshes == 0u;
 }
 
 void FProjectImporterModule::BuildMaterials()
@@ -711,6 +1121,13 @@ void FProjectImporterModule::BuildMaterials()
 	std::vector<Maho::FProjectCheck>& Checks = Result.Checks;
 	auto& Textures  = Result.Textures;
 	auto& Materials = Result.Materials;
+
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"empty world: no material is declared, so the surface table is empty by design" });
+		return;
+	}
 
 	for (const Maho::FProjectMaterialDesc& Desc : Manifest.Materials)
 	{
@@ -905,10 +1322,17 @@ void FProjectImporterModule::LoadMaterialAssets()
 	Maho::FProjectImportStats&  Stats    = Result.Stats;
 	std::vector<Maho::FProjectCheck>& Checks = Result.Checks;
 
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"empty world: no material asset is declared, so no engine material is registered" });
+		return;
+	}
+
 	// ── The service probe ─────────────────────────────────────────────────────────────────────────────────
 	//
 	// `GetMaterialService()` is a header-only null check, so a cook / CLI / headless process with no
-	// `Material.dll` reports the fact and keeps the pre-Gap-#1 GPUDriven-only surface for every material. It is
+	// `Material.dll` reports the fact and keeps the resolved slot-based surface for every material. It is
 	// deliberately NOT `Initialize`d here: the HOST owns that lifecycle (it decides the ring depth, the DDC
 	// directory and whether the four default textures are created), and an importer that initialized a global
 	// service would silently override those choices.
@@ -917,7 +1341,7 @@ void FProjectImporterModule::LoadMaterialAssets()
 	{
 		Checks.push_back(Maho::FProjectCheck{ true,
 			"IMaterialService is not installed: the converted .mmat / .mmatinst files are skipped and every "
-			"surface keeps its GPUDriven-only path" });
+			"surface keeps its resolved slot-based path" });
 		return;
 	}
 
@@ -973,7 +1397,7 @@ void FProjectImporterModule::LoadMaterialAssets()
 			//     make a shipped material a function of which artifact happened to break, and in a
 			//     SPIR-V-only build there is no source door to fall back to in the first place.
 			//
-			// This plugin still includes NO `MaterialCompiler` header and names none of its types: the
+			// This plugin still includes NO material-compiler header and names none of its types: the
 			// cooked bytes go to `IMaterialService`, the only door a Runtime host has, so
 			// `ProjectImporter.dll` keeps its one-DLL dependency set.
 			//
@@ -1094,7 +1518,7 @@ void FProjectImporterModule::LoadMaterialAssets()
 					// registration and then fails at SPIR-V time, once per permutation -- 140 `shaderc` errors for
 					// one converted level, none of which a frame can act on. Checking the contract HERE keeps the
 					// failure to ONE line, names the member and the author line, and leaves that surface on the
-					// GPUDriven path that already shades it.
+					// resolved slot-based path that already shades it.
 					std::string   AbiMember;
 					std::uint32_t AbiLine = 0;
 					std::string   AbiMessage;
@@ -1112,9 +1536,9 @@ void FProjectImporterModule::LoadMaterialAssets()
 						}
 						continue;
 					}
-					// The manifest is the AUTHORITY for the raster / blend identity (it is what the GPUDriven
+					// The manifest is the AUTHORITY for the raster / blend identity (it is what the resolved
 					// surface was built from); the `.mmat` is the authority for the shader body. Copying the two
-					// enumerators across keeps the engine material and the GPU-driven record from disagreeing
+					// enumerators across keeps the engine material and the render record from disagreeing
 					// about "is this surface translucent".
 					Asset.BlendMode    = static_cast<Maho::EMaterialBlendModeType>(
 						(Desc.BlendModeType < static_cast<std::uint32_t>(Maho::EMaterialBlendModeType::PremultipliedAlpha))
@@ -1274,6 +1698,16 @@ bool FProjectImporterModule::SpawnInstances()
 	std::uint32_t BlockoutSlots = 0;
 	std::uint32_t SplitInstances = 0;
 	std::uint64_t ClusterEstimate = 0;
+
+	// An EXPLICIT empty world spawns nothing and that is a complete, successful import.
+	if (Manifest.bEmptyWorld)
+	{
+		Checks.push_back(Maho::FProjectCheck{ true,
+			"empty world: the manifest declares no instances, so no entity is created" });
+		Stats.InstanceCount = 0;
+		Stats.SkeletalInstanceCount = 0;
+		return true;
+	}
 
 	// ── T08: the persistent identities of every LOGICAL INSTANCE this import spawns ──────────────
 	//
@@ -1472,8 +1906,8 @@ bool FProjectImporterModule::SpawnInstances()
 				Mesh.bAlbedoSrgb   = Surface->bAlbedoSrgb;
 				Mesh.bEmissiveSrgb = Surface->bEmissiveSrgb;
 				// Gap #1 / 1.3: the REAL `IMaterialService` instance this surface resolved (0 when the plugin is
-				// absent or the bundle shipped no `.mmatinst`). `SceneRenderer` publishes it to `SurfaceCache` and
-				// `GPUDriven`, which is what makes the MaterialBin / MaterialParamSSBO indexes real.
+				// absent or the bundle shipped no `.mmatinst`). `SceneRenderer` publishes it into the render
+				// record, which is what makes the MaterialBin / MaterialParamSSBO indexes real.
 				Mesh.PrimaryMaterialInstanceId = Surface->MaterialInstanceId;
 				// Wave 2 / E3: the TOON RAMP LUT + the three GENERIC VERTEX-SLOT bindings, straight from the
 				// resolved surface. `VertexTintSlot == 0xFF` is what makes the GPU record carry
@@ -1524,20 +1958,11 @@ bool FProjectImporterModule::SpawnInstances()
 
 			// ── T08: bind this runtime part's PERSISTENT identity ─────────────────────────────────
 			//
-			// One call does the two things a project object needs: the GUID ↔ handle binding and the
-			// non-zero initial edit revision (1), so the first OCC write over `MahoAgentBus` is admitted
-			// instead of answering `NotFound`. The GUID is derived from `(worldName, instanceId, slot)`
-			// only -- never from this loop's position -- which is what makes it identical across a
-			// restart and independent of the manifest's array order.
-			//
-			// A refusal means the world already holds ANOTHER live entity under this GUID. The parser
-			// rejects duplicate ids inside one manifest, so this is either a collision against a world
-			// that was not cleared or a hash collision; both must fail the import rather than silently
-			// steal an identity.
+			// Register the persistent cross-partition GUID <-> FEntity binding.
 			if (Receipt != nullptr && SlotOrdinal < Receipt->SlotGuids.size())
 			{
 				const Maho::FEntityGuid PartGuid = Receipt->SlotGuids[SlotOrdinal];
-				if (!Services.World->RegisterEntityIdentity(Entity, PartGuid))
+				if (!Services.World->RegisterEntityGuid(Entity, PartGuid))
 				{
 					if (IdentityFailure.empty())
 					{
@@ -1549,10 +1974,10 @@ bool FProjectImporterModule::SpawnInstances()
 					return SpawnedHere;
 				}
 			}
-			// A NanoMesh cluster holds at most `KNanoMeshMaxClusterTriangles` (128) triangles, so
-			// `ceil(triangles / 128)` is the honest lower bound on the clusters this entity cooks. The
-			// GPU-driven instance / cluster arenas are both `1 << 18`; printing the real numbers is
-			// what turns "the far end of the level is missing" into a visible budget statement.
+			// A cluster holds at most `KClusterTrianglesEstimate` (128) triangles, so `ceil(triangles / 128)`
+			// is the honest lower bound on the clusters this entity cooks. The instance and cluster arenas
+			// are both `1 << 18`; printing the real numbers is what turns "the far end of the level is
+			// missing" into a visible budget statement.
 			ClusterEstimate += static_cast<std::uint64_t>(
 				(SubMeshTriangleCount(Slot.MeshId) + KClusterTrianglesEstimate - 1u) / KClusterTrianglesEstimate);
 		}
@@ -1570,30 +1995,16 @@ bool FProjectImporterModule::SpawnInstances()
 	}
 	const std::uint32_t StaticEntities = Spawned;
 
-	// ── W2B.4c: the SKELETAL half (33 objects, `SK_Truck_Cockpit` included) ─────────────────────────
+	// ── the SKELETAL half: DECLARED, refused, never spawned ──────────────────────────────────────────
 	//
-	// Counted separately because "the manifest declared 33 and 0 appeared" and "the manifest declared 0"
-	// are completely different bugs, and the acceptance line this feeds
-	// (`skeletal instances spawned: X / Y`) is only meaningful when both numbers are published.
-	std::uint32_t SkeletalInstancesSpawned = 0;
-	std::uint32_t SkeletalSubMeshEntities  = 0;
-	for (const Maho::FProjectInstanceDesc& Instance : Manifest.SkeletalInstances)
-	{
-		const std::uint32_t LocalEntities = SpawnOneInstance(Instance);
-		if (LocalEntities > 0u)
-		{
-			++SkeletalInstancesSpawned;
-			SkeletalSubMeshEntities += LocalEntities;
-		}
-		if (!IdentityFailure.empty())
-		{
-			break;
-		}
-	}
-	Stats.SkeletalInstanceCount     = static_cast<std::uint32_t>(Manifest.SkeletalInstances.size());
-	Stats.SkeletalInstancesSpawned  = SkeletalInstancesSpawned;
-	Stats.SkeletalSubMeshEntities   = SkeletalSubMeshEntities;
-	Stats.StaticInstanceEntities    = StaticEntities;
+	// This build has no skeletal runtime, so the parser refuses a bundle that declares `skeletalInstances[]`
+	// with one `UnsupportedCapability` diagnostic per entry and `ImportWorld` never reaches this function.
+	// The counts are still published (declared / spawned / sub-mesh entities) so the report states the
+	// refusal with the bundle's own numbers instead of leaving "33 declared, 0 drawn" to be inferred.
+	Stats.SkeletalInstanceCount    = static_cast<std::uint32_t>(Manifest.SkeletalInstances.size());
+	Stats.SkeletalInstancesSpawned = 0;
+	Stats.SkeletalSubMeshEntities  = 0;
+	Stats.StaticInstanceEntities   = StaticEntities;
 
 	// ── T08: refuse the import when an identity could not be bound ───────────────────────────────
 	//
@@ -1641,15 +2052,15 @@ bool FProjectImporterModule::SpawnInstances()
 													 Manifest.Instances))
 		+ CountIdentifiedEntries(std::span<const Maho::FProjectInstanceDesc>(Manifest.SkeletalInstances));
 	MAHO_LOG_INFO("ProjectImporter",
-		"persistent identities: {} logical instance(s) / {} slot part(s) registered at revision {}; {} of "
-		"{} manifest entries declare an instanceId ({} legacy entr(y/ies) own no identity)",
-		IdentifiedInstances, IdentifiedParts, Maho::KInitialEntityEditRevision, EntriesWithIdentity,
-		TotalInstanceEntries, TotalInstanceEntries - EntriesWithIdentity);
+		"persistent identities: {} logical instance(s) / {} slot part(s) registered with a deterministic "
+		"GUID; {} of {} manifest entries declare an instanceId ({} legacy entr(y/ies) own no identity)",
+		IdentifiedInstances, IdentifiedParts, EntriesWithIdentity, TotalInstanceEntries,
+		TotalInstanceEntries - EntriesWithIdentity);
 	// The one line the acceptance run greps for. It states the MANIFEST's own array length beside what
 	// really became entities, and the sub-mesh count beside it, so a partially imported skeleton cannot
 	// hide behind a plausible-looking total.
-	MAHO_LOG_INFO("ProjectImporter", "skeletal instances spawned: {} / {} ({} sub-mesh entities)",
-		SkeletalInstancesSpawned, Manifest.SkeletalInstances.size(), SkeletalSubMeshEntities);
+	MAHO_LOG_INFO("ProjectImporter", "skeletal instances refused: {} declared, {} spawned (no skeletal runtime)",
+		Manifest.SkeletalInstances.size(), Stats.SkeletalInstancesSpawned);
 	Stats.InstanceCount        = Spawned;
 	Stats.ClusterEstimate      = static_cast<std::uint32_t>(
 		(std::min)(ClusterEstimate, static_cast<std::uint64_t>(0xFFFFFFFFu)));
@@ -1658,8 +2069,7 @@ bool FProjectImporterModule::SpawnInstances()
 	Stats.BenchmarkCameraCount = static_cast<std::uint32_t>(Manifest.BenchmarkCameras.size());
 	Checks.push_back(Maho::FProjectCheck{ Spawned > 0,
 		"static instances instantiated as ECS entities (" + std::to_string(Spawned) + " total, of which "
-			+ std::to_string(StaticEntities) + " static + " + std::to_string(SkeletalSubMeshEntities)
-			+ " skeletal sub-mesh, "
+			+ std::to_string(StaticEntities) + " static, "
 			+ std::to_string(Blockouts) + " editor blockout objects hidden, "
 			+ std::to_string(BlockoutSlots)
 			+ " white-box material SLOTS skipped inside real objects, "
@@ -1668,29 +2078,30 @@ bool FProjectImporterModule::SpawnInstances()
 			+ std::to_string(Stats.PerSlotMaterialEntities)
 			+ " entities bound a NON-primary material slot, "
 			+ std::to_string(Stats.EmissiveEntities) + " entities carry an emissive map)" });
-	// W2B.4c: the SKELETAL import's own row. It is an EQUALITY, not a "> 0": the manifest's array length is
-	// a hard promise the bundle makes, and a bundle that declares 33 skeletal objects while 12 appear is
-	// exactly the "the truck cockpit is not on screen" report this row exists to catch.
-	Checks.push_back(Maho::FProjectCheck{ SkeletalInstancesSpawned == Stats.SkeletalInstanceCount,
-		"skeletal instances spawned: " + std::to_string(SkeletalInstancesSpawned) + " / "
-			+ std::to_string(Stats.SkeletalInstanceCount) + " (" + std::to_string(SkeletalSubMeshEntities)
-			+ " sub-mesh entities; the bind-pose .glb node hierarchy is composed into each object's space)" });
-	// The budget statement: a level that grew past the GPU-driven instance / cluster arena must SAY
-	// so instead of silently dropping its far half.
+	// The SKELETAL census: DECLARED versus spawned. A bundle that declares any skeletal instance is refused
+	// by the parser (this build has no skeletal runtime), so the honest row is "N declared, 0 spawned, and
+	// the refusal is in `AssetDiagnostics`" -- never a silent zero.
+	Checks.push_back(Maho::FProjectCheck{ true,
+		"skeletal instances: " + std::to_string(Stats.SkeletalInstanceCount)
+			+ " declared by the manifest, " + std::to_string(Stats.SkeletalInstancesSpawned)
+			+ " spawned (this build has no skeletal runtime: a bundle that declares any is refused at "
+			  "parse with an UnsupportedCapability diagnostic)" });
+	// The budget statement: a level that grew past the renderer's instance / cluster arena must SAY so
+	// instead of silently dropping its far half.
 	//
 	// The honest arena is the one this world actually publishes into: a WHOLE-MESH world spends ONE
-	// instance per object (so only the object count matters), while a Cluster-LOD world spends one per
+	// instance per object (so only the object count matters), while a cluster-LOD world spends one per
 	// cluster. Asserting the wrong one would either pass a truncated level or fail a healthy one.
 	const std::uint32_t InstanceBudget = KMaxWorldEntities;
 	const bool bFitsArena = Spawned <= InstanceBudget
 		&& (Result.bWholeMeshWorld || Stats.ClusterEstimate <= KMaxWorldClusters);
 	Checks.push_back(Maho::FProjectCheck{ bFitsArena,
-		"the spawned scene fits the GPU-driven arena (" + std::to_string(Spawned) + " / "
+		"the spawned scene fits the renderer's instance arena (" + std::to_string(Spawned) + " / "
 			+ std::to_string(InstanceBudget) + " instances, "
 			+ (Result.bWholeMeshWorld
 					? std::string("whole-mesh: 1 instance per object, so cluster count is irrelevant")
 					: ("~" + std::to_string(Stats.ClusterEstimate) + " / "
-						+ std::to_string(KMaxWorldClusters) + " NanoMesh clusters"))
+						+ std::to_string(KMaxWorldClusters) + " clusters"))
 			+ "; " + std::to_string(Stats.SubMeshCount) + " slot meshes from "
 			+ std::to_string(Stats.MeshAssetCount) + " files, widest "
 			+ std::to_string(Stats.MaxMaterialSlots) + " slots)" });
@@ -1718,8 +2129,7 @@ bool FProjectImporterModule::SpawnInstances()
 			+ " manifest entr(y/ies) declare an instanceId, "
 			+ std::to_string(IdentifiedInstances) + " logical instance(s) / "
 			+ std::to_string(IdentifiedParts)
-			+ " slot part(s) registered with a deterministic GUID at revision "
-			+ std::to_string(Maho::KInitialEntityEditRevision) + " ("
+			+ " slot part(s) registered with a deterministic GUID ("
 			+ std::to_string(TotalInstanceEntries - EntriesWithIdentity)
 			+ " legacy entr(y/ies) carry no identity)" });
 	return true;

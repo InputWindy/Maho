@@ -17,7 +17,7 @@
 ///      instance into a second process therefore CANNOT renumber anybody: an identity is a function of
 ///      the identity text alone.
 ///   3. **Never zero.** `FEntityGuid::FromName` pushes an all-zero result off the "unset" sentinel, and
-///      `KUnidentifiedEntityEditRevision`/`FEntityGuid{}` stay reserved for "this object has no identity".
+///      `FEntityGuid{}` stays reserved for "this object has no identity".
 ///   4. **Domain-separated from every other GUID in the engine.** The seed starts with
 ///      `KInstanceIdentityDomain` and length-prefixes BOTH text fields, so no two different
 ///      `(world, id)` pairs can concatenate into the same seed (a `'|'` inside an id cannot forge a

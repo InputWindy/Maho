@@ -1,13 +1,21 @@
 /// @file
-/// @brief The standard (game-side) ECS components, deliberately OUTSIDE `World.dll`.
+/// @brief The standard (game-side) ECS components, deliberately OUTSIDE `ECS.dll`.
 ///
-/// `World.dll` is a 100% generic Unity-DOTS-style archetype ECS: it knows no business component at
+/// `ECS.dll` is a 100% generic Unity-DOTS-style archetype ECS: it knows no business component at
 /// all, only trivially copyable POD types identified process-wide by `Maho::TypeToken<T>()`. Every
 /// concrete component therefore lives here, in a pure header-only plugin, so that:
-///   - `World.dll` can be linked against nothing but `Log.Interfaces`;
-///   - a game / sample can register its own components without touching `World.dll`;
+///   - `ECS.dll` can be linked against nothing but `Log.Interfaces`;
+///   - a game / sample can register its own components without touching `ECS.dll`;
 ///   - `SceneMirror.dll` (the Game -> Render bridge) can include these component headers while still
 ///     importing no plugin DLL (it links only the header-only interface targets).
+///
+/// The vocabulary is FROZEN at six types, one owner each:
+///   - `FTransformComponent`  authored LOCAL placement (position / Euler radians / scale);
+///   - `FVelocityComponent`   authored linear / angular velocity;
+///   - `FNameComponent`       the human-readable identity a project assigns to an entity;
+///   - `FMeshRenderComponent` what a drawable instance is made of (mesh + PBR surface + slots);
+///   - `FCameraComponent`     the optical parameters of a camera entity;
+///   - `FLightComponent`      the authored data of a light entity.
 ///
 /// @note Zero-byte tag components are first-class: any empty trivially copyable struct (e.g.
 ///       `struct FDisabledTag {};`) is a valid component and occupies no column bytes at all.
@@ -15,12 +23,12 @@
 
 #include <Asset/IAsset.h>
 #include <Math/IMath.h>
-#include <Physics/IPhysics.h>
 #include <RHI/IRHI.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 
 namespace Maho
@@ -50,6 +58,58 @@ struct FVelocityComponent
 	FVec3 LinearVelocity  = { 0.0f, 0.0f, 0.0f };
 	FVec3 AngularVelocity = { 0.0f, 0.0f, 0.0f };
 };
+
+/// @brief The human-readable identity of an entity ("PlayerSpawn_02", "Door_MainHall_A").
+///
+/// A NAME is not an identity: `FEntityGuid` (`WorldPartition/WorldPartitionTypes.h`) is the stable
+/// 128-bit identity and `FEntity` is the runtime handle. This component is the editor / script facing
+/// label, which is why it is authored data that no system in this plugin ever fabricates -- a system
+/// that spawns an entity either gives it a name it was told or leaves the component off.
+///
+/// `Chars` is a fixed `char[64]` instead of a `std::string` because a component must stay a chunk
+/// column (a `std::string` would make the whole archetype non-trivially-copyable and break `memcpy`
+/// column moves). It is always NUL-terminated: `SetComponentName` refuses an over-long name instead of
+/// truncating it, so a reader never sees a silently cut label.
+struct FNameComponent
+{
+	/// @brief Longest name a component can carry, excluding the terminator.
+	static constexpr std::size_t KMaxNameLength = 63;
+
+	/// @brief The name, NUL-terminated (`""` == unnamed, which is the same as having no component).
+	char Chars[KMaxNameLength + 1] = {};
+};
+
+/// @brief Stores `Text` into `Name`; refuses (and leaves `Name` untouched) when it does not fit.
+/// @return `true` when the whole name was stored and is now NUL-terminated.
+/// @note The refusal is the point: a truncated identity label is a debugging hazard ("two entities
+///       called `Door_MainHall_`"), so the caller is told to shorten it instead.
+[[nodiscard]] inline bool SetComponentName(FNameComponent& Name, std::string_view Text) noexcept
+{
+	if (Text.size() > FNameComponent::KMaxNameLength)
+	{
+		return false;
+	}
+	for (std::size_t Index = 0; Index < Text.size(); ++Index)
+	{
+		Name.Chars[Index] = Text[Index];
+	}
+	for (std::size_t Index = Text.size(); Index <= FNameComponent::KMaxNameLength; ++Index)
+	{
+		Name.Chars[Index] = '\0';
+	}
+	return true;
+}
+
+/// @brief Reads the name back (`""` when the component is unnamed).
+[[nodiscard]] inline std::string_view GetComponentName(const FNameComponent& Name) noexcept
+{
+	std::size_t Length = 0;
+	while (Length <= FNameComponent::KMaxNameLength && Name.Chars[Length] != '\0')
+	{
+		++Length;
+	}
+	return std::string_view(Name.Chars, Length);
+}
 
 /// @brief Drawable mesh instance settings (the model matrix comes from `FTransformComponent`).
 struct FMeshRenderComponent
@@ -81,7 +141,7 @@ struct FMeshRenderComponent
 
 	// ── Stage 4: multi-SubMesh / multi-MaterialSlot binding (`Plugins/Rendering/Material` L2 identities) ──────
 	//
-	// A DCC import produces an `SM_*.masset` per `aiMesh`, so one drawable object routinely carries
+	// A DCC import produces an `SM_*.masset` per sub-mesh, so one drawable object routinely carries
 	// several sub-meshes, each with its OWN material. A single `AlbedoTexture` cannot express that, and
 	// a single `MaterialGuid` would collapse the whole object onto one surface -- which is exactly the
 	// "one class of object shares one hard-coded shader" limitation the material system exists to end.
@@ -129,8 +189,8 @@ struct FMeshRenderComponent
 	//     pre-3A surface: white albedo, no normal map, roughness 0.6, dielectric, no emission).
 
 	/// @brief Optional tangent-space normal map (invalid == shade from the interpolated geometric normal).
-	/// @note RUNTIME handle: never serialized (marked `bTransient`), exactly like `AlbedoTexture`. A future
-	///       `NormalAssetGuid` would be the persistent identity behind it.
+	/// @note RUNTIME handle: never serialized (marked `bTransient`), exactly like `AlbedoTexture`. The
+	///       persistent identity behind it is `NormalAssetGuid`.
 	FRHITextureHandle NormalTexture{};
 
 	/// @brief Optional ORM map (`R` = ambient occlusion, `G` = roughness, `B` = metalness; the UE packing).
@@ -182,15 +242,15 @@ struct FMeshRenderComponent
 	// existing `.mscene` keeps loading (the codec matches fields by NAME and leaves an absent one at its
 	// default) and an existing spawn site renders identically.
 	//
-	// The ordinals are plain `std::uint32_t`, not the `GPUDriven` enum: this component lives in a
-	// header-only plugin that `World.dll` / `SceneMirror.dll` also include, and it must not depend on a
-	// render plugin's header. The ONE boundary that turns them into the enum (`SceneRendererModule.cpp`)
+	// The ordinals are plain `std::uint32_t`, not a render-plugin enum: this component lives in a
+	// header-only plugin that the ECS / mirror / renderer all include, so it must not depend on a render
+	// plugin's header. The ONE boundary that turns them into that enum (`SceneRendererModule.cpp`)
 	// carries a `static_assert` proving the numbers still agree.
 
 	/// @brief The shading model the 3A HDR pipeline dispatches on.
 	///
-	/// Gap #1 / 1.1 aligned this ordinal with `Maho::EShadingModelType` (the `Plugins/Rendering/Material` authority) and
-	/// therefore with `EGPUDrivenShadingModelType`:
+	/// Gap #1 / 1.1 aligned this ordinal with `Maho::EShadingModelType` (the `Plugins/Rendering/Material`
+	/// authority):
 	/// `0 = DefaultLit` (physical GGX) / `1 = StylizedToon` (banded ramp + `ShadowTint`) /
 	/// `2 = SubsurfaceFoliage` (wrap diffuse + back-lit transmission) / `3 = WaterOptical` (Fresnel over an
 	/// absorbing body) / `4 = TranslucentGlass` (Fresnel refraction + a specular lobe) / `5 = Unlit` (emissive) /
@@ -224,10 +284,10 @@ struct FMeshRenderComponent
 
 	// ── Stage 3 / 3A-3: the EMISSIVE MAP (APPENDED, invalid == "emit `EmissiveColor` only") ────────
 	//
-	// A converted UE level's lamps, signs and screens carry their brightness in an emissive TEXTURE, and 42
-	// of this project's 62 emissive materials author `emissiveFactor == [0,0,0]` -- every bit of their light
-	// is in the map. Without this channel the importer could only publish the (zero) factor, which is why
-	// 1828 of the level's 8717 instances rendered black.
+	// A converted UE level's lamps, signs and screens carry their brightness in an emissive TEXTURE, and
+	// most emissive materials author `emissiveFactor == [0,0,0]` -- every bit of their light is in the map.
+	// Without this channel the importer could only publish the (zero) factor, which is why such instances
+	// rendered black.
 	//
 	// The default is INVALID, so every existing spawn site and every `.mscene` keeps the pre-3A-3 surface:
 	// `EmissiveColor.rgb * EmissiveColor.w` and no texture fetch. A plain 8-byte handle, so the component
@@ -266,10 +326,9 @@ struct FMeshRenderComponent
 
 	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for NONE (the default).
 	///
-	/// `0xFF` is the MahoStudio default and the important half of the field: a material that wants a vertex
-	/// tint says so, and one that does not says nothing and gets its authored albedo untouched. Pushed onto
-	/// `FGPUDrivenMaterialDesc::VertexTintSlot`, whose derived GPU bit (`Flags` bit 6) is what the fragment
-	/// stage tests.
+	/// `0xFF` is the native default and the important half of the field: a material that wants a vertex
+	/// tint says so, and one that does not says nothing and gets its authored albedo untouched. The render
+	/// side turns it into its own derived flag, which is the ONE bit the fragment stage tests.
 	std::uint8_t VertexTintSlot = 0xFFu;
 
 	/// @brief The generic slot that carries this surface's TANGENT (`0` == `AuxSlot0`), or `0xFF` to build
@@ -310,11 +369,59 @@ struct FCameraComponent
 	bool  bPrimary    = true;
 };
 
+/// @brief The authored data of ONE light entity (the ECS-side form of a level's lamp).
+///
+/// @note THE PUBLISHED VALUE IS NOT THIS STRUCT. The renderer reads `FRenderSceneEnvironment::Lights`
+///       (through `ISceneMirror`), which is the ONE authority for what a frame is lit by; this component
+///       is the authoring / project-side form, and the project system that owns lighting translates it
+///       into that list on the frame it wants a light visible. Keeping the two apart is what stops the
+///       environment from having two writers.
+///
+/// `Type` is a plain `std::uint32_t` with the frozen ordinal of the world document's light
+/// classification: `0 = Directional`, `1 = Point`, `2 = Spot`, `3 = Rect`, `4 = Sky`. It is not an enum
+/// here for the same reason `ShadingModelType` is not: this header is included by layers that must not
+/// depend on the world-document layer.
+struct FLightComponent
+{
+	/// @brief `0 = Directional`, `1 = Point`, `2 = Spot`, `3 = Rect`, `4 = Sky`.
+	std::uint32_t Type = 1u;
+
+	/// @brief Linear RGB radiance of the emitter (NOT a display colour; tone mapping owns that).
+	FVec3 Color = FVec3{ 1.0f, 1.0f, 1.0f };
+
+	/// @brief Radiance multiplier on `Color` (`0` disables the light without destroying the entity).
+	float Intensity = 1.0f;
+
+	/// @brief Influence radius in metres (`<= 0` == no radial falloff, i.e. a directional light).
+	float AttenuationRadiusMeters = 10.0f;
+
+	/// @brief The EMITTING shape's radius in metres (`0` == a mathematical point light).
+	///
+	/// This is UE 5.6's `ULightComponent::SourceRadius`: a lamp is a small SPHERE, not a point, so the
+	/// inverse-square denominator becomes `d^2 + SourceRadius^2`. The engine adds nothing of its own here
+	/// -- an engine-side default radius would be a lighting model the level never asked for.
+	float SourceRadiusMeters = 0.0f;
+
+	/// @brief Spot / rect INNER cone half-angle in degrees (ignored by the other types).
+	float InnerConeAngleDegrees = 0.0f;
+
+	/// @brief Spot / rect OUTER cone half-angle in degrees (ignored by the other types).
+	float OuterConeAngleDegrees = 45.0f;
+
+	/// @brief `true` when this light is meant to cast a shadow (a hint for a shadowed-light pass).
+	bool bCastShadow = true;
+};
+
 static_assert(std::is_trivially_copyable_v<FTransformComponent>
 		&& std::is_trivially_copyable_v<FVelocityComponent>
+		&& std::is_trivially_copyable_v<FNameComponent>
 		&& std::is_trivially_copyable_v<FMeshRenderComponent>
-		&& std::is_trivially_copyable_v<FCameraComponent>,
+		&& std::is_trivially_copyable_v<FCameraComponent>
+		&& std::is_trivially_copyable_v<FLightComponent>,
 	"Standard ECS components must stay trivially copyable (chunk memcpy / SoA columns)");
+
+static_assert(std::is_standard_layout_v<FNameComponent> && std::is_standard_layout_v<FLightComponent>,
+	"The standard components are offset-stable chunk columns: they must stay standard layout");
 
 /// @brief The multi-material slot array is the one aggregate member: it must stay POD too, or the
 ///        whole component would lose its chunk-column property (and the `.mscene` Guid-array codec path).
@@ -322,210 +429,8 @@ static_assert(std::is_trivially_copyable_v<decltype(FMeshRenderComponent::Materi
 		&& std::is_trivially_copyable_v<FAssetGuid>,
 	"FMeshRenderComponent::MaterialSlotGuids must stay a fixed POD array of 16-byte guids");
 
-// ════════════════════════════════════════════════════════════════════════════════════════════════
-// P0 character pipeline / Wave B2a: the SKELETAL instance components (APPENDED)
-// ════════════════════════════════════════════════════════════════════════════════════════════════
-//
-// Three components, one owner each:
-//   - `FSkeletalMeshComponent`    the AUTHORING data of one bone-driven instance (which skeleton, which
-//                                 mesh, which clip, how to play it); plus the two fields the runtime
-//                                 writes back so a renderer can tell "does this frame already have a
-//                                 new pose" without asking the runtime again.
-//   - `FAttachmentComponent`      "hang this entity off that entity, or off a named bone socket of it".
-//                                 NO such component == a world root.
-//   - `FWorldTransformComponent`  the resolved world matrix of THIS frame. Written by the bridge that
-//                                 resolves the hierarchy (`ISkeletalWorldBridge::Tick`), read by
-//                                 SceneMirror / any render submission. A separate component (instead of
-//                                 rewriting `FTransformComponent`) because a LOCAL transform and a
-//                                 WORLD transform are two different values: overwriting the authoring
-//                                 one would feed the next frame's hierarchy the previous frame's output
-//                                 and turn any parent chain into a one-frame lag per level.
-//
-// All three are plain POD values (the ECS chunk-column requirement): fixed-size arrays, no owning
-// pointer, no allocator, no virtual, no ctor/dtor. The `static_assert`s below sit next to each type
-// precisely so the property cannot be lost by a later field.
-//
-// Contract source: `docs/MAHO_P0_CHARACTER_PIPELINE_PLAN.md` §9.1 (field names / order / semantics are
-// the frozen contract of Wave B2a).
-
-/// @brief One skeletal mesh instance's AUTHORING data (the runtime owns the clock and the buffers; this
-///        component only expresses intent), plus the two values the runtime writes back each frame.
-///
-/// Field note `BoneMatrixRevision` / `TimeSeconds`: they are RUNTIME outputs, never authoring inputs.
-/// `BoneMatrixRevision` is the palette version of the pose this frame (the same idea as UE's
-/// `CurrentBoneTransformRevisionNumber`, `SkinnedMeshComponent.cpp:4732-4773`), and it -- together with
-/// `FWorldTransformComponent::FrameNumber` -- is the render side's ONLY way to know whether a
-/// submission would re-upload the same palette. Neither field participates in the evaluation, so a
-/// `.mscene` round trip that restores them stale is harmless.
-struct FSkeletalMeshComponent
-{
-	/// @brief The skeleton asset this instance poses (`{}` == not bound yet: NO instance is created).
-	FAssetGuid    SkeletonGuid{};
-	/// @brief The mesh asset drawn with that pose (`{}` == "pose evaluation only", no drawable geometry).
-	FAssetGuid    MeshGuid{};
-	/// @brief The clip to play (`{}` == stop at the creation-time reference / bind pose).
-	FAssetGuid    SequenceGuid{};
-	/// @brief Clock multiplier (`0` freezes the clip without invalidating its pose).
-	float         PlayRate     = 1.0f;
-	/// @brief Whether the clip wraps at its end (`false` == hold the last frame).
-	bool          bLooping     = true;
-	/// @brief Freeze the clip. Implemented as an effective play rate of `0`, so the pose stays VALID
-	///        (a paused character is still posed; a paused instance must not go stale).
-	bool          bPaused      = false;
-	/// @brief Render-layer visibility hint; this wave only carries it (SceneMirror is out of scope).
-	bool          bVisible     = true;
-	/// @brief runtime -> ECS: the palette revision of the pose currently readable for this entity.
-	std::uint32_t BoneMatrixRevision = 0;
-	/// @brief runtime -> ECS: the REAL clip time written back by the runtime, in seconds -- already folded
-	///        back into `[0, LengthSeconds)` while looping (clamped at `LengthSeconds` when it does not),
-	///        frozen together with the pose while the instance is paused.
-	/// @note This is `ISkeletalRuntime`'s authoritative clock, copied verbatim from
-	///       `FSkeletalInstanceView::TimeSeconds` -- NOT a private accumulator of the world bridge. A
-	///       bridge-side `+= dt * PlayRate` is a different clock: it never folds at the clip length, it
-	///       cannot see a seek, and it keeps counting through a clip change, so a save / renderer / debug
-	///       overlay reading it would report a time that does not match what is playing.
-	float         TimeSeconds  = 0.0f;
-};
-
-static_assert(std::is_trivially_copyable_v<FSkeletalMeshComponent>,
-	"FSkeletalMeshComponent is an ECS chunk column: it must stay trivially copyable");
-static_assert(std::is_standard_layout_v<FSkeletalMeshComponent>,
-	"FSkeletalMeshComponent must stay standard layout (offset-stable chunk column)");
-static_assert(sizeof(FSkeletalMeshComponent) == 64u,
-	"FSkeletalMeshComponent: 3 guids (48) + PlayRate (4) + 3 bools (3) + 1 pad + revision (4) + time "
-	"(4) == 64 bytes; a size change means a field was inserted or an alignment was lost");
-
-/// @brief "Hang this entity on a parent entity, or on a named bone socket of it."
-///
-/// No `FAttachmentComponent` at all == this entity is a world root. With one:
-///   - `SocketName` empty  -> the parent's world times `MakeTRS(Relative*)` (a rigid attachment);
-///   - `SocketName` non-empty -> the parent's BONE SOCKET world times `MakeTRS(Relative*)`.
-///
-/// `SocketName` is a fixed `char[32]` instead of a `std::string` because a component must stay POD
-/// (a chunk column). It must be NUL-terminated: a writer that stores 32 or more bytes has a bug, and
-/// the resolver then uses the first 31 bytes as the name AND records one diagnostic -- it never
-/// silently truncates and it never reads past the field.
-struct FAttachmentComponent
-{
-	/// @brief Parent entity SLOT (`0` is only meaningful together with a non-zero generation).
-	std::uint32_t ParentIndex      = 0;
-	/// @brief Parent entity GENERATION (`0` == "no parent": the entity is a world root and the resolver
-	///        records a diagnostic, because a component that exists but names no parent is a bug in the
-	///        writer -- an entity that has no parent should not carry the component at all).
-	std::uint32_t ParentGeneration = 0;
-	/// @brief Socket (bone attachment point) name; `""` == attach to the parent entity's origin.
-	char          SocketName[32] = {};
-	/// @brief Parent-relative TRS, applied AFTER the parent's frame (entity world, or socket world).
-	FVec3         RelativePosition{ 0.0f, 0.0f, 0.0f };
-	FQuat         RelativeRotation{ 0.0f, 0.0f, 0.0f, 1.0f };
-	FVec3         RelativeScale   { 1.0f, 1.0f, 1.0f };
-};
-
-static_assert(std::is_trivially_copyable_v<FAttachmentComponent>,
-	"FAttachmentComponent is an ECS chunk column: it must stay trivially copyable");
-static_assert(std::is_standard_layout_v<FAttachmentComponent>,
-	"FAttachmentComponent must stay standard layout (offset-stable chunk column)");
-static_assert(sizeof(FAttachmentComponent) == 80u,
-	"FAttachmentComponent: 2 u32 (8) + char[32] (32) + FVec3 (12) + FQuat (16) + FVec3 (12) == 80 "
-	"bytes, no padding");
-static_assert(sizeof(FAttachmentComponent::SocketName) == 32u,
-	"the socket name is a frozen 32-byte field (see the NUL-termination rule above)");
-
-/// @brief The world matrix THIS frame resolved for an entity (system-written, render-read).
-///
-/// `FrameNumber` is the resolver's own monotone frame counter (it only advances on a frame that really
-/// resolved the hierarchy), so a consumer can reject a stale value instead of drawing an old pose at a
-/// new place. A refused attach still writes here: the entity keeps its authored world root, and the
-/// counters in `FSkeletalWorldStats` are what says the attach was refused.
-struct FWorldTransformComponent
-{
-	/// @brief World matrix (column-vector convention: `M * v`, `At(3, r)` is the translation).
-	FMat4         World       = FMat4::Identity();
-	/// @brief The resolver frame that produced `World` (0 == never written).
-	std::uint64_t FrameNumber = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<FWorldTransformComponent>,
-	"FWorldTransformComponent is an ECS chunk column: it must stay trivially copyable");
-static_assert(std::is_standard_layout_v<FWorldTransformComponent>,
-	"FWorldTransformComponent must stay standard layout (offset-stable chunk column)");
-static_assert(sizeof(FWorldTransformComponent) == 72u,
-	"FWorldTransformComponent: FMat4 (64) + u64 frame (8) == 72 bytes, no padding");
-
-// ════════════════════════════════════════════════════════════════════════════════════════════════════
-// Wave C1 (§12.1): the capsule character root
-// ════════════════════════════════════════════════════════════════════════════════════════════════════
-//
-// A character is THREE entities, not one (`docs/MAHO_P0_CHARACTER_PIPELINE_PLAN.md` §12.4 C1):
-//   1. the ROOT below (`FTransformComponent` + `FCharacterControllerComponent`): the capsule. Its
-//      `FTransformComponent::Position` IS the capsule's FEET position, i.e. the same space
-//      `FCharacterMovementState::FeetPosition` lives in -- there is no second position to keep in sync;
-//   2. a MESH child (`FSkeletalMeshComponent` + `FAttachmentComponent{Parent = root}`): the skinned
-//      geometry, hung on the root by the bridge like any other rigid attachment (§9.5 / §11);
-//   3. any number of PROP children (`FMeshRenderComponent` + `FAttachmentComponent{Parent = mesh,
-//      SocketName = "<bone socket>"}`): a weapon, a helmet, a muzzle flash.
-//
-// Why the locomotion state is the PHYSICS types verbatim: `FCharacterMovementState` /
-// `FCharacterMovementConfig` already ARE the value contract of `IPhysicsService::StepCharacterMovement`
-// (`IPhysics.h` §"Wave B"), so re-declaring "radius / half height / velocity / on-ground" here would
-// create a second authority for the same numbers and a conversion layer that can disagree with it.
-//
-// Round-tripping note: every field is plain data, so a `.mscene` may persist the whole struct,
-// `State` included -- that is exactly what makes a saved character resume at the position, velocity and
-// ground classification it had (`FCharacterMovementState` is documented as "POD; the controller is a
-// pure function of it"). The one field a save must not resurrect is `bJumpRequested`: it is a ONE-SHOT
-// input edge, not state, and the bridge clears it the frame it consumes it.
-/// @brief A capsule character root. The entity's `FTransformComponent` IS its capsule position (feet).
-struct FCharacterControllerComponent
-{
-	/// @brief The value state of the capsule (feet position / velocity / ground classification).
-	FCharacterMovementState  State{};
-	/// @brief The capsule tunables, used EXACTLY AS AUTHORED (`ValidateCharacterMovementConfig` rejects).
-	FCharacterMovementConfig Config{};
-	/// @brief World-space desired velocity in m/s, written by input / script. Only its horizontal part
-	///        is consumed (`FCharacterMoveInput::WishHorizontalVelocity` is horizontal by contract, and
-	///        the physics service zeroes `Y` itself); gravity owns the vertical axis.
-	FVec3   DesiredVelocity{ 0, 0, 0 };
-	/// @brief The upward speed (m/s) a jump request applies, and the ONE authority for it: the bridge
-	///        copies this into the `FCharacterMovementConfig` it hands the physics service, so
-	///        `Config.JumpSpeed` can never disagree with the character an ECS author tuned.
-	float   JumpSpeed      = 4.5f;
-	/// @brief A jump EDGE request (`true` for one frame): the bridge turns it into
-	///        `FCharacterMoveInput::bJumpPressed` and CLEARS it, so a held flag cannot re-jump (§12.2).
-	bool    bJumpRequested = false;
-	/// @brief Capsule feet -> mesh origin, as a parent-relative offset (UE `BaseTranslationOffset` on
-	///        `USkinnedMeshComponent`): an asset whose origin sits at the capsule CENTRE carries
-	///        `(0, -CapsuleHalfHeight, 0)`, an asset authored feet-at-origin carries zero.
-	/// @note AUTHORING data: the character-assembly step reads it to fill the mesh child's
-	///       `FAttachmentComponent::RelativePosition` (the bridge then composes it as the child's world).
-	///       The bridge itself never rewrites it -- an asset's pivot must not be inferred at run time.
-	FVec3   MeshFootOffset{ 0, 0, 0 };
-	/// @brief Runtime write-back (diagnostics / animation state): `1` == on the ground this frame.
-	///        A `std::uint32_t` (not a `bool`) so the field counts as a real value a `.mscene` can carry
-	///        and a test can compare without a trivially-copyable-padding discussion.
-	std::uint32_t bOnGround = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<FCharacterControllerComponent>,
-	"FCharacterControllerComponent is an ECS chunk column: it must stay trivially copyable");
-static_assert(std::is_standard_layout_v<FCharacterControllerComponent>,
-	"FCharacterControllerComponent must stay standard layout (offset-stable chunk column)");
-static_assert(std::is_trivially_copyable_v<FCharacterMovementState>,
-	"the character state is embedded by value: it must stay a POD (IPhysics.h contract)");
-static_assert(std::is_trivially_copyable_v<FCharacterMovementConfig>,
-	"the character config is embedded by value: it must stay a POD (IPhysics.h contract)");
-static_assert(sizeof(FCharacterControllerComponent) == 124u,
-	"FCharacterControllerComponent: state (48) + config (40) + DesiredVelocity (12) + JumpSpeed (4) + "
-	"bJumpRequested (1) + 3 pad + MeshFootOffset (12) + bOnGround (4) == 124 bytes; a size change means "
-	"a field was inserted, removed or re-aligned");
-static_assert(offsetof(FCharacterControllerComponent, JumpSpeed) == 100u,
-	"the ordering of the component is the §12.1 contract: state, config, DesiredVelocity, JumpSpeed, "
-	"bJumpRequested, MeshFootOffset, bOnGround");
-static_assert(offsetof(FCharacterControllerComponent, bJumpRequested) == 104u,
-	"bJumpRequested sits right after JumpSpeed and is followed by 3 bytes of padding");
-static_assert(offsetof(FCharacterControllerComponent, MeshFootOffset) == 108u,
-	"MeshFootOffset is a 4-byte-aligned FVec3 after the bool's padding");
-static_assert(offsetof(FCharacterControllerComponent, bOnGround) == 120u,
-	"bOnGround is the LAST field (a runtime write-back, never an authoring input)");
+/// @brief The name is a fixed `char[64]`: a `std::string` here would make the component non-POD.
+static_assert(sizeof(FNameComponent) == FNameComponent::KMaxNameLength + 1u,
+	"FNameComponent is exactly its NUL-terminated buffer: no padding, no hidden member");
 
 } // namespace Maho

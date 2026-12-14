@@ -1,6 +1,5 @@
 /// @file
-/// @brief 匿名 `WorldPartition.dll`：把两个纯机制服务（`IWorldPartitionService` /
-///        `ISpatialLeaseService`）注册进进程级服务表。
+/// @brief 匿名 `WorldPartition.dll`：把纯机制服务 `IWorldPartitionService` 注册进进程级服务表。
 ///
 /// 依赖红线（`dumpbin /DEPENDENTS WorldPartition.dll` 见真章）：
 ///   - `Dependencies = {}`：本插件**没有**运行时依赖。它不需要 `Log`、`Platform`、`RHI`、`Render`、
@@ -8,12 +7,13 @@
 ///     工作。
 ///   - 构建期只命名 header-only 的 `Math` 与 `Log.Interfaces`（include path，零 `.lib`），因此
 ///     PE 导入表严格是 `MahoCore.dll + KERNEL32.dll + MSVC CRT`。
-///   - 不创建线程、不读写文件、不接触 GPU：三个红线（第 3 层职责）在实现里是可审计的。
+///   - 不创建线程、不读写文件、不接触 GPU：三条红线（第 3 层职责）在实现里是可审计的。
+///   - 只注册**一个**服务。租约 / 写锁 / Revision-CAS 已随编辑总线一起分解掉，本插件不再对外提供
+///     任何"谁可以改什么"的仲裁入口。
 #include <Core/Base/Fatal.h>
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <WorldPartition/IWorldPartition.h>
-#include <WorldPartition/ISpatialLease.h>
 
 #include "WorldPartitionService.h"
 
@@ -23,14 +23,13 @@
 namespace
 {
 
-/// @brief 模块持有的两个服务实例。它们只活在这个 DLL 里，对外只有接口指针。
+/// @brief 模块持有的服务实例。它只活在这个 DLL 里，对外只有接口指针。
 struct FWorldPartitionState
 {
 	Maho::WorldPartitionDetail::CWorldPartitionService PartitionService;
-	Maho::WorldPartitionDetail::CSpatialLeaseService  LeaseService;
 };
 
-/// @brief 匿名模块：注册 / 注销两个服务。
+/// @brief 匿名模块：注册 / 注销分区服务。
 class FWorldPartitionModule final : public Maho::IModule
 {
 public:
@@ -42,15 +41,6 @@ public:
 				static_cast<Maho::IWorldPartitionService*>(&State->PartitionService)))
 		{
 			Maho::ReportError("WorldPartition: failed to register IWorldPartitionService");
-			State.reset();
-			return false;
-		}
-		if (!Context.Services.Register<Maho::ISpatialLeaseService>(
-				static_cast<Maho::ISpatialLeaseService*>(&State->LeaseService)))
-		{
-			Maho::ReportError("WorldPartition: failed to register ISpatialLeaseService");
-			(void)Context.Services.Unregister<Maho::IWorldPartitionService>(
-				static_cast<Maho::IWorldPartitionService*>(&State->PartitionService));
 			State.reset();
 			return false;
 		}
@@ -66,9 +56,6 @@ public:
 		{
 			return;
 		}
-		// 逆序注销：租约服务先走（它可能被上层诊断面板引用），再走分区服务。
-		(void)Context.Services.Unregister<Maho::ISpatialLeaseService>(
-			static_cast<Maho::ISpatialLeaseService*>(&State->LeaseService));
 		(void)Context.Services.Unregister<Maho::IWorldPartitionService>(
 			static_cast<Maho::IWorldPartitionService*>(&State->PartitionService));
 		State.reset();

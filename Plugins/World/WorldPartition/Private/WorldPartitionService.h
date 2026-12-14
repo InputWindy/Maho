@@ -1,18 +1,20 @@
 /// @file
-/// @brief `IWorldPartitionService` / `ISpatialLeaseService` 的具体实现（匿名 DLL 内部类型）。
+/// @brief `IWorldPartitionService` 的具体实现（匿名 DLL 内部类型）。
 ///
-/// 这两个类把五个纯机制（空间哈希 / 流送状态机 / 数据层求值器 / 原点跟踪器 / 原点重定事件环）组装成
-/// 对外的两个服务。它们**不**创建线程、**不**读写文件、**不**认识 ECS 或资产：所有副作用都经
+/// 这个类把五个纯机制（空间哈希 / 流送状态机 / 数据层求值器 / 原点跟踪器 / 原点重定事件环）组装成
+/// 对外的**唯一**服务。它**不**创建线程、**不**读写文件、**不**认识 ECS 或资产：所有副作用都经
 /// `ICellActivationSink` 交回第 4 层。
 ///
 /// Wave 2C / W2C.2 新增的三块状态全部落在本类里，并且都是**纯值 + 确定性容器**：
 ///   - `HlodLayers`：HLOD 层表（注册顺序即 `FCellDescriptor::HlodLayerIndex`）；
 ///   - `LevelInstances`：LevelInstance 表（`std::map` 以 128 位身份全序，遍历顺序与注册顺序无关）；
 ///   - `RebaseEvents`：原点重定事件有界环（多消费者游标，零 Delegate）。
+///
+/// 本插件只对外提供一个服务：租约 / 写锁 / Revision-CAS 那一套已经整体分解掉，决策层不参与"谁有权
+/// 编辑什么"。因此这里既没有租约表，也没有第二张修订号表——修订号的权威只剩项目层。
 #pragma once
 
 #include <WorldPartition/IWorldPartition.h>
-#include <WorldPartition/ISpatialLease.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +27,6 @@
 #include "DataLayerEvaluator.h"
 #include "OriginRebaseEventRing.h"
 #include "SpatialHash.h"
-#include "SpatialLeaseManager.h"
 #include "StreamingStateMachine.h"
 #include "WorldOriginTracker.h"
 
@@ -167,40 +168,6 @@ private:
 	// Wave 2C 累计计数。
 	std::uint32_t HlodFailoverCount = 0;
 	std::uint32_t HlodRollbackCount = 0;
-};
-
-/// @brief 租约 + Revision CAS 服务。
-class CSpatialLeaseService final : public ISpatialLeaseService
-{
-public:
-	CSpatialLeaseService() = default;
-	~CSpatialLeaseService() override = default;
-
-	CSpatialLeaseService(const CSpatialLeaseService&) = delete;
-	CSpatialLeaseService& operator=(const CSpatialLeaseService&) = delete;
-
-	void Reset() override;
-
-	[[nodiscard]] FLeaseHandle AcquireRegionLease(std::string_view ActorId, const FBox3d& Region,
-		std::uint32_t TtlMs, std::uint64_t NowMs, FLeaseConflict* OutConflict) override;
-	[[nodiscard]] FLeaseHandle AcquireEntityLease(std::string_view ActorId,
-		const FEntityGuid& Entity, const FVec3d& WorldPos, std::uint32_t TtlMs,
-		std::uint64_t NowMs, FLeaseConflict* OutConflict) override;
-	[[nodiscard]] bool RenewLease(FLeaseHandle Handle, std::uint32_t TtlMs,
-		std::uint64_t NowMs) override;
-	[[nodiscard]] bool ReleaseLease(FLeaseHandle Handle) override;
-	[[nodiscard]] std::uint32_t TickExpiredLeases(std::uint64_t NowMs) override;
-
-	[[nodiscard]] bool CheckWritePermission(std::string_view ActorId, const FEntityGuid& Entity,
-		const FVec3d& WorldPos, std::uint64_t ExpectedRevision,
-		FLeaseConflict* OutConflict) override;
-	[[nodiscard]] std::uint64_t CommitRevision(const FEntityGuid& Entity) override;
-	[[nodiscard]] std::uint64_t GetEntityRevision(const FEntityGuid& Entity) const noexcept override;
-
-	[[nodiscard]] std::uint32_t GetActiveLeaseCount() const noexcept override;
-
-private:
-	CSpatialLeaseManager Manager;
 };
 
 } // namespace Maho::WorldPartitionDetail

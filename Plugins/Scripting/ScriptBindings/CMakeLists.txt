@@ -1,17 +1,20 @@
-# Game-side script bindings (`ScriptBindings.dll`): the `World.*` / `Character.*` / `Input.*` /
-# `Physics.*` / `UI.*` / `Log.*` / `Time.*` surface plus the W0.5 gameplay tables (`Tags` / `Table` /
-# `Save` / `ActionInput` / `CameraRig` / `Gameplay` / `Ability` / `Nav` / `AI` / `Anim` / `Audio` /
-# `VFX` / `Seq` / `Partition`),
+# Runtime script bindings (`ScriptBindings.dll`): the `World.*` / `Input.*` / `Time.*` / `Log.*` surface,
 # published ONLY through `IScriptService::RegisterNativeFunction`.
+#
+# This is the MINIMAL runtime control surface: an entity and its transform, the frame's input edges, the
+# host's frame clock and a log line. Nothing else is published -- there is no gameplay stack table at all,
+# and there is no editor or source-write verb: `World.SaveState` / `World.LoadState` round-trip a game
+# state STRING through `IGameWorld::SaveSceneToString` / `LoadSceneFromString`, so a script can never touch
+# a project's source content.
 #
 # Isolation as a build-level guarantee:
 #   - no `lua` include path and no sol2 source: this target cannot see a VM type even by accident, so a
 #     backend other than Lua gets the very same API for free;
 #   - the Public header names `FInputFrame` (from `Platform.Interfaces`) and `IScriptService` (from
 #     `Script.Interfaces`), so BOTH are interface dependencies;
-#   - every other capability (`GameWorld` / `Components` / `ECS` / `UI` / `Physics` / `Log` / `Math` and the
-#     fourteen gameplay interfaces) is a PRIVATE include path: no consumer of `ScriptBindings.Interfaces`
-#     inherits an implementation detail.
+#   - `GameWorld` / `ECS` / `Components` / `Log` / `Math` are PRIVATE include paths: no consumer of
+#     `ScriptBindings.Interfaces` inherits an implementation detail, and the import table of the DLL stays
+#     `MahoCore.dll + KERNEL32.dll + MSVC CRT` because every service is probed at CALL time.
 maho_add_plugin(
 	NAME ScriptBindings
 	TYPE Runtime
@@ -26,28 +29,6 @@ maho_add_plugin(
 		GameWorld.Interfaces
 		Components
 		ECS.Interfaces
-		Platform.Interfaces
-		Physics.Interfaces
-		UI.Interfaces
 		Log.Interfaces
 		Math
-		# ── W0.5: the fourteen gameplay module tables ──────────────────────────────────────────────
-		# Every entry below is a HEADER-ONLY `*.Interfaces` include path. Each service is probed through
-		# `Maho::GetXxxService()` at CALL time, so `ScriptBindings.dll`'s import table stays
-		# `MahoCore.dll + KERNEL32.dll + MSVC CRT`: a host that installs ScriptBindings without (say)
-		# `Ability.dll` gets `Nil` / `false` from `Ability.*` instead of a load failure.
-		GameplayTags.Interfaces
-		DataTable.Interfaces
-		GameplaySave.Interfaces
-		Input.Interfaces
-		Camera.Interfaces
-		GameplayRuntime.Interfaces
-		Ability.Interfaces
-		Navigation.Interfaces
-		AI.Interfaces
-		Animation.Interfaces
-		Audio.Interfaces
-		VFX.Interfaces
-		Sequencer.Interfaces
-		WorldPartition.Interfaces
 )

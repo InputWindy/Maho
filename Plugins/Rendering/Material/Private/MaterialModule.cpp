@@ -1,26 +1,33 @@
 /// @file
 /// @brief Anonymous `Material.dll`: the Runtime material REGISTRY (cooked `.mcmat` + dev-path source
 ///        `.mmat`), the instance/parameter table, the unified `MaterialParamSSBO` ring, the PSO cache and
-///        the reverse-registered fallback-compiler hook -- behind ONE `IMaterialService`.
+///        the checkerboard fallback pipeline -- behind ONE `IMaterialService`.
 ///
-/// Installation shape (M3 / F6.3 split):
+/// Installation shape:
 ///   - **Always**: the reflect registrations (when `Reflect` is installed), the archive round trips (when
 ///     `Archive` is), the `.mcmat` decoder + validator, the frozen layout of every registered material, the
-///     parameter ring and the PSO cache. A cook process, a CLI or the Sandbox gets the whole CPU half with
+///     parameter ring and the PSO cache. A cook process, a CLI or a Sandbox gets the whole CPU half with
 ///     no device at all.
 ///   - **When `RHI` is present**: the `MaterialParamSSBO` ring, the four reserved 1x1 default textures and
 ///     the PSO caches (`IRHI::CreateGraphicsPipeline` / `CreateComputePipeline`).
-///   - **When `MaterialCompiler.dll` reverse-registers itself**: source `.mmat` analysis, GLSL emission and
-///     per-permutation compilation. A shipped process has no compiler and needs none: it registers cooked
-///     records, whose every `FProgramKey` is validated against the loaded `ShaderLibrary.bin` at LOAD time.
+///   - **When a fallback compiler is reverse-registered** (the `IMaterialFallbackCompiler` ABI declared by
+///     `Public/Material/IMaterial.h`): source `.mmat` analysis, GLSL emission and per-permutation
+///     compilation. NOTHING in this tree registers one -- analysing authored source is a cook-side pass and
+///     this engine ships no such module -- so in practice `HasFallbackCompiler()` is always `false` here and
+///     a source `.mmat` is refused with a diagnostic that names the supported alternative. The hook stays
+///     because it is the read-only ABI of the public header, not because a provider exists.
 ///
-/// ## `MAHO_SPIRV_ONLY` -- the shipped shape has no source path at all (M5-1 / G-R)
+/// Every material a shipped process runs is therefore a cooked record, whose every `FProgramKey` is
+/// validated against the loaded `ShaderLibrary.bin` at LOAD time, and whose two fallback stages are ordinary
+/// precompiled programs acquired by ID (`"Material.Fallback.Vertex"` / `"Material.Fallback.Fragment"`).
+///
+/// ## `MAHO_SPIRV_ONLY` -- the shipped shape has no source path at all
 ///
 /// `MAHO_SPIRV_ONLY` is `1` for the `Shipping` configuration only (`cmake/MahoBuildConfig.cmake`), and in
-/// that configuration the third bullet above does not merely go unused -- it is COMPILED OUT:
+/// that configuration the source half does not merely go unused -- it is COMPILED OUT:
 ///
 ///   * `RegisterFallbackCompiler` refuses (and logs) every registration, so `HasFallbackCompiler()` stays
-///     `false` even if a compiler DLL were copied next to a ship build;
+///     `false` even if some out-of-tree provider were copied next to a ship build;
 ///   * `RegisterMaterial` / `UpdateMaterial` (the source `.mmat` entry points) are cut down to a refusal
 ///     whose diagnostic is `"MAHO_SPIRV_ONLY build accepts only cooked .mcmat materials"`; no analyser,
 ///     emitter or per-permutation compile is reachable from this translation unit;
@@ -28,16 +35,18 @@
 ///     and they already validate every pass key against the loaded `IShaderProgramLibrary` before a
 ///     pipeline is created.
 ///
-/// A `Debug` / `Release` build keeps the whole dev path, because that is where a developer edits a `.mmat`.
+/// A `Debug` / `Release` build keeps the whole source path for a provider that registers itself; with no
+/// provider installed it answers the same refusal, at run time instead of at compile time.
 ///
-/// What is NO LONGER here (and must never come back): the GLSL emitter, the static analyzer, the template
-/// engine, the CPU-math oracle and the two fallback `.glsl` stages. They moved to `Plugins/Rendering/MaterialCompiler`
-/// (`TYPE Compiler`), which is why this translation unit includes no `<Render/...>` header, emits no
-/// `#version` text and can be loaded in a process that has no compiler on disk.
+/// What is NOT here (and must never come back): the GLSL emitter, the static analyzer, the template engine
+/// and the CPU-math oracle. They are cook-side passes, which is why this translation unit includes no
+/// `<Render/...>` header, emits no `#version` text and can be loaded in a process that has no compiler on
+/// disk.
 ///
-/// Independence: nothing here includes, links or names `GPUDriven` / `VirtualTexture` / `SurfaceCache` /
-/// `VoxelSDF` / `NanoMesh` / `ECS` / `UI` / any `WorldFX` producer. `dumpbin /DEPENDENTS Material.dll` is
-/// `MahoCore.dll + CRT + KERNEL32.dll`, and every neighbour is reached through the service registry.
+/// Independence: nothing here includes, links or names an EXCLUDED plugin (the authoritative list is
+/// `docs/MAHO_ENGINEERING_RED_LINES.md`), and no producer of any other capability is reached directly.
+/// `dumpbin /DEPENDENTS Material.dll` is `MahoCore.dll + CRT + KERNEL32.dll`, and every neighbour is reached
+/// through the service registry.
 #include <Material/IMaterial.h>
 #include <Material/MaterialCookedFormat.h>
 #include <Material/MaterialIR.h>
@@ -54,11 +63,11 @@
 #include <Log/ILog.h>
 #include <Reflect/IReflect.h>
 #include <RHI/IRHI.h>
-// F3-F7 / M1: the ONE GLSL -> SPIR-V funnel. `Material` owns no compiler AND no cache of its own: a
-// dev-path stage is compiled by the reverse-registered `IMaterialFallbackCompiler`, which itself goes
-// through `IShaderProgramCompiler::CompileGlsl` (the unified content key + memory LRU + disk ShaderDDC),
-// and the two fallback stages are ACQUIRED BY ID from the loaded library. Header-only
-// (`ShaderProgram.Interfaces` is an include path), so `dumpbin /DEPENDENTS Material.dll` gains nothing.
+// The ONE shader-program funnel. `Material` owns no compiler AND no cache of its own: the two fallback
+// stages are ACQUIRED BY PROGRAM ID from the loaded `ShaderLibrary.bin` (`AcquireProgramForDevice`), and a
+// source `.mmat` -- if a provider ever reverse-registers the `IMaterialFallbackCompiler` ABI -- hands its
+// GLSL to that provider, never to this module. Header-only (`ShaderProgram.Interfaces` is an include path),
+// so `dumpbin /DEPENDENTS Material.dll` gains nothing.
 #include <Shader/IShaderProgramLibrary.h>
 #include <Shader/ShaderPlatform.h>
 #include <VFS/IVFS.h>
@@ -213,20 +222,20 @@ struct FInstanceRecord
 	std::size_t             LastFlushFrame = 0;
 };
 
-// ── The two fallback stages are PROGRAM IDS now (M3 / F6.3) ──────────────────────────────────────
+// ── The two fallback stages are PROGRAM IDS ──────────────────────────────────────────────────────
 //
 // The checkerboard proxy that still draws while a material is compiling used to be two embedded `.glsl`
 // files in THIS module, assembled from `constexpr FShaderProgramDesc`s and handed to the shader cache as
-// TEXT. Both are gone: the stages live in `Plugins/Rendering/MaterialCompiler/Private/Shaders/`, are registered into
-// the global ShaderCatalog as `"Material.Fallback.Vertex"` / `"Material.Fallback.Fragment"`, and this
-// Runtime module ACQUIRES their SPIR-V BY ID:
+// TEXT. Both are gone: the stages are pure GLSL under `Private/Shaders/`, are compiled OFFLINE into
+// `ShaderLibrary.bin` by `cmake/MahoOfflineShaderPack.py` under exactly these two ids, and this Runtime
+// module ACQUIRES their SPIR-V BY ID:
 //
 //     ShaderLib->AcquireProgramForDevice(FProgramId::FromLiteral("Material.Fallback.Vertex"),
 //                                        EShaderStageType::Vertex, {}, FallbackVertexSpirv, &Key, &Diag)
 //
-// which is the same call every other built-in program makes. The consequence is the point of the split: a
-// DEV build answers through the catalog (+ ShaderDDC + `shaderc`), while a SHIPPED build answers from the
-// baked `ShaderLibrary.bin` -- and `Material.dll` contains no `#version` text at all.
+// which is the same call every other built-in program makes. The consequence is the point of the split:
+// this module contains no `#version` text, needs no compiler, and a MISS is a diagnostic that names the id
+// (which is what a stale or absent `ShaderLibrary.bin` produces) instead of a silently wrong pipeline.
 
 /// @brief The two fallback program ids (the catalog's own literals, spelled once).
 inline constexpr const char* KFallbackVertexProgramId   = "Material.Fallback.Vertex";
@@ -391,8 +400,8 @@ private:
 	[[nodiscard]] bool CompileOneJob(MaterialDetail::FMaterialShaderJob& Job);
 	/// @brief Points the unified `ShaderDDC`'s disk layer at `Config.DdcVirtualDirectory`.
 	///
-	/// The disk layer belongs to the fallback compiler, which `ShaderProgramCompiler.dll` registers during
-	/// ITS `Startup()`. A `Material` that initializes BEFORE that DLL is installed cannot retarget it yet
+	/// The disk layer belongs to the fallback compiler ABI, which some out-of-tree provider would install at
+	/// ITS `Startup()`. A `Material` that initializes BEFORE such a provider cannot retarget it yet
 	/// (`SetFallbackCacheDirectory` is then a documented no-op), so this is retried from the first compile
 	/// -- which is, after all, the first moment the directory can matter -- instead of being a one-shot
 	/// call whose success depends on the install order.
@@ -410,7 +419,7 @@ private:
 	// ── State ────────────────────────────────────────────────────────────────────────────
 	IRHI*            Rhi    = nullptr;
 	IVirtualFileSystem* Vfs = nullptr;
-	/// @brief The reverse-registered compiler (`MaterialCompiler.dll`), or `nullptr` in a shipped process.
+	/// @brief The reverse-registered fallback compiler, or `nullptr` (nothing in this tree registers one).
 	///
 	/// A RAW pointer owned by the OTHER module: it is non-null only between that module's `Startup` and
 	/// `Shutdown`, which is exactly the window `Register` / `Unregister` bracket. Every use is null-checked
@@ -713,8 +722,7 @@ bool FMaterialModule::Initialize(const FMaterialServiceConfig& InConfig)
 	// therefore just a PRODUCER of stage text: it hands `Config.DdcVirtualDirectory` to that cache's disk
 	// layer (so a warm `/Saved/MaterialDDC` still answers a cold process) and never files a blob itself.
 	// The call is best-effort here and re-attempted on the first compile, because the disk layer lives in
-	// the fallback compiler that `ShaderProgramCompiler.dll` installs -- an order this plugin must not
-	// assume.
+	// the fallback compiler a provider would install -- an order this plugin must not assume.
 	bDdcDirectoryApplied = false;
 	if (IShaderProgramLibrary* const ShaderLib = GetShaderProgramLibrary())
 	{
@@ -1088,11 +1096,10 @@ FMaterialHandle FMaterialModule::RegisterMaterial(const FMaterialAsset& Master,
 #if defined(MAHO_SPIRV_ONLY) && MAHO_SPIRV_ONLY
 	// ── G-R: a SPIR-V-only build accepts COOKED materials only ────────────────────────────────────
 	//
-	// A source `.mmat` cannot even be turned into a shader map in this configuration: the analyser, the
-	// GLSL emitter and the per-permutation compiler all live in `MaterialCompiler.dll`, which a Shipping
-	// build neither builds nor names in `Config.StartupModules` (and whose registration this module
-	// refuses outright -- see `RegisterFallbackCompiler` below). The branch below is therefore COMPILED
-	// OUT, not merely unreachable, so no code path here can reach a compiler type.
+	// A source `.mmat` cannot even be turned into a shader map in this configuration: the analyser and the
+	// GLSL emitter are cook-side passes that no module in this tree provides, and whose registration this
+	// module refuses outright -- see `RegisterFallbackCompiler` below. The branch below is therefore
+	// COMPILED OUT, not merely unreachable, so no code path here can reach a compiler type.
 	//
 	// The refusal names the supported alternative instead of the missing one, because "register the baked
 	// `.mcmat`" is what a shipped build must do and what `MahoShaderCook --content-dir` produces.
@@ -1119,10 +1126,10 @@ FMaterialHandle FMaterialModule::RegisterMaterial(const FMaterialAsset& Master,
 		return {};
 	}
 
-	// ── The DEV path needs the compiler; a shipped process has none and that is not an error ────────
+	// ── The source path needs a provider; a shipped process has none and that is not an error ──────
 	//
-	// A source `.mmat` is analysed, laid out and emitted by `MaterialCompiler.dll`, which reverse-
-	// registered itself into this service at ITS `Startup()`. A shipped build installs no compiler, so the
+	// A source `.mmat` is analysed, laid out and emitted by a fallback compiler that would have
+	// reverse-registered itself into this service at ITS `Startup()`. No module in this tree does, so the
 	// honest answer to "register a source material" is a REFUSAL with a message that names the mechanism --
 	// never a crash, never a silent half-registration, and never a hidden compile in a Runtime module.
 	if (FallbackCompiler == nullptr)
@@ -1131,8 +1138,8 @@ FMaterialHandle FMaterialModule::RegisterMaterial(const FMaterialAsset& Master,
 		{
 			OutDiag->bSuccess = false;
 			OutDiag->Section  = "Template";
-			OutDiag->Message  = "no IMaterialFallbackCompiler is installed: a source `.mmat` needs "
-				"MaterialCompiler.dll (dev/editor). A shipped process registers cooked `.mcmat` records via "
+			OutDiag->Message  = "no IMaterialFallbackCompiler is installed: analysing a source `.mmat` is "
+				"a cook-side pass this build does not provide. Register cooked `.mcmat` records via "
 				"RegisterCookedMaterialBytes instead.";
 		}
 		MAHO_LOG_ERROR("Material", "material '{}' refused: no material compiler is installed (this build "
@@ -1202,9 +1209,9 @@ bool FMaterialModule::UpdateMaterial(FMaterialHandle Handle, const FMaterialAsse
 #if defined(MAHO_SPIRV_ONLY) && MAHO_SPIRV_ONLY
 	// ── G-R: a hot reload of SOURCE is a dev/editor facility and does not exist in a ship build ───
 	//
-	// Same reasoning as `RegisterMaterial`: re-analysing a `.mmat` needs the compiler, and this
-	// configuration compiles that path out entirely. A shipped process changes a material by registering
-	// the newly baked `.mcmat` (which REPLACES the record), never by re-reading source.
+	// Same reasoning as `RegisterMaterial`: re-analysing a `.mmat` needs a provider, and this configuration
+	// compiles that path out entirely. A shipped process changes a material by registering the newly baked
+	// `.mcmat` (which REPLACES the record), never by re-reading source.
 	(void)Handle;
 	(void)Master;
 	if (OutDiag != nullptr)
@@ -1231,8 +1238,8 @@ bool FMaterialModule::UpdateMaterial(FMaterialHandle Handle, const FMaterialAsse
 		{
 			OutDiag->bSuccess = false;
 			OutDiag->Section  = "Template";
-			OutDiag->Message  = "no IMaterialFallbackCompiler is installed: a source hot reload needs "
-				"MaterialCompiler.dll (a shipped process hot reloads by re-registering a `.mcmat`)";
+			OutDiag->Message  = "no IMaterialFallbackCompiler is installed: a source hot reload needs a "
+				"provider (a shipped process hot reloads by re-registering a `.mcmat`)";
 		}
 		return false;
 	}
@@ -1552,7 +1559,7 @@ FMaterialHandle FMaterialModule::RegisterCookedMaterialBytes(std::span<const std
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// The reverse-registered compiler
+// The reverse-registered compiler ABI (`IMaterial.h`; nothing in this tree registers one)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
 bool FMaterialModule::HasFallbackCompiler() const noexcept
@@ -1567,12 +1574,12 @@ bool FMaterialModule::RegisterFallbackCompiler(IMaterialFallbackCompiler* Compil
 		return false;
 	}
 #if defined(MAHO_SPIRV_ONLY) && MAHO_SPIRV_ONLY
-	// ── G-R: a SPIR-V-only build REFUSES every material-compiler registration ─────────────────────
+	// ── G-R: a SPIR-V-only build REFUSES every fallback-compiler registration ──────────────────────
 	//
-	// A Shipping build neither builds `MaterialCompiler.dll` nor names it in `Config.StartupModules`, so
-	// this is the second, independent guarantee: even a hand-copied DLL cannot install itself here. With
-	// `FallbackCompiler` permanently `nullptr`, `HasFallbackCompiler()` answers `false` -- the observable
-	// the acceptance gate reads -- and the source-`.mmat` half of this module does not exist.
+	// A Shipping build has no source path at all, so this is the second, independent guarantee: even a
+	// hand-copied provider cannot install itself here. With `FallbackCompiler` permanently `nullptr`,
+	// `HasFallbackCompiler()` answers `false` -- the observable the acceptance gate reads -- and the
+	// source-`.mmat` half of this module does not exist.
 	(void)Compiler;
 	MAHO_LOG_ERROR("Material",
 		"RegisterFallbackCompiler REFUSED: this is a MAHO_SPIRV_ONLY build, which has no material compiler "
@@ -2154,13 +2161,13 @@ bool FMaterialModule::AnalyzeMaterial(const FMaterialAsset& Master,
 	OutDiag     = FMaterialCompileDiagnostic{};
 	if (FallbackCompiler == nullptr)
 	{
-		// The analyzer is a COMPILER-side pass since M3. A runtime that has no compiler cannot tell a
-		// hostile `.mmat` from a legal one, so the honest answer is a refusal -- this method never invents
-		// a second, weaker sandbox in the Runtime module.
+		// The analyzer is a cook-side pass. A runtime that has no provider cannot tell a hostile `.mmat`
+		// from a legal one, so the honest answer is a refusal -- this method never invents a second,
+		// weaker sandbox in the Runtime module.
 		OutDiag.bSuccess = false;
 		OutDiag.Section  = "Template";
 		OutDiag.Message  = "no IMaterialFallbackCompiler is installed: the static analyzer is a "
-			"compiler-side pass (MaterialCompiler.dll)";
+			"cook-side pass this build does not provide";
 		return false;
 	}
 
@@ -2183,8 +2190,8 @@ bool FMaterialModule::CompileCheck(const FMaterialAsset& Master, EVertexFactoryT
 	{
 		OutDiag.bSuccess = false;
 		OutDiag.Section  = "Template";
-		OutDiag.Message  = "no IMaterialFallbackCompiler is installed: emitting GLSL is a compiler-side "
-			"pass (MaterialCompiler.dll)";
+		OutDiag.Message  = "no IMaterialFallbackCompiler is installed: emitting GLSL is a cook-side "
+			"pass this build does not provide";
 		return false;
 	}
 
@@ -2226,7 +2233,7 @@ bool FMaterialModule::MapCompilerDiagnostic(std::string_view RawCompilerLog,
 		OutDiag.bSuccess = false;
 		OutDiag.Section  = "Template";
 		OutDiag.Message  = "no IMaterialFallbackCompiler is installed: the `#line` diagnostic mapper is a "
-			"compiler-side pass (MaterialCompiler.dll)";
+			"cook-side pass this build does not provide";
 		return false;
 	}
 	return FallbackCompiler->MapCompilerDiagnostic(RawCompilerLog, ShaderName, OutDiag);
@@ -2306,7 +2313,7 @@ void FMaterialModule::ApplyShaderCacheDirectory(IShaderProgramLibrary& ShaderLib
 	{
 		return;
 	}
-	// The disk layer is the FALLBACK compiler's. Until `ShaderProgramCompiler.dll` has registered itself,
+	// The disk layer is the FALLBACK provider's. Until a provider has registered itself,
 	// `SetFallbackCacheDirectory` is a deliberate no-op, so "the call returned" is not "the setting took".
 	// `HasFallbackCompiler()` is the observable that separates the two, and it is exactly what makes this
 	// method safe to retry from the first compile of every permutation.
@@ -2347,9 +2354,9 @@ bool FMaterialModule::CompileOneJob(MaterialDetail::FMaterialShaderJob& Job)
 		return false;
 	}
 
-	// The stage is emitted and compiled by the compiler plugin, which goes through
-	// `IShaderProgramCompiler::CompileGlsl` -- the ONE ShaderDDC. This module owns no `shaderc`, no emitter
-	// and no cache: it only files the resulting keys and words into the job.
+	// The stage is emitted and compiled by the provider, which owns the ShaderDDC it writes through. This
+	// module owns no shader compiler, no emitter and no cache: it only files the resulting keys and words
+	// into the job.
 	IShaderProgramLibrary* const ShaderLib = GetShaderProgramLibrary();
 	if (ShaderLib != nullptr)
 	{
@@ -2604,9 +2611,9 @@ FRHIPipelineHandle FMaterialModule::GetOrFallbackGraphicsPipeline(FMaterialInsta
 	Desc.VertexBindings  = std::span<const FRHIVertexBinding>(&Binding, 1u);
 	Desc.VertexAttributes = std::span<const FRHIVertexAttribute>(Attributes, 5u);
 	Desc.ColorFormat     = TargetDesc.ColorFormat;
-	// Gap #1 / 1.3: the optional MULTI-TARGET tail reaches the real pipeline too, so a `SurfaceCacheCapture`
-	// permutation that writes four attachments gets a four-target `VkPipeline`. A single-target caller keeps
-	// an empty span (its `ColorAttachmentCount` is 1) and therefore the exact pipeline it had before.
+	// Gap #1 / 1.3: the optional MULTI-TARGET tail reaches the real pipeline too, so a gbuffer permutation
+	// that writes four attachments gets a four-target `VkPipeline`. A single-target caller keeps an empty span
+	// (its `ColorAttachmentCount` is 1) and therefore the exact pipeline it had before.
 	Desc.ExtraColorFormats = ExtraAttachmentSpan(TargetDesc);
 	Desc.DepthFormat     = TargetDesc.DepthFormat;
 	Desc.PushConstantBytes = KMaterialPushConstantBytes;
@@ -2902,7 +2909,7 @@ bool FMaterialModule::RunCpuMathReferenceSelfTest(std::string& OutReport,
 		// only live where the emitter does. The header-only `EvaluateMaterial*` functions in `IMaterial.h`
 		// stay available in every process, which is what a Runtime-only sanity check should use.
 		OutReport += "SKIP: no IMaterialFallbackCompiler is installed -- the CPU math oracle is a "
-			"compiler-side pass (MaterialCompiler.dll)\n";
+			"cook-side pass this build does not provide\n";
 		return false;
 	}
 	return FallbackCompiler->RunCpuMathSelfTest(OutReport, OutFailures);
@@ -2912,14 +2919,13 @@ bool FMaterialModule::RunCpuMathReferenceSelfTest(std::string& OutReport,
 
 // `ShaderProgram` (Runtime) must be installed before `Initialize`: `Material` reaches the shader cache and
 // the baked `ShaderLibrary.bin` through `Maho::GetShaderProgramLibrary()` (the two fallback stages are
-// acquired BY ID from that library since M3). Runtime -> Runtime, so the edge is legal and adds no `.lib`.
+// acquired BY ID from that library). Runtime -> Runtime, so the edge is legal and adds no `.lib`.
 //
-// NOTHING ELSE IS NAMED HERE, and that is the point of the M3 split:
+// NOTHING ELSE IS NAMED HERE, and that is the point:
 //   - `Render` is gone (the PSOs are `IRHI::CreateGraphicsPipeline` / `CreateComputePipeline`);
-//   - `ShaderProgramCompiler` (`TYPE Compiler`) is gone (it registers itself into the library);
-//   - `MaterialCompiler` (`TYPE Compiler`) is not here either -- it reverse-registers itself into
-//     `IMaterialService` at its own `Startup()`, which is what lets a Shipping build load `Material.dll`
-//     in a process that has no compiler DLL on disk at all.
+//   - no compiler module is named at all -- the fallback stages are precompiled, and the
+//     `IMaterialFallbackCompiler` ABI in `IMaterial.h` is a hook nothing in this tree registers. That is
+//     what lets a Shipping build load `Material.dll` in a process with no shader compiler anywhere.
 static constexpr const char* KMaterialDependencies[] = { "ShaderProgram", nullptr };
 
 MAHO_IMPLEMENT_MODULE(Maho::Material::FMaterialModule, "Material", KMaterialDependencies)

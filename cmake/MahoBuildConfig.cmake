@@ -150,8 +150,8 @@ target_compile_definitions(MahoBuildConfig INTERFACE
 	# It is also mirrored into `build/ModuleManifest.json` (`buildCompiler`) and asserted by
 	# `MahoGamePlayer --version` (`shaderMode=spirv-only`), so "the ship binary has no compiler" is a
 	# machine-readable build fact instead of a claim.
-	$<$<CONFIG:Shipping>:MAHO_SPIRV_ONLY=1>
-	$<$<NOT:$<CONFIG:Shipping>>:MAHO_SPIRV_ONLY=0>
+	# All builds use precompiled SPIR-V from offline-packed ShaderLibrary.bin (no runtime compiler).
+	MAHO_SPIRV_ONLY=1
 )
 
 if(MSVC)

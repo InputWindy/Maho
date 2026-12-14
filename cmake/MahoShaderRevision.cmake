@@ -375,16 +375,10 @@ foreach(_root IN LISTS _maho_shader_revision_roots)
 	list(APPEND _maho_shader_revision_sources ${_found})
 endforeach()
 
-# The two `TYPE Compiler` modules whose PRIVATE source assembles / keys / emits a program. Their headers
-# and translation units are part of the revision because a change there changes every compiled module
-# without touching a shader -- `MaterialGlslEmitter.cpp` alone can rewrite every material pass.
-foreach(_module IN ITEMS ShaderProgramCompiler MaterialCompiler)
-	foreach(_extension IN ITEMS h cpp)
-		file(GLOB_RECURSE _found CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}"
-			"${CMAKE_SOURCE_DIR}/Plugins/Rendering/${_module}/Private/*.${_extension}")
-		list(APPEND _maho_shader_revision_sources ${_found})
-	endforeach()
-endforeach()
+# Include the offline shader pack script so any assembly/packing rule change bumps KShaderRevision.
+if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/MahoOfflineShaderPack.py")
+	list(APPEND _maho_shader_revision_sources "cmake/MahoOfflineShaderPack.py")
+endif()
 
 if(NOT _maho_shader_revision_sources)
 	message(FATAL_ERROR

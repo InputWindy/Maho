@@ -9,6 +9,7 @@
 #include "ArchetypeStorage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -18,6 +19,34 @@ namespace Detail
 {
 namespace
 {
+
+/// @brief The PROCESS-WIDE source of entity generation stamps.
+///
+/// WHY A PROCESS-WIDE STAMP AND NOT A PER-SLOT COUNTER (this is a correctness requirement, not a taste).
+/// A handle is `{Index, Generation}` and each container allocates `Index` from its OWN free list, so two
+/// containers both hand out `{0, 1}` for their first entity. Everything handle-keyed in the engine then
+/// has an ambiguous key:
+///
+///   - `GameWorld`'s persistent-identity table (`CEntityGuidRegistry`) is WORLD-WIDE by contract ("one
+///     live identity, one live part"), so it must refuse `Guid` for a second live part -- but with two
+///     containers producing identical bits it cannot even tell that the second part IS a second part;
+///   - the streaming bridge's despawn bookkeeping and every "is this the row I spawned" receipt have the
+///     same shape.
+///
+/// A monotonic stamp makes a handle name at most one entity for its whole lifetime. It is still a
+/// STALENESS stamp (a released handle never comes back, so a recycled slot can never answer for a dead
+/// object); what changes is only that two LIVE rows can no longer share a handle.
+///
+/// The counter is relaxed-atomic because two containers may be created from different threads; the
+/// ORDER of stamps carries no meaning, only their uniqueness.
+[[nodiscard]] std::uint32_t NextEntityGeneration() noexcept
+{
+	static std::atomic<std::uint32_t> Counter{ 0u };
+	const std::uint32_t Value = Counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	// `0` is the "invalid handle" generation. On the 2^32-wrap step the source re-issues `1`, which can
+	// only collide with a handle minted 4 billion allocations ago -- long dead by construction.
+	return (Value != 0u) ? Value : 1u;
+}
 
 [[nodiscard]] constexpr std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
 {
@@ -351,10 +380,9 @@ FEntity FArchetypeStorage::AllocateSlot()
 
 	FEntityLocation& Location = Locations[Index];
 	Location.bAlive = true;
-	if (Location.Generation == 0)
-	{
-		Location.Generation = 1;
-	}
+	// The stamp is minted HERE and is process-unique (`NextEntityGeneration`): reusing a slot must never
+	// reproduce a live handle, and it must not reproduce one that another container is using either.
+	Location.Generation = NextEntityGeneration();
 	return FEntity{ Index, Location.Generation };
 }
 
@@ -365,6 +393,9 @@ void FArchetypeStorage::ReleaseSlot(FEntity Entity)
 	Location.ArchetypeId = KNoArchetype;
 	Location.ChunkIndex  = 0;
 	Location.RowIndex    = 0;
+	// The authoritative stamp is re-minted when the slot is allocated again (`AllocateSlot`), so this
+	// bump only keeps the released row from matching the handle it was released with -- `bAlive` alone
+	// already answers that, and this cannot collide with a live handle because the row is not alive.
 	++Location.Generation;
 	if (Location.Generation == 0)
 	{

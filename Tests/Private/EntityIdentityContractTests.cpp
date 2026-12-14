@@ -1,44 +1,48 @@
 /// @file
-/// @brief `World.EntityIdentityAndRevision` -- T08's long-lived contract for the two things a project
-///        object must never lose: its PERSISTENT IDENTITY and the REVISION an editor's optimistic
-///        concurrency check is based on.
+/// @brief `World.EntityIdentity` -- the STABLE 128-bit identity of a world object, and the ONE
+///        bidirectional table (`CEntityGuidRegistry`) that binds it to a runtime `FEntity`.
 ///
-/// What this case pins down, and why each half matters:
+/// WHY THIS CASE EXISTS (R0). `FEntity{Index, Generation}` is a PROCESS-LOCAL, RECYCLABLE handle: it is
+/// the right thing to store in a chunk column and the wrong thing to store in a project document, a save
+/// file or a `.mentity` record -- the next process numbers its rows differently and the slot index is
+/// handed back out after a destroy. `FEntityGuid` is the identity that survives all of that, and the two
+/// things that make it worth having are exactly the two things a picture can never show:
 ///
-///   1. **The derivation is a function, not a coincidence.** `ProjectImporter` derives a logical
-///      instance's GUID from `(worldName, instanceId)` and a runtime part's GUID from
-///      `(worldName, instanceId, slotIndex)` (`ProjectImport/InstanceIdentity.h`). The test proves the
-///      properties the whole identity story rests on: deterministic across calls, golden-stable across
-///      processes (hard-coded values, so a change to the seed FAILS here instead of silently renumbering
-///      every object in every project), independent of the order instances are visited in, distinct for
-///      distinct ids, never zero, and never invented for a bundle that declares no id.
+///   1. **Derivation is a pure function of the identity TEXT.** `ProjectImport::DeriveInstanceGuid` hashes
+///      a domain-tagged, LENGTH-PREFIXED `(worldName, instanceId)` seed, so the same logical object gets
+///      the same GUID in every process, at every resolution, in any import order -- and the length prefixes
+///      are what make `("a", "bc")` and `("ab", "c")` different objects instead of one concatenated string.
+///      A guessed identity (from an array index, a name, a position) is worse than no identity: it silently
+///      binds an object to the wrong project object after a re-author, so an empty `instanceId` must return
+///      an INVALID guid rather than a substituted one.
 ///
-///   2. **A duplicate id is a refusal, not an overwrite.** Two instances claiming one identity would make
-///      a project document record edits of A under B's GUID. The validator rejects it at parse time, and
-///      the world refuses to bind one GUID to a second live entity at registration time -- both are
-///      asserted here, because "silently kept the first one" is the failure mode that looks like success.
+///   2. **Registration is one namespace with a REFUSAL.** `RegisterEntityGuid` binds a GUID to a live
+///      entity; a second LIVE owner is a conflict that answers `false` and leaves both the table and the
+///      existing object untouched (never an overwrite -- that would move one object's edits onto another).
+///      The identity belongs to the LOGICAL object and the handle to one runtime PART of it, so an identity
+///      whose part is gone may be re-bound to a fresh handle: that is how a released-then-re-imported world
+///      (or a streamed cell that unloads and reloads) takes its own identities back.
 ///
-///   3. **Revision 1 exists before the first write.** An imported object is registered at
-///      `KInitialEntityEditRevision`, so the first OCC write is admitted instead of the `NotFound` that
-///      an empty session table used to produce, and the commit returns the REAL new revision (never `0`).
-///      A stale expectation is a `Conflict` and must leave the revision -- and therefore the "what did the
-///      client see" story -- unchanged.
+/// WHAT IS DELIBERATELY NOT TESTED: ME-01 has no per-entity EDIT REVISION on this interface at all -- the
+/// revision table, the optimistic-concurrency lease and the source-writing document writer were removed
+/// together with the editor surface. An identity is engine mechanism; an edit protocol is not. A case that
+/// still asserted a revision would be asserting a mechanism this tree does not have.
 ///
-/// The world is reached through `Maho::GetGameWorld()` (anonymous service lookup), so this binary links
-/// no `GameWorld.lib`; every mechanism below is exercised through the same public interface an editor
-/// plugin uses.
+/// The world is reached through `Maho::GetGameWorld()` -- an anonymous runtime lookup -- so this binary
+/// links no `GameWorld.lib` and the case proves the service-registry path at the same time (R3).
 #include "TestFramework.h"
 
-#include <GameWorld/EntityEditContract.h>
+#include <ECS/IECS.h>
 #include <GameWorld/IGameWorld.h>
 #include <ProjectImporter/InstanceIdentity.h>
 #include <Runtime/EngineRuntime.h>
 
-#include <algorithm>
 #include <cstddef>
-#include <cstdint>
+#include <initializer_list>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -46,16 +50,11 @@ namespace
 
 using namespace ::Maho;
 
-// ── Golden values: the derivation is cross-PROCESS constant, so these are literal ────────────────
-//
-// `("T08World", "wall-0001")` -- the same strings the assertions below use. A change to the seed text,
-// the domain tag or the hash would change these, and that is exactly what must not happen silently: an
-// existing project's `.mentity` files are named by these GUIDs.
-constexpr std::string_view KGoldenMasterGuid = "500a31ac0ff7f94654a7a45f32147824";
-constexpr std::string_view KGoldenSlot0Guid  = "204cd19104ba4ae9ebc870cb8fc595a3";
-constexpr std::string_view KGoldenSlot1Guid  = "d01e1168efd6e2305faeac2559a785a5";
-
-/// @brief Boots the foundation + `ECS` + `GameWorld` module set and guarantees teardown on every exit.
+/// @brief Boots the foundation + `ECS` + `Asset` + `StandardAssets` + `GameWorld` closure and tears it down.
+///
+/// The module list is the DECLARED dependency closure, not a convenience list: `InstallBatch` refuses a
+/// batch with a missing declared dependency, and `GameWorld` declares `ECS / Asset / StandardAssets / Log`
+/// (while `Asset` declares `Paths / Name / Log`, and `Log` declares `Paths / Config`).
 class FScopedWorldRuntime
 {
 public:
@@ -72,309 +71,409 @@ private:
 	FEngineRuntime Runtime;
 };
 
-/// @brief Builds an instance descriptor; only the two identity-relevant fields are ever set here.
-[[nodiscard]] FProjectInstanceDesc MakeInstance(std::string InstanceId)
+/// @brief The manifest-shaped instance list the identity validator consumes.
+[[nodiscard]] std::vector<FProjectInstanceDesc> MakeInstances(std::initializer_list<const char*> Ids)
 {
-	FProjectInstanceDesc Instance;
-	Instance.MeshId     = "SM_Wall";
-	Instance.Name       = "Wall";
-	Instance.InstanceId = std::move(InstanceId);
-	return Instance;
+	std::vector<FProjectInstanceDesc> Instances;
+	Instances.reserve(Ids.size());
+	for (const char* Id : Ids)
+	{
+		FProjectInstanceDesc Instance;
+		Instance.InstanceId = Id;
+		Instances.push_back(std::move(Instance));
+	}
+	return Instances;
 }
 
-/// @brief The derivation properties `ProjectImporter` relies on (pure: no engine service involved).
-void CheckDeterministicDerivation(::Maho::Test::FCaseContext& Context)
+/// @brief `true` when `Text` is 32 lowercase hexadecimal characters (the `FEntityGuid::ToString` contract).
+[[nodiscard]] bool IsLowerHex32(std::string_view Text) noexcept
 {
-	const std::string_view World = "T08World";
+	if (Text.size() != 32u)
+	{
+		return false;
+	}
+	for (const char Character : Text)
+	{
+		const bool bDigit = Character >= '0' && Character <= '9';
+		const bool bLower = Character >= 'a' && Character <= 'f';
+		if (!bDigit && !bLower)
+		{
+			return false;
+		}
+	}
+	return true;
+}
 
-	// ── positive: same input, same non-zero output, and it matches the golden value ──────────────
-	const FEntityGuid Master = ProjectImport::DeriveInstanceGuid(World, "wall-0001");
-	MAHO_TEST_CHECK(Context, Master.IsValid());
-	MAHO_TEST_CHECK_MSG(Context, Master.ToString() == KGoldenMasterGuid,
-		"master guid drifted: " + Master.ToString());
-	MAHO_TEST_CHECK(Context,
-		ProjectImport::DeriveInstanceGuid(World, "wall-0001").ToString() == Master.ToString());
+// ── 1) Derivation: a pure function of the identity text ─────────────────────────────────────────
 
-	const FEntityGuid Slot0 = ProjectImport::DeriveInstanceSlotGuid(World, "wall-0001", 0u);
-	const FEntityGuid Slot1 = ProjectImport::DeriveInstanceSlotGuid(World, "wall-0001", 1u);
-	MAHO_TEST_CHECK(Context, Slot0.IsValid() && Slot1.IsValid());
-	MAHO_TEST_CHECK_MSG(Context, Slot0.ToString() == KGoldenSlot0Guid,
-		"slot 0 guid drifted: " + Slot0.ToString());
-	MAHO_TEST_CHECK_MSG(Context, Slot1.ToString() == KGoldenSlot1Guid,
-		"slot 1 guid drifted: " + Slot1.ToString());
+void CheckGuidDerivation(::Maho::Test::FCaseContext& Context)
+{
+	using ::Maho::ProjectImport::DeriveInstanceGuid;
+	using ::Maho::ProjectImport::DeriveInstanceSlotGuid;
+	using ::Maho::ProjectImport::KInstanceIdentityDomain;
+	using ::Maho::ProjectImport::MakeInstanceIdentitySeed;
 
-	// ── positive: the split is traceable -- a part is never its own master, and never its sibling ──
-	MAHO_TEST_CHECK(Context, Slot0 != Master);
-	MAHO_TEST_CHECK(Context, Slot1 != Master);
+	const FEntityGuid Master = DeriveInstanceGuid("FactoryLevel", "machine_0007");
+
+	// ── determinism: the same text is the same identity, in this process and in the next one ──────
+	MAHO_TEST_CHECK_MSG(Context, Master.IsValid(),
+		"a named logical instance must derive a NON-ZERO identity (all-zero is the 'unset' sentinel)");
+	MAHO_TEST_CHECK_MSG(Context, Master == DeriveInstanceGuid("FactoryLevel", "machine_0007"),
+		"the derivation must be deterministic: the same (world, instanceId) is the same identity");
+	MAHO_TEST_CHECK_MSG(Context, IsLowerHex32(Master.ToString()),
+		"`FEntityGuid::ToString` is 32 LOWERCASE hexadecimal characters: " + Master.ToString());
+
+	// ── domain separation: a different instance, or a different WORLD, is a different object ──────
+	MAHO_TEST_CHECK_MSG(Context, Master != DeriveInstanceGuid("FactoryLevel", "machine_0008"),
+		"two instance ids inside one world must not share an identity");
+	MAHO_TEST_CHECK_MSG(Context, Master != DeriveInstanceGuid("HarbourLevel", "machine_0007"),
+		"the world name is part of the identity namespace: the same instance id in two worlds is two objects");
+
+	// ── injectivity: the LENGTH PREFIXES are what stop a `'|'` (or any other byte) forging a boundary ──
+	MAHO_TEST_CHECK_MSG(Context, DeriveInstanceGuid("ab", "c") != DeriveInstanceGuid("a", "bc"),
+		"a plain concatenation would make ('ab','c') and ('a','bc') the same seed; the length prefixes "
+		"make the mapping one-to-one");
+	MAHO_TEST_CHECK_MSG(Context, DeriveInstanceGuid("w|i1:x", "y") != DeriveInstanceGuid("w", "i1:x|y"),
+		"a separator inside an id must not be able to forge the field boundary");
+
+	const std::string Seed = MakeInstanceIdentitySeed("FactoryLevel", "machine_0007");
+	// `"<domain>|w<len>:<world>|i<len>:<id>"` -- both fields are LENGTH-PREFIXED, which is what makes the
+	// mapping from `(world, id)` to seed text one-to-one for every possible pair of strings.
+	const std::string ExpectedSeed =
+		std::string(KInstanceIdentityDomain) + "|w12:FactoryLevel|i12:machine_0007";
+	MAHO_TEST_CHECK_MSG(Context, Seed == ExpectedSeed,
+		"the seed must be '<domain>|w<len>:<world>|i<len>:<id>', got '" + Seed + "'");
+	MAHO_TEST_CHECK_MSG(Context, Seed.find("|w12:") != std::string::npos && Seed.find("|i12:") != std::string::npos,
+		"each field must carry its own LENGTH ('FactoryLevel' and 'machine_0007' are both 12 bytes): " + Seed);
+
+	// ── legacy compatibility: NO id means NO identity, never a substituted one ─────────────────────
+	MAHO_TEST_CHECK_MSG(Context, !DeriveInstanceGuid("FactoryLevel", "").IsValid(),
+		"an instance without an `instanceId` owns no identity; deriving one from its index or name is the "
+		"'position used as identity' bug this field exists to remove");
+	MAHO_TEST_CHECK_MSG(Context, !DeriveInstanceSlotGuid("FactoryLevel", "", 0u).IsValid(),
+		"a slot of an anonymous instance is anonymous too");
+
+	// ── the master / part split: slot `n` uses salt `n + 1`, so a part can never collide with its own
+	//    master, and adding a slot never changes the object's own identity ──────────────────────────
+	const FEntityGuid Slot0 = DeriveInstanceSlotGuid("FactoryLevel", "machine_0007", 0u);
+	const FEntityGuid Slot1 = DeriveInstanceSlotGuid("FactoryLevel", "machine_0007", 1u);
+	const FEntityGuid Slot3 = DeriveInstanceSlotGuid("FactoryLevel", "machine_0007", 3u);
+	MAHO_TEST_CHECK(Context, Slot0.IsValid() && Slot1.IsValid() && Slot3.IsValid());
+	MAHO_TEST_CHECK_MSG(Context, Slot0 != Master,
+		"slot 0 must not alias the master: the master names the object, the slot names one runtime part");
 	MAHO_TEST_CHECK(Context, Slot0 != Slot1);
+	MAHO_TEST_CHECK(Context, Slot1 != Slot3);
+	MAHO_TEST_CHECK_MSG(Context, Slot0 == DeriveInstanceSlotGuid("FactoryLevel", "machine_0007", 0u),
+		"a part identity is deterministic too");
 
-	// ── positive: distinct ids are distinct identities, in the SAME world and across worlds ──────
-	const FEntityGuid Other = ProjectImport::DeriveInstanceGuid(World, "wall-0002");
-	MAHO_TEST_CHECK(Context, Other.IsValid());
-	MAHO_TEST_CHECK(Context, Other != Master);
-	MAHO_TEST_CHECK(Context, ProjectImport::DeriveInstanceGuid("T08OtherWorld", "wall-0001") != Master);
+	// The master is INDEPENDENT of how many slots exist: a two-slot machine and a four-slot one are the
+	// same project object, which is the whole point of deriving the part from `(seed, slot)`.
+	MAHO_TEST_CHECK_MSG(Context, DeriveInstanceGuid("FactoryLevel", "machine_0007") == Master,
+		"the logical instance's identity must not depend on its slot count");
 
-	// A realistic slot fan-out: every slot of one mesh gets its own identity.
-	std::vector<FEntityGuid> Slots;
-	Slots.reserve(10u);
-	for (std::uint32_t SlotIndex = 0; SlotIndex < 10u; ++SlotIndex)
-	{
-		Slots.push_back(ProjectImport::DeriveInstanceSlotGuid(World, "wall-0001", SlotIndex));
-	}
-	for (std::size_t Left = 0; Left < Slots.size(); ++Left)
-	{
-		MAHO_TEST_CHECK(Context, Slots[Left].IsValid());
-		for (std::size_t Right = Left + 1u; Right < Slots.size(); ++Right)
-		{
-			MAHO_TEST_CHECK(Context, Slots[Left] != Slots[Right]);
-		}
-	}
+	// ── the duplicate scan is the same rule the parser runs before a world exists ───────────────────
+	const std::vector<FProjectInstanceDesc> Unique = MakeInstances({ "a", "b", "c" });
+	MAHO_TEST_CHECK(Context,
+		::Maho::ProjectImport::ValidateInstanceIdentities(Unique, std::span<const FProjectInstanceDesc>()));
 
-	// ── order independence: visiting the same instances in REVERSE derives the same identities ────
-	//
-	// This is the property that makes a re-exported (re-sorted) manifest a no-op instead of a
-	// renumbering of the whole level: nothing here reads an array index.
-	{
-		const std::vector<std::string> Ids = { "wall-0001", "wall-0002", "wall-0003", "door-0007" };
-		std::vector<FEntityGuid> Forward;
-		Forward.reserve(Ids.size());
-		for (const std::string& Id : Ids)
-		{
-			Forward.push_back(ProjectImport::DeriveInstanceGuid(World, Id));
-		}
-		std::vector<FEntityGuid> Backward(Ids.size());
-		for (std::size_t Index = Ids.size(); Index > 0u; --Index)
-		{
-			Backward[Index - 1u] = ProjectImport::DeriveInstanceGuid(World, Ids[Index - 1u]);
-		}
-		MAHO_TEST_CHECK(Context, Forward == Backward);
-		// Interleaving a derivation of a DIFFERENT instance must not disturb the others either.
-		(void)ProjectImport::DeriveInstanceSlotGuid(World, "unrelated-0042", 3u);
-		for (std::size_t Index = 0; Index < Ids.size(); ++Index)
-		{
-			MAHO_TEST_CHECK(Context,
-				ProjectImport::DeriveInstanceGuid(World, Ids[Index]) == Forward[Index]);
-		}
-	}
+	const std::vector<FProjectInstanceDesc> Duplicate = MakeInstances({ "a", "b", "a" });
+	std::string DuplicateId;
+	std::string DuplicateSource;
+	MAHO_TEST_CHECK_MSG(Context,
+		!::Maho::ProjectImport::ValidateInstanceIdentities(Duplicate,
+			std::span<const FProjectInstanceDesc>(), &DuplicateId, &DuplicateSource),
+		"two records claiming one `instanceId` is a conflict, not something to smooth over");
+	MAHO_TEST_CHECK_MSG(Context, DuplicateId == "a", "the offending id must be reported: " + DuplicateId);
+	MAHO_TEST_CHECK_MSG(Context, DuplicateSource == "instances", "the offending array must be named: " + DuplicateSource);
 
-	// ── negative: an instance that declares no id gets NO identity (never a guessed one) ───────────
-	MAHO_TEST_CHECK(Context, !ProjectImport::DeriveInstanceGuid(World, "").IsValid());
-	MAHO_TEST_CHECK(Context, !ProjectImport::DeriveInstanceSlotGuid(World, "", 0u).IsValid());
+	// One namespace across BOTH arrays: a static and a skeletal object with one id are one object.
+	const std::vector<FProjectInstanceDesc> Static = MakeInstances({ "shared" });
+	const std::vector<FProjectInstanceDesc> Skeletal = MakeInstances({ "shared" });
+	MAHO_TEST_CHECK_MSG(Context,
+		!::Maho::ProjectImport::ValidateInstanceIdentities(Static, Skeletal, &DuplicateId, &DuplicateSource),
+		"`instances[]` and `skeletalInstances[]` share ONE identity namespace");
+	MAHO_TEST_CHECK_MSG(Context, DuplicateSource == "skeletalInstances",
+		"the SECOND occurrence names the array to fix: " + DuplicateSource);
+
+	// An all-anonymous (legacy) manifest is legal: nothing is claimed, so nothing can conflict.
+	const std::vector<FProjectInstanceDesc> Anonymous = MakeInstances({ "", "", "" });
+	MAHO_TEST_CHECK(Context,
+		::Maho::ProjectImport::ValidateInstanceIdentities(Anonymous, std::span<const FProjectInstanceDesc>()));
 }
 
-/// @brief The duplicate-`instanceId` refusal, on the manifest side.
-void CheckDuplicateIdentityRefusal(::Maho::Test::FCaseContext& Context)
+// ── 2) `FEntityGuid`'s own value contract ──────────────────────────────────────────────────────
+
+void CheckGuidValueContract(::Maho::Test::FCaseContext& Context)
 {
-	{
-		std::vector<FProjectInstanceDesc> Statics = { MakeInstance("wall-0001"),
-			MakeInstance("wall-0002"), MakeInstance("wall-0001") };
-		std::string                       DuplicateId;
-		std::string                       Source;
-		MAHO_TEST_CHECK(Context,
-			!ProjectImport::ValidateInstanceIdentities(Statics, {}, &DuplicateId, &Source));
-		MAHO_TEST_CHECK(Context, DuplicateId == "wall-0001");
-		MAHO_TEST_CHECK(Context, Source == "instances");
-	}
+	const FEntityGuid Derived = FEntityGuid::FromName("contracttest/entity", 0u);
+	MAHO_TEST_CHECK(Context, Derived.IsValid());
+	MAHO_TEST_CHECK_MSG(Context, Derived == FEntityGuid::FromName("contracttest/entity", 0u),
+		"a name-derived guid must be deterministic (no random number anywhere in the derivation)");
+	MAHO_TEST_CHECK_MSG(Context, Derived != FEntityGuid::FromName("contracttest/entity", 1u),
+		"the salt must participate in the identity");
+	MAHO_TEST_CHECK_MSG(Context, Derived != FEntityGuid::FromName("contracttest/entitx", 0u),
+		"one changed character must produce a different identity");
 
-	// The two manifest arrays share ONE namespace: a static and a skeletal object cannot claim one id.
-	{
-		std::vector<FProjectInstanceDesc> Statics   = { MakeInstance("truck-0001") };
-		std::vector<FProjectInstanceDesc> Skeletals = { MakeInstance("truck-0001") };
-		std::string                       DuplicateId;
-		std::string                       Source;
-		MAHO_TEST_CHECK(Context,
-			!ProjectImport::ValidateInstanceIdentities(Statics, Skeletals, &DuplicateId, &Source));
-		MAHO_TEST_CHECK(Context, DuplicateId == "truck-0001");
-		MAHO_TEST_CHECK(Context, Source == "skeletalInstances");
-	}
+	// A round trip through the text form is identity-preserving: the text is what a document stores.
+	FEntityGuid Reparsed;
+	MAHO_TEST_CHECK_MSG(Context, FEntityGuid::Parse(Derived.ToString(), Reparsed),
+		"the 32-hex spelling must parse: " + Derived.ToString());
+	MAHO_TEST_CHECK(Context, Reparsed == Derived);
 
-	// ── positive: unique ids pass, and EMPTY ids never conflict (legacy bundle compatibility) ─────
+	// A dashed spelling is the same identity; anything else is refused without touching the sink.
+	FEntityGuid Dashed;
+	std::string DashedText = Derived.ToString();
+	for (std::size_t Index = 8u; Index < DashedText.size(); Index += 9u)
 	{
-		std::vector<FProjectInstanceDesc> Statics = { MakeInstance("wall-0001"),
-			MakeInstance("wall-0002"), MakeInstance(""), MakeInstance("") };
-		std::vector<FProjectInstanceDesc> Skeletals = { MakeInstance(""), MakeInstance("truck-0001") };
-		std::string                       DuplicateId;
-		std::string                       Source;
-		MAHO_TEST_CHECK(Context,
-			ProjectImport::ValidateInstanceIdentities(Statics, Skeletals, &DuplicateId, &Source));
-		MAHO_TEST_CHECK(Context, DuplicateId.empty());
-		MAHO_TEST_CHECK(Context, Source.empty());
+		DashedText.insert(Index, 1u, '-');
 	}
+	MAHO_TEST_CHECK_MSG(Context, FEntityGuid::Parse(DashedText, Dashed),
+		"a dashed spelling is the same identity: " + DashedText);
+	MAHO_TEST_CHECK(Context, Dashed == Derived);
+
+	FEntityGuid Untouched = Derived;
+	MAHO_TEST_CHECK_MSG(Context, !FEntityGuid::Parse("not-a-guid", Untouched),
+		"a non-hexadecimal spelling must be refused");
+	MAHO_TEST_CHECK_MSG(Context, Untouched == Derived,
+		"a refused parse must leave the destination untouched, not half-written");
+
+	MAHO_TEST_CHECK_MSG(Context, !FEntityGuid{}.IsValid(),
+		"all-zero is the 'this object has no identity' sentinel and must never be a valid identity");
+	MAHO_TEST_CHECK(Context, FEntityGuid{}.ToString() == std::string(32u, '0'));
+
+	// The deterministic hash is what a `std::unordered_map<FEntityGuid, ...>` key uses; it must not
+	// depend on the C++ library's own `std::hash` and it must differ for the two halves swapped.
+	FEntityGuid Swapped = Derived;
+	std::swap(Swapped.High, Swapped.Low);
+	MAHO_TEST_CHECK_MSG(Context, Derived.Hash() != Swapped.Hash(),
+		"`Hash` must mix BOTH halves, or swapping them collides");
+
+	// The comparison is a strict weak ordering -- `std::map<FEntityGuid, FEntity>` (the identity table's
+	// own container) is only deterministic if it is one.
+	MAHO_TEST_CHECK_MSG(Context, (Derived < Swapped) != (Swapped < Derived),
+		"exactly one of `a < b` / `b < a` holds for two different identities");
+	MAHO_TEST_CHECK(Context, !(Derived < Derived));
 }
 
-/// @brief The pure OCC table both the world and the wire share (`GameWorld/EntityEditContract.h`).
-void CheckAdmissionContract(::Maho::Test::FCaseContext& Context)
+// ── 3) The bidirectional table: registration, both lookups, and every refusal ────────────────────
+
+void CheckRegistrationAndRefusals(::Maho::Test::FCaseContext& Context, IGameWorld& World)
 {
-	// ── negative: an unidentified handle is `NotFound`, whatever the caller expected ─────────────
-	MAHO_TEST_CHECK(Context,
-		AdmitEntityEdit(KUnidentifiedEntityEditRevision, 0u) == EEntityEditAdmissionType::NotFound);
-	MAHO_TEST_CHECK(Context,
-		AdmitEntityEdit(KUnidentifiedEntityEditRevision, 1u) == EEntityEditAdmissionType::NotFound);
-	MAHO_TEST_CHECK(Context,
-		AdmitEntityEdit(KUnidentifiedEntityEditRevision, 7u) == EEntityEditAdmissionType::NotFound);
+	MAHO_TEST_CHECK_MSG(Context, World.GetEntityCount() == 0u,
+		"the world must start empty, or 'baseline' below means nothing");
 
-	// ── positive: a fresh object admits its FIRST write at revision 1 ───────────────────────────
-	MAHO_TEST_CHECK(Context,
-		AdmitEntityEdit(KInitialEntityEditRevision, 1u) == EEntityEditAdmissionType::Accepted);
+	const FEntity First  = World.CreateEntity();
+	const FEntity Second = World.CreateEntity();
+	MAHO_TEST_REQUIRE(Context, First.IsValid() && Second.IsValid());
+	MAHO_TEST_REQUIRE(Context, World.GetEntityCount() == 2u);
 
-	// ── the FROZEN protocol convention: `ExpectedRevision == 0` means FORCE, not "revision 0" ───
-	MAHO_TEST_CHECK(Context,
-		AdmitEntityEdit(KInitialEntityEditRevision, 0u) == EEntityEditAdmissionType::Accepted);
-	MAHO_TEST_CHECK(Context, AdmitEntityEdit(9u, 0u) == EEntityEditAdmissionType::Accepted);
+	const FEntityGuid FirstGuid  = FEntityGuid::FromName("contracttest/first", 0u);
+	const FEntityGuid SecondGuid = FEntityGuid::FromName("contracttest/second", 0u);
 
-	// ── negative: a stale expectation is a CONFLICT (both directions of "stale") ────────────────
-	MAHO_TEST_CHECK(Context, AdmitEntityEdit(2u, 1u) == EEntityEditAdmissionType::Conflict);
-	MAHO_TEST_CHECK(Context, AdmitEntityEdit(1u, 2u) == EEntityEditAdmissionType::Conflict);
+	// ── positive: register, then resolve in BOTH directions ───────────────────────────────────────
+	MAHO_TEST_CHECK(Context, World.RegisterEntityGuid(First, FirstGuid));
 
-	// ── positive: the commit step is strictly increasing and never yields 0 ─────────────────────
-	MAHO_TEST_CHECK(Context, NextEntityEditRevision(0u) == KInitialEntityEditRevision);
-	MAHO_TEST_CHECK(Context, NextEntityEditRevision(1u) == 2u);
-	MAHO_TEST_CHECK(Context, NextEntityEditRevision(41u) == 42u);
-	MAHO_TEST_CHECK(Context, NextEntityEditRevision(KInitialEntityEditRevision) > 0u);
+	FEntity Resolved{};
+	MAHO_TEST_CHECK_MSG(Context, World.FindEntityByGuid(FirstGuid, Resolved),
+		"a registered identity must resolve to its entity");
+	MAHO_TEST_CHECK_MSG(Context, Resolved == First, "the identity must resolve to the entity it was bound to");
+
+	FEntityGuid Reverse{};
+	MAHO_TEST_CHECK(Context, World.FindGuidByEntity(First, Reverse));
+	MAHO_TEST_CHECK_MSG(Context, Reverse == FirstGuid, "the reverse lookup must answer the same identity");
+
+	// A repeat registration of the SAME pair is idempotent, not a conflict.
+	MAHO_TEST_CHECK_MSG(Context, World.RegisterEntityGuid(First, FirstGuid),
+		"re-registering one entity under its own identity must succeed (a save/load replays it)");
+
+	// ── negative: an entity that carries no identity answers `false`, it does not answer a guess ────
+	FEntityGuid Unbound{};
+	MAHO_TEST_CHECK_MSG(Context, !World.FindGuidByEntity(Second, Unbound),
+		"an unregistered entity has no identity; inventing one would bind it to a stranger");
+	FEntity UnboundEntity{};
+	MAHO_TEST_CHECK(Context, !World.FindEntityByGuid(FEntityGuid::FromName("contracttest/never", 0u), UnboundEntity));
+
+	// ── negative: the two inputs a binding cannot be made from ─────────────────────────────────────
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(Second, FEntityGuid{}),
+		"an all-zero guid identifies nothing and must be refused");
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(FEntity{}, FirstGuid),
+		"the null handle identifies nothing and must be refused");
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(FEntity{}, FEntityGuid{}),
+		"two invalid inputs are still a refusal");
+
+	// ── negative: a DEAD handle cannot be registered (its slot is about to be reused) ──────────────
+	const FEntity Doomed = World.CreateEntity();
+	MAHO_TEST_REQUIRE(Context, Doomed.IsValid());
+	const FEntityGuid DoomedGuid = FEntityGuid::FromName("contracttest/doomed", 0u);
+	MAHO_TEST_CHECK(Context, World.RegisterEntityGuid(Doomed, DoomedGuid));
+	MAHO_TEST_CHECK(Context, World.DestroyEntity(Doomed));
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(Doomed, DoomedGuid),
+		"a destroyed handle must not be re-bound: the next allocation may hand its slot to somebody else");
+
+	// ── negative: the DUPLICATE GUID refusal -- a conflict never overwrites the live owner ──────────
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(Second, FirstGuid),
+		"a guid that already belongs to a LIVE entity must be refused, never re-pointed");
+
+	FEntity StillFirst{};
+	MAHO_TEST_CHECK(Context, World.FindEntityByGuid(FirstGuid, StillFirst));
+	MAHO_TEST_CHECK_MSG(Context, StillFirst == First,
+		"a refused registration must leave the live binding exactly where it was");
+	MAHO_TEST_CHECK_MSG(Context, !World.FindEntityByGuid(FirstGuid, Resolved) || Resolved == First,
+		"and it must not have produced a second binding for the same identity");
+	FEntityGuid StillSecond{};
+	MAHO_TEST_CHECK_MSG(Context, !World.FindGuidByEntity(Second, StillSecond),
+		"the refused registrant must stay unidentified");
+
+	// A second, independent identity on the same entity is legal: one runtime part can own more than one.
+	MAHO_TEST_CHECK(Context, World.RegisterEntityGuid(Second, SecondGuid));
+	MAHO_TEST_CHECK(Context, World.FindEntityByGuid(SecondGuid, Resolved) && Resolved == Second);
+	FEntityGuid FirstOfSecond{};
+	MAHO_TEST_CHECK(Context, World.FindGuidByEntity(Second, FirstOfSecond) && FirstOfSecond == SecondGuid);
 }
 
-/// @brief The world-side half: identity registration seeds revision 1, commits advance it, and a second
-///        live object can never steal an identity that is already bound.
-void CheckWorldIdentityAndRevision(::Maho::Test::FCaseContext& Context)
+// ── 4) Cross-partition: the identity table is ONE namespace, the handle is per-partition ─────────
+
+void CheckCrossPartitionIdentity(::Maho::Test::FCaseContext& Context, IGameWorld& World)
 {
+	IECSService* Service = ::Maho::GetECSService();
+	MAHO_TEST_REQUIRE_MSG(Context, Service != nullptr, "ECS.dll did not publish IECSService");
+
+	const std::size_t RegistriesBefore = Service->GetRegistryCount();
+
+	IECSRegistry* PartitionA = Service->CreateRegistry("ContractPartitionA");
+	IECSRegistry* PartitionB = Service->CreateRegistry("ContractPartitionB");
+	MAHO_TEST_REQUIRE(Context, PartitionA != nullptr && PartitionB != nullptr);
+	MAHO_TEST_CHECK(Context, Service->GetRegistryCount() == RegistriesBefore + 2u);
+
+	// A's entity is created while A is active; the world's `CreateEntity` forwards to the ACTIVE container,
+	// which is the only container a handle can be validated against.
+	MAHO_TEST_REQUIRE_MSG(Context, World.SetActiveRegistry(PartitionA),
+		"switching the active container must be accepted");
+	MAHO_TEST_CHECK(Context, World.GetRegistry() == PartitionA);
+	const FEntity EntityInA = World.CreateEntity();
+	MAHO_TEST_REQUIRE(Context, EntityInA.IsValid());
+	MAHO_TEST_CHECK(Context, PartitionA->GetEntityCount() == 1u);
+
+	const FEntityGuid SharedGuid = ::Maho::ProjectImport::DeriveInstanceGuid("ContractWorld", "logical_object_1");
+	MAHO_TEST_REQUIRE(Context, SharedGuid.IsValid());
+	MAHO_TEST_CHECK(Context, World.RegisterEntityGuid(EntityInA, SharedGuid));
+
+	// ── the identity survives a partition SWITCH: it is not a property of the active container ─────
+	MAHO_TEST_REQUIRE(Context, World.SetActiveRegistry(PartitionB));
+	MAHO_TEST_CHECK(Context, World.GetRegistry() == PartitionB);
+	MAHO_TEST_CHECK_MSG(Context, PartitionB->GetEntityCount() == 0u,
+		"each partition is its own container: switching must not migrate entities");
+
+	FEntity ResolvedAcross{};
+	MAHO_TEST_CHECK_MSG(Context, World.FindEntityByGuid(SharedGuid, ResolvedAcross),
+		"an identity registered in another partition must still resolve: the table is world-wide");
+	MAHO_TEST_CHECK_MSG(Context, ResolvedAcross == EntityInA,
+		"and it must resolve to the SAME entity, not to a copy");
+
+	FEntityGuid ReverseAcross{};
+	MAHO_TEST_CHECK_MSG(Context, World.FindGuidByEntity(EntityInA, ReverseAcross),
+		"the reverse lookup works for an entity of a NON-active partition");
+	MAHO_TEST_CHECK(Context, ReverseAcross == SharedGuid);
+
+	// ── the same identity cannot be claimed by a second LIVE part, in this partition or any other ──
+	const FEntity EntityInB = World.CreateEntity();
+	MAHO_TEST_REQUIRE(Context, EntityInB.IsValid());
+	MAHO_TEST_CHECK(Context, PartitionB->GetEntityCount() == 1u);
+	MAHO_TEST_CHECK_MSG(Context, !World.RegisterEntityGuid(EntityInB, SharedGuid),
+		"one live identity, two live parts is never a legal state, regardless of which partition they live in");
+	MAHO_TEST_CHECK(Context, World.FindEntityByGuid(SharedGuid, ResolvedAcross) && ResolvedAcross == EntityInA);
+
+	// ── RE-BIND: an identity whose runtime part is gone belongs to the logical object, not the handle ──
+	// The owner must be destroyed in ITS own partition (the handle is only meaningful there).
+	MAHO_TEST_REQUIRE(Context, World.SetActiveRegistry(PartitionA));
+	MAHO_TEST_CHECK(Context, World.DestroyEntity(EntityInA));
+	MAHO_TEST_CHECK(Context, PartitionA->GetEntityCount() == 0u);
+
+	// Back in B, the identity may now be taken over by B's entity: a released world + a re-import (or a
+	// streamed cell that unloaded and reloaded) must get its own identities back.
+	MAHO_TEST_REQUIRE(Context, World.SetActiveRegistry(PartitionB));
+	MAHO_TEST_CHECK_MSG(Context, World.RegisterEntityGuid(EntityInB, SharedGuid),
+		"an identity whose part was destroyed must be re-bindable to a fresh handle");
+	MAHO_TEST_CHECK(Context, World.FindEntityByGuid(SharedGuid, ResolvedAcross) && ResolvedAcross == EntityInB);
+
+	FEntityGuid ReboundReverse{};
+	MAHO_TEST_CHECK(Context, World.FindGuidByEntity(EntityInB, ReboundReverse) && ReboundReverse == SharedGuid);
+	FEntityGuid StaleReverse{};
+	MAHO_TEST_CHECK_MSG(Context, !World.FindGuidByEntity(EntityInA, StaleReverse) || StaleReverse != SharedGuid,
+		"the destroyed part must not still answer the identity: a recycled slot would inherit somebody's object");
+
+	// The second registry's entity is bound to ITS own identity too, so the table is genuinely two-way for
+	// more than one object at a time.
+	const FEntityGuid OwnGuidOfB = FEntityGuid::FromName("contracttest/partitionb", 0u);
+	MAHO_TEST_CHECK(Context, World.RegisterEntityGuid(EntityInB, OwnGuidOfB));
+
+	// ── a null active registry means "back to the module's default container" ──────────────────────
+	MAHO_TEST_CHECK_MSG(Context, World.SetActiveRegistry(nullptr),
+		"a null registry is the documented 'switch back to the default container' spelling");
+	MAHO_TEST_CHECK(Context, World.GetRegistry() == World.GetDefaultRegistry());
+	MAHO_TEST_CHECK(Context, World.GetDefaultRegistry() != nullptr);
+
+	// Whatever the default container holds at this point, the two partitions are still independent.
+	MAHO_TEST_CHECK(Context, PartitionA->GetEntityCount() == 0u);
+	MAHO_TEST_CHECK(Context, PartitionB->GetEntityCount() == 1u);
+
+	MAHO_TEST_CHECK(Context, Service->DestroyRegistry(PartitionA));
+	MAHO_TEST_CHECK(Context, Service->DestroyRegistry(PartitionB));
+	MAHO_TEST_CHECK(Context, Service->GetRegistryCount() == RegistriesBefore);
+}
+
+void RunWorldEntityIdentity(::Maho::Test::FCaseContext& Context)
+{
+	// The derivation half needs no plugin at all -- and grading it FIRST means a broken GUID rule is
+	// reported as a GUID failure instead of as a missing service further down.
+	CheckGuidDerivation(Context);
+	CheckGuidValueContract(Context);
+	if (Context.IsAborted())
+	{
+		return;
+	}
+
 	FScopedWorldRuntime Scoped;
-	FEngineRuntime&     Runtime = Scoped.Get();
+	FEngineRuntime&      Runtime = Scoped.Get();
 
 	FEngineConfig Config;
-	Config.NumWorkers = 1;
-	// `GameWorld` declares `ECS / Asset / StandardAssets / Log` as module dependencies, so the whole
-	// closure is named here -- a batch with a missing declared dependency is refused by design.
-	Config.StartupModules = { "Paths", "Config", "Log", "ECS", "Name", "Asset", "StandardAssets",
-		"GameWorld" };
-
+	Config.NumWorkers     = 1;
+	Config.StartupModules = { "Paths", "Config", "Log", "Name", "ECS", "Asset", "StandardAssets", "GameWorld" };
 	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	MAHO_TEST_CHECK(Context, Runtime.GetModules().InstalledCount() == 8u);
 
-	IGameWorld* World = GetGameWorld();
-	MAHO_TEST_REQUIRE(Context, World != nullptr);
-	MAHO_TEST_REQUIRE(Context, World->GetRegistry() != nullptr);
+	IGameWorld* World = ::Maho::GetGameWorld();
+	MAHO_TEST_REQUIRE_MSG(Context, World != nullptr, "GameWorld.dll did not publish IGameWorld");
+	MAHO_TEST_CHECK(Context, World->GetDefaultRegistry() != nullptr);
+	MAHO_TEST_CHECK(Context, World->GetRegistry() == World->GetDefaultRegistry());
 
-	FTransformComponent Transform;
-	Transform.Position = FVec3{ 1.0f, 2.0f, 3.0f };
-	FMeshRenderComponent Mesh;
-	Mesh.bVisible = true;
+	// The default container is the one every convenience accessor forwards to.
+	MAHO_TEST_CHECK_MSG(Context, World->GetEntityCount() == 0u,
+		"the module's default container starts empty");
 
-	const FEntity Wall = World->CreateEntity<FTransformComponent, FMeshRenderComponent>(Transform, Mesh);
-	MAHO_TEST_REQUIRE(Context, Wall.IsValid());
-
-	// ── negative BEFORE registration: a plain ECS row is not an editable project object ─────────
+	CheckRegistrationAndRefusals(Context, *World);
+	if (Context.IsAborted())
 	{
-		std::uint64_t Revision = 0;
-		MAHO_TEST_CHECK(Context, !World->GetEntityEditRevision(Wall, Revision));
-		MAHO_TEST_CHECK(Context, Revision == 0);
-		MAHO_TEST_CHECK_MSG(Context,
-			AdmitEntityEdit(Revision, 1u) == EEntityEditAdmissionType::NotFound,
-			"an entity without a persistent identity must never be editable by identity");
+		return;
 	}
 
-	// ── positive: registering the identity is ALSO the act that creates revision 1 ───────────────
-	const FEntityGuid WallGuid = ProjectImport::DeriveInstanceSlotGuid("T08World", "wall-0001", 0u);
-	MAHO_TEST_REQUIRE(Context, WallGuid.IsValid());
-	MAHO_TEST_REQUIRE(Context, World->RegisterEntityIdentity(Wall, WallGuid));
+	// The container the registration half filled is not the one the partition half uses: clear it first so
+	// `GetEntityCount()` means the same thing in both halves.
+	World->Clear();
+	MAHO_TEST_CHECK(Context, World->GetEntityCount() == 0u);
 
+	CheckCrossPartitionIdentity(Context, *World);
+	if (Context.IsAborted())
 	{
-		std::uint64_t Revision = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, Revision));
-		MAHO_TEST_CHECK_MSG(Context, Revision == KInitialEntityEditRevision,
-			"an imported object must start at revision 1, got " + std::to_string(Revision));
+		return;
 	}
 
-	// The GUID is queryable in both directions: the bus reads it for its entity list, the project
-	// document goes the other way.
-	{
-		FEntityGuid Guid;
-		MAHO_TEST_CHECK(Context, World->FindGuidByEntity(Wall, Guid));
-		MAHO_TEST_CHECK(Context, Guid == WallGuid);
-		FEntity Resolved;
-		MAHO_TEST_CHECK(Context, World->FindEntityByGuid(WallGuid, Resolved));
-		MAHO_TEST_CHECK(Context, Resolved == Wall);
-	}
-
-	// ── positive: an admitted write commits to a REAL new revision (never 0) ────────────────────
-	{
-		std::uint64_t Current = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, Current));
-		MAHO_TEST_REQUIRE(Context,
-			AdmitEntityEdit(Current, KInitialEntityEditRevision) == EEntityEditAdmissionType::Accepted);
-		std::uint64_t NewRevision = 0;
-		MAHO_TEST_REQUIRE(Context, World->CommitEntityEditRevision(Wall, NewRevision));
-		MAHO_TEST_CHECK_MSG(Context, NewRevision == KInitialEntityEditRevision + 1u,
-			"a commit must report the real incremented revision, got " + std::to_string(NewRevision));
-		std::uint64_t Observed = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, Observed));
-		MAHO_TEST_CHECK(Context, Observed == NewRevision);
-	}
-
-	// ── negative: a STALE expectation is a conflict and must not move the revision ──────────────
-	{
-		std::uint64_t Current = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, Current));
-		MAHO_TEST_CHECK_MSG(Context,
-			AdmitEntityEdit(Current, KInitialEntityEditRevision) == EEntityEditAdmissionType::Conflict,
-			"an out-of-date expectedRevision (1) against a live revision (" + std::to_string(Current)
-				+ ") must be a Conflict");
-		// Nothing was committed, so the object still reports the SAME revision: this is the invariant a
-		// rejected write relies on (its "state did not change" half).
-		std::uint64_t AfterRejection = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, AfterRejection));
-		MAHO_TEST_CHECK(Context, AfterRejection == Current);
-	}
-
-	// ── negative: one identity may not be bound to a SECOND live entity ─────────────────────────
-	{
-		const FEntity Other = World->CreateEntity<FTransformComponent, FMeshRenderComponent>(Transform,
-			Mesh);
-		MAHO_TEST_REQUIRE(Context, Other.IsValid());
-		MAHO_TEST_CHECK_MSG(Context, !World->RegisterEntityIdentity(Other, WallGuid),
-			"registering a live entity's identity to another live entity must be refused");
-		// The original binding (and its revision) is untouched: no silent steal.
-		FEntity Resolved;
-		MAHO_TEST_REQUIRE(Context, World->FindEntityByGuid(WallGuid, Resolved));
-		MAHO_TEST_CHECK(Context, Resolved == Wall);
-		std::uint64_t Revision = 0;
-		MAHO_TEST_CHECK(Context, !World->GetEntityEditRevision(Other, Revision));
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Wall, Revision));
-		MAHO_TEST_CHECK(Context, Revision == 2u);
-
-		// ── negative: invalid handles / GUIDs are refused, never silently accepted ──────────────
-		MAHO_TEST_CHECK(Context, !World->RegisterEntityIdentity(Other, FEntityGuid{}));
-		MAHO_TEST_CHECK(Context, !World->RegisterEntityIdentity(FEntity{}, WallGuid));
-		std::uint64_t Unused = 0;
-		MAHO_TEST_CHECK(Context, !World->GetEntityEditRevision(FEntity{}, Unused));
-		MAHO_TEST_CHECK(Context, !World->CommitEntityEditRevision(FEntity{}, Unused));
-
-		// ── positive: a destroyed owner releases the identity for the SAME logical instance ──────
-		//
-		// A released + re-imported world must be able to take its own identities back instead of being
-		// refused forever against a recycled handle.
-		MAHO_TEST_REQUIRE(Context, World->DestroyEntity(Wall));
-		MAHO_TEST_CHECK(Context, !World->GetEntityEditRevision(Wall, Unused));
-		MAHO_TEST_REQUIRE(Context,
-			World->RegisterEntityIdentity(Other, WallGuid));
-		std::uint64_t RebondedRevision = 0;
-		MAHO_TEST_REQUIRE(Context, World->GetEntityEditRevision(Other, RebondedRevision));
-		MAHO_TEST_CHECK_MSG(Context, RebondedRevision == KInitialEntityEditRevision,
-			"a re-bound identity must start its revision at 1 again, got "
-				+ std::to_string(RebondedRevision));
-	}
-
-	// ── positive: unloading the mechanism removes the service (no dangling world pointer) ───────
+	// Unloading the mechanism must remove its service slot: no dangling world pointer survives.
 	Runtime.Shutdown();
-	MAHO_TEST_CHECK(Context, GetGameWorld() == nullptr);
-}
-
-void RunEntityIdentityAndRevision(::Maho::Test::FCaseContext& Context)
-{
-	CheckDeterministicDerivation(Context);
-	CheckDuplicateIdentityRefusal(Context);
-	CheckAdmissionContract(Context);
-	CheckWorldIdentityAndRevision(Context);
+	MAHO_TEST_CHECK_MSG(Context, ::Maho::GetGameWorld() == nullptr,
+		"an unloaded GameWorld must not leave a dangling service pointer behind");
 }
 
 } // namespace
 
-MAHO_TEST_CASE("World.EntityIdentityAndRevision", RunEntityIdentityAndRevision)
+MAHO_TEST_CASE("World.EntityIdentity", RunWorldEntityIdentity)

@@ -11,7 +11,7 @@
 ///   - **The GPU half is explicit recording, not a hidden frame hook.** `UpdatePrecomputedLuts` and
 ///     `RenderFroxelVolume` record into the CALLER's command list. The `Setup`-stage feature
 ///     (`Atmosphere.Frame`) is a thin adapter over the SAME record functions, so the frame-graph path and
-///     the explicit path cannot drift -- which is exactly the `SurfaceCache.Relight` contract.
+///     the explicit path cannot drift -- the property every consumer of either path relies on.
 ///   - **The sky is baked only when it must be.** `SetParams` marks the LUTs dirty; a `BuildFrame` with
 ///     an unchanged sun records nothing. A static-sun frame therefore costs zero dispatches.
 ///   - **Nothing on this path ever blocks.** The uniform rings are `CpuToGpu` (a `memcpy`), every texture
@@ -21,6 +21,11 @@
 ///     `ReleaseGpuResources` (idempotent, callable from either the feature's teardown or `Shutdown`). The
 ///     pipelines come out of the RENDERER's PSO cache, so they are cleared here and released there.
 #include "AtmosphereMath.h"
+// Kept included although no builder is called any more: this header owns the ten `FShaderProgramDesc`s and
+// the BUILD-time gates that pin the shader BYTES the offline packer bakes (the marker counts, the single
+// `#version` per program, the block-count per stage, the sky-radiance/ground-bounce ordering). Dropping the
+// include would silence every one of those `static_assert`s without anyone noticing; the kernels themselves
+// are acquired as precompiled SPIR-V by id below.
 #include "AtmosphereShaders.h"
 
 #include <Atmosphere/IAtmosphere.h>
@@ -41,6 +46,60 @@
 
 namespace
 {
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// The program ids -- this plugin's half of the offline shader contract
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Every kernel this plugin dispatches is a PRECOMPILED SPIR-V module in `ShaderLibrary.bin`, baked offline
+// by `cmake/MahoOfflineShaderPack.py`; this translation unit holds no GLSL text and contains no `#version`
+// line at all. The literal inside each `FromLiteral` is EXACTLY the id that packer files the module under
+// (the `"Atmosphere.*"` entries of its `build_program_list`), so this table IS the contract between the two:
+// an id that drifts is refused at acquisition -- with a diagnostic naming the stage -- instead of silently
+// fetching a different kernel.
+//
+// Ten ids, ten stages: three LUT bakers, four Froxel passes, the fullscreen sky pair and the fog composite.
+// `AcquireProgramForDevice` derives the SPIR-V target from the installed device, so this one table serves
+// both the Vulkan 1.1 (Mobile) and the Vulkan 1.2 (Desktop / HighEnd) section of the library.
+
+/// @brief `Atmosphere.Transmittance`: the `TransmittanceLUT` baker (compute).
+constexpr Maho::FProgramId KTransmittanceProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.Transmittance");
+
+/// @brief `Atmosphere.MultiScattering`: Hillaire's isotropic multiple-scattering estimate (compute).
+constexpr Maho::FProgramId KMultiScatteringProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.MultiScattering");
+
+/// @brief `Atmosphere.SkyView`: the view-dependent sky radiance LUT, ground bounce included (compute).
+constexpr Maho::FProgramId KSkyViewProgram = Maho::FProgramId::FromLiteral("Atmosphere.SkyView");
+
+/// @brief `Atmosphere.FroxelScatter`: height fog + phase + CSM + local lights, one invocation per voxel.
+constexpr Maho::FProgramId KFroxelScatterProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.FroxelScatter");
+
+/// @brief `Atmosphere.FroxelTemporal`: the reproject + 3x3 min/max clamp + blend history resolve.
+constexpr Maho::FProgramId KFroxelTemporalProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.FroxelTemporal");
+
+/// @brief `Atmosphere.FroxelSpatial`: the 3x3x1 spatial filter that removes the slice banding.
+constexpr Maho::FProgramId KFroxelSpatialProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.FroxelSpatial");
+
+/// @brief `Atmosphere.FroxelIntegrate`: the analytic Beer-Lambert sweep down each `(x, y)` column.
+constexpr Maho::FProgramId KFroxelIntegrateProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.FroxelIntegrate");
+
+/// @brief `Atmosphere.SkyPass.Vertex`: the fullscreen triangle every sky / fog draw reuses.
+constexpr Maho::FProgramId KSkyPassVertexProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.SkyPass.Vertex");
+
+/// @brief `Atmosphere.SkyPass.Fragment`: the `SkyViewLUT` fetch for this pixel's view ray.
+constexpr Maho::FProgramId KSkyPassFragmentProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.SkyPass.Fragment");
+
+/// @brief `Atmosphere.ApplyFog.Fragment`: the Reverse-Z depth read + the fog composite.
+constexpr Maho::FProgramId KApplyFogFragmentProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.ApplyFog.Fragment");
 
 /// @brief How many `CpuToGpu` uniform slots each parameter ring owns.
 ///
@@ -338,7 +397,11 @@ private:
 	[[nodiscard]] Maho::FRHIBufferHandle AcquireLutBlock();
 	[[nodiscard]] Maho::FRHIBufferHandle AcquireFrameBlock();
 
-	/// @brief Lazily creates the fullscreen graphics pipeline for `(Color, Depth, FragmentBody)`.
+	/// @brief Lazily creates the fullscreen graphics pipeline for `(Color, Depth, sky-or-fog program)`.
+	///
+	/// `bSkyShader` selects the FRAGMENT PROGRAM ID (`Atmosphere.SkyPass.Fragment` or
+	/// `Atmosphere.ApplyFog.Fragment`); the vertex stage is always `Atmosphere.SkyPass.Vertex`. The two are
+	/// acquired from `ShaderLibrary.bin`, so a variant is a descriptor difference, never spliced GLSL.
 	[[nodiscard]] Maho::FRHIPipelineHandle EnsureFullscreenPipeline(
 		std::span<FFullscreenPipeline> Cache, Maho::ERHIFormat ColorFormat, Maho::ERHIFormat DepthFormat,
 		bool bSkyShader, const char* DebugName);
@@ -869,11 +932,15 @@ bool FAtmosphereModule::EnsureGpuResources()
 		}
 	}
 
-	// ── The compute kernels (the plugin's OWN GLSL through `IShaderProgramLibrary`) ─────────────────
+	// ── The compute kernels (precompiled programs from `ShaderLibrary.bin`, acquired BY ID) ─────────
 	//
 	// `UniformCount` is 2 for every Wave 2B.2 kernel (the frozen `FAtmosphereGpuFrame` at `binding = 0`
 	// plus the volume block at `binding = 1`); `StorageBufferCount` is 1 only for the scatter kernel,
 	// which reads the local light SSBO at `binding = 12`.
+	//
+	// The `DebugName` is the PIPELINE's name and is deliberately separate from the program id: they read
+	// differently on purpose (`Atmosphere.TransmittanceLUT` is the bake pass, `Atmosphere.Transmittance` is
+	// the module), so a log line says which of the two failed.
 	Maho::IShaderProgramLibrary* ShaderLib = Maho::GetShaderProgramLibrary();
 	if (ShaderLib == nullptr)
 	{
@@ -881,16 +948,20 @@ bool FAtmosphereModule::EnsureGpuResources()
 			"the LUT / Froxel kernels cannot be acquired: no IShaderProgramLibrary is installed");
 		return false;
 	}
-	const auto Compile = [this, ShaderLib](const std::string& Source, const char* DebugName,
+	const auto Compile = [this, ShaderLib](const Maho::FProgramId& ProgramId, const char* DebugName,
 								std::uint32_t SampledCount, std::uint32_t StorageImageCount,
 								std::uint32_t UniformCount, std::uint32_t StorageBufferCount)
 		-> Maho::FRHIComputePipelineHandle
 	{
 		std::vector<std::uint32_t> Spirv;
-		if (!ShaderLib->AcquireGlslStage(Source, Maho::EShaderStageType::Compute, DebugName, Spirv)
+		std::string                Diagnostic;
+		if (!ShaderLib->AcquireProgramForDevice(ProgramId, Maho::EShaderStageType::Compute, {}, Spirv,
+				nullptr, &Diagnostic)
 			|| Spirv.empty())
 		{
-			MAHO_LOG_ERROR("Atmosphere", "the {} kernel failed to compile", DebugName);
+			MAHO_LOG_ERROR("Atmosphere",
+				"the {} kernel could not be acquired from `ShaderLibrary.bin`: {}", DebugName,
+				Diagnostic);
 			return {};
 		}
 		Maho::FRHIComputePipelineDesc Desc{};
@@ -911,8 +982,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 
 	if (!TransmittancePipeline.IsValid())
 	{
-		TransmittancePipeline = Compile(Maho::AtmosphereShaders::BuildTransmittanceSource(),
-			"Atmosphere.TransmittanceLUT", 0u, 1u, 1u, 0u);
+		TransmittancePipeline = Compile(KTransmittanceProgram, "Atmosphere.TransmittanceLUT", 0u, 1u, 1u,
+			0u);
 		if (!TransmittancePipeline.IsValid())
 		{
 			return false;
@@ -920,8 +991,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 	}
 	if (!MultiScatteringPipeline.IsValid())
 	{
-		MultiScatteringPipeline = Compile(Maho::AtmosphereShaders::BuildMultiScatteringSource(),
-			"Atmosphere.MultiScatteringLUT", 1u, 1u, 1u, 0u);
+		MultiScatteringPipeline = Compile(KMultiScatteringProgram, "Atmosphere.MultiScatteringLUT", 1u,
+			1u, 1u, 0u);
 		if (!MultiScatteringPipeline.IsValid())
 		{
 			return false;
@@ -929,8 +1000,7 @@ bool FAtmosphereModule::EnsureGpuResources()
 	}
 	if (!SkyViewPipeline.IsValid())
 	{
-		SkyViewPipeline = Compile(Maho::AtmosphereShaders::BuildSkyViewSource(),
-			"Atmosphere.SkyViewLUT", 2u, 1u, 1u, 0u);
+		SkyViewPipeline = Compile(KSkyViewProgram, "Atmosphere.SkyViewLUT", 2u, 1u, 1u, 0u);
 		if (!SkyViewPipeline.IsValid())
 		{
 			return false;
@@ -941,8 +1011,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 		if (!FroxelScatterPipeline.IsValid())
 		{
 			// 1 sampled texture (the CSM atlas) + 1 storage buffer (the local light SSBO) + 2 uniforms.
-			FroxelScatterPipeline = Compile(Maho::AtmosphereShaders::BuildFroxelScatterSource(),
-				"Atmosphere.FroxelScatter", 1u, 1u, 2u, 1u);
+			FroxelScatterPipeline = Compile(KFroxelScatterProgram, "Atmosphere.FroxelScatter", 1u, 1u, 2u,
+				1u);
 			if (!FroxelScatterPipeline.IsValid())
 			{
 				return false;
@@ -951,8 +1021,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 		if (!FroxelTemporalPipeline.IsValid())
 		{
 			// 2 sampled volumes (this frame's scatter, last frame's history) + 2 uniforms.
-			FroxelTemporalPipeline = Compile(Maho::AtmosphereShaders::BuildFroxelTemporalSource(),
-				"Atmosphere.FroxelTemporal", 2u, 1u, 2u, 0u);
+			FroxelTemporalPipeline = Compile(KFroxelTemporalProgram, "Atmosphere.FroxelTemporal", 2u, 1u,
+				2u, 0u);
 			if (!FroxelTemporalPipeline.IsValid())
 			{
 				return false;
@@ -961,8 +1031,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 		if (!FroxelSpatialPipeline.IsValid())
 		{
 			// 1 sampled volume (the resolved scatter) + 2 uniforms.
-			FroxelSpatialPipeline = Compile(Maho::AtmosphereShaders::BuildFroxelSpatialSource(),
-				"Atmosphere.FroxelSpatial", 1u, 1u, 2u, 0u);
+			FroxelSpatialPipeline = Compile(KFroxelSpatialProgram, "Atmosphere.FroxelSpatial", 1u, 1u, 2u,
+				0u);
 			if (!FroxelSpatialPipeline.IsValid())
 			{
 				return false;
@@ -970,8 +1040,8 @@ bool FAtmosphereModule::EnsureGpuResources()
 		}
 		if (!FroxelIntegratePipeline.IsValid())
 		{
-			FroxelIntegratePipeline = Compile(Maho::AtmosphereShaders::BuildFroxelIntegrateSource(),
-				"Atmosphere.FroxelIntegrated", 1u, 1u, 1u, 0u);
+			FroxelIntegratePipeline = Compile(KFroxelIntegrateProgram, "Atmosphere.FroxelIntegrated", 1u,
+				1u, 1u, 0u);
 			if (!FroxelIntegratePipeline.IsValid())
 			{
 				return false;
@@ -1849,19 +1919,25 @@ Maho::FRHIPipelineHandle FAtmosphereModule::EnsureFullscreenPipeline(
 		return {};
 	}
 
-	const bool bHasDepth = DepthFormat != Maho::ERHIFormat::Unknown;
+	// The two stages are the SAME precompiled programs for every variant: the sky and the fog composite
+	// share `Atmosphere.SkyPass.Vertex`, and differ only in which fragment module they fetch. Acquiring by
+	// id (instead of assembling text) is what makes the pipeline below a pure descriptor of the device.
+	const bool              bHasDepth = DepthFormat != Maho::ERHIFormat::Unknown;
+	const Maho::FProgramId& FragmentProgram =
+		bSkyShader ? KSkyPassFragmentProgram : KApplyFogFragmentProgram;
 	std::vector<std::uint32_t> VertexSpirv;
 	std::vector<std::uint32_t> FragmentSpirv;
-	const bool bVertex = ShaderLib->AcquireGlslStage(
-		Maho::AtmosphereShaders::BuildSkyPassVertexSource(), Maho::EShaderStageType::Vertex,
-		"Atmosphere.FullscreenVertex", VertexSpirv);
-	const bool bFragment = ShaderLib->AcquireGlslStage(
-		bSkyShader ? Maho::AtmosphereShaders::BuildSkyPassFragmentSource()
-				   : Maho::AtmosphereShaders::BuildApplyFogFragmentSource(),
-		Maho::EShaderStageType::Fragment, DebugName, FragmentSpirv);
+	std::string                VertexDiagnostic;
+	std::string                FragmentDiagnostic;
+	const bool bVertex = ShaderLib->AcquireProgramForDevice(KSkyPassVertexProgram,
+		Maho::EShaderStageType::Vertex, {}, VertexSpirv, nullptr, &VertexDiagnostic);
+	const bool bFragment = ShaderLib->AcquireProgramForDevice(FragmentProgram,
+		Maho::EShaderStageType::Fragment, {}, FragmentSpirv, nullptr, &FragmentDiagnostic);
 	if (!bVertex || !bFragment || VertexSpirv.empty() || FragmentSpirv.empty())
 	{
-		MAHO_LOG_ERROR("Atmosphere", "the {} fullscreen stages could not be acquired", DebugName);
+		MAHO_LOG_ERROR("Atmosphere",
+			"the {} fullscreen stages could not be acquired from `ShaderLibrary.bin`: {} {}", DebugName,
+			VertexDiagnostic, FragmentDiagnostic);
 		return {};
 	}
 

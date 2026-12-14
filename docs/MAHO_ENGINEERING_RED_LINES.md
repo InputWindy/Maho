@@ -67,7 +67,7 @@
 
 ### 架构与依赖边界
 - **R1**：`Engine/Core/` 与 `Engine/Runtime/` **零改动**（纯底座，零第三方依赖、零业务概念）。
-- **R2**：五层**单向**依赖 `Engine/Core → Engine/Runtime → Plugins/ → Projects/DefaultGame/ → Samples/`，任何反向 `#include` 编译期即拦。
+- **R2**：五层**单向**依赖 `Engine/Core → Engine/Runtime → Plugins/ → Projects/DefaultGame/ → Tests/`，任何反向 `#include` 编译期即拦。
 - **R3**：**零跨插件 `.lib` 静态链接**。模块间仅通过 `*.Interfaces` 纯头通信；`dumpbin /DEPENDENTS` 只允许出现 `MahoCore.dll` + MSVC CRT + `KERNEL32.dll`（`RHI` 额外允许 `vulkan-1.dll`）。
 - **R4**：第三方库只允许隔离在插件 `Private/`，严禁泄漏到 `Public/` 头文件。
 

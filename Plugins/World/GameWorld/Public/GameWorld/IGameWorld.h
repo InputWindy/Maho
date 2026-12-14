@@ -1,36 +1,41 @@
 /// @file
 /// @brief The PROJECT-SPECIALIZED world of `DefaultGame` (`GameWorld.dll`): the managed active
 ///        `IECSRegistry`, the project's frame-level system dispatch (`EGameWorldSystemPhase` /
-///        `IGameWorldSystem`), prefab instantiation (`SpawnPrefab`), `.mscene` scene serialization and
-///        play mode.
+///        `IGameWorldSystem`), prefab instantiation (`SpawnPrefab`), the scene save / load round trip
+///        (`.mscene` through `Archive`/`Reflect`) and the read-only large-world layer
+///        (`.mworld` document loading + `WorldStreamingBridge`).
 ///
-/// Why this is a PROJECT plugin and not engine mechanism (M4 Step 4.3): `Plugins/World/ECS` is a pure,
-/// multi-instance DATA container -- it knows nothing about a "world", a system, a phase or a frame.
-/// Everything that decides WHICH container the game is currently looking at, HOW its systems are
-/// ordered, WHAT a `.masset` prefab turns into and WHAT a `.mscene` file contains, is a project
-/// decision and therefore lives here:
+/// Why this is a PROJECT plugin and not engine mechanism: `Plugins/World/ECS` is a pure, multi-instance
+/// DATA container -- it knows nothing about a "world", a system, a phase or a frame. Everything that
+/// decides WHICH container the game is currently looking at, HOW its systems are ordered, WHAT a
+/// `.masset` prefab turns into and WHAT a `.mscene` file contains, is a project decision and therefore
+/// lives here:
 ///   - **Many containers, one active.** `IECSService` may hand out any number of independent
-///     registries (edit state, PIE, an asset preview, a test). `IGameWorld` owns the DEFAULT one
+///     registries (a level, an asset preview, a test). `IGameWorld` owns the DEFAULT one
 ///     (`"DefaultGameWorld"`, created when the module starts) and points every convenient accessor at
-///     the ACTIVE one, so an editor can switch worlds with a single call (`SetActiveRegistry`) and the
+///     the ACTIVE one, so a host can switch worlds with a single call (`SetActiveRegistry`) and the
 ///     whole downstream (`SceneMirror`, panels, gameplay) follows without knowing it happened.
-///   - **Two project phases.** `Simulation` (physics / motion / AI / gameplay) always runs before
-///     `PostSimulation` (transform aggregation / render-snapshot publication), so a publisher that
-///     registered FIRST still observes the transforms written THIS frame.
+///   - **Two project phases.** `Simulation` (motion / gameplay / streaming) always runs before
+///     `PostSimulation` (render-snapshot publication), so a publisher that registered FIRST still
+///     observes the transforms written THIS frame.
 ///   - **Prefabs become entities.** `SpawnPrefab` walks `FPrefabAsset::Nodes`, composes the parent
 ///     chain into world transforms and creates one entity per node in the ACTIVE registry, resolving
-///     the GPU mesh / material / texture handles asynchronously through `Asset` + `RenderKit` when
-///     those two are installed (a CLI process has neither and still gets the entities).
-///     `SpawnPrefabByGuid` is the streaming entry point: it reuses the assets a
-///     `RequestLoadAsync` package already made resident instead of importing anything itself.
+///     the GPU mesh / material / texture handles when `Asset` + `RenderKit` are installed (a CLI
+///     process has neither and still gets the entities). `SpawnPrefabByGuid` is the streaming entry
+///     point: it reuses the assets a `RequestLoadAsync` package already made resident.
 ///   - **Scenes are files, not memories.** `SaveSceneToString` / `LoadSceneFromString` (and the
 ///     `...File` pair) serialize `FSceneDocument` through `IArchiveService`'s JSON codec, so a `.mscene`
 ///     is a readable, diff-able, agent-authorable document describing every entity and the exact subset
-///     of the four standard components it owns.
-///   - **Play mode leaves no trace.** `EnterPlayMode` clones the active container into an isolated
-///     `"PlayWorld"` registry and switches to it; `ExitPlayMode` destroys that clone and switches back,
-///     so whatever gameplay did (positions, spawned entities, destroyed entities) never reaches the
-///     edit state.
+///     of the standard components it owns. This is the runtime game-state round trip: save to an
+///     isolated save path, load it back, and the world is the same world.
+///   - **The large world is READ-ONLY here.** `LoadWorldPackageFromDirectory` parses a cooked world
+///     directory into a `FLoadedWorldPackage` value; `MountWorldPartitionStreaming` +
+///     `PumpWorldStreaming` turn `WorldPartition`'s decisions into entity churn through
+///     `CWorldStreamingBridge`. Nothing in this plugin ever writes a source scene: there is no
+///     world-document writer, no editor lease and no revision table.
+///   - **Identity is stable across the whole world.** `RegisterEntityGuid` / `FindEntityByGuid` /
+///     `FindGuidByEntity` are ONE bidirectional table (`CEntityGuidRegistry`), so a streamed-out entity
+///     that comes back gets the identity the rest of the project already knows.
 ///
 /// Build red line: consumers link only the header-only `GameWorld.Interfaces` target, so no plugin
 /// ever imports `GameWorld.lib` (verified with `dumpbin /DEPENDENTS`).
@@ -41,7 +46,6 @@
 #include <Core/Module/ServiceRegistry.h>
 #include <Core/Task/TaskSystem.h>
 #include <ECS/IECS.h>
-#include <GameWorld/EntityEditContract.h>
 #include <GameWorld/WorldDocumentTypes.h>
 #include <Math/IMath.h>
 #include <StandardAssets/StandardAssets.h>
@@ -49,7 +53,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,7 +63,7 @@ namespace Maho
 /// @brief Project-level execution phases: a publisher always runs after every simulation writer.
 enum class EGameWorldSystemPhase : std::uint8_t
 {
-	Simulation     = 0, ///< physics / motion / AI / gameplay logic (the default)
+	Simulation     = 0, ///< motion / gameplay / streaming logic (the default)
 	PostSimulation = 1, ///< transform aggregation / render-snapshot publication (e.g. `SceneMirror`)
 };
 
@@ -132,33 +135,7 @@ struct FSceneDocument
 
 class IGameWorld;
 
-/// @brief M-F1: ONE entity handed to `IGameWorld::SaveWorldEntitiesToDirectory` (pure input value).
-///
-/// The ECS handle is the only thing the caller owns -- the layer / display name are project choices, so
-/// two agents saving into one world directory can route their entities to different `Layers/*.mlayer`
-/// documents without knowing anything about the writer's internals.
-/// @note An empty `LayerName` means the writer's default layer (`"Default"`).
-struct FWorldEntitySaveEntry
-{
-	FEntity     Entity{};
-	std::string LayerName;   ///< 空串表示默认层 "Default"
-	std::string DisplayName; ///< 可选可读名（空串时写出 `Entity_<guid8>` 一类的确定性名字）
-};
-
-/// @brief M-F1: what one `SaveWorldEntitiesToDirectory` call actually did (deterministic diagnostics).
-///
-/// `WrittenRelativePaths` is the whole OBSERVABLE of an incremental save: it lists exactly the files
-/// this call touched -- and nothing else, because the writer never deletes or rewrites a document the
-/// caller did not hand it (that is what makes two agents writing two regions conflict-free).
-struct FWorldRegionSaveResult
-{
-	std::uint32_t            SavedEntityCount = 0;
-	std::uint32_t            SavedRegionCount = 0;
-	std::uint32_t            SavedLayerCount  = 0;
-	std::vector<std::string> WrittenRelativePaths; ///< 相对 WorldDir 的正斜杠路径，按字典序排序
-};
-
-/// @brief Extension point for project systems (gameplay, mirror publishing, ...) driven by the world.
+/// @brief Extension point for project systems (gameplay, mirror publishing, streaming, ...).
 class IGameWorldSystem
 {
 public:
@@ -200,7 +177,6 @@ public:
 
 	/// @brief Points every accessor at `Registry`; `nullptr` switches back to the default container.
 	/// @return `false` only when the world is shut down (a null `Registry` is always accepted).
-	/// @note This is the ONE call an editor needs to swap `EditorWorld` -> `PIEWorld` -> back.
 	virtual bool SetActiveRegistry(IECSRegistry* Registry) = 0;
 
 	// ── System registry + per-frame dispatch ──────────────────────────────────────────────────
@@ -263,7 +239,7 @@ public:
 	/// @brief Serializes the ACTIVE container into a `.mscene` JSON document.
 	///
 	/// Every live entity becomes one `FSceneEntityRecord` carrying the subset of the four standard
-	/// components it owns (`FSceneTransform` / `Velocity` / `Mesh` / `Camera`), and the document is written
+	/// components it owns (`Transform` / `Velocity` / `Mesh` / `Camera`), and the document is written
 	/// by `IArchiveService` (`EArchiveFormatType::Json`), so the result is a readable, diff-able, agent
 	/// consumable text file -- not a binary blob.
 	///
@@ -292,6 +268,8 @@ public:
 	///
 	/// The path rule is the asset layer's own: a leading `'/'` is a VFS path (`IVirtualFileSystem::
 	/// WriteFile`), anything else is a physical path whose parent directory is created on demand.
+	/// A caller that saves runtime game state therefore names an isolated SAVE path; this call never
+	/// touches a source scene.
 	/// @return `false` when the serialization, the VFS write or the file write fails.
 	virtual bool SaveSceneFile(std::string_view VirtualOrPhysicalPath) const = 0;
 
@@ -299,42 +277,12 @@ public:
 	/// @return `false` when the file cannot be read or the document cannot be applied.
 	virtual bool LoadSceneFile(std::string_view VirtualOrPhysicalPath, bool bClearFirst = true) = 0;
 
-	// ── Play mode: an isolated `"PlayWorld"` clone of the edit state ──────────────────────────
+	// ── The large-world layer: READ-ONLY document loading + streaming ────────────────────────
 
-	/// @brief Clones the ACTIVE container into a NEW `"PlayWorld"` registry and switches to it.
-	///
-	/// This is the editor's "Play" button expressed with the ECS's own multi-instance capability: the
-	/// edit-state container is never touched, so whatever gameplay does to entity positions (or to the
-	/// entity set itself) cannot leak back into the scene the user is editing. The per-entity component
-	/// PAYLOAD is cloned; entity handles are NOT preserved (the play world allocates its own), because a
-	/// handle from one registry is meaningless in another by design.
-	///
-	/// @return `false` when the ECS factory / active container is gone, or when play mode is already on
-	///         (an idempotent second call answers `true`).
-	/// @note Frame boundary only (structural changes).
-	virtual bool EnterPlayMode() = 0;
-
-	/// @brief Destroys `"PlayWorld"`, restores the container play mode was entered from, and reports the
-	///        edit state is intact (it always is -- it was never touched).
-	/// @return `false` when play mode is not on, or the registry could not be destroyed.
-	/// @note Frame boundary only (structural changes).
-	virtual bool ExitPlayMode() = 0;
-
-	/// @brief Whether `EnterPlayMode` is currently in effect (`"PlayWorld"` is the active container).
-	[[nodiscard]] virtual bool IsInPlayMode() const noexcept = 0;
-
-	// ── Wave A: `.mworld` / OFPA / LWC large-world streaming (APPEND-ONLY) ───────────────────
-	//
-	// The five methods below are the ONLY ABI change Wave A makes to this interface, and they are
-	// appended **after** every pre-existing virtual so the vtable slot order of `GetRegistry()`,
-	// `SpawnPrefab()`, `SaveSceneToString()`, `EnterPlayMode()` and the rest is byte-identical to the
-	// pre-Wave-A build. A `.mscene` save / load, a prefab spawn and play mode therefore behave exactly
-	// as before, whether or not `WorldPartition.dll` is installed.
-
-	/// @brief Loads a converted Wave A project directory into `OutPackage`.
+	/// @brief Loads a cooked world directory into `OutPackage`.
 	///
 	/// What it reads (each one OPTIONAL; a missing document is skipped, never fatal):
-	///   - `world_scene_manifest.json` (the converter's runtime index, preferred);
+	///   - `world_scene_manifest.json` (the runtime index, preferred);
 	///   - `*.mworld` (grids / data layers / LWC tile size / world bounds);
 	///   - `Regions/**/Entities/*.mentity`, `Regions/**/Clusters/*.mcluster`, `Layers/*.mlayer`;
 	///   - `WorldFX/*.mworldfx.json` and `benchmark_cameras.json`.
@@ -350,7 +298,7 @@ public:
 	/// @param ProjectDir  Directory to scan (UTF-8 or the process's narrow encoding; both accepted).
 	/// @param OutPackage  Replaced with the parsed package.
 	/// @param OutError    Optional sink for a human-readable reason on failure.
-	/// @return `false` when the directory is unusable, a required document is malformed, or no Wave A
+	/// @return `false` when the directory is unusable, a required document is malformed, or no
 	///         content exists at all.
 	virtual bool LoadWorldPackageFromDirectory(std::string_view ProjectDir,
 		FLoadedWorldPackage& OutPackage, std::string* OutError = nullptr) = 0;
@@ -358,7 +306,7 @@ public:
 	/// @brief Mounts `Package` for streaming: resets the partition, registers grids / data layers /
 	///        cells and installs this world as the activation sink.
 	///
-	/// @param FocusX / FocusY / FocusZ  Initial streaming focus (metres, D1 absolute).
+	/// @param FocusX / FocusY / FocusZ  Initial streaming focus (metres, absolute).
 	/// @return `false` when `WorldPartition.dll` is not installed, the package has no grid, or the
 	///         active container is gone (a CLI process without a registry can still load a package).
 	/// @note The package is **copied**: the caller's `FLoadedWorldPackage` is not mutated, so a second
@@ -382,6 +330,48 @@ public:
 	virtual std::size_t PumpWorldStreaming(double FocusX, double FocusY, double FocusZ,
 		std::uint32_t MaxCellsPerFrame) = 0;
 
+	/// @brief 将 `LoadWorldPackageFromDirectory` 解析出的 `FLoadedWorldPackage` 实例化进当前活动世界，
+	///        保留每个实体的 `FEntityGuid` 映射，返回实际创建的实体数。
+	///
+	/// This is the NON-STREAMING read-back path: every `FWorldEntityRecord` of `Package.Entities` becomes
+	/// one entity carrying `FTransformComponent` (position / Euler rotation / scale, straight from the
+	/// document's radians) and -- when the record actually names a mesh or a material slot -- an
+	/// `FMeshRenderComponent` whose `MeshAssetGuid` / `MaterialSlotGuids` are the PERSISTENT identities,
+	/// with `MeshId` / `BaseColor` re-resolved through `Asset` + `RenderKit` when those two optional
+	/// services are installed. A transform-only record therefore comes back with a transform only: it
+	/// never grows a default cube it never had.
+	///
+	/// The record's `EntityGuid` is registered in the world's `CEntityGuidRegistry`, so `FindEntityByGuid`
+	/// resolves it immediately after the spawn.
+	///
+	/// @param Package     The decoded package (its `Manifest.Instances` are NOT spawned -- streaming owns
+	///                    those; this call instantiates exactly `Package.Entities`).
+	/// @param bClearFirst `true` (the default) empties the active container and the GUID table first.
+	/// @return The number of entities actually created (0 when there is no active container).
+	/// @note Frame boundary only (structural changes).
+	virtual std::size_t SpawnWorldPackage(const FLoadedWorldPackage& Package,
+		bool bClearFirst = true) = 0;
+
+	// ── The stable cross-container identity: one bidirectional table ─────────────────────────
+
+	/// @brief Registers the persistent identity of `Entity`.
+	///
+	/// This is the ONE call that turns a runtime ECS row into a project object: after it returns `true`,
+	/// `FindEntityByGuid` / `FindGuidByEntity` resolve the row and every consumer (streaming, save / load,
+	/// script bindings) sees the same identity.
+	///
+	/// A refused registration is a CONFLICT, never an overwrite: when `Guid` already belongs to a
+	/// DIFFERENT live entity, the world answers `false` and leaves both the identity table and the
+	/// existing object untouched. (A GUID whose owner has been destroyed may be re-registered -- that is
+	/// how a re-import after `Clear()` re-binds the same logical instance to a fresh handle.) An invalid
+	/// GUID or a dead `Entity` is refused as well: there is nothing to identify.
+	///
+	/// @param Entity The runtime part to bind (`FEntity{}` / a destroyed handle is refused).
+	/// @param Guid   The 128-bit persistent identity (a document-derived guid, or
+	///               `FEntityGuid::FromName` for a deterministically named object).
+	/// @return `true` only when the binding is now live.
+	[[nodiscard]] virtual bool RegisterEntityGuid(FEntity Entity, const FEntityGuid& Guid) = 0;
+
 	/// @brief Looks an entity up by its stable 128-bit identity.
 	/// @return `false` when the GUID was never instantiated (outside every streaming radius).
 	[[nodiscard]] virtual bool FindEntityByGuid(const FEntityGuid& Guid,
@@ -391,19 +381,7 @@ public:
 	[[nodiscard]] virtual bool FindGuidByEntity(FEntity Entity,
 		FEntityGuid& OutGuid) const noexcept = 0;
 
-	// ── Wave 2C / W2C.2: HLOD proxy + LevelInstance cluster diagnostics (APPEND-ONLY) ─────────
-	//
-	// Appended **after** every pre-existing virtual (including the five Wave A streaming entries and
-	// `FindGuidByEntity`), so the vtable slot order seen by an already-compiled consumer is
-	// byte-identical: `LoadWorldPackageFromDirectory` / `MountWorldPartitionStreaming` /
-	// `PumpWorldStreaming` / `.mscene` / prefab spawn all keep their old slots.
-	//
-	// Why ONE method instead of a configure API: the HLOD layers and the LevelInstance cluster tables
-	// travel INSIDE the mounted `FLoadedWorldPackage` (`HlodLayers` / `LevelInstances`), which is the
-	// same document-shaped contract as every other Wave A field. There is therefore nothing to push
-	// after a mount -- `MountWorldPartitionStreaming` registers the layers, lets the partition service
-	// synthesise the proxy cells, and the bridge batches the clusters per cell. What a caller needs is
-	// an OBSERVABLE: how many proxies are on screen, how far the 500-instance LevelInstance compressed.
+	// ── The mounted world's diagnostics (HLOD proxies + LevelInstance clusters) ──────────────
 
 	/// @brief Diagnostics of the mounted world's HLOD proxies and LevelInstance cluster batches.
 	///
@@ -412,126 +390,6 @@ public:
 	/// own counters (they are the decision layer's truth, not a bridge-side guess), while
 	/// `ClusterEntityCount` / `BatchRegisterCount` / `BatchUnregisterCount` are the bridge's.
 	[[nodiscard]] virtual FWorldStreamingClusterStats GetStreamingClusterStats() const noexcept = 0;
-
-	// ── M-F1: OFPA partition incremental writer + package instantiation (APPEND-ONLY) ────────
-	//
-	// W2C.2 added `GetStreamingClusterStats()`; M-F1 appends these TWO entries **after** it, so every
-	// pre-existing slot of the vtable -- `.mscene`, prefab spawn, play mode, the five Wave A streaming
-	// entries and the cluster diagnostics -- keeps its exact index for an already-compiled consumer.
-	//
-	// Why the pair belongs together: `SaveWorldEntitiesToDirectory` writes the ECS world back out as
-	// `main.mworld` + `Regions/<rx>_<rz>/Entities/<guid32hex>.mentity` + `Layers/<layer>.mlayer`, and
-	// `SpawnWorldPackage` reads a `LoadWorldPackageFromDirectory` package back INTO the ECS world with
-	// its `FEntityGuid` bindings intact. One half without the other cannot be verified, which is why the
-	// round trip lives inside this one plugin.
-
-	/// @brief 按 OFPA 分区规范将指定实体集合（为空且 bSaveAllWhenEmpty=true 时保存当前世界全部实体）
-	///        增量写回 `WorldDir`（`main.mworld` + `Regions/<rx>_<rz>/Entities/<guid32>.mentity` +
-	///        `Layers/<layer>.mlayer`）。
-	///
-	/// The write rules (all of them are load-bearing for the "two agents, one world directory" story):
-	///   - `rx = floor(Position.X / CellSizeMetres)`, `rz = floor(Position.Z / CellSizeMetres)`; a
-	///     `CellSizeMetres <= 0` (or non-finite) falls back to the `64.0` m default;
-	///   - the entity GUID comes from `FindGuidByEntity` first; an entity that has none gets a
-	///     DETERMINISTIC non-zero `FEntityGuid` (never a random one) registered in the world's own
-	///     `CEntityGuidRegistry`, so a second save of the same entity rewrites the SAME
-	///     `<guid32hex>.mentity` file instead of spawning a twin;
-	///   - rotation is written in DEGREES (the `.mentity` disk convention), which is exactly the inverse
-	///     of `WorldDocumentLoader.cpp`'s `KDegToRadians`;
-	///   - only the `.mentity` files of THIS call are overwritten: no other region, entity or layer file
-	///     is deleted, moved or rewritten (an incremental save of one dirty entity touches one file);
-	///   - `main.mworld` is written only when it does not exist yet (it carries the default grid set at
-	///     `CellSizeMetres`); an existing document is preserved byte for byte;
-	///   - `Layers/<layer>.mlayer` is MERGED: the entity GUIDs already in the file are parsed, unioned
-	///     with this call's GUIDs, de-duplicated and sorted, so two agents writing the same layer never
-	///     overwrite each other's membership.
-	///
-	/// @param WorldDir         World root directory (UTF-8 or the process's narrow encoding; both work).
-	/// @param Entries          Entities to write; empty + `bSaveAllWhenEmpty` means "every live entity".
-	/// @param CellSizeMetres   Grid cell edge in metres (`<= 0` → 64).
-	/// @param bSaveAllWhenEmpty Whether an empty `Entries` means "the whole world" or "save nothing".
-	/// @param OutResult        Replaced with the deterministic per-call report.
-	/// @param OutError         Optional sink for a human-readable reason on failure.
-	/// @return `false` when the world is unavailable, the directory cannot be created, or a file write
-	///         fails (a partially written world is possible and is reported by the return value).
-	/// @note Call at a FRAME BOUNDARY: the `bSaveAllWhenEmpty` sweep walks raw chunks.
-	virtual bool SaveWorldEntitiesToDirectory(std::string_view WorldDir,
-		std::span<const FWorldEntitySaveEntry> Entries, double CellSizeMetres, bool bSaveAllWhenEmpty,
-		FWorldRegionSaveResult& OutResult, std::string* OutError = nullptr) = 0;
-
-	/// @brief 将 `LoadWorldPackageFromDirectory` 解析出的 `FLoadedWorldPackage` 实例化进当前活动世界，
-	///        保留每个实体的 `FEntityGuid` 映射，返回实际创建的实体数。
-	///
-	/// This is the "read the world back" half of the OFPA round trip: every `FWorldEntityRecord` of
-	/// `Package.Entities` becomes one entity carrying `FTransformComponent` (position / Euler rotation /
-	/// scale, straight from the document's radians) and -- when the record actually names a mesh or a
-	/// material slot -- an `FMeshRenderComponent` whose `MeshAssetGuid` / `MaterialSlotGuids` are the
-	/// PERSISTENT identities, with `MeshId` / `BaseColor` re-resolved through `Asset` + `RenderKit` when
-	/// those two optional services are installed. A transform-only record therefore comes back with a
-	/// transform only: it never grows a default cube it never had.
-	///
-	/// The record's `EntityGuid` is registered in the world's `CEntityGuidRegistry`, so `FindEntityByGuid`
-	/// resolves it immediately after the spawn and a subsequent `SaveWorldEntitiesToDirectory` writes the
-	/// SAME `<guid32hex>.mentity` file name.
-	///
-	/// @param Package     The decoded package (its `Manifest.Instances` are NOT spawned -- streaming owns
-	///                    those; this call instantiates exactly `Package.Entities`).
-	/// @param bClearFirst `true` (the default) empties the active container and the GUID table first.
-	/// @return The number of entities actually created (0 when there is no active container).
-	/// @note Frame boundary only (structural changes).
-	virtual std::size_t SpawnWorldPackage(const FLoadedWorldPackage& Package, bool bClearFirst = true) = 0;
-
-	// ── T08: the persistent identity and edit revision of a LOGICAL INSTANCE (APPEND-ONLY) ────
-	//
-	// Three entries are appended **after** `SpawnWorldPackage`, i.e. after every pre-existing virtual
-	// (the Wave A streaming five, `FindGuidByEntity`, the cluster diagnostics, the OFPA writer/reader),
-	// so the vtable slot of every already-compiled consumer is byte-identical: `.mscene` save / load,
-	// prefab spawn, play mode and streaming keep their old indices.
-	//
-	// WHY the world owns the revision and not the transport: the project/derived-data boundary ruling
-	// places "the persistent alias assignment, the current revision and zero-or-more runtime parts" on
-	// the LOGICAL INSTANCE, which the project owns. `MahoAgentBus` is a `TYPE Editor` plugin that a
-	// Runtime build does not even compile, so a revision table living only there could not be the project
-	// object's state -- and two tables would be two truths. The bus therefore delegates every read /
-	// commit here (see `GameWorld/EntityEditContract.h` for the pure OCC rule all three share).
-
-	/// @brief Registers the persistent identity of `Entity` and seeds its edit revision.
-	///
-	/// This is the ONE call that turns a runtime ECS row into a *project object*: after it returns
-	/// `true`, `FindGuidByEntity` / `FindEntityByGuid` resolve the row, `GetEntityEditRevision` answers
-	/// `KInitialEntityEditRevision` (1) and an OCC write with that expectation is admitted.
-	///
-	/// A refused registration is a CONFLICT, never an overwrite: when `Guid` already belongs to a
-	/// DIFFERENT live entity, the world answers `false` and leaves both the identity table and the
-	/// existing object untouched. (A GUID whose owner has been destroyed may be re-registered -- that is
-	/// how a re-import after `Clear()` re-binds the same logical instance to a fresh handle.) An invalid
-	/// GUID or a dead `Entity` is refused as well: there is nothing to identify.
-	///
-	/// @param Entity The runtime part to bind (`FEntity{}` / a destroyed handle is refused).
-	/// @param Guid   The 128-bit persistent identity, derived by the caller's own deterministic rule
-	///               (`Maho::ProjectImport::DeriveInstanceSlotGuid` for an imported instance part).
-	/// @return `true` only when the binding is now live and the revision is 1.
-	[[nodiscard]] virtual bool RegisterEntityIdentity(FEntity Entity, const FEntityGuid& Guid) = 0;
-
-	/// @brief The live edit revision of `Entity`'s logical instance.
-	///
-	/// @param OutRevision Receives the revision; untouched when the answer is `false`.
-	/// @return `false` when the handle is dead or owns no persistent identity. **Never** reports 0 as a
-	///         success: an entity that was registered answers at least `1`, which is what stops a client
-	///         from having to "force" its first write to discover that the object exists.
-	[[nodiscard]] virtual bool GetEntityEditRevision(FEntity Entity,
-		std::uint64_t& OutRevision) const noexcept = 0;
-
-	/// @brief Advances an identified entity's revision by exactly one and reports the new value.
-	///
-	/// The caller has already admitted the write (`AdmitEntityEdit`), so this is the COMMIT half: it is
-	/// the only place the revision moves, which is what makes the number a client receives the number the
-	/// world holds.
-	///
-	/// @param OutNewRevision Receives the post-write revision (always `>= 2`); untouched on failure.
-	/// @return `false` when the handle is dead or owns no persistent identity (nothing was advanced).
-	[[nodiscard]] virtual bool CommitEntityEditRevision(FEntity Entity,
-		std::uint64_t& OutNewRevision) = 0;
 
 	// ── Thin inline forwarding (all of it lands on `GetRegistry()`) ───────────────────────────
 

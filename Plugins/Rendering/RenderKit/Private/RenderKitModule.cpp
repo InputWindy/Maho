@@ -3,13 +3,17 @@
 ///        engine renderer, plus the AI / agent frame-capture eye.
 ///
 /// What this plugin owns (and `Render.dll` deliberately does not):
-///   1. the three shared RT names (`"Scene3DColor"`, `"Scene3DDepth"`, `"GameCompositeColor"`) and their
-///      per-frame sizing / clearing (`FRenderKitStageFeature`, the `Setup` stage);
+///   1. the shared RT names (`"Scene3DColor"`, `"Scene3DDepth"`, the linear HDR `"Scene3DColorHdr"` and
+///      the sun atlas `"Scene3DCsmAtlas"`) and their per-frame sizing / clearing (`FRenderKitStageFeature`,
+///      the `Setup` stage);
 ///   2. `FLocalVertexFactory` -- the standard 4-stream / position-only vertex-binding policy;
-///   3. the three built-in meshes (`Cube` / `Plane` / `Sphere`, ids `0..2`);
+///   3. the three built-in meshes (`Cube` / `Plane` / `Sphere`, ids `0..2`) and the mesh upload door;
 ///   4. the GPU asset mirrors (upload on first use, then `IAssetService::ReleasePayload`);
 ///   5. the window backplate colour;
-///   6. `CaptureFrameToRgba8` / `CaptureFrameToPng`: the `IRHI::ReadbackTexture` + `stb_image_write`
+///   6. the HDR resolve (`"Scene3DColorHdr"` -> `"Scene3DColor"`), whose two stages are ACQUIRED BY ID
+///      from the precompiled `ShaderLibrary.bin`, and the MEASUREMENT / scene transfer-function switch it
+///      consults;
+///   7. `CaptureFrameToRgba8` / `CaptureFrameToPng`: the `IRHI::ReadbackTexture` + `stb_image_write`
 ///      pair that turns a rendered frame into a PNG a human or a multimodal model can look at.
 ///
 /// The engine renderer only correlates a NAME with a per-ring-slot texture: it never learns what any of
@@ -23,19 +27,13 @@
 #include <Asset/IAsset.h>
 #include <Config/IConfig.h>
 #include <Core/Module/Module.h>
-// `Plugins/Rendering/GPUDriven`: the OWNER of the shader debug view (`EGPUDrivenDebugViewType`, pinned by
-// `--debug-view=<name>` through `IGPUDrivenService::SetDebugView`, read back by `GetDebugView`). The HDR
-// resolve has to know whether THIS frame is a debug-view MEASUREMENT, because that is what decides which
-// transfer function it applies (`ERenderKitResolveType`). `GPUDriven.Interfaces` is a HEADER-ONLY target
-// and the service is probed anonymously through `Maho::GetGPUDriven()`, so this adds an include path and
-// NO import: a host that installs `RenderKit` without `GPUDriven.dll` resolves `Scene` frames only.
-#include <GPUDriven/IGPUDriven.h>
 #include <Log/ILog.h>
 #include <Math/IMath.h>
-// Stage 3 / 3A: the shared TONE-CURVE text (`KPostProcessMathGlsl`) the HDR resolve compiles into its own
-// fragment stage. `PostProcess.Interfaces` is a HEADER-ONLY target, so this adds an include path and no
-// import -- `PostProcess.dll` may be absent and the resolve still works (it uses the free functions, never
-// the service, which is what keeps the transfer function applied EXACTLY once).
+// Stage 3 / 3A: the `PostProcess` service this kit drives for the HDR chain (the 5-level Bloom, the 64-bin
+// histogram exposure, the tone map, FXAA / TAA) and the inline helpers it publishes (the Halton jitter, the
+// projection jitter, the inverse matrix). `PostProcess.Interfaces` is a HEADER-ONLY target, so this adds an
+// include path and no import -- and the HDR resolve itself applies its transfer function in a shader, so a
+// process without `PostProcess.dll` still resolves a correct image.
 #include <PostProcess/IPostProcess.h>
 // Stage 3 / 3A: the ONE physical sky in the engine. `Atmosphere.Interfaces` is a HEADER-ONLY target (the
 // service is probed anonymously through `Maho::GetAtmosphere()`), so this adds an include path and no
@@ -45,11 +43,11 @@
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <RenderKit/IRenderKit.h>
-// F3-F7 / M1: the process's ONE GLSL -> SPIR-V funnel. `Render` still owns the pipelines, but a STAGE is
-// compiled by `IShaderProgramLibrary` (`AcquireGlslStage`: content key over the assembled bytes + memory
-// LRU + in-flight de-duplication + the disk ShaderDDC), reached anonymously through
-// `Maho::GetShaderProgramLibrary()`. HEADER-ONLY -- it arrives via `Render.Interfaces`' own
-// `ShaderProgram.Interfaces` -- so `dumpbin /DEPENDENTS RenderKit.dll` gains nothing.
+// F3-F7 / M1: the process's ONE SPIR-V funnel. `Render` owns the pipelines, but a STAGE is looked up in
+// the precompiled `ShaderLibrary.bin` by `IShaderProgramLibrary` (`AcquireProgramForDevice`: the `MHSL`
+// v1 catalog + blob region, NO runtime compiler), reached anonymously through
+// `Maho::GetShaderProgramLibrary()`. HEADER-ONLY (`ShaderProgram.Interfaces`), so
+// `dumpbin /DEPENDENTS RenderKit.dll` gains nothing.
 #include <Shader/IShaderProgramLibrary.h>
 // Stage 3 / 3A: the camera + the physical environment the HDR resolve reads. Header-only (`SceneMirror` is
 // probed anonymously every frame), so a process without the mirror degrades to a default mid-day scene.
@@ -59,16 +57,11 @@
 
 #include "BuiltinMeshes.h"
 #include "LocalVertexFactory.h"
-// F2: the HDR resolve's TWO programs as DATA (`RenderKit.HdrResolve.Vertex` / `.Fragment`), plus the
-// generated `std140` block's constants and the three frozen `.glsl` snippets. The file also owns the
-// `DIAGNOSTIC-ONLY` pre-F2 assembly the sandbox reconciles the desc path against, which is why the
-// builders live there and not here: this translation unit has no assembly code of its own any more.
+// The HDR resolve's TWO program IDS (`RenderKit.HdrResolve.Vertex` / `.Fragment`) plus the generated
+// `std140` block's constants. The stage TEXT lives in `Private/Shaders/*.glsl` and is compiled OFFLINE by
+// `cmake/MahoOfflineShaderPack.py` into `ShaderLibrary.bin`; this translation unit owns no GLSL and never
+// assembles a program -- it acquires the two SPIR-V modules by id.
 #include "RenderKitShaders.h"
-
-// `MAHO_CHECKF`: the fatal contract assertion `RenderKitShaders.h`'s block-marker splicer reports through
-// (the shader contract checks of `Render/ShaderProgramDesc.h` report through it as well). Core is header +
-// `MahoCore.dll`, which this plugin already links, so this adds no dependency.
-#include <Core/Base/Fatal.h>
 
 #include <algorithm>
 #include <array>
@@ -229,34 +222,13 @@ constexpr ERHIFormat KSceneDepthFormat = ERHIFormat::D32_SFloat;
 	return Desc;
 }
 
-/// @brief Descriptor of the THIN normal + roughness G-buffer (Gap #4 / 4.3).
-///
-/// `ColorAttachment` (the producer writes it), `Sampled` (the reflection tracer reads it) and `Storage`
-/// (kept available for a future compute resolve that writes it in place). `TransferSrc` is deliberately
-/// absent: nothing reads this image back, and asking for a usage nobody uses only widens the format
-/// feature surface on the minimum-spec device. It follows the WINDOW, exactly like the HDR colour it
-/// accompanies: a reflection trace is per-pixel, so a target whose extent drifted from the viewport would
-/// make the tracer sample the wrong pixel.
-[[nodiscard]] FRHITextureDesc MakeNormalRoughnessTargetDesc(std::string_view DebugName, FRHIExtent2D Extent)
-{
-	FRHITextureDesc Desc{};
-	Desc.Width     = (std::max)(1u, Extent.Width);
-	Desc.Height    = (std::max)(1u, Extent.Height);
-	Desc.MipLevels = 1;
-	Desc.Format    = KNormalRoughnessFormat;
-	Desc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled
-		| ERHITextureUsage::Storage;
-	Desc.DebugName = DebugName;
-	return Desc;
-}
-
 /// @brief Descriptor of the 4-cascade CSM atlas (`D32_SFloat`, `DepthStencilAttachment | Sampled`).
 ///
 /// The atlas is `2 x 2` tiles of `KCsmCascadeResolution`, and it is a STANDARD `[0, 1]` depth map (near `0`,
-/// far `1`), not the engine's Reverse-Z one: a classic orthographic light matrix is `[0, 1]`, and
-/// `FGPUDrivenViewDesc::bStandardDepthCompare` is what asks the cascade pipeline to clear/compare the
-/// matching way. The extent is FIXED (it does not follow the window) on purpose: a shadow map's resolution
-/// must not change when the window is resized, or the shadow's texel density would breathe with the UI.
+/// far `1`), not the engine's Reverse-Z one: a classic orthographic light matrix is `[0, 1]`, so a caster
+/// pipeline clears it to `1.0` and compares `LessOrEqual` (near wins). The extent is FIXED (it does not
+/// follow the window) on purpose: a shadow map's resolution must not change when the window is resized, or
+/// the shadow's texel density would breathe with the UI.
 [[nodiscard]] FRHITextureDesc MakeCsmAtlasDesc(std::string_view DebugName)
 {
 	FRHITextureDesc Desc{};
@@ -348,15 +320,13 @@ static_assert(RenderKitDetail::KHdrResolveSet == 0u,
 static_assert(std::is_trivially_copyable_v<FHdrResolveUniforms>,
 	"the resolve block is one memcpy into a persistently mapped ring slot");
 
-// ── The three frozen GLSL snippets moved to `RenderKitShaders.h` ───────────────────────────────────
+// ── The HDR resolve's GLSL lives in `Private/Shaders/*.glsl`, compiled OFFLINE ─────────────────────
 //
-// `KHdrResolveVertexShader`, `KHdrResolveUniformBlockGlsl` and `KHdrResolveFragmentBody` are included
-// THERE, at `Maho::RenderKit` scope, together with the two `FShaderProgramDesc`s that compose them and
-// the `static_assert`s that pin each composition at BUILD time. This translation unit no longer assembles
-// shader text at all: it asks `BuildHdrResolveVertexSource()` / `BuildHdrResolveFragmentSource()` for the
-// bytes of a desc it did not build, which is what makes "the caller decided where `#version` goes" a thing
-// of the past. (The `DIAGNOSTIC-ONLY` pre-F2 append sequence those two replaced lives there too, because
-// `Samples/Sandbox` is what reconciles against it.)
+// `KHdrResolveVertexShader.glsl`, `KHdrResolveUniformBlockGlsl.glsl` (the marker-carrying block snippet)
+// and `KHdrResolveFragmentBody.glsl` are the authoritative text. `cmake/MahoOfflineShaderPack.py` reads
+// them, splices the generated `HdrResolveBlock` at the marker, prepends the shared tone-curve text to the
+// fragment body, compiles both stages for Vulkan11 and Vulkan12 and files the blobs under the two program
+// ids `RenderKitShaders.h` names. This translation unit never sees GLSL: it acquires the SPIR-V.
 
 /// @brief `FRenderSceneEnvironment::ToneMapperType` -> the chain's `EToneMapperType`.
 ///
@@ -526,8 +496,6 @@ public:
 
 	[[nodiscard]] FRHITextureHandle ResolveTextureAsset(FAssetHandle Handle) override;
 	[[nodiscard]] std::uint32_t     ResolveMeshAsset(FAssetHandle Handle) override;
-	[[nodiscard]] std::shared_ptr<const FNanoMeshAsset> GetMeshNanoAsset(
-		std::uint32_t MeshId) const noexcept override;
 	void                            ReleaseAssetMirror(FAssetHandle Handle) override;
 	[[nodiscard]] std::size_t       GetMirroredAssetCount() const noexcept override;
 	std::size_t                     SyncAssetMirrors() override;
@@ -575,9 +543,10 @@ public:
 	[[nodiscard]] std::uint32_t UploadStaticMesh(const FStaticMeshAsset& Mesh,
 		std::string_view DebugName) override;
 	[[nodiscard]] std::uint32_t UploadStaticMeshRaw(const FStaticMeshAsset& Mesh,
-		std::string_view DebugName, bool bBuildNanoMesh = true) override;
+		std::string_view DebugName, bool bRetainCpuGeometry = false) override;
 	[[nodiscard]] std::shared_ptr<const FStaticMeshAsset> GetMeshCpuGeometry(
 		std::uint32_t MeshId) const noexcept override;
+	bool DestroyStaticMesh(std::uint32_t MeshId) override;
 
 	// ── W1B.3: the TAA switch + the frame contract it publishes (APPENDED) ───────────────────
 	void SetTaaEnabled(bool bEnabled) override;
@@ -591,12 +560,9 @@ public:
 	void DestroyTexture(FRHITextureHandle Texture) override;
 	[[nodiscard]] std::size_t GetOwnedExternalTextureCount() const noexcept override;
 
-	// ── Gap #4 / 4.3: the thin normal + roughness G-buffer (APPENDED) ────────────────────────
-	[[nodiscard]] std::string_view GetNormalRoughnessTargetName() const noexcept override
-	{
-		return KRTScene3DNormalRoughness;
-	}
-	[[nodiscard]] FRHITextureHandle GetNormalRoughnessTexture(std::size_t Slot) const noexcept override;
+	// ── The MEASUREMENT resolve switch (APPENDED) ─────────────────────────────────────────────
+	void SetMeasurementResolveEnabled(bool bEnabled) override;
+	[[nodiscard]] bool IsMeasurementResolveEnabled() const noexcept override;
 
 private:
 	/// @brief The `Setup`-stage feature: drives `SetupFrame` before every other render stage.
@@ -681,17 +647,17 @@ private:
 	/// @brief Sizes / clears the named targets for this frame (the whole `Setup` stage).
 	void SetupFrame(IRDGBuilder& RDG);
 
-	/// @brief `true` while THIS frame carries a shader debug view, i.e. while it is a MEASUREMENT frame.
+	/// @brief `true` while this kit resolves frames through the MEASUREMENT transfer function.
 	///
-	/// The debug view is `GPUDriven`'s (`EGPUDrivenDebugViewType`), and its fragment stage substitutes the
-	/// selected RAW LINEAR channel for the shaded radiance in `Scene3DColorHdr`. That makes the frame an
-	/// instrument reading, so the resolve applies the MEASUREMENT transfer function
-	/// (`ERenderKitResolveType::Measurement`: `clamp(linear)` -> sRGB -> 8 bit, exposure multiplier exactly
-	/// `1.0`, no tone curve / dither / bloom / grade / film curve / vignette) instead of the scene's look.
+	/// `Scene3DColorHdr` carries a RAW LINEAR channel instead of a shaded radiance while a debug view is
+	/// active, which makes the frame an instrument reading: the resolve therefore applies the MEASUREMENT
+	/// transfer function (`ERenderKitResolveType::Measurement`: `clamp(linear)` -> sRGB -> 8 bit, exposure
+	/// multiplier exactly `1.0`, no tone curve / dither / bloom / grade / film curve / vignette) instead of
+	/// the scene's look.
 	///
-	/// Frame thread, once per HDR frame. The service is probed ANONYMOUSLY (`Maho::GetGPUDriven()`) and a
-	/// process without `GPUDriven.dll` therefore answers `false` -- the scene path, byte for byte.
-	[[nodiscard]] bool IsDebugViewMeasurementFrame() const noexcept;
+	/// Frame thread, once per HDR frame. The switch is PUBLISHED by whoever produces the measurement
+	/// (`SetMeasurementResolveEnabled`), so this plugin depends on no rendering plugin to answer it.
+	[[nodiscard]] bool IsMeasurementResolveFrame() const noexcept;
 
 	/// @brief Builds the HDR resolve's uniform block for this frame (camera basis + the scene environment).
 	///
@@ -789,10 +755,10 @@ private:
 
 	/// @brief `true` when this frame's fog belongs to the `Atmosphere` mechanism (Gap #3).
 	///
-	/// The two fog implementations must never run on the same pixel: `GPUDriven`'s analytic
-	/// `GDApplyHeightFog` is the fallback for a host WITHOUT `Atmosphere.dll`, and once the engine's
-	/// physical chain owns the frame the project path switches it off (and `SceneRenderer` publishes
-	/// `FogDensity = 0` to the forward pass, so the two cannot double up).
+	/// There is exactly ONE volumetric-fog implementation in this tree: the engine's `Atmosphere` chain.
+	/// When it is installed and the scene asked for fog (a non-zero height-fog density or the explicit
+	/// `volumetricFog` flag) this answers `true` and the Froxel composite runs; when it is absent the frame
+	/// simply carries no fog, never a second project-side approximation.
 	[[nodiscard]] bool IsAtmosphereFogActive() const;
 
 	/// @brief Adds one clear pass over a colour target (+ optional depth) at `Extent`.
@@ -813,49 +779,29 @@ private:
 
 	/// @brief Uploads one asset-layer SoA mesh, generating whatever stream the asset does not carry.
 	///
-	/// @param bBuildNanoMesh When `false` the expensive CPU Cluster-LOD cook is SKIPPED: the GPU mesh is
-	///        uploaded exactly as before and the RESOLVED CPU geometry is retained for
-	///        `GetMeshCpuGeometry`, which is what lets a large level go straight to `GPUDriven`'s
-	///        Whole-Mesh path (1 range + 1 instance per object) instead of expanding into 10k+ clusters
-	///        per mesh. When `true` the behaviour is byte-for-byte the historical one.
+	/// @param bRetainCpuGeometry When `true` the RESOLVED streams are retained for `GetMeshCpuGeometry`
+	///        (a picking test, a bounds measurement, a tool). When `false` the GPU mesh is uploaded
+	///        identically and the CPU mirror is dropped, which is what a large level wants for its
+	///        hundreds of sub-meshes: retaining them doubles the level's CPU vertex footprint for a
+	///        consumer that only ever draws it.
 	[[nodiscard]] std::uint32_t UploadMeshAssetPayload(const FStaticMeshAsset& Asset,
-		std::string_view DebugName, bool bBuildNanoMesh = true);
+		std::string_view DebugName, bool bRetainCpuGeometry = true);
 
-	/// @brief Retains the RESOLVED CPU streams of `MeshId` for the Whole-Mesh path (idempotent).
+	/// @brief Retains the RESOLVED CPU streams of `MeshId` (idempotent).
 	///
 	/// The copy is normalised: every one of the four streams is present and parallel to `Positions` (the
-	/// same generated fallbacks the GPU upload used) and the bounds are measured, so a downstream
-	/// `RegisterMesh` can never reject it and a downstream cull bound can never be a zero box.
+	/// same generated fallbacks the GPU upload used) and the bounds are measured here, so a consumer's
+	/// bounds measurement can never be a zero box and a picking ray can never miss a mesh whose local
+	/// origin sits far from its geometry.
 	///
 	/// The generic `AuxSlots` ride along UNCHANGED: they are already validated against `Positions` by
-	/// `FStaticMeshAsset::IsValid()`, and the whole-mesh path is where a later consumer (a Wave-2
-	/// `FGPUDrivenMeshDesc::AuxSlots`) reads them, so dropping them here would silently delete the layer
-	/// from every mesh that reaches the GPU through the one-instance-per-object door.
+	/// `FStaticMeshAsset::IsValid()`, and a consumer that reads a generic slot from this copy must see the
+	/// same layer the GPU drew -- dropping them here would silently delete it.
 	void CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticMeshAsset& Asset,
 		std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents);
 
 	/// @brief Forgets the retained CPU geometry of `MeshId` (safe for an id that never had any).
 	void DropMeshCpuGeometry(std::uint32_t MeshId);
-
-	/// @brief Cooks one already-resolved CPU mesh into a `FNanoMeshAsset` and caches it under `MeshId`.
-	///
-	/// The four streams handed in here are exactly what the GPU mirror was uploaded from (the built-in
-	/// generators' own output, or the asset plus its generated fallbacks), so the Cluster-LOD asset and the
-	/// drawn mesh are the SAME geometry. A process without `NanoMesh.dll` probes a `nullptr` and this is a
-	/// no-op: the kit keeps working with zero behavioural change.
-	///
-	/// @param AuxSlots The mesh's generic `AuxSlots[1..3]` (the `FStaticMeshAsset` layer). Every POPULATED
-	///        slot is forwarded into `FNanoMeshBuildInput::ExtraAttributes`, so a QEM edge collapse already
-	///        preserves it with the interpolation the slot declares. `AuxSlot0` is deliberately NOT taken
-	///        from here: it IS the tangent stream (`location = 3` is where `Tangent` has always lived), and
-	///        the caller resolves it into `Tangents` -- see `UploadMeshAssetPayload`.
-	void CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
-		std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
-		std::span<const std::uint32_t> Indices, std::span<const FStaticMeshAuxSlot> AuxSlots,
-		std::string_view DebugName);
-
-	/// @brief Forgets the cached NanoMesh asset of `MeshId` (safe for an id that never had one).
-	void DropNanoAsset(std::uint32_t MeshId);
 
 	void ReleaseAssetMirrors();
 
@@ -871,8 +817,9 @@ private:
 
 	/// @brief The texture the frame's FINAL picture lives in for `Slot` (`{}` when neither is live).
 	///
-	/// The rule mirrors the RDG's own present-source resolution: the composite target exists only when a
-	/// UI feature ran this slot, so a process without one still captures the pure 3D image.
+	/// The rule mirrors the RDG's own present-source resolution: `"GameCompositeColor"` exists only when a
+	/// HOST's overlay feature created it for this slot, so a process without one still captures the pure
+	/// 3D image this kit produced.
 	[[nodiscard]] FRHITextureHandle ResolveCaptureTarget(std::size_t Slot) const noexcept;
 
 	IRenderService* Render = nullptr;
@@ -909,25 +856,18 @@ private:
 	/// mirror operation, and `Shutdown` reads it after the last frame.
 	std::unordered_map<std::uint64_t, FRHITextureHandle> ExternalTextures;
 
-	/// @brief The Cluster-LOD asset of every `MeshId` this kit has ever cooked (keyed by `MeshId`).
+	/// @brief The RESOLVED CPU geometry of every `MeshId` this kit was asked to retain (keyed by `MeshId`).
 	///
-	/// Separate from the asset-mirror maps on purpose: a BUILT-IN mesh (`0..2`) has no asset handle but
-	/// still owns a NanoMesh asset, and an asset mesh outlives its handle because the renderer's geometry
-	/// pool keeps the `MeshId` alive until `DestroyMeshGeometry`.
-	mutable std::mutex NanoAssetMutex;
-	std::unordered_map<std::uint32_t, std::shared_ptr<const FNanoMeshAsset>> MeshNanoAssets;
-
-	/// @brief The RESOLVED CPU geometry of every `MeshId` this kit has ever uploaded (keyed by `MeshId`).
+	/// It exists because the CPU payload the caller handed to `UploadStaticMesh` dies with the caller's
+	/// `FStaticMeshAsset`: a level loader parses a `.glb`, uploads it and drops it. A consumer that needs
+	/// the real streams later (a picking ray, a bounds measurement, a tool) therefore reads them here
+	/// instead of re-reading the asset, and a large level can opt out of the copy entirely through
+	/// `UploadStaticMeshRaw(..., bRetainCpuGeometry = false)`.
 	///
-	/// This is the Whole-Mesh door's storage. It exists because the CPU payload the caller handed to
-	/// `UploadStaticMesh` dies with the caller's `FStaticMeshAsset`: a level loader parses a `.glb`, uploads
-	/// it and drops it. `SceneRenderer` draws the REAL mesh from these streams when no Cluster-LOD asset
-	/// exists (a large level skips the cook on purpose) or when the cluster range table is exhausted, so
-	/// the alternative to keeping them is drawing a 1 m cube -- or nothing at all.
-	///
-	/// Guarded by `NanoAssetMutex`: both maps are written by an upload and dropped by
-	/// `ReleaseAssetMirror` / `ReleaseAssetMirrors`, which run on the same (frame) thread but are read by
-	/// `GetMeshCpuGeometry` from a const / `noexcept` accessor.
+	/// Guarded by `CpuGeometryMutex`: the map is written by an upload and dropped by
+	/// `ReleaseAssetMirror` / `ReleaseAssetMirrors` / `DestroyStaticMesh`, which run on the same (frame)
+	/// thread but are read by `GetMeshCpuGeometry` from a const / `noexcept` accessor.
+	mutable std::mutex CpuGeometryMutex;
 	mutable std::unordered_map<std::uint32_t, std::shared_ptr<const FStaticMeshAsset>> MeshCpuGeometries;
 
 	/// @brief THIS consumer's position in the asset hub's lifecycle ring (never shared with anyone).
@@ -1017,24 +957,22 @@ private:
 	/// @brief `true` once the "fog recorded" line has been logged (once per process, not per frame).
 	bool bAtmosphereFogLogged = false;
 
-	// ── THE DEBUG-VIEW RESOLVE STATE (see `IsDebugViewMeasurementFrame`) ─────────────────────────
+	// ── THE MEASUREMENT RESOLVE STATE (see `IsMeasurementResolveFrame`) ───────────────────────────
 	//
-	// These two fields are the LOG's contract, not the render path's: the transfer function is selected
-	// from `IsDebugViewMeasurementFrame()` on every frame (a `--debug-view` run can be switched at any
-	// time through `IGPUDrivenService::SetDebugView`), while the line prints ONCE per TRANSITION, so a
-	// 25-frame capture is a handful of lines instead of 25 -- and a normal run prints nothing new at all.
+	// The SWITCH is the render path's input: the transfer function is selected from it on every frame.
+	// The two fields after it are the LOG's contract: the line prints ONCE per TRANSITION, so a 25-frame
+	// capture is a handful of lines instead of 25 -- and a normal run prints nothing new at all.
 	//
-	// They are the WHOLE description that line prints -- WHICH transfer function, WHICH debug view -- so
-	// they are also the state the transition is measured against: switching from one debug channel to
-	// another changes what the frame means and must print a line, and that used to be invisible because
-	// only the measurement BOOLEAN was tracked. Keeping the pair in the feature (rather than as locals
-	// that exist only to be formatted into the `MAHO_LOG_INFO` arguments) is what keeps the line's inputs
-	// LIVE in Shipping too, where `MAHO_LOG_INFO` expands to `((void)0)` and such a local is dead code
-	// (C4189 at /W4) with no log left to justify it.
+	// Keeping the transition state in the feature (rather than as locals that exist only to be formatted
+	// into the `MAHO_LOG_INFO` arguments) is what keeps the line's inputs LIVE in Shipping too, where
+	// `MAHO_LOG_INFO` expands to `((void)0)` and such a local would be dead code (C4189 at /W4) with no
+	// log left to justify it. `mutable` is not needed: only the frame thread reads or writes them.
+	/// @brief The switch itself (`SetMeasurementResolveEnabled`), guarded by `ControlMutex` because
+	///        `IsMeasurementResolveEnabled` is a `noexcept` query any thread may call.
+	bool bMeasurementResolveEnabled = false;
+
 	/// @brief The transfer function the last logged line described (`Scene` before the first one).
 	Maho::ERenderKitResolveType LastResolveType = Maho::ERenderKitResolveType::Scene;
-	/// @brief The debug view the last logged line described (`None` before the first one).
-	Maho::EGPUDrivenDebugViewType LastDebugView = Maho::EGPUDrivenDebugViewType::None;
 
 	/// @brief THIS frame's TAA contract, resolved in `SetupFrame` (`Setup` stage) and consumed by
 	///        `RenderKit.HdrPostProcess` (`PostProcess` stage).
@@ -1241,10 +1179,6 @@ void FRenderKitModule::Shutdown()
 		// no-op returning `false` for a target that was never created.
 		(void)Render->DestroyRenderTarget(KRTScene3DColorHdr);
 		(void)Render->DestroyRenderTarget(KRTScene3DCsmAtlas);
-		// Gap #4 / 4.3: the thin G-buffer is part of the SAME HDR target set, so it is released by the same
-		// two paths. Missing it here is exactly the "window-sized image nobody owns any more" leak the RHI
-		// would have to reclaim at `ShutdownDevice`.
-		(void)Render->DestroyRenderTarget(KRTScene3DNormalRoughness);
 	}
 
 	// ── Gap5: the LAST owner of every externally created texture ─────────────────────────────────────
@@ -1328,179 +1262,6 @@ void FRenderKitModule::Shutdown()
 
 // ── Built-in geometry ───────────────────────────────────────────────────────────────────
 
-namespace
-{
-/// @brief Maps a mesh-side aux-slot interpolation onto the Cluster-LOD builder's twin enum.
-///
-/// The two enums carry the SAME four rules under different names (one lives in the asset layer, one in the
-/// pure-CPU NanoMesh plugin, neither may include the other), so the mapping is an explicit switch instead of
-/// a `static_cast` that would silently follow a future reordering: adding a rule on one side must fail to
-/// compile here, not misinterpret a stream.
-[[nodiscard]] constexpr ENanoInterpolationType ToNanoInterpolationType(
-	EStaticMeshAuxSlotInterpolationType Type) noexcept
-{
-	switch (Type)
-	{
-	case EStaticMeshAuxSlotInterpolationType::Linear:
-		return ENanoInterpolationType::Linear;
-	case EStaticMeshAuxSlotInterpolationType::NormalizedDirection:
-		return ENanoInterpolationType::NormalizedVec3;
-	case EStaticMeshAuxSlotInterpolationType::TangentVec4:
-		return ENanoInterpolationType::TangentVec4;
-	case EStaticMeshAuxSlotInterpolationType::Discrete:
-		return ENanoInterpolationType::DiscreteDominant;
-	}
-	return ENanoInterpolationType::Linear;
-}
-} // namespace
-
-void FRenderKitModule::CacheNanoAsset(std::uint32_t MeshId, std::span<const FVec3> Positions,
-	std::span<const FVec3> Normals, std::span<const FVec2> UV0, std::span<const FVec4> Tangents,
-	std::span<const std::uint32_t> Indices, std::span<const FStaticMeshAuxSlot> AuxSlots,
-	std::string_view DebugName)
-{
-	// Zero-regression probe: a process that never installed `NanoMesh.dll` still gets every built-in
-	// mesh, every asset mirror and every draw exactly as before.
-	INanoMeshService* const Nano = GetNanoMesh();
-	if (Nano == nullptr || MeshId == KInvalidMeshId || Positions.empty() || Indices.empty())
-	{
-		return;
-	}
-
-	// The tangent stream is optional: `TangentVec4` keeps `xyz` normalized through the collapses and
-	// treats `w` (the handedness) as discrete, which is the only correct interpolation for it.
-	const std::size_t TangentFloats = Tangents.size() * 4u;
-	std::vector<float> TangentData;
-	TangentData.reserve(TangentFloats);
-	for (const FVec4& Tangent : Tangents)
-	{
-		TangentData.push_back(Tangent.X);
-		TangentData.push_back(Tangent.Y);
-		TangentData.push_back(Tangent.Z);
-		TangentData.push_back(Tangent.W);
-	}
-
-	FNanoAttributeStreamView TangentStream{};
-	TangentStream.AttributeType     = ENanoAttributeType::Tangent;
-	TangentStream.InterpolationType = ENanoInterpolationType::TangentVec4;
-	TangentStream.ComponentCount    = 4;
-	TangentStream.Data              = std::span<const float>(TangentData.data(), TangentData.size());
-
-	// ── The generic auxiliary slots (`AuxSlot1..3`) ────────────────────────────────────────────────────
-	//
-	// `FNanoMeshBuildInput::ExtraAttributes` is the builder's own generic stream table, so handing a slot
-	// over HERE is what makes the layer additive: every QEM edge collapse already carries it with the
-	// declared interpolation (unit directions re-normalized, a tangent keeping its discrete handedness,
-	// discrete ids never averaged) instead of the renderer inventing a second, private simplification rule.
-	//
-	// CARRIER IDENTITY: `ENanoAttributeType` mirrors `EVertexAttributeType` and has no `AuxSlot` ordinals,
-	// so a slot rides one of its existing carriers. The carrier per slot index is FIXED (a consumer must be
-	// able to tell which stream is which) and the `Tangent` / `Color` carriers are deliberately excluded
-	// from the generic set: `Tangent` is slot 0 (the values arrived through `Tangents` above) and
-	// `Color` is multiplied into `BaseLinear` by the shading path TODAY, so routing a generic slot there
-	// would silently turn a baked semantic mask into an RGB tint -- the exact defect the slot layer exists
-	// to remove. The three carriers used below are storage-only (no pass reads them yet), which is what
-	// lets Wave 2 (`GPUDriven`) re-point them at real slot-indexed pools without a behaviour change here.
-	constexpr std::array<ENanoAttributeType, KStaticMeshMaxAuxSlots> KAuxCarriers{ {
-		ENanoAttributeType::Tangent,     // slot 0 -- satisfied by the resolved tangent stream above
-		ENanoAttributeType::UV1,         // slot 1
-		ENanoAttributeType::Custom0,     // slot 2
-		ENanoAttributeType::BoneWeights, // slot 3
-	} };
-
-	std::array<std::vector<float>, KStaticMeshMaxAuxSlots> AuxData;
-	std::array<FNanoAttributeStreamView, KStaticMeshMaxAuxSlots + 1u> ExtraViews{};
-	std::size_t                                                      ExtraViewCount = 0;
-	if (!TangentData.empty())
-	{
-		ExtraViews[ExtraViewCount++] = TangentStream;
-	}
-	for (std::size_t SlotIndex = 1u; SlotIndex < KStaticMeshMaxAuxSlots; ++SlotIndex)
-	{
-		if (SlotIndex >= AuxSlots.size())
-		{
-			break;
-		}
-		const FStaticMeshAuxSlot& Slot = AuxSlots[SlotIndex];
-		if (!Slot.IsPopulated() || Slot.Values.size() != Positions.size())
-		{
-			continue;
-		}
-		const std::uint32_t Components = (std::min)(Slot.ComponentCount, std::uint8_t{ 4 });
-		if (Components == 0u)
-		{
-			continue;
-		}
-
-		std::vector<float>& Data = AuxData[SlotIndex];
-		Data.reserve(Slot.Values.size() * Components);
-		for (const FVec4& Value : Slot.Values)
-		{
-			const float Floats[4] = { Value.X, Value.Y, Value.Z, Value.W };
-			for (std::uint32_t Component = 0; Component < Components; ++Component)
-			{
-				Data.push_back(Floats[Component]);
-			}
-		}
-
-		FNanoAttributeStreamView& View = ExtraViews[ExtraViewCount++];
-		View.AttributeType     = KAuxCarriers[SlotIndex];
-		View.InterpolationType = ToNanoInterpolationType(Slot.InterpolationType);
-		View.ComponentCount    = Components;
-		View.Data              = std::span<const float>(Data.data(), Data.size());
-	}
-
-	FNanoMeshBuildInput Input{};
-	Input.Positions = Positions;
-	Input.Normals   = Normals;
-	Input.UV0       = UV0;
-	Input.Indices   = Indices;
-	Input.DebugName = DebugName;
-	// An EMPTY span when there is no extra stream: the builder then derives nothing extra and the asset
-	// simply carries Normal + UV0, exactly like the legacy two-stream form.
-	Input.ExtraAttributes = (ExtraViewCount == 0u)
-		? std::span<const FNanoAttributeStreamView>{}
-		: std::span<const FNanoAttributeStreamView>(ExtraViews.data(), ExtraViewCount);
-
-	const FNanoMeshBuildOptions Options{};
-	auto                        Asset = std::make_shared<FNanoMeshAsset>();
-	if (!Nano->BuildClusterHierarchy(Input, Options, *Asset) || !Asset->IsValid())
-	{
-		MAHO_LOG_WARN("RenderKit", "NanoMesh build failed for '{}' ({} vertices / {} indices)",
-			DebugName, Positions.size(), Indices.size());
-		return;
-	}
-
-	// `[[maybe_unused]]`: a Shipping build compiles `MAHO_LOG_INFO` out, and the three diagnostic
-// counts exist only for that one line.
-	[[maybe_unused]] const std::size_t   ClusterCount = Asset->Clusters.size();
-	[[maybe_unused]] const std::uint32_t LodCount     = Asset->LodCount;
-	[[maybe_unused]] const bool          bHasTangent  = Asset->HasAttribute(ENanoAttributeType::Tangent);
-	[[maybe_unused]] const std::size_t   AttributeStreams = Asset->Attributes.size();
-	{
-		const std::lock_guard Lock(NanoAssetMutex);
-		MeshNanoAssets[MeshId] = std::move(Asset);
-	}
-	MAHO_LOG_INFO("RenderKit",
-		"NanoMesh asset cached for MeshId {} ('{}': {} clusters / {} LODs, tangent stream {}, {} "
-		"attribute streams)",
-		MeshId, DebugName, ClusterCount, LodCount, bHasTangent, AttributeStreams);
-}
-
-void FRenderKitModule::DropNanoAsset(std::uint32_t MeshId)
-{
-	const std::lock_guard Lock(NanoAssetMutex);
-	MeshNanoAssets.erase(MeshId);
-}
-
-std::shared_ptr<const FNanoMeshAsset> FRenderKitModule::GetMeshNanoAsset(
-	std::uint32_t MeshId) const noexcept
-{
-	const std::lock_guard Lock(NanoAssetMutex);
-	const auto            Existing = MeshNanoAssets.find(MeshId);
-	return (Existing != MeshNanoAssets.end()) ? Existing->second : nullptr;
-}
-
 bool FRenderKitModule::UploadBuiltinMeshes()
 {
 	if (Render == nullptr || RHI == nullptr)
@@ -1567,18 +1328,10 @@ bool FRenderKitModule::UploadBuiltinMeshes()
 			return false;
 		}
 
-		// The CPU streams are still in hand here, which is the ONLY moment a Cluster-LOD asset can be
-		// cooked without re-reading the generator: the GPU mirror has no CPU copy to build from. A built-in
-		// mesh has no generic slot layer (its four streams are the whole geometry), hence the empty span.
-		CacheNanoAsset(MeshId, std::span<const FVec3>(Data.Positions), std::span<const FVec3>(Data.Normals),
-			std::span<const FVec2>(Data.UV0), std::span<const FVec4>(Data.Tangents),
-			std::span<const std::uint32_t>(Data.Indices), std::span<const FStaticMeshAuxSlot>{},
-			KMeshNames[Index]);
-
-		// `GetMeshCpuGeometry` documents "every `MeshId` this kit has ever uploaded", and a built-in mesh IS
+		// `GetMeshCpuGeometry` documents "every `MeshId` this kit was asked to retain", and a built-in mesh IS
 		// uploaded here: retaining its resolved streams is what makes that contract true for ids `0..2`
-		// instead of only for asset mirrors (the Whole-Mesh path then draws the SAME geometry as the
-		// Cluster-LOD one), and it is also the observable an independent test grades the generators by.
+		// instead of only for asset mirrors, and it is also the observable an independent test grades the
+		// generators by. The CPU streams are still in hand at this point (the GPU mirror has no copy).
 		{
 			FStaticMeshAsset Cpu;
 			Cpu.Positions = Data.Positions;
@@ -1819,10 +1572,9 @@ void FRenderKitModule::SetHdrPipelineEnabled(bool bEnabled)
 			bHdrPipelineEnabled = true;
 		}
 		MAHO_LOG_INFO("RenderKit",
-			"HDR pipeline enabled: '{}' -> resolve -> '{}' (CSM atlas '{}', {}x{}, {} cascades; thin "
-			"normal+roughness G-buffer '{}')",
+			"HDR pipeline enabled: '{}' -> resolve -> '{}' (CSM atlas '{}', {}x{}, {} cascades)",
 			KRTScene3DColorHdr, KRTScene3DColor, KRTScene3DCsmAtlas, KCsmAtlasResolution,
-			KCsmAtlasResolution, KCsmCascadeCount, KRTScene3DNormalRoughness);
+			KCsmAtlasResolution, KCsmCascadeCount);
 		return;
 	}
 
@@ -1832,7 +1584,6 @@ void FRenderKitModule::SetHdrPipelineEnabled(bool bEnabled)
 	// 16 MB shadow atlas allocated for a pipeline nobody runs any more.
 	(void)Render->DestroyRenderTarget(KRTScene3DColorHdr);
 	(void)Render->DestroyRenderTarget(KRTScene3DCsmAtlas);
-	(void)Render->DestroyRenderTarget(KRTScene3DNormalRoughness);
 	{
 		const std::lock_guard Lock(ControlMutex);
 		bHdrPipelineEnabled = false;
@@ -2373,7 +2124,7 @@ bool FRenderKitModule::SyncAtmosphereEnvironment()
 	//
 	// `FHeightFogParams` is in METERS (world units) and integrates the exponential height profile in closed
 	// form, so this is a straight unit-preserving copy of the authored values -- no fudge factor, which is
-	// exactly the kind of "calibration" that used to hide an engine-side gap.
+	// exactly the sort of "calibration" that used to hide an engine-side gap.
 	Maho::FHeightFogParams Fog = Atmosphere->GetHeightFogParams();
 	AssignScalar(Fog.BaseDensity, (std::max)(Environment.FogDensity, 0.0f));
 	AssignScalar(Fog.HeightFalloff, (std::max)(Environment.FogHeightFalloff, 0.0f));
@@ -2624,15 +2375,6 @@ FRHITextureHandle FRenderKitModule::GetCsmAtlasTexture(std::size_t Slot) const n
 							   : FRHITextureHandle{};
 }
 
-FRHITextureHandle FRenderKitModule::GetNormalRoughnessTexture(std::size_t Slot) const noexcept
-{
-	// The registry answers `{}` for a target that was never created (HDR off, or before the first `Setup`
-	// frame), which is exactly the "producer absent" answer the reflection tracer documents -- so a caller
-	// can ask unconditionally and skip on an invalid handle instead of guessing from the switch.
-	return (Render != nullptr) ? Render->GetRenderTargetTexture(KRTScene3DNormalRoughness, Slot)
-							   : FRHITextureHandle{};
-}
-
 // ── W1B.3: the temporal anti-aliasing switch + the frame contract ────────────────────────────
 
 void FRenderKitModule::SetTaaEnabled(bool bEnabled)
@@ -2855,46 +2597,75 @@ std::size_t FRenderKitModule::DestroyOwnedExternalTextures()
 std::uint32_t FRenderKitModule::UploadStaticMesh(const FStaticMeshAsset& Mesh, std::string_view DebugName)
 {
 	// Same path as `ResolveMeshAsset`, minus the asset-handle bookkeeping: the streams become the GPU mesh
-	// AND the Cluster-LOD asset in one call, so an importer never has to cook twice.
+	// AND the retained CPU mirror in one call, so an importer never has to read the asset twice.
 	if (Render == nullptr || RHI == nullptr)
 	{
 		return KInvalidMeshId;
 	}
-	return UploadMeshAssetPayload(Mesh, DebugName, /*bBuildNanoMesh=*/true);
+	return UploadMeshAssetPayload(Mesh, DebugName, /*bRetainCpuGeometry=*/true);
 }
 
 std::uint32_t FRenderKitModule::UploadStaticMeshRaw(const FStaticMeshAsset& Mesh,
-	std::string_view DebugName, bool bBuildNanoMesh)
+	std::string_view DebugName, bool bRetainCpuGeometry)
 {
 	if (Render == nullptr || RHI == nullptr)
 	{
 		return KInvalidMeshId;
 	}
-	return UploadMeshAssetPayload(Mesh, DebugName, bBuildNanoMesh);
+	return UploadMeshAssetPayload(Mesh, DebugName, bRetainCpuGeometry);
 }
 
 std::shared_ptr<const FStaticMeshAsset> FRenderKitModule::GetMeshCpuGeometry(
 	std::uint32_t MeshId) const noexcept
 {
-	const std::lock_guard Lock(NanoAssetMutex);
+	const std::lock_guard Lock(CpuGeometryMutex);
 	const auto            Existing = MeshCpuGeometries.find(MeshId);
 	return (Existing != MeshCpuGeometries.end()) ? Existing->second : nullptr;
 }
 
-// ── The camera / environment the HDR resolve shades with ────────────────────────────────
-
-bool FRenderKitModule::IsDebugViewMeasurementFrame() const noexcept
+bool FRenderKitModule::DestroyStaticMesh(std::uint32_t MeshId)
 {
-	Maho::IGPUDrivenService* const GpuDriven = Maho::GetGPUDriven();
-	if (GpuDriven == nullptr)
+	if (Render == nullptr || MeshId == KInvalidMeshId || MeshId < KBuiltinMeshCount)
 	{
+		// The built-ins are `Initialize` / `Shutdown`'s, and a caller that released one by accident would
+		// leave every default scene without its geometry.
 		return false;
 	}
-	// `GetDebugView()` is the SAME value the fragment stage receives in `GroundBounce.w` (an explicit
-	// `SetDebugView` call pins it; otherwise the live `r.GPUDriven.DebugView` CVar), so "the pass that
-	// selected the transfer function" and "the pass that wrote the channel" cannot disagree about which
-	// frame is a measurement.
-	return GpuDriven->GetDebugView() != Maho::EGPUDrivenDebugViewType::None;
+	DropMeshCpuGeometry(MeshId);
+	return Render->DestroyMeshGeometry(MeshId);
+}
+
+// ── The camera / environment the HDR resolve shades with ────────────────────────────────
+
+bool FRenderKitModule::IsMeasurementResolveFrame() const noexcept
+{
+	// The switch is OWNED here (`SetMeasurementResolveEnabled`): the producer of a debug-view image
+	// publishes it, and this plugin never has to know which plugin that is. `false` is the scene path,
+	// which is the pre-existing behaviour for every host that never calls the setter.
+	return IsMeasurementResolveEnabled();
+}
+
+void FRenderKitModule::SetMeasurementResolveEnabled(bool bEnabled)
+{
+	bool bChanged = false;
+	{
+		const std::lock_guard Lock(ControlMutex);
+		bChanged                   = (bMeasurementResolveEnabled != bEnabled);
+		bMeasurementResolveEnabled = bEnabled;
+	}
+	// The temporal history must not survive a transfer-function change in either direction: the pixels in
+	// it were produced by the OTHER function.
+	if (bChanged)
+	{
+		bTaaNeedsReset = true;
+		bHdrUsesTaa    = false;
+	}
+}
+
+bool FRenderKitModule::IsMeasurementResolveEnabled() const noexcept
+{
+	const std::lock_guard Lock(ControlMutex);
+	return bMeasurementResolveEnabled;
 }
 
 FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Extent,
@@ -2990,37 +2761,44 @@ bool FRenderKitModule::FHdrResolveFeature::InitializeResources(IRenderService& R
 	// Re-initialization after a hot re-plug: drop whatever a previous instance left behind.
 	ReleaseResources(RHI);
 
-	// BOTH stages are one `FShaderProgramDesc` each (`RenderKitShaders.h`), walked by the renderer's ONE
-	// assembler. The vertex stage is the frozen `.glsl` as its single `Preamble` part; the fragment stage
-	// is six typed parts -- `#version` FIRST, then the SHARED tone-curve text (so this pass and
-	// `PostProcess.ToneMap` run literally the same AgX / ACES / Reinhard code), then the generated `std140`
-	// declaration spliced at the COMPILE-TIME position of its marker, then this pass's body. Nothing here
-	// searches text, types a `#version` or knows the order: that is the desc's job.
+	// BOTH stages are ACQUIRED BY ID from the precompiled `ShaderLibrary.bin`:
+	//
+	//   `RenderKit.HdrResolve.Vertex`   the full-screen triangle (the frozen `KHdrResolveVertexShader.glsl`);
+	//   `RenderKit.HdrResolve.Fragment` the resolve -- assembled OFFLINE from `#version`, the SHARED tone-curve
+	//                                   text (so this pass and `PostProcess.ToneMap` run literally the same
+	//                                   AgX / ACES / Reinhard code), the generated `std140` declaration at its
+	//                                   marker and this pass's body.
+	//
+	// Nothing here compiles, splices or types a `#version`: the packer does that once per build, and a
+	// library that does not carry one of these ids is a REFUSAL with the library's own diagnostic -- which
+	// is the honest failure for a shipped build that has no compiler at all.
 	//
 	// The physical sky is NOT part of this stage: `Atmosphere.SkyPass` (recorded by `SetupPasses`) owns it,
 	// so there is exactly ONE sky implementation in the process.
-	// F3-F7 / M1: the stage TEXT is this feature's business; the COMPILE belongs to the process's one shader
-	// funnel. `AcquireGlslStage` keys the assembled bytes, so the tone-curve text shared with
-	// `PostProcess.ToneMap` is compiled once per process and answered from the memory LRU / disk ShaderDDC
-	// the next time. No `Render` involvement: a fast build without the compiler fails here with that
-	// service's own diagnostic rather than with a bridge in `Render.dll`.
 	IShaderProgramLibrary* const ShaderLib = GetShaderProgramLibrary();
-	std::string Diagnostic;
-	if (ShaderLib == nullptr
-		|| !ShaderLib->AcquireGlslStage(BuildHdrResolveVertexSource(), EShaderStageType::Vertex,
-			"RenderKit.HdrResolve.Vertex", VertexSpirv, &Diagnostic))
+	if (ShaderLib == nullptr)
 	{
-		MAHO_LOG_ERROR("RenderKit", "the HDR resolve vertex stage failed to compile: {}",
-			Diagnostic.empty() ? std::string("the ShaderProgram service is not installed") : Diagnostic);
+		MAHO_LOG_ERROR("RenderKit", "the HDR resolve needs the ShaderProgram service (not installed)");
 		return false;
 	}
 
-	const std::string FragmentSource = BuildHdrResolveFragmentSource();
-	if (!ShaderLib->AcquireGlslStage(FragmentSource, EShaderStageType::Fragment,
-			"RenderKit.HdrResolve.Fragment", FragmentSpirv, &Diagnostic))
+	std::string VertexDiagnostic;
+	if (!ShaderLib->AcquireProgramForDevice(
+			FProgramId::FromLiteral(RenderKitShaders::KHdrResolveVertexProgramId),
+			EShaderStageType::Vertex, {}, VertexSpirv, nullptr, &VertexDiagnostic))
 	{
-		MAHO_LOG_ERROR("RenderKit", "the HDR resolve fragment stage failed to compile: {}",
-			Diagnostic.empty() ? std::string("the ShaderProgram service is not installed") : Diagnostic);
+		MAHO_LOG_ERROR("RenderKit", "the HDR resolve vertex program '{}' could not be acquired: {}",
+			RenderKitShaders::KHdrResolveVertexProgramId, VertexDiagnostic);
+		return false;
+	}
+
+	std::string FragmentDiagnostic;
+	if (!ShaderLib->AcquireProgramForDevice(
+			FProgramId::FromLiteral(RenderKitShaders::KHdrResolveFragmentProgramId),
+			EShaderStageType::Fragment, {}, FragmentSpirv, nullptr, &FragmentDiagnostic))
+	{
+		MAHO_LOG_ERROR("RenderKit", "the HDR resolve fragment program '{}' could not be acquired: {}",
+			RenderKitShaders::KHdrResolveFragmentProgramId, FragmentDiagnostic);
 		return false;
 	}
 
@@ -3112,47 +2890,38 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 
 	// ── (0-a) WHICH TRANSFER FUNCTION THIS FRAME RESOLVES THROUGH (`ERenderKitResolveType`) ──────────
 	//
-	// `--debug-view=<name>` writes a RAW LINEAR channel into `Scene3DColorHdr` (a shadow mask, an albedo,
-	// a world normal, ...): the frame is a MEASUREMENT, not a picture of the scene. Everything the scene's
-	// look consists of -- the authored exposure window, the tone curve, the film curve, the colour grade,
-	// the bloom, the vignette, TAA / FXAA and the IGN dither -- must therefore be gone from it, or the
+	// A debug view writes a RAW LINEAR channel into `Scene3DColorHdr` (a shadow mask, an albedo, a world
+	// normal, ...): the frame is a MEASUREMENT, not a picture of the scene. Everything the scene's look
+	// consists of -- the authored exposure window, the tone curve, the film curve, the colour grade, the
+	// bloom, the vignette, TAA / FXAA and the IGN dither -- must therefore be gone from it, or the
 	// instrument measures the look instead of the channel. Round 6C is what that costs: behind a locked
-	// `minEv100 = maxEv100 = 5.6` window a bare linear `1.0` resolved to `0..3/255`, so VSM and CSM
-	// produced the SAME "almost black" picture (0.05 % of pixels differed) and every shadow conclusion
-	// drawn from it was a conclusion about the exposure curve.
+	// `minEv100 = maxEv100 = 5.6` window a bare linear `1.0` resolved to `0..3/255`, so two shadow
+	// mechanisms produced the SAME "almost black" picture (0.05 % of pixels differed) and every shadow
+	// conclusion drawn from it was a conclusion about the exposure curve.
 	//
-	// The decision is ONE predicate, resolved ONCE here on the frame thread (`IsDebugViewMeasurementFrame`
-	// reads `IGPUDrivenService::GetDebugView()`, the same value the fragment stage receives), and it is
-	// consumed by the three places below that can move a value: the fog composite (it multiplies the
-	// measured channel by transmittance and adds in-scattering), the `PostProcess` chain (exposure /
-	// tonemap / grade / bloom / vignette / TAA / FXAA) and this pass's own uniform block.
-	Maho::IGPUDrivenService* const DebugViewOwner = Maho::GetGPUDriven();
-	const Maho::EGPUDrivenDebugViewType DebugView =
-		(DebugViewOwner != nullptr) ? DebugViewOwner->GetDebugView() : Maho::EGPUDrivenDebugViewType::None;
-	const bool bMeasurement = Owner.IsDebugViewMeasurementFrame();
+	// The decision is ONE predicate, resolved ONCE here on the frame thread from the switch THIS KIT owns
+	// (`SetMeasurementResolveEnabled`), and it is consumed by the three places below that can move a value:
+	// the fog composite (it multiplies the measured channel by transmittance and adds in-scattering), the
+	// `PostProcess` chain (exposure / tonemap / grade / bloom / vignette / TAA / FXAA) and this pass's own
+	// uniform block.
+	const bool bMeasurement = Owner.IsMeasurementResolveFrame();
 	const Maho::ERenderKitResolveType ResolveType = Maho::SelectRenderKitResolveType(bMeasurement);
-	// THE TRANSITION IS MEASURED AGAINST THE WHOLE DESCRIBED STATE -- the transfer function AND the debug
-	// view -- because that pair is exactly what the lines below print. Both are read on EVERY frame (the
-	// comparison and the store are the live use), so this costs nothing in Shipping, where the lines
-	// themselves compile away; a pair of locals that existed only as `MAHO_LOG_INFO` arguments would be
-	// dead code there and a C4189 at /W4. It is also the more honest predicate: switching from one debug
-	// channel to another keeps the measurement branch but changes what the picture MEANS, so it prints.
-	if (Owner.LastResolveType != ResolveType || Owner.LastDebugView != DebugView)
+	// THE TRANSITION IS MEASURED AGAINST THE RESOLVE TYPE, which is exactly what the lines below print. It
+	// is read on EVERY frame (the comparison and the store are the live use), so this costs nothing in
+	// Shipping, where the lines themselves compile away; a local that existed only as a `MAHO_LOG_INFO`
+	// argument would be dead code there and a C4189 at /W4.
+	if (Owner.LastResolveType != ResolveType)
 	{
 		Owner.LastResolveType = ResolveType;
-		Owner.LastDebugView   = DebugView;
 		if (bMeasurement)
 		{
 			// The line an acceptance run greps for. It is emitted ONCE per transition, not per frame: a
 			// 25-frame capture must not bury the frame's other evidence under 25 identical lines.
 			MAHO_LOG_INFO("RenderKit", "debug-view resolve: neutral (exposure bypassed)");
 			MAHO_LOG_INFO("RenderKit",
-				"debug-view resolve: view '{}' ({}), transfer function {}, exposure multiplier {:.1f} "
-				"(the authored EV100 window / tone curve / grade / bloom / vignette / dither are NOT "
-				"applied), fog composite skipped",
-				std::string(Maho::GpuDrivenDebugViewTypeName(DebugView)),
-				static_cast<std::uint32_t>(DebugView),
-				(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene",
+				"debug-view resolve: transfer function Measurement, exposure multiplier {:.1f} (the "
+				"authored EV100 window / tone curve / grade / bloom / vignette / dither are NOT applied), "
+				"fog composite skipped",
 				static_cast<double>(Maho::KRenderKitMeasurementExposureScale));
 		}
 		else
@@ -3161,13 +2930,13 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 			// `MAHO_LOG_INFO` is `((void)0)`, an argument is not compiled at all, whereas a named local
 			// would be dead code there -- the C4189 this shape replaced.
 			MAHO_LOG_INFO("RenderKit",
-				"resolve back to the scene transfer function (exposure {} restored, transfer function {})",
+				"resolve back to the scene transfer function (exposure {} restored, transfer function "
+				"Scene)",
 				[]() -> const char*
 				{
 					Maho::IPostProcessService* const Chain = Maho::GetPostProcess();
 					return (Chain != nullptr && Chain->IsInitialized()) ? "chain" : "this pass's";
-				}(),
-				(ResolveType == Maho::ERenderKitResolveType::Measurement) ? "Measurement" : "Scene");
+				}());
 		}
 	}
 
@@ -3383,8 +3152,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 			(GetSceneMirror() != nullptr) ? GetSceneMirror()->GetEnvironment() : FRenderSceneEnvironment{};
 		MAHO_LOG_INFO("RenderKit",
 			"Atmosphere Froxel volumetric fog + ApplyFog composited into '{}' (Froxel {}x{}x{}, "
-			"density {:.6f} 1/m, falloff {:.4f} 1/m, local lights {} of {} published (SSBO cap {}), "
-			"GPUDriven height fog OFF)",
+			"density {:.6f} 1/m, falloff {:.4f} 1/m, local lights {} of {} published (SSBO cap {}))",
 			std::string(KRTScene3DColorHdr), Maho::KAtmosphereFroxelWidth, Maho::KAtmosphereFroxelHeight,
 			Maho::KAtmosphereFroxelDepth, static_cast<double>(Environment.FogDensity),
 			static_cast<double>(Environment.FogHeightFalloff),
@@ -3744,7 +3512,7 @@ std::uint32_t FRenderKitModule::ResolveMeshAsset(FAssetHandle Handle)
 }
 
 std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& Asset,
-	std::string_view DebugName, bool bBuildNanoMesh)
+	std::string_view DebugName, bool bRetainCpuGeometry)
 {
 	const std::size_t VertexCount = Asset.Positions.size();
 	if (VertexCount == 0 || Asset.Indices.empty())
@@ -3853,31 +3621,23 @@ std::uint32_t FRenderKitModule::UploadMeshAssetPayload(const FStaticMeshAsset& A
 	Desc.DebugName   = DebugName;
 	const std::uint32_t MeshId = Render->UploadMeshGeometry(Desc);
 
-	// The resolved streams (asset + generated fallbacks) are exactly what the Cluster-LOD asset must be
-	// cooked from, so the field-by-field `Normals` / `Tangents` / `Uv0` selections above are reused
-	// verbatim instead of being recomputed with a second, divergent fallback rule.
+	// The RESOLVED streams (asset + generated fallbacks) are what a later `GetMeshCpuGeometry` caller must
+	// see, so the field-by-field `Normals` / `Tangents` / `Uv0` selections above are reused verbatim instead
+	// of being recomputed with a second, divergent fallback rule.
 	if (MeshId != KInvalidMeshId)
 	{
-		if (bBuildNanoMesh)
+		if (bRetainCpuGeometry)
 		{
-			CacheNanoAsset(MeshId, std::span<const FVec3>(Asset.Positions),
-				std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0), Tangents,
-				std::span<const std::uint32_t>(Asset.Indices),
-				std::span<const FStaticMeshAuxSlot>(Asset.AuxSlots), DebugName);
+			CacheMeshCpuGeometry(MeshId, Asset, std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0),
+				Tangents);
 		}
 		else
 		{
-			// The whole point of `bBuildNanoMesh == false`: the level asked for the WHOLE-MESH path, so
-			// the (expensive, serial) CPU cluster split is not just wasted -- on a large level it is the
-			// 85-second half of the load, and its 13k-cluster-per-mesh result is what overflowed the
-			// range table and silently dropped 60% of the scene.
-			//
-			// A mesh that still carries an asset from an EARLIER upload of the same id must not keep it:
-			// the id was recycled, and a stale cluster DAG would draw the previous mesh's triangles.
-			DropNanoAsset(MeshId);
+			// The id may have been recycled by the renderer's pool, so a CPU mirror left over from the
+			// PREVIOUS mesh of that id must not be reachable any more: a consumer would measure geometry
+			// nobody draws.
+			DropMeshCpuGeometry(MeshId);
 		}
-		CacheMeshCpuGeometry(MeshId, Asset, std::span<const FVec3>(Normals), std::span<const FVec2>(Uv0),
-			Tangents);
 	}
 	return MeshId;
 }
@@ -3889,10 +3649,10 @@ void FRenderKitModule::CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticM
 	{
 		return;
 	}
-	// The normalised copy the Whole-Mesh path draws: every stream parallel to `Positions`, so a
-	// `IGPUDrivenService::RegisterMesh` descriptor built from it cannot be rejected, and the bounds are
-	// MEASURED here -- a zero box would make the downstream cull reject the object at the frustum edge,
-	// which is the "wall disappears when you look slightly away" defect.
+	// The normalised copy a consumer measures: every stream parallel to `Positions` (the same resolved
+	// streams the GPU upload used), and the bounds MEASURED here -- a zero box would make a bounds query
+	// answer "point" for a wall authored far from its local origin, which is the "the object is not where
+	// the data says it is" defect.
 	auto Geometry = std::make_shared<FStaticMeshAsset>();
 	Geometry->Positions = Asset.Positions;
 	Geometry->Indices   = Asset.Indices;
@@ -3900,9 +3660,9 @@ void FRenderKitModule::CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticM
 	Geometry->UV0.assign(UV0.begin(), UV0.end());
 	Geometry->Tangents.assign(Tangents.begin(), Tangents.end());
 	// The generic slot layer is preserved VERBATIM (`FStaticMeshAsset::IsValid()` already proved every
-	// populated slot is parallel to `Positions`): the whole-mesh path is a first-class door for a mesh whose
-	// Cluster-LOD cook was skipped, so dropping the slots here would delete them from exactly the meshes
-	// that need them most (a large level), and the downstream `RegisterMesh` would never see them.
+	// populated slot is parallel to `Positions`): a consumer that reads a slot from this copy must see the
+	// same layer the GPU drew, so dropping them here would delete an authored channel from exactly the
+	// meshes that use one.
 	Geometry->AuxSlots = Asset.AuxSlots;
 	Geometry->BoundsMin = Geometry->Positions.front();
 	Geometry->BoundsMax = Geometry->Positions.front();
@@ -3916,13 +3676,13 @@ void FRenderKitModule::CacheMeshCpuGeometry(std::uint32_t MeshId, const FStaticM
 		Geometry->BoundsMax.Z = (std::max)(Geometry->BoundsMax.Z, Position.Z);
 	}
 
-	const std::lock_guard Lock(NanoAssetMutex);
+	const std::lock_guard Lock(CpuGeometryMutex);
 	MeshCpuGeometries[MeshId] = std::move(Geometry);
 }
 
 void FRenderKitModule::DropMeshCpuGeometry(std::uint32_t MeshId)
 {
-	const std::lock_guard Lock(NanoAssetMutex);
+	const std::lock_guard Lock(CpuGeometryMutex);
 	MeshCpuGeometries.erase(MeshId);
 }
 
@@ -3957,11 +3717,8 @@ void FRenderKitModule::ReleaseAssetMirror(FAssetHandle Handle)
 		{
 			(void)Render->DestroyMeshGeometry(MeshId);
 		}
-		// The cooked Cluster-LOD asset belongs to the mesh that just went away: keeping it would hand a
-		// downstream `RegisterNanoMesh` a window whose `MeshId` the renderer has already recycled.
-		DropNanoAsset(MeshId);
-		// Same rule for the retained CPU geometry: the Whole-Mesh path draws THESE streams, so a recycled
-		// id must never resolve to the previous mesh's vertices.
+		// Same rule for the retained CPU geometry: a consumer measures THESE streams, so a recycled id must
+		// never resolve to the previous mesh's vertices.
 		DropMeshCpuGeometry(MeshId);
 		AssetMeshes.erase(Existing);
 	}
@@ -4079,14 +3836,11 @@ void FRenderKitModule::ReleaseAssetMirrors()
 	}
 	AssetTextures.clear();
 	AssetMeshes.clear();
-	// Every cooked Cluster-LOD asset goes with the meshes it was built from (the built-ins are released
-	// by the renderer's own pool shutdown, which happens after this kit goes down).
+	// The retained CPU geometry dies with the meshes it was uploaded from: a consumer that asks after this
+	// point has no GPU mesh to describe, and keeping the streams would hold a whole level's vertex data
+	// alive until the process exits.
 	{
-		const std::lock_guard NanoLock(NanoAssetMutex);
-		MeshNanoAssets.clear();
-		// The retained CPU geometry dies with the meshes as well: a queued `IGPUDrivenService::RegisterMesh`
-		// is answered from these streams, and a shutdown that left them behind would keep a whole level's
-		// vertex data alive until the process exits.
+		const std::lock_guard GeometryLock(CpuGeometryMutex);
 		MeshCpuGeometries.clear();
 	}
 }
@@ -4159,24 +3913,25 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 		Backplate    = SceneClearColor;
 	}
 
-	// The whole topology lives HERE (and only here): the pure 3D pair, and the game composite sized to the
-	// very image it samples. `GameCompositeColor` is the ONLY other colour target, which is what makes
-	// "the 3D scene is sampled, never drawn twice" a property of the target set itself.
+	// The whole topology lives HERE (and only here): the 3D colour target the RESOLVE writes (and the
+	// present pass blits), the depth paired with it, and -- while the HDR pipeline is on -- the linear HDR
+	// colour the geometry draws into plus the sun shadow atlas.
+	//
+	// `GameCompositeColor` is NOT created here: an overlay target belongs to the host feature that
+	// composites into it (`ResolveCaptureTarget` prefers it only when such a feature created it), and a
+	// window-sized image nobody writes is both an allocation and a never-drawn present source.
 	const bool bHdr = IsHdrPipelineEnabled();
 	if (!Render->CreateOrResizeRenderTarget(KRTScene3DColor,
 			MakeColorTargetDesc(KRTScene3DColor, SwapchainExtent))
 		|| !Render->CreateOrResizeRenderTarget(KRTScene3DDepth,
-			MakeDepthTargetDesc(KRTScene3DDepth, SwapchainExtent, bHdr))
-		|| !Render->CreateOrResizeRenderTarget(KRTGameComposite,
-			MakeColorTargetDesc(KRTGameComposite, SwapchainExtent)))
+			MakeDepthTargetDesc(KRTScene3DDepth, SwapchainExtent, bHdr)))
 	{
 		MAHO_LOG_ERROR("RenderKit", "the named render targets could not be sized for this frame");
 		return;
 	}
 
-	const FRDGTextureHandle SceneColor    = RDG.ImportRenderTarget(KRTScene3DColor);
-	const FRDGTextureHandle SceneDepth    = RDG.ImportRenderTarget(KRTScene3DDepth);
-	const FRDGTextureHandle GameComposite = RDG.ImportRenderTarget(KRTGameComposite);
+	const FRDGTextureHandle SceneColor = RDG.ImportRenderTarget(KRTScene3DColor);
+	const FRDGTextureHandle SceneDepth = RDG.ImportRenderTarget(KRTScene3DDepth);
 	if (!SceneColor.IsValid() || !SceneDepth.IsValid())
 	{
 		MAHO_LOG_ERROR("RenderKit", "the 3D targets could not be imported into this frame's RDG");
@@ -4189,7 +3944,7 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 	// ── Stage 3 / 3A: the two extra targets, created ONLY while the HDR pipeline is on ──────────────
 	//
 	// Nothing here runs in the `--legacy-ldr` mode: `bHdrPipelineEnabled` is `false` unless a host asked
-	// for the 3A pipeline, so that frame creates exactly the same three targets it always did.
+	// for the 3A pipeline, so that frame creates exactly the same two targets it always did.
 	if (IsHdrPipelineEnabled())
 	{
 		// The optional chain is (re-)ensured at the frame boundary with THIS frame's real extent: a kit
@@ -4200,18 +3955,11 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 		const bool bTargetsReady =
 			Render->CreateOrResizeRenderTarget(KRTScene3DColorHdr,
 				MakeHdrColorTargetDesc(KRTScene3DColorHdr, SwapchainExtent))
-			&& Render->CreateOrResizeRenderTarget(KRTScene3DCsmAtlas, MakeCsmAtlasDesc(KRTScene3DCsmAtlas))
-			// Gap #4 / 4.3: the thin normal + roughness G-buffer the hybrid-reflection tracer reads. It is
-			// sized with the SAME extent as the HDR colour in the SAME frame, so a resize can never leave
-			// the tracer sampling a stale extent, and it is destroyed by the two paths that own the HDR
-			// target set (`SetHdrPipelineEnabled(false)` and `Shutdown`) -- which is what makes "one
-			// window-sized image, zero leaked handles" a property of the target set instead of a promise.
-			&& Render->CreateOrResizeRenderTarget(KRTScene3DNormalRoughness,
-				MakeNormalRoughnessTargetDesc(KRTScene3DNormalRoughness, SwapchainExtent));
+			&& Render->CreateOrResizeRenderTarget(KRTScene3DCsmAtlas, MakeCsmAtlasDesc(KRTScene3DCsmAtlas));
 		if (!bTargetsReady)
 		{
 			MAHO_LOG_ERROR("RenderKit",
-				"the HDR scene colour / CSM atlas / normal-roughness targets could not be sized for this frame");
+				"the HDR scene colour / CSM atlas targets could not be sized for this frame");
 		}
 		else
 		{
@@ -4225,8 +3973,10 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 
 			if (CsmAtlas.IsValid())
 			{
-				// ONE clear for the whole 2x2 atlas, BEFORE the four cascade views rasterise into their own
-				// quadrants: a per-cascade clear would wipe the three tiles already drawn this frame.
+				// ONE clear for the whole 2x2 atlas, so every slot starts in a DEFINED layout instead of
+				// whatever the previous frame left: a standard `[0, 1]` cascade compares `LessOrEqual` with
+				// near == 0, so its clear colour is that convention's FAR value (`1.0`, not Reverse-Z's `0.0`)
+				// -- i.e. "no caster reached this texel", which is exactly what a receiver must sample.
 				const FRHIExtent2D AtlasExtent{ KCsmAtlasResolution, KCsmAtlasResolution };
 				(void)RDG.AddPass("RenderKit.CsmAtlasClear",
 					[CsmAtlas, AtlasExtent](IRDGPassBuilder& Pass) -> FRDGExecuteFn
@@ -4256,24 +4006,24 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 	// ── W1B.3: the TAA FRAME PHASE, decided here and only here (`Setup` stage) ──────────────────────
 	//
 	// The `Setup` stage runs before EVERY `Scene3D` feature, which is the whole reason the Halton advance
-	// lives here: `SceneRenderer::PublishViews` bakes `GetTaaJitterPixels()` into the main camera's
-	// projection matrix, and `RenderKit.HdrPostProcess` later hands `CurrentTaaContract` (the SAME phase,
-	// the SAME matrices) to the chain. Advancing inside the `PostProcess` stage -- which is what this file
-	// used to do -- made the geometry render with phase N while the temporal resolve reprojected against
-	// phase N+1: a half-pixel mismatch on every pixel of every frame, i.e. a permanently soft image.
+	// lives here: `SceneRenderer` bakes `GetTaaJitterPixels()` into the main camera's projection matrix,
+	// and `RenderKit.HdrPostProcess` later hands `CurrentTaaContract` (the SAME phase, the SAME matrices)
+	// to the chain. Advancing inside the `PostProcess` stage -- which is what this file used to do -- made
+	// the geometry render with phase N while the temporal resolve reprojected against phase N+1: a
+	// half-pixel mismatch on every pixel of every frame, i.e. a permanently soft image.
 	//
 	// `bTaaContractValid` is the "this frame really decided a phase" observable the `PostProcess`-stage
 	// pass gates on, so a frame where `SetupFrame` bailed out early cannot consume last frame's contract.
 	//
-	// A MEASUREMENT frame (a `--debug-view` one) is not temporally jittered. The Halton phase moves the
-	// sample point by up to half a pixel every frame, and the published jitter is baked into the camera's
-	// projection by `SceneRenderer::PublishViews` -- so a value read back from a debug view would depend on
-	// WHICH frame the capture landed on, and two runs of the same camera would not be comparable pixel for
-	// pixel. UE reaches the same conclusion for a visualization view by leaving `bAllowTemporalJitter`
-	// off (`FSceneView`, `Engine/Source/Runtime/Engine/Private/SceneView.cpp`): an instrument does not move
-	// its sample point. Nothing consumes a contract on such a frame either, because the `PostProcess`
-	// chain is not recorded for it (see `SetupPasses`).
-	const bool bMeasurementFrame = IsDebugViewMeasurementFrame();
+	// A MEASUREMENT frame is not temporally jittered. The Halton phase moves the sample point by up to half
+	// a pixel every frame, and the published jitter is baked into the camera's projection by
+	// `SceneRenderer` -- so a value read back from a debug view would depend on WHICH frame the capture
+	// landed on, and two runs of the same camera would not be comparable pixel for pixel. UE reaches the
+	// same conclusion for a visualization view by leaving `bAllowTemporalJitter` off (`FSceneView`,
+	// `Engine/Source/Runtime/Engine/Private/SceneView.cpp`): an instrument does not move its sample point.
+	// Nothing consumes a contract on such a frame either, because the `PostProcess` chain is not recorded
+	// for it (see `SetupPasses`).
+	const bool bMeasurementFrame = IsMeasurementResolveFrame();
 	if (bHdr && IsTaaEnabled() && !bMeasurementFrame)
 	{
 		CurrentTaaContract = AdvanceTaaFrame(SwapchainExtent);
@@ -4337,14 +4087,10 @@ void FRenderKitModule::SetupFrame(IRDGBuilder& RDG)
 		}
 	}
 
-	// Default present source: the PURE 3D picture. A process whose UI feature was just hot-unloaded
-	// therefore still presents the 3D image instead of a black window; the game UI stage renames it to
-	// `GameCompositeColor` during its own setup when it runs.
+	// Default present source: the 3D picture. In LDR mode the geometry drew it directly; in HDR mode the
+	// resolve above wrote the tone-mapped result into it. A host that composites its own overlay via
+	// `"GameCompositeColor"` renames the source during its own setup when it runs.
 	RDG.SetPresentSource(SceneColor);
-
-	// `GameComposite` is imported (and therefore cleared / composited by the UI stage) even when this
-	// frame's UI feature does not run: importing it is what keeps the handle stable for the frame.
-	(void)GameComposite;
 }
 
 } // namespace Maho::RenderKit

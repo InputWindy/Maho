@@ -68,7 +68,7 @@
 
 ### (a) 默认 48-cube 场景 + CTest 长期机制单测 + 五套构建预设
 
-- **基准场景**：默认 48-cube 场景，用于渲染与运行链路的日常回归（`MahoAgentHost.exe --headless --width=640 --height=360 --frames=30`）。
+- **基准场景**：默认 48-cube 场景，用于渲染与运行链路的日常回归（`MahoGamePlayer.exe --headless --demo --width=640 --height=360 --frames=30`）。
 - **机制单测**：仓库唯一的长期回归入口是 `Tests/`（CTest），必须 **0 failures / 0 skipped**；任何新机制都必须有自己的单测（见 R15）。
   - `ctest --preset editor-release --output-on-failure`
   - `ctest --preset runtime-release --output-on-failure`

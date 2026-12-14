@@ -54,10 +54,10 @@ namespace
 // every 1704 decals' authored thickness AND make the importer responsible for a depth-precision problem
 // that lives in the decal pass.
 //
-// TODO(decal-pass): if a genuinely thin decal loses fragments, the fix belongs to the decal pass's depth
-// reconstruction / raster bias (`DepthBias` + slope-scaled bias on the projected box, or reconstructing
-// the view ray at the fragment's own depth), NOT to an importer-side minimum thickness. Tracked as a
-// separate item; do not reintroduce a floor here.
+// OWNERSHIP NOTE (decal pass): if a genuinely thin decal loses fragments, the fix belongs to the decal
+// pass's own depth reconstruction / raster bias (`DepthBias` + slope-scaled bias on the projected box, or
+// reconstructing the view ray at the fragment's own depth), NOT to an importer-side minimum thickness --
+// which is exactly what this file used to do and no longer does.
 
 /// @brief `inverse(T * R * S)` for a decal box's component transform, in closed form.
 ///
@@ -455,8 +455,8 @@ void FProjectImporterModule::BuildEnvironment()
 	// Each `decals[]` entry becomes a world-space BOX plus the surface its material resolved to. The box is
 	// the component transform composed with the authored half extents (`T * R * S`), and the UV convention
 	// is UE 5.6's own `DeferredDecal.usf:157-163` swizzle expressed in the Maho frame: local `Z` is the
-	// projection DEPTH, local `Y` is U and local `X` is V -- see `FGPUDrivenDecalDesc`'s axis note and the
-	// fragment stage's step 5.
+	// projection DEPTH, local `Y` is U and local `X` is V -- see the render decal record's axis note and
+	// the fragment stage's step 5.
 	//
 	// A decal whose material is unknown keeps a WHITE handle-less surface instead of being dropped: a
 	// colourless decal is a visible bug, while a dropped one is the "the markings are missing" report this
