@@ -15,7 +15,7 @@ enum class EEntityActivityType : std::uint8_t
 
 enum class EActiveSetStatusType : std::uint8_t
 {
-	Ready, Pending, Disabled, InvalidCursor, Exhausted, CapacityExceeded, Busy
+	Ready, Pending, Disabled, InvalidCursor, Exhausted, CapacityExceeded, Busy, InvalidRoute
 };
 
 struct FActiveEntity
@@ -49,16 +49,8 @@ class FEntityActiveSet
 public:
 	explicit FEntityActiveSet(std::uint32_t Capacity, std::initializer_list<const void*> Watched)
 		: Types(Watched)
-		, Slots(static_cast<std::size_t>(Capacity) * 2)
 	{
-		Selected.reserve(Capacity);
-		Used.reserve(Capacity);
-		Continuous.reserve(Capacity);
-		NextContinuous.reserve(Capacity);
-		Metrics.Capacity = Capacity;
-		Metrics.ReservedBytes = Types.capacity() * sizeof(const void*) + Slots.capacity() * sizeof(std::uint32_t)
-			+ Used.capacity() * sizeof(std::size_t) + Selected.capacity() * sizeof(FActiveEntity)
-			+ (Continuous.capacity() + NextContinuous.capacity()) * sizeof(FEntity);
+		Reserve(Capacity);
 	}
 
 	FEntityActiveSet(const FEntityActiveSet&) = delete;
@@ -77,15 +69,11 @@ public:
 		}
 		Metrics = { .Capacity = Metrics.Capacity, .ReservedBytes = Metrics.ReservedBytes };
 		const auto Window = Registry.ReadChanges(Committed);
-		switch (Window.Status)
+		if (const auto Status = CheckWindow(Window); Status != EStatus::Ready)
 		{
-		case EChangeStatusType::Pending:       return EStatus::Pending;
-		case EChangeStatusType::Disabled:      return EStatus::Disabled;
-		case EChangeStatusType::InvalidCursor: return EStatus::InvalidCursor;
-		case EChangeStatusType::Exhausted:     return EStatus::Exhausted;
-		case EChangeStatusType::Rebuild:       Metrics.bRebuilt = true; break;
-		case EChangeStatusType::Ready:         break;
+			return Status;
 		}
+		Metrics.bRebuilt = Window.Status == EChangeStatusType::Rebuild;
 
 		// A classifier exception or a full selection abandons this attempt.
 		// Preserve the exception and the last acknowledged state for retry.
@@ -103,7 +91,7 @@ public:
 
 		// Only selected identities consume capacity. An excluded, sleeping or
 		// departing candidate cannot crowd out another identity in the same pass.
-		const auto Visit = [&](FEntity Entity, EInput Input)
+		const auto Visit = [&](FEntity Entity, EInput Input, std::uint64_t = 0)
 		{
 			FChangeLocation Location;
 			if (!Registry.LocateEntity(Entity, Location))
@@ -111,7 +99,7 @@ public:
 				return true;
 			}
 			// Baseline rows are already unique. Avoid hashing all inactive rows.
-			std::size_t Slot = 0;
+			std::size_t Slot = KUnprobed;
 			if (Input != EInput::Baseline && !Slots.empty())
 			{
 				Slot = FindSlot(Entity);
@@ -122,31 +110,10 @@ public:
 			}
 			++Metrics.Classifications;
 			const auto Activity = Classify(static_cast<const IECSRegistry&>(Registry), Entity);
-			if (Activity == EEntityActivityType::Excluded
-				|| (Activity == EEntityActivityType::Sleeping && Input != EInput::Wake)
-				|| (Activity == EEntityActivityType::OnChange && Input == EInput::Retained))
-			{
-				return true;
-			}
-			if (Selected.size() == Metrics.Capacity)
-			{
-				return false;
-			}
-			if (Input == EInput::Baseline)
-			{
-				Slot = FindSlot(Entity);
-			}
-			Selected.push_back({ Entity, Location });
-			Slots[Slot] = static_cast<std::uint32_t>(Selected.size());
-			Used.push_back(Slot);
-			if (Activity == EEntityActivityType::Continuous)
-			{
-				NextContinuous.push_back(Entity);
-			}
-			return true;
+			return Select(Entity, Location, Input, Activity, Slot);
 		};
 
-		if (!(Metrics.bRebuilt ? Rebuild(Registry, Visit) : Update(Registry, Window, Visit)))
+		if (!(Metrics.bRebuilt ? Rebuild(Registry, Metrics, Visit) : Update(Registry, Window, Visit)))
 		{
 			return EStatus::CapacityExceeded;
 		}
@@ -158,9 +125,7 @@ public:
 				return EStatus::CapacityExceeded;
 			}
 		}
-		Metrics.Selected = Selected.size();
-		Prepared = Window.Upper;
-		bPrepared = true;
+		Finish(Window.Upper);
 		return EStatus::Ready;
 	}
 
@@ -199,7 +164,77 @@ public:
 	}
 
 private:
+	friend class FEntityActiveGroup;
 	enum class EInput { Baseline, Retained, Changed, Wake };
+	static constexpr std::size_t KUnprobed = (std::numeric_limits<std::size_t>::max)();
+
+	// A group constructs a fixed array of consumers and reserves each once.
+	FEntityActiveSet() = default;
+
+	void Reserve(std::uint32_t Capacity)
+	{
+		Slots.resize(static_cast<std::size_t>(Capacity) * 2);
+		Selected.reserve(Capacity);
+		Used.reserve(Capacity);
+		Continuous.reserve(Capacity);
+		NextContinuous.reserve(Capacity);
+		Metrics.Capacity = Capacity;
+		Metrics.ReservedBytes = Types.capacity() * sizeof(const void*) + Slots.capacity() * sizeof(std::uint32_t)
+			+ Used.capacity() * sizeof(std::size_t) + Selected.capacity() * sizeof(FActiveEntity)
+			+ (Continuous.capacity() + NextContinuous.capacity()) * sizeof(FEntity);
+	}
+
+	static EActiveSetStatusType CheckWindow(const FChangeWindow& Window) noexcept
+	{
+		using EStatus = EActiveSetStatusType;
+		switch (Window.Status)
+		{
+		case EChangeStatusType::Pending:       return EStatus::Pending;
+		case EChangeStatusType::Disabled:      return EStatus::Disabled;
+		case EChangeStatusType::Exhausted:     return EStatus::Exhausted;
+		case EChangeStatusType::Rebuild:
+		case EChangeStatusType::Ready:         return EStatus::Ready;
+		default:                               return EStatus::InvalidCursor;
+		}
+	}
+
+	void Finish(FChangeCursor Upper) noexcept
+	{
+		Metrics.Selected = Selected.size();
+		Prepared = Upper;
+		bPrepared = true;
+	}
+
+	bool Select(FEntity Entity, FChangeLocation Location, EInput Input, EEntityActivityType Activity,
+		std::size_t Slot = KUnprobed)
+	{
+		if (Activity == EEntityActivityType::Excluded
+			|| (Activity == EEntityActivityType::Sleeping && Input != EInput::Wake)
+			|| (Activity == EEntityActivityType::OnChange && Input == EInput::Retained))
+		{
+			return true;
+		}
+		if (Slot == KUnprobed && !Slots.empty())
+		{
+			Slot = FindSlot(Entity);
+			if (Slots[Slot] != 0)
+			{
+				return true;
+			}
+		}
+		if (Selected.size() == Metrics.Capacity)
+		{
+			return false;
+		}
+		Selected.push_back({ Entity, Location });
+		Slots[Slot] = static_cast<std::uint32_t>(Selected.size());
+		Used.push_back(Slot);
+		if (Activity == EEntityActivityType::Continuous)
+		{
+			NextContinuous.push_back(Entity);
+		}
+		return true;
+	}
 
 	/// Nonzero entries index Selected at offset one. The load factor never
 	/// exceeds one half. Expected O(1), worst O(capacity) under collisions.
@@ -216,18 +251,18 @@ private:
 		return Index;
 	}
 
-	template<class Fn>
-	bool Rebuild(IECSRegistry& Registry, const Fn& Visit)
+	template<class StatsType, class Fn>
+	static bool Rebuild(IECSRegistry& Registry, StatsType& Counts, const Fn& Visit)
 	{
 		// Do not retain the full-world scan or any borrowed chunk views.
 		std::vector<FEntityChunkView> Chunks;
 		Registry.QueryChunksRaw({}, Chunks);
 		for (const auto& Chunk : Chunks)
 		{
-			++Metrics.BaselineChunks;
+			++Counts.BaselineChunks;
 			for (const auto Entity : Chunk.GetEntities())
 			{
-				++Metrics.BaselineRows;
+				++Counts.BaselineRows;
 				if (!Visit(Entity, EInput::Baseline))
 				{
 					return false;
@@ -248,11 +283,18 @@ private:
 				return false;
 			}
 		}
+		return ScanChanges(Registry, Window, Types, Metrics, Visit);
+	}
+
+	template<class StatsType, class Fn>
+	static bool ScanChanges(const IECSRegistry& Registry, const FChangeWindow& Window,
+		const std::vector<const void*>& Watched, StatsType& Counts, const Fn& Visit)
+	{
 		for (const auto Records : { Window.First, Window.Second })
 		{
 			for (const auto& Record : Records)
 			{
-				++Metrics.Records;
+				++Counts.Records;
 				using EChange = EEntityChangeType;
 				// Current handles are resolved afresh. A tail swap alone is not
 				// a value change. A migration has its own Added/Removed record.
@@ -261,23 +303,23 @@ private:
 					continue;
 				}
 				if ((Record.Type == EChange::WriteIntent || Record.Type == EChange::ColumnIntent)
-					&& !Types.empty() && std::find(Types.begin(), Types.end(), Record.Component) == Types.end())
+					&& !Watched.empty() && std::find(Watched.begin(), Watched.end(), Record.Component) == Watched.end())
 				{
-					++Metrics.FilteredRecords;
+					++Counts.FilteredRecords;
 					continue;
 				}
 				if (Record.Type == EChange::ColumnIntent)
 				{
 					for (const auto Entity : Registry.ResolveChangedChunk(Window.Upper, Record.After))
 					{
-						++Metrics.ColumnRows;
-						if (!Visit(Entity, EInput::Changed))
+						++Counts.ColumnRows;
+						if (!Visit(Entity, EInput::Changed, Record.Revision))
 						{
 							return false;
 						}
 					}
 				}
-				else if (!Visit(Record.Entity, EInput::Changed))
+				else if (!Visit(Record.Entity, EInput::Changed, Record.Revision))
 				{
 					return false;
 				}
