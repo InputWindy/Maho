@@ -98,9 +98,11 @@ public:
 			{
 				return true;
 			}
-			// Baseline rows are already unique. Avoid hashing all inactive rows.
-			std::size_t Slot = KUnprobed;
-			if (Input != EInput::Baseline && !Slots.empty())
+			// Baseline rows are unique. No duplicate is possible before the
+			// first selection, even when many inactive records precede it.
+			std::size_t Slot = 0;
+			const bool bProbe = Input != EInput::Baseline && !Selected.empty();
+			if (bProbe)
 			{
 				Slot = FindSlot(Entity);
 				if (Slots[Slot] != 0)
@@ -110,7 +112,16 @@ public:
 			}
 			++Metrics.Classifications;
 			const auto Activity = Classify(static_cast<const IECSRegistry&>(Registry), Entity);
-			return Select(Entity, Location, Input, Activity, Slot);
+			if (!IsActive(Input, Activity))
+			{
+				return true;
+			}
+			if (Selected.size() == Metrics.Capacity)
+			{
+				return false;
+			}
+			Append(Entity, Location, Activity, bProbe ? Slot : FindSlot(Entity));
+			return true;
 		};
 
 		if (!(Metrics.bRebuilt ? Rebuild(Registry, Metrics, Visit) : Update(Registry, Window, Visit)))
@@ -166,7 +177,6 @@ public:
 private:
 	friend class FEntityActiveGroup;
 	enum class EInput { Baseline, Retained, Changed, Wake };
-	static constexpr std::size_t KUnprobed = (std::numeric_limits<std::size_t>::max)();
 
 	// A group constructs a fixed array of consumers and reserves each once.
 	FEntityActiveSet() = default;
@@ -205,27 +215,40 @@ private:
 		bPrepared = true;
 	}
 
-	bool Select(FEntity Entity, FChangeLocation Location, EInput Input, EEntityActivityType Activity,
-		std::size_t Slot = KUnprobed)
+	static bool IsActive(EInput Input, EEntityActivityType Activity) noexcept
 	{
-		if (Activity == EEntityActivityType::Excluded
-			|| (Activity == EEntityActivityType::Sleeping && Input != EInput::Wake)
-			|| (Activity == EEntityActivityType::OnChange && Input == EInput::Retained))
+		return Activity != EEntityActivityType::Excluded
+			&& (Activity != EEntityActivityType::Sleeping || Input == EInput::Wake)
+			&& (Activity != EEntityActivityType::OnChange || Input != EInput::Retained);
+	}
+
+	// Group routing has already classified this candidate. Probe the target
+	// only after eligibility and cursor checks.
+	bool Select(FEntity Entity, const FChangeLocation& Location, EInput Input, EEntityActivityType Activity)
+	{
+		if (!IsActive(Input, Activity))
 		{
 			return true;
 		}
-		if (Slot == KUnprobed && !Slots.empty())
+		if (Slots.empty())
 		{
-			Slot = FindSlot(Entity);
-			if (Slots[Slot] != 0)
-			{
-				return true;
-			}
+			return false;
+		}
+		const auto Slot = FindSlot(Entity);
+		if (Slots[Slot] != 0)
+		{
+			return true;
 		}
 		if (Selected.size() == Metrics.Capacity)
 		{
 			return false;
 		}
+		Append(Entity, Location, Activity, Slot);
+		return true;
+	}
+
+	void Append(FEntity Entity, const FChangeLocation& Location, EEntityActivityType Activity, std::size_t Slot)
+	{
 		Selected.push_back({ Entity, Location });
 		Slots[Slot] = static_cast<std::uint32_t>(Selected.size());
 		Used.push_back(Slot);
@@ -233,7 +256,6 @@ private:
 		{
 			NextContinuous.push_back(Entity);
 		}
-		return true;
 	}
 
 	/// Nonzero entries index Selected at offset one. The load factor never
