@@ -201,7 +201,7 @@ public:
 	/// (`FPrefabNode::ParentIndex`) composed into a WORLD transform: the parent's scale is applied to
 	/// the child's local offset, that offset is rotated by the parent's rotation, and the result is
 	/// added to the parent's world position; `WorldOrigin` offsets every root node. Rotation composes
-	/// additively in Euler space (the engine's convention) and scale composes Hadamard-wise.
+	/// by quaternion product (parent * local). Scale composes Hadamard-wise and TRS excludes shear.
 	///
 	/// A node with a valid `MeshGuid` additionally gets an `FMeshRenderComponent` when its mesh can be
 	/// resolved: with `Asset` installed the guid is loaded by identity and, with `RenderKit` also

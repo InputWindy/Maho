@@ -1,0 +1,272 @@
+/// @file Logical-object index for one loaded world. Mutations run on the simulation thread
+/// between structural barriers. A part handle is transient; only the logical GUID is published.
+#pragma once
+
+#include <GameWorld/IGameWorld.h>
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace Maho
+{
+
+// A hierarchy stores TRS, not general affine matrices. Match the no-shear
+// convention of Unreal FTransform::Multiply. In particular, a rotated child of
+// a non-uniformly scaled parent inherits component-wise scale; the unrepresentable
+// shear of matrix multiplication is deliberately excluded from the contract.
+[[nodiscard]] inline FTransformComponent ComposeWorldTransform(const FTransformComponent& Parent,
+	const FTransformComponent& Local)
+{
+	const auto Product = [](FVec3 A, FVec3 B) { return FVec3{ A.X * B.X, A.Y * B.Y, A.Z * B.Z }; };
+	const auto ParentQ = FQuat::FromEulerXYZ(Parent.RotationEuler);
+	const auto Offset = ParentQ.RotateVector(Product(Parent.Scale, Local.Position));
+	const auto Q = (ParentQ * FQuat::FromEulerXYZ(Local.RotationEuler)).Normalized();
+	// Shoemake, Graphics Gems IV, EulerAngles.c: extract Rz * Ry * Rx from
+	// the rotated basis columns, fixing Z to zero at the pitch singularity.
+	const auto X = Q.RotateVector({ 1, 0, 0 });
+	const auto Y = Q.RotateVector({ 0, 1, 0 });
+	const auto Z = Q.RotateVector({ 0, 0, 1 });
+	const float Cy = std::sqrt(X.X * X.X + X.Y * X.Y);
+	const FVec3 Rotation{
+		Cy > KMathEpsilon ? std::atan2(Y.Z, Z.Z) : std::atan2(-Z.Y, Y.Y),
+		std::atan2(-X.Z, Cy), Cy > KMathEpsilon ? std::atan2(X.Y, X.X) : 0.0f };
+	return { Parent.Position + Offset, Rotation, Product(Parent.Scale, Local.Scale) };
+}
+
+struct FLogicalObject
+{
+	FEntityGuid Id;
+	std::string Name;
+	std::vector<FEntity> Parts;
+	FEntityGuid Parent;
+	FTransformComponent Local;
+	std::vector<FEntityGuid> Children;
+};
+
+class FWorldObjects
+{
+public:
+	// Handles and aliases expire together. Keep the monotonic spawn counter for
+	// the entire run so a reload cannot accidentally resurrect a former GUID.
+	void Clear()
+	{
+		Objects.clear();
+		Names.clear();
+		Owners.clear();
+		Pending.clear();
+	}
+
+	[[nodiscard]] const auto& Ordered() const { return Objects; }
+
+	[[nodiscard]] const FLogicalObject* Find(FEntityGuid Id) const
+	{
+		const auto It = Objects.find(Id);
+		return It == Objects.end() ? nullptr : &It->second;
+	}
+
+	[[nodiscard]] const FLogicalObject* Find(std::string_view Name) const
+	{
+		const auto It = Names.find(Name);
+		return It == Names.end() ? nullptr : Find(It->second);
+	}
+
+	[[nodiscard]] const FLogicalObject* Find(FEntity Part) const
+	{
+		const auto It = Owners.find(Key(Part));
+		return It == Owners.end() ? nullptr : Find(It->second);
+	}
+
+	[[nodiscard]] bool Add(const IGameWorld& World, FEntityGuid Id, std::string Name, std::vector<FEntity> Parts)
+	{
+		if (!Id.IsValid() || Objects.contains(Id) || Parts.empty() || (!Name.empty() && Names.contains(Name)))
+		{
+			return false;
+		}
+		std::size_t Added = 0;
+		for (const auto Entity : Parts)
+		{
+			if (!World.IsAlive(Entity) || !Owners.emplace(Key(Entity), Id).second)
+			{
+				while (Added > 0)
+				{
+					Owners.erase(Key(Parts[--Added]));
+				}
+				return false;
+			}
+			++Added;
+		}
+		if (!Name.empty())
+		{
+			Names.emplace(Name, Id);
+		}
+		Objects.emplace(Id, FLogicalObject{ Id, std::move(Name), std::move(Parts), {}, {}, {} });
+		return true;
+	}
+
+	[[nodiscard]] bool AddSpawn(IGameWorld& World, std::string Name, FEntity Entity)
+	{
+		// Sequence belongs to the run. Recycling a slot or a name never reuses a spawn identity.
+		const auto Id = FEntityGuid::FromName("maho.spawn/1", ++SpawnSequence);
+		// These are run-local entities. Registering every spawn in the persistent
+		// import table would retain one dead entry per destruction until world unload.
+		return Add(World, Id, std::move(Name), { Entity });
+	}
+
+	/// Validate every part before the first mutation so a stale child cannot leave
+	/// half a door moved. Ungrouped handles retain the single-entity API.
+	template<class T, class F>
+	bool Edit(IGameWorld& World, FEntity Entity, F Apply)
+	{
+		const auto* Object = Find(Entity);
+		const auto Parts = Object ? std::span<const FEntity>(Object->Parts) : std::span<const FEntity>(&Entity, 1);
+		for (const auto Part : Parts)
+		{
+			if (!World.IsAlive(Part) || !World.HasComponent<T>(Part))
+			{
+				return false;
+			}
+		}
+		for (const auto Part : Parts)
+		{
+			Apply(*World.GetComponent<T>(Part));
+		}
+		return true;
+	}
+
+	/// Attach using an explicit local transform. Validate the chain before linking;
+	/// parent-relative values use the same convention as GameWorld::SpawnPrefab.
+	bool Attach(IGameWorld& World, FEntity Child, FEntity Parent, const FTransformComponent& Local)
+	{
+		const auto* C = Find(Child);
+		const auto* P = Find(Parent);
+		if (!C || !P || !World.IsAlive(Parent) || !World.IsAlive(Child)
+			|| !World.HasComponent<FTransformComponent>(Parent) || !World.HasComponent<FTransformComponent>(Child))
+		{
+			return false;
+		}
+		for (auto* Ancestor = P; Ancestor; Ancestor = Find(Ancestor->Parent))
+		{
+			if (Ancestor == C)
+			{
+				return false;
+			}
+		}
+		auto& Node = Objects.at(C->Id);
+		Detach(Node);
+		Node.Parent = P->Id;
+		Node.Local = Local;
+		Objects.at(P->Id).Children.push_back(C->Id);
+		return Propagate(World, Parent);
+	}
+
+	/// Iterative parent-first traversal. Work scales with the affected subtree.
+	bool Propagate(IGameWorld& World, FEntity Changed)
+	{
+		const auto* Root = Find(Changed);
+		if (!Root || Root->Children.empty())
+		{
+			return true;
+		}
+		Pending.clear();
+		Pending.push_back(Root);
+		while (!Pending.empty())
+		{
+			const auto* Node = Pending.back();
+			Pending.pop_back();
+			const auto* Parent = World.GetComponent<FTransformComponent>(Node->Parts.front());
+			if (!Parent)
+			{
+				return false;
+			}
+			for (auto Id : Node->Children)
+			{
+				const auto& Child = Objects.at(Id);
+				const auto Composed = ComposeWorldTransform(*Parent, Child.Local);
+				if (!Edit<FTransformComponent>(World, Child.Parts.front(),
+					[&](auto& Value) { Value = Composed; }))
+				{
+					return false;
+				}
+				if (!Child.Children.empty())
+				{
+					Pending.push_back(&Child);
+				}
+			}
+		}
+		return true;
+	}
+
+	bool SetVector(IGameWorld& World, FEntity Entity, FVec3 FTransformComponent::*Field, FVec3 Value)
+	{
+		if (auto* Object = Find(Entity); Object && Object->Parent.IsValid())
+		{
+			// For attached children this is the local transform.
+			Objects.at(Object->Id).Local.*Field = Value;
+			return Propagate(World, Objects.at(Object->Parent).Parts.front());
+		}
+		return Edit<FTransformComponent>(World, Entity, [&](auto& T) { T.*Field = Value; })
+			&& Propagate(World, Entity);
+	}
+
+	bool Destroy(IGameWorld& World, FEntity Entity)
+	{
+		const auto* Node = Find(Entity);
+		if (!Node)
+		{
+			return World.DestroyEntity(Entity);
+		}
+		for (const auto Part : Node->Parts)
+		{
+			if (!World.IsAlive(Part))
+			{
+				return false;
+			}
+		}
+		for (const auto Part : Node->Parts)
+		{
+			if (!World.DestroyEntity(Part))
+			{
+				return false;
+			}
+			Owners.erase(Key(Part));
+		}
+		// Orphan children in place, preserving their last world transform.
+		for (auto Id : Node->Children)
+		{
+			Objects.at(Id).Parent = {};
+		}
+		Detach(*Node);
+		Names.erase(Node->Name);
+		const auto Id = Node->Id;
+		Objects.erase(Id);
+		return true;
+	}
+
+private:
+	[[nodiscard]] static std::uint64_t Key(FEntity Entity)
+	{
+		return (std::uint64_t{ Entity.Generation } << 32u) | Entity.Index;
+	}
+
+	void Detach(const FLogicalObject& Child)
+	{
+		if (Child.Parent.IsValid())
+		{
+			std::erase(Objects.at(Child.Parent).Children, Child.Id);
+		}
+	}
+
+	std::map<FEntityGuid, FLogicalObject> Objects;
+	std::map<std::string, FEntityGuid, std::less<>> Names;
+	std::map<std::uint64_t, FEntityGuid> Owners;
+	std::vector<const FLogicalObject*> Pending;
+	std::uint64_t SpawnSequence = 0;
+};
+
+} // namespace Maho

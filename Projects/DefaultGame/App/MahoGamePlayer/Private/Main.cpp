@@ -44,6 +44,7 @@
 /// Everything the player drives is resolved through `Maho::GetService<T>()` on a header-only
 /// `*.Interfaces` target, so this executable links NO plugin import library (R3).
 
+#include "PlayerWorldTrace.h"
 #include "SimulationMetrics.h"
 #include "SimulationTrace.h"
 #include <Core/Task/WorkerPool.h>
@@ -853,6 +854,10 @@ struct FRunOptions
 	std::uint64_t FramesRequested  = 0; ///< `0` == unlimited (windowed only)
 	bool          bFramesUnlimited = false;
 
+	std::filesystem::path RecordPath;
+	std::filesystem::path ComparePath;
+	[[nodiscard]] bool Observing() const { return !RecordPath.empty() || !ComparePath.empty(); }
+
 	std::filesystem::path PerfPath;
 	Maho::FTaskTraceCaptureConfig Perf;
 	bool bTrace = false;
@@ -977,6 +982,18 @@ struct FReport
 	std::vector<FProtectedInput> ProtectedInputs;
 };
 
+[[nodiscard]] std::string ScheduledInputDigest(const std::vector<FInputEventSpec>& Input)
+{
+	Maho::FContentHasher InputHash;
+	for (const auto& Event : Input)
+	{
+		InputHash.AppendU64(Event.FrameNumber);
+		InputHash.AppendU32(Event.KeyCode);
+		InputHash.AppendU32(static_cast<std::uint32_t>(Event.Type));
+	}
+	return InputHash.Finalize256().ToHexString();
+}
+
 /// One bounded measurement. All serialization and trace analysis happen after the final
 /// Runtime.OnFrame scope ends. Only CPU-owned values may survive runtime shutdown.
 struct FPlayerPerf
@@ -1042,13 +1059,6 @@ struct FPlayerPerf
 			}
 		}
 
-		Maho::FContentHasher InputHash;
-		for (const auto& Event : Input)
-		{
-			InputHash.AppendU64(Event.FrameNumber);
-			InputHash.AppendU32(Event.KeyCode);
-			InputHash.AppendU32(static_cast<std::uint32_t>(Event.Type));
-		}
 		std::string Json = std::format(
 			"{{\"schemaVersion\":1,\"complete\":{},\"warmupSteps\":{},\"requestedSteps\":{},"
 			"\"context\":{{\"buildType\":\"{}\",\"workerCount\":{},\"worldModeType\":{},"
@@ -1066,7 +1076,7 @@ struct FPlayerPerf
 			"Release",
 #endif
 			WorkerCount, JsonQuoted(WorldModeName(Report.WorldMode)), JsonQuoted(ScriptModeName(Report.ScriptMode)),
-			InputHash.Finalize256().ToHexString(), JsonQuoted(Report.ShaderRevision),
+			ScheduledInputDigest(Input), JsonQuoted(Report.ShaderRevision),
 			Options.Width, Options.Height, Options.bHeadless, Options.bSimulate, Report.StartupMs, Report.FramesCompleted,
 			Options.FixedDeltaSeconds);
 		Json += Metrics.ToJson();
@@ -1162,6 +1172,8 @@ private:
 	[[nodiscard]] bool StagePakContent();
 	[[nodiscard]] bool ResolveCameraFromManifest();
 	[[nodiscard]] bool LoadScripts();
+	[[nodiscard]] bool BeginWorldTrace();
+	[[nodiscard]] bool ObserveWorld(std::uint64_t Step);
 	[[nodiscard]] bool RunFrames();
 
 	// ── The single honest teardown (called INSIDE the final frame callback) ───────────────────
@@ -1191,6 +1203,10 @@ private:
 
 	// The importer's result must OUTLIVE `ReleaseWorld()` (the importer writes live statistics into it).
 	Maho::FProjectImportResult ImportResult;
+	Maho::FWorldObjects Objects;
+	std::unique_ptr<Maho::Simulation::FPlayerWorldTrace> WorldTrace;
+	double ObservationMs = 0;
+	double MaxObservationMs = 0;
 
 	std::vector<FInputEventSpec> InputSchedule;
 
@@ -1289,6 +1305,8 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 		{ "pak", "--pak" },
 		{ "capture", "--capture" },
 		{ "runtime-report", "--runtime-report" },
+		{ "world-record", "--world-record" },
+		{ "world-compare", "--world-compare" },
 		{ "perf-report", "--perf-report" },
 		{ "perf-mode", "--perf-mode" },
 		{ "perf-warmup", "--perf-warmup" },
@@ -1348,6 +1366,15 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 		Options.ScriptText = CommandLine.Get("script");
 		Options.ScriptPath = Maho::ProjectImport::PathFromText(Options.ScriptText);
 		RegisterProtectedInput("--script", Options.ScriptText, Options.ScriptPath, false);
+	}
+	if (CommandLine.Has("world-compare"))
+	{
+		Options.ComparePath = Maho::ProjectImport::PathFromText(CommandLine.Get("world-compare"));
+		RegisterProtectedInput("--world-compare", CommandLine.Get("world-compare"), Options.ComparePath, false);
+	}
+	if (CommandLine.Has("world-record"))
+	{
+		Options.RecordPath = Maho::ProjectImport::PathFromText(CommandLine.Get("world-record"));
 	}
 	if (CommandLine.Has("input-script"))
 	{
@@ -1543,6 +1570,14 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 				+ std::to_string(Options.Perf.MaxSpans));
 			return false;
 		}
+		// Mirror the private KMaxFrameBoundaries in Engine/Core/Private/Task/TaskTrace.cpp.
+		// The independent MaxSpans limit can still truncate a dense trace earlier.
+		constexpr std::uint64_t KMaxTraceFrames = 8192;
+		if (Options.bTrace && Steps > KMaxTraceFrames)
+		{
+			Fail("CliInvalidValue: trace supports at most 8192 frames, use --perf-mode=steps for longer runs");
+			return false;
+		}
 		Options.Perf.WarmupFrames = static_cast<std::uint32_t>(Warmup);
 		Options.Perf.MaxFrames = static_cast<std::uint32_t>(Steps);
 #endif
@@ -1614,6 +1649,16 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	}
 	// The frame trace measures one complete simulation step per host frame. A live render
 	// callback can execute zero or several steps, so it cannot satisfy that measurement contract.
+	if (!Options.RecordPath.empty() && !Options.ComparePath.empty())
+	{
+		Fail("CliInvalidValue: --world-record and --world-compare are mutually exclusive");
+		return false;
+	}
+	if (Options.Observing() && (Options.IsRealtime() || Options.bFramesUnlimited))
+	{
+		Fail("CliInvalidValue: world traces require a finite fixed-step run");
+		return false;
+	}
 	if (Options.IsRealtime() && !Options.PerfPath.empty())
 	{
 		Fail("CliInvalidValue: --perf-report needs --headless or an explicit input schedule");
@@ -1780,6 +1825,7 @@ bool FPlayer::ValidateOutputs()
 		Outputs.push_back(std::move(Request));
 	};
 
+	AddOutput("--world-record", Maho::ProjectImport::ToUtf8Text(Options.RecordPath), Options.RecordPath);
 	AddOutput("--capture", Options.CaptureText, Options.CapturePath);
 	AddOutput("--perf-report", Maho::ProjectImport::ToUtf8Text(Options.PerfPath), Options.PerfPath);
 	AddOutput("--runtime-report", Options.ReportText, Options.ReportPath);
@@ -1859,6 +1905,15 @@ bool FPlayer::ValidateOutputs()
 		if (!std::filesystem::is_regular_file(Options.PakPath, Error))
 		{
 			Fail("InputMissing: --pak '" + Options.PakText + "' is not a file");
+			return false;
+		}
+	}
+	if (!Options.ComparePath.empty())
+	{
+		std::error_code Error;
+		if (!std::filesystem::is_regular_file(Options.ComparePath, Error))
+		{
+			Fail("InputMissing: --world-compare is not a file");
 			return false;
 		}
 	}
@@ -2158,7 +2213,10 @@ bool FPlayer::LoadDemoWorld()
 			Mesh.bVisible    = true;
 			Mesh.bCastShadow = true;
 
-			if (!Services.World->CreateEntity(Transform, Mesh).IsValid())
+			const auto Entity = Services.World->CreateEntity(Transform, Mesh);
+			const auto Id = Maho::FEntityGuid::FromName("maho.demo.cube/1", Spawned);
+			if (!Entity.IsValid() || !Services.World->RegisterEntityGuid(Entity, Id)
+				|| !Objects.Add(*Services.World, Id, "Cube_" + std::to_string(Spawned), { Entity }))
 			{
 				Fail("DemoInitFailed: the world refused cube entity " + std::to_string(Spawned));
 				return false;
@@ -2178,7 +2236,10 @@ bool FPlayer::LoadDemoWorld()
 	Camera.NearZ       = 0.1f;
 	Camera.FarZ        = 250.0f;
 	Camera.bPrimary    = true;
-	if (!Services.World->CreateEntity(CameraTransform, Camera).IsValid())
+	const auto View = Services.World->CreateEntity(CameraTransform, Camera);
+	const auto ViewId = Maho::FEntityGuid::FromName("maho.demo.camera/1");
+	if (!View.IsValid() || !Services.World->RegisterEntityGuid(View, ViewId)
+		|| !Objects.Add(*Services.World, ViewId, "Camera", { View }))
 	{
 		Fail("DemoInitFailed: the world refused the demo camera entity");
 		return false;
@@ -2316,6 +2377,7 @@ bool FPlayer::LoadImportedWorld(const std::filesystem::path& ProjectDir)
 	Config.ProjectDir      = ProjectDir;
 	Config.bMountStreaming = true;
 	Config.bSimulationOnly = Options.bSimulate;
+	Config.bRequireInstanceIds = Options.Observing();
 	// The host ACCEPTS a legal empty world (a benchmark bundle that only ships an environment), and the
 	// import still reports `Manifest.bEmptyWorld` so the run states which world it really got.
 	Config.bAllowEmptyWorld = true;
@@ -2329,6 +2391,27 @@ bool FPlayer::LoadImportedWorld(const std::filesystem::path& ProjectDir)
 		return false;
 	}
 
+	// Keep gameplay identity separate from the per-material ECS handles.
+	for (auto& Logical : ImportResult.LogicalInstances)
+	{
+		if (!Logical.MasterGuid.IsValid())
+		{
+			continue; // Presentation-only legacy bundles have no gameplay identity.
+		}
+		std::ranges::sort(Logical.Parts, {}, &Maho::FProjectInstancePart::MaterialSlotIndex);
+		std::vector<Maho::FEntity> Parts;
+		Parts.reserve(Logical.Parts.size());
+		for (const auto& Part : Logical.Parts)
+		{
+			Parts.push_back(Part.Entity);
+		}
+		const auto& Name = ImportResult.Manifest.Instances.at(Logical.ManifestIndex).InstanceId;
+		if (!Objects.Add(*Services.World, Logical.MasterGuid, Name, std::move(Parts)))
+		{
+			Fail("WorldLoadFailed: ambiguous or stale logical instance " + Name);
+			return false;
+		}
+	}
 	Report.WorldMode = ImportResult.Manifest.bEmptyWorld ? EWorldModeType::EmptyWorld
 														: EWorldModeType::NativePackage;
 	return true;
@@ -2396,7 +2479,10 @@ bool FPlayer::ResolveCameraFromManifest()
 		Report.CameraSource = ECameraSourceType::BoundsDiagnostic;
 	}
 
-	if (!Services.World->CreateEntity(Transform, Camera).IsValid())
+	const auto View = Services.World->CreateEntity(Transform, Camera);
+	const auto ViewId = Maho::FEntityGuid::FromName("maho.project.camera/1:" + Manifest.WorldName);
+	if (!View.IsValid() || !Services.World->RegisterEntityGuid(View, ViewId)
+		|| !Objects.Add(*Services.World, ViewId, "Camera", { View }))
 	{
 		Fail("WorldLoadFailed: the world refused the camera entity");
 		return false;
@@ -2573,6 +2659,7 @@ bool FPlayer::LoadScripts()
 
 	// The bindings publish `World.*` / `Input.*` / `Time.*` / `Log.*`. `BindAll` is idempotent, and it is
 	// called AFTER `Initialize` because the service replays whatever was registered before the VM existed.
+	Services.Bindings->SetWorldObjects(&Objects);
 	if (!Services.Bindings->BindAll())
 	{
 		Note("IScriptBindingsService::BindAll reported no script service; the script API is unavailable");
@@ -2615,6 +2702,75 @@ bool FPlayer::LoadScripts()
 // Frames
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+bool FPlayer::BeginWorldTrace()
+{
+	auto Digest = [this](const std::string& File, std::string& Out)
+	{
+		Out = "-";
+		if (File.empty())
+		{
+			return true;
+		}
+		FFileFacts Facts;
+		std::string Error;
+		if (!InspectFile(Maho::ProjectImport::PathFromText(File), Facts, Error))
+		{
+			Fail("WorldTraceFailed: " + Error);
+			return false;
+		}
+		Out = Facts.Sha256.ToHexString();
+		return true;
+	};
+	std::string ManifestHash, ScriptHash;
+	if (!Digest(ImportResult.Manifest.ManifestPath, ManifestHash) || !Digest(Report.ScriptPath, ScriptHash))
+	{
+		return false;
+	}
+#if defined(MAHO_BUILD_DEBUG)
+	constexpr auto Build = "Debug";
+#elif defined(MAHO_BUILD_SHIPPING)
+	constexpr auto Build = "Shipping";
+#else
+	constexpr auto Build = "Release";
+#endif
+	const auto Descriptor = std::format(
+		"world={} build={} workers={} steps={} dt={} viewport={}x{} manifest={} script={} input={}",
+		WorldModeName(Report.WorldMode), Build, Runtime.GetWorkerPool()->GetWorkerCount(),
+		Options.FramesRequested, Options.FixedDeltaSeconds, Options.Width, Options.Height,
+		ManifestHash, ScriptHash, ScheduledInputDigest(InputSchedule));
+	WorldTrace = std::make_unique<Maho::Simulation::FPlayerWorldTrace>(
+		Maho::FEntityGuid::FromName(Options.AttemptTag));
+	if (!WorldTrace->Open(Options.RecordPath, Options.ComparePath, Options.AttemptTag, Descriptor))
+	{
+		Fail(WorldTrace->Error());
+		return false;
+	}
+	return ObserveWorld(0);
+}
+
+bool FPlayer::ObserveWorld(std::uint64_t Step)
+{
+	MAHO_TRACE_SCOPE("Simulation.Observation", Maho::ETraceSpanCategoryType::FrameScope);
+	const auto Started = Now();
+	Maho::FWorldObservation Observation;
+	Observation.Step = Step;
+	if (!Observation.Capture(*Services.World, Objects))
+	{
+		Fail(std::format("WorldTraceFailed: step={} missing logical identity or inconsistent parts", Step));
+		return false;
+	}
+	Observation.RecordWork(Maho::FEntityGuid::FromName("maho.world/1"), "objectVisits", Objects.Ordered().size());
+	if (!WorldTrace->Emit(std::move(Observation)))
+	{
+		Fail(WorldTrace->Error());
+		return false;
+	}
+	const auto Elapsed = ElapsedMs(Started, Now());
+	ObservationMs += Elapsed;
+	MaxObservationMs = (std::max)(Elapsed, MaxObservationMs);
+	return true;
+}
+
 bool FPlayer::RunFrames()
 {
 	Maho::FTaskSystem* const           Tasks    = Runtime.GetTaskSystem();
@@ -2637,6 +2793,10 @@ bool FPlayer::RunFrames()
 	const std::uint64_t Requested   = Options.FramesRequested;
 	const bool         bUnlimited   = Options.bFramesUnlimited;
 
+	if (Options.Observing() && !BeginWorldTrace())
+	{
+		return false;
+	}
 	bFramesAttempted = true;
 	const bool bRealtime = Options.IsRealtime();
 	Maho::FSimulationClock Clock(FixedDelta);
@@ -2746,6 +2906,11 @@ bool FPlayer::RunFrames()
 				bFrameError = true;
 				break;
 			}
+			if (WorldTrace && !ObserveWorld(Step))
+			{
+				bFrameError = true;
+				break;
+			}
 			// Bound real-time catch-up by a simulation interval, preserving unpaid steps for
 			// the next callback. Replays never read wall time here.
 			if (bRealtime && Clock.CanStep() && ElapsedMs(FrameBegin, Now()) >= FixedDelta * 1000.0)
@@ -2815,7 +2980,18 @@ bool FPlayer::RunFrames()
 			Fail("PerfCaptureIncomplete: failed run, partial window or truncated trace");
 		}
 	}
-	if (bProfiling || Options.bSimulate)
+	if (WorldTrace && Report.Failures.empty())
+	{
+		if (Report.SimulationSteps != Requested)
+		{
+			Fail("WorldTraceFailed: incomplete run");
+		}
+		else if (!WorldTrace->Finish())
+		{
+			Fail(WorldTrace->Error());
+		}
+	}
+	if (bProfiling || Options.bSimulate || WorldTrace)
 	{
 		bReportWritten = WriteReport();
 	}
@@ -3256,7 +3432,7 @@ void FPlayer::FinalizeRun()
 
 	Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
 	// Include the capture outcome. Trace has not yet seen the final frame end here.
-	if (bFramesAttempted && (!Options.PerfPath.empty() || Options.bSimulate))
+	if (bFramesAttempted && (!Options.PerfPath.empty() || Options.bSimulate || WorldTrace))
 	{
 		return;
 	}
@@ -3292,6 +3468,21 @@ bool FPlayer::WriteReport()
 	Json += "  \"worldModeType\": " + JsonQuoted(WorldModeName(Report.WorldMode)) + ",\n";
 	Json += "  \"cameraSourceType\": " + JsonQuoted(CameraSourceName(Report.CameraSource)) + ",\n";
 	Json += "  \"scriptModeType\": " + JsonQuoted(ScriptModeName(Report.ScriptMode)) + ",\n";
+	if (WorldTrace)
+	{
+		Json += std::format("  \"worldTrace\":{{\"modeType\":\"{}\",\"bytes\":{},\"totalMs\":{},"
+			"\"maxStepMs\":{},\"publishMs\":{},\"peakRetainedVectorBytes\":{},\"work\":{{",
+			Options.ComparePath.empty() ? "record" : "compare", WorldTrace->SizeBytes(), ObservationMs,
+			MaxObservationMs, WorldTrace->PublicationMs(), WorldTrace->PeakPayloadBytes());
+		bool bFirst = true;
+		for (const auto& [Name, Counter] : WorldTrace->WorkCounters())
+		{
+			Json += std::format("{}{}:{{\"total\":{},\"maxSample\":{}}}", bFirst ? "" : ",",
+				JsonQuoted(Name), Counter.Total, Counter.Maximum);
+			bFirst = false;
+		}
+		Json += "}},\n";
+	}
 	Json += "  \"simulationOnly\": " + std::string(Options.bSimulate ? "true" : "false") + ",\n";
 	if (Options.bSimulate && bFramesAttempted)
 	{

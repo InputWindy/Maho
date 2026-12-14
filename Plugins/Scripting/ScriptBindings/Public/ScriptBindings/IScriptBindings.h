@@ -36,6 +36,8 @@
 namespace Maho
 {
 
+class FWorldObjects;
+
 /// @brief The HOST's clock for one frame, published into `Time.*`.
 ///
 /// One struct instead of four setters, because the four numbers are one fact: the frame the host is about
@@ -55,6 +57,10 @@ class IScriptBindingsService
 {
 public:
 	virtual ~IScriptBindingsService() = default;
+
+	/// Borrow the host's logical object directory until UnbindAll or a null assignment.
+	/// This gives imported multipart instances the same API as script-created objects.
+	virtual void SetWorldObjects(FWorldObjects* Directory) noexcept = 0;
 
 	/// @brief Publishes this frame's input state to the `Input.*` bindings.
 	///

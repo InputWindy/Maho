@@ -36,6 +36,7 @@
 #include <WorldPartition/IWorldPartition.h>
 
 #include "EntityGuidRegistry.h"
+#include <GameWorld/WorldObjects.h>
 #include "WorldDocumentLoader.h"
 #include "WorldStreamingBridge.h"
 
@@ -56,12 +57,6 @@
 
 namespace
 {
-
-/// @brief Component-wise product of two scale vectors.
-[[nodiscard]] Maho::FVec3 Hadamard(const Maho::FVec3& Left, const Maho::FVec3& Right) noexcept
-{
-	return Maho::FVec3{ Left.X * Right.X, Left.Y * Right.Y, Left.Z * Right.Z };
-}
 
 /// @brief Converts a path string into a native `std::filesystem::path`, WITHOUT ever throwing.
 ///
@@ -84,14 +79,6 @@ namespace
 		return std::filesystem::path(std::string(Text));
 	}
 }
-
-/// @brief The composed WORLD transform of one prefab node.
-struct FComposedNode
-{
-	Maho::FVec3 Position      = { 0.0f, 0.0f, 0.0f };
-	Maho::FVec3 RotationEuler = { 0.0f, 0.0f, 0.0f };
-	Maho::FVec3 Scale         = { 1.0f, 1.0f, 1.0f };
-};
 
 /// @brief Resolves one prefab node's GPU-facing description (mesh id / base colour / PBR maps).
 struct FResolvedSurface
@@ -520,7 +507,7 @@ class FGameWorldModule final : public Maho::IModule, public Maho::IGameWorld
 		RegisterAllStandardComponents(*Registry);
 
 		const std::size_t NodeCount = Prefab.Nodes.size();
-		std::vector<FComposedNode> WorldTransforms(NodeCount);
+		std::vector<Maho::FTransformComponent> WorldTransforms(NodeCount);
 		std::vector<Maho::FEntity> Spawned;
 		Spawned.reserve(NodeCount);
 
@@ -533,39 +520,10 @@ class FGameWorldModule final : public Maho::IModule, public Maho::IGameWorld
 			const bool bHasParent = Node.ParentIndex >= 0
 				&& static_cast<std::size_t>(Node.ParentIndex) < Index;
 
-			FComposedNode Composed;
-			if (!bHasParent)
-			{
-				Composed.Position      = Maho::FVec3{ WorldOrigin.X + Node.LocalPosition.X,
-					WorldOrigin.Y + Node.LocalPosition.Y, WorldOrigin.Z + Node.LocalPosition.Z };
-				Composed.RotationEuler = Node.LocalRotationEuler;
-				Composed.Scale         = Node.LocalScale;
-			}
-			else
-			{
-				const FComposedNode& Parent = WorldTransforms[static_cast<std::size_t>(Node.ParentIndex)];
-
-				// The parent's scale stretches the child's local offset, the parent's rotation turns it,
-				// and only then is it added to the parent's world position: the standard TRS hierarchy.
-				const Maho::FVec3 ScaledOffset = Hadamard(Parent.Scale, Node.LocalPosition);
-				const Maho::FVec3 RotatedOffset =
-					Maho::FQuat::FromEulerXYZ(Parent.RotationEuler).RotateVector(ScaledOffset);
-
-				Composed.Position = Maho::FVec3{ Parent.Position.X + RotatedOffset.X,
-					Parent.Position.Y + RotatedOffset.Y,
-					Parent.Position.Z + RotatedOffset.Z };
-				Composed.RotationEuler = Maho::FVec3{
-					Parent.RotationEuler.X + Node.LocalRotationEuler.X,
-					Parent.RotationEuler.Y + Node.LocalRotationEuler.Y,
-					Parent.RotationEuler.Z + Node.LocalRotationEuler.Z };
-				Composed.Scale = Hadamard(Parent.Scale, Node.LocalScale);
-			}
-			WorldTransforms[Index] = Composed;
-
-			Maho::FTransformComponent Transform;
-			Transform.Position      = Composed.Position;
-			Transform.RotationEuler = Composed.RotationEuler;
-			Transform.Scale         = Composed.Scale;
+			const Maho::FTransformComponent Local{ Node.LocalPosition, Node.LocalRotationEuler, Node.LocalScale };
+			const auto& Transform = WorldTransforms[Index] = Maho::ComposeWorldTransform(
+				bHasParent ? WorldTransforms[static_cast<std::size_t>(Node.ParentIndex)]
+						   : Maho::FTransformComponent{ WorldOrigin }, Local);
 
 			// One entity per node (a pure transform node included -- the hierarchy stays intact), and a
 			// render component only when the node's mesh really resolved to a GPU mesh.
@@ -774,6 +732,8 @@ class FGameWorldModule final : public Maho::IModule, public Maho::IGameWorld
 
 		if (bClearFirst)
 		{
+			// A replacement scene expires all previous GUID mappings and streaming owners.
+			TeardownStreamingWorld();
 			Registry->Clear();
 		}
 

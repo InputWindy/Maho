@@ -25,10 +25,9 @@
 ///      a table constructor here would make the C++ ABI Lua-specific, which is the one thing this file
 ///      exists to avoid.
 ///
-/// Names are script aliases, not engine data: `World.SpawnEntity(name)` records `name -> entity` in a
-/// module-local table, `World.FindEntityByName` resolves it, and the alias is dropped when that entity is
-/// destroyed (or when the whole game state is replaced by `World.LoadState`). Nothing about a name reaches
-/// the engine's scene document, so a load cannot silently resurrect a stale handle.
+/// Imported instance aliases and runtime spawns share one per-world directory. A
+/// replacement save document contains no aliases, so replacing the ECS withdraws them.
+#include <GameWorld/WorldObjects.h>
 #include <Components/StandardComponents.h>
 #include <Core/Module/Module.h>
 #include <ECS/IECS.h>
@@ -45,7 +44,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 namespace
@@ -145,45 +143,6 @@ constexpr const char* KBoundModules[] = { "World", "Input", "Time", "Log" };
 	return Maho::GetGameWorld();
 }
 
-/// @brief The `name -> entity` alias table `SpawnEntity` fills and `FindEntityByName` reads.
-///
-/// A function-local static instead of a member, because the published closures are stateless by design
-/// (they are replayed by the script service into any backend); `UnbindAll` clears it, so a reloaded
-/// module never inherits a stale handle.
-[[nodiscard]] std::unordered_map<std::string, FEntity>& NamedEntities()
-{
-	static std::unordered_map<std::string, FEntity> Table;
-	return Table;
-}
-
-/// @brief Drops every alias that names `Entity` (`World.DestroyEntity` keeps the table honest).
-void ForgetNameOf(const FEntity& Entity) noexcept
-{
-	auto& Table = NamedEntities();
-	for (auto It = Table.begin(); It != Table.end();)
-	{
-		if (It->second == Entity)
-		{
-			It = Table.erase(It);
-		}
-		else
-		{
-			++It;
-		}
-	}
-}
-
-/// @brief The transform of `Entity` for WRITING (`nullptr` when the entity is dead / has no transform).
-[[nodiscard]] FTransformComponent* GetTransformWritable(const FEntity& Entity) noexcept
-{
-	Maho::IGameWorld* World = GetWorld();
-	if (World == nullptr || !Entity.IsValid() || !World->IsAlive(Entity))
-	{
-		return nullptr;
-	}
-	return World->GetComponent<FTransformComponent>(Entity);
-}
-
 /// @brief The transform of `Entity` for READING (`nullptr` when the entity is dead / has no transform).
 [[nodiscard]] const FTransformComponent* GetTransformReadable(const FEntity& Entity) noexcept
 {
@@ -193,17 +152,6 @@ void ForgetNameOf(const FEntity& Entity) noexcept
 		return nullptr;
 	}
 	return World->GetComponent<FTransformComponent>(Entity);
-}
-
-/// @brief The render component of `Entity` for WRITING (`nullptr` when it owns none).
-[[nodiscard]] FMeshRenderComponent* GetMeshWritable(const FEntity& Entity) noexcept
-{
-	Maho::IGameWorld* World = GetWorld();
-	if (World == nullptr || !Entity.IsValid() || !World->IsAlive(Entity))
-	{
-		return nullptr;
-	}
-	return World->GetComponent<FMeshRenderComponent>(Entity);
 }
 
 /// @brief Reads a vector argument group: `[X, Y, Z]` starting at `FirstArg`.
@@ -274,12 +222,17 @@ public:
 	void UpdateInputSnapshot(const Maho::FInputFrame& Frame) override;
 	void ResetInputState() override;
 	void UpdateTimeSnapshot(const Maho::FScriptTimeFrame& Frame) override;
+	void SetWorldObjects(Maho::FWorldObjects* Directory) noexcept override
+	{
+		Objects = Directory ? Directory : &Owned;
+	}
 	bool BindAll() override;
 	void UnbindAll() override;
 	[[nodiscard]] std::size_t GetBoundFunctionCount() const noexcept override;
 
 private:
-	// ── `Input.*` edge-tracking state ─────────────────────────────────────────────────────────
+	Maho::FWorldObjects Owned;
+	Maho::FWorldObjects* Objects = &Owned;
 	Maho::FSimulationControls Controls;
 
 	std::size_t BoundFunctionCount = 0;
@@ -354,7 +307,8 @@ void FScriptBindingsModule::UnbindAll()
 		}
 	}
 	BoundFunctionCount = 0;
-	NamedEntities().clear();
+	Owned = {};
+	Objects = &Owned;
 	ClockState() = FScriptClockState{};
 	ResetInputState();
 }
@@ -403,7 +357,7 @@ bool FScriptBindingsModule::BindAll()
 	// a render component (the engine's default cube), so the very next `SetPosition` / `SetVisible` /
 	// `SetBaseColor` call has something to write: a transform-only entity would need a second mechanism to
 	// ever become drawable, and "spawn a prop" is the only thing a game loop spawns.
-	Publish("World", "SpawnEntity", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SpawnEntity", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		Maho::IGameWorld* World = GetWorld();
 		if (World == nullptr)
@@ -422,15 +376,15 @@ bool FScriptBindingsModule::BindAll()
 			return FScriptValue::MakeNil();
 		}
 
-		std::string Name = ArgString(Args, 0);
-		if (!Name.empty())
+		if (!Objects->AddSpawn(*World, ArgString(Args, 0), Entity))
 		{
-			(void)NamedEntities().insert_or_assign(std::move(Name), Entity);
+			(void)World->DestroyEntity(Entity);
+			return FScriptValue::MakeNil();
 		}
 		return FScriptValue::MakeInt(PackEntity(Entity));
 	});
 
-	Publish("World", "DestroyEntity", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "DestroyEntity", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		Maho::IGameWorld* World = GetWorld();
 		if (World == nullptr)
@@ -442,10 +396,7 @@ bool FScriptBindingsModule::BindAll()
 		{
 			return FScriptValue::MakeBool(false);
 		}
-		// The alias goes first: a failed destroy leaves the entity alive and unnamed, which is recoverable;
-		// a successful one must not leave a name pointing at a recycled handle.
-		ForgetNameOf(Entity);
-		return FScriptValue::MakeBool(World->DestroyEntity(Entity));
+		return FScriptValue::MakeBool(Objects->Destroy(*World, Entity));
 	});
 
 	Publish("World", "IsAlive", [](std::span<const FScriptValue> Args) -> FScriptValue
@@ -459,28 +410,37 @@ bool FScriptBindingsModule::BindAll()
 		return FScriptValue::MakeBool(Entity.IsValid() && World->IsAlive(Entity));
 	});
 
-	// `World.FindEntityByName(name)` -> packed handle, or Nil. The lookup prunes a dead alias on the way
-	// out, so a name never survives the entity it was given to.
-	Publish("World", "FindEntityByName", [](std::span<const FScriptValue> Args) -> FScriptValue
+	const auto Primary = [](const Maho::FLogicalObject* Object)
 	{
-		Maho::IGameWorld* World = GetWorld();
-		const std::string Name  = ArgString(Args, 0);
-		if (World == nullptr || Name.empty())
-		{
-			return FScriptValue::MakeNil();
-		}
-		auto& Table = NamedEntities();
-		const auto Found = Table.find(Name);
-		if (Found == Table.end())
-		{
-			return FScriptValue::MakeNil();
-		}
-		if (!World->IsAlive(Found->second))
-		{
-			(void)Table.erase(Found);
-			return FScriptValue::MakeNil();
-		}
-		return FScriptValue::MakeInt(PackEntity(Found->second));
+		const auto* World = GetWorld();
+		return Object && World && World->IsAlive(Object->Parts.front())
+			? FScriptValue::MakeInt(PackEntity(Object->Parts.front())) : FScriptValue::MakeNil();
+	};
+	Publish("World", "FindEntityByName", [this, Primary](std::span<const FScriptValue> Args)
+	{
+		return Primary(Objects->Find(ArgString(Args, 0)));
+	});
+	Publish("World", "FindObjectByGuid", [this, Primary](std::span<const FScriptValue> Args)
+	{
+		Maho::FEntityGuid Id;
+		return Maho::FEntityGuid::Parse(ArgString(Args, 0), Id) ? Primary(Objects->Find(Id))
+			: FScriptValue::MakeNil();
+	});
+	Publish("World", "GetObjectGuid", [this](std::span<const FScriptValue> Args)
+	{
+		const auto Entity = UnpackEntity(Args, 0);
+		const auto* World = GetWorld();
+		const auto* Object = Objects->Find(Entity);
+		return Object && World && World->IsAlive(Entity)
+			? FScriptValue::MakeString(Object->Id.ToString()) : FScriptValue::MakeNil();
+	});
+	Publish("World", "AttachLocal", [this](std::span<const FScriptValue> Args)
+	{
+		auto* World = GetWorld();
+		const FTransformComponent Local{ ArgVector(Args, 2), ArgVector(Args, 5),
+			ArgVector(Args, 8, FVec3{ 1.0f, 1.0f, 1.0f }) };
+		return FScriptValue::MakeBool(World && Objects->Attach(*World, UnpackEntity(Args, 0),
+			UnpackEntity(Args, 1), Local));
 	});
 
 	Publish("World", "GetPosition", [](std::span<const FScriptValue> Args) -> FScriptValue
@@ -493,15 +453,11 @@ bool FScriptBindingsModule::BindAll()
 		return AxisValue(Transform->Position, ArgInt(Args, 1, 0));
 	});
 
-	Publish("World", "SetPosition", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SetPosition", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
-		FTransformComponent* Transform = GetTransformWritable(UnpackEntity(Args, 0));
-		if (Transform == nullptr)
-		{
-			return FScriptValue::MakeBool(false);
-		}
-		Transform->Position = ArgVector(Args, 1);
-		return FScriptValue::MakeBool(true);
+		auto* World = GetWorld();
+		return FScriptValue::MakeBool(World && Objects->SetVector(*World, UnpackEntity(Args, 0),
+			&FTransformComponent::Position, ArgVector(Args, 1)));
 	});
 
 	Publish("World", "GetRotation", [](std::span<const FScriptValue> Args) -> FScriptValue
@@ -514,18 +470,11 @@ bool FScriptBindingsModule::BindAll()
 		return AxisValue(Transform->RotationEuler, ArgInt(Args, 1, 0));
 	});
 
-	Publish("World", "SetRotation", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SetRotation", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
-		FTransformComponent* Transform = GetTransformWritable(UnpackEntity(Args, 0));
-		if (Transform == nullptr)
-		{
-			return FScriptValue::MakeBool(false);
-		}
-		// Radians, XYZ -- the component's own unit (see `FTransformComponent`). A script that thinks in
-		// degrees multiplies by `pi / 180` itself; converting here would make one published value disagree
-		// with every other consumer of the same component.
-		Transform->RotationEuler = ArgVector(Args, 1);
-		return FScriptValue::MakeBool(true);
+		auto* World = GetWorld();
+		return FScriptValue::MakeBool(World && Objects->SetVector(*World, UnpackEntity(Args, 0),
+			&FTransformComponent::RotationEuler, ArgVector(Args, 1)));
 	});
 
 	Publish("World", "GetScale", [](std::span<const FScriptValue> Args) -> FScriptValue
@@ -538,32 +487,26 @@ bool FScriptBindingsModule::BindAll()
 		return AxisValue(Transform->Scale, ArgInt(Args, 1, 0));
 	});
 
-	Publish("World", "SetScale", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SetScale", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
-		FTransformComponent* Transform = GetTransformWritable(UnpackEntity(Args, 0));
-		if (Transform == nullptr)
-		{
-			return FScriptValue::MakeBool(false);
-		}
-		Transform->Scale = ArgVector(Args, 1, FVec3{ 1.0f, 1.0f, 1.0f });
-		return FScriptValue::MakeBool(true);
+		auto* World = GetWorld();
+		return FScriptValue::MakeBool(World && Objects->SetVector(*World, UnpackEntity(Args, 0),
+			&FTransformComponent::Scale, ArgVector(Args, 1, FVec3{ 1.0f, 1.0f, 1.0f })));
 	});
 
-	Publish("World", "SetVisible", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SetVisible", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		const FEntity Entity = UnpackEntity(Args, 0);
-		FMeshRenderComponent* Mesh = GetMeshWritable(Entity);
-		if (Mesh == nullptr)
-		{
-			return FScriptValue::MakeBool(false);
-		}
-		Mesh->bVisible = ArgBool(Args, 1, true);
-		return FScriptValue::MakeBool(true);
+		auto* World = GetWorld();
+		return FScriptValue::MakeBool(World && Objects->Edit<FMeshRenderComponent>(*World, Entity,
+			[Visible = ArgBool(Args, 1, true)](auto& Mesh) { Mesh.bVisible = Visible; }));
 	});
 
-	Publish("World", "SetBaseColor", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "SetBaseColor", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
-		FMeshRenderComponent* Mesh = GetMeshWritable(UnpackEntity(Args, 0));
+		auto* World = GetWorld();
+		const auto Entity = UnpackEntity(Args, 0);
+		const auto* Mesh = World && World->IsAlive(Entity) ? World->GetComponent<FMeshRenderComponent>(Entity) : nullptr;
 		if (Mesh == nullptr)
 		{
 			return FScriptValue::MakeBool(false);
@@ -579,8 +522,8 @@ bool FScriptBindingsModule::BindAll()
 		{
 			return FScriptValue::MakeBool(false);
 		}
-		Mesh->BaseColor = Color;
-		return FScriptValue::MakeBool(true);
+		return FScriptValue::MakeBool(Objects->Edit<FMeshRenderComponent>(*World, Entity,
+			[Color](auto& Part) { Part.BaseColor = Color; }));
 	});
 
 	// `World.SaveState()` -> the game state as a STRING (the engine's scene document). It never writes a
@@ -603,7 +546,7 @@ bool FScriptBindingsModule::BindAll()
 	// `World.LoadState(document)` -> bool. The load REPLACES the world's entities, so every handle a script
 	// was holding dies with them and every name alias is dropped: keeping either would let a script drive a
 	// recycled handle that now belongs to a different entity.
-	Publish("World", "LoadState", [](std::span<const FScriptValue> Args) -> FScriptValue
+	Publish("World", "LoadState", [this](std::span<const FScriptValue> Args) -> FScriptValue
 	{
 		Maho::IGameWorld* World = GetWorld();
 		const std::string_view Document = (Args.empty()) ? std::string_view()
@@ -614,9 +557,16 @@ bool FScriptBindingsModule::BindAll()
 		}
 		if (!World->LoadSceneFromString(Document, /*bClearFirst=*/true))
 		{
+			// Invalid JSON leaves the world intact. Partial loads may already have
+			// replaced it, in which case none of the old aliases are safe to keep.
+			const auto& Entries = Objects->Ordered();
+			if (!Entries.empty() && !World->IsAlive(Entries.begin()->second.Parts.front()))
+			{
+				Objects->Clear();
+			}
 			return FScriptValue::MakeBool(false);
 		}
-		NamedEntities().clear();
+		Objects->Clear();
 		return FScriptValue::MakeBool(true);
 	});
 

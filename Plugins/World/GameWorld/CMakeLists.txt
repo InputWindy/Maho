@@ -44,6 +44,8 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/GameWorld/IGameWorld.h
+		Public/GameWorld/WorldObjects.h
+		Public/GameWorld/WorldObservation.h
 		Public/GameWorld/SimulationClock.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Private/EntityGuidRegistry.h

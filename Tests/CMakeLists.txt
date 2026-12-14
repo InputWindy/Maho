@@ -156,6 +156,7 @@ maho_add_contract_test("Simulation.StepCommands"            Private/SimulationCo
 maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)
 maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePluginLifecycleTests.cpp)
+maho_add_contract_test("World.Observation"                  Private/WorldObservationTests.cpp)
 maho_add_contract_test("World.EntityLifecycle"              Private/WorldEntityLifecycleTests.cpp)
 maho_add_contract_test("Importer.ManifestAtmosphereAndLux"  Private/ManifestAtmosphereAndLuxTests.cpp)
 maho_add_contract_test("RenderKit.DebugViewBypassesExposure" Private/DebugViewExposureTests.cpp)

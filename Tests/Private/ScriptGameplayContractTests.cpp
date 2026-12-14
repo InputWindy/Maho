@@ -311,7 +311,16 @@ function OnTick()
 	elseif Ticks == 9 then
 		World.DestroyEntity(Runner)
 	elseif Ticks == 10 then
+		local stale = assert(World.SpawnEntity("temporary"))
+		local id = assert(World.GetObjectGuid(stale))
+		assert(World.FindObjectByGuid(id) == stale)
 		Restored = World.LoadState(SavedState)
+		assert(not World.IsAlive(stale) and not World.SetPosition(stale, 1, 2, 3))
+		assert(World.FindObjectByGuid(id) == nil and World.GetObjectGuid(stale) == nil)
+		assert(World.FindEntityByName("temporary") == nil)
+		local fresh = assert(World.SpawnEntity("temporary"))
+		assert(World.GetObjectGuid(fresh) ~= id)
+		assert(World.DestroyEntity(fresh))
 	end
 end
 )LUA";

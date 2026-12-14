@@ -1093,6 +1093,17 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 				"--perf-warmup=1", "--perf-steps=2" }, Root, "perf_window", 120000u);
 		MAHO_TEST_CHECK(Context, TooLong.bStarted && !TooLong.Succeeded()
 			&& ContainsFold(TooLong.Combined(), "CliInvalidValue"));
+		for (const auto& Extra : { "--perf-mode=trace", "--perf-steps=8193" })
+		{
+			const auto Boundaries = RunChildProcess(PlayerPath, { "--demo", "--simulate", "--frames=8193",
+				"--perf-report=" + AliasedArgument, Extra }, Root, "perf_boundaries", 120000u);
+			MAHO_TEST_CHECK(Context, Boundaries.bStarted && !Boundaries.Succeeded()
+				&& ContainsFold(Boundaries.Combined(), "--perf-mode=steps"));
+		}
+		const auto RecordAlias = RunChildProcess(PlayerPath, { "--demo", "--simulate", "--frames=1",
+			"--world-record=" + AliasedArgument, "--runtime-report=" + AliasedArgument }, Root, "record_alias", 120000u);
+		MAHO_TEST_CHECK(Context, RecordAlias.bStarted && !RecordAlias.Succeeded()
+			&& ContainsFold(RecordAlias.Combined(), "OutputAliases"));
 		MAHO_TEST_CHECK_MSG(Context, !std::filesystem::exists(Aliased),
 			"and the refused alias must not have created the file");
 	}
@@ -1142,6 +1153,63 @@ void RunGamePlayerHonestReporting(::Maho::Test::FCaseContext& Context)
 		MAHO_TEST_CHECK(Context, ContainsFold(Perf, "\"trace\":null"));
 		MAHO_TEST_CHECK_MSG(Context, std::filesystem::exists(CapturePath),
 			"and the run must still produce the frame it was asked for");
+	}
+
+	// Compare all committed simulation states against the real rendered path.
+	{
+		const auto ScriptPath = ScriptsDirectory / "hierarchy.lua";
+		const auto Path = Root / "observations.world";
+		MAHO_TEST_REQUIRE(Context, WriteFileText(ScriptPath, R"LUA(
+local root, child, temporary
+function OnStart()
+	root = assert(World.FindEntityByName("Cube_0"))
+	child = assert(World.FindEntityByName("Cube_1"))
+	assert(World.FindObjectByGuid(World.GetObjectGuid(root)) == root)
+	assert(World.SetScale(root, 1, 1, 1))
+	assert(World.AttachLocal(child, root, 1, 0, 0))
+	assert(not World.AttachLocal(root, child, 0, 0, 0))
+end
+function OnTick(dt)
+	local step = Time.GetFrame()
+	if step == 1 then temporary = assert(World.SpawnEntity("temporary")) end
+	if step == 2 then assert(World.DestroyEntity(temporary)) end
+	assert(World.SetPosition(root, step, 0.75, 0))
+	assert(World.GetPosition(child, 0) == step + 1)
+end
+)LUA"));
+		const auto Run = [&](bool bRender, bool bRecord, std::string_view Tag)
+		{
+			std::vector<std::string> Args{ "--demo", bRender ? "--headless" : "--simulate", "--frames=3",
+				"--width=64", "--height=64", "--script=" + WideToUtf8(ScriptPath.wstring()),
+				"--input-events=1:D:down,3:D:up", "--save-file=" + WideToUtf8((Root / "group.mscene").wstring()),
+				(bRecord ? "--world-record=" : "--world-compare=") + WideToUtf8(Path.wstring()) };
+			if (bRender)
+			{
+				Args.push_back("--shader-library=" + ShaderArgument);
+			}
+			return RunChildProcess(PlayerPath, Args, Root, Tag, 300000u);
+		};
+		const auto Recorded = Run(false, true, "record");
+		MAHO_TEST_REQUIRE_MSG(Context, Recorded.Succeeded(), Recorded.Combined());
+		const auto Compared = Run(true, false, "compare");
+		MAHO_TEST_REQUIRE_MSG(Context, Compared.Succeeded(), Compared.Combined());
+		const auto Data = ReadFileText(Path);
+		MAHO_TEST_REQUIRE(Context, Data.find(" destroyed\n") != std::string::npos);
+		const auto Position = Data.find("f position.x ", Data.find("\nstep 2\n"));
+		MAHO_TEST_REQUIRE(Context, Position != std::string::npos);
+		auto Corrupt = Data;
+		Corrupt.replace(Position, Data.find('\n', Position) - Position, "f position.x 1234567");
+		MAHO_TEST_REQUIRE(Context, WriteFileText(Path, Corrupt));
+		const auto Drift = Run(false, false, "drift");
+		MAHO_TEST_CHECK_MSG(Context, Drift.bStarted && !Drift.Succeeded()
+			&& ContainsFold(Drift.Combined(), "step=2 object=")
+			&& ContainsFold(Drift.Combined(), "expected=f position.x 1234567 actual=f position.x"), Drift.Combined());
+		MAHO_TEST_REQUIRE(Context, WriteFileText(Path, Data.substr(0, Position)));
+		const auto Short = Run(false, false, "short_trace");
+		MAHO_TEST_CHECK(Context, !Short.Succeeded() && ContainsFold(Short.Combined(), "truncated"));
+		MAHO_TEST_REQUIRE(Context, WriteFileText(Path, Data + "unexpected\n"));
+		const auto Long = Run(false, false, "long_trace");
+		MAHO_TEST_CHECK(Context, !Long.Succeeded() && ContainsFold(Long.Combined(), "trailing data"));
 	}
 
 	// Verify the production parser, sorted replay cursor and Lua snapshots together.
