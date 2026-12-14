@@ -161,7 +161,9 @@ struct FReference
 
 void CheckReuse(FContext& Context, IECSRegistry& Registry)
 {
-	std::vector<FActiveEntity> All(130007);
+	// Cross the first 256 chunk indices even at the raw row-width upper bound.
+	constexpr auto MaxRows = KChunkBytes / (sizeof(FEntity) + sizeof(FPosition) + sizeof(FVelocity));
+	std::vector<FActiveEntity> All(256 * MaxRows + 1);
 	Populate(Context, Registry, All);
 	MAHO_TEST_REQUIRE(Context, !Context.IsAborted() && All.back().Location.ChunkIndex > 255
 		&& All[256].Location.RowIndex == 256);

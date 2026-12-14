@@ -41,9 +41,9 @@ void CheckMatching(FContext& Context, IECSRegistry& Registry)
 	Registry.QueryChunksRaw(Desc, Views);
 	MAHO_TEST_REQUIRE(Context, Views.empty());
 
-	// Frozen 16 KiB layout: two narrow columns each budget 16 bytes per row.
-	// A zero-byte tag cannot change the 402-row boundary.
-	constexpr std::size_t Capacity = 402;
+	// Only column starts carry padding. Zero-byte tags have no payload.
+	constexpr std::size_t Capacity = 1006;
+	constexpr std::size_t SingleCapacity = 1342;
 	std::array<FEntity, 2 * Capacity + 3> Rows;
 	for (std::uint32_t I = 0; I < Rows.size(); ++I)
 	{
@@ -73,7 +73,7 @@ void CheckMatching(FContext& Context, IECSRegistry& Registry)
 	const auto Right = Registry.CreateEntity(FA{}, FB{}, FRight{});
 	MAHO_TEST_REQUIRE(Context, Right.IsValid() && Registry.CreateEntity(FA{}, FB{}).IsValid());
 	MAHO_TEST_REQUIRE(Context, Registry.CreateEntity(FB{}, FRight{}).IsValid());
-	for (int I = 0; I < 700; ++I)
+	for (std::size_t I = 0; I < SingleCapacity + 1; ++I)
 	{
 		MAHO_TEST_REQUIRE(Context, Registry.CreateEntity(FA{}, FRight{}).IsValid());
 	}
@@ -82,7 +82,8 @@ void CheckMatching(FContext& Context, IECSRegistry& Registry)
 	Registry.QueryChunksRaw(Desc, Views);
 	MAHO_TEST_REQUIRE(Context, Views.size() == 6 && Views[0].Entities[0] == Rows[0]
 		&& Views[1].Entities[0] == Rows[Capacity] && Views[2].Entities[0] == Rows[2 * Capacity]
-		&& Views[3].Entities[0] == Right && Views[4].ReadColumn<FB>().empty() && Views[5].ReadColumn<FB>().empty());
+		&& Views[3].Entities[0] == Right && Views[4].Count() == SingleCapacity && Views[5].Count() == 1
+		&& Views[4].ReadColumn<FB>().empty() && Views[5].ReadColumn<FB>().empty());
 
 	Registry.BeginFrame(2);
 	// Different rows in one chunk satisfy the conjunction. Across two
@@ -147,7 +148,7 @@ void CheckMatching(FContext& Context, IECSRegistry& Registry)
 				++Index;
 			}
 		}
-		MAHO_TEST_REQUIRE(Context, Index == Count && Registry.Query().WithChanged<FA>(2).Count() == Rows.size() + 701
+		MAHO_TEST_REQUIRE(Context, Index == Count && Registry.Query().WithChanged<FA>(2).Count() == Rows.size() + SingleCapacity + 2
 			&& Registry.Query().WithChanged<FB>(2).Count() == Rows.size() + 1);
 		Cursor = Log.Upper;
 	}

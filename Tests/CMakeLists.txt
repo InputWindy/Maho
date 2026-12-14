@@ -175,6 +175,7 @@ maho_add_contract_test("World.ColumnTraversal"              Private/WorldColumnT
 maho_add_contract_test("World.ColumnKernel"                 Private/WorldColumnKernelTests.cpp)
 maho_add_contract_test("World.ColumnBatches"                Private/WorldColumnBatchesTests.cpp)
 maho_add_contract_test("World.QueryStorage"                 Private/WorldQueryStorageTests.cpp)
+maho_add_contract_test("World.ChunkCapacity"                Private/WorldChunkCapacityTests.cpp)
 maho_add_contract_test("Importer.ManifestAtmosphereAndLux"  Private/ManifestAtmosphereAndLuxTests.cpp)
 maho_add_contract_test("RenderKit.DebugViewBypassesExposure" Private/DebugViewExposureTests.cpp)
 maho_add_contract_test("Atmosphere.GroundRayRadiance"       Private/AtmosphereGroundRayTests.cpp)

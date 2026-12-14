@@ -133,9 +133,13 @@ struct FTrial
 		MAHO_TEST_REQUIRE(Context, I == Case.Rows && !Selection.empty());
 		if (Case.Layout == ELayoutType::Packed || Case.Layout == ELayoutType::Spread)
 		{
-			const auto Count = Case.Layout == ELayoutType::Packed ? 1 : KTargets;
+			const bool Packed = Case.Layout == ELayoutType::Packed;
+			// When stride is shorter than a chunk, consecutive hits can share a
+			// chunk. Otherwise every hit selects a distinct chunk.
+			const auto Last = (KTargets - 1) * (Case.Rows / KTargets);
+			const auto Count = Packed ? 1 : (std::min)(KTargets, 1 + Last / Chunks.front().Count());
 			MAHO_TEST_REQUIRE(Context, Selection.size() == KTargets && ExpectedChunks == Count
-				&& ExpectedRanges == Count && ExpectedChunks < Chunks.size());
+				&& ExpectedRanges == (Packed ? 1 : KTargets) && ExpectedChunks < Chunks.size());
 		}
 		else if (Case.Layout == ELayoutType::All)
 		{
@@ -355,6 +359,7 @@ void CheckColumnScale(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, Service != nullptr);
 	using ELayout = ELayoutType;
 	for (const auto Case : { FScenario{ 10000, ELayout::Packed }, FScenario{ 10000, ELayout::Spread },
+		FScenario{ 11000, ELayout::Spread },
 		FScenario{ 100000, ELayout::Packed }, FScenario{ 100000, ELayout::Spread },
 		FScenario{ 1000000, ELayout::Packed }, FScenario{ 1000000, ELayout::Spread },
 		FScenario{ 10007, ELayout::Runs }, FScenario{ 10007, ELayout::Shuffled }, FScenario{ 10007, ELayout::All } })
