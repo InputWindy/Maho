@@ -17,3 +17,11 @@
 ## 对 Maho 的含义
 
 块决定列视图的边界，调度器可以把多个视图交给同一任务。选批量时分别测量查询和列绑定、任务提交和等待、块内循环。上面的源码只展示列访问与任务组织。连续组件数组仍可含结构体字段，不能据此推断编译器已在多实体之间生成 SIMD 指令。应检查目标构建的循环汇编、尾部处理与标量结果，并在相同输入下测量整步耗时。
+
+## MassSignals 的按实体唤醒
+
+下列信号文件相对 `Plugins/Runtime/MassGameplay/Source/MassSignals/`。实体存储文件相对 `Source/Runtime/MassEntity/Private/`。
+
+- `Private/MassSignalSubsystem.cpp:56–66` 的 `SignalEntities` 按名称广播句柄数组。`Private/MassSignalProcessorBase.cpp:37–59,143–156` 的 `OnSignalReceived` 追加句柄并记录名称和范围，`Execute` 交换接收缓冲，空队列直接返回。双缓冲见 `Public/MassSignalProcessorBase.h:91–94`。
+- `Execute` 第 58–131 行按消费时的原型分组。`MassEntityManager.cpp:514–521,1829–1834` 的 `GetArchetypeForEntity` 校验索引和序号，失效句柄返回空原型，无法进入匹配组。若未命中上一个组，查找可遍历全部匹配原型。`MassArchetypeTypes.cpp:105–143` 的 `FoldDuplicates` 路径先排序再移除重复项，多次从数组中部删除还会搬移后续元素。不能由稀疏通知推出处理成本与通知数线性相关。
+- `Private/MassSignalTypes.cpp:6–24` 的 `FMassSignalNameLookup` 按实体对名称位做或运算，每轮最多 64 个名称（`Public/MassSignalTypes.h:20`）。超限名称在后续轮次处理（`Execute` 第 83–102 行）。同轮同名信号只保留是否发生，同一实体可跨轮再次处理。需要保留次数、载荷或顺序的事件须另行记录。
