@@ -2,13 +2,13 @@
 
 2026-12-14 · [D11–D13](ME03_DATA_ORIENTED_DESIGN.md) 的评审约定 · 遍历基线 `84d619f` · 稀疏执行基线 `1056334`
 
-目标是让同一段 System 计算在调用线程或 Core 分配的工作批次内运行。项目声明读写和计算，ECS 绑定列并选择遍历方式，Core 处理任务依赖。先用现有 C++20 编译器对具体类型生成机器码。行为和验收标准已冻结。[10c.1 通用活跃集合](ME03_ACTIVE_SET.md)已实现按 System 增量选行，[05d–05f 和 10c.2](ME03_WORK_ORDERS.md) 仍待实现。没有引入独立编译器、运行时编译或第二套调度器。
+目标是让同一段 System 计算在调用线程或 Core 分配的工作批次内运行。项目声明读写和计算，ECS 绑定列并选择遍历方式，Core 处理任务依赖。先用现有 C++20 编译器对具体类型生成机器码。行为和验收标准已冻结。[10c.1 通用活跃集合](ME03_ACTIVE_SET.md)已实现按 System 增量选行，[05d 同步列遍历](ME03_COLUMN_TRAVERSAL.md)支持按选中范围和整块访问列。[05e、05f 和 10c.2](ME03_WORK_ORDERS.md) 仍待实现。没有引入独立编译器、运行时编译或第二套调度器。
 
 ## 为什么需要专用遍历
 
 [UE 5.6 Mass 源码核对](ue_distill/ME03_SYSTEM_TRAVERSAL.md)显示处理器可以在块内直接取列，也可以分批执行独立范围。Unity Burst 的[循环向量化](https://docs.unity3d.com/Packages/com.unity.burst@1.8/manual/optimization-loop-vectorization.html)和[指令检查](https://docs.unity3d.com/Packages/com.unity.burst@1.8/manual/editor-burst-inspector.html)提供另一条可复用的经验。给编译器一个可分析的内层循环，再检查目标代码，及时发现向量化退化。
 
-Maho 已有以下基础，路径相对仓库根目录。
+以下为 05d 之前的机制，路径相对仓库根目录。
 
 - `Plugins/World/ECS/Public/ECS/EntityQuery.h:142–165,361–454` 的 `ForEach` 在调用线程每块解析一次列，在循环内调用具体类型的函数。它不向调度器声明依赖。`ScheduleChunk` 已能传递类型化列，但它和 `ScheduleParallel` 都按每个块一个任务提交。仅把行回调换成标准算法不消除提交成本。
 - `Engine/Core/Public/Core/Task/TaskSystem.h:207–287` 的 `ParallelFor` 接受批量大小，单批仍会提交一个任务。小工作直接在外层受保护的阶段内执行，可省下这次提交。
