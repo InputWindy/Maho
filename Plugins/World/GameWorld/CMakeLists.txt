@@ -43,6 +43,9 @@ maho_add_plugin(
 	NAME GameWorld
 	TYPE Runtime
 	HEADERS
+		Public/GameWorld/SimulationSpatialTypes.h
+		Public/GameWorld/SimulationGeometry.h
+		Public/GameWorld/SimulationSpatial.h
 		Public/GameWorld/IGameWorld.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Private/EntityGuidRegistry.h
