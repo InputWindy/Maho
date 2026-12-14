@@ -40,6 +40,7 @@
 #include <Asset/IAsset.h>
 #include <GameWorld/IGameWorld.h>
 #include <ProjectImporter/IProjectImporter.h>
+#include <ProjectImporter/InstanceIdentity.h>
 #include <RHI/IRHI.h>
 #include <Render/IRender.h>
 #include <RenderKit/IRenderKit.h>
@@ -337,7 +338,7 @@ void PadToFourBytes(std::vector<std::byte>& Image, std::byte Fill = std::byte{ 0
 /// four-stream vertex contract, the material-slot split and the triangle count), and it is emitted here
 /// rather than committed as a fixture because a committed binary would be one more artefact whose bytes
 /// nobody reviews.
-[[nodiscard]] std::vector<std::byte> MakeTriangleGlb()
+[[nodiscard]] std::vector<std::byte> MakeTriangleGlb(bool bSplit = false)
 {
 	// ── the BIN chunk: 3 positions, 3 normals, 3 UVs, 3 uint16 indices ────────────────────────────
 	std::vector<std::byte> Bin;
@@ -362,12 +363,16 @@ void PadToFourBytes(std::vector<std::byte>& Image, std::byte Fill = std::byte{ 0
 	PadToFourBytes(Bin);
 
 	// ── the JSON chunk: one node / one mesh / one primitive, and the accessor table over the BIN ────
+	const std::string ExtraPrimitive = bSplit
+		? R"JSON(,{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":1,"mode":4})JSON"
+		: "";
+	const std::string ExtraMaterial = bSplit ? R"JSON(,{"name":"M_Second"})JSON" : "";
 	const std::string Json = R"JSON({"asset":{"version":"2.0","generator":"MahoContractTests"},)JSON"
 		R"JSON("scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"name":"Tri"}],)JSON"
 		R"JSON("meshes":[{"name":"SM_Tri","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,)JSON"
-		R"JSON("TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],)JSON"
+		R"JSON("TEXCOORD_0":2},"indices":3,"material":0,"mode":4})JSON" + ExtraPrimitive + "]}],"
 		R"JSON("materials":[{"name":"M_Tri","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],)JSON"
-		R"JSON("metallicFactor":0,"roughnessFactor":0.6}}],)JSON"
+		R"JSON("metallicFactor":0,"roughnessFactor":0.6}})JSON" + ExtraMaterial + "],"
 		R"JSON("accessors":[)JSON"
 		R"JSON({"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",)JSON"
 		R"JSON("min":[-1,-1,0],"max":[1,1,0]},)JSON"
@@ -1155,6 +1160,147 @@ void CheckPayloadMatrix(::Maho::Test::FCaseContext& Context, IProjectImporter& I
 	CheckBaselineRestored(Context, World, Rhi, Baseline, Importer, "second ReleaseWorld");
 }
 
+/// One material-split logical object is the same authoring object in either host.
+void CheckSplitImport(::Maho::Test::FCaseContext& Context, IProjectImporter& Importer,
+	IGameWorld& World, const FBundle& Bundle, bool bSimulationOnly)
+{
+	const std::size_t Before = World.GetEntityCount();
+	FProjectImportConfig Config;
+	Config.ProjectDir         = Bundle.Get();
+	Config.bSimulationOnly    = bSimulationOnly;
+	Config.bMountStreaming    = false;
+	Config.bRequireInstanceIds = true;
+	FProjectImportResult Result;
+	std::string Error;
+	MAHO_TEST_REQUIRE_MSG(Context, Importer.ImportWorld(Config, Result, &Error), Error);
+	MAHO_TEST_CHECK(Context, Result.Stats.RequiredAssetFailures == 0u);
+	MAHO_TEST_CHECK(Context, Result.Stats.MeshAssetCount == 1u && Result.Stats.TextureCount == 1u);
+	MAHO_TEST_CHECK(Context, Result.Stats.SubMeshCount == 2u && Result.Stats.MultiSlotMeshCount == 1u);
+	MAHO_TEST_CHECK(Context, Result.Stats.InstanceCount == 2u && World.GetEntityCount() == Before + 2u);
+	MAHO_TEST_REQUIRE(Context, Result.Stats.BenchmarkCameraCount == 1u);
+	MAHO_TEST_CHECK(Context, Result.Manifest.BenchmarkCameras.front().CameraId == "CamA");
+	MAHO_TEST_CHECK(Context, Result.Manifest.BenchmarkCameras.front().Position.Z == 8.0f);
+	MAHO_TEST_REQUIRE(Context, Result.LogicalInstances.size() == 1u);
+	MAHO_TEST_REQUIRE(Context, Result.InstanceIdentities.size() == 1u);
+	const FProjectLogicalInstance& Logical = Result.LogicalInstances.front();
+	MAHO_TEST_CHECK(Context, Logical.ManifestIndex == 0u);
+	MAHO_TEST_CHECK(Context, Logical.MasterGuid == ProjectImport::DeriveInstanceGuid("Split", "shared"));
+	MAHO_TEST_CHECK(Context, Logical.MasterGuid == Result.InstanceIdentities.front().MasterGuid);
+	MAHO_TEST_CHECK(Context, Logical.InitialTransform.Position.X == 3.0f);
+	MAHO_TEST_CHECK(Context, Logical.InitialTransform.Scale.Y == 2.0f);
+	MAHO_TEST_REQUIRE(Context, Logical.Parts.size() == 2u);
+	MAHO_TEST_CHECK(Context, Logical.Parts[0].Entity != Logical.Parts[1].Entity);
+	MAHO_TEST_CHECK(Context, Logical.Parts[0].Guid != Logical.Parts[1].Guid);
+	for (const auto& Part : Logical.Parts)
+	{
+		MAHO_TEST_CHECK(Context, Part.Guid == ProjectImport::DeriveInstanceSlotGuid(
+			"Split", "shared", Part.MaterialSlotIndex));
+		FEntity Resolved;
+		MAHO_TEST_CHECK(Context, World.FindEntityByGuid(Part.Guid, Resolved) && Resolved == Part.Entity);
+		const auto* Transform = World.GetComponent<FTransformComponent>(Part.Entity);
+		MAHO_TEST_REQUIRE(Context, Transform != nullptr);
+		MAHO_TEST_CHECK(Context, Transform->Position.X == 3.0f && Transform->Scale.Y == 2.0f);
+		MAHO_TEST_CHECK(Context, (Result.FindSubMesh("SM_Tri", Part.MaterialSlotIndex) == KInvalidMeshId)
+			== bSimulationOnly);
+	}
+	if (bSimulationOnly)
+	{
+		MAHO_TEST_CHECK(Context, Result.MeshIds.empty() && Result.SubMeshTriangles.empty());
+		MAHO_TEST_CHECK(Context, Result.Textures.empty() && Result.Stats.TextureUploadMaxEdge == 0u);
+		MAHO_TEST_CHECK(Context, Result.Stats.TextureSourceMaxEdge > 0u);
+	}
+	Importer.ReleaseWorld();
+	Importer.ReleaseWorld();
+	MAHO_TEST_CHECK(Context, World.GetEntityCount() == Before);
+	for (const auto& Part : Logical.Parts)
+	{
+		MAHO_TEST_CHECK(Context, !World.IsAlive(Part.Entity));
+	}
+}
+
+[[nodiscard]] bool WriteSplitBundle(const FBundle& Bundle)
+{
+	return Bundle.WriteManifest(R"JSON({
+		"worldName":"Split",
+		"meshes":[{"meshId":"SM_Tri","glbPath":"meshes/SM_Tri.glb"}],
+		"textures":[{"textureId":"T","pngPath":"textures/T_Base.png"}],
+		"materials":[{"materialId":"first","albedoTextureId":"T"},{"materialId":"second"}],
+		"instances":[{"instanceId":"shared","meshId":"SM_Tri","materialIds":["first","second"],
+			"position":[3,4,5],"scale":[1,2,1]}],
+		"benchmarkCameras":[{"cameraId":"CamA","position":[1,1,8],"target":[3,4,5]}]
+	})JSON")
+		&& Bundle.WriteBytes("meshes/SM_Tri.glb", MakeTriangleGlb(true))
+		&& Bundle.WriteBytes("textures/T_Base.png", MakeCheckerPng(2u, 2u));
+}
+
+void RunSimulationImport(::Maho::Test::FCaseContext& Context)
+{
+	FEngineRuntime Runtime;
+	FEngineConfig Boot;
+	Boot.NumWorkers = 1;
+	Boot.StartupModules = { "Paths", "Config", "Log", "Name", "ECS", "Asset", "StandardAssets",
+		"GameWorld", "ProjectImporter" };
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Boot));
+	MAHO_TEST_REQUIRE(Context, Runtime.GetModules().InstalledCount() == Boot.StartupModules.size());
+	MAHO_TEST_REQUIRE(Context, GetRHI() == nullptr && GetRenderKit() == nullptr && GetRenderService() == nullptr);
+	auto* Importer = GetProjectImporter();
+	auto* World = GetGameWorld();
+	MAHO_TEST_REQUIRE(Context, Importer != nullptr && World != nullptr);
+	FScopedScratchDirectory Scratch;
+	const FBundle Bundle(Scratch, "cpu");
+	MAHO_TEST_REQUIRE(Context, Bundle.IsUsable() && WriteSplitBundle(Bundle));
+	FProjectImportConfig Config;
+	Config.ProjectDir = Bundle.Get();
+	Config.bMountStreaming = false;
+	FProjectImportResult Result;
+	std::string Error;
+	// Missing presentation services must never silently select a different profile.
+	MAHO_TEST_CHECK(Context, !Importer->ImportWorld(Config, Result, &Error));
+	CheckSplitImport(Context, *Importer, *World, Bundle, true);
+	if (Context.IsAborted())
+	{
+		return;
+	}
+
+	// Fail after binding the first part. The conflicting owner must survive, the new parts must not.
+	Config.bSimulationOnly = true;
+	const FEntity Existing = World->CreateEntity(FTransformComponent{});
+	const auto Conflict = ProjectImport::DeriveInstanceSlotGuid("Split", "shared", 1u);
+	MAHO_TEST_REQUIRE(Context, World->RegisterEntityGuid(Existing, Conflict));
+	MAHO_TEST_REQUIRE(Context, !Importer->ImportWorld(Config, Result, &Error));
+	MAHO_TEST_CHECK(Context, Error.find("already bound") != std::string::npos);
+	MAHO_TEST_CHECK(Context, Result.LogicalInstances.empty() && Result.MeshSlots.empty());
+	MAHO_TEST_CHECK(Context, !Importer->IsWorldImported() && World->GetEntityCount() == 1u);
+	FEntity Resolved;
+	MAHO_TEST_CHECK(Context, World->FindEntityByGuid(Conflict, Resolved) && Resolved == Existing);
+	MAHO_TEST_CHECK(Context, World->DestroyEntity(Existing));
+
+	std::string Legacy(KValidManifest);
+	const std::string Field = R"("instanceId": "tri_0001", )";
+	Legacy.erase(Legacy.find(Field), Field.size());
+	MAHO_TEST_REQUIRE(Context, Bundle.WriteManifest(Legacy) && WriteValidPayloads(Bundle));
+	MAHO_TEST_REQUIRE_MSG(Context, Importer->ImportWorld(Config, Result, &Error), Error);
+	MAHO_TEST_REQUIRE(Context, Result.LogicalInstances.size() == 1u && Result.InstanceIdentities.empty());
+	MAHO_TEST_CHECK(Context, !Result.LogicalInstances.front().MasterGuid.IsValid());
+	MAHO_TEST_REQUIRE(Context, Result.LogicalInstances.front().Parts.size() == 1u);
+	MAHO_TEST_CHECK(Context, !Result.LogicalInstances.front().Parts.front().Guid.IsValid());
+	Importer->ReleaseWorld();
+	Config.bRequireInstanceIds = true;
+	MAHO_TEST_CHECK(Context, !Importer->ImportWorld(Config, Result, &Error));
+	MAHO_TEST_CHECK(Context, Error.find("instanceId") != std::string::npos);
+
+	// A valid container with a corrupted compressed stream must fail in the CPU codec.
+	MAHO_TEST_REQUIRE(Context, Bundle.WriteManifest(KValidManifest));
+	auto Png = MakeCheckerPng(2u, 2u);
+	MAHO_TEST_REQUIRE(Context, Png.size() > 42u);
+	Png[41] = std::byte{0}; // zlib method byte of the first IDAT chunk
+	MAHO_TEST_REQUIRE(Context, Bundle.WriteBytes("textures/T_Base.png", Png));
+	MAHO_TEST_CHECK(Context, !Importer->ImportWorld(Config, Result, &Error));
+	MAHO_TEST_CHECK(Context, Result.Stats.RequiredAssetFailures > 0u);
+	MAHO_TEST_CHECK(Context, World->GetEntityCount() == 0u);
+	Runtime.Shutdown();
+}
+
 void RunProjectImporterIntegrity(::Maho::Test::FCaseContext& Context)
 {
 	FEngineRuntime Runtime;
@@ -1239,6 +1385,11 @@ void RunProjectImporterIntegrity(::Maho::Test::FCaseContext& Context)
 		return;
 	}
 
+	const FBundle Split(Scratch, "split");
+	MAHO_TEST_REQUIRE(Context, Split.IsUsable() && WriteSplitBundle(Split));
+	CheckSplitImport(Context, *Importer, *World, Split, false);
+	CheckSplitImport(Context, *Importer, *World, Split, true);
+
 	// ── the device teardown: 0 validation errors, 0 leaked handles (R13 / R14) ─────────────────────
 	const FEngineBaseline Final = CaptureBaseline(*World, *Rhi);
 	Importer->ReleaseWorld();
@@ -1274,3 +1425,5 @@ void RunProjectImporterIntegrity(::Maho::Test::FCaseContext& Context)
 } // namespace
 
 MAHO_TEST_CASE("Importer.ProjectIntegrity", RunProjectImporterIntegrity)
+
+MAHO_TEST_CASE("Importer.SimulationOnly", RunSimulationImport)

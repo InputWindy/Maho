@@ -936,7 +936,7 @@ struct FProjectSurface
 	std::uint8_t OutlineNormalSlot = ProjectImport::KUnboundVertexAuxSlot;
 };
 
-/// @brief ONE uploaded material slot of one `.glb`: the glTF slot index + the GPU mesh drawing it.
+/// @brief One decoded glTF material slot with its optional GPU mesh and source triangle count.
 ///
 /// This is the whole point of the sub-mesh split: a machine whose file declares slots 0..3 becomes
 /// four GPU meshes, and instance `i` spawns four entities that share one world transform but bind
@@ -946,6 +946,7 @@ struct FProjectMeshSlot
 {
 	std::uint32_t MaterialSlotIndex = 0;
 	std::uint32_t MeshId            = Maho::KInvalidMeshId;
+	std::uint32_t TriangleCount     = 0;
 };
 
 /// @brief The numbers a host prints in its summary line and its HUD.

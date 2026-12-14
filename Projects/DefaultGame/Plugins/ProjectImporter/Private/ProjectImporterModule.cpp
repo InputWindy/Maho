@@ -141,6 +141,15 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 		}
 		OutResult.Checks.push_back(Maho::FProjectCheck{ false, "world import refused: " + Reason });
 		ReleaseWorld();
+		// Preserve diagnostics and counters, never expose a partial set of stale runtime handles.
+		OutResult.Stats.RequiredAssetFailures = OutResult.Manifest.AssetDiagnostics.RequiredAssetFailures;
+		OutResult.LogicalInstances.clear();
+		OutResult.InstanceIdentities.clear();
+		OutResult.Textures.clear();
+		OutResult.MeshIds.clear();
+		OutResult.MeshSlots.clear();
+		OutResult.SubMeshTriangles.clear();
+		OutResult.Materials.clear();
 		if (OutError != nullptr)
 		{
 			*OutError = Reason;
@@ -188,11 +197,12 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	}
 
 	const FImportServices Services = ResolveServices();
-	if (Services.World == nullptr || Services.Kit == nullptr || Services.Mirror == nullptr
-		|| Services.Codecs == nullptr)
+	if (Services.World == nullptr || Services.Codecs == nullptr
+		|| (!Config.bSimulationOnly && (Services.Kit == nullptr || Services.Mirror == nullptr)))
 	{
-		Checks.push_back(Maho::FProjectCheck{ false,
-			"the render / world / codec stack is present [FAILED: a required service is null]" });
+		Checks.push_back(Maho::FProjectCheck{ false, Config.bSimulationOnly
+			? "the simulation world or codec service is missing"
+			: "the render / world / codec stack is present [FAILED: a required service is null]" });
 		ReleaseWorld();
 		ActiveResult = nullptr;
 		if (OutError != nullptr)
@@ -202,16 +212,29 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 		return false;
 	}
 
-	// ── The 3A HDR pipeline: READ it, never OVERRIDE it ────────────────────────────────────────────
-	//
-	// The importer must not reach into a global renderer switch: doing so would silently defeat a host's
-	// `--legacy-ldr`, a CVar and any explicit `SetHdrPipelineEnabled(false)` a test made before the import.
-	// `RenderKit` already DEFAULTS to the highest-quality stack, so there is nothing for an importer to
-	// "arm": it only reports what the host decided.
-	Stats.bHdrEnabled = Services.Kit->IsHdrPipelineEnabled();
-	Checks.push_back(Maho::FProjectCheck{ true,
-		std::string("the 3A HDR pipeline state is the HOST's (IsHdrPipelineEnabled() == ")
-			+ (Stats.bHdrEnabled ? "true)" : "false)") });
+	if (!Config.bSimulationOnly)
+	{
+		Stats.bHdrEnabled = Services.Kit->IsHdrPipelineEnabled();
+		Checks.push_back(Maho::FProjectCheck{ true,
+			std::string("the 3A HDR pipeline state is the HOST's (IsHdrPipelineEnabled() == ")
+				+ (Stats.bHdrEnabled ? "true)" : "false)") });
+	}
+
+	if (Config.bRequireInstanceIds)
+	{
+		for (std::size_t Index = 0; Index < Result.Manifest.Instances.size(); ++Index)
+		{
+			const auto& Instance = Result.Manifest.Instances[Index];
+			if (Instance.InstanceId.empty())
+			{
+				ReportIssue(EProjectAssetReferenceType::Instance, EProjectImportStageType::ValidateStructure,
+					EProjectImportValidationType::MissingField, true, Instance.MeshId, Instance.Name,
+					Result.Manifest.ManifestPath, static_cast<std::uint32_t>(Index),
+					"instance " + std::to_string(Index) + " requires a stable instanceId");
+				return RefuseImport("an instance has no persistent identity");
+			}
+		}
+	}
 
 	// ── the STRICT pre-filter: every referenced payload, BEFORE anything is uploaded ───────────────
 	if (!ValidateReferences())
@@ -221,7 +244,6 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 		return RefuseImport("a required asset reference could not be resolved");
 	}
 
-	LoadWaveAPackage();
 	if (!LoadTextures())
 	{
 		Stats.RequiredAssetChecks   = Result.Manifest.AssetDiagnostics.RequiredAssetChecks;
@@ -238,7 +260,10 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	// The engine material registration runs BETWEEN the two steps that depend on it -- it writes
 	// `FProjectSurface::MaterialInstanceId` that `BuildMaterials` just created the slot for, and
 	// `SpawnInstances` copies that into `FMeshRenderComponent::PrimaryMaterialInstanceId`.
-	LoadMaterialAssets();
+	if (!Config.bSimulationOnly)
+	{
+		LoadMaterialAssets();
+	}
 	// Spawning is the step that binds every runtime part to its persistent identity. A refusal there (the
 	// world already holds ANOTHER live object under that GUID) means an object's edits would land on
 	// somebody else, so the step's failure refuses the import instead of returning a load that looks
@@ -257,7 +282,12 @@ bool FProjectImporterModule::ImportWorld(const Maho::FProjectImportConfig& Impor
 	}
 	// The environment is built LAST: its fog base height and its local-light ranking both want the
 	// world's real ground, not the origin.
-	BuildEnvironment();
+	if (!Config.bSimulationOnly)
+	{
+		BuildEnvironment();
+	}
+	// Defer the optional mount until no required stage can fail and leave streaming state behind.
+	LoadWaveAPackage();
 
 	if (!Result.Manifest.bEmptyWorld)
 	{
@@ -411,15 +441,15 @@ void FProjectImporterModule::ReleaseWorld()
 	SupplementLights.clear();
 	LastLightFocus = Maho::FVec3{};
 	bWorldImported = false;
+	ActiveResult = nullptr;
 }
 
 void FProjectImporterModule::RefreshEnvironmentLights(const Maho::FVec3& Focus)
 {
-	if (ActiveResult == nullptr)
+	if (ActiveResult != nullptr && !Config.bSimulationOnly)
 	{
-		return;
+		UpdateEnvironmentLights(Focus);
 	}
-	UpdateEnvironmentLights(Focus);
 }
 
 void FProjectImporterModule::SetSupplementLights(std::span<const Maho::FProjectSupplementLight> Lights)

@@ -655,37 +655,16 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 	};
 	std::unordered_map<std::string, FDecodedTexture> DecodedCache;
 
-	// The ONE decode path: read -> codec -> downsample -> cache. Returns `nullptr` when the map is unusable,
-	// which the synthesiser reads as "this channel is not authored" (and therefore takes the neutral default).
-	const auto DecodeTexture = [&](const std::string& TextureId) -> const FDecodedTexture*
+	// The manifest already owns the descriptor. Decode each record once in its traversal,
+	// without a second linear lookup by id or retaining pixel data for simulation.
+	const auto DecodeImage = [&](const FProjectTextureDesc& Texture, FDecodedTexture& Entry) -> bool
 	{
-		if (TextureId.empty())
-		{
-			return nullptr;
-		}
-		if (const auto Cached = DecodedCache.find(TextureId); Cached != DecodedCache.end())
-		{
-			return Cached->second.Rgba8.empty() ? nullptr : &Cached->second;
-		}
-		FDecodedTexture& Entry = DecodedCache[TextureId];
-		const Maho::FProjectTextureDesc* Desc = nullptr;
-		for (const Maho::FProjectTextureDesc& Candidate : Manifest.Textures)
-		{
-			if (Candidate.TextureId == TextureId)
-			{
-				Desc = &Candidate;
-				break;
-			}
-		}
-		if (Desc == nullptr)
-		{
-			return nullptr;
-		}
-		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Desc->PngPath);
+		const std::string& TextureId = Texture.TextureId;
+		const std::filesystem::path Path = ResolveProjectPath(Manifest.ProjectDir, Texture.PngPath);
 		std::vector<std::byte>      Bytes;
 		if (!ReadBinaryFile(Path, Bytes))
 		{
-			return nullptr;
+			return false;
 		}
 		std::uint32_t Width  = 0;
 		std::uint32_t Height = 0;
@@ -693,7 +672,7 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 			|| Height == 0)
 		{
 			Entry.Rgba8.clear();
-			return nullptr;
+			return false;
 		}
 		std::uint32_t UploadWidth  = Width;
 		std::uint32_t UploadHeight = Height;
@@ -701,6 +680,10 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		// there is no importer-side absolute edge any more. Whatever the budget does reduce is COUNTED, so
 		// "the map is 1024" can never again be a decision nobody can see.
 		Stats.TextureSourceMaxEdge = (std::max)(Stats.TextureSourceMaxEdge, (std::max)(Width, Height));
+		if (Config.bSimulationOnly)
+		{
+			return Entry.Rgba8.size() / 4u >= static_cast<std::size_t>(Width) * Height;
+		}
 		DownsampleRgba8IfNeeded(Entry.Rgba8, Width, Height, Config.MaxTextureEdge, UploadWidth,
 			UploadHeight);
 		if (UploadWidth != Width || UploadHeight != Height)
@@ -718,9 +701,9 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		if (Entry.Rgba8.size() < ByteCount)
 		{
 			Entry.Rgba8.clear();
-			return nullptr;
+			return false;
 		}
-		return &Entry;
+		return true;
 	};
 
 	for (const Maho::FProjectTextureDesc& Texture : Manifest.Textures)
@@ -729,11 +712,24 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		{
 			continue;
 		}
-		const FDecodedTexture* Decoded = DecodeTexture(Texture.TextureId);
-		if (Decoded == nullptr)
+		FDecodedTexture Image;
+		if (!DecodeImage(Texture, Image))
 		{
+			if (Referenced.contains(Texture.TextureId))
+			{
+				ReportIssue(EProjectAssetReferenceType::Texture, EProjectImportStageType::Decode,
+					EProjectImportValidationType::CorruptFile, true, Texture.TextureId, Texture.TextureId,
+					Texture.PngPath, 0, "required texture '" + Texture.TextureId + "' failed RGBA8 decode");
+				return false;
+			}
 			continue;
 		}
+		if (Config.bSimulationOnly)
+		{
+			++Stats.TextureCount;
+			continue;
+		}
+		const FDecodedTexture* Decoded = &DecodedCache.emplace(Texture.TextureId, std::move(Image)).first->second;
 		// ── The sRGB DECISION (Gap #1 / 1.2) ───────────────────────────────────────────────────────────
 		//
 		//   * a NORMAL map and every ORM-ish data map are FORCED linear (`bSrgb = false`): decoding a normal's
@@ -774,6 +770,19 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 			++Stats.MipmappedTextures;
 		}
 	}
+
+	if (Config.bSimulationOnly)
+	{
+		Checks.push_back(FProjectCheck{ true, "CPU texture decode complete ("
+			+ std::to_string(Stats.TextureCount) + " maps, no upload)" });
+		return true;
+	}
+
+	const auto FindDecoded = [&DecodedCache](const std::string& Id) -> const FDecodedTexture*
+	{
+		const auto It = DecodedCache.find(Id);
+		return It == DecodedCache.end() ? nullptr : &It->second;
+	};
 
 	// ── Gap #1 / 1.2: SYNTHESISE one engine ORM texture from split R / M / AO maps ─────────────────
 	//
@@ -821,9 +830,9 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 			}
 			continue;
 		}
-		const FDecodedTexture* Roughness = DecodeTexture(Material.RoughnessTextureId);
-		const FDecodedTexture* Metallic  = DecodeTexture(Material.MetallicTextureId);
-		const FDecodedTexture* Occlusion = DecodeTexture(Material.AmbientOcclusionTextureId);
+		const FDecodedTexture* Roughness = FindDecoded(Material.RoughnessTextureId);
+		const FDecodedTexture* Metallic  = FindDecoded(Material.MetallicTextureId);
+		const FDecodedTexture* Occlusion = FindDecoded(Material.AmbientOcclusionTextureId);
 		if (Roughness == nullptr && Metallic == nullptr && Occlusion == nullptr)
 		{
 			continue; // nothing decodable: the scalar path is the honest answer
@@ -1043,28 +1052,26 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		Slots.reserve(SubMeshes.size());
 		for (const MahoProjectImportGlb::FGlbSubMesh& Sub : SubMeshes)
 		{
-			// A single-slot mesh keeps its ORIGINAL debug name, so the one-material case is unchanged
-			// (same pool entry, same trace label); a split mesh gets a per-slot name so a frame
-			// inspector can tell the painted shell from the chrome trim.
-			const std::string DebugName = bMultiSlot
-				? (Mesh.MeshId + "#slot" + std::to_string(Sub.MaterialSlotIndex))
-				: Mesh.MeshId;
-			// The ONE decision this whole file exists to make: cook a cluster DAG or register the whole
-			// mesh. Both doors upload the same GPU mesh; only the expensive serial cook differs.
-			const std::uint32_t MeshId = Services.Kit->UploadStaticMesh(Sub.Geometry, DebugName);
-			if (MeshId == Maho::KInvalidMeshId)
+			const std::uint32_t TriangleCount = static_cast<std::uint32_t>(Sub.Geometry.Indices.size() / 3u);
+			Triangles += TriangleCount;
+			std::uint32_t MeshId = Maho::KInvalidMeshId;
+			if (!Config.bSimulationOnly)
 			{
-				continue;
+				const std::string DebugName = bMultiSlot
+					? (Mesh.MeshId + "#slot" + std::to_string(Sub.MaterialSlotIndex))
+					: Mesh.MeshId;
+				MeshId = Services.Kit->UploadStaticMesh(Sub.Geometry, DebugName);
+				if (MeshId == Maho::KInvalidMeshId)
+				{
+					ReportIssue(EProjectAssetReferenceType::Mesh, EProjectImportStageType::Upload,
+						EProjectImportValidationType::CorruptFile, true, Mesh.MeshId, Mesh.MeshId,
+						Mesh.GlbPath, 0, "failed to upload mesh slot '" + DebugName + "'");
+					return false;
+				}
+				OwnedMeshIds.push_back(MeshId);
+				SubMeshTriangles.emplace(MeshId, TriangleCount);
 			}
-			// The import OWNS this pool slot: `IRenderService::DestroyMeshGeometry` is the geometry pool's
-			// only release path, and nothing else in the engine knows this id, so `ReleaseWorld` hands it
-			// back from this list (a failed import must not leave a byte of VRAM behind).
-			OwnedMeshIds.push_back(MeshId);
-			Triangles += static_cast<std::uint64_t>(Sub.Geometry.Indices.size() / 3u);
-			// Remembered per GPU mesh so the spawner's cluster estimate is measured, not guessed.
-			SubMeshTriangles.emplace(MeshId,
-				static_cast<std::uint32_t>(Sub.Geometry.Indices.size() / 3u));
-			Slots.push_back(Maho::FProjectMeshSlot{ Sub.MaterialSlotIndex, MeshId });
+			Slots.push_back(FProjectMeshSlot{ Sub.MaterialSlotIndex, MeshId, TriangleCount });
 		}
 		if (Slots.empty())
 		{
@@ -1087,10 +1094,20 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 		Stats.SubMeshCount += static_cast<std::uint32_t>(Slots.size());
 		// The primary entry keeps the historical map usable: `MeshIds[glb]` is the mesh the file's
 		// FIRST slot uploads, exactly the single mesh the merged loader used to produce for slot 0.
-		MeshIds.emplace(Mesh.MeshId, Slots.front().MeshId);
+		if (!Config.bSimulationOnly)
+		{
+			MeshIds.emplace(Mesh.MeshId, Slots.front().MeshId);
+		}
 		MeshSlots.emplace(Mesh.MeshId, std::move(Slots));
 	}
-	Stats.MeshAssetCount = static_cast<std::uint32_t>(MeshIds.size());
+	Stats.MeshAssetCount = static_cast<std::uint32_t>(MeshSlots.size());
+	if (Config.bSimulationOnly)
+	{
+		Checks.push_back(FProjectCheck{ FailedMeshes == 0, "CPU geometry decoded ("
+			+ std::to_string(Stats.MeshAssetCount) + " meshes, " + std::to_string(Stats.SubMeshCount)
+			+ " slots, " + std::to_string(Triangles) + " triangles, no upload)" });
+		return FailedMeshes == 0u;
+	}
 	Checks.push_back(Maho::FProjectCheck{ Stats.MeshAssetCount > 0,
 		"glb meshes parsed + uploaded (" + std::to_string(Stats.MeshAssetCount) + " files -> "
 			+ std::to_string(Stats.SubMeshCount) + " slot meshes, "
@@ -1770,8 +1787,9 @@ bool FProjectImporterModule::SpawnInstances()
 	//
 	// @return How many ECS entities this ONE instance produced (`0` = filtered out or unresolvable), which
 	//         is what the skeletal log line counts against the manifest's own array length.
-	const auto SpawnOneInstance = [&](const Maho::FProjectInstanceDesc& Instance) -> std::uint32_t
+	const auto SpawnOneInstance = [&](std::size_t Index) -> std::uint32_t
 	{
+		const FProjectInstanceDesc& Instance = Manifest.Instances[Index];
 		std::uint32_t SpawnedHere = 0;
 		// A sky dome / cloud shell is DELIBERATELY not spawned: the 3A pipeline draws a PHYSICAL sky
 		// from the environment (sun angle + Rayleigh-ish gradient + haze), and a converted backdrop
@@ -1840,6 +1858,14 @@ bool FProjectImporterModule::SpawnInstances()
 		// filtered out (a full white-box object, a budget cut) still publishes its identity: the OBJECT
 		// exists in the project, only its runtime parts are absent.
 		Maho::FProjectInstanceIdentity* const Receipt = ReserveIdentity(Instance, Slots);
+		FProjectLogicalInstance Logical;
+		Logical.ManifestIndex = Index;
+		Logical.InitialTransform = Transform;
+		if (Receipt != nullptr)
+		{
+			Logical.MasterGuid = Receipt->MasterGuid;
+		}
+		Logical.Parts.reserve(Slots.size());
 		for (std::uint32_t SlotOrdinal = 0; SlotOrdinal < SlotsPerInstance; ++SlotOrdinal)
 		{
 			const Maho::FProjectMeshSlot& SlotForFilter = Slots[SlotOrdinal];
@@ -1950,7 +1976,8 @@ bool FProjectImporterModule::SpawnInstances()
 					Transform, Mesh);
 			if (!Entity.IsValid())
 			{
-				continue;
+				IdentityFailure = "world refused an entity for instance " + std::to_string(Index);
+				return SpawnedHere;
 			}
 			OwnedEntities.push_back(Entity);
 			++Spawned;
@@ -1959,9 +1986,10 @@ bool FProjectImporterModule::SpawnInstances()
 			// ── T08: bind this runtime part's PERSISTENT identity ─────────────────────────────────
 			//
 			// Register the persistent cross-partition GUID <-> FEntity binding.
-			if (Receipt != nullptr && SlotOrdinal < Receipt->SlotGuids.size())
+			FEntityGuid PartGuid{};
+			if (Receipt != nullptr)
 			{
-				const Maho::FEntityGuid PartGuid = Receipt->SlotGuids[SlotOrdinal];
+				PartGuid = Receipt->SlotGuids[SlotOrdinal];
 				if (!Services.World->RegisterEntityGuid(Entity, PartGuid))
 				{
 					if (IdentityFailure.empty())
@@ -1978,16 +2006,22 @@ bool FProjectImporterModule::SpawnInstances()
 			// is the honest lower bound on the clusters this entity cooks. The instance and cluster arenas
 			// are both `1 << 18`; printing the real numbers is what turns "the far end of the level is
 			// missing" into a visible budget statement.
-			ClusterEstimate += static_cast<std::uint64_t>(
-				(SubMeshTriangleCount(Slot.MeshId) + KClusterTrianglesEstimate - 1u) / KClusterTrianglesEstimate);
+			Logical.Parts.push_back(FProjectInstancePart{ Slot.MaterialSlotIndex, Entity, PartGuid });
+			ClusterEstimate += (static_cast<std::uint64_t>(Slot.TriangleCount)
+				+ KClusterTrianglesEstimate - 1u) / KClusterTrianglesEstimate;
+		}
+		if (!Logical.Parts.empty())
+		{
+			Result.LogicalInstances.push_back(std::move(Logical));
 		}
 		return SpawnedHere;
 	};
 
 	// The STATIC half first: it owns the bench-ordered instance list the frame has always drawn.
-	for (const Maho::FProjectInstanceDesc& Instance : Manifest.Instances)
+	Result.LogicalInstances.reserve(Manifest.Instances.size());
+	for (std::size_t Index = 0; Index < Manifest.Instances.size(); ++Index)
 	{
-		(void)SpawnOneInstance(Instance);
+		(void)SpawnOneInstance(Index);
 		if (!IdentityFailure.empty())
 		{
 			break; // the import is going to be refused: do not spend more work on it
@@ -2133,20 +2167,6 @@ bool FProjectImporterModule::SpawnInstances()
 			+ std::to_string(TotalInstanceEntries - EntriesWithIdentity)
 			+ " legacy entr(y/ies) carry no identity)" });
 	return true;
-}
-
-/// @brief The triangles the GPU mesh `MeshId` really draws (`0` when the id is unknown).
-///
-/// The loader keeps the triangles per slot as it uploads, so the cluster estimate is measured from the
-/// geometry that will actually be cooked rather than guessed from a manifest bounding box.
-[[nodiscard]] std::uint32_t FProjectImporterModule::SubMeshTriangleCount(std::uint32_t MeshId) const noexcept
-{
-	if (const auto It = ActiveResult->SubMeshTriangles.find(MeshId);
-		It != ActiveResult->SubMeshTriangles.end())
-	{
-		return It->second;
-	}
-	return 0u;
 }
 
 /// @brief `true` when material slot `SlotIndex` of `Instance` is a leftover EDITOR white-box surface.
