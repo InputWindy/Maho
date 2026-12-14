@@ -71,6 +71,10 @@ void CheckSimulationTrace(::Maho::Test::FCaseContext& Context)
 	Trace.RecordSubmit(Slow, 3, "child", &Root, 1);
 	Trace.RecordExecution(Slow, "child", 1, 302, 0);
 	CheckMissingPath("missingEndpoint");
+	const auto Partial = BuildTraceJson();
+	MAHO_TEST_CHECK(Context, Partial.find("\"externalPredecessorEdges\":1,") != std::string::npos);
+	MAHO_TEST_CHECK(Context, Partial.find("\"withinWindowPathUs\":0,") != std::string::npos);
+	MAHO_TEST_CHECK(Context, Partial.find("\"pathTaskIds\":[],\"withinWindowTaskIds\":[4294967297]") != std::string::npos);
 
 	Begin();
 	Trace.RecordSubmit(Root, 3, "a", &Slow, 1);

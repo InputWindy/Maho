@@ -33,6 +33,7 @@ struct FPath
 	const char*                Status = "complete";
 	std::uint64_t              DurationUs = 0;
 	std::vector<std::uint64_t> Ids;
+	std::size_t                ExternalPredecessorEdges = 0;
 };
 
 /// Kahn's topological traversal with maximum predecessor weight. Across the captured window this
@@ -101,13 +102,22 @@ struct FPath
 		}
 		Vertex.Duration = Span.DurationUs;
 	}
+	FPath Path;
 	for (const auto& Edge : Edges)
 	{
 		const auto From = Index.find(Edge.FromId);
 		const auto To = Index.find(Edge.ToId);
-		if (From == Index.end() || To == Index.end())
+		if (To == Index.end())
 		{
 			return { "missingEndpoint", 0, {} };
+		}
+		if (From == Index.end())
+		{
+			// The predecessor can predate the warmup boundary. Preserve the measured
+			// subgraph separately and explicitly withhold the full dependency path.
+			++Path.ExternalPredecessorEdges;
+			Path.Status = "missingEndpoint";
+			continue;
 		}
 		auto& Head = Vertices[From->second].FirstEdge;
 		Arcs.push_back({ Head, To->second });
@@ -160,7 +170,6 @@ struct FPath
 	{
 		return { "empty", 0, {} };
 	}
-	FPath Path;
 	Path.DurationUs = Vertices[End].Cost;
 	for (auto I = End; I != KNoIndex; I = Vertices[I].Parent)
 	{
@@ -250,8 +259,14 @@ inline void AppendName(std::string& Out, std::string_view Name)
 	Json += "],\"pathStatus\":\"";
 	Json += Path.Status;
 	Json += "\",\"longestDependencyPathUs\":";
-	Json += Path.Ids.empty() ? "null" : std::to_string(Path.DurationUs);
-	Json += ",\"pathTaskIds\":[";
+	const auto Weight = Path.Ids.empty() ? std::string("null") : std::to_string(Path.DurationUs);
+	Json += Path.ExternalPredecessorEdges == 0 ? Weight : "null";
+	Json += ",\"externalPredecessorEdges\":" + std::to_string(Path.ExternalPredecessorEdges);
+	Json += ",\"withinWindowPathUs\":";
+	Json += Path.ExternalPredecessorEdges == 0 ? "null" : Weight;
+	Json += Path.ExternalPredecessorEdges == 0
+		? ",\"withinWindowTaskIds\":[],\"pathTaskIds\":["
+		: ",\"pathTaskIds\":[],\"withinWindowTaskIds\":[";
 	for (std::size_t I = 0; I < Path.Ids.size(); ++I)
 	{
 		if (I != 0)
