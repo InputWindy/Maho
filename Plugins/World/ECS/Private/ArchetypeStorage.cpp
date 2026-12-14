@@ -3,13 +3,14 @@
 ///        migration, cached archetype transition edges and cached query matching.
 ///
 /// Every byte offset is validated against `KChunkBytes` by `ComputeLayout`, and the capacity is found
-/// by shrinking from an analytic upper bound until the EXACT layout fits, so a chunk can never
+/// by shrinking a conservative row budget until the exact layout fits, so a chunk can never
 /// overrun its 16 KB block (no `memcpy` in this file writes past `Storage + KChunkBytes`).
 
 #include "ArchetypeStorage.h"
 #include "EntityGeneration.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <utility>
@@ -47,7 +48,7 @@ constinit FEntityGenerationSource EntityGenerations;
 	return (Alignment <= 1u) ? Value : ((Value + Alignment - 1u) / Alignment) * Alignment;
 }
 
-/// @brief Column start granularity: at least 16 B, so consecutive columns never share a cache line.
+/// @brief Column starts are at least 16 B aligned. Adjacent columns can share a cache line.
 constexpr std::size_t KColumnGranularity = 16;
 
 } // namespace
@@ -271,7 +272,8 @@ bool FArchetypeStorage::ComputeLayout(std::uint32_t Capacity, const std::vector<
 std::uint32_t FArchetypeStorage::ComputeCapacity(const std::vector<std::uint32_t>& Sizes,
 	const std::vector<std::uint32_t>& Alignments)
 {
-	// Analytic upper bound: one entity handle plus each column rounded up to the 16 B granularity.
+	// Preserve the established chunk boundaries. Charging alignment per row is
+	// conservative for narrow columns, which only need padding at each column start.
 	std::size_t PerRow = sizeof(FEntity);
 	for (const std::uint32_t Size : Sizes)
 	{
@@ -292,7 +294,7 @@ std::uint32_t FArchetypeStorage::ComputeCapacity(const std::vector<std::uint32_t
 		Capacity = 1;
 	}
 
-	// The bound ignores per-column alignment padding, so shrink until the EXACT layout fits.
+	// Check the actual column offsets, including alignments larger than the granularity.
 	std::vector<std::uint32_t> Offsets;
 	std::uint32_t EntitiesOffset = 0;
 	std::size_t   TotalBytes     = 0;
@@ -371,6 +373,12 @@ std::uint32_t FArchetypeStorage::FindOrAllocateChunk(FArchetype& Archetype)
 	Header.Capacity = Archetype.Capacity;
 	Header.Owner    = &Archetype;
 
+	// Reserve the bit before publishing the chunk. A failed push leaves at most
+	// one trailing zero word that can be reused when allocation is retried.
+	if (Index / 64 > Archetype.MoreOccupied.size())
+	{
+		Archetype.MoreOccupied.push_back(0);
+	}
 	Archetype.Chunks.push_back(std::move(Chunk));
 	Available.push_back(Index); // Sole member, already a heap.
 	return Index;
@@ -379,6 +387,12 @@ std::uint32_t FArchetypeStorage::FindOrAllocateChunk(FArchetype& Archetype)
 void FArchetypeStorage::CommitRow(FArchetype& Archetype, FChunkHeader& Header) noexcept
 {
 	// Both creation and migration append to the minimum available chunk.
+	if (Header.Count == 0)
+	{
+		const auto Index = Archetype.NonFullChunks.front();
+		Archetype.OccupiedWord(Index) |= std::uint64_t{ 1 } << (Index % 64);
+		++Archetype.OccupiedCount;
+	}
 	if (++Header.Count == Header.Capacity)
 	{
 		auto& Available = Archetype.NonFullChunks;
@@ -477,6 +491,11 @@ void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkInde
 		std::push_heap(Available.begin(), Available.end(), std::greater<>{});
 	}
 	Header.Count = Last;
+	if (Last == 0)
+	{
+		Archetype.OccupiedWord(ChunkIndex) &= ~(std::uint64_t{ 1 } << (ChunkIndex % 64));
+		--Archetype.OccupiedCount;
+	}
 }
 
 // ── Creation / destruction ──────────────────────────────────────────────────────────────────
@@ -648,6 +667,9 @@ void FArchetypeStorage::Clear()
 	{
 		Archetype->Chunks.clear();
 		Archetype->NonFullChunks.clear();
+		Archetype->OccupiedCount = 0;
+		Archetype->FirstOccupied = 0;
+		Archetype->MoreOccupied.clear();
 	}
 
 	for (FEntityLocation& Location : Locations)
@@ -1025,13 +1047,87 @@ void FArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc,
 	for (const std::uint32_t ArchetypeId : GetCachedMatches(Desc))
 	{
 		FArchetype& Archetype = *Archetypes[ArchetypeId];
-		for (std::uint32_t ChunkIndex = 0; ChunkIndex < Archetype.Chunks.size(); ++ChunkIndex)
+		if (Archetype.OccupiedCount == 0)
+		{
+			continue;
+		}
+		if (Archetype.Chunks.size() == 1)
 		{
 			FEntityChunkView View{};
-			if (CollectChunk(Desc, Archetype, ArchetypeId, ChunkIndex, {}, View))
+			if (CollectChunk<false>(Desc, Archetype, ArchetypeId, 0, {}, View, nullptr))
 			{
 				OutChunks.push_back(View);
 			}
+			continue;
+		}
+
+		// The structural cache is shared by queries with different stamps and
+		// write sets. Bind in caller order for this archetype and this call only.
+		// Both lists can repeat types, even beyond the unique component bound.
+		static_assert(KMaxArchetypeComponents <= UINT8_MAX);
+		std::array<std::uint8_t, 2 * KMaxArchetypeComponents> LocalColumns;
+		auto* Columns = LocalColumns.data();
+		const auto Count = Desc.ChangedFilters.size() + Desc.WriteTypes.size();
+		if (Count > LocalColumns.size())
+		{
+			if (OverflowColumns.size() < Count)
+			{
+				OverflowColumns.resize(Count);
+			}
+			Columns = OverflowColumns.data();
+		}
+		std::size_t Next = 0;
+		for (const auto& Filter : Desc.ChangedFilters)
+		{
+			const auto Column = FindTypeIndex(Archetype, Filter.TypeId);
+			if (Column == Archetype.Types.size())
+			{
+				break;
+			}
+			Columns[Next++] = static_cast<std::uint8_t>(Column);
+		}
+		if (Next != Desc.ChangedFilters.size())
+		{
+			continue;
+		}
+		for (const void* Type : Desc.WriteTypes)
+		{
+			// The type count serves as the sentinel for an absent write.
+			Columns[Next++] = static_cast<std::uint8_t>(FindTypeIndex(Archetype, Type));
+		}
+
+		const auto Visit = [&](std::uint32_t ChunkIndex)
+		{
+			FEntityChunkView View{};
+			if (CollectChunk<true>(Desc, Archetype, ArchetypeId, ChunkIndex, {}, View, Columns))
+			{
+				OutChunks.push_back(View);
+			}
+		};
+		if (Archetype.OccupiedCount == Archetype.Chunks.size())
+		{
+			for (std::uint32_t I = 0; I < Archetype.OccupiedCount; ++I)
+			{
+				Visit(I);
+			}
+			continue;
+		}
+
+		// Enumerate set bits in ascending index order as in EntityGrouping.h.
+		std::uint32_t Base = 0;
+		const auto VisitWord = [&](std::uint64_t Word)
+		{
+			while (Word)
+			{
+				Visit(Base + static_cast<std::uint32_t>(std::countr_zero(Word)));
+				Word &= Word - 1;
+			}
+			Base += 64;
+		};
+		VisitWord(Archetype.FirstOccupied);
+		for (const auto Word : Archetype.MoreOccupied)
+		{
+			VisitWord(Word);
 		}
 	}
 }
@@ -1046,12 +1142,13 @@ bool FArchetypeStorage::QuerySelectedChunk(const FEntityQueryDesc& Desc,
 	const auto First = Rows.front();
 	FArchetype& Archetype = *Archetypes[First.ArchetypeId];
 	return ArchetypeMatches(Archetype, Desc.WithAll, Desc.WithNone, Desc.WithAny)
-		&& CollectChunk(Desc, Archetype, First.ArchetypeId, First.ChunkIndex, Rows, OutChunk);
+		&& CollectChunk<false>(Desc, Archetype, First.ArchetypeId, First.ChunkIndex, Rows, OutChunk, nullptr);
 }
 
+template <bool bBound>
 bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
 	std::uint32_t ArchetypeId, std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
-	FEntityChunkView& OutChunk) noexcept
+	FEntityChunkView& OutChunk, const std::uint8_t* Columns) noexcept
 {
 	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
 	FChunkHeader& Header = *Chunk.Header();
@@ -1062,7 +1159,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 
 	for (const FChangeFilterDesc& Filter : Desc.ChangedFilters)
 	{
-		const std::size_t Column = FindTypeIndex(Archetype, Filter.TypeId);
+		const std::size_t Column = bBound ? *Columns++ : FindTypeIndex(Archetype, Filter.TypeId);
 		if (Column >= Archetype.Types.size() || Header.LastWriteFrames[Column] <= Filter.SinceFrame)
 		{
 			return false;
@@ -1080,7 +1177,7 @@ bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& A
 	const bool bFull = Rows.empty() || Rows.size() == Header.Count;
 	for (const void* WriteType : Desc.WriteTypes)
 	{
-		const std::size_t Column = FindTypeIndex(Archetype, WriteType);
+		const std::size_t Column = bBound ? *Columns++ : FindTypeIndex(Archetype, WriteType);
 		if (Column >= Archetype.Types.size())
 		{
 			continue;
