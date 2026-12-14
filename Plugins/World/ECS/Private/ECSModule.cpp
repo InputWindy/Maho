@@ -181,6 +181,12 @@ public:
 		return Storage.LocateEntity(Entity, OutLocation);
 	}
 
+	bool QuerySelectedChunkRaw(const Maho::FEntityQueryDesc& Desc, std::span<const Maho::FChangeLocation> Rows,
+		Maho::FEntityChunkView& OutChunk) noexcept override
+	{
+		return Storage.QuerySelectedChunk(Desc, Rows, OutChunk);
+	}
+
 	// ── Entity command buffer playback ────────────────────────────────────────────────────
 
 	void Playback(Maho::FEntityCommandBuffer& Buffer) override

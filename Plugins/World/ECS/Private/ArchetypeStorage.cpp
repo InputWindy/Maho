@@ -949,17 +949,11 @@ const void* FArchetypeStorage::GetComponentConst(FEntity Entity, const void* Typ
 
 // ── Queries ─────────────────────────────────────────────────────────────────────────────────
 
-std::vector<const void*> FArchetypeStorage::Canonicalize(std::span<const void* const> Types)
+void FArchetypeStorage::Canonicalize(std::span<const void* const> Types, std::vector<const void*>& Result)
 {
-	std::vector<const void*> Result;
-	Result.reserve(Types.size());
-	for (const void* TypeId : Types)
-	{
-		Result.push_back(TypeId);
-	}
+	Result.assign(Types.begin(), Types.end());
 	std::sort(Result.begin(), Result.end());
 	Result.erase(std::unique(Result.begin(), Result.end()), Result.end());
-	return Result;
 }
 
 bool FArchetypeStorage::ArchetypeMatches(const FArchetype& Archetype,
@@ -1004,10 +998,12 @@ bool FArchetypeStorage::ArchetypeMatches(const FArchetype& Archetype,
 
 const std::vector<std::uint32_t>& FArchetypeStorage::GetCachedMatches(const FEntityQueryDesc& Desc)
 {
-	FQueryKey Key{ Canonicalize(Desc.WithAll), Canonicalize(Desc.WithNone),
-		Canonicalize(Desc.WithAny) };
-
-	auto Inserted = QueryCache.try_emplace(std::move(Key));
+	// Reuse key storage on hits. Only the immutable structural filters belong in
+	// this cache. Changed thresholds are always tested against live chunks.
+	Canonicalize(Desc.WithAll, LookupKey.WithAll);
+	Canonicalize(Desc.WithNone, LookupKey.WithNone);
+	Canonicalize(Desc.WithAny, LookupKey.WithAny);
+	auto Inserted = QueryCache.try_emplace(LookupKey);
 	FQueryCacheEntry& Entry = Inserted.first->second;
 
 	// Incremental: only archetypes created since the last lookup can be new matches.
@@ -1022,90 +1018,91 @@ const std::vector<std::uint32_t>& FArchetypeStorage::GetCachedMatches(const FEnt
 	return Entry.ArchetypeIds;
 }
 
-void FArchetypeStorage::BuildMatches(const FEntityQueryDesc& Desc,
-	std::vector<std::uint32_t>& OutMatches) const
-{
-	OutMatches.clear();
-	for (std::size_t Index = 0; Index < Archetypes.size(); ++Index)
-	{
-		if (ArchetypeMatches(*Archetypes[Index], Desc.WithAll, Desc.WithNone, Desc.WithAny))
-		{
-			OutMatches.push_back(static_cast<std::uint32_t>(Index));
-		}
-	}
-}
-
 void FArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc,
 	std::vector<FEntityChunkView>& OutChunks)
 {
 	OutChunks.clear();
-
-	std::vector<std::uint32_t>      FilteredMatches;
-	const std::vector<std::uint32_t>* Matches = nullptr;
-	if (Desc.ChangedFilters.empty())
-	{
-		Matches = &GetCachedMatches(Desc); // steady state: O(archetypes) once, then O(1) per query
-	}
-	else
-	{
-		BuildMatches(Desc, FilteredMatches);
-		Matches = &FilteredMatches;
-	}
-
-	for (const std::uint32_t ArchetypeId : *Matches)
+	for (const std::uint32_t ArchetypeId : GetCachedMatches(Desc))
 	{
 		FArchetype& Archetype = *Archetypes[ArchetypeId];
-
 		for (std::uint32_t ChunkIndex = 0; ChunkIndex < Archetype.Chunks.size(); ++ChunkIndex)
 		{
-			FChunk&       Chunk  = *Archetype.Chunks[ChunkIndex];
-			FChunkHeader& Header = *Chunk.Header();
-			if (Header.Count == 0)
-			{
-				continue;
-			}
-
-			// `WithChanged<T>`: skip the WHOLE chunk when no filtered column changed since `SinceFrame`.
-			bool bChanged = true;
-			for (const FChangeFilterDesc& Filter : Desc.ChangedFilters)
-			{
-				const std::size_t Column = FindTypeIndex(Archetype, Filter.TypeId);
-				if (Column >= Archetype.Types.size()
-					|| Header.LastWriteFrames[Column] <= Filter.SinceFrame)
-				{
-					bChanged = false;
-					break;
-				}
-			}
-			if (!bChanged)
-			{
-				continue;
-			}
-
 			FEntityChunkView View{};
-			View.ChunkHandle     = &Chunk;
-			View.Entities        = ChunkEntities(Archetype, Chunk);
-			View.EntityCount     = Header.Count;
-			View.ArchetypeId     = ArchetypeId;
-			View.GetColumnDataFn = &FArchetypeStorage::ResolveColumn;
-			OutChunks.push_back(View);
-
-			// A matched WRITE query stamps the column, so `.WithChanged<T>` filters it out next frame.
-			for (const void* WriteType : Desc.WriteTypes)
+			if (CollectChunk(Desc, Archetype, ArchetypeId, ChunkIndex, {}, View))
 			{
-				const std::size_t Column = FindTypeIndex(Archetype, WriteType);
-				if (Column < Archetype.Types.size())
-				{
-					Header.LastWriteFrames[Column] = WriteVersion;
-					if (Journal)
-					{
-						Journal->Append(EEntityChangeType::ColumnIntent, {}, WriteType, {},
-							{ ArchetypeId, ChunkIndex, 0 });
-					}
-				}
+				OutChunks.push_back(View);
 			}
 		}
 	}
+}
+
+bool FArchetypeStorage::QuerySelectedChunk(const FEntityQueryDesc& Desc,
+	std::span<const FChangeLocation> Rows, FEntityChunkView& OutChunk) noexcept
+{
+	if (Rows.empty())
+	{
+		return false;
+	}
+	const auto First = Rows.front();
+	FArchetype& Archetype = *Archetypes[First.ArchetypeId];
+	return ArchetypeMatches(Archetype, Desc.WithAll, Desc.WithNone, Desc.WithAny)
+		&& CollectChunk(Desc, Archetype, First.ArchetypeId, First.ChunkIndex, Rows, OutChunk);
+}
+
+bool FArchetypeStorage::CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
+	std::uint32_t ArchetypeId, std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
+	FEntityChunkView& OutChunk) noexcept
+{
+	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
+	FChunkHeader& Header = *Chunk.Header();
+	if (Header.Count == 0)
+	{
+		return false;
+	}
+
+	for (const FChangeFilterDesc& Filter : Desc.ChangedFilters)
+	{
+		const std::size_t Column = FindTypeIndex(Archetype, Filter.TypeId);
+		if (Column >= Archetype.Types.size() || Header.LastWriteFrames[Column] <= Filter.SinceFrame)
+		{
+			return false;
+		}
+	}
+
+	OutChunk.ChunkHandle     = &Chunk;
+	OutChunk.Entities        = ChunkEntities(Archetype, Chunk);
+	OutChunk.EntityCount     = Header.Count;
+	OutChunk.ArchetypeId     = ArchetypeId;
+	OutChunk.GetColumnDataFn = &FArchetypeStorage::ResolveColumn;
+
+	// Empty here denotes a full query. Selected queries always supply at
+	// least one row, sorted and unique, so equality proves full coverage.
+	const bool bFull = Rows.empty() || Rows.size() == Header.Count;
+	for (const void* WriteType : Desc.WriteTypes)
+	{
+		const std::size_t Column = FindTypeIndex(Archetype, WriteType);
+		if (Column >= Archetype.Types.size())
+		{
+			continue;
+		}
+		Header.LastWriteFrames[Column] = WriteVersion;
+		if (!Journal)
+		{
+			continue;
+		}
+		if (bFull)
+		{
+			Journal->Append(EEntityChangeType::ColumnIntent, {}, WriteType, {}, { ArchetypeId, ChunkIndex, 0 });
+		}
+		else
+		{
+			for (const auto Row : Rows)
+			{
+				Journal->Append(EEntityChangeType::WriteIntent, OutChunk.Entities[Row.RowIndex], WriteType, {}, Row);
+			}
+		}
+	}
+	return true;
 }
 
 void* FArchetypeStorage::ResolveColumn(const void* ChunkHandle, const void* TypeId) noexcept

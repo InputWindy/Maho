@@ -172,6 +172,8 @@ public:
 	// ── Queries ───────────────────────────────────────────────────────────────────────────────
 
 	void QueryChunks(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks);
+	[[nodiscard]] bool QuerySelectedChunk(const FEntityQueryDesc& Desc,
+		std::span<const FChangeLocation> Rows, FEntityChunkView& OutChunk) noexcept;
 
 	// ── Write version (the `WithChanged<T>` clock) ────────────────────────────────────────────
 
@@ -182,7 +184,7 @@ public:
 	[[nodiscard]] static void* ResolveColumn(const void* ChunkHandle, const void* TypeId) noexcept;
 
 private:
-	/// @brief Cache key of a `WithChanged`-free query (canonical: sorted, de-duplicated).
+	/// @brief Cache key of the structural filters (canonical: sorted, de-duplicated).
 	struct FQueryKey
 	{
 		std::vector<const void*> WithAll;
@@ -254,11 +256,13 @@ private:
 	// ── Query helpers ───────────────────────────────────────────────────────────────────────
 
 	[[nodiscard]] const std::vector<std::uint32_t>& GetCachedMatches(const FEntityQueryDesc& Desc);
-	void BuildMatches(const FEntityQueryDesc& Desc, std::vector<std::uint32_t>& OutMatches) const;
+	[[nodiscard]] bool CollectChunk(const FEntityQueryDesc& Desc, FArchetype& Archetype,
+		std::uint32_t ArchetypeId, std::uint32_t ChunkIndex, std::span<const FChangeLocation> Rows,
+		FEntityChunkView& OutChunk) noexcept;
 	[[nodiscard]] static bool ArchetypeMatches(const FArchetype& Archetype,
 		std::span<const void* const> WithAll, std::span<const void* const> WithNone,
 		std::span<const void* const> WithAny) noexcept;
-	[[nodiscard]] static std::vector<const void*> Canonicalize(std::span<const void* const> Types);
+	static void Canonicalize(std::span<const void* const> Types, std::vector<const void*>& Result);
 
 	// ── State ───────────────────────────────────────────────────────────────────────────────
 
@@ -267,6 +271,7 @@ private:
 	// Destroyed before Archetypes. Clear() discards chunks but retains both signatures and index.
 	std::unordered_map<std::span<const void* const>, std::uint32_t, FSignatureHash, FSignatureEqual> ArchetypeIndex;
 	std::unordered_map<FQueryKey, FQueryCacheEntry, FQueryKeyHash>             QueryCache;
+	FQueryKey LookupKey; // scratch for the registry's single collection owner
 
 	std::unique_ptr<FChangeJournal> Journal;
 	std::vector<FEntityLocation> Locations;

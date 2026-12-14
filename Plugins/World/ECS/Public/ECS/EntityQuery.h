@@ -403,6 +403,15 @@ public:
 	}
 
 private:
+	template <typename... TAccesses> requires Detail::CChunkAccesses<TAccesses...>
+	friend class TEntityColumns;
+
+	[[nodiscard]] static bool QuerySelectedChunk(IECSRegistry& InRegistry, const FEntityQueryDesc& Desc,
+		std::span<const FChangeLocation> Rows, FEntityChunkView& OutChunk) noexcept
+	{
+		return InRegistry.QuerySelectedChunkRaw(Desc, Rows, OutChunk);
+	}
+
 	template <typename TAccess>
 	static void AppendChunkAccess(std::vector<const void*>& AllTypes, std::vector<const void*>& WrittenTypes)
 	{

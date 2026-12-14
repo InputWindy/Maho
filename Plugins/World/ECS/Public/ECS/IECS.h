@@ -372,6 +372,13 @@ public:
 	[[nodiscard]] FEntityQueryBuilder Query();
 
 private:
+	friend class FEntityQueryBuilder;
+
+	/// Sorted unique rows in one chunk, resolved by the plan during this stable phase.
+	/// Partial writes retain per-entity publication even though WithChanged uses a column stamp.
+	[[nodiscard]] virtual bool QuerySelectedChunkRaw(const FEntityQueryDesc& Desc,
+		std::span<const FChangeLocation> Rows, FEntityChunkView& OutChunk) noexcept = 0;
+
 	template <CComponent T>
 	[[nodiscard]] static const void* MakeInitialDataPointer(const T& Value) noexcept
 	{
