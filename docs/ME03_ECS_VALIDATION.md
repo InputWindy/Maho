@@ -33,7 +33,6 @@
 ```powershell
 $filter = '^(Simulation\.|World\.|Script\.|Importer\.SimulationOnly$)'
 ctest --preset runtime-release --no-tests=error --output-on-failure -R $filter
-ctest --preset editor-release --no-tests=error --output-on-failure -R $filter
 ctest --preset runtime-release -V -R '^World\.(ChunkReuse|IdentityAccess|ECSPublication|CommandOrder|HierarchyCommit)$'
 ```
 

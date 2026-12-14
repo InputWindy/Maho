@@ -19,23 +19,23 @@ All built-in runtime shaders are precompiled offline into `ShaderLibrary.bin` (`
 
 ## Build & Verify
 
+The engine builds a single Runtime target. MahoStudio handles authoring in a separate repository. Use Debug for debugging, Release for profiling and test runs, and Shipping for distribution. The [simulation guide](docs/ME02_RUNTIME_GUIDE.md) gives the CPU-only test filter.
+
+When upgrading, reconfigure with `cmake --preset runtime`. Drop the old target selector from local scripts and use the Runtime build directory. Historical benchmark reports describe the configurations available at the recorded revision.
+
 Requirements: Windows x64, Visual Studio 2022 (MSVC 14.40+), CMake 3.25+, Python 3, Vulkan SDK (with `glslangValidator`).
 
 ```powershell
-# Configure both target types
+# Configure the runtime
 cmake --preset runtime
-cmake --preset editor
 
-# Build all 5 presets (MSVC /W4 0 errors / 0 warnings)
+# Build all three configurations (MSVC /W4 0 errors / 0 warnings)
 cmake --build --preset runtime-debug
 cmake --build --preset runtime-release
 cmake --build --preset runtime-shipping
-cmake --build --preset editor-debug
-cmake --build --preset editor-release
 
 # Run full CTest contract & acceptance suite (0 failures, 0 skipped)
 ctest --preset runtime-release --output-on-failure --no-tests=error
-ctest --preset editor-release --output-on-failure --no-tests=error
 ```
 
 ## Minimal Player Commands

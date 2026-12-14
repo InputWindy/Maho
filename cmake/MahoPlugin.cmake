@@ -8,7 +8,7 @@
 # Usage (dynamic plugin):
 #   maho_add_plugin(
 #       NAME    MyPlugin
-#       TYPE    Runtime|Editor|Compiler   # optional, default Runtime
+#       TYPE    Runtime|Compiler   # optional, default Runtime
 #       SOURCES Private/Foo.cpp ...
 #       HEADERS Public/MyPlugin/IMyPlugin.h ...   # optional, for IDE organization
 #       DEPS    <targets>            # optional legacy PUBLIC links (MahoCore is automatic unless NO_CORE)
@@ -29,7 +29,7 @@
 #   )
 #
 # Automatically, for maho_add_plugin:
-#   - skips Editor-only plugins when MAHO_TARGET_TYPE == Runtime
+#   - skips Compiler plugins when MAHO_BUILD_COMPILER is OFF
 #   - creates a SHARED library target
 #   - generates <GeneratedDir>/<Name>Api.h with MAHO_<UPPER>_API
 #   - exposes Public/ + <GeneratedDir> as PUBLIC include dirs and Private/ as PRIVATE
@@ -44,22 +44,10 @@
 
 # ── `TYPE Compiler` and the build-time compiler switch ─────────────────────────────────────────
 #
-# A plugin is one of three types:
-#   Runtime  -- ships in the game process (`ShaderProgram`, `Render`, `Material`, ...);
-#   Editor   -- authoring only, never in a Runtime configure (`MahoMCP`, `AssimpImporter`, ...);
-#   Compiler -- a DEV/EDITOR build tool that produces cooked data (`ShaderProgramCompiler`,
-#               `MaterialCompiler`, `MahoShaderCook`). It owns the third-party compiler stack
-#               (`shaderc`) and may depend on Runtime modules, NEVER the other way round.
-#
-# `MAHO_BUILD_COMPILER` is the transition switch of the F3-F7 split:
-#   - an `Editor` configure ALWAYS builds every `TYPE Compiler` plugin (they are the editor's tools);
-#   - Runtime hosts can compile GLSL in-process when this option is ON. Turning it OFF excludes
-#     compiler DLLs and shaderc from the Runtime build.
-#
-# The switch can never be used to smuggle a compiler into a Runtime module: `maho_finalize_module_manifest()`
-# (below, called once from the root `CMakeLists.txt`) refuses at CONFIGURE time any dependency edge from a
-# `TYPE Runtime` target to a `TYPE Compiler` target or its `.Interfaces`.
-option(MAHO_BUILD_COMPILER "Build Compiler-type plugins (dev/editor tools that own the shader compiler)" ON)
+# Runtime modules ship with the game. Optional Compiler modules produce cooked data and may depend
+# on Runtime modules. maho_finalize_module_manifest() rejects the reverse dependency at configure time,
+# including links through header-only interface targets.
+option(MAHO_BUILD_COMPILER "Build optional Compiler plugins" ON)
 
 # Every `maho_add_plugin` call appends `"<Name>|<Type>"` here. It is the ONE registry the module
 # manifest and the dependency-inversion gate read, so neither can drift from what was really configured.
@@ -155,23 +143,19 @@ function(maho_add_plugin)
 		message(FATAL_ERROR "maho_add_plugin: NAME is required.")
 	endif()
 
-	if(NOT ARG_TYPE)
+	if("TYPE" IN_LIST ARG_KEYWORDS_MISSING_VALUES)
+		message(FATAL_ERROR "maho_add_plugin(${ARG_NAME}): TYPE requires Runtime or Compiler.")
+	endif()
+	if(NOT DEFINED ARG_TYPE)
 		set(ARG_TYPE "Runtime")
 	endif()
 
-	if(NOT ARG_TYPE STREQUAL "Runtime" AND NOT ARG_TYPE STREQUAL "Editor" AND NOT ARG_TYPE STREQUAL "Compiler")
+	if(NOT ARG_TYPE STREQUAL "Runtime" AND NOT ARG_TYPE STREQUAL "Compiler")
 		message(FATAL_ERROR
-			"maho_add_plugin(${ARG_NAME}): TYPE must be Runtime, Editor or Compiler, got '${ARG_TYPE}'.")
+			"maho_add_plugin(${ARG_NAME}): TYPE must be Runtime or Compiler, got '${ARG_TYPE}'.")
 	endif()
 
-	if(ARG_TYPE STREQUAL "Editor" AND MAHO_TARGET_TYPE STREQUAL "Runtime")
-		message(STATUS "[Maho] Skipping Editor-only plugin: ${ARG_NAME}")
-		return()
-	endif()
-
-	# A `TYPE Compiler` plugin is a dev/editor tool. `Editor` always builds it; `Runtime` builds it only
-	# while `MAHO_BUILD_COMPILER` is ON (M0..M4). See the option's comment at the top of this file.
-	if(ARG_TYPE STREQUAL "Compiler" AND MAHO_TARGET_TYPE STREQUAL "Runtime" AND NOT MAHO_BUILD_COMPILER)
+	if(ARG_TYPE STREQUAL "Compiler" AND NOT MAHO_BUILD_COMPILER)
 		message(STATUS "[Maho] Skipping Compiler-only plugin: ${ARG_NAME} (MAHO_BUILD_COMPILER=OFF)")
 		return()
 	endif()
@@ -282,9 +266,7 @@ function(maho_add_plugin)
 	# and the global-new override -- has been attached to the target.
 	maho_group_sources(${ARG_NAME})
 
-	# Recorded LAST, so the manifest and the dependency-inversion gate see exactly the plugins that were
-	# really configured (an Editor-only plugin skipped in a Runtime configure never appears, and neither
-	# does a Compiler plugin skipped by `MAHO_BUILD_COMPILER=OFF`).
+	# Record only configured modules, excluding any compiler plugins skipped above.
 	set_property(GLOBAL APPEND PROPERTY MAHO_PLUGIN_REGISTRY "${ARG_NAME}|${ARG_TYPE}")
 endfunction()
 
@@ -380,7 +362,7 @@ function(maho_finalize_module_manifest)
 
 	# ── 2) The manifest (written first, so a gate failure still leaves the evidence behind) ─────────
 	set(_maho_json "{\n")
-	string(APPEND _maho_json "  \"targetType\": \"${MAHO_TARGET_TYPE}\",\n")
+	string(APPEND _maho_json "  \"targetType\": \"Runtime\",\n")
 	if(MAHO_BUILD_COMPILER)
 		string(APPEND _maho_json "  \"buildCompiler\": true,\n")
 	else()
@@ -416,7 +398,7 @@ function(maho_finalize_module_manifest)
 	# module at all, so the manifest it writes contains only `Runtime` entries. Checking it here makes
 	# "`-DMAHO_BUILD_COMPILER=OFF` builds a tree with no compiler" a configure-time fact rather than an
 	# observation about whatever the registry happened to contain.
-	if(NOT MAHO_BUILD_COMPILER AND MAHO_TARGET_TYPE STREQUAL "Runtime" AND _maho_forbidden)
+	if(NOT MAHO_BUILD_COMPILER AND _maho_forbidden)
 		message(FATAL_ERROR
 			"[Maho] MAHO_BUILD_COMPILER=OFF, yet the plugin registry still contains TYPE Compiler "
 			"target(s): ${_maho_forbidden}.\n"
@@ -452,6 +434,6 @@ function(maho_finalize_module_manifest)
 
 	message(STATUS
 		"[Maho] ModuleManifest: ${CMAKE_BINARY_DIR}/ModuleManifest.json "
-		"(${_maho_plugin_count} plugins, targetType=${MAHO_TARGET_TYPE}, "
+		"(${_maho_plugin_count} plugins, targetType=Runtime, "
 		"buildCompiler=${MAHO_BUILD_COMPILER}; Runtime->Compiler edges: 0)")
 endfunction()
