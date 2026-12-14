@@ -1,7 +1,9 @@
 #include "SpatialHash.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <limits>
 
 namespace Maho::WorldPartitionDetail
 {
@@ -13,7 +15,7 @@ namespace
 ///       里的 `1e308` 不能引发未定义行为。
 constexpr double KMaxQuantizeExtent = 1.0e15;
 
-/// @brief 量化结果的绝对值上限：远小于 `int64` 上限，使 `int64` 减法（行数统计）不会溢出。
+/// @brief 量化结果的绝对值上限。
 constexpr double KMaxQuantizeIndex = 4.0e15;
 
 [[nodiscard]] std::int64_t QuantizeComponent(double Coordinate, double CellSize,
@@ -25,11 +27,37 @@ constexpr double KMaxQuantizeIndex = 4.0e15;
 	}
 	const double Relative = std::clamp(Coordinate - Origin, -KMaxQuantizeExtent, KMaxQuantizeExtent);
 	const double Index    = std::floor(Relative / CellSize);
-	if (!std::isfinite(Index))
-	{
-		return 0;
-	}
+	// Division by a very small positive size may overflow. Saturate both tails
+	// to keep the mapping monotone for all finite input positions.
 	return static_cast<std::int64_t>(std::clamp(Index, -KMaxQuantizeIndex, KMaxQuantizeIndex));
+}
+
+// Distances between signed keys can need all 64 bits. Unsigned arithmetic
+// represents that difference exactly even when the interval crosses zero.
+[[nodiscard]] constexpr std::uint64_t Distance(std::int64_t A, std::int64_t B) noexcept
+{
+	const auto X = static_cast<std::uint64_t>(A);
+	const auto Y = static_cast<std::uint64_t>(B);
+	return A < B ? Y - X : X - Y;
+}
+
+// Round the furthest displacement up to 0, 1, 3, 7, ... (65 possible bands).
+[[nodiscard]] constexpr std::uint64_t Reach(std::int64_t Key, std::int64_t Min, std::int64_t Max) noexcept
+{
+	const auto D = (std::max)(Distance(Key, Min), Distance(Key, Max));
+	return D == 0 ? 0 : (std::numeric_limits<std::uint64_t>::max)() >> std::countl_zero(D);
+}
+
+[[nodiscard]] constexpr std::int64_t Lower(std::int64_t X, std::uint64_t Radius) noexcept
+{
+	constexpr auto Limit = (std::numeric_limits<std::int64_t>::min)();
+	return Radius >= Distance(X, Limit) ? Limit : static_cast<std::int64_t>(static_cast<std::uint64_t>(X) - Radius);
+}
+
+[[nodiscard]] constexpr std::int64_t Upper(std::int64_t X, std::uint64_t Radius) noexcept
+{
+	constexpr auto Limit = (std::numeric_limits<std::int64_t>::max)();
+	return Radius >= Distance(X, Limit) ? Limit : static_cast<std::int64_t>(static_cast<std::uint64_t>(X) + Radius);
 }
 
 } // namespace
@@ -71,100 +99,110 @@ FBox3d CellBoundsOf(const FGridDesc& Grid, std::int32_t Level, std::int64_t X,
 
 void CSpatialHash::Reset()
 {
-	Cells.clear();
+	Bands.clear();
+	CellCount = 0;
 }
 
-bool CSpatialHash::Insert(const FCellKey& Key, const FBox3d& Bounds)
+bool CSpatialHash::Insert(const FCellKey& Key, const FBox3d& Bounds, const FGridDesc& Grid)
 {
-	if (!Bounds.IsValid())
+	if (!Bounds.IsValid() || Contains(Key))
 	{
 		return false;
 	}
-	// `std::map::insert` 对已存在的键不覆盖：这正是"重复 key 返回 false，覆盖必须走 Revision"。
-	const auto Result = Cells.emplace(Key, Bounds);
-	return Result.second;
+	FCellCoord2 Min{}, Max{};
+	QuantizeRangeToLevel(Grid, Key.Level, Bounds, Min, Max);
+	const FBand Band{ Key.GridIndex, Key.Level, Reach(Key.CoordX, Min.X, Max.X), Reach(Key.CoordY, Min.Y, Max.Y) };
+	Bands[Band].emplace(Key, Bounds);
+	++CellCount;
+	return true;
 }
 
 bool CSpatialHash::Remove(const FCellKey& Key)
 {
-	return Cells.erase(Key) != 0;
+	for (auto I = Bands.lower_bound({ Key.GridIndex, Key.Level }); I != Bands.end()
+		&& I->first.GridIndex == Key.GridIndex && I->first.Level == Key.Level; ++I)
+	{
+		if (I->second.erase(Key))
+		{
+			--CellCount;
+			if (I->second.empty())
+			{
+				Bands.erase(I);
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 bool CSpatialHash::Contains(const FCellKey& Key) const
 {
-	return Cells.find(Key) != Cells.end();
+	return FindBounds(Key) != nullptr;
 }
 
 const FBox3d* CSpatialHash::FindBounds(const FCellKey& Key) const
 {
-	const auto Found = Cells.find(Key);
-	return (Found != Cells.end()) ? &Found->second : nullptr;
+	for (auto I = Bands.lower_bound({ Key.GridIndex, Key.Level }); I != Bands.end()
+		&& I->first.GridIndex == Key.GridIndex && I->first.Level == Key.Level; ++I)
+	{
+		const auto Found = I->second.find(Key);
+		if (Found != I->second.end())
+		{
+			return &Found->second;
+		}
+	}
+	return nullptr;
 }
 
 void CSpatialHash::Query(const FBox3d& Region, const std::vector<FGridDesc>& Grids,
 	std::vector<FCellKey>& OutCells) const
 {
-	if (!Region.IsValid() || Cells.empty())
+	if (!Region.IsValid())
 	{
 		return;
 	}
 
-	// 逐网格、逐层做范围扫描。`std::map` 的键序是 `(GridIndex, Level, Y, X)`，所以一次 `lower_bound`
-	// 之后可以顺序走完整个 (Grid, Level, Y) 行，命中顺序天然确定。
-	for (std::uint32_t GridIndex = 0; GridIndex < static_cast<std::uint32_t>(Grids.size()); ++GridIndex)
+	// Monotone quantization maps intersecting closed intervals to intersecting
+	// integer intervals. The home key of any match is therefore within Reach
+	// of the query interval. Only the original 3D bounds decide membership.
+	bool bOrdered = true;
+	for (const auto& [Band, Cells] : Bands)
 	{
-		const FGridDesc& Grid = Grids[GridIndex];
-		if (!(Grid.CellSize > 0.0))
+		FCellCoord2 Min{}, Max{};
+		QuantizeRangeToLevel(Grids[Band.GridIndex], Band.Level, Region, Min, Max);
+		const auto X0 = Lower(Min.X, Band.ReachX), X1 = Upper(Max.X, Band.ReachX);
+		const auto Y0 = Lower(Min.Y, Band.ReachY), Y1 = Upper(Max.Y, Band.ReachY);
+		auto I = Cells.lower_bound({ Band.GridIndex, Band.Level, X0, Y0 });
+		while (I != Cells.end() && I->first.CoordY <= Y1)
 		{
-			continue;
-		}
-		for (std::int32_t Level = 0; Level < std::max<std::int32_t>(Grid.LevelCount, 0); ++Level)
-		{
-			FCellCoord2 Min{};
-			FCellCoord2 Max{};
-			QuantizeRangeToLevel(Grid, Level, Region, Min, Max);
-
-			// 行数上限：一个损坏的查询范围（例如整条 ±1e15 的宽度）不能把这里变成一个死循环。
-			constexpr std::int64_t KMaxRowsPerQuery = 1 << 20;
-			if (Max.Y - Min.Y > KMaxRowsPerQuery)
+			const auto& Key = I->first;
+			if (Key.CoordX < X0)
 			{
-				Max.Y = Min.Y + KMaxRowsPerQuery;
+				// A lower_bound can land on the first entry of a later row.
+				I = Cells.lower_bound({ Band.GridIndex, Band.Level, X0, Key.CoordY });
+				continue;
 			}
-
-			for (std::int64_t Y = Min.Y; Y <= Max.Y; ++Y)
+			if (Key.CoordX > X1)
 			{
-				FCellKey Cursor;
-				Cursor.GridIndex = GridIndex;
-				Cursor.Level     = Level;
-				Cursor.CoordY    = Y;
-				Cursor.CoordX    = Min.X;
-
-				auto Iterator = Cells.lower_bound(Cursor);
-				while (Iterator != Cells.end())
+				if (Key.CoordY == Y1)
 				{
-					const FCellKey& Key = Iterator->first;
-					if (Key.GridIndex != GridIndex || Key.Level != Level || Key.CoordY != Y)
-					{
-						break;
-					}
-					if (Key.CoordX > Max.X)
-					{
-						break;
-					}
-					// 键坐标覆盖区间之后再用真实 AABB 复核一次：注册时允许 `Bounds` 大于一格
-					// （内容跨格），此时只有真正相交的 cell 才会被返回。
-					if (Iterator->second.Intersects(Region))
-					{
-						OutCells.push_back(Key);
-					}
-					++Iterator;
+					break;
 				}
+				I = Cells.lower_bound({ Band.GridIndex, Band.Level, X0, Key.CoordY + 1 });
+				continue;
 			}
+			if (I->second.Intersects(Region))
+			{
+				bOrdered = bOrdered && (OutCells.empty() || !(Key < OutCells.back()));
+				OutCells.push_back(Key);
+			}
+			++I;
 		}
 	}
-
-	// 全序收尾（`GridIndex, Level, Y, X`）：与插入顺序、查询顺序完全无关。
-	std::sort(OutCells.begin(), OutCells.end());
+	if (!bOrdered)
+	{
+		std::sort(OutCells.begin(), OutCells.end());
+	}
 }
 
 void CSpatialHash::QueryCoordsAt(const FVec3d& Position, const std::vector<FGridDesc>& Grids,
@@ -189,7 +227,7 @@ void CSpatialHash::QueryCoordsAt(const FVec3d& Position, const std::vector<FGrid
 
 std::size_t CSpatialHash::GetCellCount() const noexcept
 {
-	return Cells.size();
+	return CellCount;
 }
 
 } // namespace Maho::WorldPartitionDetail

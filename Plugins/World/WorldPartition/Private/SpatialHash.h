@@ -12,6 +12,7 @@
 
 #include <WorldPartition/WorldPartitionTypes.h>
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -46,7 +47,7 @@ public:
 	void Reset();
 
 	/// @brief 插入。重复 key 返回 `false`（不覆盖）。
-	[[nodiscard]] bool Insert(const FCellKey& Key, const FBox3d& Bounds);
+	[[nodiscard]] bool Insert(const FCellKey& Key, const FBox3d& Bounds, const FGridDesc& Grid);
 
 	/// @brief 精确移除（key 必须完全一致）。
 	[[nodiscard]] bool Remove(const FCellKey& Key);
@@ -67,7 +68,19 @@ public:
 	[[nodiscard]] std::size_t GetCellCount() const noexcept;
 
 private:
-	std::map<FCellKey, FBox3d> Cells;
+	// Each cell belongs to one occupied band. Wide content only expands the
+	// search window for cells with comparable reach on each axis.
+	struct FBand
+	{
+		std::uint32_t GridIndex;
+		std::int32_t Level;
+		std::uint64_t ReachX = 0;
+		std::uint64_t ReachY = 0;
+		auto operator<=>(const FBand&) const = default;
+	};
+
+	std::map<FBand, std::map<FCellKey, FBox3d>> Bands;
+	std::size_t CellCount = 0;
 };
 
 } // namespace Maho::WorldPartitionDetail
