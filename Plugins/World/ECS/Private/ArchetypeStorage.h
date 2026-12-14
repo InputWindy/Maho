@@ -150,6 +150,7 @@ public:
 
 	bool DestroyEntity(FEntity Entity);
 	[[nodiscard]] bool IsAlive(FEntity Entity) const noexcept;
+	[[nodiscard]] bool LocateEntity(FEntity Entity, FChangeLocation& OutLocation) const noexcept;
 	[[nodiscard]] std::size_t GetEntityCount() const noexcept { return AliveCount; }
 	void Clear();
 

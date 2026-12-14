@@ -176,6 +176,11 @@ public:
 		return Storage.ResolveChangedChunk(Upper, Location);
 	}
 
+	bool LocateEntity(Maho::FEntity Entity, Maho::FChangeLocation& OutLocation) const noexcept override
+	{
+		return Storage.LocateEntity(Entity, OutLocation);
+	}
+
 	// ── Entity command buffer playback ────────────────────────────────────────────────────
 
 	void Playback(Maho::FEntityCommandBuffer& Buffer) override

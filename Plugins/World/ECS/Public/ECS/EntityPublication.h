@@ -68,6 +68,18 @@ struct FChangeWindow
 	std::span<const FEntityChange> Second;
 };
 
+namespace Detail
+{
+/// SplitMix64 finalizer (Steele, Lea, Flood). Index and generation often advance together.
+[[nodiscard]] constexpr std::uint64_t MixEntityIdentity(FEntity Entity) noexcept
+{
+	std::uint64_t Key = (static_cast<std::uint64_t>(Entity.Index) << 32) | Entity.Generation;
+	Key = (Key ^ (Key >> 30)) * 0xBF58476D1CE4E5B9ull;
+	Key = (Key ^ (Key >> 27)) * 0x94D049BB133111EBull;
+	return Key ^ (Key >> 31);
+}
+} // namespace Detail
+
 /// Idempotent one-shot work, scoped to one registry and one system. Distinct
 /// generations are distinct wakeups. A full set rejects new identities explicitly.
 /// Reentrant wakes during consumption go to the next batch. No concurrent mutation.
@@ -93,11 +105,7 @@ public:
 		{
 			return false;
 		}
-		// SplitMix64 finalizer (Steele, Lea, Flood). Index and generation often advance together.
-		std::uint64_t Key = (static_cast<std::uint64_t>(Entity.Index) << 32) | Entity.Generation;
-		Key = (Key ^ (Key >> 30)) * 0xBF58476D1CE4E5B9ull;
-		Key = (Key ^ (Key >> 27)) * 0x94D049BB133111EBull;
-		std::size_t Index = (Key ^ (Key >> 31)) % Slots.size();
+		std::size_t Index = Detail::MixEntityIdentity(Entity) % Slots.size();
 		while (Slots[Index].IsValid())
 		{
 			if (Slots[Index] == Entity)

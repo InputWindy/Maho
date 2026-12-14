@@ -630,6 +630,18 @@ bool FArchetypeStorage::IsAlive(FEntity Entity) const noexcept
 	return IsAliveIndex(Entity.Index, Entity.Generation);
 }
 
+bool FArchetypeStorage::LocateEntity(FEntity Entity, FChangeLocation& OutLocation) const noexcept
+{
+	if (!IsAlive(Entity))
+	{
+		OutLocation = {};
+		return false;
+	}
+	const auto& Location = Locations[Entity.Index];
+	OutLocation = { Location.ArchetypeId, Location.ChunkIndex, Location.RowIndex };
+	return true;
+}
+
 void FArchetypeStorage::Clear()
 {
 	for (std::unique_ptr<FArchetype>& Archetype : Archetypes)

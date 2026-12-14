@@ -13,6 +13,7 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/ECS/EntityPublication.h
+		Public/ECS/EntityActiveSet.h
 		Private/ChangeJournal.h
 		Public/ECS/IECS.h
 		Public/ECS/EntityQuery.h

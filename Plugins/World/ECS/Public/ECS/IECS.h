@@ -289,6 +289,10 @@ public:
 	[[nodiscard]] virtual std::span<const FEntity> ResolveChangedChunk(FChangeCursor Upper,
 		FChangeLocation Location) const noexcept = 0;
 
+	/// Locate a live identity without acquiring write access. A location expires
+	/// at the next structural operation. On failure OutLocation is invalidated.
+	[[nodiscard]] virtual bool LocateEntity(FEntity Entity, FChangeLocation& OutLocation) const noexcept = 0;
+
 	// ── Typed convenience wrappers (all inline: zero cross-DLL link) ───────────────────────────
 
 	/// @brief Registers component `T` (idempotent).
