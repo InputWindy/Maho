@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace Maho::Simulation
 {
@@ -50,7 +51,7 @@ public:
 			})) || Fail("failed to register Simulation queries");
 	}
 
-	bool Seal(IGameWorld& World, FWorldObjects& InObjects)
+	bool Seal(const IGameWorld& World, FWorldObjects& InObjects)
 	{
 		bSealed = true;
 		if (!Failure.empty() || !bDeclared)
@@ -89,6 +90,8 @@ public:
 		}
 		PlayerId = Actor->Id;
 		CameraId = Lens->Id;
+		PlayerPart = Actor->Parts.front();
+		CameraPart = Lens->Parts.front();
 		Objects = &InObjects;
 		return true;
 	}
@@ -100,19 +103,28 @@ public:
 		{
 			return Failure.empty();
 		}
-		const auto* Actor = Objects->Find(PlayerId);
-		const auto* Lens = Objects->Find(CameraId);
-		if (!Actor || !Lens || Actor->Parent.IsValid() || Lens->Parent.IsValid())
+		// Lua may have moved, replaced or reparented either subject since Seal.
+		// Resolve each identity once. Every ECS address stays within this call.
+		const auto* Actor = Objects->ResolveRoot(PlayerId, PlayerPart);
+		const auto* Lens = Objects->ResolveRoot(CameraId, CameraPart);
+		auto* Registry = World.GetRegistry();
+		if (!Actor || !Lens || !Registry)
 		{
 			return Fail("simulation binding removed or reparented");
 		}
-		const auto Entity = Actor->Parts.front();
-		const auto ViewEntity = Lens->Parts.front();
-		const auto* Transform = World.GetComponent<FTransformComponent>(Entity);
-		const auto* Camera = World.GetComponent<FCameraComponent>(ViewEntity);
+		const auto& Read = std::as_const(*Registry);
+		const auto* Transform = Read.GetComponent<FTransformComponent>(PlayerPart);
+		const auto* Camera = Read.GetComponent<FCameraComponent>(CameraPart);
 		if (!Transform || !Camera || !Camera->bPrimary)
 		{
 			return Fail("player transform or primary camera unavailable");
+		}
+		for (std::size_t I = 1; I < Lens->Parts.size(); ++I)
+		{
+			if (!Read.HasComponent<FCameraComponent>(Lens->Parts[I]))
+			{
+				return Fail("camera part unavailable");
+			}
 		}
 		const float Seconds = static_cast<float>(Dt);
 		const bool Cut = bStarted && (Transform->Position - Motor.State.Center).LengthSq() > 0;
@@ -173,13 +185,17 @@ public:
 		{
 			Rotation.Y = std::atan2(-X, -Z) - Follow.Yaw;
 		}
-		if (!Objects->SetVector(World, Entity, &FTransformComponent::Position, Motor.State.Center)
-			|| !Objects->SetVector(World, Entity, &FTransformComponent::RotationEuler, Rotation)
-			|| !Objects->SetVector(World, ViewEntity, &FTransformComponent::RotationEuler, { -Follow.Pitch, -Follow.Yaw, 0 })
-			|| !Objects->SetVector(World, ViewEntity, &FTransformComponent::Position, Follow.Position)
-			|| !Objects->Edit<FCameraComponent>(World, ViewEntity, [&](auto& V) { V = NextCamera; }))
+		const FWorldObjects::FRootPose Poses[] = {
+			{ *Actor, Motor.State.Center, Rotation },
+			{ *Lens, Follow.Position, { -Follow.Pitch, -Follow.Yaw, 0 } }
+		};
+		if (!Objects->SetRootPoses(*Registry, Poses))
 		{
 			return Fail("cannot commit player or camera transform");
+		}
+		for (const auto Part : Lens->Parts)
+		{
+			*Registry->GetComponent<FCameraComponent>(Part) = NextCamera;
 		}
 		bStarted = true;
 		return true;
@@ -360,6 +376,7 @@ private:
 	bool bSealed = false, bDeclared = false, bStarted = false, bTriggers = false;
 	FWorldObjects* Objects = nullptr;
 	FEntityGuid PlayerId{}, CameraId{};
+	FEntity PlayerPart{}, CameraPart{};
 	std::vector<FSpatialShape> Shapes;
 	FSpatialIndex Index;
 	FCharacterConfig Config;

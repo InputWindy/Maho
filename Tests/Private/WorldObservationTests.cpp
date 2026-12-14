@@ -11,6 +11,81 @@ namespace
 using namespace Maho;
 using EStatus = EObservationStatusType;
 
+void CheckRootPoses(Test::FCaseContext& Context, IGameWorld& World)
+{
+	FWorldObjects Objects;
+	const auto ActorId = FEntityGuid::FromName("actor");
+	const auto LensId = FEntityGuid::FromName("camera");
+	const auto ChildId = FEntityGuid::FromName("child");
+	const auto PartId = FEntityGuid::FromName("leaf");
+	const auto Gap = World.CreateEntity(FTransformComponent{});
+	const auto Actor = World.CreateEntity(FTransformComponent{});
+	const auto Extra = World.CreateEntity(FTransformComponent{});
+	const auto Lens = World.CreateEntity(FTransformComponent{});
+	const auto Child = World.CreateEntity(FTransformComponent{});
+	const auto Leaf = World.CreateEntity(FTransformComponent{});
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, ActorId, "actor", { Actor, Extra }));
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, LensId, "camera", { Lens }));
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, ChildId, "child", { Child }));
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, PartId, "leaf", { Leaf }));
+	MAHO_TEST_REQUIRE(Context, Objects.SetVector(World, Actor, &FTransformComponent::Scale, { 2, 2, 2 }));
+	const FTransformComponent Local{ { 1, 0, 0 } };
+	MAHO_TEST_REQUIRE(Context, Objects.Attach(World, Child, Actor, Local));
+	MAHO_TEST_REQUIRE(Context, Objects.Attach(World, Leaf, Child, Local));
+	MAHO_TEST_CHECK(Context, !Objects.ResolveRoot(ChildId, Child));
+	MAHO_TEST_CHECK(Context, !Objects.ResolveRoot(ActorId, Extra));
+	auto Move = [&](float X)
+	{
+		const auto* Player = Objects.ResolveRoot(ActorId, Actor);
+		const auto* View = Objects.ResolveRoot(LensId, Lens);
+		if (!Player || !View)
+		{
+			return false;
+		}
+		const FWorldObjects::FRootPose Poses[] = {
+			{ *Player, { X, 0, 0 }, { 0, 0, 90 * KDegToRad } },
+			{ *View, { X, 1, 0 }, {} }
+		};
+		return Objects.SetRootPoses(*World.GetRegistry(), Poses);
+	};
+	const auto& Read = std::as_const(World);
+	MAHO_TEST_REQUIRE(Context, Move(4));
+	for (const auto Part : { Actor, Extra })
+	{
+		const auto& T = *Read.GetComponent<FTransformComponent>(Part);
+		MAHO_TEST_CHECK(Context, T.Scale.X == 2 && T.Position.X == 4 && T.RotationEuler.Z == 90 * KDegToRad);
+	}
+	const auto Position = Read.GetComponent<FTransformComponent>(Leaf)->Position;
+	MAHO_TEST_CHECK(Context, std::abs(Position.X - 4) < 1e-5f && std::abs(Position.Y - 4) < 1e-5f);
+
+	// Tail compaction and component migration may move a still-live row.
+	MAHO_TEST_REQUIRE(Context, World.DestroyEntity(Gap));
+	MAHO_TEST_REQUIRE(Context, World.AddComponent(Actor, FVelocityComponent{}));
+	MAHO_TEST_REQUIRE(Context, Move(5));
+	MAHO_TEST_CHECK(Context, Read.GetComponent<FTransformComponent>(Actor)->Position.X == 5);
+	MAHO_TEST_REQUIRE(Context, World.RemoveComponent<FTransformComponent>(Extra));
+	MAHO_TEST_CHECK(Context, !Move(6));
+	MAHO_TEST_CHECK(Context, Read.GetComponent<FTransformComponent>(Actor)->Position.X == 5);
+	MAHO_TEST_REQUIRE(Context, World.AddComponent(Extra, FTransformComponent{}));
+	MAHO_TEST_REQUIRE(Context, World.RemoveComponent<FTransformComponent>(Leaf));
+	MAHO_TEST_CHECK(Context, !Move(7));
+	MAHO_TEST_CHECK(Context, std::abs(Read.GetComponent<FTransformComponent>(Child)->Position.X - 5) < 1e-5f);
+	MAHO_TEST_CHECK(Context, Read.GetComponent<FTransformComponent>(Lens)->Position.X == 5);
+	MAHO_TEST_REQUIRE(Context, World.AddComponent(Leaf, FTransformComponent{}));
+	MAHO_TEST_REQUIRE(Context, Move(8));
+	MAHO_TEST_REQUIRE(Context, Objects.Attach(World, Lens, Actor, Local));
+	MAHO_TEST_CHECK(Context, !Move(9));
+	MAHO_TEST_REQUIRE(Context, Objects.Destroy(World, Lens));
+	const auto Replacement = World.CreateEntity(FTransformComponent{});
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, LensId, "camera", { Replacement }));
+	MAHO_TEST_CHECK(Context, !Objects.ResolveRoot(LensId, Lens) && Objects.ResolveRoot(LensId, Replacement));
+	MAHO_TEST_CHECK(Context, !Move(10));
+	MAHO_TEST_CHECK(Context, Read.GetComponent<FTransformComponent>(Replacement)->Position.X == 0);
+	Objects.Clear();
+	MAHO_TEST_CHECK(Context, !Objects.ResolveRoot(ActorId, Actor) && !Objects.ResolveRoot(LensId, Replacement));
+	MAHO_TEST_CHECK(Context, !Move(11));
+}
+
 void CheckWorldObservation(Test::FCaseContext& Context)
 {
 	struct FFixture
@@ -101,6 +176,7 @@ void CheckWorldObservation(Test::FCaseContext& Context)
 	Bad.Record(Door, "x", std::numeric_limits<double>::quiet_NaN());
 	MAHO_TEST_CHECK(Context, History.Publish(std::move(Bad)) == EStatus::Invalid);
 	MAHO_TEST_CHECK(Context, Publish(4) == EStatus::Available);
+	CheckRootPoses(Context, *World);
 }
 } // namespace
 

@@ -82,6 +82,15 @@ public:
 		return It == Owners.end() ? nullptr : Find(It->second);
 	}
 
+	/// Reacquire the logical row for one exclusive step. Only the GUID and
+	/// generation-checked primary handle survive between steps. Even reimporting
+	/// the same GUID cannot redirect an active session to a replacement object.
+	[[nodiscard]] const FLogicalObject* ResolveRoot(FEntityGuid Id, FEntity Primary) const
+	{
+		const auto* Object = Find(Id);
+		return Object && !Object->Parent.IsValid() && Object->Parts.front() == Primary ? Object : nullptr;
+	}
+
 	[[nodiscard]] bool Add(const IGameWorld& World, FEntityGuid Id, std::string Name, std::vector<FEntity> Parts)
 	{
 		if (!Id.IsValid() || Objects.contains(Id) || Parts.empty() || (!Name.empty() && Names.contains(Name)))
@@ -125,17 +134,61 @@ public:
 	{
 		const auto* Object = Find(Entity);
 		const auto Parts = Object ? std::span<const FEntity>(Object->Parts) : std::span<const FEntity>(&Entity, 1);
+		auto& Registry = *World.GetRegistry();
+		if (!HasAll<T>(Registry, Parts))
+		{
+			return false;
+		}
 		for (const auto Part : Parts)
 		{
-			if (!World.IsAlive(Part) || !World.HasComponent<T>(Part))
+			Apply(*Registry.GetComponent<T>(Part));
+		}
+		return true;
+	}
+
+	/// Resolved references are borrowed only until the next structural change.
+	/// Each distinct root supplies its final position and rotation for this step.
+	struct FRootPose
+	{
+		const FLogicalObject& Root;
+		FVec3 Position;
+		FVec3 RotationEuler;
+	};
+
+	/// Validate all parts and expand the affected subtrees once before writing
+	/// anything. Local scales and each root part's existing scale are preserved.
+	bool SetRootPoses(IECSRegistry& Registry, std::span<const FRootPose> Poses)
+	{
+		Pending.clear();
+		for (const auto& Pose : Poses)
+		{
+			if (Pose.Root.Parent.IsValid() || !HasAll<FTransformComponent>(Registry, Pose.Root.Parts))
 			{
 				return false;
 			}
+			if (!Pose.Root.Children.empty())
+			{
+				const auto* T = std::as_const(Registry).GetComponent<FTransformComponent>(Pose.Root.Parts.front());
+				if (!StageChildren(Registry, Pose.Root, { Pose.Position, Pose.RotationEuler, T->Scale }))
+				{
+					return false;
+				}
+			}
 		}
-		for (const auto Part : Parts)
+		if (!StageDescendants(Registry))
 		{
-			Apply(*World.GetComponent<T>(Part));
+			return false;
 		}
+		for (const auto& Pose : Poses)
+		{
+			for (auto Part : Pose.Root.Parts)
+			{
+				auto* T = Registry.GetComponent<FTransformComponent>(Part);
+				T->Position = Pose.Position;
+				T->RotationEuler = Pose.RotationEuler;
+			}
+		}
+		CommitDescendants(Registry);
 		return true;
 	}
 
@@ -174,31 +227,13 @@ public:
 			return true;
 		}
 		Pending.clear();
-		Pending.push_back(Root);
-		while (!Pending.empty())
+		auto& Registry = *World.GetRegistry();
+		const auto* Parent = std::as_const(Registry).GetComponent<FTransformComponent>(Root->Parts.front());
+		if (!Parent || !StageChildren(Registry, *Root, *Parent) || !StageDescendants(Registry))
 		{
-			const auto* Node = Pending.back();
-			Pending.pop_back();
-			const auto* Parent = World.GetComponent<FTransformComponent>(Node->Parts.front());
-			if (!Parent)
-			{
-				return false;
-			}
-			for (auto Id : Node->Children)
-			{
-				const auto& Child = Objects.at(Id);
-				const auto Composed = ComposeWorldTransform(*Parent, Child.Local);
-				if (!Edit<FTransformComponent>(World, Child.Parts.front(),
-					[&](auto& Value) { Value = Composed; }))
-				{
-					return false;
-				}
-				if (!Child.Children.empty())
-				{
-					Pending.push_back(&Child);
-				}
-			}
+			return false;
 		}
+		CommitDescendants(Registry);
 		return true;
 	}
 
@@ -249,6 +284,68 @@ public:
 	}
 
 private:
+	template<class T>
+	static bool HasAll(const IECSRegistry& Registry, std::span<const FEntity> Parts)
+	{
+		// HasComponent checks the entity generation as well as column presence.
+		for (const auto Part : Parts)
+		{
+			if (!Registry.HasComponent<T>(Part))
+			{
+				return false;
+			}
+		}
+		return !Parts.empty();
+	}
+
+	struct FPlacement
+	{
+		const FLogicalObject* Object;
+		FTransformComponent Transform;
+	};
+
+	bool StageChildren(const IECSRegistry& Registry, const FLogicalObject& Parent,
+		const FTransformComponent& Transform)
+	{
+		for (const auto Id : Parent.Children)
+		{
+			const auto* Child = Find(Id);
+			if (!Child || !HasAll<FTransformComponent>(Registry, Child->Parts))
+			{
+				return false;
+			}
+			Pending.push_back({ Child, ComposeWorldTransform(Transform, Child->Local) });
+		}
+		return true;
+	}
+
+	bool StageDescendants(const IECSRegistry& Registry)
+	{
+		// Breadth-first, one growing work list. Copy the current placement before
+		// pushing children because a first-time capacity increase may move it.
+		for (std::size_t Index = 0; Index < Pending.size(); ++Index)
+		{
+			const auto Placement = Pending[Index];
+			if (!StageChildren(Registry, *Placement.Object, Placement.Transform))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void CommitDescendants(IECSRegistry& Registry)
+	{
+		for (const auto& Placement : Pending)
+		{
+			for (const auto Part : Placement.Object->Parts)
+			{
+				*Registry.GetComponent<FTransformComponent>(Part) = Placement.Transform;
+			}
+		}
+		Pending.clear();
+	}
+
 	[[nodiscard]] static std::uint64_t Key(FEntity Entity)
 	{
 		return (std::uint64_t{ Entity.Generation } << 32u) | Entity.Index;
@@ -265,7 +362,7 @@ private:
 	std::map<FEntityGuid, FLogicalObject> Objects;
 	std::map<std::string, FEntityGuid, std::less<>> Names;
 	std::map<std::uint64_t, FEntityGuid> Owners;
-	std::vector<const FLogicalObject*> Pending;
+	std::vector<FPlacement> Pending;
 	std::uint64_t SpawnSequence = 0;
 };
 
