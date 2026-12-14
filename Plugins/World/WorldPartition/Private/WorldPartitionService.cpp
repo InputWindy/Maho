@@ -154,7 +154,7 @@ bool CWorldPartitionService::RegisterCell(const FCellDescriptor& Desc)
 	{
 		return false;
 	}
-	(void)Hash.Insert(Normalized.Key, Normalized.Bounds);
+	(void)Hash.Insert(Normalized.Key, Normalized.Bounds, Grid);
 	if (Normalized.ProxyCellKey != Normalized.Key)
 	{
 		BuildHlodProxyChain(Normalized);
@@ -445,7 +445,7 @@ bool CWorldPartitionService::EnsureHlodProxyCell(const FCellKey& ProxyKey, std::
 	{
 		return false;
 	}
-	(void)Hash.Insert(ProxyKey, Bounds);
+	(void)Hash.Insert(ProxyKey, Bounds, Grid);
 	return true;
 }
 

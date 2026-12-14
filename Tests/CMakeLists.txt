@@ -160,6 +160,7 @@ maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryCo
 maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePluginLifecycleTests.cpp)
 maho_add_contract_test("World.Observation"                  Private/WorldObservationTests.cpp)
 maho_add_contract_test("World.EntityLifecycle"              Private/WorldEntityLifecycleTests.cpp)
+maho_add_contract_test("World.ChunkReuse"                   Private/WorldChunkReuseTests.cpp)
 maho_add_contract_test("Importer.ManifestAtmosphereAndLux"  Private/ManifestAtmosphereAndLuxTests.cpp)
 maho_add_contract_test("RenderKit.DebugViewBypassesExposure" Private/DebugViewExposureTests.cpp)
 maho_add_contract_test("Atmosphere.GroundRayRadiance"       Private/AtmosphereGroundRayTests.cpp)
@@ -180,6 +181,7 @@ maho_add_contract_test("Material.SsboCapacityContract"      Private/MaterialSsbo
 # `GamePlayer.HonestReporting` `MahoGamePlayer.exe` as a child process: the honest-failure and
 #                             input-protection matrix, end to end, with the shipped CLI.
 maho_add_contract_test("World.EntityIdentity"          Private/EntityIdentityContractTests.cpp)
+maho_add_contract_test("World.PartitionQuery"          Private/WorldPartitionQueryTests.cpp)
 maho_add_contract_test("Simulation.Spatial"            Private/SimulationSpatialTests.cpp)
 maho_add_contract_test("Importer.SimulationOnly"       Private/ProjectImporterIntegrityTests.cpp)
 maho_add_contract_test("Importer.ProjectIntegrity"     Private/ProjectImporterIntegrityTests.cpp)

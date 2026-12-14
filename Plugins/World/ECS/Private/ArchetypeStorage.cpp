@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <utility>
 
 namespace Maho
@@ -306,24 +307,19 @@ std::uint32_t FArchetypeStorage::FindOrCreateArchetype(const std::vector<const v
 	return Id;
 }
 
-std::size_t FArchetypeStorage::FindChunkWithSpace(const FArchetype& Archetype) const noexcept
-{
-	for (std::size_t Index = 0; Index < Archetype.Chunks.size(); ++Index)
-	{
-		if (Archetype.Chunks[Index]->Header()->Count < Archetype.Capacity)
-		{
-			return Index;
-		}
-	}
-	return Archetype.Chunks.size();
-}
-
 std::uint32_t FArchetypeStorage::FindOrAllocateChunk(FArchetype& Archetype)
 {
-	const std::size_t Existing = FindChunkWithSpace(Archetype);
-	if (Existing < Archetype.Chunks.size())
+	auto& Available = Archetype.NonFullChunks;
+	if (!Available.empty())
 	{
-		return static_cast<std::uint32_t>(Existing);
+		return Available.front();
+	}
+
+	// Grow only when allocating chunks, even if all existing chunks become available later.
+	const auto Index = static_cast<std::uint32_t>(Archetype.Chunks.size());
+	if (Index == Available.capacity())
+	{
+		Available.reserve(Index == 0 ? 1 : Available.capacity() * 2);
 	}
 
 	auto Chunk = std::make_unique<FChunk>();
@@ -334,7 +330,19 @@ std::uint32_t FArchetypeStorage::FindOrAllocateChunk(FArchetype& Archetype)
 	Header.Owner    = &Archetype;
 
 	Archetype.Chunks.push_back(std::move(Chunk));
-	return static_cast<std::uint32_t>(Archetype.Chunks.size() - 1u);
+	Available.push_back(Index); // Sole member, already a heap.
+	return Index;
+}
+
+void FArchetypeStorage::CommitRow(FArchetype& Archetype, FChunkHeader& Header) noexcept
+{
+	// Both creation and migration append to the minimum available chunk.
+	if (++Header.Count == Header.Capacity)
+	{
+		auto& Available = Archetype.NonFullChunks;
+		std::pop_heap(Available.begin(), Available.end(), std::greater<>{});
+		Available.pop_back();
+	}
 }
 
 FEntity* FArchetypeStorage::ChunkEntities(const FArchetype& Archetype, FChunk& Chunk) noexcept
@@ -408,8 +416,9 @@ void FArchetypeStorage::ReleaseSlot(FEntity Entity)
 	}
 }
 
-void FArchetypeStorage::RemoveRow(FArchetype& Archetype, FChunk& Chunk, std::uint32_t Row)
+void FArchetypeStorage::RemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t Row)
 {
+	FChunk& Chunk = *Archetype.Chunks[ChunkIndex];
 	FChunkHeader& Header = *Chunk.Header();
 	if (Header.Count == 0 || Row >= Header.Count)
 	{
@@ -443,6 +452,12 @@ void FArchetypeStorage::RemoveRow(FArchetype& Archetype, FChunk& Chunk, std::uin
 		}
 	}
 
+	if (Header.Count == Header.Capacity)
+	{
+		auto& Available = Archetype.NonFullChunks;
+		Available.push_back(ChunkIndex);
+		std::push_heap(Available.begin(), Available.end(), std::greater<>{});
+	}
 	Header.Count = Last;
 }
 
@@ -521,7 +536,7 @@ FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Type
 		Header.LastWriteFrames[Column] = WriteVersion;
 	}
 
-	++Header.Count;
+	CommitRow(Archetype, Header);
 
 	FEntityLocation& Location = Locations[Entity.Index];
 	Location.ArchetypeId = ArchetypeId;
@@ -541,9 +556,7 @@ bool FArchetypeStorage::DestroyEntity(FEntity Entity)
 
 	FEntityLocation& Location  = Locations[Entity.Index];
 	FArchetype&      Archetype = *Archetypes[Location.ArchetypeId];
-	FChunk&          Chunk     = *Archetype.Chunks[Location.ChunkIndex];
-
-	RemoveRow(Archetype, Chunk, Location.RowIndex);
+	RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
 	ReleaseSlot(Entity);
 	return true;
 }
@@ -558,6 +571,7 @@ void FArchetypeStorage::Clear()
 	for (std::unique_ptr<FArchetype>& Archetype : Archetypes)
 	{
 		Archetype->Chunks.clear();
+		Archetype->NonFullChunks.clear();
 	}
 
 	for (FEntityLocation& Location : Locations)
@@ -757,10 +771,10 @@ bool FArchetypeStorage::MigrateEntity(FEntity Entity, std::uint32_t TargetArchet
 	}
 
 	ChunkEntities(Target, TargetChunk)[TargetRow] = Entity;
-	++TargetHeader.Count;
+	CommitRow(Target, TargetHeader);
 
 	// 4) Vacate the source row (swap-and-pop keeps every other entity's location intact).
-	RemoveRow(Source, SourceChunk, SourceRow);
+	RemoveRow(Source, Location.ChunkIndex, SourceRow);
 
 	Location.ArchetypeId = TargetArchetypeId;
 	Location.ChunkIndex  = TargetChunkIndex;
