@@ -1,9 +1,11 @@
 /// @file Failed hierarchy edits leave links, local/world poses and write tracking untouched.
 #include "TestFramework.h"
 
+#include <ECS/EntityPublication.h>
 #include <GameWorld/WorldObservation.h>
 #include <Runtime/EngineRuntime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <format>
 
@@ -78,6 +80,8 @@ void CheckHierarchyCommit(Test::FCaseContext& Context)
 	const auto Saved = *std::as_const(Registry).GetComponent<FTransformComponent>(Extra);
 	MAHO_TEST_REQUIRE(Context, World->RemoveComponent<FTransformComponent>(Extra));
 	Registry.BeginFrame(2);
+	MAHO_TEST_REQUIRE(Context, Registry.ConfigureChanges(16));
+	const auto Baseline = Registry.ReadChanges({}).Upper;
 	const auto CheckUnchanged = [&]
 	{
 		const auto* C = Objects.Find(Child);
@@ -86,6 +90,10 @@ void CheckHierarchyCommit(Test::FCaseContext& Context)
 		const auto& Children = Objects.Find(Root)->Children;
 		MAHO_TEST_CHECK(Context, Children.size() == 1 && Children.front() == C->Id);
 		MAHO_TEST_CHECK(Context, Registry.Query().WithChanged<FTransformComponent>(1).Count() == 0);
+		// A rejected edit must not leave even an unpublished write intent.
+		const auto Window = Registry.ReadChanges(Baseline);
+		MAHO_TEST_CHECK(Context, Window.Status == EChangeStatusType::Ready);
+		MAHO_TEST_CHECK(Context, Window.First.empty() && Window.Second.empty() && Window.Upper == Baseline);
 	};
 	MAHO_TEST_CHECK(Context, !Objects.Attach(*World, Child, Other, { { 5, 0, 0 } }));
 	CheckUnchanged();
@@ -93,12 +101,15 @@ void CheckHierarchyCommit(Test::FCaseContext& Context)
 		&FTransformComponent::Scale })
 	{
 		MAHO_TEST_CHECK(Context, !Objects.SetVector(*World, Child, Field, { 3, 4, 5 }));
+		CheckUnchanged();
 		MAHO_TEST_CHECK(Context, !Objects.SetVector(*World, Part, Field, { 6, 7, 8 }));
 		CheckUnchanged();
 	}
 	MAHO_TEST_CHECK(Context, !Objects.Attach(*World, Part, Leaf, Local));
 	CheckUnchanged();
 	MAHO_TEST_REQUIRE(Context, World->AddComponent(Extra, Saved));
+	MAHO_TEST_REQUIRE(Context, Registry.PublishChanges());
+	const auto Restored = Registry.ReadChanges(Baseline).Upper;
 	FWorldObservation After;
 	MAHO_TEST_REQUIRE(Context, After.Capture(*World, Objects));
 	MAHO_TEST_CHECK(Context, Before.Fields == After.Fields);
@@ -107,6 +118,22 @@ void CheckHierarchyCommit(Test::FCaseContext& Context)
 	// accepts a local field update. The previous root no longer moves the child.
 	Registry.BeginFrame(3);
 	MAHO_TEST_REQUIRE(Context, Objects.Attach(*World, Child, Other, Local));
+	MAHO_TEST_REQUIRE(Context, Registry.PublishChanges());
+	{
+		const auto Window = Registry.ReadChanges(Restored);
+		MAHO_TEST_REQUIRE(Context, Window.Status == EChangeStatusType::Ready && Window.Upper != Restored);
+		for (const auto Entity : { Child, Leaf, Extra })
+		{
+			const auto Matches = [Entity](const FEntityChange& Change)
+			{
+				return Change.Type == EEntityChangeType::WriteIntent && Change.Entity == Entity
+					&& Change.Component == TypeToken<FTransformComponent>();
+			};
+			MAHO_TEST_CHECK(Context, std::ranges::any_of(Window.First, Matches)
+				|| std::ranges::any_of(Window.Second, Matches));
+		}
+	}
+	MAHO_TEST_REQUIRE(Context, Registry.ConfigureChanges(0));
 	MAHO_TEST_REQUIRE(Context, Objects.Attach(*World, Child, Other, Local));
 	MAHO_TEST_CHECK(Context, Objects.Find(Other)->Children.size() == 1 && Objects.Find(Part)->Children.empty());
 	MAHO_TEST_REQUIRE(Context, Objects.SetVector(*World, Child, &FTransformComponent::Position, { 3, 0, 0 }));
