@@ -78,9 +78,8 @@ struct FArchetype
 	/// @brief Owns the immutable signature borrowed by the storage's archetype index.
 	const std::vector<const void*> Types;
 
-	/// @brief Per-type column byte size (`0` for a zero-byte tag) / natural alignment.
+	/// @brief Per-type column byte size (`0` for a zero-byte tag).
 	std::vector<std::uint32_t> Sizes;
-	std::vector<std::uint32_t> Alignments;
 
 	/// @brief Per-type byte offset of the column base inside a chunk (`0` for tags).
 	std::vector<std::uint32_t> ColumnOffsets;
@@ -232,15 +231,8 @@ private:
 
 	// ── Layout ───────────────────────────────────────────────────────────────────────────────
 
-	/// @brief Computes the exact column offsets for `Capacity` rows; reports whether they fit.
-	[[nodiscard]] static bool ComputeLayout(std::uint32_t Capacity,
-		const std::vector<std::uint32_t>& Sizes, const std::vector<std::uint32_t>& Alignments,
-		std::vector<std::uint32_t>& OutColumnOffsets, std::uint32_t& OutEntitiesOffset,
-		std::size_t& OutTotalBytes);
-
-	/// @brief Conservative row budget whose exact layout fits in `KChunkBytes` (0 when not even one row does).
-	[[nodiscard]] static std::uint32_t ComputeCapacity(const std::vector<std::uint32_t>& Sizes,
-		const std::vector<std::uint32_t>& Alignments);
+	/// @brief Set maximum capacity and offsets once for a new archetype. Zero capacity rejects the layout.
+	void ComputeLayout(FArchetype& Archetype) const;
 
 	// ── Archetypes / chunks ──────────────────────────────────────────────────────────────────
 

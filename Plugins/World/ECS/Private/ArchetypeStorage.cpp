@@ -3,7 +3,7 @@
 ///        migration, cached archetype transition edges and cached query matching.
 ///
 /// Every byte offset is validated against `KChunkBytes` by `ComputeLayout`, and the capacity is found
-/// by shrinking a conservative row budget until the exact layout fits, so a chunk can never
+/// by testing actual column starts and the row payload, so a chunk can never
 /// overrun its 16 KB block (no `memcpy` in this file writes past `Storage + KChunkBytes`).
 
 #include "ArchetypeStorage.h"
@@ -230,80 +230,86 @@ std::uint8_t* FArchetypeStorage::GetOrCreateLedgerToken(const void* TypeId)
 
 // ── Chunk layout ────────────────────────────────────────────────────────────────────────────
 
-bool FArchetypeStorage::ComputeLayout(std::uint32_t Capacity, const std::vector<std::uint32_t>& Sizes,
-	const std::vector<std::uint32_t>& Alignments, std::vector<std::uint32_t>& OutColumnOffsets,
-	std::uint32_t& OutEntitiesOffset, std::size_t& OutTotalBytes)
+void FArchetypeStorage::ComputeLayout(FArchetype& Archetype) const
 {
-	OutColumnOffsets.assign(Sizes.size(), 0u);
-
-	std::size_t Offset = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
-	OutEntitiesOffset  = static_cast<std::uint32_t>(Offset);
-	Offset += static_cast<std::size_t>(Capacity) * sizeof(FEntity);
-
-	for (std::size_t Index = 0; Index < Sizes.size(); ++Index)
+	// The signature, write stamps and column offsets share logical indices.
+	// Use a separate physical order so type-token addresses cannot affect padding.
+	struct FColumn
 	{
-		if (Sizes[Index] == 0)
+		std::size_t Index;
+		std::size_t Alignment;
+		std::uint32_t Size;
+	};
+	std::array<FColumn, KMaxArchetypeComponents> Columns;
+	auto End = Columns.begin();
+	Archetype.Sizes.resize(Archetype.Types.size());
+	Archetype.ColumnOffsets.resize(Archetype.Types.size());
+
+	// Even 32 maximal uint32 component sizes and a handle fit in this sum.
+	std::uint64_t RowBytes = sizeof(FEntity);
+	for (std::size_t I = 0; I < Archetype.Types.size(); ++I)
+	{
+		const auto It = Components.find(Archetype.Types[I]);
+		if (It == Components.end() || It->second.Size == 0)
 		{
-			OutColumnOffsets[Index] = 0;
 			continue;
 		}
+		const auto& Type = It->second;
+		Archetype.Sizes[I] = Type.Size;
+		RowBytes += Type.Size;
+		*End++ = { I, (std::max)(KColumnGranularity, static_cast<std::size_t>(Type.Alignment)), Type.Size };
+	}
 
-		const std::size_t Alignment =
-			(std::max)(KColumnGranularity, static_cast<std::size_t>(Alignments[Index]));
-		Offset = AlignUp(Offset, Alignment);
-		if (Offset > KChunkBytes)
+	constexpr auto Start = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+	static_assert(Start < KChunkBytes);
+	Archetype.EntitiesOffset = static_cast<std::uint32_t>(Start);
+	auto Upper = static_cast<std::uint32_t>((KChunkBytes - Start) / RowBytes);
+	if (Upper == 0)
+	{
+		return;
+	}
+	std::sort(Columns.begin(), End, [](const FColumn& A, const FColumn& B)
+	{
+		return A.Alignment != B.Alignment ? A.Alignment > B.Alignment : A.Size > B.Size;
+	});
+
+	// Every trial count is bounded by available bytes / RowBytes, so each
+	// individual payload product fits in a chunk before adding alignment gaps.
+	std::array<std::uint32_t, KMaxArchetypeComponents> Offsets{};
+	const auto TryLayout = [&](std::uint32_t Count)
+	{
+		std::size_t Offset = Start + sizeof(FEntity) * Count;
+		for (auto It = Columns.begin(); It != End; ++It)
 		{
-			OutTotalBytes = Offset;
-			return false;
+			Offset = AlignUp(Offset, It->Alignment);
+			const auto Bytes = static_cast<std::size_t>(It->Size) * Count;
+			if (Offset > KChunkBytes || Bytes > KChunkBytes - Offset)
+			{
+				return false;
+			}
+			Offsets[It->Index] = static_cast<std::uint32_t>(Offset);
+			Offset += Bytes;
 		}
-		OutColumnOffsets[Index] = static_cast<std::uint32_t>(Offset);
-		Offset += static_cast<std::size_t>(Capacity) * Sizes[Index];
-		if (Offset > KChunkBytes)
+		// Publish only complete layouts. A failing trial leaves the best fit intact.
+		std::copy_n(Offsets.begin(), Archetype.Types.size(), Archetype.ColumnOffsets.begin());
+		Archetype.Capacity = Count;
+		return true;
+	};
+
+	// A successful upper bound is already maximal. Otherwise the end offset
+	// grows monotonically, with Capacity feasible and Upper infeasible.
+	if (TryLayout(Upper))
+	{
+		return;
+	}
+	while (Upper - Archetype.Capacity > 1)
+	{
+		const auto Middle = Archetype.Capacity + (Upper - Archetype.Capacity) / 2;
+		if (!TryLayout(Middle))
 		{
-			OutTotalBytes = Offset;
-			return false;
+			Upper = Middle;
 		}
 	}
-
-	OutTotalBytes = Offset;
-	return Offset <= KChunkBytes;
-}
-
-std::uint32_t FArchetypeStorage::ComputeCapacity(const std::vector<std::uint32_t>& Sizes,
-	const std::vector<std::uint32_t>& Alignments)
-{
-	// Preserve the established chunk boundaries. Charging alignment per row is
-	// conservative for narrow columns, which only need padding at each column start.
-	std::size_t PerRow = sizeof(FEntity);
-	for (const std::uint32_t Size : Sizes)
-	{
-		if (Size != 0)
-		{
-			PerRow += AlignUp(Size, KColumnGranularity);
-		}
-	}
-	if (PerRow == 0)
-	{
-		PerRow = 1;
-	}
-
-	const std::size_t Available = KChunkBytes - sizeof(FChunkHeader);
-	std::uint32_t Capacity = static_cast<std::uint32_t>(Available / PerRow);
-	if (Capacity < 1)
-	{
-		Capacity = 1;
-	}
-
-	// Check the actual column offsets, including alignments larger than the granularity.
-	std::vector<std::uint32_t> Offsets;
-	std::uint32_t EntitiesOffset = 0;
-	std::size_t   TotalBytes     = 0;
-	while (Capacity > 0
-		&& !ComputeLayout(Capacity, Sizes, Alignments, Offsets, EntitiesOffset, TotalBytes))
-	{
-		--Capacity;
-	}
-	return Capacity;
 }
 
 // ── Archetypes / chunks ─────────────────────────────────────────────────────────────────────
@@ -318,31 +324,7 @@ std::uint32_t FArchetypeStorage::FindOrCreateArchetype(std::span<const void* con
 
 	auto Archetype = std::make_unique<FArchetype>(SortedTypes);
 	Archetype->Id    = static_cast<std::uint32_t>(Archetypes.size());
-	Archetype->Sizes.reserve(SortedTypes.size());
-	Archetype->Alignments.reserve(SortedTypes.size());
-
-	for (const void* TypeId : SortedTypes)
-	{
-		const auto Component = Components.find(TypeId);
-		if (Component == Components.end())
-		{
-			// Unreachable through the public API (every caller registers first); keep it total anyway.
-			Archetype->Sizes.push_back(0);
-			Archetype->Alignments.push_back(1);
-			continue;
-		}
-		Archetype->Sizes.push_back(Component->second.Size);
-		Archetype->Alignments.push_back(Component->second.Alignment);
-	}
-
-	Archetype->Capacity = ComputeCapacity(Archetype->Sizes, Archetype->Alignments);
-	std::vector<std::uint32_t> Offsets;
-	std::uint32_t              EntitiesOffset = 0;
-	std::size_t                TotalBytes     = 0;
-	(void)ComputeLayout(Archetype->Capacity, Archetype->Sizes, Archetype->Alignments, Offsets,
-		EntitiesOffset, TotalBytes);
-	Archetype->ColumnOffsets  = std::move(Offsets);
-	Archetype->EntitiesOffset = EntitiesOffset;
+	ComputeLayout(*Archetype);
 
 	const std::uint32_t Id = Archetype->Id;
 	Archetypes.push_back(std::move(Archetype));
