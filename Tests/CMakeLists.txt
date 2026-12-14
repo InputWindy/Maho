@@ -152,6 +152,7 @@ endfunction()
 
 # ── The long-lived mechanism cases (baseline contracts retained by ME-01) ───────────────────────
 maho_add_contract_test("Math.GeometryBoundaries"            Private/MathGeometryTests.cpp)
+maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)
 maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePluginLifecycleTests.cpp)
 maho_add_contract_test("World.EntityLifecycle"              Private/WorldEntityLifecycleTests.cpp)
@@ -175,6 +176,7 @@ maho_add_contract_test("Material.SsboCapacityContract"      Private/MaterialSsbo
 #                             input-protection matrix, end to end, with the shipped CLI.
 maho_add_contract_test("World.EntityIdentity"          Private/EntityIdentityContractTests.cpp)
 maho_add_contract_test("Importer.ProjectIntegrity"     Private/ProjectImporterIntegrityTests.cpp)
+maho_add_contract_test("Simulation.StepMetrics"       Private/SimulationMetricsTests.cpp)
 maho_add_contract_test("Script.GameplayContract"       Private/ScriptGameplayContractTests.cpp)
 maho_add_contract_test("GamePlayer.HonestReporting"    Private/GamePlayerHonestReportingTests.cpp)
 
