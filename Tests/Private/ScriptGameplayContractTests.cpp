@@ -33,6 +33,7 @@
 #include "TestFramework.h"
 
 #include <Components/StandardComponents.h>
+#include <Core/Memory/Memory.h>
 #include <ECS/IECS.h>
 #include <GameWorld/IGameWorld.h>
 #include <Platform/IPlatform.h>
@@ -41,6 +42,7 @@
 #include <ScriptBindings/IScriptBindings.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -618,6 +620,81 @@ end
 // 3) Module lifecycle + the teardown contract
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+/// The host supplies one fixed delta on every tick. Compare equal-length runs after warmup.
+/// FMemory observes the engine allocator, not the Lua VM's private heap.
+void CheckArgumentForwarding(::Maho::Test::FCaseContext& Context, IScriptService& Script)
+{
+	const auto Setup = Script.ExecuteString(R"lua(
+		function OnTick(dt) return dt end
+		function Mixed(...)
+			assert(select("#", ...) == 7)
+			local a, b, c, d, e, f, g = ...
+			assert(a == nil and b == true and c == 9007199254740993 and math.type(c) == "integer")
+			assert(d == nil and e == 0.25 and f == "a\0b" and g == nil)
+			return c
+		end
+		function Nested(a, b)
+			local value = Contract.Reenter(a)
+			assert(a == 41 and b == "outer")
+			return value
+		end
+		function Count(...) return select("#", ...) end
+	)lua", "contract-arguments");
+	MAHO_TEST_REQUIRE_MSG(Context, Setup.bSucceeded, Setup.ErrorMessage);
+	const std::array Mixed{ FScriptValue::MakeNil(), FScriptValue::MakeBool(true),
+		FScriptValue::MakeInt(9007199254740993LL), FScriptValue::MakeNil(),
+		FScriptValue::MakeDouble(0.25), FScriptValue::MakeString(std::string_view("a\0b", 3)),
+		FScriptValue::MakeNil() };
+	const auto Failed = Script.CallGlobal("Mixed", std::span(Mixed).first(2));
+	MAHO_TEST_CHECK(Context, !Failed.bSucceeded && ContainsFold(Failed.ErrorMessage, "assertion"));
+	const auto Passed = Script.CallGlobal("Mixed", Mixed);
+	MAHO_TEST_REQUIRE_MSG(Context, Passed.bSucceeded, Passed.ErrorMessage);
+	MAHO_TEST_CHECK(Context, Passed.ReturnValue.AsInt() == 9007199254740993LL);
+	const std::array<FScriptValue, 64> Many{};
+	MAHO_TEST_CHECK(Context, Script.CallGlobal("Count", Many).ReturnValue.AsInt() == 64);
+
+	MAHO_TEST_REQUIRE(Context, Script.RegisterNativeFunction("Contract", "Reenter",
+		[&Script](std::span<const FScriptValue> Args)
+		{
+			const std::array Inner{ FScriptValue::MakeInt(Args.size() == 1 ? Args[0].AsInt() + 1 : -1) };
+			return Script.CallGlobal("OnTick", Inner).ReturnValue;
+		}));
+	const std::array Outer{ FScriptValue::MakeInt(41), FScriptValue::MakeString("outer") };
+	const auto Nested = Script.CallGlobal("Nested", Outer);
+	Script.UnregisterNativeModule("Contract");
+	MAHO_TEST_REQUIRE_MSG(Context, Nested.bSucceeded, Nested.ErrorMessage);
+	MAHO_TEST_CHECK(Context, Nested.ReturnValue.AsInt() == 42);
+
+	const std::array Step{ FScriptValue::MakeDouble(KFixedDeltaSeconds) };
+	constexpr int Calls = 4096;
+	const auto Measure = [&](std::span<const FScriptValue> Args)
+	{
+		const auto Warmup = Script.CallGlobal("OnTick", Args);
+		MAHO_TEST_CHECK(Context, Warmup.bSucceeded);
+		const auto Before = FMemory::CaptureSnapshot();
+		for (int I = 0; I < Calls; ++I)
+		{
+			const auto Result = Script.CallGlobal("OnTick", Args);
+			MAHO_TEST_CHECK(Context, Result.bSucceeded && (Args.empty() ? Result.ReturnValue.IsNil()
+				: Result.ReturnValue.AsNumber() == KFixedDeltaSeconds));
+		}
+		return FMemory::CaptureSnapshot().TotalAllocCount - Before.TotalAllocCount;
+	};
+	const auto Empty = Measure({});
+	const auto Fixed = Measure(Step);
+#if MAHO_WITH_STATS
+	Context.Report("OnTick " + std::to_string(Calls) + " calls, empty allocations=" + std::to_string(Empty)
+		+ ", fixed delta allocations=" + std::to_string(Fixed));
+	MAHO_TEST_CHECK(Context, Fixed == Empty);
+#if defined(MAHO_BUILD_RELEASE)
+	// Debug standard-library builds can also allocate iterator-tracking proxies.
+	MAHO_TEST_CHECK(Context, Fixed == 0);
+#endif
+#else
+	MAHO_TEST_CHECK(Context, Fixed == 0 && Empty == 0);
+#endif
+}
+
 void CheckModuleLifecycleAndTeardown(::Maho::Test::FCaseContext& Context, IScriptService& Script,
 	IScriptBindingsService& Bindings, const std::filesystem::path& ModulePath)
 {
@@ -792,6 +869,11 @@ void RunScriptGameplayContract(::Maho::Test::FCaseContext& Context)
 	}
 
 	// ── the module lifecycle + the teardown contract ────────────────────────────────────────────
+	CheckArgumentForwarding(Context, *Script);
+	if (Context.IsAborted())
+	{
+		return;
+	}
 	const std::filesystem::path ModulePath = WriteScript(Scratch.Get(), "ModuleFixture.lua", KModuleScript);
 	MAHO_TEST_REQUIRE(Context, !ModulePath.empty());
 	CheckModuleLifecycleAndTeardown(Context, *Script, *Bindings, ModulePath);
