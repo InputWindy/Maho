@@ -11,6 +11,8 @@
 | P2 | 块容量保守，变更查询重复匹配，控制器重复传播，触发器重复排序 | 负载和使用路径决定收益，需单独验证 |
 | P2 | 流送计划全量扫描与优先级契约不一致 | 当前播放器挂载分区，未发现逐步调用流送泵 |
 
+上述风险描述审计开始时的状态。写戳、读路径、跨格漏项、根变换重复传播与计时范围标注已在第一批修复。其余工作见[工单与复核数据](ME03_WORK_ORDERS.md)。
+
 ## 写入顺序和增量读取
 
 `Main.cpp:2931–2995` 按输入、Lua Tick、`Gameplay.Advance`、`World->BuildFrame`、等待、提交、观测的顺序执行。`GameplaySession.h:176–180` 调用 `WorldObjects.h:124–139,205–215`，经 `GameWorld/Public/GameWorld/IGameWorld.h:478–488` 和 `ECS/Public/ECS/IECS.h:305–319` 取得可写组件。`ECS/Private/ArchetypeStorage.cpp:788–811` 立即给整块的对应列盖写戳。直到 `GameWorld/Private/GameWorldModule.cpp:463–484` 才调用 `BeginFrame`，由 `ECS/Private/ECSModule.cpp:150–154` 更新写版本。
