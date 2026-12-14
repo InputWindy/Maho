@@ -20,7 +20,10 @@ struct FEntityColumnStats
 };
 
 /// One owner per plan. Serialize collection and journal access, and keep the
-/// structure stable through every callback. A slice expires on callback return.
+/// structure stable through every callback. User callbacks must not retain
+/// slices after returning. Only TEntityBatches may internally borrow these
+/// registry-backed slices through its blocking join, while holding exclusive
+/// phase access and keeping the registry structure stable.
 /// Either own the phase exclusively or declare claims on the surrounding task.
 /// The owner separately declares any external resources and structural barriers.
 template <typename... TAccesses> requires Detail::CChunkAccesses<TAccesses...>
