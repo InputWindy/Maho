@@ -1,6 +1,6 @@
 # ME-03　模拟正确性与资源边界
 
-2026-12-14 · 基线 `31a60ac` · [D14–D18](ME03_DATA_ORIENTED_DESIGN.md) 的行为约定与验收工单
+2026-12-14 · 基线 `31a60ac` · [D14–D18](ME03_DATA_ORIENTED_DESIGN.md) 的行为约定与验收工单 · [首批实现、迁移说明与实测](ME03_ECS_VALIDATION.md)
 
 ## 六个必须能判定对错的场景
 
