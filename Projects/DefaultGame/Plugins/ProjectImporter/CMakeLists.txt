@@ -32,8 +32,8 @@
 #   - EVERY service this plugin drives (`IGameWorld`, `ISceneMirror`, `IRenderKitService`,
 #     `IRenderService`, `IStandardAssetCodecService`, `IMaterialService`, `IWorldPartitionService`) is
 #     resolved through `Maho::GetService<T>()` at the moment it is used, which is what makes the whole
-#     import path optional: a process with no `RenderKit.dll` still gets the entities, it simply gets no GPU
-#     handles;
+#     import path optional: a simulation-only import creates the same ECS parts without GPU
+#     handles, while presentations require the render stack;
 #   - `MiniJson.h` / `GlbLoader.h` / `MaterialAssetJson.h` are PRIVATE headers: no other plugin, no other
 #     sample and no public header of this plugin may include them. They are the importer's own byte-level
 #     readers.

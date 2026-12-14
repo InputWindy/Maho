@@ -167,8 +167,6 @@ private:
 	[[nodiscard]] bool SpawnInstances();
 	/// @brief How many resolved materials use `ShadingModel` (`0` / `1` / `2` / `3` / `4`).
 	[[nodiscard]] std::size_t CountShadingModel(std::uint32_t ShadingModel) const noexcept;
-	/// @brief The triangles the GPU mesh `MeshId` really draws (`0` when the id is unknown).
-	[[nodiscard]] std::uint32_t SubMeshTriangleCount(std::uint32_t MeshId) const noexcept;
 	/// @brief `true` when material slot `SlotIndex` of `Instance` is a leftover EDITOR white-box surface.
 	[[nodiscard]] bool IsBlockoutSlotMaterial(const Maho::FProjectInstanceDesc& Instance,
 		std::uint32_t SlotIndex) const noexcept;

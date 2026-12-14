@@ -30,7 +30,9 @@
 
 #include <ProjectImporter/ProjectImporterTypes.h>
 
+#include <Components/StandardComponents.h>
 #include <Core/Module/ServiceRegistry.h>
+#include <ECS/IECS.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -73,6 +75,31 @@ struct FProjectImportConfig
 	/// `EmptyWorldNotAllowed` diagnostic, because a host that expected a level must not silently get an
 	/// empty one; a host that accepts one sets it to `true` and gets a successful, honest empty import.
 	bool bAllowEmptyWorld = false;
+
+	/// @brief Decode and instantiate the native package without any presentation services.
+	/// Required references, geometry, identities and cameras follow the same import rules.
+	bool bSimulationOnly = false;
+
+	/// @brief Reject anonymous logical objects when a caller needs stable cross-run references.
+	bool bRequireInstanceIds = false;
+};
+
+/// @brief A live ECS slot of a logical instance. The handle is valid only for this world lifetime.
+struct FProjectInstancePart
+{
+	std::uint32_t MaterialSlotIndex = 0;
+	FEntity       Entity{};
+	FEntityGuid   Guid{};
+};
+
+/// @brief One instance in manifest order. The index is a source lookup, never a persistent ID.
+/// Legacy packages leave both master and part GUIDs invalid. Filtered parts have no live entry.
+struct FProjectLogicalInstance
+{
+	std::size_t                       ManifestIndex = 0;
+	FEntityGuid                       MasterGuid{};
+	FTransformComponent               InitialTransform{};
+	std::vector<FProjectInstancePart> Parts;
 };
 
 /// @brief What the import produced: the host reads this and never has to assemble anything itself.
@@ -99,7 +126,7 @@ struct FProjectImportResult
 	/// @brief `glb mesh id` -> the GPU mesh its FIRST slot uploaded (the legacy one-mesh view).
 	std::unordered_map<std::string, std::uint32_t> MeshIds;
 
-	/// @brief `glb mesh id` -> EVERY uploaded material slot, in slot order (the render view).
+	/// @brief `glb mesh id` -> EVERY decoded slot. In CPU mode the GPU mesh id stays invalid.
 	std::unordered_map<std::string, std::vector<FProjectMeshSlot>> MeshSlots;
 
 	/// @brief GPU mesh id -> the triangles it draws (the cluster estimate's input).
@@ -120,6 +147,9 @@ struct FProjectImportResult
 
 	/// @brief `true` when this world was loaded through the WHOLE-MESH path (see `WorldAssets.cpp`).
 	bool bWholeMeshWorld = false;
+
+	/// @brief Live logical objects with their actual part handles, independent of GPU uploads.
+	std::vector<FProjectLogicalInstance> LogicalInstances;
 
 	/// @brief The GPU texture of `TextureId` (`{}` when the bundle declared no such texture).
 	[[nodiscard]] FRHITextureHandle FindTexture(std::string_view TextureId) const
@@ -172,8 +202,8 @@ struct FProjectImportResult
 /// @brief The importer service: one import, one release, one per-frame light re-rank.
 ///
 /// Lifetime / ownership rule: this plugin owns NO service's lifetime. Every renderer / ECS / partition
-/// pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a CLI process with no
-/// `RenderKit.dll` still runs the whole import path minus the GPU handles), and `ReleaseWorld` only frees
+/// pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a simulation host
+/// can import without presentation services by setting `bSimulationOnly`), and `ReleaseWorld` only frees
 /// what `ImportWorld` itself created.
 class IProjectImporter
 {

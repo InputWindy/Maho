@@ -1,5 +1,8 @@
 /// @file
-/// @brief `MahoGamePlayer` -- the ONE DefaultGame host executable, in both of its modes.
+/// @brief MahoGamePlayer -- one world loop shared by simulation and presentation.
+///
+/// SIMULATION (--simulate, with or without scripts): the CPU-only module set drives fixed
+/// steps and retains the logical viewport, without loading any platform or graphics plugin.
 ///
 /// PRESENTATION (zero script DLLs on disk):
 ///   boots the Runtime presentation modules only (`Paths` .. `ProjectImporter`), loads a native Studio
@@ -35,8 +38,8 @@
 ///
 /// LIFECYCLE NOTE (load-bearing): `FEngineRuntime::Run` unloads every module before it returns, so the
 /// whole honest teardown -- world release, service shutdowns, the R13/R14 counter reads, the capture
-/// promotion and the report -- happens INSIDE the final frame callback, while the services are still
-/// loaded. Nothing in this file touches a service pointer after `Run` returns.
+/// promotion -- happens inside the final callback. CPU-only report serialization can follow Run
+/// after frame-end trace notifications and module unload. It never uses a released service.
 ///
 /// Everything the player drives is resolved through `Maho::GetService<T>()` on a header-only
 /// `*.Interfaces` target, so this executable links NO plugin import library (R3).
@@ -837,6 +840,7 @@ struct FOutputRequest
 struct FRunOptions
 {
 	bool bDemo          = false;
+	bool bSimulate      = false;
 	bool bHeadless      = false;
 	bool bHdrPipeline   = true;
 	bool bNoScripts     = false;
@@ -965,6 +969,8 @@ struct FReport
 	bool        bPipelineCacheUsed  = false;
 	bool        bPipelineCacheSaved = false;
 
+	std::vector<std::string>     InstalledModules;
+	bool                         bVulkanLoadedAtFinalization = false;
 	std::vector<std::string>     Failures;
 	std::vector<std::string>     Notes;
 	std::vector<FPlayerCheck>    Checks;
@@ -1047,7 +1053,7 @@ struct FPlayerPerf
 			"{{\"schemaVersion\":1,\"complete\":{},\"warmupSteps\":{},\"requestedSteps\":{},"
 			"\"context\":{{\"buildType\":\"{}\",\"workerCount\":{},\"worldModeType\":{},"
 			"\"scriptModeType\":{},\"scheduledInputSha256\":\"{}\",\"shaderRevision\":{},"
-			"\"width\":{},\"height\":{},\"headless\":{},\"startupMs\":{},\"framesCompleted\":{},"
+			"\"width\":{},\"height\":{},\"headless\":{},\"simulationOnly\":{},\"startupMs\":{},\"framesCompleted\":{},"
 			"\"fixedDeltaSeconds\":{},\"timeBudgetMs\":null,\"memoryBudgetBytes\":null}},"
 			"\"simulationScope\":\"input + script + world through post-simulation barrier\","
 			"\"memoryScope\":\"process FMemory including measurement and rendering\","
@@ -1061,13 +1067,13 @@ struct FPlayerPerf
 #endif
 			WorkerCount, JsonQuoted(WorldModeName(Report.WorldMode)), JsonQuoted(ScriptModeName(Report.ScriptMode)),
 			InputHash.Finalize256().ToHexString(), JsonQuoted(Report.ShaderRevision),
-			Options.Width, Options.Height, Options.bHeadless, Report.StartupMs, Report.FramesCompleted,
+			Options.Width, Options.Height, Options.bHeadless, Options.bSimulate, Report.StartupMs, Report.FramesCompleted,
 			Options.FixedDeltaSeconds);
 		Json += Metrics.ToJson();
 		Json += ",\"trace\":";
 		Json += Options.bTrace ? Maho::SimulationPerf::BuildTraceJson() : "null";
-		Json += std::format(",\"gpu\":{{\"observedFrames\":{},\"truncated\":{},\"passes\":[",
-			GpuFrames, bGpuTruncated);
+		Json += std::format(",\"gpu\":{{\"requested\":{},\"observedFrames\":{},\"truncated\":{},\"passes\":[",
+			Options.bTrace && !Options.bSimulate, GpuFrames, bGpuTruncated);
 		for (const auto& Pass : Gpu)
 		{
 			if (&Pass != &Gpu.front())
@@ -1148,6 +1154,7 @@ private:
 	[[nodiscard]] bool LoadShaderLibrary();
 	[[nodiscard]] bool CreatePlatformWindow();
 	[[nodiscard]] bool CreateDevice();
+	[[nodiscard]] bool InitializeAssets();
 	[[nodiscard]] bool CreateRenderStack();
 	[[nodiscard]] bool LoadContent();
 	[[nodiscard]] bool LoadDemoWorld();
@@ -1407,7 +1414,23 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	}
 
 	// ── (4) Flags / numbers, with every conversion checked ────────────────────────────────────
-	Options.bHeadless      = CommandLine.GetBool("headless", false);
+	// Simulation has a logical viewport, but no display device. Reject conflicting
+	// requests before any output file can be written or device created.
+	Options.bSimulate = CommandLine.GetBool("simulate", false);
+	// An unrecognized boolean returns its supplied default, hence two defaults
+	// distinguish malformed input from both explicit true and explicit false.
+	if (CommandLine.Has("simulate") && Options.bSimulate != CommandLine.GetBool("simulate", true))
+	{
+		Fail("CliInvalidValue: --simulate expects a boolean");
+		return false;
+	}
+	if (Options.bSimulate && (CommandLine.GetBool("headless", false) || CommandLine.Has("capture")
+		|| CommandLine.Has("shader-library") || CommandLine.Has("pipeline-cache") || CommandLine.Has("hdr")))
+	{
+		Fail("CliConflictingSources: --simulate cannot request offscreen rendering or graphics options");
+		return false;
+	}
+	Options.bHeadless      = Options.bSimulate || CommandLine.GetBool("headless", false);
 	Options.bHdrPipeline   = CommandLine.GetBool("hdr", true);
 	Options.bNoScripts     = CommandLine.GetBool("no-scripts", false);
 	Options.bShadowCopy    = CommandLine.GetBool("shadow-copy", false);
@@ -1479,7 +1502,7 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	}
 	if (Options.bFramesUnlimited && Options.bHeadless)
 	{
-		Fail("CliInvalidValue: --frames=0 (unlimited) cannot be combined with --headless: an unbounded "
+		Fail("CliInvalidValue: --frames=0 (unlimited) cannot be combined with --headless or --simulate: an unbounded "
 			"headless run can never terminate");
 		return false;
 	}
@@ -1616,16 +1639,20 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 		return false;
 	}
 
-	// ── (9) The startup batch: presentation modules always, script modules only when present ──
-	static constexpr const char* KPresentationModules[] = {
-		"Paths", "Name", "Config", "Log", "Platform", "VFS", "Reflect", "Archive", "Asset",
-		"StandardAssets", "RHI", "ShaderProgram", "Render", "Material", "Atmosphere", "PostProcess",
-		"ECS", "WorldPartition", "GameWorld", "SceneMirror", "RenderKit", "SceneRenderer",
-		"ProjectImporter",
-	};
-	for (const char* ModuleName : KPresentationModules)
+	// Keep one CPU module closure for both paths. Display plugins are resolved only
+	// for rendered runs. InstallBatch determines actual startup order by dependency.
+	for (const char* ModuleName : { "Paths", "Name", "Config", "Log", "VFS", "Reflect", "Archive",
+		"Asset", "StandardAssets", "ECS", "WorldPartition", "GameWorld", "ProjectImporter" })
 	{
 		Options.StartupModules.push_back(ModuleDllPath(ModuleName));
+	}
+	if (!Options.bSimulate)
+	{
+		for (const char* ModuleName : { "Platform", "RHI", "ShaderProgram", "Render", "Material",
+			"Atmosphere", "PostProcess", "SceneMirror", "RenderKit", "SceneRenderer" })
+		{
+			Options.StartupModules.push_back(ModuleDllPath(ModuleName));
+		}
 	}
 	if (Options.bBuildScriptModules)
 	{
@@ -1635,7 +1662,7 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	}
 	else
 	{
-		Note("script plugins are not in the startup batch: Presentation mode (zero script DLLs loaded)");
+		Note("zero script DLLs requested in the startup batch");
 	}
 	return true;
 }
@@ -1722,7 +1749,7 @@ bool FPlayer::ResolveScriptCapability()
 		// `--require-script` run against an archive DEFERS that decision to `LoadScripts` (which refuses
 		// with `ScriptLoadFailed` when the staged tree really has no entry point).
 		|| (!Options.PakPath.empty() && Options.bRequireScript);
-	Options.bBuildScriptModules = true;
+	Options.bBuildScriptModules = !Options.bSimulate || bHasEntryPoint;
 	Options.ScriptMode          = bHasEntryPoint ? EScriptModeType::Scripted : EScriptModeType::None;
 	Options.bScripted           = bHasEntryPoint;
 
@@ -1991,6 +2018,17 @@ bool FPlayer::CreateDevice()
 	return true;
 }
 
+bool FPlayer::InitializeAssets()
+{
+	if (Services.World == nullptr || Services.Asset == nullptr || !Services.Asset->Initialize())
+	{
+		Fail("AssetInitFailed: required world or asset service unavailable");
+		return false;
+	}
+	bAssetStarted = true;
+	return true;
+}
+
 bool FPlayer::CreateRenderStack()
 {
 	if (Services.Render == nullptr)
@@ -2018,14 +2056,9 @@ bool FPlayer::CreateRenderStack()
 	}
 	bRenderStarted = true;
 
-	if (Services.Asset != nullptr)
+	if (!InitializeAssets())
 	{
-		if (!Services.Asset->Initialize())
-		{
-			Fail("AssetInitFailed: IAssetService::Initialize failed");
-			return false;
-		}
-		bAssetStarted = true;
+		return false;
 	}
 
 	if (Services.Post != nullptr)
@@ -2078,14 +2111,15 @@ bool FPlayer::CreateRenderStack()
 
 bool FPlayer::LoadDemoWorld()
 {
-	if (Services.World == nullptr || Services.Kit == nullptr)
+	if (Services.World == nullptr || (!Options.bSimulate && Services.Kit == nullptr))
 	{
 		Fail("DemoInitFailed: the world or the render kit is unavailable");
 		return false;
 	}
 
-	const std::uint32_t CubeMeshId = Services.Kit->GetBuiltinMeshId(0); // 0 == `EBuiltinMesh::Cube`
-	if (CubeMeshId == Maho::KInvalidMeshId)
+	// The same scene data is retained on the CPU. Only a renderer owns GPU mesh IDs.
+	const std::uint32_t CubeMeshId = Options.bSimulate ? Maho::KInvalidMeshId : Services.Kit->GetBuiltinMeshId(0);
+	if (!Options.bSimulate && CubeMeshId == Maho::KInvalidMeshId)
 	{
 		Fail("DemoInitFailed: the render kit has no built-in cube mesh");
 		return false;
@@ -2281,6 +2315,7 @@ bool FPlayer::LoadImportedWorld(const std::filesystem::path& ProjectDir)
 	Maho::FProjectImportConfig Config;
 	Config.ProjectDir      = ProjectDir;
 	Config.bMountStreaming = true;
+	Config.bSimulationOnly = Options.bSimulate;
 	// The host ACCEPTS a legal empty world (a benchmark bundle that only ships an environment), and the
 	// import still reports `Manifest.bEmptyWorld` so the run states which world it really got.
 	Config.bAllowEmptyWorld = true;
@@ -2762,6 +2797,10 @@ bool FPlayer::RunFrames()
 	{
 		Fail("FrameLoopFailed: the frame loop ended without reaching its finalization boundary");
 	}
+	if (Options.bSimulate && Runtime.GetModules().InstalledCount() != 0u)
+	{
+		Fail("SimulationShutdownFailed: runtime modules remain installed");
+	}
 	if (bProfiling)
 	{
 		bool Complete = false;
@@ -2775,6 +2814,9 @@ bool FPlayer::RunFrames()
 		{
 			Fail("PerfCaptureIncomplete: failed run, partial window or truncated trace");
 		}
+	}
+	if (bProfiling || Options.bSimulate)
+	{
 		bReportWritten = WriteReport();
 	}
 	return Report.Failures.empty();
@@ -2794,7 +2836,12 @@ void FPlayer::SnapshotSceneCounters()
 	{
 		Report.MeshCount = static_cast<std::uint64_t>(Services.Render->GetLiveMeshGeometryCount());
 	}
-	if (Services.Mirror != nullptr)
+	if (Options.bSimulate && Services.World != nullptr)
+	{
+		Report.InstanceCount = Services.World->Query().WithAll<Maho::FTransformComponent,
+			Maho::FMeshRenderComponent>().Count();
+	}
+	else if (Services.Mirror != nullptr)
 	{
 		const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
 			Services.Mirror->AcquireLatestSnapshot();
@@ -3141,6 +3188,10 @@ void FPlayer::FinalizeRun()
 	}
 	bFinalized = true;
 
+#if defined(_WIN32)
+	// Inspect the process before any plugin is released. GetModuleHandle never loads a DLL.
+	Report.bVulkanLoadedAtFinalization = ::GetModuleHandleW(L"vulkan-1.dll") != nullptr;
+#endif
 	// The counters describe the frame that was really drawn, so they are read before the save / load
 	// round trip replaces the world.
 	SnapshotSceneCounters();
@@ -3205,7 +3256,7 @@ void FPlayer::FinalizeRun()
 
 	Report.Status = Report.Failures.empty() ? "Succeeded" : "Failed";
 	// Include the capture outcome. Trace has not yet seen the final frame end here.
-	if (bFramesAttempted && !Options.PerfPath.empty())
+	if (bFramesAttempted && (!Options.PerfPath.empty() || Options.bSimulate))
 	{
 		return;
 	}
@@ -3228,7 +3279,7 @@ bool FPlayer::WriteReport()
 	{
 		Report.ShaderMode = "spirv-only";
 	}
-	if (Report.ShaderRevision.empty())
+	if (!Options.bSimulate && Report.ShaderRevision.empty())
 	{
 		Report.ShaderRevision = std::string(Maho::KShaderRevisionHex);
 	}
@@ -3241,6 +3292,16 @@ bool FPlayer::WriteReport()
 	Json += "  \"worldModeType\": " + JsonQuoted(WorldModeName(Report.WorldMode)) + ",\n";
 	Json += "  \"cameraSourceType\": " + JsonQuoted(CameraSourceName(Report.CameraSource)) + ",\n";
 	Json += "  \"scriptModeType\": " + JsonQuoted(ScriptModeName(Report.ScriptMode)) + ",\n";
+	Json += "  \"simulationOnly\": " + std::string(Options.bSimulate ? "true" : "false") + ",\n";
+	if (Options.bSimulate && bFramesAttempted)
+	{
+		Json += "  \"modulesAfterShutdown\": " + std::to_string(Runtime.GetModules().InstalledCount()) + ",\n";
+	}
+#if defined(_WIN32)
+	Json += "  \"vulkanLoadedAtFinalization\": "
+		+ std::string(Report.bVulkanLoadedAtFinalization ? "true" : "false") + ",\n";
+#endif
+	Json += "  \"installedModules\": " + JsonStringArray(Report.InstalledModules) + ",\n";
 	Json += "  \"shaderMode\": " + JsonQuoted(Report.ShaderMode) + ",\n";
 	Json += "  \"shaderRevision\": " + JsonQuoted(Report.ShaderRevision) + ",\n";
 	Json += "  \"shaderLibrary\": " + JsonQuoted(Report.ShaderLibraryPath) + ",\n";
@@ -3414,11 +3475,11 @@ int FPlayer::Execute(int Argc, char** Argv)
 	Report.ContentDir        = Options.ContentDirText;
 	Report.PakPath           = Options.PakText;
 	Report.PipelineCachePath = Options.PipelineCacheText;
-	Report.ShaderLibraryPath = Options.ShaderLibraryText;
+	Report.ShaderLibraryPath = Options.bSimulate ? "" : Options.ShaderLibraryText;
 	Report.WindowWidth       = Options.Width;
 	Report.WindowHeight      = Options.Height;
-	Report.ShaderMode        = "spirv-only";
-	Report.ShaderRevision    = std::string(Maho::KShaderRevisionHex);
+	Report.ShaderMode        = Options.bSimulate ? "none" : "spirv-only";
+	Report.ShaderRevision    = Options.bSimulate ? "" : std::string(Maho::KShaderRevisionHex);
 
 	// ── Boot the process: the startup batch already reflects the probed capability ─────────────
 	{
@@ -3459,19 +3520,22 @@ int FPlayer::Execute(int Argc, char** Argv)
 	}
 
 	ResolveServices();
-
-	bProceed = LoadShaderLibrary();
-	if (bProceed)
+	Report.InstalledModules = Runtime.GetModules().ListInstalled();
+	if (Options.bSimulate)
 	{
-		bProceed = CreatePlatformWindow();
+		if (Services.Platform || Services.Rhi || Services.Shaders || Services.Render || Services.Mirror
+			|| Services.Kit || Services.Material || Services.Atmosphere || Services.Post)
+		{
+			Fail("SimulationIsolationFailed: display services present in CPU-only runtime");
+		}
+		else
+		{
+			bProceed = InitializeAssets();
+		}
 	}
-	if (bProceed)
+	else
 	{
-		bProceed = CreateDevice();
-	}
-	if (bProceed)
-	{
-		bProceed = CreateRenderStack();
+		bProceed = LoadShaderLibrary() && CreatePlatformWindow() && CreateDevice() && CreateRenderStack();
 	}
 	if (bProceed)
 	{
