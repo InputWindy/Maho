@@ -152,6 +152,8 @@ endfunction()
 
 # ── The long-lived mechanism cases (baseline contracts retained by ME-01) ───────────────────────
 maho_add_contract_test("Math.GeometryBoundaries"            Private/MathGeometryTests.cpp)
+maho_add_contract_test("Simulation.Character"               Private/SimulationGameplayTests.cpp)
+maho_add_contract_test("Simulation.Camera"                  Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("Simulation.StepCommands"            Private/SimulationCommandTests.cpp)
 maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)
