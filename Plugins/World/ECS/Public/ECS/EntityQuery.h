@@ -17,10 +17,9 @@
 ///                                     gets `LastWriteFrame = GetWriteVersion()` (so `WithChanged<T>`
 ///                                     can filter it out again next frame).
 ///
-/// Every terminal collects the matching 16 KB chunks FIRST (serial setup), then fans them out over the
-/// host's single flat `FTaskSystem` with `GrainSize == 1` (one chunk per task), so the ledger derives
-/// reader/writer ordering between concurrent queries automatically: different components run fully in
-/// parallel, same-component RAW/WAW/WAR serialize. No locks, no nested graph, no private pool.
+/// Synchronous terminals require exclusive access or an outer task with the corresponding claims.
+/// Scheduled terminals register component access on the host task system. They still collect on the
+/// submitting thread, so callers must complete structural changes before binding borrowed views.
 #pragma once
 
 // Safe to include either first or through <ECS/IECS.h>: the ABI types below are declared there, and
@@ -107,64 +106,20 @@ struct TArgResolver
 		"taking a component by value would silently copy it out of the chunk");
 	static_assert(bIsEntity || CComponent<FValue>,
 		"A query lambda component parameter must satisfy CComponent (trivially copyable POD)");
-	static_assert(!(bIsEntity && bIsWrite),
+	static_assert(!bIsEntity || std::is_same_v<TArg, FEntity> || std::is_same_v<TArg, const FEntity&>,
 		"`FEntity` is a read-only handle: take it by value or by `const FEntity&`, never by `FEntity&`");
 	static_assert(bIsEntity || !std::is_empty_v<FValue>,
 		"A zero-byte tag component has no column: filter with `.WithAll<TagT>()` / `.WithNone<TagT>()` "
 		"instead of naming it as a lambda parameter");
-
-	/// @brief The per-chunk column base pointer cached once outside the row loop.
-	using FColumn = std::conditional_t<bIsEntity,
-		const FEntity*,
-		std::conditional_t<bIsWrite, FValue*, const FValue*>>;
-
-	/// @brief Resolves the column base address of `Chunk` (`nullptr` when the chunk does not own it).
-	[[nodiscard]] static FColumn ResolveColumn(const FEntityChunkView& Chunk) noexcept
-	{
-		if constexpr (bIsEntity)
-		{
-			return Chunk.Entities;
-		}
-		else
-		{
-			void* Address = (Chunk.GetColumnDataFn != nullptr)
-				? Chunk.GetColumnDataFn(Chunk.ChunkHandle, TypeToken<FValue>())
-				: nullptr;
-			return static_cast<FColumn>(Address);
-		}
-	}
-
-	/// @brief One element, with the exact value category the lambda parameter expects.
-	[[nodiscard]] static decltype(auto) At(FColumn Column, std::size_t Row) noexcept
-	{
-		return (Column[Row]);
-	}
 };
 
-/// @brief Invokes `F` for every row of ONE chunk, with the columns resolved exactly once per chunk.
-template <typename Fn, typename... TArgs, std::size_t... I>
-void InvokeChunkRowsTyped(Fn& Callable, const FEntityChunkView& Chunk, std::tuple<TArgs...>*,
-	std::index_sequence<I...>)
-{
-	const std::tuple<typename TArgResolver<TArgs>::FColumn...> Columns{
-		TArgResolver<TArgs>::ResolveColumn(Chunk)...
-	};
+/// Each argument represents exactly one column. An in-place update takes one writable span.
+template <typename... Ts>
+inline constexpr bool KUniqueQueryTypes = true;
 
-	const std::size_t Count = Chunk.EntityCount;
-	for (std::size_t Row = 0; Row < Count; ++Row)
-	{
-		Callable(TArgResolver<TArgs>::At(std::get<I>(Columns), Row)...);
-	}
-}
-
-/// @brief Reflection entry point: `Fn`'s parameter list drives the whole per-row dispatch.
-template <typename Fn>
-void InvokeChunkRows(Fn& Callable, const FEntityChunkView& Chunk)
-{
-	using FArgs = typename TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
-	InvokeChunkRowsTyped(Callable, Chunk, static_cast<FArgs*>(nullptr),
-		std::make_index_sequence<std::tuple_size_v<FArgs>>{});
-}
+template <typename First, typename... Rest>
+inline constexpr bool KUniqueQueryTypes<First, Rest...> =
+	(!std::is_same_v<First, Rest> && ...) && KUniqueQueryTypes<Rest...>;
 
 /// @brief Appends `TypeId` only when it is not already present (keeps the query descriptors canonical).
 inline void PushUnique(std::vector<const void*>& Types, const void* TypeId)
@@ -196,53 +151,33 @@ template <typename... TArgs>
 void AppendReflectedSignature(std::tuple<TArgs...>*, std::vector<const void*>& InOutAll,
 	std::vector<const void*>& InOutWrite)
 {
+	static_assert(KUniqueQueryTypes<std::remove_cvref_t<TArgs>...>,
+		"A row query may bind each component only once. Use a single T& for in-place updates.");
 	(AppendReflectedAccess<TArgs>(InOutAll, InOutWrite), ...);
 }
 
-/// @brief One `ScheduleChunk` access: how a `TRead<T>` / `TWrite<T>` becomes a span and a claim.
+/// @brief Both the claim and the span derive from the same access type.
 template <typename TAccess>
 struct TAccessResolver;
 
-template <typename T>
+template <CComponent T>
 struct TAccessResolver<TRead<T>>
 {
+	using FValue = T;
 	static constexpr bool bIsWrite = false;
-
-	[[nodiscard]] static TReadSpan<T> MakeSpan(const FEntityChunkView& Chunk) noexcept
-	{
-		return Chunk.template ReadColumn<T>();
-	}
-
-	static void Append(std::vector<const void*>& InOutAll, std::vector<const void*>& InOutWrite)
-	{
-		PushUnique(InOutAll, TypeToken<T>());
-		(void)InOutWrite;
-	}
 };
 
-template <typename T>
+template <CComponent T>
 struct TAccessResolver<TWrite<T>>
 {
+	using FValue = T;
 	static constexpr bool bIsWrite = true;
-
-	[[nodiscard]] static TWriteSpan<T> MakeSpan(const FEntityChunkView& Chunk) noexcept
-	{
-		return Chunk.template WriteColumn<T>();
-	}
-
-	static void Append(std::vector<const void*>& InOutAll, std::vector<const void*>& InOutWrite)
-	{
-		PushUnique(InOutAll, TypeToken<T>());
-		PushUnique(InOutWrite, TypeToken<T>());
-	}
 };
 
-/// @brief Invokes a `ScheduleChunk` body with `(FEntityChunkView, spans...)`, in access order.
-template <typename Fn, typename... TAccesses>
-void InvokeChunkWithSpans(Fn& Callable, const FEntityChunkView& Chunk)
-{
-	Callable(Chunk, TAccessResolver<TAccesses>::MakeSpan(Chunk)...);
-}
+template <typename... TAccesses>
+concept CChunkAccesses = sizeof...(TAccesses) > 0
+	&& (!std::is_empty_v<typename TAccessResolver<TAccesses>::FValue> && ...)
+	&& KUniqueQueryTypes<typename TAccessResolver<TAccesses>::FValue...>;
 
 /// @brief Registers every reflected component's ledger claim, so the host orders tasks by memory access.
 /// @note A type in BOTH lists is claimed as a WRITE only (the stronger claim subsumes the read).
@@ -272,8 +207,7 @@ inline void DeclareComponentClaims(FTaskBuilder& Builder, IECSRegistry& Registry
 
 } // namespace Detail
 
-/// @brief Fluent query builder: immutable filters + three terminals (`ForEach` / `ScheduleParallel` /
-///        `ScheduleChunk`) plus the two read-only statistics (`Count` / `ChunkCount`).
+/// @brief Fluent query builder with synchronous and scheduled row and chunk terminals.
 ///
 /// @note The builder is a small value: chaining returns `*this`, so it works directly on the temporary
 ///       returned by `IECSRegistry::Query()`.
@@ -326,7 +260,7 @@ public:
 	void CollectChunks(std::vector<FEntityChunkView>& OutChunks) const
 	{
 		std::vector<const void*> AllTypes     = WithAllTypes;
-		std::vector<const void*> WrittenTypes = WriteTypes;
+		std::vector<const void*> WrittenTypes;
 		CollectChunks(AllTypes, WrittenTypes, OutChunks);
 	}
 
@@ -334,7 +268,7 @@ public:
 	[[nodiscard]] std::size_t Count() const
 	{
 		std::vector<const void*>        InferredAll   = WithAllTypes;
-		std::vector<const void*>        InferredWrite = WriteTypes;
+		std::vector<const void*>        InferredWrite;
 		std::vector<FEntityChunkView>   Chunks;
 		CollectChunks(InferredAll, InferredWrite, Chunks);
 
@@ -350,7 +284,7 @@ public:
 	[[nodiscard]] std::size_t ChunkCount() const
 	{
 		std::vector<const void*>      InferredAll   = WithAllTypes;
-		std::vector<const void*>      InferredWrite = WriteTypes;
+		std::vector<const void*>      InferredWrite;
 		std::vector<FEntityChunkView> Chunks;
 		CollectChunks(InferredAll, InferredWrite, Chunks);
 		return Chunks.size();
@@ -365,7 +299,7 @@ public:
 		using FArgs = typename Detail::TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
 
 		std::vector<const void*> AllTypes     = WithAllTypes;
-		std::vector<const void*> WrittenTypes = WriteTypes;
+		std::vector<const void*> WrittenTypes;
 		Detail::AppendReflectedSignature(static_cast<FArgs*>(nullptr), AllTypes, WrittenTypes);
 
 		std::vector<FEntityChunkView> Chunks;
@@ -374,7 +308,7 @@ public:
 		auto Callable = std::forward<Fn>(Body);
 		for (const FEntityChunkView& Chunk : Chunks)
 		{
-			Detail::InvokeChunkRows(Callable, Chunk);
+			InvokeChunkRows(Callable, Chunk);
 		}
 	}
 
@@ -386,7 +320,7 @@ public:
 		using FArgs = typename Detail::TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
 
 		std::vector<const void*> AllTypes    = WithAllTypes;
-		std::vector<const void*> WrittenTypes = WriteTypes;
+		std::vector<const void*> WrittenTypes;
 		Detail::AppendReflectedSignature(static_cast<FArgs*>(nullptr), AllTypes, WrittenTypes);
 
 		auto Chunks = std::make_shared<std::vector<FEntityChunkView>>();
@@ -410,23 +344,37 @@ public:
 				{
 					for (std::size_t Index = Begin; Index < End; ++Index)
 					{
-						Detail::InvokeChunkRows(*SharedBody, (*Chunks)[Index]);
+						InvokeChunkRows(*SharedBody, (*Chunks)[Index]);
 					}
 				};
 			});
 	}
 
-	/// @brief One task per chunk, calling `Body(FEntityChunkView, spans...)` on the RAW SoA columns.
-	/// @tparam TAccesses `TRead<T>` / `TWrite<T>`, in the same order as the body's span parameters.
-	template <typename... TAccesses, typename Fn>
+	/// @brief Synchronously bind the declared columns once per matched chunk. No submission or claim.
+	///        The caller must own the corresponding access and keep the structure stable.
+	template <typename... TAccesses, typename Fn> requires Detail::CChunkAccesses<TAccesses...>
+	void ForEachChunk(Fn&& Body) const
+	{
+		std::vector<const void*> AllTypes = WithAllTypes;
+		std::vector<const void*> WrittenTypes;
+		(AppendChunkAccess<TAccesses>(AllTypes, WrittenTypes), ...);
+
+		std::vector<FEntityChunkView> Chunks;
+		CollectChunks(AllTypes, WrittenTypes, Chunks);
+		for (const FEntityChunkView& Chunk : Chunks)
+		{
+			InvokeChunkWithSpans<TAccesses...>(Body, Chunk);
+		}
+	}
+
+	/// @brief One task per matched chunk. The body receives (FEntityChunkInfo, spans...) in access order.
+	///        Use TRead<T> / TWrite<T> once per component. It cannot resolve any other column.
+	template <typename... TAccesses, typename Fn> requires Detail::CChunkAccesses<TAccesses...>
 	FTaskHandle ScheduleChunk(FTaskSystem& Tasks, std::string_view Name, Fn&& Body) const
 	{
-		static_assert(sizeof...(TAccesses) > 0,
-			"ScheduleChunk<TAccesses...> needs at least one TRead<T> / TWrite<T> access");
-
-		std::vector<const void*> AllTypes     = WithAllTypes;
-		std::vector<const void*> WrittenTypes = WriteTypes;
-		(Detail::TAccessResolver<TAccesses>::Append(AllTypes, WrittenTypes), ...);
+		std::vector<const void*> AllTypes = WithAllTypes;
+		std::vector<const void*> WrittenTypes;
+		(AppendChunkAccess<TAccesses>(AllTypes, WrittenTypes), ...);
 
 		auto Chunks = std::make_shared<std::vector<FEntityChunkView>>();
 		CollectChunks(AllTypes, WrittenTypes, *Chunks);
@@ -447,7 +395,7 @@ public:
 				{
 					for (std::size_t Index = Begin; Index < End; ++Index)
 					{
-						Detail::InvokeChunkWithSpans<std::remove_cvref_t<Fn>, TAccesses...>(
+						InvokeChunkWithSpans<TAccesses...>(
 							*SharedBody, (*Chunks)[Index]);
 					}
 				};
@@ -455,6 +403,73 @@ public:
 	}
 
 private:
+	template <typename TAccess>
+	static void AppendChunkAccess(std::vector<const void*>& AllTypes, std::vector<const void*>& WrittenTypes)
+	{
+		using FAccess = Detail::TAccessResolver<TAccess>;
+		const auto* Type = TypeToken<typename FAccess::FValue>();
+		Detail::PushUnique(AllTypes, Type);
+		if constexpr (FAccess::bIsWrite)
+		{
+			WrittenTypes.push_back(Type);
+		}
+	}
+
+	// Keep binding private. Handing a mutable resolver to a callback would defeat the access list.
+	template <typename TAccess>
+	[[nodiscard]] static auto BindSpan(const FEntityChunkView& Chunk) noexcept
+	{
+		using T = typename TAccess::FValue;
+		if constexpr (TAccess::bIsWrite)
+		{
+			return Chunk.WriteColumn<T>();
+		}
+		else
+		{
+			return Chunk.ReadColumn<T>();
+		}
+	}
+
+	template <typename... TAccesses, typename Fn>
+	static void InvokeChunkWithSpans(Fn& Callable, const FEntityChunkView& Chunk)
+	{
+		Callable(FEntityChunkInfo{ Chunk.GetEntities(), Chunk.ArchetypeId },
+			BindSpan<Detail::TAccessResolver<TAccesses>>(Chunk)...);
+	}
+
+	template <typename TArg>
+	[[nodiscard]] static auto BindRows(const FEntityChunkView& Chunk) noexcept
+	{
+		using FArg = Detail::TArgResolver<TArg>;
+		if constexpr (FArg::bIsEntity)
+		{
+			return Chunk.Entities;
+		}
+		else
+		{
+			return BindSpan<FArg>(Chunk).data();
+		}
+	}
+
+	template <typename Fn, typename... TArgs, std::size_t... I>
+	static void InvokeChunkRowsTyped(Fn& Callable, const FEntityChunkView& Chunk,
+		std::tuple<TArgs...>*, std::index_sequence<I...>)
+	{
+		const std::tuple Columns{ BindRows<TArgs>(Chunk)... };
+		for (std::size_t Row = 0; Row < Chunk.EntityCount; ++Row)
+		{
+			Callable(std::get<I>(Columns)[Row]...);
+		}
+	}
+
+	template <typename Fn>
+	static void InvokeChunkRows(Fn& Callable, const FEntityChunkView& Chunk)
+	{
+		using FArgs = typename Detail::TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
+		InvokeChunkRowsTyped(Callable, Chunk, static_cast<FArgs*>(nullptr),
+			std::make_index_sequence<std::tuple_size_v<FArgs>>{});
+	}
+
 	/// @brief Resolves the filters into `IECSRegistry::QueryChunksRaw` (which also stamps `WrittenTypes`).
 	void CollectChunks(std::vector<const void*>& AllTypes, std::vector<const void*>& WrittenTypes,
 		std::vector<FEntityChunkView>& OutChunks) const
@@ -480,7 +495,6 @@ private:
 	std::vector<const void*>   WithAllTypes;
 	std::vector<const void*>   WithNoneTypes;
 	std::vector<const void*>   WithAnyTypes;
-	std::vector<const void*>   WriteTypes;
 	std::vector<const void*>   ChangedTypes;
 	std::vector<std::uint64_t> ChangedSince;
 };

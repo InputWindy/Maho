@@ -94,18 +94,40 @@ template <CComponent T>
 	};
 }
 
-/// @brief One matched 16 KB chunk, handed to a caller as a raw SoA view (a pure value ABI).
+namespace Detail
+{
+class FArchetypeStorage;
+}
+
+/// @brief Metadata passed to a typed chunk callback. Only the accompanying spans grant column access.
+struct FEntityChunkInfo
+{
+	std::span<const FEntity> Entities;
+	std::uint32_t ArchetypeId;
+
+	[[nodiscard]] std::size_t Count() const noexcept { return Entities.size(); }
+};
+
+/// @brief Read-only collection result. Borrowed until the next structural change.
+/// Writable columns are bound only by the typed query that declares their access.
 struct FEntityChunkView
 {
+private:
+	friend class Detail::FArchetypeStorage;
+	friend class FEntityQueryBuilder;
 	const void* ChunkHandle = nullptr; ///< opaque storage handle (the chunk itself)
+
+public:
 	const FEntity* Entities = nullptr; ///< dense entity array of this chunk, `EntityCount` long
 	std::uint32_t EntityCount = 0;
 	std::uint32_t ArchetypeId = 0;
 
+private:
 	/// @brief Resolves the base address of a component column (`nullptr` when the chunk has none).
 	/// @note The returned pointer is row-indexed: `Column[Row]` is the component of `Entities[Row]`.
 	void* (*GetColumnDataFn)(const void* ChunkHandle, const void* TypeId) noexcept = nullptr;
 
+public:
 	[[nodiscard]] std::size_t Count() const noexcept { return EntityCount; }
 
 	[[nodiscard]] std::span<const FEntity> GetEntities() const noexcept
@@ -125,7 +147,8 @@ struct FEntityChunkView
 		return TReadSpan<T>(std::span<const T>(Ptr, (Ptr != nullptr) ? EntityCount : 0u));
 	}
 
-	/// @brief Writable view of a component column of this chunk (tag components are rejected).
+private:
+	/// @brief Bind only after this query declared T as written during collection.
 	template <CComponent T>
 	[[nodiscard]] TWriteSpan<T> WriteColumn() const noexcept
 	{
@@ -212,7 +235,8 @@ public:
 
 	[[nodiscard]] virtual bool HasComponentRaw(FEntity Entity, const void* TypeId) const noexcept = 0;
 
-	/// @brief Raw component pointer; `bMarkWritten` stamps the column's `LastWriteFrame`.
+	/// @brief Mutable access requires `bMarkWritten == true`. False returns null. Readers must use
+	///        GetComponentConstRaw. The flag is retained for the existing virtual interface.
 	[[nodiscard]] virtual void* GetComponentRaw(FEntity Entity, const void* TypeId,
 		bool bMarkWritten) noexcept = 0;
 
@@ -362,8 +386,8 @@ public:
 	/// LIVE identity would be silently re-bound to a second part. `IECSRegistry` cannot answer across
 	/// its siblings; the service that owns them all can.
 	///
-	/// @note The generation stamp `CreateEntity` assigns is PROCESS-UNIQUE, so a handle names at most
-	///       one entity for its whole lifetime and this query has one unambiguous answer.
+	/// @note A generation is issued at most once across registries in one loaded ECS module.
+	///       On exhaustion creation fails. Handles must not outlive the module or be persisted.
 	/// @note `O(containers)`, allocation-free, `noexcept`: callable from a `const noexcept` lookup on a
 	///       per-entity code path.
 	[[nodiscard]] virtual bool IsEntityAlive(FEntity Entity) const noexcept = 0;

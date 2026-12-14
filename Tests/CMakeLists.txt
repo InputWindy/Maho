@@ -161,6 +161,7 @@ maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePlugi
 maho_add_contract_test("World.Observation"                  Private/WorldObservationTests.cpp)
 maho_add_contract_test("World.EntityLifecycle"              Private/WorldEntityLifecycleTests.cpp)
 maho_add_contract_test("World.ChunkReuse"                   Private/WorldChunkReuseTests.cpp)
+maho_add_contract_test("World.IdentityAccess"               Private/WorldIdentityAccessTests.cpp)
 maho_add_contract_test("Importer.ManifestAtmosphereAndLux"  Private/ManifestAtmosphereAndLuxTests.cpp)
 maho_add_contract_test("RenderKit.DebugViewBypassesExposure" Private/DebugViewExposureTests.cpp)
 maho_add_contract_test("Atmosphere.GroundRayRadiance"       Private/AtmosphereGroundRayTests.cpp)

@@ -7,9 +7,9 @@
 /// overrun its 16 KB block (no `memcpy` in this file writes past `Storage + KChunkBytes`).
 
 #include "ArchetypeStorage.h"
+#include "EntityGeneration.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <functional>
 #include <utility>
@@ -21,7 +21,7 @@ namespace Detail
 namespace
 {
 
-/// @brief The PROCESS-WIDE source of entity generation stamps.
+/// @brief One generation domain across all registries for the life of this loaded ECS module.
 ///
 /// WHY A PROCESS-WIDE STAMP AND NOT A PER-SLOT COUNTER (this is a correctness requirement, not a taste).
 /// A handle is `{Index, Generation}` and each container allocates `Index` from its OWN free list, so two
@@ -40,14 +40,7 @@ namespace
 ///
 /// The counter is relaxed-atomic because two containers may be created from different threads; the
 /// ORDER of stamps carries no meaning, only their uniqueness.
-[[nodiscard]] std::uint32_t NextEntityGeneration() noexcept
-{
-	static std::atomic<std::uint32_t> Counter{ 0u };
-	const std::uint32_t Value = Counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
-	// `0` is the "invalid handle" generation. On the 2^32-wrap step the source re-issues `1`, which can
-	// only collide with a handle minted 4 billion allocations ago -- long dead by construction.
-	return (Value != 0u) ? Value : 1u;
-}
+constinit FEntityGenerationSource EntityGenerations;
 
 [[nodiscard]] constexpr std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
 {
@@ -378,7 +371,7 @@ bool FArchetypeStorage::IsAliveIndex(std::uint32_t Index, std::uint32_t Generati
 	return Location.bAlive && Location.Generation == Generation;
 }
 
-FEntity FArchetypeStorage::AllocateSlot()
+FEntity FArchetypeStorage::AllocateSlot(std::uint32_t Generation)
 {
 	std::uint32_t Index = 0;
 	if (!FreeIndices.empty())
@@ -394,9 +387,7 @@ FEntity FArchetypeStorage::AllocateSlot()
 
 	FEntityLocation& Location = Locations[Index];
 	Location.bAlive = true;
-	// The stamp is minted HERE and is process-unique (`NextEntityGeneration`): reusing a slot must never
-	// reproduce a live handle, and it must not reproduce one that another container is using either.
-	Location.Generation = NextEntityGeneration();
+	Location.Generation = Generation;
 	return FEntity{ Index, Location.Generation };
 }
 
@@ -407,14 +398,7 @@ void FArchetypeStorage::ReleaseSlot(FEntity Entity)
 	Location.ArchetypeId = KNoArchetype;
 	Location.ChunkIndex  = 0;
 	Location.RowIndex    = 0;
-	// The authoritative stamp is re-minted when the slot is allocated again (`AllocateSlot`), so this
-	// bump only keeps the released row from matching the handle it was released with -- `bAlive` alone
-	// already answers that, and this cannot collide with a live handle because the row is not alive.
-	++Location.Generation;
-	if (Location.Generation == 0)
-	{
-		Location.Generation = 1; // 0 is reserved for "invalid handle"
-	}
+	Location.Generation = 0; // Reuse always takes a fresh generation from the shared domain.
 	FreeIndices.push_back(Entity.Index);
 	if (AliveCount > 0)
 	{
@@ -515,6 +499,15 @@ FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Type
 		return KInvalidEntity;
 	}
 
+	// Reserve only after validating the signature. Refusal cannot consume a slot, allocate a
+	// chunk, stamp a column or leave a partially published row, even when another registry races.
+	const std::uint32_t Generation = EntityGenerations.TryAcquire();
+	if (Generation == 0)
+	{
+		ReportError("ECS: entity generation domain exhausted");
+		return KInvalidEntity;
+	}
+
 	const std::uint32_t ChunkIndex = FindOrAllocateChunk(Archetype);
 	FChunk&             Chunk      = *Archetype.Chunks[ChunkIndex];
 	FChunkHeader&       Header     = *Chunk.Header();
@@ -525,7 +518,7 @@ FEntity FArchetypeStorage::CreateEntity(std::span<const FComponentTypeDesc> Type
 	}
 
 	const std::uint32_t Row    = Header.Count;
-	const FEntity       Entity = AllocateSlot();
+	const FEntity       Entity = AllocateSlot(Generation);
 
 	ChunkEntities(Archetype, Chunk)[Row] = Entity;
 
@@ -596,15 +589,8 @@ void FArchetypeStorage::Clear()
 
 	for (FEntityLocation& Location : Locations)
 	{
-		if (Location.bAlive)
-		{
-			Location.bAlive = false;
-			++Location.Generation;
-			if (Location.Generation == 0)
-			{
-				Location.Generation = 1;
-			}
-		}
+		Location.bAlive = false;
+		Location.Generation = 0;
 		Location.ArchetypeId = KNoArchetype;
 		Location.ChunkIndex  = 0;
 		Location.RowIndex    = 0;
@@ -821,7 +807,7 @@ bool FArchetypeStorage::HasComponent(FEntity Entity, const void* TypeId) const n
 
 void* FArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept
 {
-	if (!IsAlive(Entity) || TypeId == nullptr)
+	if (!bMarkWritten || !IsAlive(Entity) || TypeId == nullptr)
 	{
 		return nullptr;
 	}
@@ -840,14 +826,11 @@ void* FArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool b
 	}
 
 	FChunk& Chunk = *Archetype.Chunks[Location.ChunkIndex];
-	if (bMarkWritten)
-	{
-		Chunk.Header()->LastWriteFrames[Column] = WriteVersion;
-	}
 	if (Archetype.Sizes[Column] == 0)
 	{
 		return nullptr;
 	}
+	Chunk.Header()->LastWriteFrames[Column] = WriteVersion;
 
 	return Chunk.Storage + Archetype.ColumnOffsets[Column]
 		+ static_cast<std::size_t>(Location.RowIndex) * Archetype.Sizes[Column];
