@@ -51,6 +51,8 @@ maho_add_plugin(
 		Public/GameWorld/IGameWorld.h
 		Public/GameWorld/WorldPartDirectory.h
 		Public/GameWorld/WorldObjects.h
+		Public/GameWorld/WorldStreamTypes.h
+		Public/GameWorld/WorldStreaming3d.h
 		Public/GameWorld/WorldObservation.h
 		Public/GameWorld/SimulationClock.h
 		Public/GameWorld/WorldDocumentTypes.h

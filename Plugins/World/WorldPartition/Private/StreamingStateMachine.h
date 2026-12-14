@@ -176,7 +176,8 @@ private:
 	{
 		FCellKey     Key{};
 		double       Distance     = 0.0;
-		std::int32_t Priority     = 0;
+		std::int32_t GridPriority = 0;
+		std::int64_t CellPriority = 0;
 	};
 
 	/// @brief 代理 cell 的"在场/可见"目标（相位 1 只决定在场性，相位 2 才决定可见性）。

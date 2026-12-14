@@ -501,7 +501,7 @@ void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
 		}
 
 		const FActionCandidate Candidate{ Runtime.Desc.Key, Result.Distance,
-			Grid.Priority + Runtime.Desc.Priority };
+			Grid.Priority, Runtime.Desc.Priority };
 
 		switch (Runtime.StateType)
 		{
@@ -589,7 +589,7 @@ void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
 		Residency[Pair.first] = Result.ResidencyType;
 
 		const FActionCandidate Candidate{ Runtime.Desc.Key, Result.Distance,
-			Grid.Priority + LayerPriority + Runtime.Desc.Priority };
+			Grid.Priority, static_cast<std::int64_t>(LayerPriority) + Runtime.Desc.Priority };
 
 		switch (Runtime.StateType)
 		{
@@ -632,16 +632,20 @@ void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
 		}
 	}
 
-	// 升序：距离 → 优先级 → key。`FCellKey` 的全序保证结果与 map 遍历顺序无关。
+	// 升序：距离 → 网格优先级 → 单元优先级（代理含层偏置）→ key。`FCellKey` 的全序保证结果与 map 遍历顺序无关。
 	const auto Ascending = [](const FActionCandidate& Left, const FActionCandidate& Right) noexcept
 	{
 		if (Left.Distance != Right.Distance)
 		{
 			return Left.Distance < Right.Distance;
 		}
-		if (Left.Priority != Right.Priority)
+		if (Left.GridPriority != Right.GridPriority)
 		{
-			return Left.Priority < Right.Priority;
+			return Left.GridPriority < Right.GridPriority;
+		}
+		if (Left.CellPriority != Right.CellPriority)
+		{
+			return Left.CellPriority < Right.CellPriority;
 		}
 		return Left.Key < Right.Key;
 	};
@@ -653,9 +657,13 @@ void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
 		{
 			return Left.Distance > Right.Distance;
 		}
-		if (Left.Priority != Right.Priority)
+		if (Left.GridPriority != Right.GridPriority)
 		{
-			return Left.Priority < Right.Priority;
+			return Left.GridPriority < Right.GridPriority;
+		}
+		if (Left.CellPriority != Right.CellPriority)
+		{
+			return Left.CellPriority < Right.CellPriority;
 		}
 		return Left.Key < Right.Key;
 	};
@@ -814,7 +822,7 @@ void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
 		const FNearestSourceInfo Info =
 			QueryNearestSource(Desc->Bounds, Sources, LayerLoadingRange);
 		const FActionCandidate Candidate{ ProxyKey, Info.OfficalDistance(),
-			Grid.Priority + LayerPriority + Desc->Priority };
+			Grid.Priority, static_cast<std::int64_t>(LayerPriority) + Desc->Priority };
 
 		if (Current == ECellStateType::Loaded && bCanBeVisible)
 		{
