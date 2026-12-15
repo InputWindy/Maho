@@ -68,16 +68,19 @@ maho_add_plugin(
 		Public/GameWorld/ControlValues.h
 		Public/GameWorld/SimulationSchedule.h
 		Public/GameWorld/DoorMotion.h
+		Public/GameWorld/RigidAnimation.h
 		Public/GameWorld/SimulationLOD.h
 		Public/GameWorld/SceneStep3d.h
 		Public/GameWorld/ControlCommands.h
 		Public/GameWorld/SkillExecution.h
 		Public/GameWorld/SkillGroup.h
+		Public/GameWorld/TimedAttribute.h
 		Public/GameWorld/ControlStep.h
 		Public/GameWorld/ScheduledSceneStep3d.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Public/GameWorld/SimulationCharacter.h
 		Public/GameWorld/CharacterMotion.h
+		Public/GameWorld/CharacterPoseMotion.h
 		Public/GameWorld/MotionMix.h
 		Public/GameWorld/SimulationView.h
 		Public/GameWorld/WorldActivity.h

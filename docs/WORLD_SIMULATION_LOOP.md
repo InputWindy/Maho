@@ -91,6 +91,8 @@ Sink 只在 Write 和 Deliver 内有效。并行生产者先写各自暂存，�
 
 以上三行是后续领域验收要求。当前 [World.AbilityIntegration](../Tests/Private/AbilityIntegrationTests.cpp) 已覆盖共享技能与运动合成，[World.ControlStep](../Tests/Private/ControlStepTests.cpp) 已覆盖控制表和不同准备预算。播放器的 [CPU 记录与比较](ME02_RUNTIME_GUIDE.md) 另行验证角色、相机、输入与首处分歧，播放器没有自动切换到此反馈驱动。
 
+[根运动、角色接触与有限期效果](ROOT_MOTION_WORLD_STEP.md)把三方接入同一世界步。五步对照分别检查受阻位姿、后继授权、效果到期与重复修复。
+
 ## 5　本次独立验收
 
 Windows x64、MSVC，在 `118775d` 上加入上述变更。沿用 Runtime 的多配置构建目录，Release 和 Debug 均编译新测试，Shipping 按原目标构建交付产物。三套构建日志无警告、无错误，核对 30 个引擎 C++ 工程的 Level4 及三套产物的 DLL 依赖。未改 Core、Runtime、插件链接或显示路径。未运行渲染回归。
