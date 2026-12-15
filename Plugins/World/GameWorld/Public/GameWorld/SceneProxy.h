@@ -17,6 +17,17 @@ namespace Maho::Simulation
 
 namespace ProxyDetail
 {
+// Both inverse checks cover either operand order of FastTwoSum (UE 5.6
+// DoubleFloatOperations.ush:61-75). Equal rounded differences alone can hide a resize.
+inline bool ExactTranslation(const FBox3d& Before, const FBox3d& After, FVec3d Offset) noexcept
+{
+	const auto Matches = [&](FVec3d A, FVec3d B)
+	{
+		return B - A == Offset && A + Offset == B && B - Offset == A;
+	};
+	return Offset.IsFinite() && Matches(Before.Min, After.Min) && Matches(Before.Max, After.Max);
+}
+
 // MSVC's default PMR resource can resolve new in the CRT. Dispatch
 // through this module's aligned override to include every pool page in
 // FMemory accounting, including backing storage for maps and vectors.
@@ -121,6 +132,21 @@ class FSceneCatalog
 		FSlot Value;
 	};
 
+	struct FRefitPlan
+	{
+		std::size_t Changed{};
+		std::optional<FVec3d> Offset;
+
+		bool Include(const FSceneProxy& Before, const FSceneProxy& After) noexcept
+		{
+			if (Before.bEnabled != After.bEnabled) { return false; }
+			if (!After.bEnabled) { return true; }
+			if (!Offset) { Offset = After.Bounds.Min - Before.Bounds.Min; }
+			return *Offset != FVec3d{} && ProxyDetail::ExactTranslation(Before.Bounds, After.Bounds, *Offset);
+		}
+	};
+	using FRefits = std::array<FRefitPlan, KLanes>;
+
 	static constexpr bool Exact(EProxyType Type) noexcept
 	{
 		return Type == EProxyType::Collision || Type == EProxyType::Trigger;
@@ -155,6 +181,12 @@ public:
 	}
 	/// Old plus new rows of groups merged in the last incremental window.
 	[[nodiscard]] std::size_t ReorderedRows() const noexcept { return Reordered; }
+	/// Leaves visited by a whole-tree refit during the latest publication, including hidden leaves.
+	[[nodiscard]] std::size_t BulkRefitLeaves(EProxyType Type) const noexcept
+	{
+		const auto I = static_cast<std::size_t>(Type);
+		return I < KLanes && Bulk[I] ? State->Regions[I].Size() : 0;
+	}
 	[[nodiscard]] std::size_t MeshCount() const noexcept { return State->Live.Meshes.size(); }
 	[[nodiscard]] std::size_t TreeHeight(EProxyType Type) const noexcept
 	{
@@ -188,6 +220,7 @@ public:
 	{
 		Last = {};
 		Reordered = 0;
+		Bulk = {};
 		if (!SourceGeneration || Library.Registry != &Registry || !World().IsValid()) { return false; }
 		const auto Window = Registry.ReadChanges(After);
 		if (Window.Status != EChangeStatusType::Rebuild && Window.Status != EChangeStatusType::Ready)
@@ -614,7 +647,7 @@ private:
 		return true;
 	}
 
-	bool Prepare(FDirectory& Pending)
+	bool Prepare(FDirectory& Pending, FRefits& Refits)
 	{
 		Changes.clear();
 		Drops.clear();
@@ -637,6 +670,7 @@ private:
 				P.QueryPart = Old.Row.QueryPart;
 				auto& C = Changes.emplace_back(&Old, FSlot(P));
 				if (!ProjectSlot(C.Value, Live.Meshes, Pending.Meshes)) { return false; }
+				++Refits[Old.Lane()].Changed;
 			}
 		}
 		if (Pending.Owners.empty()) { return true; }
@@ -668,7 +702,7 @@ private:
 
 	// No allocations, validation or failure exits beyond this point. Keep all
 	// old groups alive until their last leaf reference has been redirected.
-	void Commit(FDirectory& Pending, std::uint64_t Next) noexcept
+	void Commit(FDirectory& Pending, std::uint64_t Next, FRefits& Refits) noexcept
 	{
 		auto& Live = State->Live;
 		if (!Pending.Meshes.empty()) { Live.Meshes.merge(Pending.Meshes); }
@@ -683,7 +717,19 @@ private:
 				}
 			}
 		}
-		for (auto& C : Changes) { Acquire(*State, C.Value); }
+		// Dirty entities are unique. Without regrouping, each stable key maps to exactly
+		// one old leaf. Only fully covered lanes need projection comparisons.
+		for (std::size_t I = 0; I < KLanes; ++I)
+		{
+			const auto Count = Refits[I].Changed;
+			Bulk[I] = Pending.Owners.empty() && Count > 1 && Count == State->Regions[I].Size();
+		}
+		for (auto& C : Changes)
+		{
+			Acquire(*State, C.Value);
+			const auto I = C.Value.Lane();
+			if (Bulk[I]) { Bulk[I] = Refits[I].Include(C.Target->Row, C.Value.Row); }
+		}
 		for (const auto* S : Drops)
 		{
 			State->Regions[S->Lane()].Remove(S->Leaf);
@@ -697,9 +743,17 @@ private:
 			*Target = S;
 			if (Refit)
 			{
-				State->Regions[S.Lane()].Refit(S.Leaf, Box(S));
+				if (!Bulk[S.Lane()]) { State->Regions[S.Lane()].Refit(S.Leaf, Box(S)); }
 				++Last.Refits;
 			}
+		}
+		for (std::size_t I = 0; I < KLanes; ++I)
+		{
+			if (Bulk[I] && Refits[I].Offset)
+			{
+				State->Regions[I].RefitAll([](std::size_t Ref) noexcept { return Box(FSlot::From(Ref)); });
+			}
+			else { Bulk[I] = false; }
 		}
 		for (auto& [Id, Rows] : Pending.Owners)
 		{
@@ -726,8 +780,9 @@ private:
 	bool Update(std::uint64_t Next)
 	{
 		FDirectory Pending(&State->Pool);
-		if (!Prepare(Pending)) { return false; }
-		if (!Changes.empty() || !Pending.Owners.empty()) { Commit(Pending, Next); }
+		FRefits Refits{};
+		if (!Prepare(Pending, Refits)) { return false; }
+		if (!Changes.empty() || !Pending.Owners.empty()) { Commit(Pending, Next, Refits); }
 		return true;
 	}
 
@@ -742,6 +797,7 @@ private:
 	FChangeCursor After{};
 	FProxyLibrary::FReader ResourceReader{ Library, After };
 	FProxyStats Last{};
+	std::array<bool, KLanes> Bulk{};
 	std::size_t Reordered{};
 	std::vector<FEntity> Dirty;
 	std::vector<FSceneProxy> Scratch;

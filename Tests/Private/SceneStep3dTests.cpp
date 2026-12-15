@@ -407,6 +407,7 @@ void Scale(FContext& Context, IGameWorld& World, FTaskSystem& Tasks, FProbe& Pro
 		const auto Stats = Catalog.Stats();
 		if (Stats.bRebuilt || Stats.Records != Count || Stats.Entities != Count
 			|| Stats.Proxies != Count || Stats.Refits != Count) { return false; }
+		if (Catalog.BulkRefitLeaves(KCollision) != (Count == N ? N : 0)) { return false; }
 		for (std::size_t I = 0; I < Active; ++I)
 		{
 			const auto At = Scene.Origin().ToRelativeFloat(*Moves[I].Position);
@@ -440,8 +441,9 @@ void Scale(FContext& Context, IGameWorld& World, FTaskSystem& Tasks, FProbe& Pro
 	Sparse.Report(Context, "edit10of100000");
 	Rebase.Report(Context, "rebase100000");
 	const auto Stats = Catalog.Stats();
-	Context.Report(std::format("sceneStep rebase100000 records={} entities={} refits={} rebuilt={} poolBytes={} treeBytes={}",
-		Stats.Records, Stats.Entities, Stats.Refits, Stats.bRebuilt, Catalog.PoolBytes(), Catalog.TreeBytes()));
+	Context.Report(std::format("sceneStep rebase100000 records={} entities={} refits={} rebuilt={} poolBytes={} treeBytes={} bulkLeaves={}",
+		Stats.Records, Stats.Entities, Stats.Refits, Stats.bRebuilt, Catalog.PoolBytes(), Catalog.TreeBytes(),
+		Catalog.BulkRefitLeaves(KCollision)));
 }
 
 void PlainScene(FContext& Context, IGameWorld& World, FTaskSystem& Tasks, FProbe& Probe)

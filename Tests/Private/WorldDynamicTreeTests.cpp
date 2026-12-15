@@ -92,6 +92,46 @@ void CheckTraversal(FContext& Context)
 	MAHO_TEST_REQUIRE(Context, Tree.Visit(0.0, nullptr, AtHigh, [](std::size_t Ref) { return Ref == 17; }));
 }
 
+void CheckWholeTree(FContext& Context)
+{
+	FTree Tree;
+	MAHO_TEST_REQUIRE(Context, Tree.Reserve(5));
+	std::array<unsigned, 5> Reads{};
+	const auto Projected = [&](std::size_t Ref) noexcept
+	{
+		++Reads[Ref];
+		return Ref == 2 ? KHidden : Cell(-4.0 * double(Ref), 7, 9);
+	};
+	Tree.RefitAll(Projected);
+	MAHO_TEST_CHECK(Context, std::ranges::count(Reads, 0u) == 5);
+	const auto First = Tree.Insert(0, Cell(0));
+	Tree.RefitAll(Projected);
+	const auto Hit = [&](double X, std::size_t Target)
+	{
+		const auto Enter = [X](const FBox3d& B) { return B.Intersects(Cell(X, 7, 9)) ? 0.0 : 1.0; };
+		return Tree.Visit(0.0, nullptr, Enter, [Target](std::size_t Ref) { return Target == Ref; });
+	};
+	MAHO_TEST_REQUIRE(Context, Reads[0] == 1 && Hit(0, 0));
+	const auto Hole = Tree.Insert(1, Cell(4));
+	const auto Hidden = Tree.Insert(2, Cell(8));
+	const auto Last = Tree.Insert(3, Cell(12));
+	Tree.Remove(Hole);
+	Tree.SetRef(Last, 4);
+	const auto Height = Tree.Height();
+	Reads.fill(0);
+	const auto Before = FMemory::CaptureSnapshot();
+	Tree.RefitAll(Projected);
+	const auto After = FMemory::CaptureSnapshot();
+	MAHO_TEST_CHECK(Context, Before.TotalAllocCount == After.TotalAllocCount && Before.TotalFreeCount == After.TotalFreeCount);
+	constexpr std::array<unsigned, 5> Expected{ 1, 0, 1, 0, 1 };
+	MAHO_TEST_REQUIRE(Context, Reads == Expected && Tree.Height() == Height && Tree.Size() == 3);
+	MAHO_TEST_CHECK(Context, Hit(0, 0) && Hit(-16, 4) && !Hit(-8, 2) && !Hit(-4, 1));
+	Tree.Refit(Hidden, Cell(48, 7, 9));
+	MAHO_TEST_REQUIRE(Context, Hit(48, 2) && Tree.Insert(1, Cell(8, 7, 9)) == Hole && Hit(8, 1));
+	for (const auto Leaf : { First, Hole, Hidden, Last }) { Tree.Remove(Leaf); }
+	MAHO_TEST_CHECK(Context, !Tree.Size());
+}
+
 void CheckPermutations(FContext& Context)
 {
 	// Exercise every combination of insertion order and removal order at five leaves.
@@ -355,6 +395,7 @@ void CheckSparse(FContext& Context)
 void CheckDynamicTree(FContext& Context)
 {
 	CheckTraversal(Context);
+	if (!Context.IsAborted()) { CheckWholeTree(Context); }
 	if (!Context.IsAborted()) { CheckPermutations(Context); }
 	if (!Context.IsAborted()) { CheckFlat(Context); }
 	if (!Context.IsAborted()) { CheckScale(Context, false); }
