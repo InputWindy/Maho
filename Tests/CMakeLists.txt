@@ -178,6 +178,7 @@ maho_add_contract_test("World.SceneDomains"                 Private/SceneDomains
 maho_add_contract_test("World.SceneDomainsScale"            Private/SceneDomains3dTests.cpp)
 maho_add_contract_test("World.RouteScale"                   Private/WorldRouteScaleTests.cpp)
 maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
+maho_add_contract_test("World.SimulationBudget"             Private/SimulationBudgetTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)
 maho_add_contract_test("Runtime.PluginLifecycle"            Private/RuntimePluginLifecycleTests.cpp)
 maho_add_contract_test("World.Observation"                  Private/WorldObservationTests.cpp)
