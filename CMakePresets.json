@@ -93,6 +93,16 @@
       "execution": {
         "noTestsAction": "error"
       }
+    },
+    {
+      "name": "simulation-release",
+      "displayName": "Runtime Release - CPU simulation contracts",
+      "inherits": "runtime-release",
+      "filter": {
+        "include": {
+          "name": "^(Simulation\\.|World\\.|Script\\.|Importer\\.SimulationOnly$)"
+        }
+      }
     }
   ]
 }

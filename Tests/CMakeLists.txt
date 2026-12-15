@@ -169,6 +169,7 @@ maho_add_contract_test("World.ControlCommands"              Private/ControlComma
 maho_add_contract_test("World.SkillExecution"               Private/SkillExecutionTests.cpp)
 maho_add_contract_test("World.SkillGroup"                   Private/SkillGroupTests.cpp)
 maho_add_contract_test("World.ControlStep"                  Private/ControlStepTests.cpp)
+maho_add_contract_test("World.FeedbackStep"                 Private/WorldFeedbackTests.cpp)
 maho_add_contract_test("World.EvolutionIntegration"         Private/EvolutionIntegrationTests.cpp)
 maho_add_contract_test("World.AbilityIntegration"           Private/AbilityIntegrationTests.cpp)
 maho_add_contract_test("World.ScheduleIntegration"          Private/ScheduleIntegrationTests.cpp)

@@ -82,12 +82,17 @@ $run = @('--simulate', '--demo', '--frames=90', '--width=640', '--height=360', '
 
 ## 模拟回归入口和成本
 
-在仓库根目录配置并编译 Runtime Release。以下选择器只运行游戏世界相关的 CPU 测试。`Simulation.Player` 单独复制播放器及依赖，检查 Lua 驱动的角色、相机、失焦和回放差异，不需要着色器库。完整仓库测试中仍有独立的显示验收用例。
+每个独立工作树都能从仓库根目录运行同一份 CPU 回归。首次配置或变更构建配置后执行第一行，代码改动后执行后两行。
 
 ```powershell
-$filter = '^(Simulation\.|World\.|Script\.|Importer\.SimulationOnly$)'
-ctest --preset runtime-release -R $filter --output-on-failure --no-tests=error
+cmake --preset runtime
+cmake --build --preset runtime-release
+ctest --preset simulation-release
 ```
+
+[simulation-release](../CMakePresets.json) 继承 Release 的失败输出与空选择报错，选择 `Simulation.*`、`World.*`、`Script.*` 及 `Importer.SimulationOnly`。新增模拟测试请在 [Tests](../Tests/CMakeLists.txt) 注册，并用 `ctest --preset simulation-release -N` 核对用例确实入选。已有自定义构建目录可给 CTest 追加 `--test-dir <构建目录>`。
+
+[世界模拟反馈闭环](WORLD_SIMULATION_LOOP.md)给出每步输入、状态、逐笔结果和再输入的验收轨迹。单独排查反馈可用 `ctest --preset runtime-release -R '^World\.FeedbackStep$' -V`。`Simulation.Player` 单独复制播放器及依赖，检查 Lua 驱动的角色、相机、失焦和回放差异，不需要着色器库。完整仓库测试中仍有独立的显示验收用例。
 
 | 路径 | 时间 | 空间 |
 |---|---|---|
