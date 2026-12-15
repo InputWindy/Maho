@@ -327,6 +327,23 @@ public:
 		std::span<const FSpatialShape> Shapes, std::span<const FSpatialInstance> Bindings,
 		std::span<const FSpatialKey> Unload)
 	{
+		if (!ValidateBatch(World, ExpectedRevision, NextRevision, Shapes, Bindings, Unload))
+		{
+			return false;
+		}
+		ApplyBatch(NextRevision, Shapes, Bindings, Unload);
+		return true;
+	}
+
+private:
+	// The catalog validates both purpose indices before committing either. Only
+	// scratch storage may change during validation. No writer may intervene.
+	friend class FSceneCatalog;
+
+	[[nodiscard]] bool ValidateBatch(FEntityGuid World, std::uint64_t ExpectedRevision, std::uint64_t NextRevision,
+		std::span<const FSpatialShape> Shapes, std::span<const FSpatialInstance> Bindings,
+		std::span<const FSpatialKey> Unload)
+	{
 		if (!World.IsValid() || World != WorldId || Version != ExpectedRevision || NextRevision <= Version)
 		{
 			return false;
@@ -370,6 +387,12 @@ public:
 		{
 			return false;
 		}
+		return true;
+	}
+
+	void ApplyBatch(std::uint64_t NextRevision, std::span<const FSpatialShape> Shapes,
+		std::span<const FSpatialInstance> Bindings, std::span<const FSpatialKey> Unload) noexcept
+	{
 		for (const auto& S : Shapes)
 		{
 			const auto I = Lookup(KeyOf(S));
@@ -398,9 +421,9 @@ public:
 			Refit(I);
 		}
 		Version = NextRevision;
-		return true;
 	}
 
+public:
 	/// Cold replacement visits the binding table, including unloaded entries.
 	[[nodiscard]] bool ReplaceMesh(FEntityGuid World, std::uint64_t ExpectedRevision,
 		std::uint64_t NextRevision, const FSpatialMesh& Source)
