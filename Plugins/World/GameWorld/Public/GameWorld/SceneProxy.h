@@ -521,6 +521,7 @@ private:
 	FSpatialBackends Backends;
 	FState State;
 	FChangeCursor After{};
+	FProxyLibrary::FReader ResourceReader{ Library, After };
 	FProxyStats Last{};
 	std::vector<FEntity> Dirty;
 	std::vector<FSceneProxy> Scratch;
