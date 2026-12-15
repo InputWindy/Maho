@@ -180,6 +180,7 @@ maho_add_contract_test("World.QueryScale"                   Private/WorldQuerySc
 maho_add_contract_test("World.BatchScale"                   Private/WorldBatchScaleTests.cpp)
 maho_add_contract_test("World.ColumnGrouping"               Private/WorldColumnGroupingTests.cpp)
 maho_add_contract_test("World.ColumnScale"                  Private/WorldColumnScaleTests.cpp)
+maho_add_contract_test("World.EvolutionScale"               Private/EvolutionScaleTests.cpp)
 maho_add_contract_test("World.ActiveScale"                  Private/WorldActiveScaleTests.cpp)
 maho_add_contract_test("World.WorldActivity"                Private/WorldActivityTests.cpp)
 maho_add_contract_test("World.Migration"                    Private/WorldMigrationTests.cpp)
