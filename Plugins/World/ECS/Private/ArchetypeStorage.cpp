@@ -413,10 +413,10 @@ bool FArchetypeStorage::IsAliveIndex(std::uint32_t Index, std::uint32_t Generati
 FEntity FArchetypeStorage::AllocateSlot(std::uint32_t Generation)
 {
 	std::uint32_t Index = 0;
-	if (!FreeIndices.empty())
+	if (FreeHead != KNoFreeSlot)
 	{
-		Index = FreeIndices.back();
-		FreeIndices.pop_back();
+		Index = FreeHead;
+		FreeHead = Locations[Index].NextFree;
 	}
 	else
 	{
@@ -602,9 +602,7 @@ bool FArchetypeStorage::DestroyEntity(FEntity Entity)
 
 	FEntityLocation& Location  = Locations[Entity.Index];
 	FArchetype&      Archetype = *Archetypes[Location.ArchetypeId];
-	// Grow the free list before mutating the chunk. RemoveRow uses pre-reserved
-	// space for the non-full index. The old location is valid until we clear it.
-	FreeIndices.push_back(Entity.Index);
+	// Finish recording the old row before reusing its index as the free link.
 	RemoveRow(Archetype, Location.ChunkIndex, Location.RowIndex);
 	if (Journal)
 	{
@@ -617,7 +615,8 @@ bool FArchetypeStorage::DestroyEntity(FEntity Entity)
 	Location.bAlive     = false;
 	Location.ArchetypeId = KNoArchetype;
 	Location.ChunkIndex  = 0;
-	Location.RowIndex    = 0;
+	Location.NextFree    = FreeHead;
+	FreeHead             = Entity.Index;
 	Location.Generation = 0; // Reuse always takes a fresh generation from the shared domain.
 	if (AliveCount > 0)
 	{
@@ -654,20 +653,12 @@ void FArchetypeStorage::Clear()
 		Archetype->MoreOccupied.clear();
 	}
 
-	for (FEntityLocation& Location : Locations)
-	{
-		Location.bAlive = false;
-		Location.Generation = 0;
-		Location.ArchetypeId = KNoArchetype;
-		Location.ChunkIndex  = 0;
-		Location.RowIndex    = 0;
-	}
-
-	FreeIndices.clear();
-	FreeIndices.reserve(Locations.size());
+	FreeHead = KNoFreeSlot;
 	for (std::uint32_t Index = 0; Index < Locations.size(); ++Index)
 	{
-		FreeIndices.push_back(Index);
+		Locations[Index] = {};
+		Locations[Index].NextFree = FreeHead;
+		FreeHead = Index;
 	}
 	AliveCount = 0;
 	if (Journal)

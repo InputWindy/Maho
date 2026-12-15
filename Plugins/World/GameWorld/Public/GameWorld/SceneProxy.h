@@ -15,6 +15,35 @@
 namespace Maho::Simulation
 {
 
+namespace ProxyDetail
+{
+// MSVC's default PMR resource can resolve new in the CRT. Dispatch
+// through this module's aligned override to include every pool page in
+// FMemory accounting, including backing storage for maps and vectors.
+struct FPoolSource final : std::pmr::memory_resource
+{
+	std::size_t Bytes{};
+
+	void* do_allocate(std::size_t Size, std::size_t Alignment) override
+	{
+		auto* Block = ::operator new(Size, std::align_val_t{ Alignment });
+		Bytes += Size;
+		return Block;
+	}
+
+	void do_deallocate(void* Block, std::size_t Size, std::size_t Alignment) noexcept override
+	{
+		Bytes -= Size;
+		::operator delete(Block, std::align_val_t{ Alignment });
+	}
+
+	bool do_is_equal(const std::pmr::memory_resource& Other) const noexcept override
+	{
+		return this == &Other;
+	}
+};
+} // namespace ProxyDetail
+
 class FSceneCatalog
 {
 	using FAffine = FSpatialIndex::FAffine;
@@ -66,38 +95,12 @@ class FSceneCatalog
 		FMeshes Meshes;
 	};
 
-	// MSVC's default PMR resource can resolve new in the CRT. Dispatch
-	// through this module's aligned override to include every pool page in
-	// FMemory accounting, including backing storage for maps and vectors.
-	struct FPoolSource final : std::pmr::memory_resource
-	{
-		std::size_t Bytes{};
-
-		void* do_allocate(std::size_t Size, std::size_t Alignment) override
-		{
-			auto* Block = ::operator new(Size, std::align_val_t{ Alignment });
-			Bytes += Size;
-			return Block;
-		}
-
-		void do_deallocate(void* Block, std::size_t Size, std::size_t Alignment) noexcept override
-		{
-			Bytes -= Size;
-			::operator delete(Block, std::align_val_t{ Alignment });
-		}
-
-		bool do_is_equal(const std::pmr::memory_resource& Other) const noexcept override
-		{
-			return this == &Other;
-		}
-	};
-
 	struct FState
 	{
 		// One allocator for old and staged map nodes permits allocation-free
 		// transfer. Only sparse directory records live in this pool. Mesh
 		// faces and acceleration arrays release their own storage immediately.
-		FPoolSource Source;
+		ProxyDetail::FPoolSource Source;
 		// Cap geometric pool growth at one ECS chunk of single-slot
 		// entries per page. Multiple rows can still share a larger block.
 		std::pmr::unsynchronized_pool_resource Pool{ { KChunkBytes / sizeof(FSlot), 0 }, &Source };
@@ -134,7 +137,7 @@ public:
 	FSceneCatalog(IECSRegistry& InRegistry, FProxyLibrary& InLibrary, const FWorldObjects* InObjects = nullptr)
 		: Registry(InRegistry), Library(InLibrary), Objects(InObjects)
 	{
-		if (!Library.Registry) { InLibrary.Registry = &Registry; }
+		(void)InLibrary.TryBindRegistry(Registry); // Publish reports a registry mismatch.
 		(void)Backends.Register(FSpatialBackend::Cpu(KCpu));
 	}
 	FSceneCatalog(const FSceneCatalog&) = delete;
@@ -160,6 +163,24 @@ public:
 	}
 	[[nodiscard]] FChangeCursor Cursor() const noexcept { return After; }
 	[[nodiscard]] FProxyStats Stats() const noexcept { return Last; }
+
+	/// Check the same float primitives as publication without cooking meshes,
+	/// allocating slots or writing ECS. Translation alone can collapse a face.
+	template<class... T>
+	[[nodiscard]] static bool CanProject(const FProxyLibrary& Resources, FEntityGuid Id,
+		const FTransformComponent& Pose, const T*... Components)
+	{
+		if (!Id.IsValid()) { return false; }
+		if ((!Components && ...)) { return true; }
+		const auto Parent = FMat4::MakeTRS(Pose.Position, Pose.RotationEuler, Pose.Scale);
+		const auto Check = [&](FSceneProxy P)
+		{
+			const auto* Shape = Resources.Find(P.Shape);
+			FSpatialShape Direct;
+			return Shape && Project(P, *Shape, Direct);
+		};
+		return ((!Components || VisitBindings(Resources, {}, { Id }, Parent, *Components, Check)) && ...);
+	}
 
 	/// Call after PublishChanges. Force a new baseline on external identity
 	/// changes. A disabled or pending journal cannot prove a stable snapshot.
@@ -372,6 +393,19 @@ private:
 		return true;
 	}
 
+	static bool VisitBindings(const FProxyLibrary& Resources, FEntity E, const FProxyOwner& Owner,
+		const FMat4& Parent, const auto& C, const auto& Visit)
+	{
+		const auto Set = Resources.Find(C.Set);
+		if (Set.empty() || !C.Channels) { return false; }
+		for (const auto& B : Set)
+		{
+			if (!Visit(FSceneProxy{ E, Owner.Id, Owner.Part, B.Slot, C.Type, B.Shape,
+				C.Channels, C.bEnabled, Parent * B.Local.ToMatrix() })) { return false; }
+		}
+		return true;
+	}
+
 	bool Expand(FEntity E, const FProxyOwner* Owner, std::vector<FSceneProxy>& Rows)
 	{
 		const auto* Transform = Read<FTransformComponent>(E);
@@ -388,15 +422,12 @@ private:
 				}
 				Parent = FMat4::MakeTRS(Transform->Position, Transform->RotationEuler, Transform->Scale);
 			}
-			const auto Set = Library.Find(C->Set);
-			if (Set.empty() || !C->Channels) { return false; }
-			for (const auto& Binding : Set)
+			return VisitBindings(Library, E, *Owner, Parent, *C, [&](const FSceneProxy& P)
 			{
 				++Last.Proxies;
-				Rows.push_back({ E, Owner->Id, Owner->Part, Binding.Slot, C->Type, Binding.Shape,
-					C->Channels, C->bEnabled, Parent * Binding.Local.ToMatrix() });
-			}
-			return true;
+				Rows.push_back(P);
+				return true;
+			});
 		};
 		return Append(Read<FCollisionProxy>(E)) && Append(Read<FTriggerProxy>(E))
 			&& Append(Read<FRenderProxy>(E)) && Append(Read<FNavigationProxy>(E)) && Append(Read<FAudioProxy>(E));
