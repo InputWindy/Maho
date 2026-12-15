@@ -288,9 +288,11 @@ public:
 		}
 		return true;
 	}
+	/// On the submit thread, after joining readers, preflight a group of tables.
+	[[nodiscard]] bool CanFinish() const noexcept { return bFrozen && !Reading(); }
 	bool Commit() noexcept
 	{
-		if (!bFrozen || Reading()) { return false; }
+		if (!CanFinish()) { return false; }
 		for (auto I : Dirty) { Targets[I].bChanged = false; }
 		Dirty.clear();
 		bFrozen = bRetry = false;
@@ -298,7 +300,7 @@ public:
 	}
 	bool Abort() noexcept
 	{
-		if (!bFrozen || Reading()) { return false; }
+		if (!CanFinish()) { return false; }
 		bFrozen = false;
 		bRetry = true;
 		return true;
