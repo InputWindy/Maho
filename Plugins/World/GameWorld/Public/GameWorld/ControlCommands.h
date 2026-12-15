@@ -134,14 +134,7 @@ public:
 		if (!Owners.Frozen() || bPrepared) { return false; }
 		ClearIndex(0);
 		Revalidate();
-		std::sort(Rows.begin(), Rows.end(), [this](const FCommand& A, const FCommand& B)
-		{
-			++Counters.Comparisons;
-			if (A.Access.Key != B.Access.Key) { return A.Access.Key < B.Access.Key; }
-			if (A.Access.Priority != B.Access.Priority) { return A.Access.Priority > B.Access.Priority; }
-			if (A.Access.Source != B.Access.Source) { return A.Access.Source < B.Access.Source; }
-			return A.Sequence < B.Sequence;
-		});
+		OrderRows();
 		bPrepared = true;
 		return true;
 	}
@@ -181,6 +174,32 @@ public:
 	}
 
 private:
+	void OrderRows()
+	{
+		if (Rows.size() < 2) { return; }
+		const auto Before = [this](const FCommand& A, const FCommand& B)
+		{
+			++Counters.Comparisons;
+			if (A.Access.Key != B.Access.Key) { return A.Access.Key < B.Access.Key; }
+			if (A.Access.Priority != B.Access.Priority) { return A.Access.Priority > B.Access.Priority; }
+			if (A.Access.Source != B.Access.Source) { return A.Access.Source < B.Access.Source; }
+			return A.Sequence < B.Sequence;
+		};
+
+		// Revalidation leaves one grant per (key, source), with unique sequences.
+		// Thus every pair has a strict direction and reversing cannot reorder ties.
+		const bool bAscending = Before(Rows[0], Rows[1]);
+		for (std::size_t I = 2; I < Rows.size(); ++I)
+		{
+			if (Before(Rows[I - 1], Rows[I]) != bAscending)
+			{
+				std::sort(Rows.begin(), Rows.end(), Before);
+				return;
+			}
+		}
+		if (!bAscending) { std::reverse(Rows.begin(), Rows.end()); }
+	}
+
 	// Linear probing below half load. Physical slot only seeds the hash. The
 	// complete grant is checked and never used as a logical ordering key.
 	[[nodiscard]] std::size_t FindSlot(FControlGrant Token, std::uint64_t Sequence)
