@@ -166,6 +166,7 @@ maho_add_contract_test("World.SimulationLODScale"           Private/SimulationLO
 maho_add_contract_test("World.SceneStep"                    Private/SceneStep3dTests.cpp)
 maho_add_contract_test("World.ControlCommands"              Private/ControlCommandsTests.cpp)
 maho_add_contract_test("World.SkillExecution"               Private/SkillExecutionTests.cpp)
+maho_add_contract_test("World.SkillGroup"                   Private/SkillGroupTests.cpp)
 maho_add_contract_test("World.ControlStep"                  Private/ControlStepTests.cpp)
 maho_add_contract_test("World.EvolutionIntegration"         Private/EvolutionIntegrationTests.cpp)
 maho_add_contract_test("World.ScheduleIntegration"          Private/ScheduleIntegrationTests.cpp)
