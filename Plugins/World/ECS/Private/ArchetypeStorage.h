@@ -125,13 +125,21 @@ struct FComponentRecord
 	std::unique_ptr<std::uint8_t> LedgerToken;
 };
 
-/// @brief Where a live entity currently lives (generation-stamped, so a stale handle is inert).
+// Generation zero is invalid. The shared source can issue at most UINT32_MAX
+// generations, so even the last freshly allocated slot has a smaller index.
+inline constexpr std::uint32_t KNoFreeSlot = 0xffffffffu;
+
+/// @brief A live location or one link of the registry's free stack.
 struct FEntityLocation
 {
-	std::uint32_t Generation  = 1;
+	std::uint32_t Generation  = 0;
 	std::uint32_t ArchetypeId = KNoArchetype;
 	std::uint32_t ChunkIndex  = 0;
-	std::uint32_t RowIndex    = 0;
+	union
+	{
+		std::uint32_t RowIndex;
+		std::uint32_t NextFree = KNoFreeSlot;
+	};
 	bool          bAlive      = false;
 };
 
@@ -171,20 +179,7 @@ public:
 	[[nodiscard]] bool ConfigureChanges(std::size_t Capacity);
 	[[nodiscard]] bool PrepareChanges(std::size_t Writes, std::size_t Destructions)
 	{
-		if (Destructions > AliveCount || (Journal && !Journal->Fits(Writes, Destructions)))
-		{
-			return false;
-		}
-		// Single removals must retain amortized vector growth. Locations
-		// already bounds the number of indices this registry can return.
-		const auto Needed = FreeIndices.size() + Destructions;
-		const auto Capacity = FreeIndices.capacity();
-		if (Needed > Capacity)
-		{
-			const auto Growth = (std::min)(Capacity / 2, Locations.size() - Capacity);
-			FreeIndices.reserve((std::max)(Needed, Capacity + Growth));
-		}
-		return true;
+		return Destructions <= AliveCount && (!Journal || Journal->Fits(Writes, Destructions));
 	}
 	[[nodiscard]] bool PublishChanges() noexcept { return !Journal || Journal->Publish(); }
 	[[nodiscard]] FChangeWindow ReadChanges(FChangeCursor After) const noexcept
@@ -304,7 +299,7 @@ private:
 
 	std::unique_ptr<FChangeJournal> Journal;
 	std::vector<FEntityLocation> Locations;
-	std::vector<std::uint32_t>   FreeIndices;
+	std::uint32_t                FreeHead     = KNoFreeSlot;
 	std::size_t                  AliveCount   = 0;
 	std::uint64_t                WriteVersion = 1;
 };

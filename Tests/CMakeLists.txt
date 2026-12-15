@@ -169,6 +169,8 @@ maho_add_contract_test("World.ActiveScale"                  Private/WorldActiveS
 maho_add_contract_test("World.WorldActivity"                Private/WorldActivityTests.cpp)
 maho_add_contract_test("World.Migration"                    Private/WorldMigrationTests.cpp)
 maho_add_contract_test("World.SceneProxy"                   Private/SceneProxyTests.cpp)
+maho_add_contract_test("World.SceneEntities"                Private/SceneEntities3dTests.cpp)
+maho_add_contract_test("World.SceneEntitiesScale"           Private/SceneEntities3dTests.cpp)
 maho_add_contract_test("World.RouteScale"                   Private/WorldRouteScaleTests.cpp)
 maho_add_contract_test("Simulation.TaskTrace"               Private/SimulationTraceTests.cpp)
 maho_add_contract_test("Core.MemoryAndServices"             Private/CoreMemoryContractTests.cpp)

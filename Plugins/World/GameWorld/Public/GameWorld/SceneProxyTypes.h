@@ -198,6 +198,13 @@ public:
 
 	[[nodiscard]] FEntityGuid World() const noexcept { return WorldId; }
 
+	/// ECS pins are tracked for a single registry, even across Clear().
+	[[nodiscard]] bool TryBindRegistry(const IECSRegistry& Source) noexcept
+	{
+		if (!Registry) { Registry = &Source; }
+		return Registry == &Source;
+	}
+
 	[[nodiscard]] FProxyShapeHandle AddBox(FVec3 Min, FVec3 Max)
 	{
 		const auto Box = FSpatialShape::Box(WorldId, Min, Max);
