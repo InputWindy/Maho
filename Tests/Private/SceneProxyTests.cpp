@@ -1,0 +1,251 @@
+/// @file End-to-end ECS, logical identity, exact and broad-phase proxy contracts.
+#include "TestFramework.h"
+
+#include <GameWorld/SceneProxy.h>
+#include <Runtime/EngineRuntime.h>
+
+#include <format>
+
+namespace
+{
+using namespace Maho;
+using namespace Maho::Simulation;
+using FContext = Test::FCaseContext;
+using E = EProxyType;
+constexpr FEntityGuid KWorld{ 9, 11 };
+constexpr FEntityGuid KOwner{ 10, 23 };
+
+FProxySetHandle Single(FProxyLibrary& Lib, FProxyShapeHandle Shape, float X = 0)
+{
+	return Lib.AddSet(std::array{ FProxyBinding{ Shape, 7, FTransform{ { X, 0, 0 } } } });
+}
+
+FSpatialRequest Ray(float X)
+{
+	FSpatialRequest Request;
+	Request.Query.Start = { X, 0, -2 };
+	Request.Query.End = { X, 0, 2 };
+	return Request;
+}
+
+template<class T>
+std::size_t Count(IECSRegistry& R)
+{
+	std::size_t Seen{};
+	R.Query().ForEach([&](const T&) { ++Seen; });
+	return Seen;
+}
+
+void CheckDeclarations(FContext& Context, IGameWorld& World)
+{
+	auto& R = *World.GetRegistry();
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.ConfigureChanges(64));
+	FProxyLibrary Lib(KWorld), Other(KWorld);
+	const auto Box = Lib.AddBox({ -1, -1, -1 }, { 1, 1, 1 });
+	const auto Foreign = Other.AddBox({ -1, -1, -1 }, { 1, 1, 1 });
+	MAHO_TEST_REQUIRE(Context, Box.IsValid() && !Lib.Find(Foreign) && !Single(Lib, Foreign).IsValid());
+	MAHO_TEST_REQUIRE(Context, !Lib.AddBox({}, {}).IsValid() && !Lib.AddTriangle({}, {}, {}).IsValid());
+	MAHO_TEST_REQUIRE(Context, !Lib.AddSet(std::array{ FProxyBinding{ Box, 1 }, FProxyBinding{ Box, 1 } }).IsValid());
+	const auto Close = Single(Lib, Box);
+	const auto Distant = Single(Lib, Box, 12);
+	const auto Pair = Lib.AddSet(std::array{ FProxyBinding{ Box, 9, FTransform{ { 4, 0, 0 } } },
+		FProxyBinding{ Box, 2 } });
+	MAHO_TEST_REQUIRE(Context, Lib.Find(Pair).size() == 2 && Lib.Find(Pair)[0].Slot == 2);
+	const auto A = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{}, FCollisionProxy{ Pair },
+		FTriggerProxy{ Close, KTriggerChannel }, FRenderProxy{ Distant }, FAudioProxy{ Close });
+	const auto B = R.CreateEntity(FProxyOwner{ KOwner, 1 }, FTransformComponent{ { 8, 0, 0 } },
+		FCollisionProxy{ Close }, FNavigationProxy{ Close });
+	const auto Bare = R.CreateEntity(FTransformComponent{});
+	MAHO_TEST_REQUIRE(Context, A.IsValid() && B.IsValid() && Bare.IsValid());
+	MAHO_TEST_REQUIRE(Context, Count<FCollisionProxy>(R) == 2 && Count<FTriggerProxy>(R) == 1
+		&& Count<FRenderProxy>(R) == 1 && Count<FAudioProxy>(R) == 1 && Count<FNavigationProxy>(R) == 1
+		&& !R.HasComponent<FProxyOwner>(Bare) && !R.HasComponent<FTriggerProxy>(B)
+		&& !R.HasComponent<FNavigationProxy>(A) && !R.HasComponent<FAudioProxy>(B));
+	FWorldObjects Objects;
+	MAHO_TEST_REQUIRE(Context, Objects.Add(World, KOwner, {}, { A, B }));
+	FSceneCatalog C(R, Lib, &Objects);
+	MAHO_TEST_REQUIRE(Context, !C.Publish() && !C.Revision());
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Stats().bRebuilt);
+	MAHO_TEST_REQUIRE(Context, C.Stats().Entities == 2 && C.Stats().Proxies == 7);
+	MAHO_TEST_REQUIRE(Context, C.Bounds(KOwner, E::Collision)->Max.X == 9
+		&& C.Bounds(A, E::Collision)->Max.X == 5 && C.Bounds(A, E::Render)->Min.X == 11
+		&& C.Bounds(B, E::Navigation)->Min.X == 7 && C.Bounds(A, E::Audio)->Max.X == 1);
+	std::size_t AllA{};
+	C.ForEach(A, [&](const FSceneProxy&) { ++AllA; });
+	MAHO_TEST_REQUIRE(Context, AllA == 5 && C.Bounds(A)->Max.X == 13 && C.Bounds(KOwner)->Min.X == -1);
+	const auto Hit = C.Query(E::Collision, Ray(4));
+	const auto* Found = C.Find(E::Collision, Hit);
+	MAHO_TEST_REQUIRE(Context, Hit.bHit && Hit.Id == KOwner && Hit.Fraction == 0.25f && Found
+		&& Found->Entity == A && Found->Part == 0 && Found->Slot == 9 && Found->Shape == Box);
+	auto Trigger = Ray(0);
+	Trigger.Query.Channel = KTriggerChannel;
+	const auto Touch = C.Query(E::Trigger, Trigger);
+	MAHO_TEST_REQUIRE(Context, Touch.bHit && Touch.bTrigger && !C.Query(E::Trigger, Ray(0)).bHit);
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Render, Trigger).StatusType == ESpatialStatusType::Unsupported);
+	auto All = Ray(0);
+	All.OperationType = ESpatialOperationType::All;
+	All.Query.Start = { -2, 0, 0 };
+	All.Query.End = { 10, 0, 0 };
+	std::vector<FSpatialHit> Results;
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Collision, All, &Results).bHit && Results.size() == 3);
+	std::optional<FSceneCatalog> OtherCatalog;
+	OtherCatalog.emplace(R, Lib, &Objects);
+	MAHO_TEST_REQUIRE(Context, OtherCatalog->Publish() && OtherCatalog->Revision() == C.Revision()
+		&& !OtherCatalog->Find(E::Collision, Hit) && !OtherCatalog->Find(E::Collision, Results.front()));
+	const auto OtherHit = OtherCatalog->Query(E::Collision, Ray(4));
+	MAHO_TEST_REQUIRE(Context, OtherHit.bHit && !C.Find(E::Collision, OtherHit));
+	OtherCatalog.emplace(R, Lib, &Objects);
+	MAHO_TEST_REQUIRE(Context, OtherCatalog->Publish() && !OtherCatalog->Find(E::Collision, OtherHit));
+	const auto* Last = C.Find(E::Collision, Results.back());
+	MAHO_TEST_REQUIRE(Context, Last && Last->Entity == B && Last->Part == 1);
+	MAHO_TEST_REQUIRE(Context, C.Publish() && C.Stats().Entities == 0 && C.Revision() == Hit.Revision);
+
+	R.GetComponent<FCollisionProxy>(B)->bEnabled = false;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt && C.Stats().Refits == 1);
+	MAHO_TEST_REQUIRE(Context, C.Bounds(KOwner, E::Collision)->Max.X == 5 && !C.Bounds(B, E::Collision)
+		&& !C.Query(E::Collision, Ray(8)).bHit && C.Bounds(B, E::Navigation).has_value());
+	Trigger.Query.RequiredRevision = Hit.Revision;
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Trigger, Trigger).StatusType == ESpatialStatusType::Expired);
+	MAHO_TEST_REQUIRE(Context, !C.Find(E::Collision, Hit) && !C.Find(E::Trigger, Hit)
+		&& !C.Find(E::Collision, C.Query(E::Collision, Ray(8))));
+	R.GetComponent<FCollisionProxy>(B)->bEnabled = true;
+	R.GetComponent<FCollisionProxy>(A)->Set = Close;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Stats().bRebuilt
+		&& !C.Query(E::Collision, Ray(4)).bHit && C.Query(E::Collision, Ray(8)).bHit);
+	MAHO_TEST_REQUIRE(Context, R.RemoveComponent<FCollisionProxy>(B) && R.PublishChanges() && C.Publish());
+	MAHO_TEST_REQUIRE(Context, C.Bounds(KOwner, E::Collision)->Max.X == 1);
+
+	const auto Cursor = C.Cursor();
+	const auto Version = C.Revision();
+	R.GetComponent<FTransformComponent>(A)->Position.X = 5;
+	R.GetComponent<FTriggerProxy>(A)->Set = Single(Other, Foreign);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && !C.Publish() && C.Cursor() == Cursor && C.Revision() == Version);
+	Trigger.Query.RequiredRevision = Version;
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Collision, Ray(0)).bHit && C.Query(E::Trigger, Trigger).bHit);
+	R.GetComponent<FTriggerProxy>(A)->Set = Close;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt && C.Stats().Entities == 1);
+	Trigger.Query.RequiredRevision = 0;
+	MAHO_TEST_REQUIRE(Context, !C.Query(E::Trigger, Trigger).bHit && C.Query(E::Collision, Ray(5)).bHit);
+	Objects.Clear();
+	MAHO_TEST_REQUIRE(Context, !C.Publish(true) && C.Query(E::Collision, Ray(5)).bHit);
+}
+
+void CheckGeometry(FContext& Context, IECSRegistry& R)
+{
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.ConfigureChanges(64));
+	FProxyLibrary Lib(KWorld);
+	const FSpatialTriangle Face{ { -1, -1, 0 }, { 1, -1, 0 }, { 0, 1, 0 } };
+	std::array Faces{ Face };
+	const auto Mesh = Lib.AddMesh(Faces);
+	Faces[0] = {};
+	MAHO_TEST_REQUIRE(Context, Mesh.IsValid() && !Lib.AddMesh(Faces).IsValid());
+	const auto Triangle = Lib.AddTriangle(Face.A, Face.B, Face.C);
+	const auto Box = Lib.AddBox({ -1, -1, -1 }, { 1, 1, 1 });
+	const auto Rotated = Lib.AddSet(std::array{ FProxyBinding{ Box, 7, FTransform{ {}, { 0, 0, 0.5f } } } });
+	const auto ShapeSet = Lib.AddSet(std::array{ FProxyBinding{ Mesh, 0 }, FProxyBinding{ Mesh, 3, { { 5, 0, 0 } } },
+		FProxyBinding{ Triangle, 4, { { 10, 0, 0 } } } });
+	const auto A = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{}, FCollisionProxy{ ShapeSet },
+		FTriggerProxy{ Single(Lib, Box) }, FRenderProxy{ Rotated });
+	FSceneCatalog C(R, Lib);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Bounds(A, E::Render)->Max.X > 1.3);
+	FSpatialCounters Counts;
+	auto Request = Ray(0);
+	Request.Query.Counters = &Counts;
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Collision, Request).bHit && Counts.MeshVisits == 1 && Counts.LocalNodeVisits);
+	const auto AtFive = C.Query(E::Collision, Ray(5));
+	const auto AtTen = C.Query(E::Collision, Ray(10));
+	MAHO_TEST_REQUIRE(Context, AtFive.bHit && AtTen.bHit && C.Find(E::Collision, AtFive)->Shape == Mesh
+		&& C.Find(E::Collision, AtTen)->Shape == Triangle);
+	Request.Query.Start.X = Request.Query.End.X = 0.9f;
+	Request.Query.Start.Y = Request.Query.End.Y = 0.9f;
+	MAHO_TEST_REQUIRE(Context, !C.Query(E::Collision, Request).bHit);
+	const auto Cursor = C.Cursor();
+	R.GetComponent<FTransformComponent>(A)->Position.X = 2;
+	R.GetComponent<FTriggerProxy>(A)->Set = Rotated;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && !C.Publish() && C.Cursor() == Cursor
+		&& C.Query(E::Collision, Ray(0)).bHit && C.Query(E::Trigger, Ray(0)).bHit);
+	R.GetComponent<FTriggerProxy>(A)->Set = Single(Lib, Box);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt
+		&& C.Query(E::Collision, Ray(2)).bHit && C.Query(E::Trigger, Ray(2)).bHit);
+	const auto Small = Lib.AddBox({ -0.25f, -0.25f, -0.25f }, { 0.25f, 0.25f, 0.25f });
+	R.GetComponent<FTriggerProxy>(A)->Set = Single(Lib, Small);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt
+		&& C.Bounds(A, E::Trigger)->Max.X == 2.25 && C.Bounds(A, E::Render)->Max.X > 3.3);
+	R.GetComponent<FTransformComponent>(A)->Scale.X = 0;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && !C.Publish() && C.Query(E::Collision, Ray(2)).bHit);
+	R.GetComponent<FTransformComponent>(A)->Scale = { -2, 3, 0.5f };
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Query(E::Collision, Ray(-8)).bHit
+		&& C.Query(E::Collision, Ray(-18)).bHit && C.Bounds(A, E::Trigger)->Min.Y == -0.75);
+	R.GetComponent<FTransformComponent>(A)->RotationEuler.Z = 0.5f;
+	MAHO_TEST_REQUIRE(Context, R.RemoveComponent<FTriggerProxy>(A) && R.PublishChanges()
+		&& C.Publish() && C.Query(E::Collision, Ray(2)).bHit);
+}
+
+void CheckJournal(FContext& Context, IECSRegistry& R)
+{
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.ConfigureChanges(16));
+	FProxyLibrary Lib(KWorld);
+	const auto Unit = Single(Lib, Lib.AddBox({ -1, -1, -1 }, { 1, 1, 1 }));
+	const auto Large = Single(Lib, Lib.AddBox({ -100, -100, -100 }, { 100, 100, 100 }));
+	FSceneCatalog C(R, Lib);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Query(E::Collision, Ray(0)).bHit);
+	const auto A = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{}, FCollisionProxy{ Unit, KAllChannels, false });
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Bounds(A) && !C.Query(E::Collision, Ray(0)).bHit);
+	R.GetComponent<FCollisionProxy>(A)->bEnabled = true;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt);
+	const auto Old = C.Query(E::Collision, Ray(0));
+	MAHO_TEST_REQUIRE(Context, Old.bHit && R.DestroyEntity(A));
+	const auto B = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{ { 3, 0, 0 } }, FCollisionProxy{ Unit });
+	MAHO_TEST_REQUIRE(Context, A.Index == B.Index && A.Generation != B.Generation && R.PublishChanges()
+		&& C.Publish() && !C.Bounds(A) && !C.Find(E::Collision, Old) && C.Query(E::Collision, Ray(3)).bHit);
+	R.Query().ForEachChunk<TWrite<FTransformComponent>>([](FEntityChunkInfo, TWriteSpan<FTransformComponent> Values)
+	{
+		for (auto& V : Values) { V.Position.X += 5; }
+	});
+	// Move the original occupant before resolving its changed chunk.
+	MAHO_TEST_REQUIRE(Context, R.AddComponent(B, FVelocityComponent{}) && R.PublishChanges()
+		&& C.Publish() && !C.Stats().bRebuilt && C.Query(E::Collision, Ray(8)).bHit);
+	for (std::uint64_t I = 0; I < 128; ++I)
+	{
+		const auto Emitter = R.CreateEntity(FProxyOwner{ { 4, I } }, FTransformComponent{}, FAudioProxy{ Large });
+		MAHO_TEST_REQUIRE(Context, Emitter.IsValid() && R.PublishChanges());
+	}
+	MAHO_TEST_REQUIRE(Context, C.Publish() && C.Stats().bRebuilt && C.Stats().Entities == 129);
+	const FBox3d Area{ { 8, 0, 0 }, { 8, 0, 0 } };
+	std::size_t Seen{};
+	FSpatialCounters Counts;
+	C.Region(E::Collision, Area, [&](const FSceneProxy&) { ++Seen; }, &Counts);
+	MAHO_TEST_REQUIRE(Context, Seen == 1 && Counts.Candidates == 1 && Counts.NodeVisits == 1);
+	Seen = 0;
+	C.Region(E::Audio, Area, [&](const FSceneProxy&) { ++Seen; });
+	MAHO_TEST_REQUIRE(Context, Seen == 128);
+	const auto Duplicate = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{}, FRenderProxy{ Unit });
+	const auto Cursor = C.Cursor();
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && !C.Publish() && Cursor == C.Cursor() && C.Bounds(B));
+	MAHO_TEST_REQUIRE(Context, R.DestroyEntity(Duplicate) && R.DestroyEntity(B) && R.PublishChanges()
+		&& C.Publish() && !C.Bounds(B) && !C.Query(E::Collision, Ray(8)).bHit);
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Stats().bRebuilt && !C.Stats().Proxies);
+}
+
+void CheckProxy(FContext& Context)
+{
+	FEngineRuntime Runtime;
+	FEngineConfig Config;
+	Config.NumWorkers = 1;
+	Config.StartupModules = { "Paths", "Config", "Log", "Name", "ECS", "Asset", "StandardAssets", "GameWorld" };
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	auto* World = GetGameWorld();
+	MAHO_TEST_REQUIRE(Context, World && World->GetRegistry());
+	Context.Report(std::format("Spatial hit bytes={} provenance offset={}", sizeof(FSpatialHit),
+		offsetof(FSpatialHit, SourceGeneration)));
+	CheckDeclarations(Context, *World);
+	if (!Context.IsAborted()) { CheckGeometry(Context, *World->GetRegistry()); }
+	if (!Context.IsAborted()) { CheckJournal(Context, *World->GetRegistry()); }
+}
+} // namespace
+
+MAHO_TEST_CASE("World.SceneProxy", CheckProxy)

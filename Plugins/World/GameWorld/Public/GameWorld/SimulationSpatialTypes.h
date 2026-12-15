@@ -99,6 +99,9 @@ struct FSpatialHit
 	ESpatialStatusType StatusType = ESpatialStatusType::Unavailable;
 	std::uint64_t Revision = 0;
 	std::uint32_t Face = 0; ///< Index within a mesh. Direct shape hits always have face zero.
+	// Optional publication provenance. Direct spatial queries leave both zero.
+	std::uint32_t SourceGeneration = 0;
+	std::uintptr_t SourceDomain = 0;
 };
 
 struct FSpatialKey
