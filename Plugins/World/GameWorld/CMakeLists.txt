@@ -76,6 +76,7 @@ maho_add_plugin(
 		Public/GameWorld/SkillExecution.h
 		Public/GameWorld/SkillGroup.h
 		Public/GameWorld/TimedAttribute.h
+		Public/GameWorld/EventMachine.h
 		Public/GameWorld/ControlStep.h
 		Public/GameWorld/ScheduledSceneStep3d.h
 		Public/GameWorld/WorldDocumentTypes.h

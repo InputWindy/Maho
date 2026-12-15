@@ -182,6 +182,7 @@ maho_add_contract_test("World.RigidBodyWorld"               Private/RigidBodyWor
 maho_add_contract_test("World.EvolutionIntegration"         Private/EvolutionIntegrationTests.cpp)
 maho_add_contract_test("World.AbilityIntegration"           Private/AbilityIntegrationTests.cpp)
 maho_add_contract_test("World.TimedAttribute"               Private/TimedAttributeTests.cpp)
+maho_add_contract_test("World.EventMachine"                 Private/EventMachineTests.cpp)
 maho_add_contract_test("World.ScheduleIntegration"          Private/ScheduleIntegrationTests.cpp)
 maho_add_contract_test("World.ScheduleMillion"              Private/ScheduleMillionTests.cpp)
 maho_add_contract_test("World.EvolutionBatches"             Private/EvolutionBatchesTests.cpp)

@@ -61,6 +61,53 @@ void CheckOrdering(FContext& Context)
 	MAHO_TEST_CHECK(Context, End && End.EventCount == 1 && !End.NextWake && !State.Count && State.Value == 9);
 }
 
+void CheckRefresh(FContext& Context)
+{
+	FTimedAttribute State{ 2, 2 };
+	std::array<FTimedLayer, 2> Layers{}, Scratch{};
+	std::array<FTimedEvent, 6> Events{};
+	const auto Run = [&](U Step, std::span<const FTimedOrder> Orders, std::size_t Capacity = 6)
+	{
+		return AdvanceTimedAttribute(State, Layers, 2, Step, Orders, Scratch, std::span{ Events }.first(Capacity));
+	};
+	constexpr FTimedOrder Start[]{ { C::Apply, A, 1, 0, 4, 3, 1, 2, 5 }, { C::Apply, A, 1, 0, 9 } };
+	MAHO_TEST_REQUIRE(Context, Run(1, Start));
+	const auto Second = Layers[1];
+	constexpr FTimedOrder Change[]{ { C::Apply, B, 1, 0, 2 }, { C::Refresh, B, 1, 1, 1 },
+		{ C::Refresh, A, 2, 1, 1 }, { C::Refresh, A, 1, 1, 4 } };
+	const auto Renew = Run(3, Change);
+	MAHO_TEST_REQUIRE(Context, Renew && Renew.EventCount == 4 && Renew.NextWake == 4
+		&& Events[0].Type == T::RejectedFull && Events[1].Type == T::Missing && Events[2].Type == T::Missing
+		&& Events[3].Type == T::Refreshed && Events[3].Serial == 1 && Events[3].CommandIndex == 3);
+	MAHO_TEST_CHECK(Context, State.LastSerial == 2 && State.Value == 6 && Layers[0].Deadline == 7
+		&& Layers[0].Start == 1 && Layers[1] == Second);
+
+	const auto Before = State;
+	const auto Old = Layers;
+	constexpr FTimedOrder Shorten[]{ { C::Refresh, A, 1, 2, 1 }, { C::Refresh, A, 1, 1, Last } };
+	MAHO_TEST_CHECK(Context, Run(4, Shorten).Error == E::Overflow && Before == State && Old == Layers);
+	const auto One = std::span{ Shorten }.first(1);
+	MAHO_TEST_CHECK(Context, Run(4, One, 1).Error == E::Capacity && Before == State && Old == Layers);
+	constexpr FTimedOrder Invalid[]{ { C::Refresh, A, 1, 1 }, { C::Refresh, A, 1, 1, 2, 0, 3 },
+		{ C::Remove, A, 1, 1, 2 }, { C::SetBase, {}, 0, 0, 2 } };
+	for (const auto& Order : Invalid)
+	{
+		MAHO_TEST_CHECK(Context, Run(4, { &Order, 1 }).Error == E::Command && Before == State && Old == Layers);
+	}
+	const auto Cut = Run(4, One);
+	MAHO_TEST_REQUIRE(Context, Cut && Cut.NextWake == 5 && State.Base == 7 && State.Value == 16
+		&& Events[0].Type == T::Pulsed && Events[1].Type == T::Refreshed);
+	const auto Middle = Run(5, {});
+	MAHO_TEST_REQUIRE(Context, Middle && Middle.NextWake == 7 && State.Count == 1 && Layers[0].Serial == 1);
+	constexpr FTimedOrder Replace[]{ { C::Apply, A, 1, 0, 3 }, { C::Refresh, A, 1, 1, 2 },
+		{ C::Refresh, A, 1, 3, Last - 7 } };
+	const auto Final = Run(7, Replace);
+	MAHO_TEST_REQUIRE(Context, Final && Final.NextWake == Last && Final.EventCount == 5 && State.Value == 12
+		&& Events[0].Type == T::Pulsed && Events[1].Type == T::Expired && Events[2].Type == T::Applied
+		&& Events[3].Type == T::Missing && Events[4].Type == T::Refreshed && Layers[0].Serial == 3);
+	MAHO_TEST_CHECK(Context, Run(Last, {}) && State.Count == 0);
+}
+
 void CheckFailures(FContext& Context)
 {
 	FTimedAttribute State{ 2, 2 };
@@ -258,6 +305,7 @@ void CheckWidth(FContext& Context, std::size_t Width)
 void CheckTimedAttribute(FContext& Context)
 {
 	CheckOrdering(Context);
+	if (!Context.IsAborted()) { CheckRefresh(Context); }
 	if (!Context.IsAborted()) { CheckFailures(Context); }
 	if (!Context.IsAborted()) { CheckCalendar(Context); }
 	if (!Context.IsAborted()) { CheckRebuild(Context); }

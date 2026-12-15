@@ -31,11 +31,12 @@ struct FTimedLayer
 	bool operator==(const FTimedLayer&) const = default;
 };
 
-enum class ETimedOrderType : std::uint8_t { Apply, Remove, SetBase };
+enum class ETimedOrderType : std::uint8_t { Apply, Remove, SetBase, Refresh };
 
 /// Apply captures a contribution and an optional, independent periodic base delta.
 /// Remove identifies one layer by source, lifetime and serial. SetBase replaces
-/// the base with Add. Unused fields must retain their defaults.
+/// the base with Add. Refresh gives a matching layer Duration more steps from
+/// this boundary, preserving the original pulse phase. Leave unused fields at defaults.
 struct FTimedOrder
 {
 	ETimedOrderType Type{};
@@ -44,7 +45,7 @@ struct FTimedOrder
 	double Add{}, Multiply = 1, Pulse{};
 };
 
-enum class ETimedEventType : std::uint8_t { Pulsed, Expired, Applied, RejectedFull, Removed, Missing, BaseSet };
+enum class ETimedEventType : std::uint8_t { Pulsed, Expired, Applied, RejectedFull, Removed, Missing, BaseSet, Refreshed };
 
 struct FTimedEvent
 {
@@ -187,26 +188,38 @@ inline std::uint64_t NextDue(const FTimedLayer& Layer, std::uint64_t Last) noexc
 			if (!Emit(T::Applied, Layer)) { return { E::Capacity }; }
 			continue;
 		}
-		if (Order.Duration || Order.Period || Order.Multiply != 1) { return { E::Command }; }
+		if (Order.Period || Order.Multiply != 1) { return { E::Command }; }
 		if (Order.Type == ETimedOrderType::SetBase)
 		{
-			if (Order.Source.IsValid() || Order.Lifetime || Order.Serial) { return { E::Command }; }
+			if (Order.Source.IsValid() || Order.Lifetime || Order.Serial || Order.Duration) { return { E::Command }; }
 			Next.Base = Order.Add;
 			if (!Emit(T::BaseSet, Order)) { return { E::Capacity }; }
 			continue;
 		}
-		if (Order.Type != ETimedOrderType::Remove || !Order.Source.IsValid()
+		const bool Refresh = Order.Type == ETimedOrderType::Refresh;
+		if ((!Refresh && Order.Type != ETimedOrderType::Remove) || Refresh != (Order.Duration != 0)
+			|| !Order.Source.IsValid()
 			|| !Order.Lifetime || !Order.Serial || Order.Add != 0) { return { E::Command }; }
 		const auto Live = Scratch.first(Next.Count);
 		const auto It = std::ranges::lower_bound(Live, Order.Serial, {}, &FTimedLayer::Serial);
 		const bool Found = It != Live.end() && It->Serial == Order.Serial
 			&& It->Source == Order.Source && It->Lifetime == Order.Lifetime;
-		if (Found)
+		if (!Found)
+		{
+			if (!Emit(T::Missing, Order)) { return { E::Capacity }; }
+			continue;
+		}
+		if (Refresh)
+		{
+			if (Order.Duration > Max - Step) { return { E::Overflow }; }
+			It->Deadline = Step + Order.Duration;
+		}
+		else
 		{
 			std::move(It + 1, Live.end(), It);
 			--Next.Count;
 		}
-		if (!Emit(Found ? T::Removed : T::Missing, Order)) { return { E::Capacity }; }
+		if (!Emit(Refresh ? T::Refreshed : T::Removed, Order)) { return { E::Capacity }; }
 	}
 
 	// Re-evaluate from the current base. Neither zero multipliers nor rounded
