@@ -12,7 +12,7 @@
 
 ## 合并后复验
 
-实现分为[动态空间树](ME04_DYNAMIC_TREE.md)、[目录的增量结构提交](ME04_CATALOG_UPDATE.md)和[共享资源回收](ME04_PROXY_RESOURCES.md)。接入顺序见[调用接口](ME04_PROXY_API.md)。本轮结束后，注册、流送和重定位仍由调用方协调，世界尚未统一调度这些步骤。
+实现分为[动态空间树](ME04_DYNAMIC_TREE.md)、[目录的增量结构提交](ME04_CATALOG_UPDATE.md)和[共享资源回收](ME04_PROXY_RESOURCES.md)。接入顺序见[调用接口](ME04_PROXY_API.md)。本轮测试由调用方协调注册、流送和重定位。后续的[动态场景管理](ME04_DYNAMIC_SCENE.md)已将这些步骤纳入固定步驱动。
 
 ### 复现与取样
 

@@ -6,6 +6,8 @@
 
 `<GameWorld/WorldStreaming3d.h>` 提供 `Maho::FWorldStreaming3d`。每个模拟世界持有一份，借用宿主的 `FWorkerPool`。源和流送器的代码须在任务退出前保持可执行。先销毁流送器，再关闭池。固定步主线程独占登记、调度和提交。只有单元字节准备工作交给 Core。查询只依赖三维包围盒、需求优先级与项目预算。步号仅供提交和回收策略使用，空间键始终只有 XYZ。小世界可继续全常驻。
 
+若要将格变更和场景代理一起发布，请使用[动态场景驱动](ME04_DYNAMIC_SCENE.md)。下文独立调用方式适用于没有[发布预留](ME04_STREAM_PUBLICATION.md)的阶段。预留存活时不接受替换请求或旁路提交，`Cancel()` 不生效。放弃预留后可重试或取消。
+
 这是可装配的 CPU 机制。现有播放器、旧 XY 世界包和 `WorldStreamingBridge` 仍沿用原路径。旧接口的 `NotifyCellLoaded(Key)` 只检查键与加载状态，不具备新票据语义。旧路径按 `IWorldPartition.h` 的距离、网格优先级、单元优先级和完整键逐项比较，卸载仅反转距离。此前把网格和单元优先级相加会改变同距顺序，极值处还会溢出。代理层偏置计入单元优先级，累加前提升为 64 位。
 
 依据 UE 5.6 的 `WorldPartitionStreamingPolicy.cpp` 第 289–312、722–779 行、`AsyncLoading2.cpp` 第 5070–5132 行、`StreamableManager.cpp` 第 869–948 行和 `FileCache.cpp` 第 394–455、742–749 行。相应源码根目录、函数名和方案差异见[蒸馏](ue_distill/ME03_WORLD_LIFECYCLE.md)。这里按实际载荷和读者所有权另外计费。
