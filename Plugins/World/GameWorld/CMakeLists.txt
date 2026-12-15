@@ -59,6 +59,7 @@ maho_add_plugin(
 		Public/GameWorld/IGameWorld.h
 		Public/GameWorld/WorldPartDirectory.h
 		Public/GameWorld/WorldObjects.h
+		Public/GameWorld/RigidBodyWorld.h
 		Public/GameWorld/SimulationBudget.h
 		Public/GameWorld/WorldStreamTypes.h
 		Public/GameWorld/WorldStreaming3d.h
@@ -97,6 +98,7 @@ maho_add_plugin(
 		Private/WorldStreamingBridge.cpp
 	INTERFACE_DEPS
 		ECS.Interfaces
+		Physics.Interfaces
 		Asset.Interfaces
 		StandardAssets.Interfaces
 		# `Public/GameWorld/IGameWorld.h` declares `FSceneEntityRecord` (the `.mscene` record), whose
