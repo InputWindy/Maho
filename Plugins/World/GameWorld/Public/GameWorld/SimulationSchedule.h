@@ -199,6 +199,7 @@ public:
 	[[nodiscard]] FIndex Generation(FIndex I) const noexcept { return Slots[I].Generation; }
 	[[nodiscard]] FIndex First(std::uint64_t Step) const noexcept { return Buckets[Step % Buckets.size()]; }
 	[[nodiscard]] FIndex Next(FIndex I) const noexcept { return Slots[I].Timer.Next; }
+	[[nodiscard]] FIndex Limit() const noexcept { return static_cast<FIndex>(Slots.size()); }
 	[[nodiscard]] const TRecord& operator[](FIndex I) const noexcept { return Slots[I]; }
 	[[nodiscard]] TRecord& operator[](FIndex I) noexcept { return Slots[I]; }
 
@@ -317,6 +318,17 @@ public:
 	[[nodiscard]] bool IsPrepared() const noexcept { return bPrepared; }
 	[[nodiscard]] std::uint64_t CompletedStep() const noexcept { return Completed; }
 	[[nodiscard]] const FScheduleStats& Stats() const noexcept { return Metrics; }
+	[[nodiscard]] FIndex WheelSteps() const noexcept { return Span; }
+	[[nodiscard]] FIndex GroupCapacity() const noexcept { return Groups.Limit(); }
+
+	[[nodiscard]] bool Describe(FScheduleHandle Handle, FScheduleKey& Key, std::uint64_t& LastStep) const noexcept
+	{
+		if (!Contains(Handle)) { return false; }
+		const auto& Group = Groups[Handle.Index];
+		Key = Group.Id;
+		LastStep = Group.LastStep;
+		return true;
+	}
 
 	[[nodiscard]] bool Contains(FScheduleHandle Handle) const noexcept
 	{

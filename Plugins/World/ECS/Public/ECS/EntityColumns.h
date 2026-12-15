@@ -72,6 +72,7 @@ public:
 	}
 
 	[[nodiscard]] const FEntityColumnStats& Stats() const noexcept { return Metrics; }
+	[[nodiscard]] bool BelongsTo(const IECSRegistry& Owner) const noexcept { return &Owner == &Registry; }
 
 	/// Returns false only on reentry. Exceptions propagate, leaving existing write intents intact.
 	template <typename Fn>

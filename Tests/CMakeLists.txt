@@ -157,6 +157,8 @@ maho_add_contract_test("Simulation.Camera"                  Private/SimulationGa
 maho_add_contract_test("Simulation.StepCommands"            Private/SimulationCommandTests.cpp)
 maho_add_contract_test("World.SimulationSchedule"           Private/SimulationScheduleTests.cpp)
 maho_add_contract_test("World.ScheduleScale"                Private/SimulationScheduleTests.cpp)
+maho_add_contract_test("World.SimulationLOD"                Private/SimulationLODTests.cpp)
+maho_add_contract_test("World.SimulationLODScale"           Private/SimulationLODTests.cpp)
 maho_add_contract_test("World.SceneStep"                    Private/SceneStep3dTests.cpp)
 maho_add_contract_test("World.ECSPublication"               Private/ECSPublicationTests.cpp)
 maho_add_contract_test("World.SpatialSave"                  Private/WorldSpatialSaveTests.cpp)
