@@ -1,6 +1,6 @@
 # 世界模拟六章研究　哪些信息决定下一步
 
-第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`，第七轮基线 `548da4b`，第八轮基线 `658f19c`，第九轮基线 `2eaa937`，第十轮基线 `01e058f`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
+第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`，第七轮基线 `548da4b`，第八轮基线 `658f19c`，第九轮基线 `2eaa937`，第十轮基线 `01e058f`，第十一轮基线 `bddce65`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
 
 一名角色在门前停下。只保存它的位置，再往后走一步，能得到唯一结果吗？它可能还占着门的使用权，站在移动的平台上，刚跨过一次动画标记，记得门后曾有同伴，持有一条已经过期的路线，或者正在显示远端较早的状态。这六种差别有六个不同的拥有者。先找出每章丢掉哪一项信息会改变答案，再比较实现成本。
 
@@ -119,7 +119,16 @@
 | [三体重演](experiments/contact_replay.py) | 3,564 对中只更正角色错 1,606 对，补直接邻体仍错 318 对，按旧图连通者错 582 对。按已知速度前缀查所有补全，572 份中 56 份须停，精确预报角色不保证能恢复整组 |
 | [部分完成与交付](experiments/contact_delivery.py) | 1,728 条历史各写一次，1,080 次缺样停等，补齐后交付 3,672 次脚印效果。是否释放预留取决于收费约定，是否绕行取决于报告何时到达 |
 
-**下一轮。** 按[六章覆盖与缺口](CONTACT_REPLAY_SCOPE.md#5-六章覆盖与收束判断)检查可见路线的时间窗、预算与迟到决定，交叉取消和重演，再查根运动与距离驱动交接。
+### 第十一轮　[时间窗、预算与迟到决定](ROUTE_DECISION_REPLAY.md)
+
+便宜的前缀到站时平台已经开走。早到者可以等，但若等候费太高，直路更划算。即使查到最优路线，出发前也可能已经换了目标。
+
+| 有限对照 | 实测与约束 |
+| --- | --- |
+| [可见时刻表](experiments/route_windows.py) | 256 张图中只留低价前缀错 57 张，只留早到者错 166 张。1,024 个切点只丢待处理前缀错 602 个，只丢终点候选错 394 个 |
+| [出发与重演](experiments/route_decision.py) | 5,184 条历史中 384 条逾期未获答复，另 48 条确认无路。删除撤销记录会多授权 72 次。10,368 次检查点恢复与从零一致，432 批发布修复与逐读者确认未重复扣费或效果 |
+
+**下一轮。** 按[六章覆盖与缺口](ROUTE_DECISION_REPLAY.md#5-六章覆盖与缺口)验证根运动遇阻后切到距离驱动的位移、相位、交界标记与重演。
 
 ## 1　Gameplay　同一时刻，谁有权改变什么
 
@@ -205,10 +214,12 @@
 
 第十轮在 `01e058f` 复核三套增量构建、两个场景、16 项相关回归及两次全量各 107 项通过，两项夹具各连续通过 1,000 次。详见[第十轮独立验收](CONTACT_REPLAY_SCOPE.md#6-独立验收)。
 
-二十六个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
+第十一轮在 `bddce65` 复核三套增量构建、两个场景、16 项相关回归及两次全量各 107 项通过，两项夹具各连续通过 1,000 次。详见[第十一轮独立验收](ROUTE_DECISION_REPLAY.md#6-独立验收)。
+
+二十八个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
 
 ```powershell
-foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history', 'local_loads', 'sharing_recovery', 'support_bounds', 'delayed_revocation', 'joint_history', 'proof_retry', 'step_recovery', 'contact_replay', 'contact_delivery') {
+foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history', 'local_loads', 'sharing_recovery', 'support_bounds', 'delayed_revocation', 'joint_history', 'proof_retry', 'step_recovery', 'contact_replay', 'contact_delivery', 'route_windows', 'route_decision') {
     $plain = python -I -B "docs/experiments/$name.py"
     if ($LASTEXITCODE) { throw $name }
     $optimized = python -I -B -O "docs/experiments/$name.py"
