@@ -219,6 +219,11 @@ class FDynamicSpatialTree
 
 public:
 	[[nodiscard]] std::size_t Size() const noexcept { return Count; }
+	/// Borrowed until the next edit. An all-hidden tree has no visible bounds.
+	[[nodiscard]] const Box* RootBounds() const noexcept
+	{
+		return Count && !Empty(At(Root).Bounds) ? &At(Root).Bounds : nullptr;
+	}
 	[[nodiscard]] std::size_t Height() const noexcept { return Count ? At(Root).Height : 0; }
 	[[nodiscard]] std::size_t ReservedBytes() const noexcept
 	{
