@@ -190,6 +190,7 @@ maho_add_contract_test("World.SparsePartition"              Private/SparsePartit
 maho_add_contract_test("World.SparsePartitionScale"         Private/SparsePartitionScaleTests.cpp)
 maho_add_contract_test("World.Streaming3d"                  Private/WorldStreaming3dTests.cpp)
 maho_add_contract_test("World.StreamingBudget"              Private/WorldStreaming3dTests.cpp)
+maho_add_contract_test("World.StreamPublication"            Private/WorldStreaming3dTests.cpp)
 maho_add_contract_test("World.StreamingScale"               Private/WorldStreamingScaleTests.cpp)
 maho_add_contract_test("World.SpatialScale"                 Private/WorldSpatialScaleTests.cpp)
 maho_add_contract_test("World.SceneProxyScale"              Private/SceneProxyScaleTests.cpp)
