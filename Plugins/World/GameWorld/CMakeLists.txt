@@ -76,6 +76,7 @@ maho_add_plugin(
 		Public/GameWorld/ScheduledSceneStep3d.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Public/GameWorld/SimulationCharacter.h
+		Public/GameWorld/CharacterMotion.h
 		Public/GameWorld/SimulationView.h
 		Public/GameWorld/WorldActivity.h
 		Public/GameWorld/WorldMigration.h
