@@ -67,6 +67,7 @@ maho_add_plugin(
 		Public/GameWorld/ControlAuthority.h
 		Public/GameWorld/ControlValues.h
 		Public/GameWorld/SimulationSchedule.h
+		Public/GameWorld/DoorMotion.h
 		Public/GameWorld/SimulationLOD.h
 		Public/GameWorld/SceneStep3d.h
 		Public/GameWorld/ControlCommands.h
