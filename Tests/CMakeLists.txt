@@ -161,6 +161,8 @@ maho_add_contract_test("World.ControlAuthority"             Private/ControlAutho
 maho_add_contract_test("World.ControlValues"                Private/ControlValuesTests.cpp)
 maho_add_contract_test("World.SimulationSchedule"           Private/SimulationScheduleTests.cpp)
 maho_add_contract_test("World.DoorMotion"                   Private/DoorMotionTests.cpp)
+maho_add_contract_test("World.RigidAnimation"               Private/RigidAnimationTests.cpp)
+maho_add_contract_test("World.RigidAnimationScale"          Private/RigidAnimationTests.cpp)
 maho_add_contract_test("World.ScheduleScale"                Private/SimulationScheduleTests.cpp)
 maho_add_contract_test("World.SimulationLOD"                Private/SimulationLODTests.cpp)
 maho_add_contract_test("World.SimulationLODScale"           Private/SimulationLODTests.cpp)
