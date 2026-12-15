@@ -58,6 +58,8 @@ ctest --preset runtime-release --output-on-failure --no-tests=error
 
 ## CPU simulation and performance
 
+The [fixed-step character walkthrough](docs/NAVIGATION_WORLD.md) follows an AI move request through weighted pathfinding, gameplay authorization, capsule collision, distance-driven animation and remote pose sampling. It includes a blocked route, a clear route and an independent trace for comparison.
+
 See the [simulation and measurement guide](docs/ME02_RUNTIME_GUIDE.md) for a minimal CPU-only package, fixed-step execution, profiling and the interpretation of capture windows.
 
 ```powershell

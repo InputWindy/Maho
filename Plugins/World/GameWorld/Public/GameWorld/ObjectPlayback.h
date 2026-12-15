@@ -64,6 +64,12 @@ public:
 		return true;
 	}
 
+	/// Only a finite, built clip has a terminal sample.
+	[[nodiscard]] bool AtEnd(std::int64_t Tick) const noexcept
+	{
+		return !Looping && Animation.DurationTicks() && Tick == Animation.DurationTicks();
+	}
+
 	/// Ticks measures travel in clip ticks. Weight selects the second track.
 	/// Forward (From, To], reverse [To, From), ascending IDs at each time.
 	/// On failure neither output changes. No internal clock or allocation.
