@@ -13,6 +13,7 @@
 #include <mutex>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 namespace
 {
@@ -50,11 +51,11 @@ bool Valid(const FRigidBodyDesc& D)
 	if (!D.Id.IsValid() || !ValidRigidPose(D.Position, D.Rotation)
 		|| !(D.DynamicFriction >= 0 && D.StaticFriction >= D.DynamicFriction && std::isfinite(D.StaticFriction))
 		|| !(D.Restitution >= 0 && D.Restitution <= 1)) { return false; }
-	if (D.BodyType == ERigidBodyType::Static)
+	if (D.BodyType == ERigidBodyType::Static || D.BodyType == ERigidBodyType::Kinematic)
 	{
 		if (D.Mass != 0 || !Zero(D.LinearVelocity) || !Zero(D.AngularVelocity)) { return false; }
 	}
-	else if (D.BodyType != ERigidBodyType::Dynamic || !Regular(D.Mass)
+	else if (D.BodyType != ERigidBodyType::Dynamic || D.Sensor || !Regular(D.Mass)
 		|| !std::isfinite(D.LinearVelocity.LengthSq()) || !std::isfinite(D.AngularVelocity.LengthSq())) { return false; }
 	if (D.ShapeType == ERigidShapeType::Box)
 	{
@@ -62,7 +63,7 @@ bool Valid(const FRigidBodyDesc& D)
 	}
 	else if (D.ShapeType != ERigidShapeType::Sphere || !Zero(D.HalfExtents)
 		|| !(D.Radius > 0 && std::isfinite(D.Radius * D.Radius))) { return false; }
-	if (D.BodyType == ERigidBodyType::Static) { return true; }
+	if (D.BodyType == ERigidBodyType::Static || D.BodyType == ERigidBodyType::Kinematic) { return true; }
 	const auto I = Inertia(D);
 	return Regular(I.X) && Regular(I.Y) && Regular(I.Z);
 }
@@ -101,9 +102,26 @@ struct FDiagnostics final : PxAllocatorCallback, PxErrorCallback
 	}
 };
 
-PxFilterFlags Contacts(PxFilterObjectAttributes, PxFilterData, PxFilterObjectAttributes,
+PxTransform PoseOf(FVec3 Position, FQuat Rotation)
+{
+	const auto Q = Rotation.Normalized();
+	return PxTransform(Vector(Position), PxQuat(Q.X, Q.Y, Q.Z, Q.W));
+}
+
+PxFilterFlags Contacts(PxFilterObjectAttributes A, PxFilterData, PxFilterObjectAttributes B,
 	PxFilterData, PxPairFlags& Flags, const void*, PxU32)
 {
+	const bool SensorA = PxFilterObjectIsTrigger(A);
+	const bool SensorB = PxFilterObjectIsTrigger(B);
+	if (SensorA || SensorB)
+	{
+		if ((SensorA && SensorB) || PxGetFilterObjectType(SensorA ? B : A) == PxFilterObjectType::eRIGID_STATIC)
+		{
+			return PxFilterFlag::eKILL;
+		}
+		Flags = PxPairFlag::eTRIGGER_DEFAULT;
+		return PxFilterFlag::eDEFAULT;
+	}
 	Flags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_LOST;
 	return PxFilterFlag::eDEFAULT;
 }
@@ -113,7 +131,24 @@ struct FActor
 	PxRigidActor* Actor{};
 	PxRigidDynamic* Dynamic{};
 	FRigidState State{};
-	bool Selected{};
+	std::uint64_t JointCount{};
+	bool Selected{}, Kinematic{}, Sensor{};
+
+	// PhysX ScKinematics.cpp:49-66. Validate the actual target delta and
+	// derived velocities before either command stream starts writing.
+	bool Accepts(const FKinematicTarget& Target, float InvDt) const
+	{
+		if (!Kinematic || !ValidRigidPose(Target.Position, Target.Rotation)) { return false; }
+		const auto Next = PoseOf(Target.Position, Target.Rotation);
+		const auto Prev = Actor->getGlobalPose();
+		auto Q = Next.q * Prev.q.getConjugate();
+		if (Q.w < 0) { Q = -Q; }
+		float Angle{};
+		PxVec3 Axis;
+		Q.toRadiansAndUnitAxis(Angle, Axis);
+		return std::isfinite(((Next.p - Prev.p) * InvDt).magnitudeSquared())
+			&& std::isfinite((Axis * Angle * InvDt).magnitudeSquared());
+	}
 
 	bool Capture()
 	{
@@ -138,18 +173,21 @@ struct FActor
 	{
 		State.Id = D.Id;
 		State.Handle = Handle;
-		const auto Q = D.Rotation.Normalized();
-		const PxTransform Pose(Vector(D.Position), PxQuat(Q.X, Q.Y, Q.Z, Q.W));
-		if (D.BodyType == ERigidBodyType::Dynamic) { Actor = Dynamic = SDK.createRigidDynamic(Pose); }
+		Kinematic = D.BodyType == ERigidBodyType::Kinematic;
+		Sensor = D.Sensor;
+		const auto Pose = PoseOf(D.Position, D.Rotation);
+		if (D.BodyType != ERigidBodyType::Static) { Actor = Dynamic = SDK.createRigidDynamic(Pose); }
 		else { Actor = SDK.createRigidStatic(Pose); }
 		if (!Actor) { return false; }
 		Actor->userData = this;
 
 		auto* Material = SDK.createMaterial(D.StaticFriction, D.DynamicFriction, D.Restitution);
 		if (!Material) { return false; }
+		const PxShapeFlags Flags = PxShapeFlag::eSCENE_QUERY_SHAPE
+			| (Sensor ? PxShapeFlag::eTRIGGER_SHAPE : PxShapeFlag::eSIMULATION_SHAPE);
 		auto* Shape = D.ShapeType == ERigidShapeType::Box
-			? SDK.createShape(PxBoxGeometry(Vector(D.HalfExtents)), *Material, true)
-			: SDK.createShape(PxSphereGeometry(D.Radius), *Material, true);
+			? SDK.createShape(PxBoxGeometry(Vector(D.HalfExtents)), *Material, true, Flags)
+			: SDK.createShape(PxSphereGeometry(D.Radius), *Material, true, Flags);
 		Material->release();
 		if (!Shape) { return false; }
 		const bool Attached = Actor->attachShape(*Shape);
@@ -157,11 +195,15 @@ struct FActor
 		if (!Attached) { return false; }
 		if (Dynamic)
 		{
-			Dynamic->setMass(D.Mass);
-			Dynamic->setMassSpaceInertiaTensor(Vector(Inertia(D).ToFloat()));
 			Dynamic->setActorFlag(PxActorFlag::eSEND_SLEEP_NOTIFIES, true);
-			Dynamic->setLinearVelocity(Vector(D.LinearVelocity));
-			Dynamic->setAngularVelocity(Vector(D.AngularVelocity));
+			if (Kinematic) { Dynamic->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true); }
+			else
+			{
+				Dynamic->setMass(D.Mass);
+				Dynamic->setMassSpaceInertiaTensor(Vector(Inertia(D).ToFloat()));
+				Dynamic->setLinearVelocity(Vector(D.LinearVelocity));
+				Dynamic->setAngularVelocity(Vector(D.AngularVelocity));
+			}
 		}
 		return Scene.addActor(*Actor) && Capture();
 	}
@@ -223,7 +265,18 @@ class FPhysicsModule final : public IModule, public IPhysics
 		FDispatcher Dispatcher;
 		PxScene* Scene{};
 		FPhysicsSceneConfig Config;
+		struct FJoint
+		{
+			PxJoint* Joint{};
+			FActor* A{};
+			FActor* B{};
+		};
+
+		std::map<std::uint64_t, FJoint> Joints;
+		std::uint64_t LastJoint{};
 		std::vector<FActor> Bodies;
+		std::vector<PxU32> Free;
+		std::map<FEntityGuid, PxU32> Slots;
 		std::vector<FActor*> Active;
 		std::vector<FRigidState> Changed;
 		std::vector<FContactEvent> Events;
@@ -235,6 +288,7 @@ class FPhysicsModule final : public IModule, public IPhysics
 		~FScene() override
 		{
 			Dispatcher.Drain();
+			for (auto& Entry : Joints) { if (Entry.second.Joint) { Entry.second.Joint->release(); } }
 			for (auto& Body : Bodies) { if (Body.Actor) { Body.Actor->release(); } }
 			if (Scene) { Scene->release(); }
 		}
@@ -248,15 +302,19 @@ class FPhysicsModule final : public IModule, public IPhysics
 			Desc.filterShader = Contacts;
 			Desc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS | PxSceneFlag::eENABLE_ENHANCED_DETERMINISM;
 			Desc.solverType = PxSolverType::ePGS;
-			Desc.limits.maxNbActors = static_cast<PxU32>(Descs.size());
-			Bodies.resize(Descs.size());
-			Active.reserve(Descs.size());
-			Changed.reserve(Descs.size());
+			const auto Capacity = Config.MaxBodies ? Config.MaxBodies : static_cast<PxU32>(Descs.size());
+			Desc.limits.maxNbActors = Capacity;
+			Bodies.resize(Capacity);
+			Free.reserve(Capacity);
+			for (auto I = Capacity; I > Descs.size(); --I) { Free.push_back(I - 1); }
+			Active.reserve(Capacity);
+			Changed.reserve(Capacity);
 			Events.reserve(Config.MaxContacts);
 			Scene = SDK.createScene(Desc);
 			if (!Scene) { return false; }
 			for (PxU32 I = 0; I < Descs.size(); ++I)
 			{
+				Slots.emplace_hint(Slots.end(), Descs[I].Id, I);
 				if (!Bodies[I].Create(SDK, *Scene, Descs[I], { Id, I, 1 })) { return false; }
 			}
 			return true;
@@ -264,7 +322,14 @@ class FPhysicsModule final : public IModule, public IPhysics
 
 		const FActor* Resolve(FRigidBodyHandle Handle) const
 		{
-			return Handle.Slot < Bodies.size() && Bodies[Handle.Slot].State.Handle == Handle ? &Bodies[Handle.Slot] : nullptr;
+			if (Handle.Slot >= Bodies.size()) { return nullptr; }
+			const auto& Body = Bodies[Handle.Slot];
+			return Body.Actor && Body.State.Handle == Handle ? &Body : nullptr;
+		}
+
+		FActor* Resolve(FRigidBodyHandle Handle)
+		{
+			return std::as_const(*this).Resolve(Handle) ? &Bodies[Handle.Slot] : nullptr;
 		}
 
 		void Select(PxActor** Actors, PxU32 Count)
@@ -283,31 +348,56 @@ class FPhysicsModule final : public IModule, public IPhysics
 		void onWake(PxActor** Actors, PxU32 Count) override { Select(Actors, Count); }
 		void onSleep(PxActor** Actors, PxU32 Count) override { Select(Actors, Count); }
 		void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
-		void onTrigger(PxTriggerPair*, PxU32) override {}
 		void onAdvance(const PxRigidBody* const*, const PxTransform*, const PxU32) override {}
+
+		void Append(const PxActor& First, const PxActor& Second, EContactType Type)
+		{
+			if (Events.size() == Config.MaxContacts) { Halted = true; return; }
+			const auto* A = static_cast<const FActor*>(First.userData);
+			const auto* B = static_cast<const FActor*>(Second.userData);
+			if (B->State.Id < A->State.Id) { std::swap(A, B); }
+			Events.push_back({ Config.CompletedStep + 1, A->State.Id, B->State.Id, Type,
+				A->State.Handle, B->State.Handle, A->Sensor });
+		}
+
+		void onTrigger(PxTriggerPair* Pairs, PxU32 Count) override
+		{
+			for (PxU32 I = 0; I < Count; ++I)
+			{
+				const auto& Pair = Pairs[I];
+				// Removal terminated this membership at the structural barrier.
+				// The SDK may still report it with dead pointers on the next step.
+				if (Pair.flags & (PxTriggerPairFlag::eREMOVED_SHAPE_TRIGGER | PxTriggerPairFlag::eREMOVED_SHAPE_OTHER)) { continue; }
+				if (Pair.status != PxPairFlag::eNOTIFY_TOUCH_FOUND && Pair.status != PxPairFlag::eNOTIFY_TOUCH_LOST)
+				{
+					Halted = true;
+					return;
+				}
+				Append(*Pair.triggerActor, *Pair.otherActor, Pair.status == PxPairFlag::eNOTIFY_TOUCH_FOUND
+					? EContactType::Enter : EContactType::Exit);
+			}
+		}
 
 		void onContact(const PxContactPairHeader& Header, const PxContactPair* Pairs, PxU32 Count) override
 		{
-			// Topology is immutable for the simulation. Never dereference
-			// removed actors even if the backend violates that invariant.
-			if (Header.flags) { Halted = true; return; }
-			const auto* A = &static_cast<const FActor*>(Header.actors[0]->userData)->State;
-			const auto* B = &static_cast<const FActor*>(Header.actors[1]->userData)->State;
-			if (B->Id < A->Id) { std::swap(A, B); }
-			const auto Append = [&](EContactType Type)
-			{
-				if (Events.size() == Config.MaxContacts) { Halted = true; return; }
-				Events.push_back({ Config.CompletedStep + 1, A->Id, B->Id, Type, A->Handle, B->Handle });
-			};
+			if (Header.flags) { return; }
 			for (PxU32 I = 0; I < Count; ++I)
 			{
-				if (Pairs[I].events & PxPairFlag::eNOTIFY_TOUCH_FOUND) { Append(EContactType::Found); }
-				if (Pairs[I].events & PxPairFlag::eNOTIFY_TOUCH_LOST) { Append(EContactType::Lost); }
+				const auto& Pair = Pairs[I];
+				if (Pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) { continue; }
+				if (Pair.events & PxPairFlag::eNOTIFY_TOUCH_FOUND)
+				{
+					Append(*Header.actors[0], *Header.actors[1], EContactType::Found);
+				}
+				if (Pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST)
+				{
+					Append(*Header.actors[0], *Header.actors[1], EContactType::Lost);
+				}
 			}
 		}
 
 		FPhysicsStepResult Simulate(FPhysicsSceneHandle Id, std::uint64_t Number,
-			std::span<const FRigidImpulse> Impulses, FHostRun Run)
+			std::span<const FRigidImpulse> Impulses, std::span<const FKinematicTarget> Targets, FHostRun Run)
 		{
 			if (Halted) { return { E::Halted }; }
 			if (!Number || Number != Config.CompletedStep + 1) { return { E::WrongStep }; }
@@ -316,10 +406,19 @@ class FPhysicsModule final : public IModule, public IPhysics
 				const auto& Cmd = Impulses[I];
 				const auto* Body = Resolve(Cmd.Handle);
 				if (!Body) { return { E::StaleHandle }; }
-				if (!Body->Dynamic || (I && Impulses[I - 1].Handle.Slot >= Cmd.Handle.Slot)) { return {}; }
+				if (!Body->Dynamic || Body->Kinematic || (I && Impulses[I - 1].Handle.Slot >= Cmd.Handle.Slot)) { return {}; }
 				const auto Delta = Vector(Cmd.Impulse) * Body->Dynamic->getInvMass();
 				if (!std::isfinite(Delta.magnitudeSquared())
 					|| !std::isfinite((Delta + Vector(Body->State.LinearVelocity)).magnitudeSquared())) { return {}; }
+			}
+
+			for (std::size_t I = 0; I < Targets.size(); ++I)
+			{
+				const auto& Cmd = Targets[I];
+				const auto* Body = Resolve(Cmd.Handle);
+				if (!Body) { return { E::StaleHandle }; }
+				if ((I && Targets[I - 1].Handle.Slot >= Cmd.Handle.Slot)
+					|| !Body->Accepts(Cmd, 1.f / Config.StepSeconds)) { return {}; }
 			}
 
 			const auto Errors = Dispatcher.Diagnostics.Errors.load();
@@ -330,6 +429,10 @@ class FPhysicsModule final : public IModule, public IPhysics
 			for (const auto& Cmd : Impulses)
 			{
 				Bodies[Cmd.Handle.Slot].Dynamic->addForce(Vector(Cmd.Impulse), PxForceMode::eIMPULSE);
+			}
+			for (const auto& Cmd : Targets)
+			{
+				Bodies[Cmd.Handle.Slot].Dynamic->setKinematicTarget(PoseOf(Cmd.Position, Cmd.Rotation));
 			}
 			PxU32 Failure{};
 			const bool Done = Scene->simulate(Config.StepSeconds) && Scene->fetchResults(true, &Failure);
@@ -419,8 +522,8 @@ class FPhysicsModule final : public IModule, public IPhysics
 		if (Owner != std::this_thread::get_id() || Pool.GetCurrentWorkerIndex() >= 0) { return E::WrongThread; }
 		if (!(Config.StepSeconds > 0 && std::isnormal(Config.StepSeconds) && std::isfinite(1 / Config.StepSeconds))
 			|| !Vector(Config.Gravity).isFinite() || Config.CompletedStep == (std::numeric_limits<std::uint64_t>::max)()
-			|| Bodies.empty() || Bodies.size() != Initial.size()) { return E::InvalidInput; }
-		if (Bodies.size() > (std::numeric_limits<PxU32>::max)()) { return E::Capacity; }
+			|| (Bodies.empty() && !Config.MaxBodies) || Bodies.size() != Initial.size()) { return E::InvalidInput; }
+		if ((Config.MaxBodies && Bodies.size() > Config.MaxBodies) || Bodies.size() > (std::numeric_limits<PxU32>::max)()) { return E::Capacity; }
 		for (std::size_t I = 0; I < Bodies.size(); ++I)
 		{
 			if (!Valid(Bodies[I]) || (I && !(Bodies[I - 1].Id < Bodies[I].Id))) { return E::InvalidInput; }
@@ -438,12 +541,12 @@ class FPhysicsModule final : public IModule, public IPhysics
 	catch (const std::length_error&) { return E::Capacity; }
 
 	FPhysicsStepResult Advance(FPhysicsSceneHandle Id, std::uint64_t Number,
-		std::span<const FRigidImpulse> Impulses, FHostRun Run) override
+		std::span<const FRigidImpulse> Impulses, std::span<const FKinematicTarget> Targets, FHostRun Run) override
 	{
 		if (Owner != std::this_thread::get_id()) { return { E::WrongThread }; }
 		const auto It = Scenes.find(Id);
 		if (It == Scenes.end()) { return { E::StaleHandle }; }
-		return It->second->Simulate(Id, Number, Impulses, Run);
+		return It->second->Simulate(Id, Number, Impulses, Targets, Run);
 	}
 
 	E ReadBodies(FPhysicsSceneHandle Id, std::span<const FRigidBodyHandle> Handles,
@@ -460,12 +563,132 @@ class FPhysicsModule final : public IModule, public IPhysics
 		return E::Completed;
 	}
 
+	// Each structural edit is independent. Reserve host storage before any
+	// SDK scene write. From that point on, failure is terminal for this scene.
+	E Edit(FPhysicsSceneHandle Id, auto&& Apply) try
+	{
+		if (Owner != std::this_thread::get_id()) { return E::WrongThread; }
+		const auto It = Scenes.find(Id);
+		if (It == Scenes.end()) { return E::StaleHandle; }
+		auto& Scene = *It->second;
+		if (Scene.Halted) { return E::Halted; }
+		const auto Errors = Diagnostics.Errors.load();
+		const auto Result = Apply(Scene);
+		if (Result == E::Halted || Diagnostics.Errors.load() != Errors)
+		{
+			Scene.Halted = true;
+			return E::Halted;
+		}
+		return Result;
+	}
+	catch (const std::bad_alloc&) { return E::Capacity; }
+	catch (const std::length_error&) { return E::Capacity; }
+
+	E AddBody(FPhysicsSceneHandle Id, const FRigidBodyDesc& Desc, FRigidState& Initial) override
+	{
+		FRigidState Added;
+		const auto Status = Edit(Id, [&](FScene& Scene)
+		{
+			if (!Valid(Desc) || Scene.Slots.contains(Desc.Id)) { return E::InvalidInput; }
+			if (Scene.Free.empty()) { return E::Capacity; }
+			const auto Slot = Scene.Free.back();
+			auto& Body = Scene.Bodies[Slot];
+			const auto Generation = Body.State.Handle.Generation + 1;
+			Scene.Slots.emplace(Desc.Id, Slot);
+			if (!Body.Create(*SDK, *Scene.Scene, Desc, { Id, Slot, Generation }))
+			{
+				Scene.Slots.erase(Desc.Id);
+				return E::Halted;
+			}
+			Scene.Free.pop_back();
+			++BodyCount;
+			Added = Body.State;
+			return E::Completed;
+		});
+		if (Status == E::Completed) { Initial = Added; }
+		return Status;
+	}
+
+	E RemoveBody(FPhysicsSceneHandle Id, FRigidBodyHandle Handle, FRigidRemoval& Removal) override
+	{
+		FRigidRemoval Removed;
+		const auto Status = Edit(Id, [&](FScene& Scene)
+		{
+			auto* Body = Scene.Resolve(Handle);
+			if (!Body) { return E::StaleHandle; }
+			if (Body->JointCount) { return E::InvalidInput; }
+			Removed = { Handle, Body->State.Id, Scene.Config.CompletedStep };
+			Scene.Scene->removeActor(*Body->Actor);
+			Body->Actor->release();
+			Scene.Slots.erase(Removed.Id);
+			*Body = {};
+			Body->State.Handle.Generation = Handle.Generation;
+			if (Handle.Generation < (std::numeric_limits<PxU32>::max)()) { Scene.Free.push_back(Handle.Slot); }
+			--BodyCount;
+			return E::Completed;
+		});
+		if (Status == E::Completed) { Removal = Removed; }
+		return Status;
+	}
+
+	E CreateJoint(FPhysicsSceneHandle Id, const FRigidJointDesc& Desc, FRigidJointHandle& Joint) override
+	{
+		FRigidJointHandle Added;
+		const auto Status = Edit(Id, [&](FScene& Scene)
+		{
+			const bool World = Desc.BodyB == FRigidBodyHandle{};
+			auto* A = Scene.Resolve(Desc.BodyA);
+			auto* B = World ? nullptr : Scene.Resolve(Desc.BodyB);
+			if (!A || (!B && !World)) { return E::StaleHandle; }
+			if (!A->Dynamic || A->Kinematic || A == B || (B && B->Sensor)
+				|| Desc.Type > ERigidJointType::Prismatic
+				|| !ValidRigidPose(Desc.FrameA.Position, Desc.FrameA.Rotation)
+				|| !ValidRigidPose(Desc.FrameB.Position, Desc.FrameB.Rotation)) { return E::InvalidInput; }
+			if (Scene.LastJoint == (std::numeric_limits<std::uint64_t>::max)()) { return E::Capacity; }
+			const auto FrameA = PoseOf(Desc.FrameA.Position, Desc.FrameA.Rotation);
+			const auto FrameB = PoseOf(Desc.FrameB.Position, Desc.FrameB.Rotation);
+			const auto Serial = Scene.LastJoint + 1;
+			auto& Entry = Scene.Joints.try_emplace(Serial).first->second;
+			auto* Other = B ? B->Actor : nullptr;
+			if (Desc.Type == ERigidJointType::Revolute)
+			{
+				Entry.Joint = PxRevoluteJointCreate(*SDK, A->Actor, FrameA, Other, FrameB);
+			}
+			else { Entry.Joint = PxPrismaticJointCreate(*SDK, A->Actor, FrameA, Other, FrameB); }
+			if (!Entry.Joint) { return E::Halted; }
+			Entry.A = A;
+			Entry.B = B;
+			++A->JointCount;
+			if (B) { ++B->JointCount; }
+			Scene.LastJoint = Serial;
+			Added = { Id, Serial };
+			return E::Completed;
+		});
+		if (Status == E::Completed) { Joint = Added; }
+		return Status;
+	}
+
+	E DestroyJoint(FRigidJointHandle Handle) override
+	{
+		return Edit(Handle.Scene, [&](FScene& Scene)
+		{
+			const auto It = Scene.Joints.find(Handle.Serial);
+			if (It == Scene.Joints.end()) { return E::StaleHandle; }
+			const auto& Entry = It->second;
+			Entry.Joint->release();
+			--Entry.A->JointCount;
+			if (Entry.B) { --Entry.B->JointCount; }
+			Scene.Joints.erase(It);
+			return E::Completed;
+		});
+	}
+
 	E DestroyScene(FPhysicsSceneHandle Id) override
 	{
 		if (Owner != std::this_thread::get_id()) { return E::WrongThread; }
 		const auto It = Scenes.find(Id);
 		if (It == Scenes.end()) { return E::StaleHandle; }
-		BodyCount -= It->second->Bodies.size();
+		BodyCount -= It->second->Slots.size();
 		Scenes.erase(It);
 		return E::Completed;
 	}

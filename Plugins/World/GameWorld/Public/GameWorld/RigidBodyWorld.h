@@ -18,6 +18,7 @@ struct FRigidBinding
 	FEntityGuid Id{};
 	std::uint64_t Lifetime{};
 	FEntity Entity{};
+	bool Sensor{};
 };
 
 /// Local to this physics scene. Destroy bindings before unloading the service.
@@ -37,11 +38,13 @@ struct FRigidContactFact
 	FEntityGuid A{}, B{};
 	std::uint64_t LifetimeA{}, LifetimeB{};
 	EContactType Type{};
+	bool SensorIsA{};
 	bool operator==(const FRigidContactFact&) const = default;
 };
 
-/// One fixed topology and origin. Keep registry, rows and the immutable slot
-/// table alive throughout this borrow. Install the initial state on each root
+/// One origin and fixed-capacity slot table. Keep registry, rows and the table
+/// alive throughout this borrow. Rebind only at structural barriers after all
+/// readers acknowledge the last step. Install the initial state on each root
 /// at the structural barrier. No competing pose, velocity or membership edits.
 class FRigidBodyWorld final
 {
@@ -79,16 +82,20 @@ public:
 		const FContactEvent* Prior = nullptr;
 		for (const auto& Event : Batch.Contacts)
 		{
-			if (Event.Step != Batch.Step || !(Event.A < Event.B) || Event.Type > EContactType::Lost
+			if (Event.Step != Batch.Step || !(Event.A < Event.B) || Event.Type > EContactType::Exit
 				|| (Prior && std::tie(Event.A, Event.B, Event.Type) < std::tie(Prior->A, Prior->B, Prior->Type))
 				|| !Matches(Event.A, Event.BodyA) || !Matches(Event.B, Event.BodyB)) { return false; }
+			const bool Sensor = Event.Type == EContactType::Enter || Event.Type == EContactType::Exit;
+			if (Bindings[Event.BodyA.Slot].Sensor != Event.SensorIsA
+				|| Bindings[Event.BodyB.Slot].Sensor != (Sensor && !Event.SensorIsA)
+				|| (!Sensor && Event.SensorIsA)) { return false; }
 			Prior = &Event;
 		}
 
 		for (const auto& Event : Batch.Contacts)
 		{
 			const FRigidContactFact Fact{ Event.Step, Event.A, Event.B, Bindings[Event.BodyA.Slot].Lifetime,
-				Bindings[Event.BodyB.Slot].Lifetime, Event.Type };
+				Bindings[Event.BodyB.Slot].Lifetime, Event.Type, Event.SensorIsA };
 			if (!Sink.Append(Fact)) { return false; }
 		}
 		for (const auto& State : Batch.Changed)

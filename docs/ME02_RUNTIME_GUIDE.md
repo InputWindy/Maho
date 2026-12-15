@@ -92,6 +92,8 @@ ctest --preset simulation-release
 
 [simulation-release](../CMakePresets.json) 继承 Release 的失败输出与空选择报错，选择 `Simulation.*`、`World.*`、`Script.*` 及 `Importer.SimulationOnly`。新增模拟测试请在 [Tests](../Tests/CMakeLists.txt) 注册，并用 `ctest --preset simulation-release -N` 核对用例确实入选。已有自定义构建目录可给 CTest 追加 `--test-dir <构建目录>`。
 
+[无人送料工位](AUTOMATION_LINE.md)将事件条件、属性、动画轨道、运动学目标、传感器和刚体写回接入同一个固定步。可用 `ctest --preset simulation-release -R '^World\.AutomationLine$' -V --no-tests=error` 单独验收。用例用原生 C++ 装配，不需要玩家、角色或摄像机。物理模块的首轮构建见 [SDK 归档与缓存设置](PHYSICS_SDK_BUILD.md)。
+
 [世界模拟反馈闭环](WORLD_SIMULATION_LOOP.md)给出每步输入、状态、逐笔结果和再输入的验收轨迹。单独排查反馈可用 `ctest --preset runtime-release -R '^World\.FeedbackStep$' -V`。`Simulation.Player` 单独复制播放器及依赖，检查 Lua 驱动的角色、相机、失焦和回放差异，不需要着色器库。完整仓库测试中仍有独立的显示验收用例。
 
 | 路径 | 时间 | 空间 |
