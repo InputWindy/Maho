@@ -324,6 +324,26 @@ public:
 		}
 	}
 
+	/// Fixed topology, e.g. a common translation. Visit only live nodes, including hidden leaves.
+	/// The owner supplies the actual projected boxes. See docs/ue_distill/ME04_BULK_REFIT.md.
+	template<class FGet>
+	void RefitAll(const FGet& Get) noexcept
+	{
+		const auto Walk = [&](const auto& Self, FIndex I) noexcept -> void
+		{
+			auto& N = At(I);
+			if (!N.Height)
+			{
+				N.Bounds = Get(N.Ref);
+				return;
+			}
+			Self(Self, N.Children.A);
+			Self(Self, N.Children.B);
+			Refresh(N);
+		};
+		if (Count) { Walk(Walk, Root); }
+	}
+
 	/// FSpatialTree::Visit<false, true>. Only the leaf callback counts candidates.
 	template<class FEntry, class FLeaf>
 	bool Visit(const double& Limit, FSpatialCounters* Counters, const FEntry& Entry, const FLeaf& Leaf) const

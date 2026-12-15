@@ -4,6 +4,7 @@
 #include <GameWorld/SceneProxy.h>
 #include <Runtime/EngineRuntime.h>
 
+#include <cmath>
 #include <format>
 
 namespace
@@ -266,6 +267,78 @@ bool MatchesBaseline(IECSRegistry& R, FProxyLibrary& Lib, const FSceneCatalog& C
 	return true;
 }
 
+void CheckTranslation(FContext& Context, IECSRegistry& R)
+{
+	// Both endpoint differences round to D and adding D matches both new
+	// endpoints. The rounded width is 256 instead of 257.
+	constexpr double D = 0x1p60;
+	const FBox3d Old{ { 1, 0, 0 }, { 258, 1, 1 } };
+	const FBox3d Rounded{ { D, 0, 0 }, { D + 256, 1, 1 } };
+	const FVec3d Shift{ D, 0, 0 };
+	MAHO_TEST_REQUIRE(Context, Rounded.Min - Old.Min == Shift && Rounded.Max - Old.Max == Shift
+		&& Old.Min + Shift == Rounded.Min && Old.Max + Shift == Rounded.Max);
+	MAHO_TEST_CHECK(Context, !ProxyDetail::ExactTranslation(Old, Rounded, Shift)
+		&& !ProxyDetail::ExactTranslation(Rounded, Old, -Shift));
+	constexpr double Max = (std::numeric_limits<double>::max)();
+	const FBox3d Far{ { Max, 0, 0 }, { Max, 0, 0 } }, Near{ -Far.Max, -Far.Min };
+	MAHO_TEST_CHECK(Context, !ProxyDetail::ExactTranslation(Near, Far, Far.Min - Near.Min));
+
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.ConfigureChanges(64));
+	FProxyLibrary Lib(KWorld);
+	const auto Unit = Single(Lib, Lib.AddBox({ -1, -1, -1 }, { 1, 1, 1 }));
+	const auto A = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{}, FCollisionProxy{ Unit },
+		FTriggerProxy{ Unit }, FAudioProxy{ Unit });
+	const auto B = R.CreateEntity(FProxyOwner{ { 11, 11 } }, FTransformComponent{ { 4, 0, 0 } },
+		FCollisionProxy{ Unit }, FTriggerProxy{ Unit });
+	const auto Hidden = R.CreateEntity(FProxyOwner{ { 12, 12 } }, FTransformComponent{ { 8, 0, 0 } },
+		FCollisionProxy{ Unit, KAllChannels, false });
+	FSceneCatalog C(R, Lib);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish());
+	const auto Height = C.TreeHeight(E::Collision);
+	const auto Move = [&](FEntity Entity, float X) { R.GetComponent<FTransformComponent>(Entity)->Position.X = X; };
+	const auto Published = [&](std::size_t Collisions, std::size_t Triggers)
+	{
+		return R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt
+			&& C.BulkRefitLeaves(E::Collision) == Collisions && C.BulkRefitLeaves(E::Trigger) == Triggers
+			&& !C.BulkRefitLeaves(E::Audio) && MatchesBaseline(R, Lib, C);
+	};
+	for (const auto X : { 4.0f, 0.0f })
+	{
+		Move(A, X);
+		Move(B, X + 4);
+		Move(Hidden, X + 8);
+		MAHO_TEST_REQUIRE(Context, Published(3, 2) && C.TreeHeight(E::Collision) == Height
+			&& C.Query(E::Collision, Ray(X)).Id == KOwner && !C.Query(E::Collision, Ray(X + 8)).bHit);
+		std::size_t Seen{};
+		C.Region(E::Collision, { { X, 0, 0 }, { X + 8, 0, 0 } }, [&](const FSceneProxy&) { ++Seen; });
+		MAHO_TEST_CHECK(Context, Seen == 2 && C.Stats().Refits == 5);
+	}
+	Move(A, 4);
+	Move(B, 8);
+	MAHO_TEST_REQUIRE(Context, Published(0, 2)); // Hidden collision slot untouched.
+	Move(A, 0);
+	Move(B, 12);
+	Move(Hidden, 4);
+	MAHO_TEST_REQUIRE(Context, Published(0, 0)); // Complete coverage, opposite directions.
+	Move(A, -4);
+	Move(B, 8);
+	Move(Hidden, 0);
+	R.GetComponent<FCollisionProxy>(Hidden)->bEnabled = true;
+	MAHO_TEST_REQUIRE(Context, Published(0, 2) && C.Query(E::Collision, Ray(0)).bHit);
+	Move(A, 0);
+	Move(B, 12);
+	Move(Hidden, 4);
+	MAHO_TEST_REQUIRE(Context, R.RemoveComponent<FAudioProxy>(A) && Published(0, 0));
+	Move(A, 4);
+	Move(B, 16);
+	Move(Hidden, 8);
+	const auto Taller = Lib.AddBox({ -1, -1, -1 }, { 1, 1, std::nextafter(1.0f, 2.0f) });
+	R.GetComponent<FCollisionProxy>(B)->Set = Single(Lib, Taller);
+	MAHO_TEST_REQUIRE(Context, Published(0, 2)); // Only the collision maximum Z differs by one float ULP.
+	MAHO_TEST_CHECK(Context, C.Publish() && !C.BulkRefitLeaves(E::Trigger));
+}
+
 void CheckTransaction(FContext& Context, IECSRegistry& R)
 {
 	R.Clear();
@@ -351,6 +424,7 @@ void CheckProxy(FContext& Context)
 	CheckDeclarations(Context, *World);
 	if (!Context.IsAborted()) { CheckGeometry(Context, *World->GetRegistry()); }
 	if (!Context.IsAborted()) { CheckTransaction(Context, *World->GetRegistry()); }
+	if (!Context.IsAborted()) { CheckTranslation(Context, *World->GetRegistry()); }
 	if (!Context.IsAborted()) { CheckJournal(Context, *World->GetRegistry()); }
 }
 } // namespace
