@@ -1,5 +1,7 @@
 # ME-04　场景代理的稀疏更新与重建代价
 
+本页保留 `25feb9e` 的初版测量。当前代码以多轮结构变化测试取代单次移除和挂回，见[动态更新与资源回收](ME04_DYNAMIC_PROXY.md)。
+
 [协议](ME04_SCENE_PROXY.md) · [UE 5.6 源码依据](ue_distill/ME04_SCENE_PROXY.md) · [测试源码](../Tests/Private/SceneProxyScaleTests.cpp)
 
 ## 复现
