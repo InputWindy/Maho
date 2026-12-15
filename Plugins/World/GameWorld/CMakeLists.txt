@@ -49,6 +49,7 @@ maho_add_plugin(
 		Public/GameWorld/SpatialSaveObjects.h
 		Public/GameWorld/SimulationGeometry.h
 		Public/GameWorld/SimulationSpatialTree.h
+		Public/GameWorld/SimulationDynamicTree.h
 		Public/GameWorld/SimulationSpatial.h
 		Public/GameWorld/SimulationShapeQueries.h
 		Public/GameWorld/SceneProxyTypes.h
