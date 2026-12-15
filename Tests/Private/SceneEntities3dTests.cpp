@@ -2,11 +2,13 @@
 #include "TestFramework.h"
 
 #include <Core/Memory/Memory.h>
+#include <Core/Task/WorkerPool.h>
 #include <GameWorld/SceneEntities3d.h>
 #include <Runtime/EngineRuntime.h>
 
 #include <chrono>
 #include <format>
+#include <latch>
 #include <numeric>
 
 namespace
@@ -23,11 +25,18 @@ constexpr std::array KUnload{ FStreamChange3d{ KCell, KNext, {} } };
 
 void WithRegistry(FContext& C, auto Check)
 {
+	std::latch WorkerReady(1);
 	FEngineRuntime Runtime;
 	FEngineConfig Config;
 	Config.NumWorkers = 1;
 	Config.StartupModules = { "Paths", "Config", "Log", "Name", "ECS", "Asset", "StandardAssets", "GameWorld" };
 	MAHO_TEST_REQUIRE(C, Runtime.Initialize(C.GetArgc(), C.GetArgv(), Config));
+	// Worker naming allocates. Let the sole worker finish startup before
+	// RejectAllocations replaces the process-wide allocator.
+	auto* Pool = Runtime.GetWorkerPool();
+	MAHO_TEST_REQUIRE(C, Pool && Pool->GetWorkerCount() == 1);
+	Pool->Enqueue({ [](void* State) { static_cast<std::latch*>(State)->count_down(); }, &WorkerReady });
+	WorkerReady.wait();
 	auto* World = GetGameWorld();
 	MAHO_TEST_REQUIRE(C, World && World->GetRegistry());
 	auto& R = *World->GetRegistry();
