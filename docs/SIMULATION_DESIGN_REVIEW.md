@@ -1,6 +1,6 @@
 # 世界模拟六章研究　哪些信息决定下一步
 
-第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`，第七轮基线 `548da4b`，第八轮基线 `658f19c`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
+第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`，第七轮基线 `548da4b`，第八轮基线 `658f19c`，第九轮基线 `2eaa937`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
 
 一名角色在门前停下。只保存它的位置，再往后走一步，能得到唯一结果吗？它可能还占着门的使用权，站在移动的平台上，刚跨过一次动画标记，记得门后曾有同伴，持有一条已经过期的路线，或者正在显示远端较早的状态。这六种差别有六个不同的拥有者。先找出每章丢掉哪一项信息会改变答案，再比较实现成本。
 
@@ -100,7 +100,17 @@
 | [三支点静力](experiments/support_bounds.py) | 19 组可行输入的 57 个部位中，23 个必载、27 个必零、7 个未定。必载中有 2 个反力仍可变。三段历史中有 399 个部位首末必载，是否分次仍未定 |
 | [依赖共享标定的观察](experiments/delayed_revocation.py) | 96 条历史、480 对读数。等通知才拒原申请会晚拒 168 次。权威改用现有证明能准 300 次，原申请只能准 144 次。同次授予内换标定也要复查 |
 
-**下一轮。** 给支点引入测量区间与跨段约束，检查按段独立取界何时会误报可能性。若允许权威改用另一份证明，研究改换理由何时仍是同一笔申请，以及重试与已确认效果怎样区分。
+### 第九轮　[共同可行历史、换证重试与整步修复](JOINT_HISTORY_AND_RETRY.md)
+
+三段分别可卸载，若合计为 1 就不能同时卸载。已扣费的申请换证后仍可能只需补回执。权威世界修复发布时保留已算结果，预测端收到新前缀时重演后缀，已应用却未确认的读者只补自己的处理。
+
+| 有限对照 | 实测与约束 |
+| --- | --- |
+| [联合测量](experiments/joint_history.py) | 1,980 组可行输入中，先收紧各段投影再拼接仍多报 1,181 种承载模式。指定零载段须共同成立，非负凸集上全正可由各段正载见证平均得到 |
+| [换证与响应丢失](experiments/proof_retry.py) | 3,072 条历史中，5,304 份成功答复对应 1,248 次执行。按现有证据重审丢回执的原扣费会误拒 448 笔。旧尝试答复和申请终局分别保留 |
+| [六章整步恢复](experiments/step_recovery.py) | 23,328 条历史核对 357,696 个读点。权威每例写三步，预测按 2、1、0 步重演。7,776 次脚印读者已应用但未确认，修复没有重复执行 |
+
+**下一轮。** [逐章覆盖与缺口](JOINT_HISTORY_AND_RETRY.md#5-六章覆盖与收束判断)中先查双向运动。角色能改变另一个物体时，对照只恢复角色、恢复直接交互者和恢复全部因果相关状态，沿首次接触、动画标记及下一次发单找最早分歧。保留发布修复与逐读者确认。随后再查时间窗下的路线与决策、根运动与距离驱动的交接。
 
 ## 1　Gameplay　同一时刻，谁有权改变什么
 
@@ -182,10 +192,12 @@
 
 第八轮在 `658f19c` 复核三套增量构建、两个场景、16 项相关回归及两次全量各 107 项通过，两项夹具各连续通过 1,000 次。详见[第八轮独立验收](SUPPORT_BOUNDS_AND_REVOCATION.md#7-独立验收)。
 
-二十一个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
+第九轮在 `2eaa937` 复核三套增量构建、两个场景、16 项相关回归及两次全量各 107 项通过，两项夹具各连续通过 1,000 次。详见[第九轮独立验收](JOINT_HISTORY_AND_RETRY.md#6-独立验收)。
+
+二十四个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
 
 ```powershell
-foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history', 'local_loads', 'sharing_recovery', 'support_bounds', 'delayed_revocation') {
+foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history', 'local_loads', 'sharing_recovery', 'support_bounds', 'delayed_revocation', 'joint_history', 'proof_retry', 'step_recovery') {
     $plain = python -I -B "docs/experiments/$name.py"
     if ($LASTEXITCODE) { throw $name }
     $optimized = python -I -B -O "docs/experiments/$name.py"
