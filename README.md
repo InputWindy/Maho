@@ -25,6 +25,8 @@ When upgrading, reconfigure with `cmake --preset runtime`. Drop the old target s
 
 Requirements: Windows x64, Visual Studio 2022 (MSVC 14.40+), CMake 3.25+, Python 3, Vulkan SDK (with `glslangValidator`).
 
+The first build of `PhysicsPhysX` downloads the pinned NVIDIA PhysX 5.9.1 source archive from GitHub and builds static CPU libraries. An offline build can use `cmake --preset runtime -DMAHO_PHYSX_ARCHIVE=<archive.tar.gz>` with the [original archive](https://codeload.github.com/NVIDIA-Omniverse/PhysX/tar.gz/refs/tags/110.3-omni-and-physx-5.9.1). See [SDK build settings](docs/PHYSICS_SDK_BUILD.md) for cache and toolchain details. Projects using [rigid body simulation](docs/PHYSICS_ARCHITECTURE.md) load `PhysicsPhysX.dll` explicitly and distribute `PhysX-LICENSE.md` alongside it. The two minimal player profiles above remain unchanged.
+
 ```powershell
 # Configure the runtime
 cmake --preset runtime

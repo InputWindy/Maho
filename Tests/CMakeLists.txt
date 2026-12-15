@@ -46,6 +46,8 @@ add_executable(MahoEngineContractTests EXCLUDE_FROM_ALL
 )
 
 maho_attach_global_new(MahoEngineContractTests)
+# Loaded anonymously by the simulation suite. Do not link the backend import library.
+add_dependencies(MahoEngineContractTests PhysicsPhysX)
 
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -69,6 +71,7 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	Asset.Interfaces
 	StandardAssets.Interfaces
 	WorldPartition.Interfaces
+	Physics.Interfaces
 	GameWorld.Interfaces
 	RHI.Interfaces
 	Render.Interfaces
@@ -154,6 +157,7 @@ endfunction()
 maho_add_contract_test("Math.GeometryBoundaries"            Private/MathGeometryTests.cpp)
 maho_add_contract_test("Simulation.Character"               Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("World.CharacterMotion"              Private/CharacterMotionTests.cpp)
+maho_add_contract_test("Simulation.RigidBackend"            Private/RigidBackendTests.cpp)
 maho_add_contract_test("World.CharacterPoseMotion"          Private/CharacterPoseMotionTests.cpp)
 maho_add_contract_test("World.MotionMix"                    Private/MotionMixTests.cpp)
 maho_add_contract_test("Simulation.Camera"                  Private/SimulationGameplayTests.cpp)
@@ -174,6 +178,7 @@ maho_add_contract_test("World.SkillGroup"                   Private/SkillGroupTe
 maho_add_contract_test("World.ControlStep"                  Private/ControlStepTests.cpp)
 maho_add_contract_test("World.FeedbackStep"                 Private/WorldFeedbackTests.cpp)
 maho_add_contract_test("World.RootMotionWorld"              Private/RootMotionWorldTests.cpp)
+maho_add_contract_test("World.RigidBodyWorld"               Private/RigidBodyWorldTests.cpp)
 maho_add_contract_test("World.EvolutionIntegration"         Private/EvolutionIntegrationTests.cpp)
 maho_add_contract_test("World.AbilityIntegration"           Private/AbilityIntegrationTests.cpp)
 maho_add_contract_test("World.TimedAttribute"               Private/TimedAttributeTests.cpp)

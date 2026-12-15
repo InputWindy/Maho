@@ -124,6 +124,7 @@ public:
 	FSceneEntities3d(const FSceneEntities3d&) = delete;
 	FSceneEntities3d& operator=(const FSceneEntities3d&) = delete;
 
+	[[nodiscard]] bool IsBoundTo(const IECSRegistry& Candidate) const noexcept { return &Registry == &Candidate; }
 	[[nodiscard]] const FWorldOriginState& Origin() const noexcept { return State; }
 	[[nodiscard]] std::size_t Size() const noexcept { return Rows.size(); }
 

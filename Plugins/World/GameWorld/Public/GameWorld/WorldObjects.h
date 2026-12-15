@@ -17,6 +17,20 @@
 namespace Maho
 {
 
+/// Project a unit quaternion onto the standard world transform's XYZ angles.
+[[nodiscard]] inline FVec3 WorldRotationEuler(FQuat Q) noexcept
+{
+	// Shoemake, Graphics Gems IV, EulerAngles.c: extract Rz * Ry * Rx from
+	// the rotated basis columns, fixing Z to zero at the pitch singularity.
+	const auto X = Q.RotateVector({ 1, 0, 0 });
+	const auto Y = Q.RotateVector({ 0, 1, 0 });
+	const auto Z = Q.RotateVector({ 0, 0, 1 });
+	const float Cy = std::sqrt(X.X * X.X + X.Y * X.Y);
+	return {
+		Cy > KMathEpsilon ? std::atan2(Y.Z, Z.Z) : std::atan2(-Z.Y, Y.Y),
+		std::atan2(-X.Z, Cy), Cy > KMathEpsilon ? std::atan2(X.Y, X.X) : 0.0f };
+}
+
 // A hierarchy stores TRS, not general affine matrices. Match the no-shear
 // convention of Unreal FTransform::Multiply. In particular, a rotated child of
 // a non-uniformly scaled parent inherits component-wise scale; the unrepresentable
@@ -28,16 +42,7 @@ namespace Maho
 	const auto ParentQ = FQuat::FromEulerXYZ(Parent.RotationEuler);
 	const auto Offset = ParentQ.RotateVector(Product(Parent.Scale, Local.Position));
 	const auto Q = (ParentQ * FQuat::FromEulerXYZ(Local.RotationEuler)).Normalized();
-	// Shoemake, Graphics Gems IV, EulerAngles.c: extract Rz * Ry * Rx from
-	// the rotated basis columns, fixing Z to zero at the pitch singularity.
-	const auto X = Q.RotateVector({ 1, 0, 0 });
-	const auto Y = Q.RotateVector({ 0, 1, 0 });
-	const auto Z = Q.RotateVector({ 0, 0, 1 });
-	const float Cy = std::sqrt(X.X * X.X + X.Y * X.Y);
-	const FVec3 Rotation{
-		Cy > KMathEpsilon ? std::atan2(Y.Z, Z.Z) : std::atan2(-Z.Y, Y.Y),
-		std::atan2(-X.Z, Cy), Cy > KMathEpsilon ? std::atan2(X.Y, X.X) : 0.0f };
-	return { Parent.Position + Offset, Rotation, Product(Parent.Scale, Local.Scale) };
+	return { Parent.Position + Offset, WorldRotationEuler(Q), Product(Parent.Scale, Local.Scale) };
 }
 
 struct FLogicalObject
