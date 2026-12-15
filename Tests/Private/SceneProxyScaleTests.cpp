@@ -105,7 +105,10 @@ struct FScenario
 	{
 		const auto& S = Catalog.Stats();
 		return std::format("records={} entities={} proxies={} refits={} rebuilt={}",
-			S.Records, S.Entities, S.Proxies, S.Refits, S.bRebuilt);
+			S.Records, S.Entities, S.Proxies, S.Refits, S.bRebuilt)
+			+ std::format(" reordered={} poolBytes={} treeBytes={} collisionHeight={} triggerHeight={}",
+				Catalog.ReorderedRows(), Catalog.PoolBytes(), Catalog.TreeBytes(),
+				Catalog.TreeHeight(KCollision), Catalog.TreeHeight(KTrigger));
 	}
 
 	void Build(FContext& Context)
@@ -125,6 +128,8 @@ struct FScenario
 		FSeries Cold;
 		MAHO_TEST_REQUIRE(Context, Cold.Run(true, [&] { return Catalog.Publish(); }));
 		MAHO_TEST_REQUIRE(Context, Catalog.Stats().bRebuilt && Catalog.Cursor() == Registry.ReadChanges({}).Upper);
+		MAHO_TEST_REQUIRE(Context, Catalog.PoolBytes() >= Catalog.Stats().Proxies * sizeof(FSceneProxy)
+			&& Cold.LiveBytes >= Catalog.PoolBytes() + Catalog.TreeBytes());
 		Cold.Report(Context, Label, "cold", Work());
 	}
 
@@ -399,28 +404,77 @@ struct FScenario
 
 	void Structure(FContext& Context)
 	{
-		// Exercise swap removal, rebinding and generation reuse with the same logical owner.
-		FSeries Remove, Add;
-		const auto Target = Actor(0);
-		MAHO_TEST_REQUIRE(Context, Registry.RemoveComponent<FTriggerProxy>(Target) && Registry.PublishChanges());
-		MAHO_TEST_REQUIRE(Context, Remove.Run(true, [&] { return Catalog.Publish(); }));
-		MAHO_TEST_REQUIRE(Context, !Catalog.Bounds(FEntityGuid{ 7, 1 }, KTrigger) && Verify());
-		Remove.Report(Context, Label, "remove", Work());
-		MAHO_TEST_REQUIRE(Context, Registry.AddComponent(Target, FTriggerProxy{ Single, KTriggerChannel })
-			&& Registry.PublishChanges());
-		MAHO_TEST_REQUIRE(Context, Add.Run(true, [&] { return Catalog.Publish(); }));
-		const auto Smaller = Catalog.Bounds(FEntityGuid{ 7, 1 }, KTrigger);
-		const auto Original = Catalog.Bounds(FEntityGuid{ 7, 1 }, KCollision);
-		MAHO_TEST_REQUIRE(Context, Smaller && Smaller->Max.X == 1 && Original && Original->Max.X == 4 && Verify());
-		Add.Report(Context, Label, "add", Work());
+		// A component removal may also record the tail entity relocated
+		// into its old ECS row. Only one logical group changes layout.
+		FSeries ColdRemove, ColdAdd, Remove, Add, Replace, Resize;
+		std::string RemoveWork, AddWork;
+		for (std::size_t S = 0; S < KWarm + KSamples; ++S)
+		{
+			const bool Measure = S >= KWarm;
+			const auto Target = Actor(0);
+			MAHO_TEST_REQUIRE(Context, Registry.RemoveComponent<FTriggerProxy>(Target) && Registry.PublishChanges());
+			MAHO_TEST_REQUIRE(Context, (S ? Remove : ColdRemove).Run(!S || Measure, [&] { return Catalog.Publish(); }));
+			const auto Removed = Catalog.Stats();
+			MAHO_TEST_REQUIRE(Context, !Removed.bRebuilt && Removed.Entities >= 1 && Removed.Entities <= 2
+				&& Removed.Proxies >= 2 && Removed.Proxies <= 6 && Catalog.ReorderedRows() == 6
+				&& !Catalog.Bounds(FEntityGuid{ 7, 1 }, KTrigger));
+			if (!S || S + 1 == KWarm + KSamples)
+			{
+				MAHO_TEST_REQUIRE(Context, Verify());
+				if (!S) { ColdRemove.Report(Context, Label, "coldRemove", Work()); }
+				else { RemoveWork = Work(); }
+			}
 
-		MAHO_TEST_REQUIRE(Context, Registry.DestroyEntity(Target));
-		Entities[0] = Create(0, 12);
-		MAHO_TEST_REQUIRE(Context, Actor(0).IsValid() && Actor(0).Index == Target.Index && Actor(0) != Target
-			&& Registry.PublishChanges() && Catalog.Publish() && Verify());
-		std::size_t Stale{};
-		(void)Catalog.ForEach(Target, KCollision, [&](const FSceneProxy&) { ++Stale; });
-		MAHO_TEST_REQUIRE(Context, Stale == 0);
+			MAHO_TEST_REQUIRE(Context, Registry.AddComponent(Target, FTriggerProxy{ Single, KTriggerChannel })
+				&& Registry.PublishChanges());
+			MAHO_TEST_REQUIRE(Context, (S ? Add : ColdAdd).Run(!S || Measure, [&] { return Catalog.Publish(); }));
+			const auto Smaller = Catalog.Bounds(FEntityGuid{ 7, 1 }, KTrigger);
+			const auto Original = Catalog.Bounds(FEntityGuid{ 7, 1 }, KCollision);
+			const auto Added = Catalog.Stats();
+			MAHO_TEST_REQUIRE(Context, !Added.bRebuilt && Added.Entities == 1 && Added.Proxies == 3
+				&& Catalog.ReorderedRows() == 5 && Smaller && Smaller->Max.X == 1 && Original && Original->Max.X == 4);
+			if (!S || S + 1 == KWarm + KSamples)
+			{
+				MAHO_TEST_REQUIRE(Context, Verify());
+				if (!S) { ColdAdd.Report(Context, Label, "coldAdd", Work()); }
+				else { AddWork = Work(); }
+			}
+
+			MAHO_TEST_REQUIRE(Context, Registry.DestroyEntity(Target));
+			Entities[0] = Create(0, 12);
+			MAHO_TEST_REQUIRE(Context, Actor(0).IsValid() && Actor(0).Index == Target.Index && Actor(0) != Target
+				&& Registry.PublishChanges());
+			MAHO_TEST_REQUIRE(Context, Replace.Run(Measure, [&] { return Catalog.Publish(); }));
+			const auto Replaced = Catalog.Stats();
+			std::size_t Stale{};
+			Catalog.ForEach(Target, KCollision, [&](const FSceneProxy&) { ++Stale; });
+			const auto Reborn = Catalog.Bounds(Actor(0), KTrigger);
+			MAHO_TEST_REQUIRE(Context, !Replaced.bRebuilt && Replaced.Entities >= 2 && Replaced.Entities <= 3
+				&& Replaced.Proxies >= 4 && Replaced.Proxies <= 8 && Catalog.ReorderedRows() == 7
+				&& Stale == 0 && Reborn && Reborn->Max.X == 4);
+		}
+		MAHO_TEST_REQUIRE(Context, Verify());
+		Remove.Report(Context, Label, "remove", RemoveWork);
+		Add.Report(Context, Label, "add", AddWork);
+		Replace.Report(Context, Label, "replace", Work());
+
+		for (std::size_t S = 0; S < KWarm + KSamples; ++S)
+		{
+			for (std::size_t I = 0; I < KActive; ++I)
+			{
+				auto* C = Registry.GetComponent<FCollisionProxy>(Actor(I));
+				MAHO_TEST_REQUIRE(Context, C);
+				C->Set = S % 2 ? Pair : Single;
+			}
+			MAHO_TEST_REQUIRE(Context, Registry.PublishChanges());
+			MAHO_TEST_REQUIRE(Context, Resize.Run(S >= KWarm, [&] { return Catalog.Publish(); }));
+			const auto Stats = Catalog.Stats();
+			MAHO_TEST_REQUIRE(Context, !Stats.bRebuilt && Stats.Entities == KActive && Stats.Records == KActive
+				&& Stats.Proxies == KActive * (S % 2 ? 4 : 3) && Catalog.ReorderedRows() == 7 * KActive);
+			if (S < 2) { MAHO_TEST_REQUIRE(Context, Verify()); }
+		}
+		MAHO_TEST_REQUIRE(Context, Verify());
+		Resize.Report(Context, Label, "resize", Work());
 	}
 };
 

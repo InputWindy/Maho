@@ -111,7 +111,7 @@ void CheckDeclarations(FContext& Context, IGameWorld& World)
 		&& !C.Find(E::Collision, C.Query(E::Collision, Ray(8))));
 	R.GetComponent<FCollisionProxy>(B)->bEnabled = true;
 	R.GetComponent<FCollisionProxy>(A)->Set = Close;
-	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Stats().bRebuilt
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt && C.Stats().Entities == 2
 		&& !C.Query(E::Collision, Ray(4)).bHit && C.Query(E::Collision, Ray(8)).bHit);
 	MAHO_TEST_REQUIRE(Context, R.RemoveComponent<FCollisionProxy>(B) && R.PublishChanges() && C.Publish());
 	MAHO_TEST_REQUIRE(Context, C.Bounds(KOwner, E::Collision)->Max.X == 1);
@@ -200,7 +200,7 @@ void CheckJournal(FContext& Context, IECSRegistry& R)
 	MAHO_TEST_REQUIRE(Context, Old.bHit && R.DestroyEntity(A));
 	const auto B = R.CreateEntity(FProxyOwner{ KOwner }, FTransformComponent{ { 3, 0, 0 } }, FCollisionProxy{ Unit });
 	MAHO_TEST_REQUIRE(Context, A.Index == B.Index && A.Generation != B.Generation && R.PublishChanges()
-		&& C.Publish() && !C.Bounds(A) && !C.Find(E::Collision, Old) && C.Query(E::Collision, Ray(3)).bHit);
+		&& C.Publish() && !C.Stats().bRebuilt && C.Stats().Entities == 2 && !C.Bounds(A) && !C.Find(E::Collision, Old) && C.Query(E::Collision, Ray(3)).bHit);
 	R.Query().ForEachChunk<TWrite<FTransformComponent>>([](FEntityChunkInfo, TWriteSpan<FTransformComponent> Values)
 	{
 		for (auto& V : Values) { V.Position.X += 5; }
@@ -231,6 +231,112 @@ void CheckJournal(FContext& Context, IECSRegistry& R)
 	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.Stats().bRebuilt && !C.Stats().Proxies);
 }
 
+// Build an independent baseline at the same ECS window. Compare ordered
+// hit identities after resolving both revision-local ordinals.
+bool MatchesBaseline(IECSRegistry& R, FProxyLibrary& Lib, const FSceneCatalog& C)
+{
+	FSceneCatalog Baseline(R, Lib);
+	if (!Baseline.Publish() || !Baseline.Stats().bRebuilt || Baseline.MeshCount() != C.MeshCount()) { return false; }
+	for (const auto Type : { E::Collision, E::Trigger })
+	{
+		const auto Same = [&](const FSpatialHit& A, const FSpatialHit& B)
+		{
+			if (!A.bValid || !B.bValid || A.bHit != B.bHit) { return false; }
+			if (!A.bHit) { return true; }
+			const auto* P = C.Find(Type, A);
+			const auto* Q = Baseline.Find(Type, B);
+			return P && Q && A.Id == B.Id && A.Part == B.Part && A.Face == B.Face && A.ExactFraction == B.ExactFraction
+				&& P->Entity == Q->Entity && P->Part == Q->Part && P->Slot == Q->Slot && P->Shape == Q->Shape;
+		};
+		for (const float X : { 0.0f, 4.0f, 8.0f, 12.0f })
+		{
+			auto Query = Ray(X);
+			if (!Same(C.Query(Type, Query), Baseline.Query(Type, Query))) { return false; }
+			Query.OperationType = ESpatialOperationType::All;
+			std::vector<FSpatialHit> A, B;
+			if (!Same(C.Query(Type, Query, &A), Baseline.Query(Type, Query, &B))
+				|| !std::ranges::equal(A, B, Same)) { return false; }
+			Query.OperationType = ESpatialOperationType::Rectangle;
+			Query.Center = { X, 0, 0 };
+			Query.HalfAxisU = { 1, 0, 0 };
+			Query.HalfAxisV = { 0, 1, 0 };
+			if (!Same(C.Query(Type, Query), Baseline.Query(Type, Query))) { return false; }
+		}
+	}
+	return true;
+}
+
+void CheckTransaction(FContext& Context, IECSRegistry& R)
+{
+	R.Clear();
+	MAHO_TEST_REQUIRE(Context, R.ConfigureChanges(64));
+	FProxyLibrary Lib(KWorld);
+	const FSpatialTriangle T{ { -1, -1, 0 }, { 1, -1, 0 }, { 0, 1, 0 } };
+	const auto Mesh = Lib.AddMesh(std::array{ T, T });
+	const auto OtherMesh = Lib.AddMesh(std::array{ T });
+	const auto Unit = Lib.AddBox({ -1, -1, -1 }, { 1, 1, 1 });
+	const auto Direct = Single(Lib, Unit);
+	const auto Shared = Single(Lib, Mesh);
+	const auto Replacement = Single(Lib, OtherMesh);
+	const auto Pair = Lib.AddSet(std::array{ FProxyBinding{ Mesh, 1 }, FProxyBinding{ Mesh, 7 } });
+	const auto Invalid = Lib.AddSet(std::array{ FProxyBinding{ Unit, 7, { {}, { 0, 0, 0.5f } } } });
+	const FEntityGuid Second{ 12, 11 };
+	// Reverse creation order. Editing A must renumber B, despite B having no journal entry.
+	const auto B = R.CreateEntity(FProxyOwner{ KOwner, 8 }, FTransformComponent{}, FCollisionProxy{ Shared });
+	const auto A = R.CreateEntity(FProxyOwner{ KOwner, 5 }, FTransformComponent{}, FCollisionProxy{ Shared },
+		FTriggerProxy{ Shared });
+	const auto D = R.CreateEntity(FProxyOwner{ Second }, FTransformComponent{ { 4, 0, 0 } }, FTriggerProxy{ Direct });
+	FSceneCatalog C(R, Lib);
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && C.MeshCount() == 1);
+	const auto Old = C.Query(E::Collision, Ray(0));
+	const auto Cursor = C.Cursor();
+	MAHO_TEST_REQUIRE(Context, Old.bHit && Old.Face == 0 && Old.Part == 0 && C.Find(E::Collision, Old)->Entity == A);
+
+	R.GetComponent<FCollisionProxy>(A)->Set = Pair;
+	R.GetComponent<FTriggerProxy>(A)->Set = Replacement;
+	R.GetComponent<FTriggerProxy>(D)->Set = Invalid;
+	MAHO_TEST_REQUIRE(Context, R.AddComponent(D, FAudioProxy{ Shared }) && R.PublishChanges() && !C.Publish()
+		&& C.Cursor() == Cursor && C.Revision() == Old.Revision && C.MeshCount() == 1 && C.Find(E::Collision, Old)
+		&& !C.Bounds(D, E::Audio) && C.Query(E::Trigger, Ray(4)).bHit);
+	R.GetComponent<FTriggerProxy>(D)->Set = Direct;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt && C.Stats().Entities == 2
+		&& C.MeshCount() == 2 && !C.Find(E::Collision, Old) && MatchesBaseline(R, Lib, C));
+	auto All = Ray(0);
+	All.OperationType = ESpatialOperationType::All;
+	std::vector<FSpatialHit> Hits;
+	MAHO_TEST_REQUIRE(Context, C.Query(E::Collision, All, &Hits).bHit && Hits.size() == 6);
+	for (std::size_t I = 0; I < Hits.size(); ++I)
+	{
+		const auto* P = C.Find(E::Collision, Hits[I]);
+		MAHO_TEST_REQUIRE(Context, P && P->Entity == (I < 4 ? A : B) && P->Slot == (I < 2 ? 1u : 7u)
+			&& Hits[I].Part == (I < 4 ? I / 2 : 3) && Hits[I].Face == I % 2);
+	}
+
+	// Exchange logical identities, remove a use, destroy a generation and
+	// create another on the vacated slot within one journal publication.
+	*R.GetComponent<FProxyOwner>(A) = { Second };
+	*R.GetComponent<FProxyOwner>(D) = { KOwner, 5 };
+	MAHO_TEST_REQUIRE(Context, R.RemoveComponent<FTriggerProxy>(A) && R.DestroyEntity(B));
+	const auto New = R.CreateEntity(FProxyOwner{ KOwner, 8 }, FTransformComponent{ { 8, 0, 0 } },
+		FCollisionProxy{ Replacement });
+	MAHO_TEST_REQUIRE(Context, New.Index == B.Index && New != B && R.PublishChanges() && C.Publish()
+		&& !C.Stats().bRebuilt && !C.Bounds(B) && C.Bounds(New) && C.MeshCount() == 2 && MatchesBaseline(R, Lib, C));
+	// A broad-only reference does not keep a cooked mesh alive. Disabled
+	// declarations retain their component and ordinal but leave exact search.
+	R.GetComponent<FCollisionProxy>(A)->Set = Direct;
+	R.GetComponent<FCollisionProxy>(New)->bEnabled = false;
+	MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt && !C.MeshCount()
+		&& C.Bounds(D, E::Audio) && !C.Bounds(New) && MatchesBaseline(R, Lib, C));
+	R.GetComponent<FCollisionProxy>(New)->bEnabled = true;
+	for (std::size_t I = 0; I < 32; ++I)
+	{
+		R.GetComponent<FCollisionProxy>(New)->Set = I % 2 ? Shared : Replacement;
+		R.GetComponent<FCollisionProxy>(A)->Set = I % 2 ? Direct : Replacement;
+		MAHO_TEST_REQUIRE(Context, R.PublishChanges() && C.Publish() && !C.Stats().bRebuilt
+			&& C.MeshCount() == 1 && !C.ReorderedRows() && MatchesBaseline(R, Lib, C));
+	}
+}
+
 void CheckProxy(FContext& Context)
 {
 	FEngineRuntime Runtime;
@@ -244,6 +350,7 @@ void CheckProxy(FContext& Context)
 		offsetof(FSpatialHit, SourceGeneration)));
 	CheckDeclarations(Context, *World);
 	if (!Context.IsAborted()) { CheckGeometry(Context, *World->GetRegistry()); }
+	if (!Context.IsAborted()) { CheckTransaction(Context, *World->GetRegistry()); }
 	if (!Context.IsAborted()) { CheckJournal(Context, *World->GetRegistry()); }
 }
 } // namespace
