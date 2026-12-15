@@ -1,6 +1,6 @@
 # 世界模拟六章研究　哪些信息决定下一步
 
-第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
+第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
 
 一名角色在门前停下。只保存它的位置，再往后走一步，能得到唯一结果吗？它可能还占着门的使用权，站在移动的平台上，刚跨过一次动画标记，记得门后曾有同伴，持有一条已经过期的路线，或者正在显示远端较早的状态。这六种差别有六个不同的拥有者。先找出每章丢掉哪一项信息会改变答案，再比较实现成本。
 
@@ -61,7 +61,17 @@
 | [多次换代与迟到报告](ue_distill/LATE_REPORT_OWNERSHIP.md) | 9,604 条历史到第 5 步仅 64 条可用于原行动，5,184 条可用于获准共享的固定世界几何判断 | 归档、当前行动与可分享的知识分别判断。交付后仍要在使用时核对依赖 |
 | [离台后的阻挡观测](experiments/departure_evidence.py) | 38,416 组中，忽略探测方向会误封右路 10,368 次，沿用原行动资格筛共享测量会漏报 10,240 次 | 联合实验给定了阻挡观测，未求解旋转途中的碰撞 |
 
-**下一轮先研究弧线上的首次接触。** 在运动起终点相同的条件下改变途中轨迹与移动障碍的相交时刻，比较受阻与离台的先后。随后检查多份报告有共同依赖时能否合用，以及其中一份被权威修订后如何收回结论。
+### 第五轮　[弧线上的首次接触与证据修订](ARC_CONTACT_AND_REVISION.md)
+
+同样从右端转到左端，上弧途中触墙，下弧全程分离。若同刻离台指令已让角色远离墙，接触可以成立，受阻却不成立。订正这条指令时，接触前缀可以保留。若同时改写转向，前缀也需要重求。
+
+| 有限对照 | 实测 | 读写边界 |
+| --- | --- | --- |
+| [弧线、滑移和离台](ue_distill/ARC_CONTACT_ORDER.md) | 128 组有 52 组接触、44 组受阻。24 组早阻中只继承实际点的台面速度全部失配 | 在实际交接点分开台面速度与相对滑移。离台后沿新轨迹重求 |
+| [共同依赖和替代证明](ue_distill/PREDICTION_DEPENDENCIES.md) | 16,384 对报告中 3,024 对冲突。两份单独未知，合用新增 5,920 项必过和 4,124 项必败 | 同条件下再合用，冲突单列。162 条修订历史中，一收到撤回就隐藏提示会错 36 条 |
+| [修订实际运动](experiments/arc_revision.py) | 384 条投递历史逐步复核。按 64 组运动计，只改指令撤 8 项，同时翻向撤 20 项、新增 12 项 | 依赖撤回不影响已确认的独立效果，不将动态受阻推成固定通道关闭 |
+
+**下一轮先分清是否同一次接触。** 让第一次接触在离台时分离，稍后又在别处受阻。检查不同报告合用时是否需要具体的接触身份，再查依赖历史已被裁剪时如何恢复。
 
 ## 1　Gameplay　同一时刻，谁有权改变什么
 
@@ -135,10 +145,12 @@
 
 第三轮在 `bb568f9` 重做三套增量构建、107 项 Release 全量测试和两个场景的 30 帧验收，结果相同。第四轮在 `092c28c` 复核构建与场景通过，首次全量回归中 `World.SceneEntities` 异常中止，随后单项连续 100 次及两次全量 107 项均通过。根因未确认，详见[第四轮独立复核记录](CONTACT_SCOPE_AND_DEPARTURE.md#独立复核记录)。
 
-十一个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
+第五轮在 `5e1cc07` 复核三套增量构建与两个场景，两次 Release 全量各 107 项均通过，期间单项连续 100 次未复现前轮异常。详见[第五轮独立验收](ARC_CONTACT_AND_REVISION.md#6-独立验收)。
+
+十四个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
 
 ```powershell
-foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence') {
+foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision') {
     $plain = python -I -B "docs/experiments/$name.py"
     if ($LASTEXITCODE) { throw $name }
     $optimized = python -I -B -O "docs/experiments/$name.py"
