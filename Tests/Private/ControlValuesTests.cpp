@@ -117,6 +117,47 @@ void CheckShared(Test::FCaseContext& Context, bool bReverse)
 	MAHO_TEST_REQUIRE(Context, Values.Commit());
 }
 
+// The table supports sharing even while individual endpoints have a single
+// writer. Retry can preserve one endpoint and invalidate a different one.
+void CheckDirectRetry(Test::FCaseContext& Context)
+{
+	FHeld Values(2, 3, 2, Digits);
+	const auto Target = Values.Register(KTargetKey);
+	const auto Shared = Values.Register({ KTargetKey.Target, 8 }, EControlMode::Shared);
+	const auto A = Values.Grant(Values.Bind(Target, First));
+	const auto B = Values.Grant(Values.Bind(Shared, First));
+	MAHO_TEST_REQUIRE(Context, A && B && Values.BeginStep(1));
+	MAHO_TEST_REQUIRE(Context, Values.Submit(A, 1, 1, 9) && Values.Withdraw(A, 1, 2)
+		&& Values.Submit(B, 1, 0, 4) && !Values.Submit(A, 1, 2, 8));
+	MAHO_TEST_REQUIRE(Context, Values.Abort() && Values.BeginStep(1) && !Values.Submit(A, 1, 1, 6)
+		&& Values.State(Target) == EState::Missing && Values.Prepare());
+	MAHO_TEST_CHECK(Context, Values.State(Target) == EState::Withdrawn && Has(Values, Shared, 4)
+		&& Values.Stats().Samples == 2 && Values.Stats().Bindings == 2 && Values.Stats().Contributions == 1);
+	MAHO_TEST_REQUIRE(Context, Values.Abort() && Values.BeginStep(1) && Values.Submit(A, 1, 3, 5)
+		&& Values.Prepare() && Has(Values, Target, 5) && Values.Abort());
+
+	// Change authority and return it before the same step retries. The old
+	// result must disappear even though the binding itself still exists.
+	const auto Override = Values.Bind(Target, Second, 2);
+	MAHO_TEST_REQUIRE(Context, Override && Values.Revoke(Override));
+	const auto Restored = Values.Grant(A.Binding);
+	MAHO_TEST_REQUIRE(Context, Restored && Restored != A && Values.BeginStep(1) && !Values.Submit(A, 1, 4, 7)
+		&& Values.Prepare() && Values.State(Target) == EState::Missing && Has(Values, Shared, 4));
+	MAHO_TEST_CHECK(Context, Values.Stats().Samples == 1 && Values.Stats().Contributions == 1);
+	MAHO_TEST_REQUIRE(Context, Values.Abort() && Values.BeginStep(1) && Values.Submit(Restored, 1, 0, 6)
+		&& Values.Prepare() && Values.Abort() && Values.Unregister(Target));
+
+	const auto Reused = Values.Register(KTargetKey, EControlMode::Shared);
+	const auto C = Values.Grant(Values.Bind(Reused, First, 0, 3));
+	MAHO_TEST_REQUIRE(Context, C && C.Binding.Index == A.Binding.Index && Values.BeginStep(1)
+		&& Values.Prepare() && Values.State(Reused) == EState::Missing && Has(Values, Shared, 4) && Values.Commit());
+	MAHO_TEST_REQUIRE(Context, Values.BeginStep(2) && Values.Submit(C, 2, 0, 8)
+		&& Values.Prepare() && Has(Values, Reused, 8) && Values.Commit());
+	MAHO_TEST_REQUIRE(Context, Values.BeginStep(3) && !Values.Submit(C, 3, 0, 9) && Values.Prepare()
+		&& Values.Changed().size() == 1 && Values.State(Reused) == EState::Missing && Has(Values, Shared, 4));
+	MAHO_TEST_CHECK(Context, Values.Stats().Samples == 0 && Values.Stats().Bindings == 0 && Values.Commit());
+}
+
 void CheckInterval(Test::FCaseContext& Context)
 {
 	FInterval Values(1, 2, 4, Digits);
@@ -226,7 +267,7 @@ void CheckSparse(Test::FCaseContext& Context)
 
 void CheckValues(Test::FCaseContext& Context)
 {
-	for (auto Check : { CheckHolding, CheckOwnership, CheckInterval, CheckReentry, CheckSparse })
+	for (auto Check : { CheckHolding, CheckOwnership, CheckInterval, CheckReentry, CheckSparse, CheckDirectRetry })
 	{
 		Check(Context);
 		if (Context.IsAborted()) { return; }

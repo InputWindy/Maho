@@ -29,7 +29,7 @@ struct FControlValueStats
 {
 	std::size_t Samples{};       // Retained rows, after held-value coalescing.
 	std::size_t Endpoints{};     // Dirty slots, including removed endpoints.
-	std::size_t Bindings{};      // Authorized bindings visited in Prepare.
+	std::size_t Bindings{};      // Authorized bindings represented in prepared work, including direct samples.
 	std::size_t Contributions{};
 	std::size_t Compositions{};
 };
@@ -57,15 +57,19 @@ class TControlValues final
 		T Value{};
 		EState State{};
 		bool bDirty{};
+		bool bDirect{}; // Current exclusive sample validated in this frozen step.
 	};
 
 	struct FHolding
 	{
-		FControlGrant Grant{};
+		// Owner is table-wide and the binding index is the row itself. Only
+		// successful resolutions enter this array. Epochs never repeat here.
+		std::uint64_t Epoch{};
 		std::uint64_t Sequence{};
-		T Value{};
+		FIndex Generation{};
 		EState State{};
 		bool bQueued{};
+		T Value{};
 	};
 
 	struct FDelta
@@ -118,7 +122,12 @@ public:
 	[[nodiscard]] FControlEndpoint Register(FControlKey Key, EControlMode Mode = EControlMode::Exclusive)
 	{
 		if (!Compose && (!Held || Mode == EControlMode::Shared)) { return {}; }
-		return Control.Register(Key, Mode);
+		const auto Endpoint = Control.Register(Key, Mode);
+		if constexpr (Held)
+		{
+			if (Endpoint) { Owner = Endpoint.Owner; }
+		}
+		return Endpoint;
 	}
 	[[nodiscard]] bool Unregister(FControlEndpoint Endpoint) { return Control.Unregister(Endpoint); }
 	[[nodiscard]] FControlBinding Bind(FControlEndpoint Endpoint, FEntityGuid Source,
@@ -159,6 +168,15 @@ public:
 		for (const FIndex Index : Dirty)
 		{
 			auto& Out = Results[Index];
+			if constexpr (Held)
+			{
+				if (Out.bDirect)
+				{
+					++Work.Bindings;
+					Work.Contributions += Out.State == EState::Value;
+					continue;
+				}
+			}
 			Out.State = EState::Missing;
 			const auto Endpoint = Control.Endpoint(Index);
 			if (!Endpoint) { continue; }
@@ -170,7 +188,7 @@ public:
 				const auto& Slot = Slots[Single.Grant.Binding.Index];
 				if constexpr (Held)
 				{
-					if (Slot.Grant != Single.Grant) { continue; }
+					if (Slot.Epoch != Single.Grant.Epoch) { continue; }
 					Out.State = Slot.State;
 					if (Slot.State == EState::Value)
 					{
@@ -198,7 +216,7 @@ public:
 					const auto& Slot = Slots[Access.Grant.Binding.Index];
 					if constexpr (Held)
 					{
-						if (Slot.Grant != Access.Grant) { return; }
+						if (Slot.Epoch != Access.Grant.Epoch) { return; }
 						if (Slot.State == EState::Withdrawn) { Out.State = EState::Withdrawn; }
 						else { Scratch.push_back({ Access.Source, Slot.Sequence, Slot.Value }); }
 					}
@@ -227,6 +245,7 @@ public:
 		for (const auto Index : Dirty)
 		{
 			Results[Index].bDirty = false;
+			Results[Index].bDirect = false;
 			if constexpr (!Held) { Results[Index].State = EState::Missing; }
 		}
 		Dirty.clear();
@@ -245,6 +264,10 @@ public:
 	{
 		const auto Step = Control.Step();
 		if (bPreparing || !Control.Abort()) { return false; }
+		if constexpr (Held)
+		{
+			for (auto Index : Dirty) { Results[Index].bDirect = false; }
+		}
 		bPrepared = false;
 		bRetry = true;
 		RetryStep = Step;
@@ -277,7 +300,24 @@ private:
 				if (Pending.size() >= Limit) { return false; }
 				Pending.push_back(Index);
 			}
-			Slot = { Token, Sequence, Value, StateToSet, true };
+			Slot.Epoch = Token.Epoch;
+			Slot.Generation = Token.Binding.Generation;
+			Slot.Sequence = Sequence;
+			Slot.bQueued = true;
+			// An exclusive grant cannot change until Commit or Abort. Its result
+			// remains private until Prepare, so coalesce directly in that row.
+			if (!Compose || Control.Mode(Access.Endpoint) == EControlMode::Exclusive)
+			{
+				auto& Out = Results[Access.Endpoint.Index];
+				Out.bDirect = true;
+				Out.State = StateToSet;
+				Out.Value = Value;
+			}
+			else
+			{
+				Slot.State = StateToSet;
+				Slot.Value = Value;
+			}
 		}
 		else
 		{
@@ -332,7 +372,12 @@ private:
 			std::erase_if(Pending, [&](FIndex I)
 			{
 				auto& Slot = Slots[I];
-				Slot.bQueued = Control.Resolve(Slot.Grant, Access);
+				const FControlGrant Token{ { Owner, I, Slot.Generation }, Slot.Epoch };
+				Slot.bQueued = Control.Resolve(Token, Access);
+				if (Slot.bQueued && Control.Mode(Access.Endpoint) == EControlMode::Exclusive)
+				{
+					Results[Access.Endpoint.Index].bDirect = true;
+				}
 				return !Slot.bQueued;
 			});
 		}
@@ -371,6 +416,7 @@ private:
 	}
 
 	FControlAuthority Control;
+	FEntityGuid Owner{};
 	std::vector<FResult> Results;
 	std::vector<FSlot> Slots;
 	std::vector<FIndex> Buckets;
