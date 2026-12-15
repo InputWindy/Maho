@@ -95,6 +95,66 @@ class FWorldStreaming3d
 	};
 
 public:
+	/// @brief Exclusive, driver-owned reservation. The stream must outlive all uses of its views.
+	/// Reset or destruction releases only the reservation, keeping the active request ready for retry.
+	class FPublication
+	{
+		friend class FWorldStreaming3d;
+		FWorldStreaming3d* Owner{};
+
+	public:
+		FPublication() noexcept = default;
+		FPublication(const FPublication&) = delete;
+		FPublication& operator=(const FPublication&) = delete;
+		~FPublication() { Reset(); }
+
+		[[nodiscard]] explicit operator bool() const noexcept { return Owner != nullptr; }
+
+		/// @brief Both views expire on Reset, Commit or destruction. No ownership escapes preparation.
+		[[nodiscard]] std::span<const FStreamChange3d> Changes() const noexcept
+		{
+			return Owner ? std::span<const FStreamChange3d>(Owner->PendingChanges)
+				: std::span<const FStreamChange3d>{};
+		}
+
+		[[nodiscard]] const FStreamPayload3d* Preview(FWorldCell3d Key) const noexcept
+		{
+			if (!Owner)
+			{
+				return nullptr;
+			}
+			const auto It = Owner->Slots.find(Key);
+			if (It == Owner->Slots.end())
+			{
+				return nullptr;
+			}
+			const auto& Slot = It->second;
+			if (Slot.bWanted)
+			{
+				return Slot.Prepared ? Slot.Prepared.get() : Slot.Resident.get();
+			}
+			return Owner->WillRetain(Slot) ? Slot.Resident.get() : nullptr;
+		}
+
+		void Reset() noexcept
+		{
+			if (Owner)
+			{
+				Owner->Reservation = nullptr;
+				Owner = nullptr;
+			}
+		}
+
+		void Commit() noexcept
+		{
+			if (Owner)
+			{
+				Owner->Publish();
+				Reset();
+			}
+		}
+	};
+
 	FWorldStreaming3d(FWorkerPool& InPool, FEntityGuid InWorld, FWorldGrid3d Grid, FStreamBudget3d InBudget)
 		: Pool(InPool), World(InWorld), Partition(Grid), Budget(InBudget) {}
 
@@ -103,12 +163,17 @@ public:
 
 	~FWorldStreaming3d()
 	{
+		if (Reservation)
+		{
+			Reservation->Reset();
+		}
 		Cancel();
 		std::unique_lock Lock(Mailbox.Mutex);
 		Mailbox.Changed.wait(Lock, [&] { return Mailbox.Count == Jobs.size(); });
 	}
 
 	[[nodiscard]] FEntityGuid GetWorld() const noexcept { return World; }
+	[[nodiscard]] bool HasRequest() const noexcept { return Active; }
 	[[nodiscard]] std::uint64_t GetRevision() const noexcept { return Revision; }
 	[[nodiscard]] const FSparsePartition3d& GetPartition() const noexcept { return Partition; }
 	[[nodiscard]] bool IsResident(FWorldCell3d Key) const noexcept
@@ -195,6 +260,10 @@ public:
 	[[nodiscard]] EStreamResultType Request(std::uint64_t TargetStep, std::span<const FStreamRegion3d> Regions,
 		EStreamSelectionType Selection = EStreamSelectionType::RequireAll, bool AllowRetention = true)
 	{
+		if (Reservation)
+		{
+			return EResult::Invalid;
+		}
 		LastPlan = {};
 		Deferrals.clear();
 		Roots.clear();
@@ -271,9 +340,13 @@ public:
 		return EResult::Accepted;
 	}
 
-	/// @brief Invalidate tickets first. A cancelled source may still finish and remains charged until collected.
+	/// @brief No effect during a reservation. Cancelled sources stay charged until collected.
 	void Cancel() noexcept
 	{
+		if (Reservation)
+		{
+			return;
+		}
 		for (auto* Slot : Plan)
 		{
 			Discard(*Slot);
@@ -333,10 +406,18 @@ public:
 		}
 	}
 
-	/// @brief Exclusive boundary. No state is published on any result other than Committed.
-	[[nodiscard]] EStreamResultType Commit(std::uint64_t TargetStep)
+	/// @brief Nonblocking. Ready reserves the next revision for Out. Conflicts leave both owners intact.
+	[[nodiscard]] EStreamResultType PrepareCommit(std::uint64_t TargetStep, FPublication& Out)
 	{
-		if (!Active || Step != TargetStep)
+		if (Reservation || Out)
+		{
+			return EResult::Invalid;
+		}
+		if (!Active)
+		{
+			return EResult::Idle;
+		}
+		if (Step != TargetStep)
 		{
 			return EResult::WrongStep;
 		}
@@ -352,7 +433,7 @@ public:
 		{
 			if (!Slot->bWanted)
 			{
-				if (Retain && Step - Slot->LastWanted <= Budget.RetainSteps)
+				if (WillRetain(*Slot))
 				{
 					NextResidents.push_back(Slot);
 				}
@@ -387,6 +468,32 @@ public:
 		{
 			return FLess{}(A.Key, B.Key);
 		});
+		Reservation = &Out;
+		Out.Owner = this;
+		return EResult::Ready;
+	}
+
+	/// @brief Exclusive boundary. No state is published on any result other than Committed.
+	[[nodiscard]] EStreamResultType Commit(std::uint64_t TargetStep)
+	{
+		FPublication Publication;
+		const auto Result = PrepareCommit(TargetStep, Publication);
+		if (Result != EResult::Ready)
+		{
+			return Result == EResult::Idle ? EResult::WrongStep : Result;
+		}
+		Publication.Commit();
+		return EResult::Committed;
+	}
+
+private:
+	bool WillRetain(const FSlot& Slot) const noexcept
+	{
+		return Retain && Slot.Resident && Step - Slot.LastWanted <= Budget.RetainSteps;
+	}
+
+	void Publish() noexcept
+	{
 		for (const auto& Change : PendingChanges)
 		{
 			auto& Slot = Slots.find(Change.Key)->second;
@@ -422,10 +529,8 @@ public:
 		Active = InvalidateRetention = false;
 		LastStep = Step;
 		++Revision;
-		return EResult::Committed;
 	}
 
-private:
 	static bool ValidContent(FStreamContent3d& Content)
 	{
 		if (!Content.Version || !Content.Bytes || !Content.Source)
@@ -762,6 +867,7 @@ private:
 	std::uint64_t LastRegistration{}, LastRequest{}, LastStep{}, Revision{}, Step{};
 	std::size_t NextLoad{}, Outstanding{};
 	bool Active{}, Retain{}, InvalidateRetention{};
+	FPublication* Reservation{};
 
 	// Reuse high-water buffers. Only Plan and Residents survive a registration phase.
 	std::vector<FSparseCell3d> Hits;

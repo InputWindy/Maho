@@ -1,14 +1,17 @@
 /// @file Real runtime, independent byte sources and controlled completion interleavings.
 #include "TestFramework.h"
 
+#include <Core/Memory/Memory.h>
 #include <GameWorld/WorldStreaming3d.h>
 #include <Runtime/EngineRuntime.h>
 
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 namespace
 {
@@ -515,3 +518,198 @@ void CheckBudget(Test::FCaseContext& Context)
 } // namespace
 
 MAHO_TEST_CASE("World.StreamingBudget", CheckBudget)
+
+namespace
+{
+using FPublication = FWorldStreaming3d::FPublication;
+static_assert(!std::is_copy_constructible_v<FPublication> && !std::is_copy_assignable_v<FPublication>);
+static_assert(noexcept(std::declval<FPublication&>().Commit()) && noexcept(std::declval<FPublication&>().Reset()));
+
+void PublishWithoutAllocation(Test::FCaseContext& Context, FPublication& Batch)
+{
+	const auto Before = FMemory::CaptureSnapshot();
+	Batch.Commit();
+	const auto After = FMemory::CaptureSnapshot();
+	MAHO_TEST_CHECK(Context, Before.TotalAllocCount == After.TotalAllocCount);
+	MAHO_TEST_CHECK(Context, !Batch && Batch.Changes().empty() && !Batch.Preview(A));
+}
+
+void CheckReservation(Test::FCaseContext& Context, FWorkerPool& Pool)
+{
+	auto Gate = std::make_shared<FGate>(false, true);
+	FWorldStreaming3d Stream(Pool, KWorld, {}, KBudget);
+	FWorldStreaming3d Other(Pool, { 1, 78 }, {}, KBudget);
+	FPublication Batch, Conflict;
+	MAHO_TEST_REQUIRE(Context, Stream.Register(Cell(A, Gate)));
+	MAHO_TEST_CHECK(Context, !Stream.HasRequest() && Stream.PrepareCommit(1, Batch) == E::Idle);
+	MAHO_TEST_CHECK(Context, !Batch && Batch.Changes().empty() && !Batch.Preview(A));
+	MAHO_TEST_REQUIRE(Context, Stream.Request(1, Range(0, 0)) == E::Accepted);
+	MAHO_TEST_CHECK(Context, Stream.HasRequest() && Stream.PrepareCommit(2, Batch) == E::WrongStep);
+	MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(1, Batch) == E::Pending && !Batch);
+	Gate->Released = true;
+	MAHO_TEST_REQUIRE(Context, Stream.Wait() == E::Ready);
+	const auto Revision = Stream.GetPartition().GetRevision();
+	FStreamTicket3d Ticket;
+	{
+		FPublication Attempt;
+		MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(1, Attempt) == E::Ready && Attempt);
+		MAHO_TEST_REQUIRE(Context, Attempt.Changes().size() == 1 && Attempt.Preview(A));
+		Ticket = Attempt.Changes()[0].After;
+		MAHO_TEST_CHECK(Context, Attempt.Preview(A)->Ticket == Ticket && !Attempt.Changes()[0].Before.Request);
+		MAHO_TEST_CHECK(Context, !Stream.Acquire(A) && !Stream.IsResident(A) && Stream.GetChanges().empty());
+		MAHO_TEST_CHECK(Context, !Attempt.Preview(B) && Stream.GetStats().Prepared.Bytes == 4);
+	}
+	MAHO_TEST_REQUIRE(Context, Stream.HasRequest() && Stream.PrepareCommit(1, Batch) == E::Ready);
+	MAHO_TEST_CHECK(Context, Stream.PrepareCommit(1, Conflict) == E::Invalid && !Conflict);
+	MAHO_TEST_CHECK(Context, Stream.PrepareCommit(1, Batch) == E::Invalid && Batch);
+	MAHO_TEST_REQUIRE(Context, Other.Request(1, {}) == E::Accepted);
+	MAHO_TEST_CHECK(Context, Other.PrepareCommit(1, Batch) == E::Invalid);
+	MAHO_TEST_CHECK(Context, Other.Commit(1) == E::Committed);
+	MAHO_TEST_CHECK(Context, Stream.Request(2, {}) == E::Invalid && Stream.Commit(1) == E::Invalid);
+	Stream.Cancel();
+	MAHO_TEST_CHECK(Context, Stream.HasRequest() && Stream.Pump() == E::Ready);
+	MAHO_TEST_CHECK(Context, Stream.GetRevision() == 0 && Stream.GetPartition().GetRevision() == Revision);
+	MAHO_TEST_REQUIRE(Context, Batch.Preview(A) && Batch.Preview(A)->Ticket == Ticket);
+	Batch.Reset();
+	MAHO_TEST_CHECK(Context, !Batch && !Batch.Preview(A) && Batch.Changes().empty() && Stream.HasRequest());
+	Stream.Cancel();
+	Batch.Commit();
+	MAHO_TEST_CHECK(Context, !Stream.HasRequest() && !Stream.Acquire(A) && Stream.GetStats().Bytes() == 0);
+	MAHO_TEST_REQUIRE(Context, Stream.Request(1, Range(0, 0)) == E::Accepted && Stream.Wait() == E::Ready);
+	MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(1, Batch) == E::Ready && Batch.Preview(A));
+	MAHO_TEST_CHECK(Context, Batch.Preview(A)->Ticket.Request > Ticket.Request && Gate->Started == 2);
+	PublishWithoutAllocation(Context, Batch);
+	Batch.Commit();
+	MAHO_TEST_CHECK(Context, !Stream.HasRequest() && Stream.GetRevision() == 1 && Stream.IsResident(A));
+	MAHO_TEST_CHECK(Context, Stream.Commit(1) == E::WrongStep);
+
+	struct FShortRead final : IStreamSource3d
+	{
+		FStreamReceipt3d Read(FStreamTicket3d Receipt, std::span<std::byte> Output,
+			std::span<std::byte>, const std::atomic<bool>&) const override
+		{
+			return { Receipt, Output.size() - 1 };
+		}
+	};
+	MAHO_TEST_REQUIRE(Context, Stream.Register(Cell(B, std::make_shared<FShortRead>())));
+	MAHO_TEST_REQUIRE(Context, Stream.Request(2, Range(4, 4)) == E::Accepted);
+	E Result = E::Pending;
+	MAHO_TEST_REQUIRE(Context, Until([&] { return (Result = Stream.PrepareCommit(2, Batch)) != E::Pending; }));
+	MAHO_TEST_CHECK(Context, Result == E::SourceFailed && !Batch && !Stream.HasRequest());
+	MAHO_TEST_CHECK(Context, Stream.IsResident(A) && !Stream.IsResident(B) && Stream.GetRevision() == 1);
+	MAHO_TEST_CHECK(Context, Stream.PrepareCommit(2, Batch) == E::Idle);
+}
+
+void CheckPublicationBudget(Test::FCaseContext& Context, FWorkerPool& Pool)
+{
+	auto Source = std::make_shared<FGate>(true);
+	FWorldStreaming3d Stream(Pool, KWorld, {}, { 12, 3, 8, 2, 1 });
+	FPublication Batch;
+	MAHO_TEST_REQUIRE(Context, Stream.Register(Cell(A, Source)) && Stream.Register(Cell(B, Source)));
+	MAHO_TEST_REQUIRE(Context, Stream.Register(Cell(C, Source, { A })));
+	MAHO_TEST_REQUIRE(Context, Stream.Request(1, Range(0, 4)) == E::Accepted && Stream.Wait() == E::Ready);
+	MAHO_TEST_REQUIRE(Context, Stream.Commit(1) == E::Committed);
+	auto Old = Stream.Acquire(A);
+	MAHO_TEST_REQUIRE(Context, Old && Stream.GetChanges().size() == 2);
+	const auto Prior = Stream.GetChanges();
+	auto Updated = Cell(A, Source).Content;
+	++Updated.Version;
+	MAHO_TEST_REQUIRE(Context, Stream.UpdateContent(A, Updated));
+	MAHO_TEST_REQUIRE(Context, Stream.Request(2, Range(0, 0)) == E::Accepted && Stream.Wait() == E::Ready);
+	MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(2, Batch) == E::Ready && Batch.Changes().size() == 2);
+	const auto Next = Batch.Changes()[0].After;
+	MAHO_TEST_CHECK(Context, Batch.Changes()[0].Before == Old->Ticket && Next.Version == 2);
+	MAHO_TEST_CHECK(Context, Batch.Changes()[1].Key == B && !Batch.Changes()[1].After.Request);
+	MAHO_TEST_REQUIRE(Context, Batch.Preview(A) && Batch.Preview(A)->Ticket == Next);
+	MAHO_TEST_CHECK(Context, Batch.Preview(A)->Bytes()[0] == static_cast<std::byte>(Next.Request));
+	MAHO_TEST_CHECK(Context, !Batch.Preview(B) && !Batch.Preview(C) && Stream.IsResident(B));
+	MAHO_TEST_CHECK(Context, Stream.Acquire(A) == Old && Stream.GetChanges().data() == Prior.data());
+	MAHO_TEST_CHECK(Context, Prior[0].After == Old->Ticket && Prior[1].After.Request);
+	Batch.Reset();
+	const auto Stats = Stream.GetStats();
+	MAHO_TEST_CHECK(Context, Stats.Resident.Bytes == 8 && Stats.Prepared.Bytes == 4 && !Stats.Readers.Bytes);
+	MAHO_TEST_CHECK(Context, Stream.GetRevision() == 1 && Stream.GetChanges().data() == Prior.data());
+	MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(2, Batch) == E::Ready && Batch.Preview(A));
+	MAHO_TEST_CHECK(Context, Batch.Preview(A)->Ticket == Next && Source->Started == 3);
+	PublishWithoutAllocation(Context, Batch);
+	MAHO_TEST_REQUIRE(Context, Stream.Acquire(A) && Stream.Acquire(A)->Ticket == Next && !Stream.IsResident(B));
+	MAHO_TEST_CHECK(Context, Stream.GetStats().Readers.Bytes == 4 && Stream.GetStats().Bytes() == 8);
+	MAHO_TEST_REQUIRE(Context, Stream.Request(3, Range(0, 9)) == E::Accepted);
+	MAHO_TEST_REQUIRE(Context, Stream.Wait() == E::BlockedByReaders);
+	MAHO_TEST_CHECK(Context, Stream.PrepareCommit(3, Batch) == E::BlockedByReaders && !Batch);
+	Old.reset();
+	MAHO_TEST_REQUIRE(Context, Stream.Wait() == E::Ready && Stream.PrepareCommit(3, Batch) == E::Ready);
+	MAHO_TEST_REQUIRE(Context, Batch.Changes().size() == 2 && Batch.Preview(A) == Stream.Acquire(A).get());
+	for (const auto& Change : Batch.Changes())
+	{
+		MAHO_TEST_REQUIRE(Context, Batch.Preview(Change.Key) && Batch.Preview(Change.Key)->Ticket == Change.After);
+	}
+	PublishWithoutAllocation(Context, Batch);
+	MAHO_TEST_REQUIRE(Context, Stream.Request(4, {}) == E::Accepted && Stream.PrepareCommit(4, Batch) == E::Ready);
+	MAHO_TEST_CHECK(Context, Batch && Batch.Changes().empty() && Batch.Preview(A) && Batch.Preview(C));
+	PublishWithoutAllocation(Context, Batch);
+	MAHO_TEST_REQUIRE(Context, Stream.Request(5, {}) == E::Accepted && Stream.PrepareCommit(5, Batch) == E::Ready);
+	MAHO_TEST_CHECK(Context, Batch.Changes().size() == 3 && !Batch.Preview(A) && !Batch.Preview(C));
+	PublishWithoutAllocation(Context, Batch);
+	MAHO_TEST_CHECK(Context, Stream.GetStats().Bytes() == 0 && Stream.GetRevision() == 5);
+}
+
+void MeasurePublication(Test::FCaseContext& Context, FWorkerPool& Pool)
+{
+	using FClock = std::chrono::steady_clock;
+	constexpr std::size_t KBatch = 32, KSteps = 128;
+	auto Source = std::make_shared<FGate>(true);
+	FWorldStreaming3d Stream(Pool, KWorld, {}, { 8 * KBatch, 2 * KBatch, 8, 2, 0 });
+	for (std::int64_t Z = 0; Z < 2 * static_cast<std::int64_t>(KBatch); ++Z)
+	{
+		MAHO_TEST_REQUIRE(Context, Stream.Register(Cell({ 0, 0, Z }, Source)));
+	}
+	FPublication Batch;
+	FClock::duration Prepare{}, Preview{}, Commit{};
+	// Alternate disjoint sets. Warm both sides of the swaps before measuring.
+	for (std::size_t Step = 1; Step <= KSteps + 3; ++Step)
+	{
+		const auto Low = static_cast<double>(Step % 2 * KBatch);
+		MAHO_TEST_REQUIRE(Context, Stream.Request(Step, Range(Low, Low + KBatch - 1)) == E::Accepted);
+		MAHO_TEST_REQUIRE(Context, Stream.Wait() == E::Ready);
+		const auto Before = FMemory::CaptureSnapshot();
+		const auto Start = FClock::now();
+		MAHO_TEST_REQUIRE(Context, Stream.PrepareCommit(Step, Batch) == E::Ready);
+		const auto Ready = FClock::now();
+		MAHO_TEST_REQUIRE(Context, Batch.Changes().size() == (Step == 1 ? KBatch : 2 * KBatch));
+		for (const auto& Change : Batch.Changes())
+		{
+			const auto* Payload = Batch.Preview(Change.Key);
+			MAHO_TEST_REQUIRE(Context, Payload ? Payload->Ticket == Change.After : !Change.After.Request);
+		}
+		const auto Verified = FClock::now();
+		Batch.Commit();
+		const auto End = FClock::now();
+		const auto After = FMemory::CaptureSnapshot();
+		if (Step > 3)
+		{
+			MAHO_TEST_CHECK(Context, Before.TotalAllocCount == After.TotalAllocCount);
+			Prepare += Ready - Start;
+			Preview += Verified - Ready;
+			Commit += End - Verified;
+		}
+	}
+	const auto MeanNs = [](FClock::duration Elapsed)
+	{
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(Elapsed).count() / KSteps;
+	};
+	Context.Report(std::format("streamPublication steps={} changes={} prepareNs={} previewCheckNs={} commitNs={}"
+		" peakBytes={} handleBytes={} changeBytes={}", KSteps, 2 * KBatch, MeanNs(Prepare), MeanNs(Preview),
+		MeanNs(Commit), Stream.GetStats().PeakBytes, sizeof(FPublication), sizeof(FStreamChange3d)));
+}
+
+void CheckPublication(Test::FCaseContext& Context)
+{
+	FWorkerPool Pool(2);
+	CheckReservation(Context, Pool);
+	CheckPublicationBudget(Context, Pool);
+	MeasurePublication(Context, Pool);
+}
+} // namespace
+
+MAHO_TEST_CASE("World.StreamPublication", CheckPublication)
