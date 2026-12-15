@@ -58,7 +58,7 @@
 #include <Config/IConfig.h>
 #include <ECS/IECS.h>
 #include <GameWorld/IGameWorld.h>
-#include <GameWorld/SimulationClock.h>
+#include <GameWorld/SceneStep3d.h>
 #include <Math/IMath.h>
 #include <Material/IMaterial.h>
 #include <Paths/IPaths.h>
@@ -2873,7 +2873,8 @@ bool FPlayer::RunFrames()
 		return false;
 	}
 	bFramesAttempted = true;
-	Maho::FSimulationClock Clock(FixedDelta);
+	Maho::Simulation::FSceneStep3d Driver(World, *Tasks, FixedDelta);
+	const auto& Clock = Driver.Clock();
 	auto ViewWidth = Options.Width;
 	auto ViewHeight = Options.Height;
 	std::uint64_t LiveCursor = 0;
@@ -2925,7 +2926,7 @@ bool FPlayer::RunFrames()
 
 		// Publish the first playable snapshot on the first callback (Runtime starts with dt=0).
 		// Thereafter a display callback can reuse a snapshot or drain several fixed world steps.
-		if (!(bRealtime && Advance.Frame != 1 ? Clock.Accumulate(DeltaSeconds) : Clock.RequestSteps()))
+		if (!(bRealtime && Advance.Frame != 1 ? Driver.Accumulate(DeltaSeconds) : Driver.RequestSteps()))
 		{
 			Fail("SimulationClockError: invalid time or unrepresentable step count");
 			bFrameError = true;
@@ -2960,47 +2961,40 @@ bool FPlayer::RunFrames()
 				}
 			}
 
-			// Lua and the character motor can create or modify ECS data before
-			// any system is scheduled. Stamp those writes with this step too.
-			const auto WorldAdvance = World ? World->BeginSimulationStep(Advance, Step) : Advance;
-			if (bScripted && bTickPresent && Script != nullptr)
+			const auto StepResult = Driver.Advance(Advance, Step, [&]
 			{
-				MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
-				const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(FixedDelta) };
-				const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
-				if (!Result.bSucceeded)
+				if (bScripted && bTickPresent && Script != nullptr)
 				{
-					Report.ScriptErrorStage = "Tick";
-					Report.ScriptError = Result.ErrorMessage;
-					Fail("ScriptError: " + TickName + "() failed on frame " + std::to_string(Step)
-						+ ": " + Result.ErrorMessage);
-					bFrameError = true;
-					break;
+					MAHO_TRACE_SCOPE("Simulation.ScriptTick", Maho::ETraceSpanCategoryType::FrameScope);
+					const Maho::FScriptValue Arguments[1] = { Maho::FScriptValue::MakeDouble(FixedDelta) };
+					const Maho::FScriptCallResult Result = Script->CallGlobal(TickName, Arguments);
+					if (!Result.bSucceeded)
+					{
+						Report.ScriptErrorStage = "Tick";
+						Report.ScriptError = Result.ErrorMessage;
+						Fail("ScriptError: " + TickName + "() failed on frame " + std::to_string(Step)
+							+ ": " + Result.ErrorMessage);
+						bFrameError = true;
+						return false;
+					}
 				}
-			}
-			// OnTick sees the last committed step. Commit the character and
-			// camera before building the world tasks and the rendered snapshot.
-			if (bScripted && !Gameplay.Advance(*World, Input.GetControls(), FixedDelta, ViewWidth, ViewHeight))
-			{
-				Fail(std::format("GameplayStepFailed: step={} {}", Step, Gameplay.Error()));
-				bFrameError = true;
-				break;
-			}
-			if (World != nullptr)
-			{
-				MAHO_TRACE_SCOPE("Simulation.World", Maho::ETraceSpanCategoryType::FrameScope);
-				World->BuildFrame(*Tasks, WorldAdvance, FixedDelta);
-				Tasks->Wait();
-				if (!World->GetRegistry()->PublishChanges())
+				// OnTick sees the last committed step. Commit the character and
+				// camera before building the world tasks and the rendered snapshot.
+				if (bScripted && !Gameplay.Advance(*World, Input.GetControls(), FixedDelta, ViewWidth, ViewHeight))
 				{
-					Fail("SimulationPublicationFailed: ECS change sequence exhausted");
+					Fail(std::format("GameplayStepFailed: step={} {}", Step, Gameplay.Error()));
 					bFrameError = true;
-					break;
+					return false;
 				}
-			}
-			if (!Clock.CommitStep())
+				return true;
+			});
+			if (StepResult.Status != Maho::Simulation::ESceneStepType::Committed)
 			{
-				Fail("SimulationClockError: no pending step to commit");
+				if (!bFrameError)
+				{
+					Fail(std::format("SimulationPublicationFailed: step={} status={}", Step,
+						static_cast<unsigned>(StepResult.Status)));
+				}
 				bFrameError = true;
 				break;
 			}
