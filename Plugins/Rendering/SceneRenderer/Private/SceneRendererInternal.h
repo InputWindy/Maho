@@ -4,8 +4,8 @@
 ///
 /// ## What the plugin is
 ///
-/// `SceneRenderer.dll` is the DEFAULT GAME's classic forward 3D renderer: it draws the immutable
-/// `FRenderSceneSnapshot` the world publishes into the linear HDR target while the HDR pipeline is on
+/// `SceneRenderer.dll` draws the current frame's read-only ECS mesh columns
+/// into the linear HDR target while the HDR pipeline is on
 /// (`RenderKit::KRTScene3DColorHdr`, `R16G16B16A16_SFloat`) and into the LDR target while it is off
 /// (`RenderKit::KRTScene3DColor`, `R8G8B8A8_UNorm`), with the per-primitive alpha-blended set drawn in a
 /// second, depth-write-off pass.
@@ -50,7 +50,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,42 +81,6 @@ inline constexpr std::uint32_t KObjectPushConstantBytes =
 
 /// @brief Set 0 sampled-texture slot 0 the fragment stage reads as `uAlbedoMap` (GLSL `binding = 4`).
 inline constexpr std::uint32_t KAlbedoTextureSlot = 0;
-
-/// @brief Below this alpha a primitive is drawn in the alpha-blended pass instead of the opaque one.
-inline constexpr float KAlphaBlendThreshold = 0.999f;
-
-// ── The BLEND MODE ordinals `FRenderPrimitive::BlendModeType` carries ───────────────────────────────
-//
-// The scene side publishes a plain `std::uint32_t` on purpose (`SceneMirror` must stay free of any render
-// plugin's type), and its own header documents the meaning of each value. These names exist so this
-// translation unit never writes a bare literal: a renumbering on the scene side then shows up as a wrong
-// pipeline choice readable in ONE place, not as a magic number in a fit test.
-inline constexpr std::uint32_t KBlendModeOpaque             = 0u;
-inline constexpr std::uint32_t KBlendModeMasked             = 1u;
-inline constexpr std::uint32_t KBlendModeTranslucent        = 2u;
-inline constexpr std::uint32_t KBlendModeAdditive           = 3u;
-inline constexpr std::uint32_t KBlendModePremultipliedAlpha = 4u;
-
-/// @brief `true` when a primitive must be drawn through the alpha-blended pipeline.
-///
-/// TWO independent reasons, and BOTH are required, because either one alone leaves a class of glass drawn
-/// as a solid brick:
-///
-///   1. the material's BLEND MODE is `Translucent` / `Additive` / `PremultipliedAlpha` -- it was authored
-///      as blended, and its opacity may live in the TEXTURE's alpha (a decal's coverage, a bottle's mask)
-///      rather than in the tint, so `BaseColor.W` can legitimately read `1.0`;
-///   2. `BaseColor.W < KAlphaBlendThreshold` -- the instance itself is per-object faded (a ghosted actor, a
-///      fading transition), which no material-level mode can express.
-///
-/// A `Masked` surface stays in the opaque pass on purpose: `discard` is a depth-writing, opaque operation
-/// (a fence post must still write its depth), and this kernel has no alpha-test branch to run.
-[[nodiscard]] inline bool IsBlendedPrimitive(const Maho::FRenderPrimitive& Primitive) noexcept
-{
-	const bool bBlendedMode = (Primitive.BlendModeType == KBlendModeTranslucent)
-		|| (Primitive.BlendModeType == KBlendModeAdditive)
-		|| (Primitive.BlendModeType == KBlendModePremultipliedAlpha);
-	return bBlendedMode || (Primitive.BaseColor.W < KAlphaBlendThreshold);
-}
 
 /// @brief Set 0 binding 0: the per-slot scene uniform block shared by every draw in the frame.
 struct FSceneUniform

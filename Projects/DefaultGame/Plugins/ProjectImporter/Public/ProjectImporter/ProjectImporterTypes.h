@@ -295,9 +295,8 @@ struct FProjectMaterialDesc
 
 	// ── Stage 3 / 3A-2: the SHADING MODEL surface (APPENDED, every default == the old surface) ────
 	//
-	// The ordinals are the `EShadingModelType` / `EMaterialBlendModeType` values the render plugin's ABI
-	// defines. They are spelled as plain numbers here because this header is game-side and must not include
-	// a render plugin; `SceneRendererModule.cpp` asserts the two agree.
+	// Keep the material ordinals independent of renderer headers. The mesh
+	// component exposes them unchanged to the render read phase.
 	//
 	// The OLD pipeline collapsed `STYLIZE_UNLIT` (421 of the level's 453 materials!) onto
 	// `bUnlit = true`, then hand-wrote `Emissive = BaseColor * 0.10` and `Roughness = 0.9`. That is the
@@ -311,12 +310,8 @@ struct FProjectMaterialDesc
 	/// @brief The alpha-test threshold a `Masked` surface compares the albedo alpha against.
 	float AlphaCutoff = 0.333f;
 
-	/// @brief `true` when this material is rendered on BOTH faces (UE `Two Sided`).
-	///
-	/// Gap #1 / 1.2: the flag travels the WHOLE chain (`FProjectSurface` -> `FMeshRenderComponent` ->
-	/// `FRenderPrimitive` -> the material record) and is what makes the fragment stage flip the world
-	/// normal on a back face. Without it a leaf card / a curtain / a chain-link fence drawn from behind
-	/// interpolates the FRONT normal, `N.L` clamps to zero and the surface renders as a black silhouette.
+	/// @brief Authored two-sided policy. The mesh component retains it for
+	/// passes that support back-face rendering and normal reversal.
 	bool bTwoSided = false;
 
 	/// @brief Linear RGB the shadowed / unlit side of a STYLISED surface is tinted with (UE `ShadowColor`).

@@ -71,7 +71,7 @@ target_link_libraries(MahoGamePlayer PRIVATE
 	Atmosphere.Interfaces
 	PostProcess.Interfaces
 
-	# World interfaces (the ECS container, the project world, the game -> render snapshot channel).
+	# World interfaces (the ECS container, the project world, the scoped ECS render read).
 	ECS.Interfaces
 	WorldPartition.Interfaces
 	GameWorld.Interfaces

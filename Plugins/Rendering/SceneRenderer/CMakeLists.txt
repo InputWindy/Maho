@@ -8,8 +8,8 @@
 #   - zero third-party headers, and ZERO GLSL text in the binary: both stages are acquired BY ID from the
 #     precompiled `ShaderLibrary.bin` (`cmake/MahoOfflineShaderPack.py`).
 #
-# What it is: the DEFAULT GAME's classic FORWARD 3D renderer. It draws the immutable
-# `FRenderSceneSnapshot` into `RenderKit`'s linear HDR target while the HDR pipeline is on
+# What it is: the DEFAULT GAME's classic FORWARD 3D renderer. It draws the borrowed
+# ECS mesh columns into `RenderKit`'s linear HDR target while the HDR pipeline is on
 # (`R16G16B16A16_SFloat`) and into its LDR target while it is off (`R8G8B8A8_UNorm`), with the
 # per-primitive alpha-blended set drawn in a second, depth-write-off pass. It owns NOTHING else: the
 # target set + clear (`Setup`), the physical sky / volumetric fog / HDR resolve (`PostProcess`) and the

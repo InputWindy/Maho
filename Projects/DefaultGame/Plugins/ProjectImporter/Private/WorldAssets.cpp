@@ -1923,9 +1923,8 @@ bool FProjectImporterModule::SpawnInstances()
 				Mesh.bTwoSided     = Surface->bTwoSided;
 				Mesh.bAlbedoSrgb   = Surface->bAlbedoSrgb;
 				Mesh.bEmissiveSrgb = Surface->bEmissiveSrgb;
-				// Gap #1 / 1.3: the REAL `IMaterialService` instance this surface resolved (0 when the plugin is
-				// absent or the bundle shipped no `.mmatinst`). `SceneRenderer` publishes it into the render
-				// record, which is what makes the MaterialBin / MaterialParamSSBO indexes real.
+				// Keep the resolved material identity in the same component as its surface.
+				// The render read phase exposes this field directly to material-aware passes.
 				Mesh.PrimaryMaterialInstanceId = Surface->MaterialInstanceId;
 				// Wave 2 / E3: the TOON RAMP LUT + the three GENERIC VERTEX-SLOT bindings, straight from the
 				// resolved surface. `VertexTintSlot == 0xFF` is what makes the GPU record carry

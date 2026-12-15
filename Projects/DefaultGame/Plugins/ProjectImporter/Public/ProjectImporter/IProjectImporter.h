@@ -204,7 +204,8 @@ struct FProjectImportResult
 /// Lifetime / ownership rule: this plugin owns NO service's lifetime. Every renderer / ECS / partition
 /// pointer is resolved through `Maho::GetService<T>()` inside `ImportWorld` (so a simulation host
 /// can import without presentation services by setting `bSimulationOnly`), and `ReleaseWorld` only frees
-/// what `ImportWorld` itself created.
+/// what `ImportWorld` itself created. Import and release run at the structural barrier,
+/// outside the render read phase and after all CPU recording tasks have joined.
 class IProjectImporter
 {
 public:
@@ -260,7 +261,7 @@ public:
 
 	// ── R6B: the MANIFEST-ONLY door (APPENDED to the interface) ────────────────────────────────────
 	//
-	// Appended at the very END on purpose, exactly like `ISceneMirror`'s environment slots: inserting a
+	// Appended at the end to preserve existing method slots. Inserting a
 	// virtual anywhere above would shift the vtable slot of every method declared after it.
 	//
 	// Why this exists at all: `ImportWorld` is all-or-nothing and needs the whole render / world / codec

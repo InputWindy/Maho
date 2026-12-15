@@ -1,7 +1,7 @@
 /// @file
 /// @brief Anonymous `SceneRenderer.dll`: the DEFAULT GAME's classic FORWARD 3D renderer.
 ///
-/// It draws the immutable `FRenderSceneSnapshot` the world publishes into exactly ONE colour target, chosen
+/// It draws borrowed ECS mesh columns into exactly ONE colour target, chosen
 /// by the kit's pipeline switch:
 ///
 ///   * HDR ON  -> `RenderKit::KRTScene3DColorHdr` (`R16G16B16A16_SFloat`, LINEAR), drawn with a pipeline
@@ -27,7 +27,7 @@
 ///
 ///   * the targets, their clear, the physical sky, the volumetric fog and the HDR resolve: `RenderKit`;
 ///   * the post-process chain, the exposure policy, the tone curve and TAA: `RenderKit` + `PostProcess`;
-///   * the scene itself: the world, through `ISceneMirror`'s immutable snapshot + environment.
+///   * the scene itself. The host opens a scoped read of the world before assembling this frame.
 ///
 /// ## The lighting lanes, and what the frozen kernel can carry
 ///
@@ -47,7 +47,7 @@
 ///
 /// ## What the frozen kernel does not express (and where each of them belongs)
 ///
-///   * `FRenderPrimitive::bTwoSided` -- a back-face normal flip is a `.glsl` branch, so a two-sided
+///   * `FMeshRenderComponent::bTwoSided` -- a back-face normal flip is a `.glsl` branch, so a two-sided
 ///     primitive is currently rasterised like a single-sided one (the pipeline culls back faces);
 ///   * `NormalTexture` / `OrmTexture` / `Roughness` / `Metallic` / `EmissiveColor` -- the kernel samples ONE
 ///     albedo map, so a physical surface needs the PBR fragment stage (textures, GGX, the ORM packing);
@@ -408,8 +408,6 @@ void FSceneRendererModule::ReleaseResources(Maho::IRHI& InRHI)
 
 void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
 {
-	(void)Adv;
-
 	if (!bResourcesReady || Render == nullptr || VertexSpirv.empty() || FragmentSpirv.empty())
 	{
 		return;
@@ -454,14 +452,16 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 		return;
 	}
 
-	// The snapshot is read at EXECUTE time (it is the newest published scene, never a frame-old copy), but
-	// the environment-derived light lanes are resolved HERE on the frame thread: the execute body then
-	// performs one registry probe and no environment read of its own.
-	Maho::FRenderSceneEnvironment Environment{};
-	if (Maho::ISceneMirror* const Mirror = Maho::GetSceneMirror())
+	// Setup and recording use the same frame. The host keeps its columns
+	// alive until every pass has published its command list to the submit task.
+	const auto* Mirror = Maho::GetSceneMirror();
+	const auto* Scene = Mirror ? Mirror->GetActiveScene() : nullptr;
+	if (!Scene || Scene->FrameNumber != Adv.Frame)
 	{
-		Environment = Mirror->GetEnvironment();
+		MAHO_LOG_ERROR(KLogCategory, "missing scene read for frame {}", Adv.Frame);
+		return;
 	}
+	const auto& Environment = *Scene->Environment;
 	const Maho::FVec4 LightLanes{ ResolveToLight(Environment), ResolveAmbientStrength(Environment) };
 
 	// The temporal phase is decided by `RenderKit`'s `Setup` stage (before any `Scene3D` feature), so baking
@@ -478,7 +478,7 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 	const std::array<Maho::FRHIBufferHandle, KMaxFeatureSlots> Uniforms = SceneUniformBuffers;
 
 	(void)RDG.AddPass("SceneRenderer.DrawMeshes",
-		[ColorHandle, DepthHandle, Extent, LightLanes, bJitter, Kit, RenderService, Factory, Family, White,
+		[Scene, ColorHandle, DepthHandle, Extent, LightLanes, bJitter, Kit, RenderService, Factory, Family, White,
 			Slots, Uniforms](Maho::IRDGPassBuilder& Pass) -> Maho::FRDGExecuteFn
 		{
 			// Both targets are ALREADY in their attachment layouts because `RenderKit`'s clear pass wrote
@@ -486,7 +486,7 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 			Pass.WriteTexture(ColorHandle, Maho::ERHITextureState::ColorAttachment);
 			Pass.WriteTexture(DepthHandle, Maho::ERHITextureState::DepthStencilAttachment);
 
-			return [ColorHandle, DepthHandle, Extent, LightLanes, bJitter, Kit, RenderService, Factory,
+			return [Scene, ColorHandle, DepthHandle, Extent, LightLanes, bJitter, Kit, RenderService, Factory,
 					   Family, White, Slots, Uniforms](const Maho::FRDGPassContext& Context)
 			{
 				if (Context.Slot >= Slots || !Family.Opaque.IsValid() || !Family.Blended.IsValid())
@@ -504,22 +504,11 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 					return;
 				}
 
-				// Immutable snapshot handoff: the renderer therefore always reads the NEWEST published scene.
-				Maho::ISceneMirror* const Mirror = Maho::GetSceneMirror();
-				if (Mirror == nullptr)
-				{
-					return;
-				}
-				const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
-					Mirror->AcquireLatestSnapshot();
-				if (!Snapshot || Snapshot->Primitives.empty())
-				{
-					return;
-				}
+				if (Scene->Chunks.empty()) { return; }
 
 				FSceneUniform Uniform{};
-				Uniform.ViewProj = ResolveViewProj(Snapshot->Camera, Extent, bJitter, Kit);
-				Uniform.CameraPos = Maho::FVec4{ Snapshot->Camera.Position, 1.0f };
+				Uniform.ViewProj = ResolveViewProj(Scene->Camera, Extent, bJitter, Kit);
+				Uniform.CameraPos = Maho::FVec4{ Scene->Camera.Position, 1.0f };
 				Uniform.LightDirectionAndAmbient = LightLanes;
 
 				// This slot's persistently mapped uniform buffer. `Render::BuildFrame` already waited the
@@ -552,10 +541,8 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 					static_cast<float>(Extent.Height));
 				Commands.SetScissor(0, 0, Extent.Width, Extent.Height);
 
-				// TWO passes over the same list: opaque first, alpha-blended second. Blending is
-				// order-dependent, so drawing a translucent primitive in snapshot order would let a NEAR one
-				// be composited over a FAR one; splitting is the cheapest correct policy and it needs no sort
-				// (each pass keeps the snapshot's stable order).
+				// Preserve the original two stable subsequences. Mesh and texture
+				// bindings persist across chunk boundaries within each pass.
 				for (std::uint32_t PassIndex = 0u; PassIndex < 2u; ++PassIndex)
 				{
 					const bool bBlended = (PassIndex == 1u);
@@ -566,67 +553,70 @@ void FSceneRendererModule::SetupPasses(Maho::IRDGBuilder& RDG, const Maho::FFram
 					Maho::FMeshGeometry         BoundMesh{};
 					Maho::FRHITextureHandle     BoundTexture{};
 
-					for (const Maho::FRenderPrimitive& Primitive : Snapshot->Primitives)
+					for (const auto& Chunk : Scene->Chunks)
 					{
-						if (IsBlendedPrimitive(Primitive) != bBlended)
+						for (std::size_t Row = 0; Row < Chunk.Meshes.size(); ++Row)
 						{
-							continue;
-						}
+							const auto& Surface = Chunk.Meshes[Row];
+							if (!Surface.bVisible || Maho::IsBlendedMesh(Surface) != bBlended) { continue; }
 
-						if (!bPipelineBound)
-						{
-							Commands.BindPipeline(Pipeline);
-							Commands.BindUniformBuffer(
-								Maho::SceneRendererDetail::KMeshSceneBinding, UniformBuffer);
-							bPipelineBound = true;
-						}
-
-						if (Primitive.MeshId != BoundMeshId)
-						{
-							const Maho::FMeshGeometry Mesh =
-								RenderService->GetMeshGeometry(Primitive.MeshId);
-							if (!Mesh.IsValid())
+							if (!bPipelineBound)
 							{
-								BoundMeshId = Maho::KInvalidMeshId;
-								BoundMesh   = {};
+								Commands.BindPipeline(Pipeline);
+								Commands.BindUniformBuffer(
+									Maho::SceneRendererDetail::KMeshSceneBinding, UniformBuffer);
+								bPipelineBound = true;
+							}
+
+							if (Surface.MeshId != BoundMeshId)
+							{
+								const Maho::FMeshGeometry Mesh =
+									RenderService->GetMeshGeometry(Surface.MeshId);
+								if (!Mesh.IsValid())
+								{
+									BoundMeshId = Maho::KInvalidMeshId;
+									BoundMesh   = {};
+									continue;
+								}
+								// The FACTORY binds the streams and the index buffer, in the same compact slots it
+								// laid the pipeline out with: this file never names a binding slot or a stride.
+								if (Factory == nullptr
+									|| !Factory->BindStreams(Commands, Mesh,
+										Maho::EVertexFactoryPassType::Default))
+								{
+									BoundMeshId = Maho::KInvalidMeshId;
+									BoundMesh   = {};
+									continue;
+								}
+								BoundMesh   = Mesh;
+								BoundMeshId = Surface.MeshId;
+							}
+							if (!BoundMesh.IsValid())
+							{
 								continue;
 							}
-							// The FACTORY binds the streams and the index buffer, in the same compact slots it
-							// laid the pipeline out with: this file never names a binding slot or a stride.
-							if (Factory == nullptr
-								|| !Factory->BindStreams(Commands, Mesh,
-									Maho::EVertexFactoryPassType::Default))
+
+							// An INVALID albedo means "no texture": the 1x1 white fallback makes the sample a
+							// multiply-by-one. Re-binding the same handle is skipped -- the descriptor set is
+							// rebuilt per draw, so this is the only place that decides whether the texture slot
+							// even needs to be dirty.
+							const Maho::FRHITextureHandle EffectiveTexture =
+								Surface.AlbedoTexture.IsValid() ? Surface.AlbedoTexture : White;
+							if (EffectiveTexture != BoundTexture)
 							{
-								BoundMeshId = Maho::KInvalidMeshId;
-								BoundMesh   = {};
-								continue;
+								Commands.BindSampledTexture(KAlbedoTextureSlot, EffectiveTexture,
+									Maho::ERHISamplerType::LinearRepeatAniso);
+								BoundTexture = EffectiveTexture;
 							}
-							BoundMesh   = Mesh;
-							BoundMeshId = Primitive.MeshId;
-						}
-						if (!BoundMesh.IsValid())
-						{
-							continue;
-						}
 
-						// An INVALID albedo means "no texture": the 1x1 white fallback makes the sample a
-						// multiply-by-one. Re-binding the same handle is skipped -- the descriptor set is
-						// rebuilt per draw, so this is the only place that decides whether the texture slot
-						// even needs to be dirty.
-						const Maho::FRHITextureHandle EffectiveTexture =
-							Primitive.AlbedoTexture.IsValid() ? Primitive.AlbedoTexture : White;
-						if (EffectiveTexture != BoundTexture)
-						{
-							Commands.BindSampledTexture(KAlbedoTextureSlot, EffectiveTexture,
-								Maho::ERHISamplerType::LinearRepeatAniso);
-							BoundTexture = EffectiveTexture;
+							const auto& Transform = Chunk.Transforms[Row];
+							FObjectPushConstants PushConstants{};
+							PushConstants.Model = Maho::FMat4::MakeTRS(Transform.Position,
+								Transform.RotationEuler, Transform.Scale);
+							PushConstants.BaseColor = Surface.BaseColor;
+							Commands.PushConstants(Pipeline, 0, KObjectPushConstantBytes, &PushConstants);
+							Commands.DrawIndexed(BoundMesh.IndexCount);
 						}
-
-						FObjectPushConstants PushConstants{};
-						PushConstants.Model     = Primitive.ObjectMatrix;
-						PushConstants.BaseColor = Primitive.BaseColor;
-						Commands.PushConstants(Pipeline, 0, KObjectPushConstantBytes, &PushConstants);
-						Commands.DrawIndexed(BoundMesh.IndexCount);
 					}
 				}
 

@@ -1501,6 +1501,8 @@ FTaskHandle FRenderModule::AddPresentPass(FTaskSystem& System, std::size_t Slot,
 
 void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 {
+	// A rejected frame has no join. Never expose a completed task from an earlier frame.
+	LastSubmitTaskHandle = {};
 	if (!bInitialized || RHI == nullptr || FrameSlotCount == 0)
 	{
 		return;
