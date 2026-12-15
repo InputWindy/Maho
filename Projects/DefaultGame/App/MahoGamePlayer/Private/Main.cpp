@@ -1222,6 +1222,7 @@ private:
 	[[nodiscard]] bool LoadScripts();
 	[[nodiscard]] bool BeginWorldTrace();
 	[[nodiscard]] bool ObserveWorld(std::uint64_t Step);
+	[[nodiscard]] bool SubmitRenderFrame(Maho::FTaskSystem& Tasks, const Maho::FFrameAdvance& Advance);
 	[[nodiscard]] bool RunFrames();
 
 	// ── The single honest teardown (called INSIDE the final frame callback) ───────────────────
@@ -2140,6 +2141,11 @@ bool FPlayer::CreateRenderStack()
 		Fail("RenderInitFailed: Render.dll is not installed");
 		return false;
 	}
+	if (Services.Mirror == nullptr)
+	{
+		Fail("RenderInitFailed: SceneMirror.dll is not installed");
+		return false;
+	}
 	if (Runtime.GetWorkerPool() == nullptr)
 	{
 		Fail("RenderInitFailed: the host has no worker pool");
@@ -2843,6 +2849,40 @@ bool FPlayer::ObserveWorld(std::uint64_t Step)
 	return true;
 }
 
+bool FPlayer::SubmitRenderFrame(Maho::FTaskSystem& Tasks, const Maho::FFrameAdvance& Advance)
+{
+	// The world has finished publishing. Recording workers may still read
+	// its component columns until they publish every list to Render.SubmitFrame.
+	Maho::FRenderSceneRead Read(*Services.Mirror, Advance.Frame);
+	if (!Read)
+	{
+		Fail("RenderFrameFailed: could not open the scene read phase");
+		return false;
+	}
+
+	try
+	{
+		Services.Render->BuildFrame(Tasks, Advance);
+		const auto Submit = Services.Render->GetLastSubmitTaskHandle();
+		if (Submit.IsValid())
+		{
+			Tasks.Wait(Submit);
+			return true;
+		}
+	}
+	catch (...)
+	{
+		Tasks.Wait();
+		Fail("RenderFrameFailed: exception during frame construction or submission");
+		return false;
+	}
+
+	// A partial graph may have readers but no submit task to join them.
+	Tasks.Wait();
+	Fail("RenderFrameFailed: no submit task for the current frame");
+	return false;
+}
+
 bool FPlayer::RunFrames()
 {
 	Maho::FTaskSystem* const           Tasks    = Runtime.GetTaskSystem();
@@ -2924,8 +2964,8 @@ bool FPlayer::RunFrames()
 			}
 		}
 
-		// Publish the first playable snapshot on the first callback (Runtime starts with dt=0).
-		// Thereafter a display callback can reuse a snapshot or drain several fixed world steps.
+		// Runtime starts at dt=0. Request one initial playable step, then
+		// render the latest committed world after zero or more fixed steps.
 		if (!(bRealtime && Advance.Frame != 1 ? Driver.Accumulate(DeltaSeconds) : Driver.RequestSteps()))
 		{
 			Fail("SimulationClockError: invalid time or unrepresentable step count");
@@ -2979,7 +3019,7 @@ bool FPlayer::RunFrames()
 					}
 				}
 				// OnTick sees the last committed step. Commit the character and
-				// camera before building the world tasks and the rendered snapshot.
+				// camera before building world tasks. Rendering follows the final commit.
 				if (bScripted && !Gameplay.Advance(*World, Input.GetControls(), FixedDelta, ViewWidth, ViewHeight))
 				{
 					Fail(std::format("GameplayStepFailed: step={} {}", Step, Gameplay.Error()));
@@ -3022,17 +3062,18 @@ bool FPlayer::RunFrames()
 				++Perf.Measured;
 			}
 
-			// 2) The frame graph: every feature's passes plus the present / submit task.
 			if (Render != nullptr)
 			{
-				Render->BuildFrame(*Tasks, Advance);
-				Tasks->Wait(Render->GetLastSubmitTaskHandle());
-				if (Options.bTrace && Advance.Frame >= Options.PerfFirst())
+				bFrameError = !SubmitRenderFrame(*Tasks, Advance);
+				if (!bFrameError && Options.bTrace && Advance.Frame >= Options.PerfFirst())
 				{
 					Perf.CollectGpu(Options, *Render);
 				}
 			}
+		}
 
+		if (!bFrameError)
+		{
 			LastSlot = Advance.Slot;
 			++FramesCompleted;
 			TotalFrameMs += ElapsedMs(FrameBegin, Now());
@@ -3109,13 +3150,15 @@ void FPlayer::SnapshotSceneCounters()
 		Report.InstanceCount = Services.World->Query().WithAll<Maho::FTransformComponent,
 			Maho::FMeshRenderComponent>().Count();
 	}
-	else if (Services.Mirror != nullptr)
+	else if (Services.World && Services.Render && !bFrameError && FramesCompleted)
 	{
-		const std::shared_ptr<const Maho::FRenderSceneSnapshot> Snapshot =
-			Services.Mirror->AcquireLatestSnapshot();
-		Report.InstanceCount = (Snapshot != nullptr)
-			? static_cast<std::uint64_t>(Snapshot->Primitives.size())
-			: 0u;
+		// One final census while the last rendered world is still intact.
+		// The CPU-only report above intentionally counts hidden meshes too.
+		Services.World->Query().WithAll<Maho::FTransformComponent>().ForEach(
+			[this](const Maho::FMeshRenderComponent& Mesh)
+			{
+				if (Mesh.bVisible) { ++Report.InstanceCount; }
+			});
 	}
 }
 

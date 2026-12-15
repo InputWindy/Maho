@@ -92,7 +92,7 @@
 
 依据为 [SceneStep3d.h](../Plugins/World/GameWorld/Public/GameWorld/SceneStep3d.h) 151–229、269–294，[ScheduledSceneStep3d.h](../Plugins/World/GameWorld/Public/GameWorld/ScheduledSceneStep3d.h) 45–67、108–139 和 [ControlStep.h](../Plugins/World/GameWorld/Public/GameWorld/ControlStep.h) 101–125。单独使用场景驱动的例子见[播放器入口](../Projects/DefaultGame/App/MahoGamePlayer/Private/Main.cpp) 2964–3005，脚本和角色推进在写回调内，世界轨迹观察在成功返回后。
 
-一个值得单列的边界是 [SceneMirrorModule.cpp](../Plugins/World/SceneMirror/Private/SceneMirrorModule.cpp) 219–282。它登记 PostSimulation 任务，读取组件令牌，直接向自己的快照通道存入结果。这个动作发生在场景驱动的最终发布检查之前。该通道的最新值不能独自证明世界已确认。需要对齐世界确认的消费者应在成功边界取相应版本，若需跨失败保留上一份成功结果则单独持有它。这是源码可见的先后关系，本轮未验证任何渲染端实际读取。
+[渲染代理读区间](RENDER_PROXY_ARCHITECTURE.md)由宿主在最外层确认后开启。SceneMirror 已移除 PostSimulation 里的逐步快照发布。显示帧可跨零步或多步，工作任务直接读取该次借用的组件列。世界发布失败时禁止打开读区间，重试只修复发布。全部 CPU 读者结束后才能重新写入或更换注册表。
 
 ### 4.3　怎样消费变化
 

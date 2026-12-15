@@ -1,250 +1,29 @@
-/// @file
-/// @brief One-way immutable snapshot channel from the game world (`World.dll`) to the renderer
-///        (`Render.dll` / `SceneRenderer.dll`): `FRenderPrimitive` / `FRenderCamera` /
-///        `FRenderSceneSnapshot` + the `ISceneMirror` service interface.
-/// @note This replaces the legacy mutable `PrimitiveRegistry` + multicast delegates. The producer
-///       builds a brand-new snapshot every frame and publishes it by `shared_ptr<const T>`; the
-///       consumer only ever reads an immutable value, so no locking or `Delegate` is needed.
-/// @warning The snapshot's control block and `std::vector` storage live in the publishing module's
-///          heap. Every consumer MUST drop its `shared_ptr` BEFORE that module is unloaded (the
-///          `FModuleManager` uninstall cascade does exactly that when consumers depend on it).
+/// @file A scoped ECS read phase shared by all CPU consumers of a rendered frame.
 #pragma once
 
+#include <Components/StandardComponents.h>
 #include <Core/Module/ServiceRegistry.h>
-#include <Core/Task/Access.h>
+#include <ECS/IECS.h>
 #include <Math/IMath.h>
 #include <RHI/IRHI.h>
 
-#include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
 namespace Maho
 {
 
-/// @brief One drawable primitive, already fully baked on the game side (POD, memcpy-friendly).
-struct FRenderPrimitive
+/// A material may carry opacity entirely in its texture. Instance fading
+/// independently selects blending, even for an otherwise opaque surface.
+[[nodiscard]] inline bool IsBlendedMesh(const FMeshRenderComponent& Mesh) noexcept
 {
-	/// @brief World-space model matrix (64 bytes), precomputed by `World` — the renderer never walks ECS.
-	FMat4 ObjectMatrix = FMat4::Identity();
-
-	/// @brief Linear RGBA base colour.
-	FVec4 BaseColor = FVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
-
-	/// @brief Built-in mesh id (`0` = Cube, mapped to a renderer-side built-in mesh).
-	std::uint32_t MeshId = 0;
-
-	/// @brief Source `FEntity::Index` for debugging / picking (0 is a legal index).
-	std::uint32_t EntityIndex = 0;
-
-	/// @brief Feature-defined flags (e.g. `bVisible` derived masks).
-	std::uint32_t Flags = 0;
-
-	/// @brief Optional 2D albedo map (invalid == "use the 1x1 white fallback texture").
-	/// @note A value handle, not a pointer: the primitive stays trivially copyable and safe to publish
-	///       through the immutable snapshot channel of a DIFFERENT module.
-	FRHITextureHandle AlbedoTexture{};
-
-	/// @brief Explicit trailing padding: keeps the pre-3A struct a clean 104 bytes (a multiple of 8).
-	std::uint32_t Padding = 0;
-
-	// ── Stage 3 / 3A: the PHYSICAL PBR surface channels (APPENDED, every default is the old surface) ──
-	//
-	// The renderer receives the WHOLE surface, not just its tint: a UE-imported wall that carries a normal
-	// map and an ORM map shades differently on every texel, and a bridge that dropped those two turned it
-	// into flat plastic. Everything here is a plain value (an 8-byte handle, a float, a `FVec4`), so the
-	// primitive stays `trivially copyable` and the snapshot keeps crossing the DLL boundary as bytes.
-
-	/// @brief Optional tangent-space normal map (invalid == the interpolated geometric normal).
-	FRHITextureHandle NormalTexture{};
-
-	/// @brief Optional ORM map (`R` = AO, `G` = roughness, `B` = metalness; the UE packing).
-	FRHITextureHandle OrmTexture{};
-
-	/// @brief Scalar roughness (multiplied by the ORM map's `G` channel when one is bound).
-	float Roughness = 0.6f;
-
-	/// @brief Scalar metalness (multiplied by the ORM map's `B` channel when one is bound).
-	float Metallic = 0.0f;
-
-	/// @brief `rgb` = linear emission, `a` = intensity.
-	FVec4 EmissiveColor{ 0.0f, 0.0f, 0.0f, 0.0f };
-
-	/// @brief `true` when this primitive is a shadow caster (the cascade passes read it as a hint).
-	bool bCastShadow = true;
-
-	/// @brief `true` when this primitive is TWO-SIDED (the fragment stage flips its normal on a back face).
-	///
-	/// Gap #1 / 1.2 pure passthrough of `FMeshRenderComponent::bTwoSided`; the renderer owns the
-	/// interpretation (`false` == the pre-fix single-sided shading, byte for byte).
-	bool bTwoSided = false;
-
-	/// @brief `true` when `AlbedoTexture` is a hardware `R8G8B8A8_SRGB` image (Gap #1 / 1.2).
-	///
-	/// Pure passthrough of `FMeshRenderComponent::bAlbedoSrgb`: the renderer skips its own `pow(2.2)` decode
-	/// for a texture the SAMPLER already decoded. `false` (the default) keeps the historical decode exactly,
-	/// so a primitive published by a caller that never sets it renders byte-identically.
-	bool bAlbedoSrgb = false;
-
-	/// @brief `true` when `EmissiveTexture` is a hardware `R8G8B8A8_SRGB` image (Gap #1 / 1.2).
-	bool bEmissiveSrgb = false;
-
-	/// @brief The packed `IMaterialService` instance identity this primitive shades through (Gap #1 / 1.3).
-	///
-	/// `PackMaterialInstanceId(Index, Generation)` of the `.mmatinst` the importer registered, carried straight
-	/// through from `FMeshRenderComponent::PrimaryMaterialInstanceId`. `0` means "no engine material instance"
-	/// (every pre-existing spawn site), which is what keeps the GPUDriven-only path byte-identical.
-	///
-	/// Declared LAST and as a 4-byte word on purpose: the three `bool`s above it occupy exactly three bytes, so
-	/// this field lands on the struct's natural 4-byte boundary and fills the tail EXACTLY -- no trailing
-	/// padding, which matters because `SceneRendererModule.cpp` `memcmp`s two primitives as its frame-to-frame
-	/// change detector and an indeterminate padding byte would make every frame look "changed".
-	std::uint32_t PrimaryMaterialInstanceId = 0;
-
-	// LAYOUT NOTE (why the three flags live HERE and not at the end of the struct): `bCastShadow` above is a
-	// `bool` and `ShadingModelType` below is a `std::uint32_t`, so this position already held exactly THREE
-	// padding bytes. Consuming them keeps `sizeof(FRenderPrimitive)` and every other member's offset
-	// unchanged -- which is load-bearing, because `SceneRendererModule.cpp` compares two primitives with
-	// `memcmp` as its per-frame change detector and `FRenderPrimitive` is constructed default-initialised
-	// (its padding bytes are INDETERMINATE, so a trailing flag would make every frame look "changed").
-
-	// ── Stage 3 / 3A-2: the SHADING MODEL + BLEND MODE surface (APPENDED, defaults == the old surface) ──
-	//
-	// A converted UE level's 453 materials are five shading models, three blend modes and 453 different
-	// dark-side tints. Carrying the WHOLE surface across the bridge (rather than collapsing every
-	// non-physical model onto one unlit fallback) is what lets the fragment stage dispatch five genuinely
-	// different shading models instead of painting every building with the same formula.
-	//
-	// The ordinals are plain `std::uint32_t` on purpose: this header must stay free of any `GPUDriven`
-	// type, so it publishes the number and `SceneRendererModule.cpp` asserts (once, at the boundary) that
-	// the number still means `EGPUDrivenShadingModelType` / `EGPUDrivenBlendModeType`.
-
-	/// @brief `0 = DefaultLit, 1 = StylizedToon, 2 = SubsurfaceFoliage, 3 = WaterOptical, 4 = TranslucentGlass,
-	///        5 = Unlit, 6 = CustomLighting` (mirrors `Maho::EShadingModelType`).
-	std::uint32_t ShadingModelType = 0u;
-
-	/// @brief `0 = Opaque, 1 = Masked (alpha clip), 2 = Translucent, 3 = Additive, 4 = PremultipliedAlpha`.
-	std::uint32_t BlendModeType = 0u;
-
-	/// @brief The alpha-test threshold a `Masked` surface compares the albedo alpha against (UE's 0.333).
-	float AlphaCutoff = 0.333f;
-
-	/// @brief Linear RGB the shadowed / unlit side of a STYLISED surface is tinted with.
-	FVec3 ShadowTint = FVec3{ 0.32f, 0.36f, 0.46f };
-
-	/// @brief Multiplier on the sun's radiance for the LIT side of a stylised surface.
-	float DirectLightScale = 1.0f;
-
-	/// @brief How much of the direct term survives inside a CSM shadow (the stylised lift).
-	float ShadowDirectLightScale = 0.35f;
-
-	/// @brief Width of the banded `NdotL` transition (`1` = the shipped stylised ramp).
-	float ToonRampHardness = 1.0f;
-
-	/// @brief UV scale applied to every surface sample of the 3A branch (the UE tiling parameters).
-	FVec2 UvTiling = FVec2{ 1.0f, 1.0f };
-
-	// ── Stage 3 / 3A-3: the EMISSIVE MAP (APPENDED, invalid == the pre-3A-3 factor-only surface) ──
-	//
-	// Pure passthrough of `FMeshRenderComponent::EmissiveTexture`: the renderer owns the interpretation
-	// (invalid == "emit `EmissiveColor.rgb * EmissiveColor.w` and sample nothing"), exactly like the albedo /
-	// normal / ORM handles above. A plain 8-byte value, so `FRenderPrimitive` stays trivially copyable and
-	// the snapshot keeps crossing the DLL boundary as bytes.
-	FRHITextureHandle EmissiveTexture{};
-
-	// ── Wave B2b-2: "this primitive is a SKINNED instance" (APPENDED, `0/0` == the old surface) ──────
-	//
-	// A skinned primitive is not a mesh id plus a matrix: the geometry it draws lives in the renderer as a
-	// DYNAMIC mesh window that the CPU producer rewrites every frame
-	// (`ISkeletalRuntime::EvaluateSkinnedVertices` -> `IGPUDrivenService::UpdateMeshVertices`), so what the
-	// world has to publish is the IDENTITY of the runtime instance, not a `MeshId`. The pair is carried
-	// verbatim and NOT packed into 16+16, because the runtime's generation is a full 32-bit value and a
-	// truncated generation could alias a recycled instance -- which would draw another character's pose.
-	//
-	// There is deliberately NO "is skinned" flag in `Flags`: a non-zero `SkinnedInstanceIndex` IS the
-	// marker, so the renderer has exactly one truth to test (§11.1).
-
-	/// @brief Which skeletal runtime instance this primitive draws (`Index`/`Generation`, both 0 == none).
-	std::uint32_t SkinnedInstanceIndex      = 0;
-
-	/// @brief The generation of `SkinnedInstanceIndex` (a recycled slot bumps it, so a stale pair is inert).
-	std::uint32_t SkinnedInstanceGeneration = 0;
-
-	/// @brief Explicit trailing padding: the struct's natural size would be 212 (a multiple of 4 only).
-	///
-	/// §11.1 requires `sizeof(FRenderPrimitive) % 8 == 0`, and an EXPLICIT named member is what makes the
-	/// 4 tail bytes a deterministically ZERO value instead of compiler padding. That matters for the one
-	/// consumer that `memcmp`s two primitives as its frame-to-frame change detector
-	/// (`SceneRendererModule.cpp` -> `PublishInstances`): indeterminate padding there would make every
-	/// frame look "changed" and defeat the incremental path.
-	std::uint32_t TrailingPadding = 0;
-
-	// ── Wave 2 / E3: the GENERIC VERTEX-SLOT bindings + the TOON RAMP LUT (APPENDED) ──────────────
-	//
-	// Pure passthrough of `FMeshRenderComponent`'s four slot fields, exactly like the surface handles
-	// above: `AuxSlot{i}` is PHYSICAL data bound at `location = 3 + i`, and what it MEANS is the material's
-	// declaration. The renderer owns the interpretation; this header stays free of any `GPUDriven` type.
-	//
-	// The append order is LOAD-BEARING for the `memcmp` change detector: `TrailingPadding` ends on an 8-byte
-	// boundary, so an 8-byte handle goes first, then the four 1-byte fields, then an EXPLICIT 4-byte zero
-	// pad. That keeps `sizeof(FRenderPrimitive) % 8 == 0` with NO compiler-inserted padding anywhere -- an
-	// indeterminate byte would make every frame look "changed".
-
-	/// @brief Optional STYLISED TOON ramp LUT (invalid == keep the analytic `smoothstep` banding).
-	FRHITextureHandle RampTexture{};
-
-	/// @brief `true` when `RampTexture` is a hardware `R8G8B8A8_SRGB` image.
-	bool bRampSrgb = false;
-
-	/// @brief The generic slot whose `.rgb` multiplies the albedo, or `0xFF` for none.
-	std::uint8_t VertexTintSlot = 0xFFu;
-
-	/// @brief The generic slot that carries this surface's tangent (`0` == `AuxSlot0`), or `0xFF`.
-	std::uint8_t TangentSlot = 0u;
-
-	/// @brief The generic slot that carries the baked smooth outline normal, or `0xFF`.
-	std::uint8_t OutlineNormalSlot = 0xFFu;
-
-	/// @brief Explicit trailing padding: keeps the size a multiple of 8 with no compiler padding.
-	std::uint32_t AuxTrailingPadding = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<FRenderPrimitive>, "FRenderPrimitive must be POD");
-
-// Wave B2b-2 layout discipline (§11.1). The two appended fields changed NOTHING that already existed:
-// every pre-B2b-2 member keeps its offset, and the struct only grew at the END -- which is load-bearing,
-// because `SceneRendererModule.cpp` `memcmp`s two primitives as its per-frame change detector.
-static_assert(sizeof(FRenderPrimitive) % 8u == 0u,
-	"FRenderPrimitive must stay a multiple of 8 bytes: the snapshot crosses the DLL boundary as bytes and "
-	"the renderer's change detector compares whole records");
-static_assert(offsetof(FRenderPrimitive, SkinnedInstanceIndex) % 4u == 0u,
-	"SkinnedInstanceIndex must stay 4-byte aligned (it is a plain uint32 tail field)");
-static_assert(offsetof(FRenderPrimitive, SkinnedInstanceGeneration)
-		== offsetof(FRenderPrimitive, SkinnedInstanceIndex) + sizeof(std::uint32_t),
-	"the (Index, Generation) pair must stay ADJACENT and in that order: the renderer reads it as one "
-	"identify-the-instance key");
-static_assert(offsetof(FRenderPrimitive, TrailingPadding)
-		== offsetof(FRenderPrimitive, SkinnedInstanceGeneration) + sizeof(std::uint32_t),
-	"TrailingPadding must remain the LAST of the pre-E3 fields: the E3 aux block was APPENDED after it");
-// ── The APPENDED aux block: no compiler padding anywhere, so `memcmp` stays a valid change detector ──
-static_assert(offsetof(FRenderPrimitive, RampTexture) == offsetof(FRenderPrimitive, TrailingPadding) + 4u
-		&& offsetof(FRenderPrimitive, RampTexture) % 8u == 0u,
-	"RampTexture must directly follow the old tail AND stay 8-byte aligned: the four appended 1-byte "
-	"fields after it would otherwise be preceded by indeterminate padding");
-static_assert(offsetof(FRenderPrimitive, bRampSrgb) == offsetof(FRenderPrimitive, RampTexture) + 8u
-		&& offsetof(FRenderPrimitive, VertexTintSlot) == offsetof(FRenderPrimitive, bRampSrgb) + 1u
-		&& offsetof(FRenderPrimitive, TangentSlot) == offsetof(FRenderPrimitive, VertexTintSlot) + 1u
-		&& offsetof(FRenderPrimitive, OutlineNormalSlot) == offsetof(FRenderPrimitive, TangentSlot) + 1u,
-	"the four appended 1-byte fields must be ADJACENT and in that order");
-static_assert(offsetof(FRenderPrimitive, AuxTrailingPadding)
-		== offsetof(FRenderPrimitive, OutlineNormalSlot) + 1u
-		&& offsetof(FRenderPrimitive, AuxTrailingPadding) % 4u == 0u,
-	"AuxTrailingPadding must directly follow the four 1-byte fields: it is the explicit zero that keeps "
-	"`sizeof(FRenderPrimitive) % 8 == 0` without a compiler-inserted byte");
-static_assert(sizeof(FRenderPrimitive) % 8u == 0u,
-	"the appended aux block must keep the struct a multiple of 8 bytes (one whole record is memcmp'd)");
+	constexpr std::uint32_t Translucent = 2, Additive = 3, PremultipliedAlpha = 4;
+	constexpr float AlphaBlendThreshold = 0.999f;
+	return Mesh.BlendModeType == Translucent || Mesh.BlendModeType == Additive
+		|| Mesh.BlendModeType == PremultipliedAlpha || Mesh.BaseColor.W < AlphaBlendThreshold;
+}
 
 /// @brief Camera pose + optical parameters for one frame.
 /// @note There is deliberately NO `Aspect` field: aspect ratio belongs to the render target and is
@@ -371,16 +150,13 @@ struct FRenderDecal
 };
 
 static_assert(std::is_trivially_copyable_v<FRenderDecal>,
-	"the decal record crosses the snapshot boundary as bytes: it must stay a POD");
+	"decal records must remain trivially copyable");
 
 
 /// @brief The PHYSICAL scene environment: the sun, the sky, the ground bounce, the fog and the grade.
 ///
-/// This is the value the game side owns and the render side consumes, and it is a pure POD so the whole
-/// struct crosses the snapshot boundary as bytes. The DEFAULTS are a plausible mid-day Earth scene at the
-/// engine's physical units, which is what makes `GetEnvironment()` answer something renderable before a
-/// single field has ever been written -- a renderer that reads it therefore never divides by zero or shades
-/// from a black sun.
+/// The service owns the environment arrays. Frames borrow this value during their read phase.
+/// The defaults describe a mid-day sky in engine units.
 ///
 /// @note The post-process fields (`ExposureBias`, `BloomIntensity`, `ToneMapperType`) are the SAME
 ///       semantics as `PostProcess::FPostProcessParams`; this struct is the game's DESIRE, and the render
@@ -446,26 +222,6 @@ struct FRenderSceneEnvironment
 	/// @brief `true` when the renderer should render a PHYSICAL sky backdrop behind the geometry.
 	bool bEnableSky = true;
 
-	// ── Gap #3 / 2.3: the two post-process AUTHORING switches (APPENDED at the end of the POD) ─────
-	//
-	// They are appended AFTER `bEnableSky` and BEFORE the `Lights` vector, i.e. they never move a
-	// previously-declared field, and `false` is the documented "the scene never asked" state -- which is
-	// exactly the pre-Gap-#3 behaviour of both mechanisms (`PostProcess` came up in manual exposure and
-	// the `Atmosphere` fog pass was never recorded), so an already-compiled producer keeps the image it
-	// always produced.
-	//
-	// Why they belong on the environment at all: the manifest that authors a UE level says BOTH
-	// ("this level is exposed by the eye, not by a fixed EV" and "this level has volumetric fog"), and
-	// until these two fields existed the importer parsed them and threw them away. The renderer is the
-	// only layer that owns the `PostProcess` chain and the `Atmosphere` fog pass, so the desire has to
-	// travel to it as DATA.
-	//
-	// PADDING NOTE: `bEnableSky` is a `bool` and this struct's last member before these flags was a
-	// `bool` too, so the pair is placed here as two `bool`s and the compiler is free to pack them into
-	// the bytes that used to be tail padding. Nothing in this engine `memcmp`s the environment (it is
-	// copied BY VALUE through `GetEnvironment` / `SetEnvironment`), so a padding change is harmless --
-	// unlike `FRenderPrimitive`, whose comment above explains why IT cannot take a trailing flag.
-
 	/// @brief `true` when the exposure should be driven by the 64-bin histogram (eye adaptation).
 	bool bAutoExposure = false;
 
@@ -529,7 +285,7 @@ struct FRenderSceneEnvironment
 
 	/// @brief The reflection probes the level declared (`reflectionCaptures[]`), for the specular channel.
 	///
-	/// Pure values, so the environment stays a POD-with-a-vector exactly like `Lights`. The render side reads
+	/// The render side reads
 	/// the NEAREST probe to pick an interior reflection's brightness and radius; the full cubemap bake
 	/// consumes the same list without a format change.
 	struct FReflectionProbe
@@ -543,10 +299,7 @@ struct FRenderSceneEnvironment
 
 	/// @brief The level's decals (`decals[]`), already resolved to world-space boxes + surface handles.
 	///
-	/// It lives on the ENVIRONMENT and not on the per-frame snapshot on purpose: a level's decals are static
-	/// author data published once with the rest of the environment, so a per-frame snapshot would copy 1704
-	/// records (300 KB) every frame for nothing. The render side consumes it through
-	/// `IGPUDrivenService::SetDecals` with its own change detector.
+	/// The scene read phase borrows these records from the environment without a per-frame copy.
 	std::vector<FRenderDecal> Decals;
 
 	// ── The local lights ───────────────────────────────────────────────────────────────────────
@@ -554,7 +307,7 @@ struct FRenderSceneEnvironment
 	/// @brief This frame's point / spot lights (empty == none, which is the common daylight case).
 	std::vector<FRenderSceneLight> Lights;
 
-	// ── R6B: the AUTHORED PHYSICAL ATMOSPHERE (APPENDED at the very end of the POD) ─────────────────
+	// ── R6B: the AUTHORED PHYSICAL ATMOSPHERE ─────────────────
 	//
 	// `FAtmosphereParams` (`Atmosphere/IAtmosphere.h:674`) is a full physical model of a planet's
 	// atmosphere -- Rayleigh + Mie + ozone, each with a coefficient, a scale height and (for Mie) a
@@ -615,62 +368,82 @@ struct FRenderSceneEnvironment
 	float AtmosphereRadiusKm = 6460.0f;
 };
 
-/// @brief Immutable per-frame scene snapshot.
-struct FRenderSceneSnapshot
+/// Rows are aligned across these three columns. Meshes include hidden rows.
+struct FRenderProxyChunk
 {
-	/// @brief Absolute monotonic frame number this snapshot was produced for.
-	std::uint64_t FrameNumber = 0;
+	std::span<const FEntity> Entities;
+	std::span<const FTransformComponent> Transforms;
+	std::span<const FMeshRenderComponent> Meshes;
+};
 
-	/// @brief The frame's primary camera.
+/// All addresses are borrowed for the current FRenderSceneRead only.
+struct FRenderSceneView
+{
+	std::uint64_t FrameNumber{};
 	FRenderCamera Camera{};
-
-	/// @brief Every visible primitive, in dense component-pool order.
-	std::vector<FRenderPrimitive> Primitives;
+	const FRenderSceneEnvironment* Environment{}; // Always non-null while active.
+	std::span<const FRenderProxyChunk> Chunks;
 };
 
-/// @brief Declares the snapshot channel as an immutable handoff (skips Writer -> Reader edges).
-template <>
-struct TAccessOrdering<FRenderSceneSnapshot, void>
-{
-	static constexpr EAccessOrdering Value = EAccessOrdering::Snapshot;
-};
-
-/// @brief The Game -> Render snapshot channel (implemented by `World.dll`, read by any renderer).
 class ISceneMirror
 {
 public:
 	virtual ~ISceneMirror() = default;
 
-	/// @brief Atomically publishes an immutable snapshot; ownership transfers as `shared_ptr<const>`.
-	/// @note The snapshot must never be mutated after publication. Multiple frames may be in flight,
-	///       so publication is serialized on the channel itself (WAW) and readers simply take the
-	///       newest published value.
-	virtual void PublishSnapshot(std::shared_ptr<const FRenderSceneSnapshot> Snapshot) = 0;
+	/// Valid only between host admission and the join of every CPU reader.
+	/// Outside a read phase this returns nullptr. Never retain the pointer.
+	[[nodiscard]] virtual const FRenderSceneView* GetActiveScene() const noexcept = 0;
 
-	/// @brief Thread-safe read of the newest published snapshot (`nullptr` when nothing was published).
-	[[nodiscard]] virtual std::shared_ptr<const FRenderSceneSnapshot> AcquireLatestSnapshot() const noexcept = 0;
-
-	// ── Stage 3 / 3A: the PHYSICAL scene environment (APPENDED to the interface) ─────────────────
-	//
-	// Appended at the very END on purpose: inserting a virtual anywhere above would shift the vtable slot of
-	// every method declared after it, and an already-built consumer would dispatch into the wrong body.
-	//
-	// The environment is NOT part of the immutable snapshot: it changes on the game's own schedule (a sun
-	// driven by a time-of-day system, a fog volume opened by a trigger) and it is a whole value, so a
-	// mutex-guarded copy is both simpler and cheaper than rebuilding a snapshot for it. A reader gets a
-	// coherent VALUE (never a torn struct), which is the property that matters.
-
-	/// @brief Publishes the scene environment (a value COPY, so the caller keeps ownership of its vector).
-	///
-	/// Thread safe: a render thread may call `GetEnvironment()` while the game thread publishes.
+	/// A write during a read phase takes effect when the phase ends.
 	virtual void SetEnvironment(const FRenderSceneEnvironment& Environment) = 0;
 
-	/// @brief Reads the current environment by value (`GetEnvironment()` on a fresh channel is the default
-	///        mid-day scene, never an empty / zeroed struct).
-	[[nodiscard]] virtual FRenderSceneEnvironment GetEnvironment() const = 0;
+	/// Non-frame callers get their own copy, allocated in their own module.
+	[[nodiscard]] FRenderSceneEnvironment GetEnvironment() const
+	{
+		FRenderSceneEnvironment Result;
+		CopyEnvironment(Result, [](FRenderSceneEnvironment& Out, const FRenderSceneEnvironment& Source)
+		{
+			Out = Source;
+		});
+		return Result;
+	}
+
+protected:
+	using FCopyEnvironment = void (*)(FRenderSceneEnvironment&, const FRenderSceneEnvironment&);
+
+private:
+	friend class FRenderSceneRead;
+
+	virtual void CopyEnvironment(FRenderSceneEnvironment& Out, FCopyEnvironment Copy) const = 0;
+	[[nodiscard]] virtual bool BeginRead(std::uint64_t FrameNumber) = 0;
+	virtual void EndRead() noexcept = 0;
 };
 
-/// @brief Anonymous cross-DLL lookup of the scene mirror channel (`nullptr` when `World` is absent).
+/// The host opens one phase after successful simulation and before scheduling
+/// any render work. Keep the registry, its structure and its columns stable,
+/// and join all CPU consumers before releasing this guard or unloading services.
+class [[nodiscard]] FRenderSceneRead
+{
+public:
+	FRenderSceneRead(ISceneMirror& Service, std::uint64_t FrameNumber)
+		: Mirror(Service.BeginRead(FrameNumber) ? &Service : nullptr)
+	{
+	}
+
+	FRenderSceneRead(const FRenderSceneRead&) = delete;
+	FRenderSceneRead& operator=(const FRenderSceneRead&) = delete;
+
+	~FRenderSceneRead()
+	{
+		if (Mirror) { Mirror->EndRead(); }
+	}
+
+	explicit operator bool() const noexcept { return Mirror != nullptr; }
+
+private:
+	ISceneMirror* Mirror;
+};
+
 [[nodiscard]] inline ISceneMirror* GetSceneMirror() noexcept
 {
 	return GetService<ISceneMirror>();

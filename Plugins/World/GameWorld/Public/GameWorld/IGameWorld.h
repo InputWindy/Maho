@@ -13,11 +13,10 @@
 ///   - **Many containers, one active.** `IECSService` may hand out any number of independent
 ///     registries (a level, an asset preview, a test). `IGameWorld` owns the DEFAULT one
 ///     (`"DefaultGameWorld"`, created when the module starts) and points every convenient accessor at
-///     the ACTIVE one, so a host can switch worlds with a single call (`SetActiveRegistry`) and the
-///     whole downstream (`SceneMirror`, panels, gameplay) follows without knowing it happened.
-///   - **Two project phases.** `Simulation` (motion / gameplay / streaming) always runs before
-///     `PostSimulation` (render-snapshot publication), so a publisher that registered FIRST still
-///     observes the transforms written THIS frame.
+///     the ACTIVE one. Switch registries with `SetActiveRegistry` only between read phases.
+///   - **Two project phases.** `Simulation` (motion / gameplay / streaming) runs before
+///     `PostSimulation` (dependent work such as transform aggregation). The host opens the
+///     render read phase after the final world commit for this display frame.
 ///   - **Prefabs become entities.** `SpawnPrefab` walks `FPrefabAsset::Nodes`, composes the parent
 ///     chain into world transforms and creates one entity per node in the ACTIVE registry, resolving
 ///     the GPU mesh / material / texture handles when `Asset` + `RenderKit` are installed (a CLI
@@ -60,11 +59,11 @@
 namespace Maho
 {
 
-/// @brief Project-level execution phases: a publisher always runs after every simulation writer.
+/// @brief Project-level execution phases, ordered independently of registration.
 enum class EGameWorldSystemPhase : std::uint8_t
 {
 	Simulation     = 0, ///< motion / gameplay / streaming logic (the default)
-	PostSimulation = 1, ///< transform aggregation / render-snapshot publication (e.g. `SceneMirror`)
+	PostSimulation = 1, ///< dependent world work such as transform aggregation
 };
 
 /// @brief Which standard components ONE `.mscene` entity record carries (`FSceneEntityRecord::ComponentMask`).

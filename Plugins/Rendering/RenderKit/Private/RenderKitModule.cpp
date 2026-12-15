@@ -73,6 +73,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -108,6 +109,30 @@ namespace Maho::RenderKit
 
 namespace
 {
+
+// Frame-thread readers borrow the same camera and environment as geometry.
+// Setup can also run before a frame exists. Only that path needs a private
+// environment value, including its light, decal and reflection probe arrays.
+struct FSceneInputs
+{
+	const FRenderSceneView* View{};
+	std::optional<FRenderSceneEnvironment> Standalone;
+
+	FSceneInputs()
+	{
+		const auto* Mirror = GetSceneMirror();
+		View = Mirror ? Mirror->GetActiveScene() : nullptr;
+		if (!View)
+		{
+			Standalone.emplace(Mirror ? Mirror->GetEnvironment() : FRenderSceneEnvironment{});
+		}
+	}
+
+	[[nodiscard]] const FRenderSceneEnvironment& Environment() const & noexcept
+	{
+		return View ? *View->Environment : *Standalone;
+	}
+};
 
 /// @brief The ring ceiling this kit sizes its own bookkeeping with (mirrors the RDG's fixed array).
 inline constexpr std::size_t KMaxKitSlots = 16;
@@ -661,7 +686,7 @@ private:
 
 	/// @brief Builds the HDR resolve's uniform block for this frame (camera basis + the scene environment).
 	///
-	/// Reads `ISceneMirror` anonymously (camera + `GetEnvironment()`) and degrades to a neutral mid-day
+	/// Reads `ISceneMirror` anonymously (camera and frame environment) and degrades to a neutral mid-day
 	/// default when the mirror is absent, so the resolve never shades from a zeroed / black environment.
 	///
 	/// @param bMeasurement This frame is a debug-view MEASUREMENT: the block then carries
@@ -1651,11 +1676,8 @@ void FRenderKitModule::EnsurePostProcessInitialized(FRHIExtent2D Extent)
 	//
 	// The scene the chain is being calibrated against: the mirror's live environment, or the documented
 	// mid-day default when this host installed `RenderKit` without a `SceneMirror`.
-	FRenderSceneEnvironment Environment{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		Environment = Mirror->GetEnvironment();
-	}
+	const FSceneInputs Inputs;
+	const auto& Environment = Inputs.Environment();
 	{
 		int AutoExposureChoice = -1;
 		if (const ICVarRegistry* CVars = GetCVarRegistry())
@@ -1757,11 +1779,8 @@ bool FRenderKitModule::SyncPostProcessEnvironment()
 		return false;
 	}
 
-	FRenderSceneEnvironment Environment{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		Environment = Mirror->GetEnvironment();
-	}
+	const FSceneInputs Inputs;
+	const auto& Environment = Inputs.Environment();
 
 	// The three values that carry the scene's AUTHORED look. `2^ExposureBias` is the same linear
 	// multiplier `RenderKit.HdrResolve` applies, and the bloom is the manifest's own intensity, converted
@@ -1992,11 +2011,8 @@ bool FRenderKitModule::SyncAtmosphereEnvironment()
 		return false;
 	}
 
-	FRenderSceneEnvironment Environment{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		Environment = Mirror->GetEnvironment();
-	}
+	const FSceneInputs Inputs;
+	const auto& Environment = Inputs.Environment();
 
 	const FVec3 ToSun = (Environment.SunDirection.LengthSq() > KMathEpsilonSq)
 		? Environment.SunDirection.Normalized()
@@ -2152,16 +2168,9 @@ Maho::FAtmosphereFrameDesc FRenderKitModule::BuildAtmosphereFrameDesc(FRHIExtent
 		? 1.0f
 		: static_cast<float>(Extent.Width) / static_cast<float>(Extent.Height);
 
-	// The camera comes from the mirror's newest snapshot -- the SAME view `SceneRenderer` rasterises this
-	// frame with, which is what makes the sky's horizon land exactly on the geometry's.
-	FRenderCamera Camera{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		if (const std::shared_ptr<const FRenderSceneSnapshot> Snapshot = Mirror->AcquireLatestSnapshot())
-		{
-			Camera = Snapshot->Camera;
-		}
-	}
+	// Use the same camera as the geometry and temporal projection.
+	const FSceneInputs Inputs;
+	const FRenderCamera Camera = Inputs.View ? Inputs.View->Camera : FRenderCamera{};
 
 	// The UNJITTERED Reverse-Z projection: the sky is a per-pixel LUT fetch against the same depth image the
 	// geometry pass wrote, so folding the TAA phase in here would shift the horizon every frame.
@@ -2186,11 +2195,7 @@ Maho::FAtmosphereFrameDesc FRenderKitModule::BuildAtmosphereFrameDesc(FRHIExtent
 	Frame.ViewportWidth  = Extent.Width;
 	Frame.ViewportHeight = Extent.Height;
 
-	FRenderSceneEnvironment Environment{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		Environment = Mirror->GetEnvironment();
-	}
+	const auto& Environment = Inputs.Environment();
 	Frame.SunDirection = (Environment.SunDirection.LengthSq() > KMathEpsilonSq)
 		? Environment.SunDirection.Normalized()
 		: FVec3{ 0.0f, 1.0f, 0.0f };
@@ -2338,11 +2343,8 @@ bool FRenderKitModule::IsAtmosphereFogActive() const
 	{
 		return false;
 	}
-	FRenderSceneEnvironment Environment{};
-	if (ISceneMirror* const Mirror = GetSceneMirror())
-	{
-		Environment = Mirror->GetEnvironment();
-	}
+	const FSceneInputs Inputs;
+	const auto& Environment = Inputs.Environment();
 	return Environment.bVolumetricFog || (Environment.FogDensity > 0.0f);
 }
 
@@ -2457,15 +2459,13 @@ FRenderKitModule::FTaaFrameContract FRenderKitModule::AdvanceTaaFrame(FRHIExtent
 	float       NearZ       = 0.1f;
 	float       FarZ        = 500.0f;
 	Maho::FMat4 ViewMatrix  = Maho::FMat4::Identity();
-	if (ISceneMirror* const Mirror = GetSceneMirror())
+	const auto* Mirror = GetSceneMirror();
+	if (const auto* View = Mirror ? Mirror->GetActiveScene() : nullptr)
 	{
-		if (const std::shared_ptr<const FRenderSceneSnapshot> Snapshot = Mirror->AcquireLatestSnapshot())
-		{
-			FovYRadians = Snapshot->Camera.FovYRadians;
-			NearZ       = Snapshot->Camera.NearZ;
-			FarZ        = Snapshot->Camera.FarZ;
-			ViewMatrix  = Snapshot->Camera.ViewMatrix;
-		}
+		FovYRadians = View->Camera.FovYRadians;
+		NearZ       = View->Camera.NearZ;
+		FarZ        = View->Camera.FarZ;
+		ViewMatrix  = View->Camera.ViewMatrix;
 	}
 
 	const float Aspect = (Extent.Height == 0u)
@@ -2677,36 +2677,30 @@ FHdrResolveUniforms FRenderKitModule::BuildHdrResolveUniforms(FRHIExtent2D Exten
 	FVec3 Forward{ 0.0f, 0.0f, -1.0f };
 	FVec3 Right{ 1.0f, 0.0f, 0.0f };
 	FVec3 Up{ 0.0f, 1.0f, 0.0f };
-	FRenderSceneEnvironment Environment{};
-
-	// The mirror is probed ANONYMOUSLY: a process that installed `RenderKit` without `SceneMirror` (a tool, a
-	// capture-only host) gets the default mid-day environment and a neutral camera instead of a black sky.
-	if (ISceneMirror* const Mirror = GetSceneMirror())
+	const FSceneInputs Inputs;
+	const auto& Environment = Inputs.Environment();
+	if (Inputs.View)
 	{
-		Environment = Mirror->GetEnvironment();
-		if (const std::shared_ptr<const FRenderSceneSnapshot> Snapshot = Mirror->AcquireLatestSnapshot())
+		const FRenderCamera& Camera = Inputs.View->Camera;
+		FovYRadians = Camera.FovYRadians;
+		// A `LookAt` view matrix is `[right; up; -forward]` with the translation in the last column. The
+		// matrices are COLUMN-major, so the mathematical row `r` is `At(m, r)` over the column index `m`.
+		Right = FVec3{ Camera.ViewMatrix.At(0, 0), Camera.ViewMatrix.At(1, 0), Camera.ViewMatrix.At(2, 0) };
+		Up = FVec3{ Camera.ViewMatrix.At(0, 1), Camera.ViewMatrix.At(1, 1), Camera.ViewMatrix.At(2, 1) };
+		Forward = FVec3{ -Camera.ViewMatrix.At(0, 2), -Camera.ViewMatrix.At(1, 2),
+			-Camera.ViewMatrix.At(2, 2) };
+		// A degenerate / untouched matrix must not produce a zero basis (a zero ray is a NaN in `normalize`).
+		if (!(Forward.LengthSq() > KMathEpsilonSq))
 		{
-			const FRenderCamera& Camera = Snapshot->Camera;
-			FovYRadians = Camera.FovYRadians;
-			// A `LookAt` view matrix is `[right; up; -forward]` with the translation in the last column. The
-			// matrices are COLUMN-major, so the mathematical row `r` is `At(m, r)` over the column index `m`.
-			Right = FVec3{ Camera.ViewMatrix.At(0, 0), Camera.ViewMatrix.At(1, 0), Camera.ViewMatrix.At(2, 0) };
-			Up = FVec3{ Camera.ViewMatrix.At(0, 1), Camera.ViewMatrix.At(1, 1), Camera.ViewMatrix.At(2, 1) };
-			Forward = FVec3{ -Camera.ViewMatrix.At(0, 2), -Camera.ViewMatrix.At(1, 2),
-				-Camera.ViewMatrix.At(2, 2) };
-			// A degenerate / untouched matrix must not produce a zero basis (a zero ray is a NaN in `normalize`).
-			if (!(Forward.LengthSq() > KMathEpsilonSq))
-			{
-				Forward = FVec3{ 0.0f, 0.0f, -1.0f };
-			}
-			if (!(Right.LengthSq() > KMathEpsilonSq))
-			{
-				Right = FVec3{ 1.0f, 0.0f, 0.0f };
-			}
-			if (!(Up.LengthSq() > KMathEpsilonSq))
-			{
-				Up = FVec3{ 0.0f, 1.0f, 0.0f };
-			}
+			Forward = FVec3{ 0.0f, 0.0f, -1.0f };
+		}
+		if (!(Right.LengthSq() > KMathEpsilonSq))
+		{
+			Right = FVec3{ 1.0f, 0.0f, 0.0f };
+		}
+		if (!(Up.LengthSq() > KMathEpsilonSq))
+		{
+			Up = FVec3{ 0.0f, 1.0f, 0.0f };
 		}
 	}
 
@@ -3032,11 +3026,8 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 		&& Owner.IsAtmosphereFogActive())
 	{
 		const Maho::FAtmosphereFrameDesc BaseFrame = Owner.BuildAtmosphereFrameDesc(Extent);
-		FRenderSceneEnvironment Environment{};
-		if (ISceneMirror* const Mirror = GetSceneMirror())
-		{
-			Environment = Mirror->GetEnvironment();
-		}
+		const FSceneInputs Inputs;
+		const auto& Environment = Inputs.Environment();
 		// The frame's LOCAL lights: the volume carries `KAtmosphereMaxLocalLights` of them, and the
 		// shared handle keeps the span alive until the recorded body has run.
 		const std::shared_ptr<std::vector<Maho::FAtmosphereLocalLightDesc>> LocalLights =
@@ -3145,11 +3136,12 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 		}
 	}
 	Owner.bAtmosphereFogActive = HdrForChain != Hdr;
+#if MAHO_WITH_LOGGING
 	if (Owner.bAtmosphereFogActive && !Owner.bAtmosphereFogLogged)
 	{
 		Owner.bAtmosphereFogLogged = true;
-		const FRenderSceneEnvironment Environment =
-			(GetSceneMirror() != nullptr) ? GetSceneMirror()->GetEnvironment() : FRenderSceneEnvironment{};
+		const FSceneInputs Inputs;
+		const auto& Environment = Inputs.Environment();
 		MAHO_LOG_INFO("RenderKit",
 			"Atmosphere Froxel volumetric fog + ApplyFog composited into '{}' (Froxel {}x{}x{}, "
 			"density {:.6f} 1/m, falloff {:.4f} 1/m, local lights {} of {} published (SSBO cap {}))",
@@ -3165,6 +3157,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 			static_cast<std::uint32_t>(Environment.Lights.size()),
 			Maho::KAtmosphereMaxLocalLights);
 	}
+#endif
 
 	// ── W0.7: ONE post-processing chain for the whole engine ─────────────────────────────────────────
 	//

@@ -47,7 +47,7 @@ add_executable(MahoEngineContractTests EXCLUDE_FROM_ALL
 
 maho_attach_global_new(MahoEngineContractTests)
 # Loaded anonymously by the simulation suite. Do not link the backend import library.
-add_dependencies(MahoEngineContractTests PhysicsPhysX)
+add_dependencies(MahoEngineContractTests PhysicsPhysX SceneMirror)
 
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -73,6 +73,7 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	WorldPartition.Interfaces
 	Physics.Interfaces
 	GameWorld.Interfaces
+	SceneMirror.Interfaces
 	RHI.Interfaces
 	Render.Interfaces
 	ShaderProgram.Interfaces
@@ -182,6 +183,8 @@ maho_add_contract_test("World.FeedbackStep"                 Private/WorldFeedbac
 maho_add_contract_test("World.RootMotionWorld"              Private/RootMotionWorldTests.cpp)
 maho_add_contract_test("World.RigidBodyWorld"               Private/RigidBodyWorldTests.cpp)
 maho_add_contract_test("World.AutomationLine"               Private/AutomationLineTests.cpp)
+maho_add_contract_test("World.RenderProxy"                  Private/RenderProxyTests.cpp)
+maho_add_contract_test("World.RenderProxyScale"             Private/RenderProxyTests.cpp)
 maho_add_contract_test("World.EvolutionIntegration"         Private/EvolutionIntegrationTests.cpp)
 maho_add_contract_test("World.AbilityIntegration"           Private/AbilityIntegrationTests.cpp)
 maho_add_contract_test("World.TimedAttribute"               Private/TimedAttributeTests.cpp)

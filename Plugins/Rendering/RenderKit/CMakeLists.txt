@@ -62,7 +62,7 @@ maho_add_plugin(
 		ShaderProgram.Interfaces
 		# Stage 3 / 3A. Both are HEADER-ONLY include paths, never a `.lib`:
 		#   SceneMirror.Interfaces -> the camera + the physical environment the HDR resolve reads
-		#                             (`ISceneMirror::AcquireLatestSnapshot` / `GetEnvironment`), probed
+		#                             (`ISceneMirror::GetActiveScene`, `GetEnvironment` at startup), probed
 		#                             anonymously every frame so an absent `SceneMirror` degrades to the
 		#                             default mid-day environment instead of failing;
 		#   PostProcess.Interfaces -> `KPostProcessMathGlsl`'s companion declarations and the chain this

@@ -901,8 +901,7 @@ class IRenderService;
 /// clears, frame preparation), then every `Scene3D` feature, then every `PostProcess` feature, then
 /// every `UI` feature. Within one stage, registration order is preserved.
 ///
-/// @note Named `Stage`, never `Kind`: this is a scheduling phase, not the type of a render feature —
-///       `GetName()` already carries the identity.
+/// @note `Stage` specifies scheduling. `GetName()` identifies the feature.
 enum class ERenderFeatureStage : std::uint8_t
 {
 	Setup       = 0, ///< project-side RT sizing / clears / frame preparation (runs first)
@@ -1127,11 +1126,12 @@ public:
 	///       function and therefore runs in `Samples/Sandbox` with no device and no plugin.
 	[[nodiscard]] virtual bool GetExecutedPassOrder(std::vector<ERenderPassId>& OutOrder) const = 0;
 
-	/// @brief The present pass handle of the last `BuildFrame`.
+	/// @brief The submit task of the last `BuildFrame`, invalid if no submit was scheduled.
 	///
 	/// The host waits it at the end of its own frame: the next `BeginFrameSlot` for the same ring
 	/// position recycles that slot's command pools, which is only legal once this frame's submit (and
-	/// therefore every recorded list) has been issued.
+	/// therefore every recorded list) has been issued. If frame construction fails, drain
+	/// any tasks it scheduled before releasing the CPU scene or its resources.
 	[[nodiscard]] virtual FTaskHandle GetLastSubmitTaskHandle() const noexcept = 0;
 
 	/// @brief Whether `Initialize` has completed.
