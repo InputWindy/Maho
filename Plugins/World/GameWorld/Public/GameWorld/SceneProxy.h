@@ -57,6 +57,25 @@ struct FPoolSource final : std::pmr::memory_resource
 
 class FSceneCatalog
 {
+	friend class FSceneDomains3d;
+
+	// A domain stores its own link at a stable address. Invalidate even an
+	// empty domain: a new root may lie entirely outside the old search path.
+	struct FDomainLink
+	{
+		const FSceneCatalog* Source{};
+		const std::atomic_size_t* Readers{};
+		std::size_t* Pending{};
+		bool bStale{};
+
+		void Invalidate() noexcept
+		{
+			if (!bStale) { ++*Pending; }
+			bStale = true;
+		}
+	};
+	mutable FDomainLink* DomainLink{};
+
 	using FAffine = FSpatialIndex::FAffine;
 	using FTree = SpatialDetail::FDynamicSpatialTree;
 	static constexpr std::size_t KNone = static_cast<std::size_t>(-1);
@@ -168,6 +187,14 @@ public:
 	}
 	FSceneCatalog(const FSceneCatalog&) = delete;
 	FSceneCatalog& operator=(const FSceneCatalog&) = delete;
+	~FSceneCatalog()
+	{
+		if (DomainLink)
+		{
+			DomainLink->Invalidate();
+			DomainLink->Source = nullptr;
+		}
+	}
 
 	[[nodiscard]] FEntityGuid World() const noexcept { return Library.World(); }
 	[[nodiscard]] std::uint64_t Revision() const noexcept { return State->Indices[0].Revision(); }
@@ -218,6 +245,7 @@ public:
 	/// changes. A disabled or pending journal cannot prove a stable snapshot.
 	[[nodiscard]] bool Publish(bool bForceRebuild = false) try
 	{
+		if (DomainLink && DomainLink->Readers->load(std::memory_order_relaxed)) { return false; }
 		Last = {};
 		Reordered = 0;
 		Bulk = {};
@@ -244,6 +272,7 @@ public:
 			if (!Update(Next)) { return false; }
 		}
 		After = Window.Upper;
+		if (DomainLink && Revision() == Next) { DomainLink->Invalidate(); }
 		return true;
 	}
 	catch (const std::bad_alloc&) { return false; }
