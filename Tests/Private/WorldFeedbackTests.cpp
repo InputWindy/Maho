@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <latch>
 #include <optional>
 #include <stdexcept>
 #include <variant>
@@ -109,6 +110,7 @@ constexpr std::array<std::size_t, 5> KOffsets{ 0, 5, 6, 6, 8 };
 void Replay(FContext& Context, std::uint32_t Workers, bool Reverse)
 {
 	FObserver Observer;
+	std::latch WorkersReady(Workers);
 	FEngineRuntime Runtime;
 	FEngineConfig Config;
 	Config.NumWorkers = Workers;
@@ -116,7 +118,15 @@ void Replay(FContext& Context, std::uint32_t Workers, bool Reverse)
 	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
 	auto* World = GetGameWorld();
 	auto& Tasks = *Runtime.GetTaskSystem();
-	MAHO_TEST_REQUIRE(Context, World && Runtime.GetWorkerPool()->GetWorkerCount() == Workers && World->RegisterSystem(&Observer));
+	auto* Pool = Runtime.GetWorkerPool();
+	MAHO_TEST_REQUIRE(Context, World && Pool && Pool->GetWorkerCount() == Workers && World->RegisterSystem(&Observer));
+	// The allocation counters are process-wide. Wait for every worker to
+	// finish naming its thread before measuring feedback consumption.
+	for (std::uint32_t I = 0; I < Workers; ++I)
+	{
+		Pool->Enqueue({ [](void* State) { static_cast<std::latch*>(State)->arrive_and_wait(); }, &WorkersReady });
+	}
+	WorkersReady.wait();
 	CheckOverflow(Context, Tasks, Reverse);
 	if (Context.IsAborted()) { return; }
 

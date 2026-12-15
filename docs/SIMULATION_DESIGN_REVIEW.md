@@ -1,6 +1,6 @@
 # 世界模拟六章研究　哪些信息决定下一步
 
-第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
+第一、二轮基线 `35b3951`，第三轮基线 `bb568f9`，第四轮基线 `092c28c`，第五轮基线 `5e1cc07`，第六轮基线 `63a46b7`，第七轮基线 `548da4b`。本文用于决定下一轮该研究什么。已有行为、条件成立时的推论和待做实验分别标出。本文不冻结新接口，不预选中间件。
 
 一名角色在门前停下。只保存它的位置，再往后走一步，能得到唯一结果吗？它可能还占着门的使用权，站在移动的平台上，刚跨过一次动画标记，记得门后曾有同伴，持有一条已经过期的路线，或者正在显示远端较早的状态。这六种差别有六个不同的拥有者。先找出每章丢掉哪一项信息会改变答案，再比较实现成本。
 
@@ -81,7 +81,17 @@
 | [撤去立墙](experiments/episode_reports.py) | 432 条历史逐次查归属。288 条修订历史撤立墙提示 192 次，原墙提示保留 96 次。显示不能替代新版报告 |
 | [迟到撤回](experiments/pruned_history.py) | 48 条中 36 条需要恢复，其中 12 条修订连续但依据已丢失。完整基准与连续后缀一起生效，独立确认的 96 笔执行均未重复 |
 
-**下一轮。** 让同一形体不同部位交替承载，检查持续接触与逐处归因能否合并。再让恢复期间的共享许可改变，检查应在哪个读点废弃旧范围的回复。
+### 第七轮　[同一形体逐处承载与恢复中换权](LOCAL_LOAD_AND_SHARING.md)
+
+同一形体两端一直贴地，载荷从左移到右再移回。左端有一次接触、两次承载。若中间左端还抬起过，载荷分配相同，末段却已是第二次接触。恢复期间同名重授也会使旧回复失去资格，即使名称、数据号和最后显示都没有变。
+
+| 有限对照 | 实测与约束 |
+| --- | --- |
+| [逐处承载](experiments/local_loads.py) | 125 条历史有 280 次局部接触、270 次承载。把首载之后的持续接触都算作承载，750 个部位时段中错 66 个 |
+| 按部位撤回 | 1,500 对修订中照搬原显示，按端逐段错 1,200 对，按端整步错 288 对。显示未变也要换用新版依据 |
+| [共享许可变化](experiments/sharing_recovery.py) | 126 条历史中只认名称和数据号会误收 36 条，只在收到回复时核对会误发布 39 条。撤权即全清会丢掉 27 条仍有独立证明的提示 |
+
+**下一轮。** 给三个支点施加相同合力和力矩，检查多个合法分配下哪些局部事实仍能判定。让个人测量依赖共享标定，再延迟撤权通知，区分已经读到、仍有权使用和可以提交的决定。
 
 ## 1　Gameplay　同一时刻，谁有权改变什么
 
@@ -159,10 +169,12 @@
 
 第六轮在 `63a46b7` 两次复现单项中止。仅改测试夹具，待工作线程完成启动再注入分配故障。复核三套构建、两个场景和 16 项相关回归，两次全量各 107 项通过，中间单项连续 1,000 次通过。详见[故障证据](CONTACT_IDENTITY_AND_RECOVERY.md#4-验收中复现的测试隔离问题)与[独立验收](CONTACT_IDENTITY_AND_RECOVERY.md#7-独立验收)。
 
-十七个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
+第七轮在 `548da4b` 复现两次反馈消费期间的分配计数变化。仅在反馈测试夹具等待全部工作线程启动，保留原断言和故障注入。三套构建、两个场景、16 项相关回归及两次全量各 107 项通过。World.FeedbackStep 与 World.SceneEntities 各连续通过 1,000 次。详见[第七轮独立验收](LOCAL_LOAD_AND_SHARING.md#8-独立验收)。
+
+十九个研究程序使用 Python 标准库，独立于引擎构建。UE 证据来自源码走读，外部资料仅供比较机制，未运行 UE。
 
 ```powershell
-foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history') {
+foreach ($name in 'gameplay_handoff', 'relative_motion', 'ai_route', 'animation_replay', 'platform_replay', 'support_feedback', 'platform_history', 'contact_scope', 'rotating_departure', 'late_reports', 'departure_evidence', 'arc_contact', 'report_revision', 'arc_revision', 'contact_episodes', 'episode_reports', 'pruned_history', 'local_loads', 'sharing_recovery') {
     $plain = python -I -B "docs/experiments/$name.py"
     if ($LASTEXITCODE) { throw $name }
     $optimized = python -I -B -O "docs/experiments/$name.py"
