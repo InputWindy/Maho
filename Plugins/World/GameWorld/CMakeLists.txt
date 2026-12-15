@@ -66,6 +66,7 @@ maho_add_plugin(
 		Public/GameWorld/SimulationClock.h
 		Public/GameWorld/SimulationSchedule.h
 		Public/GameWorld/SceneStep3d.h
+		Public/GameWorld/ScheduledSceneStep3d.h
 		Public/GameWorld/WorldDocumentTypes.h
 		Public/GameWorld/SimulationCharacter.h
 		Public/GameWorld/SimulationView.h

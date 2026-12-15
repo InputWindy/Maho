@@ -130,6 +130,8 @@ public:
 	}
 
 	[[nodiscard]] FDynamicScene3d* GetScene() noexcept { return Scene.get(); }
+	[[nodiscard]] bool IsRepairing() const noexcept { return Phase == EPhase::Repair; }
+	[[nodiscard]] bool IsHalted() const noexcept { return Phase == EPhase::Halted; }
 	[[nodiscard]] const FSimulationClock& Clock() const noexcept { return Time; }
 	[[nodiscard]] bool RequestSteps(std::uint64_t Count = 1) noexcept { return Time.RequestSteps(Count); }
 	[[nodiscard]] bool Accumulate(double Seconds) noexcept { return Time.Accumulate(Seconds); }
