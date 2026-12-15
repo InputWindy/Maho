@@ -355,6 +355,23 @@ public:
 		return E::Published;
 	}
 
+	/// Fixed-step owners also seal empty steps. Hold the same borrow across
+	/// Apply and retain the seal on a failed publication, including repair.
+	template<class FCurrent, class FApply>
+	[[nodiscard]] E PublishStep(std::uint64_t Step, FCurrent&& Current, FApply&& Apply)
+	{
+		if (Busy) { return E::Busy; }
+		if (!Step || Step <= Published || (NextStep() && NextStep() < Step)) { return E::WrongStep; }
+		if (Frozen && Frozen != Step) { return E::Frozen; }
+		if (NextStep() == Step) { return Publish(Step, Current, Apply); }
+		FGuard Guard(Busy);
+		Frozen = Step;
+		if (!Apply(std::span<const FPreparationTicket>{})) { return E::Failed; }
+		Published = Step;
+		Frozen = 0;
+		return E::Published;
+	}
+
 private:
 	using FIndex = std::size_t FState::*;
 
@@ -441,6 +458,7 @@ private:
 	{
 		if (Tickets.empty()) { return E::Idle; }
 		if (Step != NextStep()) { return E::WrongStep; }
+		if (Frozen && Frozen != Step) { return E::Frozen; }
 		Frozen = Step;
 		auto Result = E::Ready;
 		while (Count < Tickets.size() && Tickets[Count].Step == Step)

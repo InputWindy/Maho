@@ -160,6 +160,7 @@ maho_add_contract_test("World.ScheduleScale"                Private/SimulationSc
 maho_add_contract_test("World.SimulationLOD"                Private/SimulationLODTests.cpp)
 maho_add_contract_test("World.SimulationLODScale"           Private/SimulationLODTests.cpp)
 maho_add_contract_test("World.SceneStep"                    Private/SceneStep3dTests.cpp)
+maho_add_contract_test("World.ScheduleIntegration"          Private/ScheduleIntegrationTests.cpp)
 maho_add_contract_test("World.ECSPublication"               Private/ECSPublicationTests.cpp)
 maho_add_contract_test("World.SpatialSave"                  Private/WorldSpatialSaveTests.cpp)
 maho_add_contract_test("World.ShapeQueries"                 Private/WorldShapeQueriesTests.cpp)
