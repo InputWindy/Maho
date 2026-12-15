@@ -4,9 +4,13 @@
 #include <Core/Memory/Memory.h>
 #include <GameWorld/ControlCommands.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <format>
 #include <limits>
+#include <numeric>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -149,31 +153,72 @@ void CheckWork(FContext& Context)
 	}
 	MAHO_TEST_REQUIRE(Context, Q.BeginStep(1) && Q.Prepare() && Q.Commit());
 	std::uint64_t Step = 1;
-	for (const auto Active : { 10u, Count, 0u })
+	enum class EOrder { Forward, Reverse, Shuffled };
+	struct FBatchCase
 	{
-		++Step;
+		std::uint32_t Active;
+		EOrder Order;
+		const char* Name;
+	};
+	constexpr FBatchCase Cases[]{
+		{ 0, EOrder::Forward, "empty" }, { 10, EOrder::Reverse, "reverse" },
+		{ Count, EOrder::Forward, "forward" }, { Count, EOrder::Reverse, "reverse" },
+		{ Count, EOrder::Shuffled, "shuffled" }
+	};
+	for (const auto& [Active, Order, Name] : Cases)
+	{
+		std::vector<std::uint32_t> Indices(Active);
+		std::iota(Indices.begin(), Indices.end(), 0u);
+		if (Order == EOrder::Reverse) { std::reverse(Indices.begin(), Indices.end()); }
+		if (Order == EOrder::Shuffled) { std::shuffle(Indices.begin(), Indices.end(), std::mt19937{ 12345u }); }
+
+		using FClock = std::chrono::steady_clock;
+		using FMicros = std::chrono::duration<double, std::micro>;
+		constexpr std::size_t Samples = 9;
+		std::array<double, Samples> TotalUs{}, PrepareUs{};
 		const auto Before = FMemory::CaptureSnapshot();
-		const auto Start = std::chrono::steady_clock::now();
-		MAHO_TEST_REQUIRE(Context, Q.BeginStep(Step));
-		for (auto I = Active; I > 0; --I)
+		for (std::size_t Pass = 0; Pass < Samples; ++Pass)
 		{
-			MAHO_TEST_REQUIRE(Context, Q.Submit(Tokens[I - 1], Step, 0, static_cast<int>(I)));
+			++Step;
+			const auto Start = FClock::now();
+			MAHO_TEST_REQUIRE(Context, Q.BeginStep(Step));
+			for (const auto I : Indices)
+			{
+				MAHO_TEST_REQUIRE(Context, Q.Submit(Tokens[I], Step, 0, static_cast<int>(I + 1)));
+			}
+			const auto PrepareStart = FClock::now();
+			MAHO_TEST_REQUIRE(Context, Q.Prepare());
+			const auto End = FClock::now();
+			TotalUs[Pass] = FMicros(End - Start).count();
+			PrepareUs[Pass] = FMicros(End - PrepareStart).count();
+			const auto Rows = Q.Prepared();
+			MAHO_TEST_REQUIRE(Context, Rows.size() == Active);
+			for (std::uint32_t I = 0; I < Active; ++I)
+			{
+				const auto& Row = Rows[I];
+				const FControlKey Expected{ { 1, I }, 1 };
+				MAHO_TEST_CHECK(Context, Row.Value == static_cast<int>(I + 1) && Row.Sequence == 0
+					&& Row.Access.Grant == Tokens[I] && Row.Access.Key == Expected && Row.Access.Source == KA);
+			}
+			const auto& Work = Q.Work();
+			MAHO_TEST_CHECK(Context, Work.Rechecked == Active && Work.Invalidated == 0 && Work.Probes >= Active);
+			MAHO_TEST_CHECK(Context, Active || (!Work.Probes && !Work.Comparisons));
+			if (Order != EOrder::Shuffled)
+			{
+				MAHO_TEST_CHECK(Context, Work.Comparisons == (Active ? Active - 1 : 0));
+			}
+			else { MAHO_TEST_CHECK(Context, Work.Comparisons >= Active - 1); }
+			MAHO_TEST_REQUIRE(Context, Q.Commit());
 		}
-		MAHO_TEST_REQUIRE(Context, Q.Prepare());
-		const auto End = std::chrono::steady_clock::now();
 		const auto After = FMemory::CaptureSnapshot();
-		MAHO_TEST_REQUIRE(Context, Q.Prepared().size() == Active);
-		for (std::uint32_t I = 0; I < Active; ++I)
-		{
-			MAHO_TEST_CHECK(Context, Q.Prepared()[I].Value == static_cast<int>(I + 1));
-		}
-		MAHO_TEST_CHECK(Context, Q.Work().Rechecked == Active && Q.Work().Invalidated == 0);
-		MAHO_TEST_CHECK(Context, Active || (!Q.Work().Probes && !Q.Work().Comparisons));
 		MAHO_TEST_CHECK(Context, Before.TotalAllocCount == After.TotalAllocCount);
 		MAHO_TEST_CHECK(Context, Before.TotalFreeCount == After.TotalFreeCount && Q.ResidentBytes() == Bytes);
-		Context.Report(std::format("commands={} probes={} comparisons={} payload_bytes={} begin_to_prepare_us={:.2f}",
-			Active, Q.Work().Probes, Q.Work().Comparisons, Bytes, std::chrono::duration<double, std::micro>(End - Start).count()));
-		MAHO_TEST_REQUIRE(Context, Q.Commit());
+		std::sort(TotalUs.begin(), TotalUs.end());
+		std::sort(PrepareUs.begin(), PrepareUs.end());
+		Context.Report(std::format("commands={} order={} probes={} comparisons={} payload_bytes={} hot_allocs={}"
+			" samples={} begin_to_prepare_p50_us={:.2f} prepare_p50_us={:.2f}",
+			Active, Name, Q.Work().Probes, Q.Work().Comparisons, Bytes, After.TotalAllocCount - Before.TotalAllocCount,
+			Samples, TotalUs[Samples / 2], PrepareUs[Samples / 2]));
 	}
 }
 
