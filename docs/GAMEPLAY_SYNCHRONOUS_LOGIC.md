@@ -6,6 +6,8 @@
 
 只讨论 CPU 世界模拟。引擎行为基线为 `8a64bad`。下文给出参考语义、反例和评估办法，尚未增加运行时代码、编译器或创作格式。
 
+跨系统接入见[世界状态修改者与消费者的契约](WORLD_STATE_WRITERS.md)，其中区分任务完成、结构生效、世界确认与下游确认。
+
 ## 1　数字逻辑设计给出的边界
 
 [MIT《Computation Structures》§8.3](https://computationstructures.org/notes/sequential_logic/notes.html)讨论单时钟纪律和分层组合，[数据通路与控制](https://computationstructures.org/lectures/isa/isa.html)分开处理操作数与操作选择。迁移到软件时，先把每次读取所属的版本标清楚。
