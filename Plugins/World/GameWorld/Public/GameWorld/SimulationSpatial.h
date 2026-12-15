@@ -4,6 +4,7 @@
 #pragma once
 
 #include <GameWorld/SimulationSpatialTree.h>
+#include <GameWorld/SimulationDynamicTree.h>
 
 namespace Maho::Simulation
 {
@@ -336,9 +337,21 @@ public:
 	}
 
 private:
-	// The catalog validates both purpose indices before committing either. Only
-	// scratch storage may change during validation. No writer may intervene.
+	// Only a catalog can bind this private view. Its tree and leaf storage
+	// remain at stable addresses throughout a read phase. Direct carries
+	// the filter and hit identity for both direct and instanced geometry.
 	friend class FSceneCatalog;
+	struct FDynamicLeaf
+	{
+		FSpatialShape Direct;
+		const FMesh* Mesh{};
+		const FMat4* Transform{};
+	};
+
+	std::size_t& CountOf(ESpatialShapeType Type, const FMesh* Mesh) noexcept
+	{
+		return Mesh ? NumMeshes : Type == ESpatialShapeType::Box ? NumBoxes : NumTriangles;
+	}
 
 	[[nodiscard]] bool ValidateBatch(FEntityGuid World, std::uint64_t ExpectedRevision, std::uint64_t NextRevision,
 		std::span<const FSpatialShape> Shapes, std::span<const FSpatialInstance> Bindings,
@@ -616,7 +629,7 @@ private:
 		const auto EntryOf = [&](const Box& B) { return Path.Entry(B); };
 		// A scene built from the static API has no instance or residency
 		// records. Keep this specialization free of both per-candidate tests.
-		if (Loaded.empty())
+		if (!Dynamic && Loaded.empty())
 		{
 			Tree.Visit<false, false>(Limit, Q.Counters, EntryOf, [&](std::size_t I)
 			{
@@ -628,19 +641,13 @@ private:
 			});
 			return Best;
 		}
-		const auto Mesh = [&](const FBinding& Slot)
+		const auto Mesh = [&](const auto& S, const FMat4& Matrix, const FMesh& M)
 		{
-			const auto& S = Slot.Value;
-			if (!Allowed(S) || Path.Entry(Slot.Bounds) > Limit)
-			{
-				return false;
-			}
 			if (Q.Counters)
 			{
 				++Q.Counters->MeshVisits;
 			}
-			const auto& M = Meshes[Slot.Resource];
-			const FAffine Transform{ S.Transform };
+			const FAffine Transform{ Matrix };
 			return M.Tree.Visit<true, false>(Limit, Q.Counters,
 				[&](const Box& B) { return Path.Entry(Transform.Transform(B)); }, [&](std::size_t I)
 			{
@@ -672,18 +679,28 @@ private:
 				return Accept(S, static_cast<std::uint32_t>(I), Test(ESpatialShapeType::Triangle, A, B, C, Entry, -1));
 			});
 		};
-		Tree.Visit<false, true>(Limit, Q.Counters, EntryOf, [&](std::size_t I)
+		if (Dynamic)
 		{
-			if (!Loaded[I])
+			Dynamic->Visit(Limit, Q.Counters, EntryOf, [&](std::size_t Ref)
 			{
-				return false;
-			}
-			if (Q.Counters)
+				if (Q.Counters) { ++Q.Counters->Candidates; }
+				const auto L = ReadLeaf(Ref);
+				// Each dynamic leaf has already passed its exact world AABB.
+				return L.Mesh ? Allowed(L.Direct) && Mesh(L.Direct, *L.Transform, *L.Mesh) : Direct(L.Direct);
+			});
+		}
+		else
+		{
+			Tree.Visit<false, true>(Limit, Q.Counters, EntryOf, [&](std::size_t I)
 			{
-				++Q.Counters->Candidates;
-			}
-			return I < Items.size() ? Direct(Items[I]) : Mesh(Instances[I - Items.size()]);
-		});
+				if (!Loaded[I]) { return false; }
+				if (Q.Counters) { ++Q.Counters->Candidates; }
+				if (I < Items.size()) { return Direct(Items[I]); }
+				const auto& Slot = Instances[I - Items.size()];
+				if (!Allowed(Slot.Value) || Path.Entry(Slot.Bounds) > Limit) { return false; }
+				return Mesh(Slot.Value, Slot.Value.Transform, Meshes[Slot.Resource]);
+			});
+		}
 		if (bDegenerate)
 		{
 			if (Out)
@@ -697,6 +714,8 @@ private:
 		return Best;
 	}
 
+	const SpatialDetail::FDynamicSpatialTree* Dynamic{};
+	FDynamicLeaf (*ReadLeaf)(std::size_t) noexcept = nullptr;
 	std::size_t NumBoxes = 0;
 	std::size_t NumTriangles = 0;
 	std::size_t NumMeshes = 0;

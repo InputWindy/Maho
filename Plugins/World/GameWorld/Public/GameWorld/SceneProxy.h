@@ -5,7 +5,12 @@
 #include <GameWorld/SceneProxyTypes.h>
 #include <GameWorld/SimulationShapeQueries.h>
 
+#include <map>
+#include <memory>
+#include <memory_resource>
 #include <optional>
+#include <stdexcept>
+#include <tuple>
 
 namespace Maho::Simulation
 {
@@ -13,45 +18,104 @@ namespace Maho::Simulation
 class FSceneCatalog
 {
 	using FAffine = FSpatialIndex::FAffine;
-	struct FRange
+	using FTree = SpatialDetail::FDynamicSpatialTree;
+	static constexpr std::size_t KNone = static_cast<std::size_t>(-1);
+	static constexpr std::size_t KLanes = static_cast<std::size_t>(EProxyType::Audio) + 1;
+
+	struct FCooked : FSpatialIndex::FMesh
 	{
-		FEntity Entity;
-		FSpatialKey Owner;
-		std::size_t Begin{}, End{};
+		std::size_t Users{};
 	};
 
-	struct FRegion
+	// Stable within a published group. A structural edit relocates only
+	// that GUID's rows. Keep the projected float primitive, without a
+	// second copy of the filter, identity, ordinal or transform.
+	struct FSlot
 	{
-		SpatialDetail::FSpatialTree Tree;
-		std::vector<std::size_t> Rows;
+		FSceneProxy Row;
+		std::size_t Leaf = KNone;
+		FCooked* Mesh{};
+		FVec3 A{}, B{}, C{};
+		ESpatialShapeType Type{};
+
+		explicit FSlot(const FSceneProxy& P) : Row(P) {}
+
+		std::size_t Ref() noexcept { return reinterpret_cast<std::size_t>(this); }
+		static FSlot& From(std::size_t Ref) noexcept { return *reinterpret_cast<FSlot*>(Ref); }
+		std::size_t Lane() const noexcept { return static_cast<std::size_t>(Row.Type); }
+
+		static FSpatialIndex::FDynamicLeaf ReadLeaf(std::size_t Ref) noexcept
+		{
+			const auto& S = From(Ref);
+			const auto& P = S.Row;
+			return { { P.Id, P.QueryPart, P.Channels, P.Type == EProxyType::Trigger, S.Type, S.A, S.B, S.C },
+				S.Mesh, &P.Transform };
+		}
+	};
+
+	using FOwners = std::pmr::map<FEntityGuid, std::pmr::vector<FSlot>>;
+	using FEntities = std::pmr::map<std::pair<std::uint32_t, std::uint32_t>, std::span<FSlot>>;
+	using FMeshes = std::pmr::map<FEntityGuid, FCooked>;
+
+	struct FDirectory
+	{
+		explicit FDirectory(std::pmr::memory_resource* Pool)
+			: Owners(Pool), Entities(Pool), Meshes(Pool) {}
+		FOwners Owners;
+		FEntities Entities;
+		FMeshes Meshes;
+	};
+
+	// MSVC's default PMR resource can resolve new in the CRT. Dispatch
+	// through this module's aligned override to include every pool page in
+	// FMemory accounting, including backing storage for maps and vectors.
+	struct FPoolSource final : std::pmr::memory_resource
+	{
+		std::size_t Bytes{};
+
+		void* do_allocate(std::size_t Size, std::size_t Alignment) override
+		{
+			auto* Block = ::operator new(Size, std::align_val_t{ Alignment });
+			Bytes += Size;
+			return Block;
+		}
+
+		void do_deallocate(void* Block, std::size_t Size, std::size_t Alignment) noexcept override
+		{
+			Bytes -= Size;
+			::operator delete(Block, std::align_val_t{ Alignment });
+		}
+
+		bool do_is_equal(const std::pmr::memory_resource& Other) const noexcept override
+		{
+			return this == &Other;
+		}
 	};
 
 	struct FState
 	{
-		std::vector<FSceneProxy> Rows; // Id, part, purpose, slot
-		std::vector<FRange> Ranges;    // Full ECS identity
-		std::array<FRegion, static_cast<std::size_t>(EProxyType::Audio) + 1> Regions;
-		std::vector<std::size_t> RegionSlots;
+		// One allocator for old and staged map nodes permits allocation-free
+		// transfer. Only sparse directory records live in this pool. Mesh
+		// faces and acceleration arrays release their own storage immediately.
+		FPoolSource Source;
+		// Cap geometric pool growth at one ECS chunk of single-slot
+		// entries per page. Multiple rows can still share a larger block.
+		std::pmr::unsynchronized_pool_resource Pool{ { KChunkBytes / sizeof(FSlot), 0 }, &Source };
+		FDirectory Live{ &Pool };
+		std::array<FTree, KLanes> Regions;
 		std::array<FSpatialIndex, 2> Indices;
-
-		FBox3d Box(std::size_t I) const noexcept
-		{
-			return Rows[I].bEnabled ? Rows[I].Bounds : FBox3d{ { 1, 0, 0 }, {} };
-		}
 	};
 
-	struct FBatch
+	struct FPatch
 	{
-		std::vector<FSpatialShape> Shapes;
-		std::vector<FSpatialInstance> Instances;
-		std::vector<FSpatialKey> Unload;
+		std::span<FSlot> Old;
+		std::size_t Begin, End;
+	};
 
-		void Clear()
-		{
-			Shapes.clear();
-			Instances.clear();
-			Unload.clear();
-		}
+	struct FChange
+	{
+		FSlot* Target;
+		FSlot Value;
 	};
 
 	static constexpr bool Exact(EProxyType Type) noexcept
@@ -77,15 +141,32 @@ public:
 	FSceneCatalog& operator=(const FSceneCatalog&) = delete;
 
 	[[nodiscard]] FEntityGuid World() const noexcept { return Library.World(); }
-	[[nodiscard]] std::uint64_t Revision() const noexcept { return State.Indices[0].Revision(); }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return State->Indices[0].Revision(); }
+	/// Resident pool and tree capacity. Both exclude arrays owned by cooked meshes.
+	[[nodiscard]] std::size_t PoolBytes() const noexcept { return State->Source.Bytes; }
+	[[nodiscard]] std::size_t TreeBytes() const noexcept
+	{
+		std::size_t Bytes{};
+		for (const auto& T : State->Regions) { Bytes += T.ReservedBytes(); }
+		return Bytes;
+	}
+	/// Old plus new rows of groups merged in the last incremental window.
+	[[nodiscard]] std::size_t ReorderedRows() const noexcept { return Reordered; }
+	[[nodiscard]] std::size_t MeshCount() const noexcept { return State->Live.Meshes.size(); }
+	[[nodiscard]] std::size_t TreeHeight(EProxyType Type) const noexcept
+	{
+		const auto I = static_cast<std::size_t>(Type);
+		return I < KLanes ? State->Regions[I].Height() : 0;
+	}
 	[[nodiscard]] FChangeCursor Cursor() const noexcept { return After; }
 	[[nodiscard]] FProxyStats Stats() const noexcept { return Last; }
 
 	/// Call after PublishChanges. Force a new baseline on external identity
 	/// changes. A disabled or pending journal cannot prove a stable snapshot.
-	[[nodiscard]] bool Publish(bool bForceRebuild = false)
+	[[nodiscard]] bool Publish(bool bForceRebuild = false) try
 	{
 		Last = {};
+		Reordered = 0;
 		if (!SourceGeneration || Library.Registry != &Registry || !World().IsValid()) { return false; }
 		const auto Window = Registry.ReadChanges(After);
 		if (Window.Status != EChangeStatusType::Rebuild && Window.Status != EChangeStatusType::Ready)
@@ -111,27 +192,26 @@ public:
 		After = Window.Upper;
 		return true;
 	}
+	catch (const std::bad_alloc&) { return false; }
+	catch (const std::length_error&) { return false; }
 
 	template<class FVisit>
 	void ForEach(FEntity Entity, const FVisit& Visit) const
 	{
-		if (const auto* R = Lookup(Entity))
+		for (const auto& S : Lookup(Entity))
 		{
-			for (auto I = R->Begin; I < R->End; ++I)
-			{
-				const auto& P = State.Rows[I];
-				if (P.bEnabled) { Visit(P); }
-			}
+			if (S.Row.bEnabled) { Visit(S.Row); }
 		}
 	}
 
 	template<class FVisit>
 	void ForEach(FEntityGuid Id, const FVisit& Visit) const
 	{
-		for (auto I = First(Id); I < State.Rows.size() && State.Rows[I].Id == Id; ++I)
+		const auto It = State->Live.Owners.find(Id);
+		if (It == State->Live.Owners.end()) { return; }
+		for (const auto& S : It->second)
 		{
-			const auto& P = State.Rows[I];
-			if (P.bEnabled) { Visit(P); }
+			if (S.Row.bEnabled) { Visit(S.Row); }
 		}
 	}
 
@@ -159,14 +239,14 @@ public:
 	void Region(EProxyType Type, const FBox3d& Area, const FVisit& Visit, FSpatialCounters* Counters = nullptr) const
 	{
 		const auto Lane = static_cast<std::size_t>(Type);
-		if (!Area.IsValid() || Lane >= State.Regions.size()) { return; }
-		const auto& RegionIndex = State.Regions[Lane];
-		RegionIndex.Tree.Visit<false, true>(0.0, Counters,
+		if (!Area.IsValid() || Lane >= State->Regions.size()) { return; }
+		const auto& RegionIndex = State->Regions[Lane];
+		RegionIndex.Visit(0.0, Counters,
 			[&](const FBox3d& B) { return Area.Intersects(B) ? 0.0 : 1.0; },
 			[&](std::size_t I)
 			{
 				if (Counters) { ++Counters->Candidates; }
-				const auto& P = State.Rows[RegionIndex.Rows[I]];
+				const auto& P = FSlot::From(I).Row;
 				if (P.bEnabled && Area.Intersects(P.Bounds)) { Visit(P); }
 				return false;
 			});
@@ -179,9 +259,9 @@ public:
 		if (Hit.SourceGeneration != SourceGeneration || Hit.SourceDomain != SourceDomain
 			|| !Hit.bValid || !Hit.bHit || Hit.Revision != Revision() || !Exact(Type)
 			|| Hit.bTrigger != (Type == EProxyType::Trigger)) { return nullptr; }
-		const auto Start = First(Hit.Id);
-		if (Hit.Part >= State.Rows.size() - Start) { return nullptr; }
-		const auto& P = State.Rows[Start + Hit.Part];
+		const auto It = State->Live.Owners.find(Hit.Id);
+		if (It == State->Live.Owners.end() || Hit.Part >= It->second.size()) { return nullptr; }
+		const auto& P = It->second[Hit.Part].Row;
 		return P.Id == Hit.Id && P.Type == Type && P.bEnabled ? &P : nullptr;
 	}
 
@@ -199,7 +279,7 @@ public:
 			return Failure;
 		}
 		if (!Revision()) { return Failure; }
-		const auto& Index = State.Indices[static_cast<std::size_t>(Type)];
+		const auto& Index = State->Indices[static_cast<std::size_t>(Type)];
 		FSpatialPlan Plan;
 		if (!Backends.Resolve(KCpu, Index, Request.OperationType, ESpatialPrecisionType::Exact, 1, Plan))
 		{
@@ -219,18 +299,10 @@ public:
 	}
 
 private:
-	[[nodiscard]] std::size_t First(FEntityGuid Id) const noexcept
+	[[nodiscard]] std::span<FSlot> Lookup(FEntity E) const noexcept
 	{
-		const auto It = std::lower_bound(State.Rows.begin(), State.Rows.end(), Id,
-			[](const FSceneProxy& P, FEntityGuid Key) { return P.Id < Key; });
-		return static_cast<std::size_t>(It - State.Rows.begin());
-	}
-
-	[[nodiscard]] const FRange* Lookup(FEntity Entity) const noexcept
-	{
-		const auto It = std::ranges::lower_bound(State.Ranges, EntityKey(Entity), {},
-			[](const FRange& R) { return EntityKey(R.Entity); });
-		return It != State.Ranges.end() && It->Entity == Entity ? &*It : nullptr;
+		const auto It = State->Live.Entities.find(EntityKey(E));
+		return It == State->Live.Entities.end() ? std::span<FSlot>{} : It->second;
 	}
 
 	void Collect(std::span<const FEntityChange> Records, FChangeCursor Upper)
@@ -330,65 +402,126 @@ private:
 			&& Append(Read<FRenderProxy>(E)) && Append(Read<FNavigationProxy>(E)) && Append(Read<FAudioProxy>(E));
 	}
 
-	bool Stage(FSceneProxy& P, const FSceneProxy* Old)
+	static auto Key(const FSceneProxy& P) noexcept
 	{
-		const auto& Shape = *Library.Find(P.Shape);
+		return std::tuple{ P.Part, P.Type, P.Slot };
+	}
+
+	static bool Same(const FSceneProxy& A, const FSceneProxy& B) noexcept
+	{
+		return A.Entity == B.Entity && A.Shape == B.Shape && A.bEnabled == B.bEnabled
+			&& A.Channels == B.Channels && std::ranges::equal(A.Transform.M, B.Transform.M);
+	}
+
+	static FBox3d Box(const FSlot& S) noexcept
+	{
+		return S.Row.bEnabled ? S.Row.Bounds : FBox3d{ { 1, 0, 0 }, {} };
+	}
+
+	// A library gives each immutable mesh version a distinct resource id.
+	// Cook once across both exact lanes, never for a disabled or broad-only row.
+	bool ProjectSlot(FSlot& S, FMeshes& Live, FMeshes& Added)
+	{
+		auto& P = S.Row;
+		const auto* Shape = Library.Find(P.Shape);
 		FSpatialShape Direct;
-		if (!Project(P, Shape, Direct)) { return false; }
-		if (!Exact(P.Type)) { return true; }
-		auto& Batch = Batches[static_cast<std::size_t>(P.Type)];
-		if (!P.bEnabled)
+		if (!Shape || !Project(P, *Shape, Direct)) { return false; }
+		if (!Exact(P.Type) || !P.bEnabled) { return true; }
+		S.Type = Direct.Type;
+		S.A = Direct.A;
+		S.B = Direct.B;
+		S.C = Direct.C;
+		if (Shape->Type == ESpatialGeometryType::Mesh)
 		{
-			if (!Old || Old->bEnabled) { Batch.Unload.push_back({ P.Id, P.QueryPart }); }
-			if (Old) { return true; }
-			// Cold construction allocates all keys, then hides inactive slots.
-		}
-		if (Shape.Type == ESpatialGeometryType::Mesh)
-		{
-			Batch.Instances.push_back({ P.Id, P.QueryPart, Shape.Mesh, P.Transform, P.Channels,
-				P.Type == EProxyType::Trigger });
-		}
-		else
-		{
-			Direct.Part = P.QueryPart;
-			Direct.Channels = P.Channels;
-			Direct.bTrigger = P.Type == EProxyType::Trigger;
-			Batch.Shapes.push_back(Direct);
+			const auto Id = Shape->Mesh.Id;
+			const auto I = Live.find(Id);
+			if (I != Live.end()) { S.Mesh = &I->second; }
+			else
+			{
+				auto [J, New] = Added.try_emplace(Id);
+				if (New && !J->second.Cook({ Shape->Mesh, Shape->Faces })) { return false; }
+				S.Mesh = &J->second;
+			}
+			if (S.Mesh->Key != Shape->Mesh) { return false; }
 		}
 		return true;
 	}
 
-	bool BuildIndex(FState& Output, std::size_t Lane, std::uint64_t Next)
+	static void Acquire(FState& Output, FSlot& S) noexcept
 	{
-		auto& Index = Output.Indices[Lane];
-		auto& Batch = Batches[Lane];
-		std::vector<FSpatialMesh> Meshes;
-		if (!Batch.Instances.empty())
+		if (!S.Row.bEnabled || !Exact(S.Row.Type)) { return; }
+		if (S.Mesh) { ++S.Mesh->Users; }
+		++Output.Indices[S.Lane()].CountOf(S.Type, S.Mesh);
+	}
+
+	void Release(const FSlot& S) noexcept
+	{
+		if (!S.Row.bEnabled || !Exact(S.Row.Type)) { return; }
+		--State->Indices[S.Lane()].CountOf(S.Type, S.Mesh);
+		if (S.Mesh && --S.Mesh->Users == 0)
 		{
-			std::map<FEntityGuid, FSpatialMesh> Unique;
-			for (const auto& Row : Output.Rows)
+			const auto Id = S.Mesh->Key.Id;
+			State->Live.Meshes.erase(Id);
+		}
+	}
+
+	// Merge previous and next sorted rows. An unchanged binding can keep
+	// its leaf even if another part shifted the dense query ordinal.
+	bool PrepareGroup(FDirectory& Dest, FMeshes& Live, std::span<FSlot> Rows, std::span<FSlot> Old)
+	{
+		if (!Rows.empty() && Rows.size() - 1 > (std::numeric_limits<std::uint32_t>::max)()) { return false; }
+		std::ranges::sort(Rows, {}, [](const FSlot& S) { return Key(S.Row); });
+		for (std::size_t I = 0; I < Rows.size();)
+		{
+			const auto Begin = I;
+			const auto& First = Rows[I].Row;
+			do
 			{
-				if (static_cast<std::size_t>(Row.Type) != Lane) { continue; }
-				const auto& S = *Library.Find(Row.Shape);
-				if (S.Type == ESpatialGeometryType::Mesh)
+				auto& S = Rows[I];
+				auto& P = S.Row;
+				if (P.Entity != First.Entity) { return false; }
+				const auto Ordinal = static_cast<std::uint32_t>(I);
+				while (!Old.empty() && Key(Old.front().Row) < Key(P))
 				{
-					Unique.try_emplace(S.Mesh.Id, FSpatialMesh{ S.Mesh, S.Faces });
+					Drops.push_back(&Old.front());
+					Old = Old.subspan(1);
 				}
+				if (!Old.empty() && Key(Old.front().Row) == Key(P) && Same(Old.front().Row, P))
+				{
+					S = Old.front();
+					Old = Old.subspan(1);
+				}
+				else if (!ProjectSlot(S, Live, Dest.Meshes)) { return false; }
+				P.QueryPart = Ordinal;
+				++I;
 			}
-			for (const auto& Pair : Unique) { Meshes.push_back(Pair.second); }
+			while (I < Rows.size() && Rows[I].Row.Part == First.Part);
+			if (!Dest.Entities.try_emplace(EntityKey(First.Entity), Rows.subspan(Begin, I - Begin)).second)
+			{
+				return false;
+			}
 		}
-		const bool HasInactive = !Batch.Unload.empty();
-		if (!Index.BuildScene(World(), Batch.Shapes, Meshes, Batch.Instances, Next - HasInactive))
+		for (auto& S : Old) { Drops.push_back(&S); }
+		return true;
+	}
+
+	void Stamp(FState& Output, std::uint64_t Next) const noexcept
+	{
+		for (std::size_t I = 0; I < Output.Indices.size(); ++I)
 		{
-			return false;
+			auto& Index = Output.Indices[I];
+			Index.Dynamic = &Output.Regions[I];
+			Index.ReadLeaf = FSlot::ReadLeaf;
+			Index.WorldId = World();
+			Index.Version = Next;
 		}
-		return !HasInactive || Index.Publish(World(), Next - 1, Next, {}, {}, Batch.Unload);
 	}
 
 	bool Rebuild(std::uint64_t Next)
 	{
 		Last.bRebuilt = true;
-		FState Output;
+		auto Output = std::make_unique<FState>();
+		auto& Dest = Output->Live;
 		std::vector<FEntityChunkView> Chunks;
 		Registry.Query().WithAny<FCollisionProxy, FTriggerProxy, FRenderProxy, FNavigationProxy, FAudioProxy>()
 			.CollectChunks(Chunks);
@@ -398,117 +531,172 @@ private:
 			if (Owners.empty()) { return false; }
 			for (std::size_t I = 0; I < Chunk.Count(); ++I)
 			{
-				const auto& O = Owners[I];
-				Output.Ranges.push_back({ Chunk.Entities[I], { O.Id, O.Part } });
+				++Last.Entities;
+				Scratch.clear();
+				if (!Expand(Chunk.Entities[I], &Owners[I], Scratch)) { return false; }
+				auto& Rows = Dest.Owners[Owners[I].Id];
+				for (const auto& P : Scratch) { Rows.emplace_back(P); }
 			}
 		}
-		std::sort(Output.Ranges.begin(), Output.Ranges.end(),
-			[](const auto& A, const auto& B) { return A.Owner < B.Owner; });
-		for (auto& Batch : Batches) { Batch.Clear(); }
-		FSpatialKey Previous{};
-		std::size_t FirstRow{};
-		for (auto& R : Output.Ranges)
+		std::array<std::vector<std::size_t>, KLanes> Refs;
+		for (auto& [Id, Rows] : Dest.Owners)
+		{
+			if (!PrepareGroup(Dest, Dest.Meshes, Rows, {})) { return false; }
+			for (auto& S : Rows)
+			{
+				Acquire(*Output, S);
+				Refs[S.Lane()].push_back(S.Ref());
+			}
+		}
+		for (std::size_t I = 0; I < KLanes; ++I)
+		{
+			if (!Output->Regions[I].Build(Refs[I], [](std::size_t Ref) { return Box(FSlot::From(Ref)); },
+				[](std::size_t Ref, std::size_t Leaf) { FSlot::From(Ref).Leaf = Leaf; })) { return false; }
+		}
+		Stamp(*Output, Next);
+		State.swap(Output);
+		return true;
+	}
+
+	// Classify the entire window before merging. Both sides of a move, a
+	// same-slot generation change and a swap of owners must be visible here.
+	bool Gather(FOwners& Affected)
+	{
+		Scratch.clear();
+		Patches.clear();
+		for (const auto E : Dirty)
 		{
 			++Last.Entities;
-			R.Begin = Output.Rows.size();
-			if (Previous == R.Owner || !Expand(R.Entity, Read<FProxyOwner>(R.Entity), Output.Rows)) { return false; }
-			if (Previous.Id != R.Owner.Id) { FirstRow = R.Begin; }
-			Previous = R.Owner;
-			R.End = Output.Rows.size();
-			for (auto I = R.Begin; I < R.End; ++I)
+			const auto Old = Lookup(E);
+			const auto Begin = Scratch.size();
+			if (Registry.IsAlive(E) && !Expand(E, Read<FProxyOwner>(E), Scratch)) { return false; }
+			const auto Rows = std::span(Scratch).subspan(Begin);
+			if (Old.empty() && Rows.empty()) { continue; }
+			Patches.push_back({ Old, Begin, Scratch.size() });
+			if (Old.size() != Rows.size() || Old.front().Row.Id != Rows.front().Id
+				|| !std::ranges::equal(Old, Rows, {}, [](const FSlot& S) { return Key(S.Row); }, Key))
 			{
-				if (I - FirstRow > (std::numeric_limits<std::uint32_t>::max)()) { return false; }
-				auto& Row = Output.Rows[I];
-				Row.QueryPart = static_cast<std::uint32_t>(I - FirstRow);
-				if (!Stage(Row, nullptr)) { return false; }
+				if (!Old.empty()) { Affected.try_emplace(Old.front().Row.Id); }
+				if (!Rows.empty()) { Affected.try_emplace(Rows.front().Id); }
 			}
 		}
-		std::ranges::sort(Output.Ranges, {}, [](const FRange& R) { return EntityKey(R.Entity); });
-		Output.RegionSlots.resize(Output.Rows.size());
-		for (std::size_t I = 0; I < Output.Rows.size(); ++I)
-		{
-			auto& Lane = Output.Regions[static_cast<std::size_t>(Output.Rows[I].Type)];
-			Output.RegionSlots[I] = Lane.Rows.size();
-			Lane.Rows.push_back(I);
-		}
-		for (auto& Lane : Output.Regions)
-		{
-			Lane.Tree.Build(Lane.Rows.size(), [&](std::size_t I) { return Output.Box(Lane.Rows[I]); }, true);
-		}
-		// Reserve one private intermediate revision for initial inactive slots.
-		Next = (std::max)(Next, std::uint64_t{ 2 });
-		for (std::size_t I = 0; I < Batches.size(); ++I)
-		{
-			if (!BuildIndex(Output, I, Next)) { return false; }
-			Batches[I] = {}; // cold allocations are not the sparse working set
-		}
-		State = std::move(Output);
 		return true;
+	}
+
+	bool Prepare(FDirectory& Pending)
+	{
+		Changes.clear();
+		Drops.clear();
+		if (!Gather(Pending.Owners)) { return false; }
+		auto& Live = State->Live;
+		for (const auto& Patch : Patches)
+		{
+			if (Patch.Begin == Patch.End) { continue; }
+			const auto It = Pending.Owners.find(Scratch[Patch.Begin].Id);
+			for (auto I = Patch.Begin; I < Patch.End; ++I)
+			{
+				auto& P = Scratch[I];
+				if (It != Pending.Owners.end())
+				{
+					It->second.emplace_back(P);
+					continue;
+				}
+				auto& Old = Patch.Old[I - Patch.Begin];
+				if (Same(Old.Row, P)) { continue; }
+				P.QueryPart = Old.Row.QueryPart;
+				auto& C = Changes.emplace_back(&Old, FSlot(P));
+				if (!ProjectSlot(C.Value, Live.Meshes, Pending.Meshes)) { return false; }
+			}
+		}
+		if (Pending.Owners.empty()) { return true; }
+		std::array<std::size_t, KLanes> Target{};
+		for (std::size_t I = 0; I < KLanes; ++I) { Target[I] = State->Regions[I].Size(); }
+		for (auto& [Id, Rows] : Pending.Owners)
+		{
+			std::span<FSlot> Old;
+			const auto It = Live.Owners.find(Id);
+			if (It != Live.Owners.end()) { Old = It->second; }
+			for (const auto& S : Old)
+			{
+				--Target[S.Lane()];
+				if (!std::ranges::binary_search(Dirty, EntityKey(S.Row.Entity), {}, EntityKey))
+				{
+					Rows.emplace_back(S.Row);
+				}
+			}
+			Reordered += Old.size() + Rows.size();
+			if (!PrepareGroup(Pending, Live.Meshes, Rows, Old)) { return false; }
+			for (const auto& S : Rows) { ++Target[S.Lane()]; }
+		}
+		for (std::size_t I = 0; I < KLanes; ++I)
+		{
+			if (!State->Regions[I].Reserve(Target[I])) { return false; }
+		}
+		return true;
+	}
+
+	// No allocations, validation or failure exits beyond this point. Keep all
+	// old groups alive until their last leaf reference has been redirected.
+	void Commit(FDirectory& Pending, std::uint64_t Next) noexcept
+	{
+		auto& Live = State->Live;
+		if (!Pending.Meshes.empty()) { Live.Meshes.merge(Pending.Meshes); }
+		for (auto& [Id, Rows] : Pending.Owners)
+		{
+			for (auto& S : Rows)
+			{
+				if (S.Leaf == KNone) { Acquire(*State, S); }
+				else
+				{
+					State->Regions[S.Lane()].SetRef(S.Leaf, S.Ref());
+				}
+			}
+		}
+		for (auto& C : Changes) { Acquire(*State, C.Value); }
+		for (const auto* S : Drops)
+		{
+			State->Regions[S->Lane()].Remove(S->Leaf);
+			Release(*S);
+		}
+		for (auto& [Target, S] : Changes)
+		{
+			const bool Refit = Target->Row.bEnabled || S.Row.bEnabled;
+			Release(*Target);
+			S.Leaf = Target->Leaf;
+			*Target = S;
+			if (Refit)
+			{
+				State->Regions[S.Lane()].Refit(S.Leaf, Box(S));
+				++Last.Refits;
+			}
+		}
+		for (auto& [Id, Rows] : Pending.Owners)
+		{
+			const auto It = Live.Owners.find(Id);
+			if (It != Live.Owners.end())
+			{
+				for (const auto& S : It->second) { Live.Entities.erase(EntityKey(S.Row.Entity)); }
+				Live.Owners.erase(It);
+			}
+			for (auto& S : Rows)
+			{
+				if (S.Leaf == KNone) { S.Leaf = State->Regions[S.Lane()].Insert(S.Ref(), Box(S)); }
+			}
+		}
+		if (!Pending.Owners.empty())
+		{
+			std::erase_if(Pending.Owners, [](const auto& Entry) { return Entry.second.empty(); });
+			Live.Owners.merge(Pending.Owners);
+			Live.Entities.merge(Pending.Entities);
+		}
+		Stamp(*State, Next);
 	}
 
 	bool Update(std::uint64_t Next)
 	{
-		for (auto& Batch : Batches) { Batch.Clear(); }
-		Changes.clear();
-		for (const auto E : Dirty)
-		{
-			++Last.Entities;
-			const auto* R = Lookup(E);
-			Scratch.clear();
-			if (Registry.IsAlive(E) && !Expand(E, Read<FProxyOwner>(E), Scratch)) { return false; }
-			if (Scratch.size() != (R ? R->End - R->Begin : 0)) { return Rebuild(Next); }
-			for (std::size_t J = 0; J < Scratch.size(); ++J)
-			{
-				const auto I = R->Begin + J;
-				const auto& Old = State.Rows[I];
-				auto& P = Scratch[J];
-				if (Old.Id != P.Id || Old.Part != P.Part || Old.Type != P.Type || Old.Slot != P.Slot)
-				{
-					return Rebuild(Next);
-				}
-				if (Old.Shape == P.Shape && Old.bEnabled == P.bEnabled && Old.Channels == P.Channels
-					&& std::ranges::equal(Old.Transform.M, P.Transform.M))
-				{
-					continue;
-				}
-				if (Exact(P.Type) && Old.Shape != P.Shape
-					&& (Library.Find(P.Shape)->Type == ESpatialGeometryType::Mesh
-						|| Library.Find(Old.Shape)->Type == ESpatialGeometryType::Mesh))
-				{
-					return Rebuild(Next);
-				}
-				P.QueryPart = Old.QueryPart;
-				if (!Stage(P, &Old)) { return false; }
-				Changes.emplace_back(I, P);
-			}
-		}
-		if (Changes.empty()) { return true; }
-		for (std::size_t I = 0; I < Batches.size(); ++I)
-		{
-			const auto& B = Batches[I];
-			if (!State.Indices[I].ValidateBatch(World(), Revision(), Next, B.Shapes, B.Instances, B.Unload))
-			{
-				return false;
-			}
-		}
-		// All allocations, shape tests and key checks completed. Commit under
-		// the same exclusive barrier as the journal read, with no failure exits.
-		for (std::size_t I = 0; I < Batches.size(); ++I)
-		{
-			const auto& B = Batches[I];
-			State.Indices[I].ApplyBatch(Next, B.Shapes, B.Instances, B.Unload);
-		}
-		for (const auto& [I, P] : Changes)
-		{
-			const bool Refit = State.Rows[I].bEnabled || P.bEnabled;
-			State.Rows[I] = P;
-			if (Refit)
-			{
-				auto& Lane = State.Regions[static_cast<std::size_t>(P.Type)];
-				Lane.Tree.Refit(State.RegionSlots[I], [&](std::size_t Ref) { return State.Box(Lane.Rows[Ref]); });
-				++Last.Refits;
-			}
-		}
+		FDirectory Pending(&State->Pool);
+		if (!Prepare(Pending)) { return false; }
+		if (!Changes.empty() || !Pending.Owners.empty()) { Commit(Pending, Next); }
 		return true;
 	}
 
@@ -519,13 +707,15 @@ private:
 	const FProxyLibrary& Library;
 	const FWorldObjects* Objects;
 	FSpatialBackends Backends;
-	FState State;
+	std::unique_ptr<FState> State = std::make_unique<FState>();
 	FChangeCursor After{};
 	FProxyStats Last{};
+	std::size_t Reordered{};
 	std::vector<FEntity> Dirty;
 	std::vector<FSceneProxy> Scratch;
-	std::vector<std::pair<std::size_t, FSceneProxy>> Changes;
-	std::array<FBatch, 2> Batches;
+	std::vector<FPatch> Patches;
+	std::vector<FChange> Changes;
+	std::vector<FSlot*> Drops;
 };
 
 } // namespace Maho::Simulation
