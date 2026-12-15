@@ -10,6 +10,8 @@ add_subdirectory(Foundation/StandardAssets)
 # 2. World bottom (pure containers & spatial partitioning)
 add_subdirectory(World/WorldPartition)
 add_subdirectory(World/ECS)
+add_subdirectory(Physics/Physics.Interfaces)
+add_subdirectory(Physics/PhysicsPhysX)
 
 # 3. Rendering mechanisms (zero runtime shader compiler)
 add_subdirectory(Rendering/RHI)
