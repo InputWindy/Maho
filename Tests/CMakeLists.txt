@@ -158,6 +158,7 @@ maho_add_contract_test("Math.GeometryBoundaries"            Private/MathGeometry
 maho_add_contract_test("Simulation.Character"               Private/SimulationGameplayTests.cpp)
 maho_add_contract_test("World.CharacterMotion"              Private/CharacterMotionTests.cpp)
 maho_add_contract_test("Simulation.RigidBackend"            Private/RigidBackendTests.cpp)
+maho_add_contract_test("Simulation.RigidMechanisms"         Private/RigidMechanismTests.cpp)
 maho_add_contract_test("World.CharacterPoseMotion"          Private/CharacterPoseMotionTests.cpp)
 maho_add_contract_test("World.MotionMix"                    Private/MotionMixTests.cpp)
 maho_add_contract_test("Simulation.Camera"                  Private/SimulationGameplayTests.cpp)
