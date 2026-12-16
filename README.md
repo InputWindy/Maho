@@ -38,4 +38,6 @@ python -B Tools/CompareRuntime.py --help
 
 ## Runtime 重设计
 
-[从计算行为推导调度模型](docs/MAHO_SCHEDULING_MODEL.md)说明四元组的适用范围。[目标设计](docs/RUNTIME_REDESIGN.md)确定统一驱动、分域执行、异步完成和交付的边界。[行为验收规约](docs/RUNTIME_REDESIGN_ACCEPTANCE.md)列出手工推演、兼容要求和后续逐轮压测方法。重设计尚未实现，既有报告对应先前代码。
+[从计算行为推导调度模型](docs/MAHO_SCHEDULING_MODEL.md)说明四元组的适用范围。[目标设计](docs/RUNTIME_REDESIGN.md)确定统一驱动、分域执行、异步完成和交付的边界。[行为验收规约](docs/RUNTIME_REDESIGN_ACCEPTANCE.md)列出手工推演、兼容要求和后续逐轮压测方法。已实施第 0、1 步，后续能力仍以设计标注为准。
+
+[行为基线](docs/RUNTIME_BEHAVIOR.md)对应 21 项契约测试。[第四轮对照](docs/RUNTIME_R4.md)核对物理动作归属与退休。[第五轮对照](docs/RUNTIME_R5.md)记录固定内存收回及从改造前到最终版的独立复测。两轮均未证明普遍提速。

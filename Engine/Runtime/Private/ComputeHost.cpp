@@ -47,10 +47,10 @@ struct FSlot
 	IComputeBackend* Backend = nullptr;
 	FComputeOperation Operation;
 	FSlotOwner Owner;
-	bool bCancelled = false;
 
 	FTaskCallable Execute;
 	std::atomic<EComputeStatus> CpuStatus{ EComputeStatus::Pending };
+	bool bCancelled = false;
 
 	void ExecuteCpu()
 	{

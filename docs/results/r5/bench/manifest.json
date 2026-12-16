@@ -1,0 +1,61 @@
+{
+  "status": "complete",
+  "sha256": {
+    "baseline": {
+      "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "89150a34b78013f1e3e64b2202443c22789d36d79b111aa64c0b6df24430a4aa"
+    },
+    "candidate": {
+      "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "8f682878d2e03e9de8872f307d877d55706c9112958f3d2416a0f9ef20b395c6"
+    }
+  },
+  "profiles": [
+    [
+      1,
+      64
+    ],
+    [
+      4,
+      64
+    ],
+    [
+      12,
+      64
+    ],
+    [
+      24,
+      64
+    ],
+    [
+      4,
+      4
+    ]
+  ],
+  "pairs": 8,
+  "samples": 200,
+  "warmup": 20,
+  "timeout_seconds": 300,
+  "shapes": [
+    "single",
+    "wide",
+    "chain",
+    "fork",
+    "coarse",
+    "medium",
+    "fine",
+    "ranges"
+  ],
+  "modes": [
+    "Direct",
+    "Core",
+    "SubmitCpu",
+    "Plan",
+    "Graph"
+  ],
+  "order": "A=baseline B=candidate",
+  "processes": 80,
+  "verified_rows": 640000
+}
