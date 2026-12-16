@@ -181,6 +181,8 @@ maho_add_contract_test("World.SkillGroup"                   Private/SkillGroupTe
 maho_add_contract_test("World.ControlStep"                  Private/ControlStepTests.cpp)
 maho_add_contract_test("World.FeedbackStep"                 Private/WorldFeedbackTests.cpp)
 maho_add_contract_test("World.RootMotionWorld"              Private/RootMotionWorldTests.cpp)
+maho_add_contract_test("World.Locomotion"                   Private/LocomotionTests.cpp)
+maho_add_contract_test("World.PoseReplication"              Private/PoseReplicationTests.cpp)
 maho_add_contract_test("World.RigidBodyWorld"               Private/RigidBodyWorldTests.cpp)
 maho_add_contract_test("World.AutomationLine"               Private/AutomationLineTests.cpp)
 maho_add_contract_test("World.RenderProxy"                  Private/RenderProxyTests.cpp)
