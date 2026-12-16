@@ -1,5 +1,7 @@
 # Maho Engine
 
+> **Gameplay research is paused.** The [archive guide](docs/GAMEPLAY_ARCHIVE.md) lists what reached the main branch, what remains in this branch and which results come from standalone experiments.
+
 Maho is a modular C++20 Vulkan runtime engine built on a strict five-layer unidirectional architecture:
 
 1. `Engine/Core` (`MahoCore.dll`) — type-agnostic memory, task graph, module loader, and anonymous service registry.
