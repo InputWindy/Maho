@@ -60,10 +60,14 @@ struct FArguments
 	};
 };
 
-class FRun
+} // namespace
+
+class FComputeRun
 {
+	friend struct FGraphActionOwner;
+
 public:
-	FRun(FComputeDriver& InHost, FUses& InUses, FGraphRequest Request, FGraphPlan Plan,
+	FComputeRun(FComputeDriver& InHost, FUses& InUses, FGraphRequest Request, FGraphPlan Plan,
 		FGraphCompletion Completion)
 		: Host(InHost), Uses(InUses), Description(std::move(Request)), Deliver(std::move(Completion)),
 		  Slots(Plan.Slots.size()), Access(Plan.Slots.size()), Nodes(Plan.Actions.size())
@@ -94,7 +98,7 @@ public:
 		Result.Plan = std::move(Plan);
 	}
 
-	~FRun()
+	~FComputeRun()
 	{
 		MAHO_VERIFY(Running == 0);
 		for (std::size_t I = 0; I < Access.size(); ++I)
@@ -106,8 +110,8 @@ public:
 		}
 	}
 
-	FRun(const FRun&) = delete;
-	FRun& operator=(const FRun&) = delete;
+	FComputeRun(const FComputeRun&) = delete;
+	FComputeRun& operator=(const FComputeRun&) = delete;
 
 	bool AttachSources()
 	{
@@ -431,10 +435,7 @@ private:
 			Complete(Index, EComputeStatus::Succeeded);
 			return EComputeAdmission::Accepted;
 		}
-		const auto Submission = Host.Launch(Impl.Generation, Node.Work, [this, Index](FComputeResult Done)
-		{
-			Complete(Index, Done.Status);
-		});
+		const auto Submission = Host.Launch(Impl.Generation, Node.Work, { *this, Index });
 		if (Submission.Admission == EComputeAdmission::Accepted)
 		{
 			Node.Ticket = Submission.Ticket;
@@ -469,6 +470,18 @@ private:
 	std::vector<std::size_t> Waiting;
 	std::size_t Running = 0;
 };
+
+void FGraphActionOwner::Retire(FComputeResult Done) const noexcept
+{
+	// Launch and ticket registration finish under the same driver guard before PollAll.
+	auto& Instance = Run.get();
+	MAHO_VERIFY(Instance.Running && Index < Instance.Nodes.size());
+	MAHO_VERIFY(Done.Ticket.IsValid() && Instance.Nodes[Index].Ticket == Done.Ticket);
+	Instance.Complete(Index, Done.Status);
+}
+
+namespace
+{
 
 class FComputeExecution final : public IComputeExecution
 {
@@ -537,7 +550,7 @@ public:
 				}
 				return { Admission, {}, Selected.Error };
 			}
-			auto Run = std::make_unique<FRun>(Host, Uses, std::move(Request), std::move(Selected), std::move(Completion));
+			auto Run = std::make_unique<FComputeRun>(Host, Uses, std::move(Request), std::move(Selected), std::move(Completion));
 			if (!Run->AttachSources())
 			{
 				return { EComputeAdmission::Invalid, {}, EGraphError::Invalid };
@@ -613,7 +626,7 @@ private:
 	std::uint64_t NextSequence = 1;
 	std::size_t Retired = 0;
 	FUses Uses;
-	std::vector<std::unique_ptr<FRun>> Runs, Serviced;
+	std::vector<std::unique_ptr<FComputeRun>> Runs, Serviced;
 };
 
 } // namespace

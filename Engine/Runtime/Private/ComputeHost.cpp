@@ -7,6 +7,7 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace Maho
@@ -32,12 +33,20 @@ struct FBackend
 	bool bLost = false;
 };
 
+using FSlotOwner = std::variant<std::monostate, FComputeCompletion, FGraphActionOwner>;
+
+bool IsBound(const FSlotOwner& Owner)
+{
+	if (const auto* Direct = std::get_if<FComputeCompletion>(&Owner)) { return static_cast<bool>(*Direct); }
+	return std::holds_alternative<FGraphActionOwner>(Owner);
+}
+
 struct FSlot
 {
 	FComputeTicket Ticket;
 	IComputeBackend* Backend = nullptr;
 	FComputeOperation Operation;
-	FComputeCompletion Completion;
+	FSlotOwner Owner;
 	bool bCancelled = false;
 
 	FTaskCallable Execute;
@@ -109,9 +118,9 @@ public:
 		return StartDevice(Generation, std::move(Operation), std::move(Completion));
 	}
 
-	FComputeSubmission StartDevice(std::uint64_t Generation, FComputeOperation Operation, FComputeCompletion Completion)
+	FComputeSubmission StartDevice(std::uint64_t Generation, FComputeOperation Operation, FSlotOwner Owner)
 	{
-		if (!Operation || !Completion)
+		if (!Operation || !IsBound(Owner))
 		{
 			return {};
 		}
@@ -119,7 +128,7 @@ public:
 		{
 			if (Generation == Backend.Generation && !Backend.bLost)
 			{
-				FSlot& Slot = Reserve(Generation, std::move(Completion));
+				FSlot& Slot = Reserve(Generation, std::move(Owner));
 				Slot.Backend = Backend.Instance;
 				Slot.Operation = std::move(Operation);
 				const auto Admission = Backend.Instance->TrySubmit(Slot.Ticket, Slot.Operation);
@@ -145,9 +154,9 @@ public:
 		return StartCpu(std::move(Setup), std::move(Completion));
 	}
 
-	FComputeSubmission StartCpu(FComputeCpuSetup Setup, FComputeCompletion Completion)
+	FComputeSubmission StartCpu(FComputeCpuSetup Setup, FSlotOwner Owner)
 	{
-		if (!Setup || !Completion)
+		if (!Setup || !IsBound(Owner))
 		{
 			return {};
 		}
@@ -157,7 +166,7 @@ public:
 			return { EComputeAdmission::Unavailable };
 		}
 
-		FSlot& Slot = Reserve(CpuGeneration, std::move(Completion));
+		FSlot& Slot = Reserve(CpuGeneration, std::move(Owner));
 		Slot.CpuStatus.store(EComputeStatus::Pending, std::memory_order_relaxed);
 		bool bSetupComplete = false;
 		FTaskHandle Handle;
@@ -188,7 +197,7 @@ public:
 		return { EComputeAdmission::Accepted, Slot.Ticket, Handle };
 	}
 
-	FComputeSubmission Launch(std::uint64_t Generation, FGraphWork& Work, FComputeCompletion Completion) override
+	FComputeSubmission Launch(std::uint64_t Generation, FGraphWork& Work, FGraphActionOwner Owner) override
 	{
 		// A graph accepted before CloseAndDrain may still have successors to issue.
 		// Leave an unaccepted setup intact for the next progress sweep.
@@ -197,8 +206,8 @@ public:
 			return { EComputeAdmission::Busy };
 		}
 		return Work.Cpu
-			? StartCpu(std::move(Work.Cpu), std::move(Completion))
-			: StartDevice(Generation, Work.Device, std::move(Completion));
+			? StartCpu(std::move(Work.Cpu), Owner)
+			: StartDevice(Generation, Work.Device, Owner);
 	}
 
 	bool Cancel(FComputeTicket Ticket) noexcept override
@@ -334,19 +343,19 @@ private:
 		return State == EComputeAdmission::Accepted && Count == Slots.size() ? EComputeAdmission::Busy : State;
 	}
 
-	FSlot& Reserve(std::uint64_t Generation, FComputeCompletion Completion)
+	FSlot& Reserve(std::uint64_t Generation, FSlotOwner&& Owner)
 	{
 		FSlot& Slot = *Order[Count++];
 		MAHO_VERIFY(NextSequence != 0);
 		Slot.Ticket = { Generation, NextSequence++ };
-		Slot.Completion = std::move(Completion);
+		Slot.Owner = std::move(Owner);
 		return Slot;
 	}
 
 	void Release(std::size_t Index)
 	{
 		FSlot& Slot = *Order[Index];
-		Slot.Completion.Reset();
+		Slot.Owner.emplace<std::monostate>();
 		Slot.Operation = {};
 		Slot.Backend = nullptr;
 		Slot.bCancelled = false;
@@ -381,13 +390,22 @@ private:
 			{
 				Result.Status = EComputeStatus::Cancelled;
 			}
-			try
+			if (const auto* Action = std::get_if<FGraphActionOwner>(&Slot.Owner))
 			{
-				Slot.Completion(Result);
+				Action->Retire(Result);
 			}
-			catch (...)
+			else
 			{
-				ReportError("Compute: result handler threw");
+				auto* Direct = std::get_if<FComputeCompletion>(&Slot.Owner);
+				MAHO_VERIFY(Direct && *Direct);
+				try
+				{
+					(*Direct)(Result);
+				}
+				catch (...)
+				{
+					ReportError("Compute: result handler threw");
+				}
 			}
 			Release(I); // process the swapped-in slot on this same pass
 		}

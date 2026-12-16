@@ -2,8 +2,22 @@
 
 #include <Runtime/ComputeGraph.h>
 
+#include <functional>
+
 namespace Maho
 {
+
+class FComputeRun;
+
+// The driver owns the run at a stable address. Only the driver can retire
+// a ticket, and a run cannot finish while any accepted action is outstanding.
+struct FGraphActionOwner
+{
+	std::reference_wrapper<FComputeRun> Run;
+	std::size_t Index;
+
+	void Retire(FComputeResult Done) const noexcept;
+};
 
 // Only graph continuations use this lane. The enclosing host holds the same guard while
 // invoking predicates, factories, backend methods and callbacks. Public re-entry stays closed.
@@ -23,7 +37,7 @@ public:
 	virtual bool HasFrame() const noexcept = 0;
 	virtual EComputeAdmission Gate() const noexcept = 0;
 	virtual bool Alive(std::uint64_t Generation) const noexcept = 0;
-	virtual FComputeSubmission Launch(std::uint64_t Generation, FGraphWork& Work, FComputeCompletion Completion) = 0;
+	virtual FComputeSubmission Launch(std::uint64_t Generation, FGraphWork& Work, FGraphActionOwner Owner) = 0;
 	virtual bool Revoke(FComputeTicket Ticket) noexcept = 0;
 };
 
