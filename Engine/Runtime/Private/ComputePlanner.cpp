@@ -229,8 +229,9 @@ struct FChoice
 class FPlanner
 {
 public:
-	FPlanner(const ICompute& InHost, const FGraphRequest& Request, bool bReady)
-		: Host(InHost), R(Request), bCpuReady(bReady) {}
+	FPlanner(const ICompute& InHost, const FGraphRequest& Request, bool bReady,
+		std::span<FGraphTask> InOwnedTasks = {})
+		: Host(InHost), R(Request), bCpuReady(bReady), OwnedTasks(InOwnedTasks) {}
 
 	FGraphPlan Run()
 	{
@@ -255,6 +256,7 @@ public:
 			++Explored;
 			Restore(Frame);
 			const auto Index = Frame.Options[Frame.Next++];
+			if (Frame.Next == Frame.Options.size()) { --OpenChoices; }
 			if (Frame.PathStart == KGraphNone)
 			{
 				Cursor.Implementation = Index;
@@ -434,10 +436,10 @@ private:
 		return Best.Error != EError::None || Bound < Best.Cost || (Bound == Best.Cost && Plan.Bytes < Best.Bytes);
 	}
 
-	void Input(FGraphAction& A, const FGraphTarget& T) const
+	void MapInput(FGraphAction& A, std::size_t I, const FGraphFormat& Format) const
 	{
-		const auto Slot = SlotOf(T);
-		A.Inputs.push_back(Slot);
+		const auto Slot = SlotOf({ A.Inputs[I], Format });
+		A.Inputs[I] = Slot;
 		if (Producers.at(Slot) != KGraphNone) { A.Dependencies.push_back(Producers[Slot]); }
 	}
 
@@ -457,6 +459,7 @@ private:
 	{
 		Stack.push_back({ Cursor, Plan.Slots.size(), Plan.Actions.size(), Plan.Cost, Plan.Bytes,
 			Options, 0, std::move(Need), PathStart });
+		if (!Options.empty()) { ++OpenChoices; }
 	}
 
 	bool ExtendPath(const FChoice& Frame, std::size_t Index)
@@ -482,7 +485,8 @@ private:
 			const auto& Link = Stack[I - 1];
 			FGraphAction A;
 			A.Implementation = Link.Options[Link.Next - 1];
-			Input(A, { Link.Need.Value, R.Implementations[A.Implementation].Inputs[0].Format });
+			A.Inputs.push_back(Link.Need.Value);
+			MapInput(A, 0, R.Implementations[A.Implementation].Inputs[0].Format);
 			A.Outputs.push_back(Plan.Slots.size());
 			AppendSlot(Link.Need, Plan.Actions.size());
 			Commit(std::move(A));
@@ -519,13 +523,24 @@ private:
 			FGraphAction A;
 			A.Task = Task;
 			A.Implementation = Cursor.Implementation;
-			A.Inputs.reserve(T.Inputs.size());
-			A.Outputs.reserve(T.Outputs.size());
-			for (std::size_t I = 0; I < T.Inputs.size(); ++I) { Input(A, { T.Inputs[I], K.Inputs[I].Format }); }
-			for (std::size_t I = 0; I < T.Outputs.size(); ++I)
+			// All input paths are resolved. If neither an implementation nor a conversion
+			// can backtrack here, future choices can only restore a prefix containing A.
+			// Execution still needs the original task parameters, but maps ports via A.
+			if (!OwnedTasks.empty() && OpenChoices == 0)
 			{
-				A.Outputs.push_back(Plan.Slots.size());
-				AppendSlot({ T.Outputs[I], K.Outputs[I].Format }, Plan.Actions.size());
+				A.Inputs = std::move(OwnedTasks[Task].Inputs);
+				A.Outputs = std::move(OwnedTasks[Task].Outputs);
+			}
+			else
+			{
+				A.Inputs = T.Inputs;
+				A.Outputs = T.Outputs;
+			}
+			for (std::size_t I = 0; I < A.Inputs.size(); ++I) { MapInput(A, I, K.Inputs[I].Format); }
+			for (std::size_t I = 0; I < A.Outputs.size(); ++I)
+			{
+				const auto Value = std::exchange(A.Outputs[I], Plan.Slots.size());
+				AppendSlot({ Value, K.Outputs[I].Format }, Plan.Actions.size());
 			}
 			Commit(std::move(A));
 			Cursor = { Cursor.Position + 1 };
@@ -546,8 +561,7 @@ private:
 		// The incumbent needs a deep copy only if an alternative can still be explored.
 		// Taking the last candidate consumes exactly the same search step as backtracking
 		// through its exhausted frames, even at the precise budget limit.
-		if ((Plan.Cost == Lower.front() && Plan.Bytes == InitialBytes)
-			|| std::all_of(Stack.begin(), Stack.end(), [](const auto& F) { return F.Next == F.Options.size(); }))
+		if ((Plan.Cost == Lower.front() && Plan.Bytes == InitialBytes) || OpenChoices == 0)
 		{
 			Best = std::move(Plan);
 			return false;
@@ -559,6 +573,7 @@ private:
 	const ICompute& Host;
 	const FGraphRequest& R;
 	bool bCpuReady;
+	std::span<FGraphTask> OwnedTasks;
 	FIndices Order, Producers;
 	std::map<FGraphPort, FIndices, FPortLess> Conversions;
 	FIndices Candidates, Starts;
@@ -566,6 +581,7 @@ private:
 	FIndices Primary;
 	std::map<FGraphTarget, std::size_t, FTargetLess> Additional;
 	std::vector<FChoice> Stack;
+	std::size_t OpenChoices = 0; // frames with untried options, including conversions
 	FCursor Cursor;
 	FGraphPlan Plan, Best;
 	EError Failure = EError::Unsupported;
@@ -586,6 +602,12 @@ FGraphPlan PlanComputeGraph(const ICompute& Host, const FGraphRequest& Request, 
 		// Exceptions from domain eligibility checks or allocation leave no executable plan.
 		return {};
 	}
+}
+
+FGraphPlan PlanSubmission(const ICompute& Host, FGraphRequest& Request, bool bCpuReady)
+{
+	// Submit owns the exception boundary for planning and construction of the run.
+	return FPlanner(Host, Request, bCpuReady, Request.Tasks).Run();
 }
 
 } // namespace Maho

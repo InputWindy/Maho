@@ -523,7 +523,7 @@ public:
 		try
 		{
 			const bool bCpuReady = Host.HasFrame();
-			auto Selected = PlanComputeGraph(Host, Request, bCpuReady);
+			auto Selected = PlanSubmission(Host, Request, bCpuReady);
 			if (Selected.Error != EGraphError::None)
 			{
 				auto Admission = EComputeAdmission::Invalid;

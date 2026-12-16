@@ -1,0 +1,32 @@
+{
+  "Base": {
+    "MahoCore.dll": "a5a9e9a3eb81597482dd636571a69a6801a68e89a54fe21a6b686641a8a08f78",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  },
+  "Count": {
+    "MahoCore.dll": "c7199a74d901dea337efa91fffaab2a70e85a802226e0fe5385b73e410f09b89",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  },
+  "Timed": {
+    "MahoCore.dll": "e708cd74d6567d34fe59f41a5acfe6bd5a882566153419ff691d99aaf3db09b9",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  },
+  "Park": {
+    "MahoCore.dll": "e7cd7d023acc00c36051eb7ea615e6a4e80f5ef3f4afd02624016b8bfd167438",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  },
+  "EmptyProbe": {
+    "MahoCore.dll": "2eb1ad9ff3b972674030e3305ac71de40c264e66feb003f7cdb334a336a3db01",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  },
+  "EmptySteal": {
+    "MahoCore.dll": "78ad1e0ebbf9dee3c5bffa4b1536e34028646bae7b2ff02860d24d94c17a51ca",
+    "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab",
+    "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e"
+  }
+}

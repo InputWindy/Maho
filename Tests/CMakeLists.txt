@@ -41,6 +41,7 @@ maho_add_contract_test("Runtime.ComputePlannerOracle"       Private/ComputePlann
 maho_add_contract_test("Runtime.ComputeHistory"             Private/ComputeHistoryTests.cpp)
 maho_add_contract_test("Runtime.ComputeIncremental"         Private/ComputeHistoryTests.cpp)
 maho_add_contract_test("Runtime.ComputeExecution"           Private/ComputeExecutionTests.cpp)
+maho_add_contract_test("Runtime.ComputePortMapping"         Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeGraphRetirement"     Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeGraphFailure"        Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeProfile"             Private/ComputeExecutionTests.cpp)

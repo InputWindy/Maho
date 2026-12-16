@@ -205,6 +205,112 @@ void Execution(FCaseContext& Context)
 	MAHO_TEST_CHECK(Context, Prepared == 66 && Delivered == 2 && Graphs.InFlight() == 0);
 }
 
+void PortMapping(FCaseContext& Context)
+{
+	FEngineConfig Config;
+	Config.NumWorkers = 2;
+	FEngineRuntime Runtime;
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	auto* Host = GetService<ICompute>();
+	MAHO_TEST_REQUIRE(Context, Host);
+	Runtime.GetTaskSystem()->Advance(1);
+	auto& Graphs = Host->Graphs();
+
+	// The first producer has no path to the consumer's input format. The second
+	// can be reached via two copies or one, in that order. Both decisions require
+	// restoring the same logical ports after physical actions have been appended.
+	const FGraphFormat Via{ 2, sizeof(int), {}, 0 }, Packed{ 3, sizeof(int), {}, 0 }, Dead{ 4, sizeof(int), {}, 0 };
+	FGraphRequest R;
+	R.Values = { Key(1), Key(2), Key(3), Key(4) };
+	R.Sources = { Word({ 3, KHost }, 3) };
+	R.Tasks = { { 2, 1, { 1, 2, 1 }, { 0 }, { std::byte{ 10 } } }, { 1, 1, { 3 }, { 2, 1 }, { std::byte{ 1 } } } };
+	R.Targets = { { 0, KHost } };
+	const auto Original = R.Tasks;
+	FGraphImplementation Split;
+	Split.Operation = Split.Contract = Split.Revision = 1;
+	Split.Inputs = { { 1, Packed } };
+	Split.Outputs = { { 1, KHost }, { 1, KHost } };
+	Split.Prepare = [](const FGraphInvocation& Call, std::span<const FGraphReplica> Inputs,
+		std::span<const FGraphTarget> Outputs)
+	{
+		FGraphWork Work;
+		if (Call.Parameters.size() != 1 || Inputs.size() != 1 || Outputs.size() != 2) { return Work; }
+		Work.Outputs = { Word(Outputs[0], 0), Word(Outputs[1], 0) };
+		Work.Cpu = [In = *Inputs[0].Storage.Get<FWord>(), A = *Work.Outputs[0].Storage.Get<FWord>(),
+			B = *Work.Outputs[1].Storage.Get<FWord>(), Step = std::to_integer<int>(Call.Parameters[0])](FTaskBuilder& T)
+		{
+			return [X = T.Read(*In), Y = T.Write(*A), Z = T.Write(*B), Step]
+			{
+				*Y = *X + Step;
+				*Z = *X + 2 * Step;
+			};
+		};
+		return Work;
+	};
+	auto Unusable = Split;
+	Unusable.Outputs[0].Format = Dead;
+	FGraphImplementation Join;
+	Join.Operation = 2;
+	Join.Contract = Join.Revision = 1;
+	Join.Inputs.assign(3, { 1, KHost });
+	Join.Outputs = { { 1, KHost } };
+	Join.Prepare = [](const FGraphInvocation& Call, std::span<const FGraphReplica> Inputs,
+		std::span<const FGraphTarget> Outputs)
+	{
+		FGraphWork Work;
+		if (Call.Parameters.size() != 1 || Inputs.size() != 3 || Outputs.size() != 1) { return Work; }
+		Work.Outputs = { Word(Outputs[0], 0) };
+		Work.Cpu = [A = *Inputs[0].Storage.Get<FWord>(), B = *Inputs[1].Storage.Get<FWord>(),
+			C = *Inputs[2].Storage.Get<FWord>(), Out = *Work.Outputs[0].Storage.Get<FWord>(),
+			Base = std::to_integer<int>(Call.Parameters[0])](FTaskBuilder& T)
+		{
+			return [X = T.Read(*A), Y = T.Read(*B), Z = T.Read(*C), D = T.Write(*Out), Base]
+			{
+				*D = (*X * Base + *Y) * Base + *Z;
+			};
+		};
+		return Work;
+	};
+	R.Implementations = { Unusable, Split, Join, Transfer(KHost, Via), Transfer(Via, Packed), Transfer(KHost, Packed) };
+
+	// Stop at the first complete plan, then exhaust alternatives exactly on budget.
+	for (const std::size_t Copies : { 2u, 1u })
+	{
+		R.SearchBudget = Copies == 2 ? 10 : 12;
+		const auto Plan = Graphs.Plan(R);
+		MAHO_TEST_REQUIRE(Context, Plan.Error == EGraphError::None && Plan.Actions.size() == Copies + 2);
+		MAHO_TEST_CHECK(Context, Plan.Explored == R.SearchBudget && Plan.Exhaustive == (Copies == 1));
+		MAHO_TEST_CHECK(Context, Plan.Bytes == (Copies + 4) * sizeof(int));
+		const auto& Producer = Plan.Actions[Copies];
+		const auto& Consumer = Plan.Actions.back();
+		using FIndices = std::vector<std::size_t>;
+		MAHO_TEST_CHECK(Context, Producer.Task == 1 && Producer.Implementation == 1 && Producer.Inputs == FIndices{ Copies });
+		MAHO_TEST_CHECK(Context, (Producer.Outputs == FIndices{ Copies + 1, Copies + 2 }));
+		MAHO_TEST_CHECK(Context, (Consumer.Inputs == FIndices{ Copies + 2, Copies + 1, Copies + 2 }));
+		MAHO_TEST_CHECK(Context, Consumer.Dependencies == FIndices{ Copies } && Consumer.Outputs == FIndices{ Copies + 3 });
+
+		FGraphResult Result;
+		unsigned Delivered = 0;
+		const auto Offer = Graphs.Submit(R, [&](FGraphResult Done) { ++Delivered; Result = std::move(Done); });
+		MAHO_TEST_REQUIRE(Context, Offer.Admission == EComputeAdmission::Accepted && !Delivered);
+		Host->Drain();
+		MAHO_TEST_REQUIRE(Context, Delivered == 1 && Result.Status == EComputeStatus::Succeeded && Result.Outputs.size() == 1);
+		MAHO_TEST_CHECK(Context, Result.Transfers == Copies && Result.CpuTasks == 2 && Read(Result.Outputs[0]) == 545);
+		const auto& Actual = Result.Plan;
+		MAHO_TEST_REQUIRE(Context, Actual.Actions.size() == Plan.Actions.size());
+		MAHO_TEST_CHECK(Context, Actual.Slots == Plan.Slots && Actual.Targets == Plan.Targets && Actual.Bytes == Plan.Bytes
+			&& Actual.Cost == Plan.Cost && Actual.Explored == Plan.Explored && Actual.Exhaustive == Plan.Exhaustive);
+		for (std::size_t I = 0; I < Actual.Actions.size(); ++I)
+		{
+			const auto& A = Actual.Actions[I];
+			const auto& P = Plan.Actions[I];
+			MAHO_TEST_CHECK(Context, A.Task == P.Task && A.Implementation == P.Implementation
+				&& A.Inputs == P.Inputs && A.Outputs == P.Outputs && A.Dependencies == P.Dependencies);
+		}
+		MAHO_TEST_CHECK(Context, R.Tasks == Original);
+	}
+}
+
 void Retirement(FCaseContext& Context)
 {
 	unsigned Prepared = 0;
@@ -499,6 +605,7 @@ void Failure(FCaseContext& Context)
 } // namespace
 
 MAHO_TEST_CASE("Runtime.ComputeExecution", Execution)
+MAHO_TEST_CASE("Runtime.ComputePortMapping", PortMapping)
 MAHO_TEST_CASE("Runtime.ComputeProfile", Profile)
 MAHO_TEST_CASE("Runtime.ComputeGraphRetirement", Retirement)
 MAHO_TEST_CASE("Runtime.ComputeGraphFailure", Failure)
