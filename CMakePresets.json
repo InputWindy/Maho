@@ -1,0 +1,66 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "runtime",
+      "displayName": "Core and Runtime",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "runtime-release",
+      "configurePreset": "runtime",
+      "configuration": "Release",
+      "targets": [
+        "MahoEngineContractTests",
+        "MahoRuntimeBench"
+      ]
+    },
+    {
+      "name": "runtime-debug",
+      "configurePreset": "runtime",
+      "configuration": "Debug",
+      "targets": [
+        "MahoEngineContractTests",
+        "MahoRuntimeBench"
+      ]
+    },
+    {
+      "name": "runtime-shipping",
+      "configurePreset": "runtime",
+      "configuration": "Shipping"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "runtime-release",
+      "configurePreset": "runtime",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "runtime-debug",
+      "configurePreset": "runtime",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

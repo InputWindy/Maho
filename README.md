@@ -1,0 +1,31 @@
+# Core 与 Runtime 的独立验证
+
+这个 Git 根提交取自主工作区的 Core 和当时的 Runtime 工作副本，包含尚未进入主分支历史的异构计算图。基线是优化前的计算图宿主。Core 保持冻结。工作负载只使用 CPU 和可控异步后端，生成的模块清单仅含 MahoCore 与 MahoRuntime。
+
+## 运行
+
+使用 Windows x64、Visual Studio 2022 C++ 工具链、CMake 3.25 或更新版本。对照工具使用 Python 3 标准库。命令均从本仓库根目录运行。
+
+```powershell
+cmake --preset runtime
+cmake --build --preset runtime-release --parallel 6
+ctest --preset runtime-release
+cmake --build --preset runtime-debug --parallel 6
+ctest --preset runtime-debug
+cmake --build --preset runtime-shipping --parallel 6
+```
+
+Release 和 Debug 的三枚测试模块仅验证依赖排序、服务寿命、失败回滚和卸载。它们不包含业务逻辑，也不加入 Shipping。两个 Guard 用例专门验证测试框架遇到空选择和故意断言失败时会如实报告。
+
+## 压力与计时
+
+```powershell
+New-Item -ItemType Directory -Force Saved
+$bin = 'build/runtime/bin/Release'
+& "$bin/MahoEngineContractTests.exe" Runtime.ComputePressure --pressure-long
+& "$bin/MahoEngineContractTests.exe" Runtime.ComputeFairness --pressure-long
+& "$bin/MahoRuntimeBench.exe" --workers=4 --capacity=64 --warmup=20 --samples=150 --out=Saved/samples.csv
+python -B Tools/CompareRuntime.py --help
+```
+
+[设计与判据](docs/SCHEDULING_DESIGN.md)说明时间和内存的统计边界。压力用例注入取消、失败、晚到票据和换代，预期的拒绝与错误是对契约的测试。任何非预期状态、错误结果或重复交付都会使程序失败。独立微基准使用 Release 统计分配与耗时，测试程序和基准不随 Shipping 一起输出。

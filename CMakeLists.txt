@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.25)
+project(Maho LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+set(MAHO_BUILD_COMPILER OFF)
+include(MahoBuildConfig)
+include(MahoPlugin)
+include(MahoSolutionTree)
+include(CTest)
+
+add_subdirectory(Engine/Core)
+add_subdirectory(Engine/Runtime)
+if(BUILD_TESTING)
+	add_subdirectory(Tests)
+endif()
+
+maho_finalize_module_manifest()
+maho_apply_solution_tree()
