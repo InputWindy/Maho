@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <map>
-#include <set>
+#include <numeric>
 #include <tuple>
 #include <utility>
 
@@ -67,24 +67,43 @@ EError LiveOrder(const FGraphRequest& R, FIndices& Order)
 {
 	if (R.Targets.empty()) { return EError::Invalid; }
 	const auto N = R.Values.size();
-	std::set<FGraphValue, FValueLess> Keys;
-	for (const auto& V : R.Values)
+	bool bSorted = true;
+	for (std::size_t I = 0; I < N; ++I)
 	{
+		const auto& V = R.Values[I];
 		if (!V.Object || !V.Generation || !V.Version || !V.Type || !V.Domain
-			|| V.Count > KGraphUnlimited - V.First || !Keys.insert(V).second) { return EError::Invalid; }
+			|| V.Count > KGraphUnlimited - V.First) { return EError::Invalid; }
+		if (I && !FValueLess{}(R.Values[I - 1], V)) { bSorted = false; }
+	}
+	// Strictly increasing keys already prove uniqueness. For arbitrary ordering, sort indices
+	// once without permuting the caller's values or allocating a tree node per key.
+	if (!bSorted)
+	{
+		FIndices Keys(N);
+		std::iota(Keys.begin(), Keys.end(), std::size_t{ 0 });
+		std::sort(Keys.begin(), Keys.end(), [&](auto A, auto B) { return FValueLess{}(R.Values[A], R.Values[B]); });
+		for (std::size_t I = 1; I < N; ++I)
+		{
+			if (R.Values[Keys[I - 1]] == R.Values[Keys[I]]) { return EError::Invalid; }
+		}
 	}
 
-	std::vector<bool> Bound(N), Needed(N);
-	FIndices Writer(N, KGraphNone);
+	struct FBinding
+	{
+		std::size_t Writer = KGraphNone;
+		bool bSource = false, bNeeded = false;
+		bool Bound() const { return bSource || Writer != KGraphNone; }
+	};
+	std::vector<FBinding> Bindings(N);
 	for (const auto& S : R.Sources)
 	{
 		if (S.Target.Value >= N || !Valid(S.Target.Format) || !S.Storage) { return EError::Invalid; }
-		Bound[S.Target.Value] = true;
+		Bindings[S.Target.Value].bSource = true;
 	}
 	for (const auto& T : R.Targets)
 	{
 		if (T.Value >= N || !Valid(T.Format)) { return EError::Invalid; }
-		Needed[T.Value] = true;
+		Bindings[T.Value].bNeeded = true;
 	}
 
 	const auto Count = R.Tasks.size();
@@ -94,46 +113,56 @@ EError LiveOrder(const FGraphRequest& R, FIndices& Order)
 		if (!Task.Operation || !Task.Contract || Task.Outputs.empty()) { return EError::Invalid; }
 		for (auto V : Task.Outputs)
 		{
-			if (V >= N || Bound[V]) { return EError::Invalid; }
-			Bound[V] = true;
-			Writer[V] = I;
+			if (V >= N || Bindings[V].Bound()) { return EError::Invalid; }
+			Bindings[V].Writer = I;
 		}
 	}
 	for (const auto& T : R.Targets)
 	{
-		if (!Bound[T.Value]) { return EError::MissingInput; }
+		if (!Bindings[T.Value].Bound()) { return EError::MissingInput; }
 	}
 
-	std::vector<FIndices> Consumers(Count);
-	FIndices Incoming(Count);
+	// A single edge array retains the original per-producer FIFO, including repeated reads.
+	// Decrement each occurrence, even when the executable action later deduplicates producers.
+	struct FLinks { std::size_t Incoming = 0, First = KGraphNone, Last = KGraphNone; };
+	struct FEdge { std::size_t Task, Next = KGraphNone; };
+	std::vector<FLinks> Links(Count);
+	std::vector<FEdge> Edges;
+	Edges.reserve(Count);
+	Order.reserve(Count);
 	for (std::size_t I = 0; I < Count; ++I)
 	{
 		for (auto V : R.Tasks[I].Inputs)
 		{
 			if (V >= N) { return EError::Invalid; }
-			if (!Bound[V]) { return EError::MissingInput; }
-			if (Writer[V] != KGraphNone)
+			if (!Bindings[V].Bound()) { return EError::MissingInput; }
+			if (Bindings[V].Writer != KGraphNone)
 			{
-				Consumers[Writer[V]].push_back(I);
-				++Incoming[I];
+				auto& Producer = Links[Bindings[V].Writer];
+				if (Producer.Last == KGraphNone) { Producer.First = Edges.size(); }
+				else { Edges[Producer.Last].Next = Edges.size(); }
+				Producer.Last = Edges.size();
+				Edges.push_back({ I });
+				++Links[I].Incoming;
 			}
 		}
-		if (Incoming[I] == 0) { Order.push_back(I); }
+		if (Links[I].Incoming == 0) { Order.push_back(I); }
 	}
 	for (std::size_t I = 0; I < Order.size(); ++I)
 	{
-		for (auto Next : Consumers[Order[I]])
+		for (auto E = Links[Order[I]].First; E != KGraphNone; E = Edges[E].Next)
 		{
-			if (--Incoming[Next] == 0) { Order.push_back(Next); }
+			const auto Next = Edges[E].Task;
+			if (--Links[Next].Incoming == 0) { Order.push_back(Next); }
 		}
 	}
 	if (Order.size() != Count) { return EError::Cycle; }
 	for (auto It = Order.rbegin(); It != Order.rend(); ++It)
 	{
 		const auto& Task = R.Tasks[*It];
-		if (std::any_of(Task.Outputs.begin(), Task.Outputs.end(), [&](auto V) { return Needed[V]; }))
+		if (std::any_of(Task.Outputs.begin(), Task.Outputs.end(), [&](auto V) { return Bindings[V].bNeeded; }))
 		{
-			for (auto V : Task.Inputs) { Needed[V] = true; }
+			for (auto V : Task.Inputs) { Bindings[V].bNeeded = true; }
 		}
 		else { *It = KGraphNone; }
 	}
@@ -169,10 +198,10 @@ EError CheckImplementation(const ICompute& Host, const FGraphImplementation& Imp
 	return !bCpuReady && Impl.Execution == EGraphExecution::Cpu ? EError::Unsupported : EError::None;
 }
 
-bool Matches(const std::vector<FGraphValue>& Values, const std::vector<FGraphPort>& Ports)
+bool Matches(const FGraphRequest& R, const FIndices& Values, const std::vector<FGraphPort>& Ports)
 {
 	return Values.size() == Ports.size() && std::equal(Values.begin(), Values.end(), Ports.begin(),
-		[](const auto& V, const auto& Port) { return V.Type == Port.Type; });
+		[&](auto V, const auto& Port) { return R.Values[V].Type == Port.Type; });
 }
 
 // The search uses one append-only plan and a reversible trail. A frame is either an
@@ -191,7 +220,7 @@ struct FChoice
 	FCursor Resume;
 	std::size_t Slots, Actions;
 	std::uint64_t Cost, Bytes;
-	const FIndices* Options;
+	std::span<const std::size_t> Options;
 	std::size_t Next = 0;
 	FGraphTarget Need{};
 	std::size_t PathStart = KGraphNone;
@@ -217,7 +246,7 @@ public:
 		while (bContinue && !Stack.empty())
 		{
 			auto& Frame = Stack.back();
-			if (Frame.Next == Frame.Options->size())
+			if (Frame.Next == Frame.Options.size())
 			{
 				Stack.pop_back();
 				continue;
@@ -225,7 +254,7 @@ public:
 			if (Explored == R.SearchBudget) { break; }
 			++Explored;
 			Restore(Frame);
-			const auto Index = (*Frame.Options)[Frame.Next++];
+			const auto Index = Frame.Options[Frame.Next++];
 			if (Frame.PathStart == KGraphNone)
 			{
 				Cursor.Implementation = Index;
@@ -247,13 +276,21 @@ public:
 private:
 	EError Bind()
 	{
+		// At least one slot per source and one per executed task. Conversions and multi-output
+		// tasks can extend the arrays. A small search budget should not reserve a deep trail.
+		const auto Depth = static_cast<std::size_t>((std::min<std::uint64_t>)(Order.size(), R.SearchBudget));
+		Primary.assign(R.Values.size(), KGraphNone);
+		Plan.Slots.reserve(R.Sources.size() + Depth);
+		Producers.reserve(R.Sources.size() + Depth);
+		Plan.Actions.reserve(Depth);
+		Stack.reserve(Depth);
 		for (const auto& Source : R.Sources)
 		{
 			const auto& S = Source.Target;
 			if (!Current(Host, S.Format)) { return EError::Stale; }
 			if (R.Values[S.Value].Count > KGraphUnlimited / S.Format.Stride) { return EError::Overflow; }
 			if (R.Values[S.Value].Count * S.Format.Stride > Source.Capacity
-				|| Slots.contains(S)) { return EError::Invalid; }
+				|| SlotOf(S) != KGraphNone) { return EError::Invalid; }
 			if (!Add(Plan.Bytes, Source.Capacity)) { return EError::Overflow; }
 			AppendSlot(S, KGraphNone);
 		}
@@ -283,48 +320,74 @@ private:
 			const auto& K = R.Implementations[I];
 			if (K.Operation == 0) { Conversions[K.Outputs[0]].push_back(I); }
 		}
-		Candidates.resize(Order.size());
-		for (std::size_t N = 0; N < Order.size(); ++N)
+		// Candidate indices are immutable during the search. Build all slices before taking
+		// spans, and only gather the full invocation when an eligible predicate requires it.
+		Candidates.reserve(Order.size());
+		Starts.reserve(Order.size() + 1);
+		std::vector<FGraphValue> Inputs, Outputs;
+		for (auto Task : Order)
 		{
-			const auto& T = R.Tasks[Order[N]];
-			std::vector<FGraphValue> Inputs, Outputs;
-			for (auto V : T.Inputs) { Inputs.push_back(R.Values[V]); }
-			for (auto V : T.Outputs) { Outputs.push_back(R.Values[V]); }
+			const auto& T = R.Tasks[Task];
+			Starts.push_back(Candidates.size());
 			const auto Signature = [&](std::size_t I)
 			{
 				const auto& K = R.Implementations[I];
 				return K.Operation == T.Operation && K.Contract == T.Contract
 					&& (T.RequiredBackend.empty() || (K.Backend.empty()
 						? T.RequiredBackend == "CPU" : T.RequiredBackend == K.Backend))
-					&& Matches(Inputs, K.Inputs) && Matches(Outputs, K.Outputs);
+					&& Matches(R, T.Inputs, K.Inputs) && Matches(R, T.Outputs, K.Outputs);
 			};
+			Inputs.clear();
+			Outputs.clear();
 			for (auto I : Ready)
 			{
+				if (!Signature(I)) { continue; }
 				const auto& K = R.Implementations[I];
-				if (Signature(I) && (!K.Supports || K.Supports({ Inputs, Outputs, T.Parameters })))
+				if (K.Supports)
 				{
-					Candidates[N].push_back(I);
+					if (Outputs.empty()) // task validation guarantees at least one output
+					{
+						Inputs.reserve(T.Inputs.size());
+						Outputs.reserve(T.Outputs.size());
+						for (auto V : T.Inputs) { Inputs.push_back(R.Values[V]); }
+						for (auto V : T.Outputs) { Outputs.push_back(R.Values[V]); }
+					}
+					if (!K.Supports({ Inputs, Outputs, T.Parameters })) { continue; }
 				}
+				Candidates.push_back(I);
 			}
-			if (Candidates[N].empty())
+			if (Candidates.size() == Starts.back())
 			{
 				// Never invoke an obsolete device's callbacks, even for diagnostics.
 				return std::any_of(Stale.begin(), Stale.end(), Signature) ? EError::Stale : EError::Unsupported;
 			}
 		}
+		Starts.push_back(Candidates.size());
 		// The cheapest remaining computations (ignoring copies) are an admissible lower bound.
 		Lower.resize(Order.size() + 1);
 		for (std::size_t N = Order.size(); N > 0; --N)
 		{
 			Lower[N - 1] = Lower[N];
-			if (!Add(Lower[N - 1], R.Implementations[Candidates[N - 1].front()].Cost)) { return EError::Overflow; }
+			if (!Add(Lower[N - 1], R.Implementations[Candidates[Starts[N - 1]]].Cost)) { return EError::Overflow; }
 		}
 		return Lower.front() > R.MaxCost ? EError::Budget : EError::None;
 	}
 
+	// Each value's first representation is directly indexed. Only additional formats enter
+	// the ordered map. LIFO rollback always removes these before their primary representation.
+	std::size_t SlotOf(const FGraphTarget& Target) const
+	{
+		const auto First = Primary[Target.Value];
+		if (First == KGraphNone || Plan.Slots[First].Format == Target.Format) { return First; }
+		const auto It = Additional.find(Target);
+		return It == Additional.end() ? KGraphNone : It->second;
+	}
+
 	void AppendSlot(const FGraphTarget& Target, std::size_t Producer)
 	{
-		Slots.emplace(Target, Plan.Slots.size());
+		auto& First = Primary[Target.Value];
+		if (First == KGraphNone) { First = Plan.Slots.size(); }
+		else { Additional.emplace(Target, Plan.Slots.size()); }
 		Plan.Slots.push_back(Target);
 		Producers.push_back(Producer);
 	}
@@ -333,7 +396,10 @@ private:
 	{
 		while (Plan.Slots.size() > Frame.Slots)
 		{
-			Slots.erase(Plan.Slots.back());
+			const auto& Last = Plan.Slots.back();
+			auto& First = Primary[Last.Value];
+			if (First == Plan.Slots.size() - 1) { First = KGraphNone; }
+			else { Additional.erase(Last); }
 			Plan.Slots.pop_back();
 		}
 		Producers.resize(Frame.Slots);
@@ -370,9 +436,9 @@ private:
 
 	void Input(FGraphAction& A, const FGraphTarget& T) const
 	{
-		const auto Slot = Slots.at(T);
+		const auto Slot = SlotOf(T);
 		A.Inputs.push_back(Slot);
-		if (Producers[Slot] != KGraphNone) { A.Dependencies.push_back(Producers[Slot]); }
+		if (Producers.at(Slot) != KGraphNone) { A.Dependencies.push_back(Producers[Slot]); }
 	}
 
 	void Commit(FGraphAction A)
@@ -387,10 +453,10 @@ private:
 		Choose(Conversions[{ R.Values[Need.Value].Type, Need.Format }], Need, PathStart);
 	}
 
-	void Choose(const FIndices& Options, FGraphTarget Need = {}, std::size_t PathStart = KGraphNone)
+	void Choose(std::span<const std::size_t> Options, FGraphTarget Need = {}, std::size_t PathStart = KGraphNone)
 	{
 		Stack.push_back({ Cursor, Plan.Slots.size(), Plan.Actions.size(), Plan.Cost, Plan.Bytes,
-			&Options, 0, std::move(Need), PathStart });
+			Options, 0, std::move(Need), PathStart });
 	}
 
 	bool ExtendPath(const FChoice& Frame, std::size_t Index)
@@ -404,7 +470,7 @@ private:
 		}
 		if (K.Supports && !K.Supports({ { &V, 1 }, { &V, 1 }, {} })) { return false; }
 		if (!Charge(Index, { &Frame.Need.Value, 1 })) { return false; }
-		if (!Slots.contains(From))
+		if (SlotOf(From) == KGraphNone)
 		{
 			ChooseCopy(From, Frame.PathStart);
 			return false;
@@ -415,7 +481,7 @@ private:
 		{
 			const auto& Link = Stack[I - 1];
 			FGraphAction A;
-			A.Implementation = (*Link.Options)[Link.Next - 1];
+			A.Implementation = Link.Options[Link.Next - 1];
 			Input(A, { Link.Need.Value, R.Implementations[A.Implementation].Inputs[0].Format });
 			A.Outputs.push_back(Plan.Slots.size());
 			AppendSlot(Link.Need, Plan.Actions.size());
@@ -433,7 +499,8 @@ private:
 		{
 			if (Cursor.Implementation == KGraphNone)
 			{
-				Choose(Candidates[Cursor.Position]);
+				const auto First = Starts[Cursor.Position];
+				Choose(std::span<const std::size_t>(Candidates).subspan(First, Starts[Cursor.Position + 1] - First));
 				return true;
 			}
 			const auto Task = Order[Cursor.Position];
@@ -442,7 +509,7 @@ private:
 			while (Cursor.Port < T.Inputs.size())
 			{
 				const FGraphTarget Need{ T.Inputs[Cursor.Port], K.Inputs[Cursor.Port].Format };
-				if (!Slots.contains(Need))
+				if (SlotOf(Need) == KGraphNone)
 				{
 					ChooseCopy(Need, Stack.size());
 					return true;
@@ -452,6 +519,8 @@ private:
 			FGraphAction A;
 			A.Task = Task;
 			A.Implementation = Cursor.Implementation;
+			A.Inputs.reserve(T.Inputs.size());
+			A.Outputs.reserve(T.Outputs.size());
 			for (std::size_t I = 0; I < T.Inputs.size(); ++I) { Input(A, { T.Inputs[I], K.Inputs[I].Format }); }
 			for (std::size_t I = 0; I < T.Outputs.size(); ++I)
 			{
@@ -463,7 +532,7 @@ private:
 		}
 		while (Cursor.Port < R.Targets.size())
 		{
-			if (!Slots.contains(R.Targets[Cursor.Port]))
+			if (SlotOf(R.Targets[Cursor.Port]) == KGraphNone)
 			{
 				ChooseCopy(R.Targets[Cursor.Port], Stack.size());
 				return true;
@@ -471,10 +540,20 @@ private:
 			++Cursor.Port;
 		}
 		Plan.Targets.clear();
-		for (const auto& Target : R.Targets) { Plan.Targets.push_back(Slots.at(Target)); }
+		Plan.Targets.reserve(R.Targets.size());
+		for (const auto& Target : R.Targets) { Plan.Targets.push_back(SlotOf(Target)); }
 		Plan.Error = EError::None;
+		// The incumbent needs a deep copy only if an alternative can still be explored.
+		// Taking the last candidate consumes exactly the same search step as backtracking
+		// through its exhausted frames, even at the precise budget limit.
+		if ((Plan.Cost == Lower.front() && Plan.Bytes == InitialBytes)
+			|| std::all_of(Stack.begin(), Stack.end(), [](const auto& F) { return F.Next == F.Options.size(); }))
+		{
+			Best = std::move(Plan);
+			return false;
+		}
 		Best = Plan;
-		return Best.Cost != Lower.front() || Best.Bytes != InitialBytes;
+		return true;
 	}
 
 	const ICompute& Host;
@@ -482,9 +561,10 @@ private:
 	bool bCpuReady;
 	FIndices Order, Producers;
 	std::map<FGraphPort, FIndices, FPortLess> Conversions;
-	std::vector<FIndices> Candidates;
+	FIndices Candidates, Starts;
 	std::vector<std::uint64_t> Lower;
-	std::map<FGraphTarget, std::size_t, FTargetLess> Slots;
+	FIndices Primary;
+	std::map<FGraphTarget, std::size_t, FTargetLess> Additional;
 	std::vector<FChoice> Stack;
 	FCursor Cursor;
 	FGraphPlan Plan, Best;

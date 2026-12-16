@@ -26,10 +26,38 @@ using FUses = std::unordered_map<const void*, FUse>;
 struct FNode
 {
 	std::size_t Missing = 0;
-	std::vector<std::size_t> Consumers;
+	std::size_t First = 0, End = 0; // half-open range of direct consumers
+	std::size_t Next = KGraphNone; // exactly one ready, retry or blocked queue at a time
 	FGraphWork Work;
 	FComputeTicket Ticket;
 	bool bPrepared = false;
+	bool bTransfer = false;
+};
+
+struct FQueue
+{
+	std::size_t Front = KGraphNone, Back = KGraphNone, Count = 0, Transfers = 0;
+};
+
+// The backing arrays belong to one run. Do not keep a borrowed replica, including when
+// eligibility or a factory throws. Only capacity survives to the next action.
+struct FArguments
+{
+	std::vector<FGraphReplica> Inputs;
+	std::vector<FGraphValue> InValues, OutValues;
+	std::vector<FGraphTarget> Outputs;
+
+	struct FScope
+	{
+		FArguments& Args;
+		~FScope()
+		{
+			Args.Inputs.clear();
+			Args.InValues.clear();
+			Args.OutValues.clear();
+			Args.Outputs.clear();
+		}
+	};
 };
 
 class FRun
@@ -40,20 +68,28 @@ public:
 		: Host(InHost), Uses(InUses), Description(std::move(Request)), Deliver(std::move(Completion)),
 		  Slots(Plan.Slots.size()), Access(Plan.Slots.size()), Nodes(Plan.Actions.size())
 	{
-		// Each action enters Ready exactly once. No allocation on a completion path.
-		Ready.resize(Nodes.size());
+		// Count direct consumers and fill a single adjacency array in stable action order.
+		// Ready and retry links live in the nodes. Completion never allocates queue storage.
 		for (std::size_t I = 0; I < Nodes.size(); ++I)
 		{
 			const auto& Dependencies = Plan.Actions[I].Dependencies;
 			Nodes[I].Missing = Dependencies.size();
-			if (Dependencies.empty())
-			{
-				Enqueue(I);
-			}
-			for (const auto Producer : Dependencies)
-			{
-				Nodes[Producer].Consumers.push_back(I);
-			}
+			Nodes[I].bTransfer = Description.Implementations[Plan.Actions[I].Implementation].Execution
+				== EGraphExecution::Transfer;
+			if (Dependencies.empty()) { Push(Ready, I); }
+			for (const auto Producer : Dependencies) { ++Nodes[Producer].End; }
+		}
+		std::size_t Total = 0;
+		for (auto& Node : Nodes)
+		{
+			const auto Count = Node.End;
+			Node.First = Node.End = Total;
+			Total += Count;
+		}
+		Consumers.resize(Total);
+		for (std::size_t I = 0; I < Nodes.size(); ++I)
+		{
+			for (const auto Producer : Plan.Actions[I].Dependencies) { Consumers[Nodes[Producer].End++] = I; }
 		}
 		Result.Plan = std::move(Plan);
 	}
@@ -87,6 +123,8 @@ public:
 
 	FGraphResult Result;
 
+	std::size_t Active() const noexcept { return Running; }
+
 	void Stop(EComputeStatus Cause)
 	{
 		if (Result.Status == EComputeStatus::Pending)
@@ -107,27 +145,54 @@ public:
 		}
 	}
 
-	void Issue(bool bDraining) noexcept
+	void Issue(bool bDraining, std::size_t Capacity) noexcept
 	{
-		if (Result.Status != EComputeStatus::Pending)
+		if (Result.Status != EComputeStatus::Pending || (!Ready.Count && Waiting.empty()))
 		{
 			return;
 		}
 		try
 		{
-			// One sweep of the ready ring. Stop at physical capacity instead of preparing
-			// every remaining root, which would rescan a wide fan on each retirement.
-			const auto Initial = Queued;
-			bool bProgress = false;
-			for (std::size_t I = 0; I < Initial && !Host.Full(); ++I)
+			// Only the head of a queue behind an exclusive lease needs another attempt.
+			// A remaining queue owns no cross-run links and cannot outlive its input slot.
+			std::size_t Kept = 0;
+			for (const auto Slot : Waiting)
 			{
-				const auto Index = Ready[Head];
-				Head = (Head + 1) % Ready.size();
-				--Queued;
-				const auto Admission = Offer(Index);
+				auto& Queue = Blocked[Slot];
+				if (!Access[Slot]->bDeviceBusy) { Push(Ready, Pop(Queue)); }
+				if (Queue.Count) { Waiting[Kept++] = Slot; }
+			}
+			Waiting.resize(Kept);
+
+			// Allow up to one physical window of additional synchronous continuations.
+			// A backend refusal stays off the ready list until this sweep ends.
+			FQueue Deferred, Retry;
+			const auto Limit = Ready.Count + std::min(Capacity, Nodes.size() - Ready.Count);
+			bool bProgress = false;
+			for (std::size_t I = 0; I < Limit && Ready.Count; ++I)
+			{
+				// Synchronous transfers occupy no physical slot. Preserve the order of all
+				// skipped physical actions, and never prepare them against a full host.
+				const bool bFull = Host.Full();
+				if (bFull && !Ready.Transfers) { break; }
+				const auto Index = Pop(Ready);
+				if (bFull && !Nodes[Index].bTransfer)
+				{
+					Push(Deferred, Index);
+					continue;
+				}
+				std::size_t Conflict = KGraphNone;
+				const auto Admission = Offer(Index, Conflict);
 				if (Admission == EComputeAdmission::Busy)
 				{
-					Enqueue(Index);
+					if (Conflict == KGraphNone) { Push(Retry, Index); }
+					else
+					{
+						if (Blocked.empty()) { Blocked.resize(Slots.size()); }
+						auto& Queue = Blocked[Conflict];
+						if (!Queue.Count) { Waiting.push_back(Conflict); }
+						Push(Queue, Index);
+					}
 				}
 				else if (Admission != EComputeAdmission::Accepted)
 				{
@@ -136,9 +201,12 @@ public:
 				}
 				else { bProgress = true; }
 			}
+			Append(Deferred, Ready);
+			Append(Deferred, Retry);
+			Ready = Deferred;
 			// No physical request remains to free space. A drain cannot depend on future
 			// frames or external work. Busy during a normal Pump stays retryable.
-			if (bDraining && Queued && !bProgress && Host.InFlight() == 0)
+			if (bDraining && Ready.Count && !bProgress && Host.InFlight() == 0)
 			{
 				Stop(EComputeStatus::Failed);
 			}
@@ -151,7 +219,7 @@ public:
 
 	bool Finish()
 	{
-		if (Running || (Result.Status == EComputeStatus::Pending && Queued))
+		if (Running || (Result.Status == EComputeStatus::Pending && (Ready.Count || !Waiting.empty())))
 		{
 			return false;
 		}
@@ -199,11 +267,33 @@ public:
 	}
 
 private:
-	void Enqueue(std::size_t Index)
+	void Push(FQueue& Queue, std::size_t Index)
 	{
-		MAHO_VERIFY(Queued < Ready.size());
-		Ready[(Head + Queued) % Ready.size()] = Index;
-		++Queued;
+		if (Queue.Count) { Nodes[Queue.Back].Next = Index; }
+		else { Queue.Front = Index; }
+		Queue.Back = Index;
+		++Queue.Count;
+		Queue.Transfers += Nodes[Index].bTransfer;
+	}
+
+	std::size_t Pop(FQueue& Queue)
+	{
+		const auto Index = Queue.Front;
+		Queue.Front = Nodes[Index].Next;
+		Nodes[Index].Next = KGraphNone;
+		--Queue.Count;
+		Queue.Transfers -= Nodes[Index].bTransfer;
+		return Index;
+	}
+
+	void Append(FQueue& Queue, const FQueue& Tail)
+	{
+		if (!Tail.Count) { return; }
+		if (!Queue.Count) { Queue = Tail; return; }
+		Nodes[Queue.Back].Next = Tail.Front;
+		Queue.Back = Tail.Back;
+		Queue.Count += Tail.Count;
+		Queue.Transfers += Tail.Transfers;
 	}
 
 	bool Attach(std::size_t Index, FGraphReplica Replica, bool bPrivate)
@@ -223,9 +313,12 @@ private:
 
 	bool Prepare(std::size_t Index, const FGraphAction& Action, const FGraphImplementation& Impl)
 	{
-		std::vector<FGraphReplica> Inputs;
-		std::vector<FGraphValue> InValues, OutValues;
-		std::vector<FGraphTarget> Outputs;
+		FArguments::FScope Clear{ Args };
+		auto& [Inputs, InValues, OutValues, Outputs] = Args;
+		Inputs.reserve(Action.Inputs.size());
+		InValues.reserve(Action.Inputs.size());
+		Outputs.reserve(Action.Outputs.size());
+		OutValues.reserve(Action.Outputs.size());
 		for (const auto Slot : Action.Inputs)
 		{
 			Inputs.push_back(Slots[Slot]);
@@ -300,16 +393,17 @@ private:
 			const auto& Target = Result.Plan.Slots[Action.Outputs.front()];
 			Result.TransferBytes += Description.Values[Target.Value].Count * Target.Format.Stride;
 		}
-		for (const auto Consumer : Node.Consumers)
+		for (auto I = Node.First; I < Node.End; ++I)
 		{
+			const auto Consumer = Consumers[I];
 			if (--Nodes[Consumer].Missing == 0)
 			{
-				Enqueue(Consumer);
+				Push(Ready, Consumer);
 			}
 		}
 	}
 
-	EComputeAdmission Offer(std::size_t Index)
+	EComputeAdmission Offer(std::size_t Index, std::size_t& Conflict)
 	{
 		const auto& Action = Result.Plan.Actions[Index];
 		const auto& Impl = Description.Implementations[Action.Implementation];
@@ -323,6 +417,7 @@ private:
 		{
 			if (Access[Slot]->bDeviceBusy)
 			{
+				Conflict = Slot;
 				return EComputeAdmission::Busy;
 			}
 		}
@@ -367,8 +462,12 @@ private:
 	std::vector<FGraphReplica> Slots;
 	std::vector<FUse*> Access;
 	std::vector<FNode> Nodes;
-	std::vector<std::size_t> Ready;
-	std::size_t Head = 0, Queued = 0, Running = 0;
+	std::vector<std::size_t> Consumers;
+	FArguments Args;
+	FQueue Ready;
+	std::vector<FQueue> Blocked; // allocated only on an actual conflict
+	std::vector<std::size_t> Waiting;
+	std::size_t Running = 0;
 };
 
 class FComputeExecution final : public IComputeExecution
@@ -378,11 +477,12 @@ public:
 		: Host(InHost), Capacity(InCapacity), Generation(InGeneration)
 	{
 		Runs.reserve(Capacity);
+		Serviced.reserve(Capacity);
 	}
 
 	std::size_t InFlight() const noexcept override
 	{
-		return Host.OnDriver() ? Runs.size() : 0;
+		return Host.OnDriver() ? Runs.size() - Retired : 0;
 	}
 
 	FGraphPlan Plan(const FGraphRequest& Request) const override
@@ -447,7 +547,7 @@ public:
 			Run->Result.Ticket = Ticket;
 			Runs.push_back(std::move(Run));
 			// From this point on even a factory failure delivers one terminal result.
-			Runs.back()->Issue(false);
+			Runs.back()->Issue(false, Capacity);
 			return { EComputeAdmission::Accepted, Ticket };
 		}
 		catch (...)
@@ -476,21 +576,33 @@ public:
 	std::size_t Advance(bool bDraining) override
 	{
 		const auto Before = Runs.size();
-		for (std::size_t I = 0; I < Runs.size();)
+		std::size_t Kept = 0;
+		// Stable order in both groups. A pending poll consumes no turn, and a third graph
+		// continually gaining unrelated slots cannot reset the priority of a blocked peer.
+		for (std::size_t I = 0; I < Before; ++I)
 		{
-			Runs[I]->Issue(bDraining);
-			if (Runs[I]->Finish())
+			auto& Run = Runs[I];
+			const auto Outstanding = Run->Active();
+			Run->Issue(bDraining, Capacity);
+			if (Run->Finish())
 			{
-				std::swap(Runs[I], Runs.back());
-				Runs.pop_back();
+				Run.reset();
+				++Retired; // subsequent callbacks in this sweep must see the updated count
+			}
+			else if (Before > 1 && Run->Active() > Outstanding)
+			{
+				Serviced.push_back(std::move(Run));
 			}
 			else
 			{
-				++I;
+				if (Kept != I) { Runs[Kept] = std::move(Run); }
+				++Kept;
 			}
 		}
-		// Rotate priority so a wide graph cannot monopolize a small physical ring.
-		if (Runs.size() > 1) { std::rotate(Runs.begin(), Runs.begin() + 1, Runs.end()); }
+		Runs.resize(Kept);
+		for (auto& Run : Serviced) { Runs.push_back(std::move(Run)); }
+		Serviced.clear();
+		Retired = 0;
 		return Before - Runs.size();
 	}
 
@@ -499,8 +611,9 @@ private:
 	const std::size_t Capacity;
 	const std::uint64_t Generation;
 	std::uint64_t NextSequence = 1;
+	std::size_t Retired = 0;
 	FUses Uses;
-	std::vector<std::unique_ptr<FRun>> Runs;
+	std::vector<std::unique_ptr<FRun>> Runs, Serviced;
 };
 
 } // namespace

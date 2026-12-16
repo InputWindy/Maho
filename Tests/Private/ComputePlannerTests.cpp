@@ -156,6 +156,91 @@ void Planner(FCaseContext& Context)
 	P = Graphs.Plan(R);
 	MAHO_TEST_CHECK(Context, P.Error == EGraphError::None && P.Cost == 3 && !P.Exhaustive && P.Explored == 1);
 
+	// No computation or conversion is needed. Unsorted descriptors include an object at
+	// two versions. Both primary and additional replicas must preserve caller ordering.
+	R = {};
+	R.Values = { Data(9), Data(2), Data(9) };
+	R.Values[2].Version = 2;
+	R.Sources = { Source(H), Source(Packed), Source(G) };
+	R.Targets = { { 0, G }, { 0, H }, { 0, Packed }, { 0, G } };
+	R.SearchBudget = 0;
+	P = Graphs.Plan(R);
+	MAHO_TEST_REQUIRE(Context, P.Error == EGraphError::None && P.Exhaustive && !P.Explored);
+	MAHO_TEST_CHECK(Context, P.Actions.empty() && P.Bytes == 12 && !P.Cost);
+	MAHO_TEST_CHECK(Context, (P.Targets == std::vector<std::size_t>{ 2, 0, 1, 2 }));
+	R.Sources.push_back(Source(Packed));
+	MAHO_TEST_CHECK(Context, Graphs.Plan(R).Error == EGraphError::Invalid);
+	R.Sources.pop_back();
+	R.Values[2].Version = 1;
+	MAHO_TEST_CHECK(Context, Graphs.Plan(R).Error == EGraphError::Invalid);
+
+	// The first candidate produces H then two additional copies. The next candidate
+	// reuses those slot numbers for Packed, G, H. At five steps keep the incumbent.
+	R = {};
+	R.Values = { Data(2), Data(1) };
+	R.Sources = { Source(H), Source(Packed) };
+	R.Tasks = { { 1, 1, { 0 }, { 1 } } };
+	R.Targets = { { 1, Packed }, { 1, G }, { 1, H }, { 0, Packed } };
+	R.Implementations = { Kernel(1, H, 1), Kernel(1, Packed, 3), Copy(H, Packed, 4),
+		Copy(Packed, G, 1), Copy(Packed, H, 1) };
+	R.SearchBudget = 5;
+	P = Graphs.Plan(R);
+	MAHO_TEST_REQUIRE(Context, P.Error == EGraphError::None && !P.Exhaustive && P.Explored == 5);
+	MAHO_TEST_CHECK(Context, P.Cost == 6 && P.Bytes == 18 && P.Actions.size() == 3);
+	MAHO_TEST_CHECK(Context, (P.Targets == std::vector<std::size_t>{ 3, 4, 2, 1 }));
+	R.SearchBudget = 6;
+	P = Graphs.Plan(R);
+	MAHO_TEST_REQUIRE(Context, P.Error == EGraphError::None && P.Exhaustive && P.Explored == 6);
+	MAHO_TEST_REQUIRE(Context, P.Cost == 5 && P.Bytes == 18 && P.Actions.size() == 3 && P.Slots.size() == 5);
+	MAHO_TEST_REQUIRE(Context, (P.Targets == std::vector<std::size_t>{ 2, 3, 4, 1 }));
+	for (std::size_t I = 0; I < R.Targets.size(); ++I)
+	{
+		MAHO_TEST_CHECK(Context, P.Slots[P.Targets[I]] == R.Targets[I]);
+	}
+	MAHO_TEST_CHECK(Context, P.Actions[0].Inputs == std::vector<std::size_t>{ 1 });
+	MAHO_TEST_CHECK(Context, P.Actions[1].Inputs == std::vector<std::size_t>{ 2 });
+	MAHO_TEST_CHECK(Context, P.Actions[2].Inputs == std::vector<std::size_t>{ 2 });
+
+	// Predicate spans change size on every task. Repeated reads decrement all incoming
+	// edges, but the physical predecessor list must contain the producer exactly once.
+	R = {};
+	R.Values = { Data(8), Data(6), Data(4), Data(5), Data(2), Data(1) };
+	R.Sources = { Source(H) };
+	R.Tasks = { { 3, 1, { 1, 1, 2 }, { 3 }, { std::byte{ 11 } } }, { 1, 1, { 1 }, { 4 } },
+		{ 2, 1, { 0 }, { 1, 2 }, { std::byte{ 22 } } }, { 4, 1, { 3, 4 }, { 5 } } };
+	R.Targets = { { 5, H } };
+	for (const auto& Task : R.Tasks)
+	{
+		auto K = Kernel(Task.Operation, H, 1);
+		K.Inputs.resize(Task.Inputs.size(), { 1, H });
+		K.Outputs.resize(Task.Outputs.size(), { 1, H });
+		K.Supports = [Task, &R](const FGraphInvocation& Invocation)
+		{
+			if (Invocation.Inputs.size() != Task.Inputs.size() || Invocation.Outputs.size() != Task.Outputs.size()
+				|| !std::ranges::equal(Invocation.Parameters, Task.Parameters)) { return false; }
+			for (std::size_t I = 0; I < Invocation.Inputs.size(); ++I)
+			{
+				if (Invocation.Inputs[I] != R.Values[Task.Inputs[I]]) { return false; }
+			}
+			for (std::size_t I = 0; I < Invocation.Outputs.size(); ++I)
+			{
+				if (Invocation.Outputs[I] != R.Values[Task.Outputs[I]]) { return false; }
+			}
+			return true;
+		};
+		R.Implementations.push_back(std::move(K));
+	}
+	auto Reject = Kernel(1, H, 0);
+	Reject.Supports = [](const auto&) { return false; };
+	R.Implementations.push_back(std::move(Reject));
+	R.SearchBudget = 4;
+	P = Graphs.Plan(R);
+	MAHO_TEST_REQUIRE(Context, P.Error == EGraphError::None && P.Exhaustive && P.Explored == 4);
+	MAHO_TEST_REQUIRE(Context, P.Actions.size() == 4 && P.Cost == 4 && P.Bytes == 24);
+	MAHO_TEST_CHECK(Context, P.Actions[0].Task == 2 && P.Actions[1].Task == 0 && P.Actions[2].Task == 1);
+	MAHO_TEST_CHECK(Context, P.Actions[1].Dependencies == std::vector<std::size_t>{ 0 });
+	MAHO_TEST_CHECK(Context, (P.Actions[3].Dependencies == std::vector<std::size_t>{ 1, 2 }));
+
 	R = {};
 	R.Values = { Data(1), Data(2), Data(3) };
 	R.Sources = { Source(H) };

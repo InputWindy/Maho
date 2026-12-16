@@ -1,0 +1,30 @@
+{
+  "status": "complete",
+  "purpose": "comparison",
+  "sha256": {
+    "baseline": {
+      "MahoEngineContractTests.exe": "f3a9ca9376340799725bdb1557f4e5914becadad152ec1fa9818bfec41f29ff9",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "92b2aa534b6c6bf98d4af9fe2dabb9928e7225ce1cf50ae2265cd134d3f78108"
+    },
+    "candidate": {
+      "MahoEngineContractTests.exe": "f3a9ca9376340799725bdb1557f4e5914becadad152ec1fa9818bfec41f29ff9",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "d71a02726c961d1964ead77ad3e855d1ceb283b7c6bd363b86487d582336eaab"
+    }
+  },
+  "pairs": 8,
+  "order": "A=baseline B=candidate",
+  "timeout_seconds": 180,
+  "cases": [
+    "Runtime.ComputePressure",
+    "Runtime.ComputeFairness"
+  ],
+  "flag": "--pressure-long",
+  "processes": 32,
+  "rows": {
+    "pressure": 16,
+    "fairness": 80,
+    "transfers": 64
+  }
+}

@@ -47,7 +47,7 @@ struct FControlled final : IComputeBackend
 	std::array<FSlot, 2> Slots{};
 	bool bFair = false, bLose = false, bInvalid = false;
 	std::size_t Offers = 0, Granted = 0, Retired = 0, Busy = 0, Late = 0, Polls = 0;
-	std::size_t Reordered = 0, ShortAt = 0;
+	std::size_t Reordered = 0, SharedGrants = 0, ShortAt = 0;
 	std::uint64_t High = 0;
 
 	EComputeAdmission TrySubmit(FComputeTicket Ticket, const FComputeOperation& Op) noexcept override
@@ -59,9 +59,14 @@ struct FControlled final : IComputeBackend
 		{
 			if (Slot.Ticket.IsValid()) { continue; }
 			++Granted;
-			const auto Delay = bFair ? (Granted == 1 ? 0u : 1u) : (Job->In->Number % 2 == 0 ? 1u : 7u);
+			// A separate stream uses the other slot on every poll. Count the competing
+			// grants separately so this traffic cannot inflate the reported short position.
+			const bool Independent = bFair && Job->In->Number == 0;
+			if (bFair && !Independent) { ++SharedGrants; }
+			const auto Delay = bFair ? (Independent || SharedGrants == 1 ? 0u : 1u)
+				: (Job->In->Number % 2 == 0 ? 1u : 7u);
 			Slot = { Ticket, Job->In, Job->Out, Delay, !bFair && Granted % 5 == 0 };
-			if (bFair && Job->Key == 2) { ShortAt = Granted; }
+			if (bFair && Job->Key == 2) { ShortAt = SharedGrants; }
 			return EComputeAdmission::Accepted;
 		}
 		++Busy;
@@ -264,12 +269,50 @@ void Pressure(FCaseContext& Context)
 	MAHO_TEST_CHECK(Context, Device.Granted == Device.Retired && !Device.bInvalid && !FCell::Live.load());
 }
 
-void Fairness(FCaseContext& Context)
+void CancelBlocked(FCaseContext& Context, ICompute& Host, FControlled& Device, const FGraphFormat& G)
+{
+	auto& Graphs = Host.Graphs();
+	Device = {};
+	FGraphRequest Holder;
+	Holder.Values = { Key(1), Key(2) };
+	Holder.Sources.push_back(Cell({ 0, G }, 1)); // the owner stays active for seven pending polls
+	Holder.Implementations.push_back(Step(G, G));
+	Holder.Tasks.push_back({ 1, 1, { 0 }, { 1 } });
+	Holder.Targets.push_back({ 1, G });
+	auto Wide = Holder;
+	for (unsigned I = 2; I <= 64; ++I)
+	{
+		Wide.Values.push_back(Key(I + 1));
+		Wide.Tasks.push_back({ 1, 1, { 0 }, { I } });
+		Wide.Targets.push_back({ I, G });
+	}
+	FGraphResult A, B, C;
+	unsigned Calls = 0;
+	const auto Occupied = Graphs.Submit(Holder, [&](FGraphResult In) { ++Calls; A = std::move(In); });
+	const auto Blocked = Graphs.Submit(Wide, [&](FGraphResult In) { ++Calls; B = std::move(In); });
+	MAHO_TEST_REQUIRE(Context, Occupied.Ticket.IsValid() && Blocked.Ticket.IsValid() && Device.Granted == 1);
+	MAHO_TEST_REQUIRE(Context, Graphs.Cancel(Blocked.Ticket));
+	Host.Pump();
+	MAHO_TEST_REQUIRE(Context, Calls == 1 && B.Ticket == Blocked.Ticket && B.Status == EComputeStatus::Cancelled
+		&& B.Outputs.empty() && !B.DeviceTasks && Graphs.InFlight() == 1 && !Device.Retired);
+	const auto Retry = Graphs.Submit(Holder, [&](FGraphResult In) { ++Calls; C = std::move(In); });
+	MAHO_TEST_REQUIRE(Context, Retry.Ticket.IsValid() && !Graphs.Cancel(Blocked.Ticket) && Graphs.Cancel(Occupied.Ticket));
+	Host.Pump();
+	MAHO_TEST_CHECK(Context, Calls == 1 && Device.Granted == 1 && !Device.Retired);
+	Host.Drain();
+	MAHO_TEST_CHECK(Context, Calls == 3 && A.Ticket == Occupied.Ticket && A.Status == EComputeStatus::Cancelled
+		&& A.Outputs.empty() && A.DeviceTasks == 1);
+	MAHO_TEST_CHECK(Context, C.Ticket == Retry.Ticket && C.Status == EComputeStatus::Succeeded && C.DeviceTasks == 1
+		&& C.Outputs.size() == 1 && Contains(C.Outputs[0], Transform(1)) && Contains(Holder.Sources[0], 1));
+	MAHO_TEST_CHECK(Context, Device.Granted == 2 && Device.Retired == 2 && !Device.bInvalid && !Device.Busy);
+}
+
+void ExerciseQueues(FCaseContext& Context, bool Concurrent)
 {
 	FControlled Device;
 	FEngineConfig Config;
 	Config.NumWorkers = 1;
-	Config.ComputeCapacity = 2;
+	Config.ComputeCapacity = Concurrent ? 3 : 2;
 	FEngineRuntime Runtime;
 	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
 	auto* Host = GetService<ICompute>();
@@ -283,6 +326,7 @@ void Fairness(FCaseContext& Context)
 	// input. After the first grant each ticket needs exactly one pending poll before success.
 	for (unsigned Width : { 8u, 64u, 256u, 1024u, 4096u })
 	{
+		if (Concurrent && Width != 64) { continue; }
 		if (!Long && Width > 1024) { break; }
 		Device = {};
 		Device.bFair = true;
@@ -300,13 +344,26 @@ void Fairness(FCaseContext& Context)
 			Wide.Tasks.push_back({ 1, 1, { 0 }, { I } });
 			Wide.Targets.push_back({ I, G });
 		}
-		FGraphResult FanResult, ShortResult;
-		unsigned FanCount = 0, ShortCount = 0;
+		FGraphRequest Other;
+		if (Concurrent)
+		{
+			Other = Wide;
+			for (auto& Value : Other.Values) { Value.Object += Width + 2u; }
+			Other.Sources[0] = Cell({ 0, G }, 0);
+		}
+		FGraphResult FanResult, ShortResult, OtherResult;
+		unsigned FanCount = 0, ShortCount = 0, OtherCount = 0;
 		const auto Start = FClock::now();
 		const auto A = Graphs.Submit(Wide, [&](FGraphResult In) { ++FanCount; FanResult = std::move(In); });
 		const auto B = Graphs.Submit(Short, [&](FGraphResult In) { ++ShortCount; ShortResult = std::move(In); });
+		FGraphSubmission C;
+		if (Concurrent)
+		{
+			C = Graphs.Submit(Other, [&](FGraphResult In) { ++OtherCount; OtherResult = std::move(In); });
+			MAHO_TEST_REQUIRE(Context, C.Ticket.IsValid());
+		}
 		const auto Submitted = FClock::now();
-		MAHO_TEST_REQUIRE(Context, A.Ticket.IsValid() && B.Ticket.IsValid() && Device.Granted == 1);
+		MAHO_TEST_REQUIRE(Context, A.Ticket.IsValid() && B.Ticket.IsValid() && Device.SharedGrants == 1);
 		unsigned Pumps = 0;
 		while (Graphs.InFlight() && Pumps < 4 * Width + 8)
 		{
@@ -315,24 +372,41 @@ void Fairness(FCaseContext& Context)
 		}
 		const auto End = FClock::now();
 		MAHO_TEST_REQUIRE(Context, !Host->InFlight() && !Graphs.InFlight() && !Device.bInvalid);
-		MAHO_TEST_REQUIRE(Context, Device.Granted == Width + 1 && Device.Granted == Device.Retired
-			&& Device.ShortAt >= 2 && Device.ShortAt <= Width + 1 && !Device.Busy);
+		MAHO_TEST_REQUIRE(Context, Device.SharedGrants == Width + 1 && Device.Granted == Device.Retired
+			&& Device.Granted == Width + 1 + (Concurrent ? Width : 0u) && !Device.Busy);
+		// The wide graph can fill the initial physical slot and acquire it once more
+		// on the first sweep. The short graph must win the next available grant.
+		MAHO_TEST_CHECK(Context, Device.ShortAt >= 2 && Device.ShortAt <= 3);
+		if (Concurrent)
+		{
+			MAHO_TEST_CHECK(Context, OtherCount == 1 && OtherResult.Ticket == C.Ticket
+				&& OtherResult.Status == EComputeStatus::Succeeded && OtherResult.Outputs.size() == Width);
+			for (const auto& Out : OtherResult.Outputs) { MAHO_TEST_CHECK(Context, Contains(Out, Transform(0))); }
+		}
 		MAHO_TEST_CHECK(Context, FanCount == 1 && FanResult.Ticket == A.Ticket && FanResult.Outputs.size() == Width
 			&& FanResult.Status == EComputeStatus::Succeeded && FanResult.DeviceTasks == Width);
 		for (const auto& Out : FanResult.Outputs) { MAHO_TEST_CHECK(Context, Contains(Out, Transform(Width))); }
 		MAHO_TEST_CHECK(Context, ShortCount == 1 && ShortResult.Ticket == B.Ticket && ShortResult.Outputs.size() == 1
 			&& ShortResult.Status == EComputeStatus::Succeeded && Contains(ShortResult.Outputs[0], Transform(Width)));
 		MAHO_TEST_CHECK(Context, Contains(Wide.Sources[0], Width));
-		std::printf("fairness width=%u short_grant=%zu grants=%zu polls=%zu pumps=%u submit_us=%.3f "
-			"advance_us=%.3f total_us=%.3f\n", Width, Device.ShortAt, Device.Granted, Device.Polls, Pumps,
+		std::printf("%s width=%u short_grant=%zu grants=%zu polls=%zu pumps=%u submit_us=%.3f "
+			"advance_us=%.3f total_us=%.3f\n", Concurrent ? "fairness_three" : "fairness",
+			Width, Device.ShortAt, Device.Granted, Device.Polls, Pumps,
 			std::chrono::duration<double, std::micro>(Submitted - Start).count(),
 			std::chrono::duration<double, std::micro>(End - Submitted).count(),
 			std::chrono::duration<double, std::micro>(End - Start).count());
 	}
 
-	// Lossless synchronous layout conversions require no external work or device poll.
-	for (unsigned Length : { 1u, 4u, 32u, 128u })
+	if (!Concurrent)
 	{
+		CancelBlocked(Context, *Host, Device, G);
+		if (Context.IsAborted()) { return; }
+	}
+
+	// Lossless synchronous layout conversions require no external work or device poll.
+	for (unsigned Length : { 1u, 4u, 32u, 128u, 512u })
+	{
+		if (Concurrent || (!Long && Length > 128)) { break; }
 		FGraphRequest R;
 		R.Values = { Key(1) };
 		R.Sources.push_back(Cell({ 0, HostFormat }, Length));
@@ -357,14 +431,57 @@ void Fairness(FCaseContext& Context)
 		}
 		const auto End = FClock::now();
 		MAHO_TEST_REQUIRE(Context, Calls == 1 && Done.Ticket == Offer.Ticket && Done.Status == EComputeStatus::Succeeded);
+		// A one-wide synchronous chain may add one capacity window per sweep including
+		// submission. Completion still belongs to a pump, never to the submit call.
+		const auto Window = Config.ComputeCapacity + 1;
+		const auto ExpectedPumps = (Length - 1) / Window;
+		MAHO_TEST_CHECK(Context, Pumps == (ExpectedPumps ? ExpectedPumps : 1u));
 		MAHO_TEST_CHECK(Context, Done.Transfers == Length && Done.TransferBytes == Length * sizeof(unsigned)
 			&& !Done.CpuTasks && !Done.DeviceTasks && Done.Outputs.size() == 1 && Contains(Done.Outputs[0], Length));
 		std::printf("transfers length=%u pumps=%u total_us=%.3f\n", Length, Pumps,
 			std::chrono::duration<double, std::micro>(End - Start).count());
+		if (Length == 4)
+		{
+			// Fill the physical ring with unrelated, delayed work. Both synchronous graphs
+			// must still finish in one pump and see accurate graph counts inside callbacks.
+			Device = {};
+			unsigned Physical = 0, Synchronous = 0;
+			for (unsigned I = 0; I < 2; ++I)
+			{
+				FJob Job{ std::make_shared<FCell>(1u), std::make_shared<FCell>(0u), 1 };
+				const auto Ticket = Host->Submit(G.Generation, FComputeOperation::Make(std::move(Job)),
+					[&](FComputeResult Result)
+					{
+						++Physical;
+						MAHO_TEST_CHECK(Context, Result.Status == EComputeStatus::Succeeded);
+					});
+				MAHO_TEST_REQUIRE(Context, Ticket.Ticket.IsValid());
+			}
+			for (unsigned I = 0; I < 2; ++I)
+			{
+				const auto Ticket = Graphs.Submit(R, [&](FGraphResult In)
+				{
+					MAHO_TEST_CHECK(Context, Graphs.InFlight() == 2 - Synchronous && In.Status == EComputeStatus::Succeeded
+						&& In.Transfers == Length && In.Outputs.size() == 1 && Contains(In.Outputs[0], Length));
+					++Synchronous;
+				});
+				MAHO_TEST_REQUIRE(Context, Ticket.Ticket.IsValid());
+			}
+			Host->Pump();
+			MAHO_TEST_CHECK(Context, Synchronous == 2 && Physical == 0 && Host->InFlight() == 2);
+			Host->Drain();
+			MAHO_TEST_CHECK(Context, Physical == 2 && Synchronous == 2 && !Device.bInvalid);
+		}
 	}
 	Registration.Reset();
 	Runtime.Shutdown();
 	MAHO_TEST_CHECK(Context, !FCell::Live.load());
+}
+
+void Fairness(FCaseContext& Context)
+{
+	ExerciseQueues(Context, false);
+	if (!Context.IsAborted()) { ExerciseQueues(Context, true); }
 }
 
 } // namespace

@@ -29,3 +29,5 @@ python -B Tools/CompareRuntime.py --help
 ```
 
 [设计与判据](docs/SCHEDULING_DESIGN.md)说明时间和内存的统计边界。压力用例注入取消、失败、晚到票据和换代，预期的拒绝与错误是对契约的测试。任何非预期状态、错误结果或重复交付都会使程序失败。独立微基准使用 Release 统计分配与耗时，测试程序和基准不随 Shipping 一起输出。
+
+[实测报告与数据索引](docs/RUNTIME_BENCHMARK.md) 包含优化前后独立对照、回归结果、未消除的开销与复测步骤。
