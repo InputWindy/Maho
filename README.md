@@ -35,3 +35,7 @@ python -B Tools/CompareRuntime.py --help
 [第二轮归因](docs/DISPATCH_ATTRIBUTION.md) 分离空闲队列探测、通知、访问账本与图宿主开销。[第二轮前后对照](docs/RUNTIME_R2.md) 以 6079b07 为基线，记录端口存储复用后的分配、延迟、吞吐和压力结果。
 
 [第三轮候选与三方复核](docs/RUNTIME_R3.md) 记录只读规划、同步转换和完整图的交叉验证。第三轮候选未采用，代码保留第二轮版本。
+
+## Runtime 重设计
+
+[从计算行为推导调度模型](docs/MAHO_SCHEDULING_MODEL.md)说明四元组的适用范围。[目标设计](docs/RUNTIME_REDESIGN.md)确定统一驱动、分域执行、异步完成和交付的边界。[行为验收规约](docs/RUNTIME_REDESIGN_ACCEPTANCE.md)列出手工推演、兼容要求和后续逐轮压测方法。重设计尚未实现，既有报告对应先前代码。
