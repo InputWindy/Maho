@@ -1,0 +1,17 @@
+{
+  "status": "complete",
+  "processes": 80,
+  "samples": 104000,
+  "sha256": {
+    "baseline": {
+      "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "a57ffda7947ae856d86ca698aad1367c7f835eddc0726cec76311bbba8e7316a"
+    },
+    "candidate": {
+      "MahoRuntimeBench.exe": "b6fe09d4dca1590ec2007de161bcae485d537c730f61bf92acba7dbe0251bf3e",
+      "MahoCore.dll": "13f6a02749d98f8bc2dbcf5bc557a041c1ba79f04f17556d6fdd92f64cdd9808",
+      "MahoRuntime.dll": "89150a34b78013f1e3e64b2202443c22789d36d79b111aa64c0b6df24430a4aa"
+    }
+  }
+}
