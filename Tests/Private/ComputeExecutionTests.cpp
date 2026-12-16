@@ -400,6 +400,276 @@ void Retirement(FCaseContext& Context)
 	MAHO_TEST_CHECK(Context, Graphs.Submit(R, Record).Admission == EComputeAdmission::Closed);
 }
 
+// RUNTIME_REDESIGN_ACCEPTANCE, section 1. Wait only for an isolated CPU stage.
+// The backend has no clock: each Pump below must advance exactly one observable step.
+void RoundTrip(FCaseContext& Context)
+{
+	FDelayed Device;
+	FEngineConfig Config;
+	Config.NumWorkers = 1;
+	Config.ComputeCapacity = 1;
+	FEngineRuntime Runtime;
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	auto* Host = GetService<ICompute>();
+	MAHO_TEST_REQUIRE(Context, Host);
+	auto& Tasks = *Runtime.GetTaskSystem();
+	Tasks.Advance(1);
+	auto& Graphs = Host->Graphs();
+	const auto Driver = std::this_thread::get_id();
+
+	unsigned Cpu = 0, Dispatches = 0, Copies = 0, Delivered = 0;
+	FGraphResult Result;
+	FComputeRegistration Registration;
+	MAHO_TEST_REQUIRE(Context, Registration.Bind(*Host, "Device", Device));
+	const FGraphFormat G{ 1, sizeof(int), "Device", Host->FindBackend("Device") };
+	const auto Copy = [&](const FGraphFormat& From, const FGraphFormat& To)
+	{
+		auto Impl = Transfer(From, To);
+		Impl.Prepare = [Prepare = std::move(Impl.Prepare), &Copies](const auto& Call, auto Inputs, auto Outputs)
+		{
+			++Copies;
+			return Prepare(Call, Inputs, Outputs);
+		};
+		return Impl;
+	};
+	auto R = One(KHost, Cpu);
+	R.Values.insert(R.Values.end(), { Key(3), Key(4) });
+	R.Tasks[0].RequiredBackend = "CPU";
+	R.Tasks.push_back({ 1, 1, { 1 }, { 2 }, {}, "Device" });
+	R.Tasks.push_back({ 1, 1, { 2 }, { 3 }, {}, "CPU" });
+	R.Implementations.insert(R.Implementations.end(), { Increment(G, Dispatches), Copy(KHost, G), Copy(G, KHost) });
+	R.Targets.front().Value = 3;
+
+	using EStatus = EComputeStatus;
+	struct FScenario
+	{
+		EStatus Report;
+		EStatus Expected;
+	};
+	constexpr FScenario Scenarios[] = {
+		{ EStatus::Succeeded, EStatus::Succeeded },
+		{ EStatus::Succeeded, EStatus::Cancelled },
+		{ EStatus::Failed, EStatus::Failed },
+		{ EStatus::DeviceLost, EStatus::DeviceLost }
+	};
+	FComputeTicket Previous;
+	for (const auto& Scenario : Scenarios)
+	{
+		const bool bCancel = Scenario.Expected != EStatus::Succeeded;
+		Cpu = Dispatches = Copies = Delivered = 0;
+		Device.Status = Scenario.Report;
+		Device.bCancelled = false;
+		const auto Before = Device.Offers;
+		const auto Submission = Graphs.Submit(R, [&](FGraphResult Done)
+		{
+			++Delivered;
+			MAHO_TEST_CHECK(Context, std::this_thread::get_id() == Driver);
+			MAHO_TEST_CHECK(Context, Host->InFlight() == 0 && Graphs.InFlight() == 1);
+			Result = std::move(Done);
+		});
+		MAHO_TEST_REQUIRE(Context, Submission.Admission == EComputeAdmission::Accepted && Submission.Ticket.IsValid());
+		Tasks.Wait();
+		MAHO_TEST_CHECK(Context, Cpu == 1 && !Dispatches && !Copies && !Delivered);
+		MAHO_TEST_CHECK(Context, Host->InFlight() == 1 && Graphs.InFlight() == 1);
+		MAHO_TEST_CHECK(Context, Host->Pump() == 1);
+		const auto Physical = Device.Active;
+		MAHO_TEST_REQUIRE(Context, Physical.IsValid() && Physical.Generation == G.Generation && Physical != Previous);
+		{
+			const auto Input = Device.Input.lock();
+			MAHO_TEST_CHECK(Context, Input && *Input == 41);
+		}
+		const auto CheckPending = [&]
+		{
+			MAHO_TEST_CHECK(Context, Host->Pump() == 0 && !Delivered);
+			MAHO_TEST_CHECK(Context, Cpu == 1 && Dispatches == 1 && Copies == 1 && Device.Offers == Before + 1);
+			MAHO_TEST_CHECK(Context, Device.Active == Physical && !Device.Input.expired() && !Device.Output.expired());
+			MAHO_TEST_CHECK(Context, Host->InFlight() == 1 && Graphs.InFlight() == 1);
+		};
+		Device.Stale = { Submission.Ticket.Generation, Physical.Sequence };
+		CheckPending();
+		if (Previous.IsValid())
+		{
+			Device.Stale = Previous;
+			CheckPending();
+		}
+		Previous = Physical;
+		if (bCancel)
+		{
+			MAHO_TEST_CHECK(Context, Graphs.Cancel(Submission.Ticket) && !Graphs.Cancel(Submission.Ticket));
+		}
+		Device.Wait = 1;
+		CheckPending();
+		MAHO_TEST_CHECK(Context, Device.bCancelled == bCancel && !Device.Wait && !Device.bInvalid);
+
+		// With cancellation this retires the device and the graph. Otherwise
+		// it retires just the device and launches the final CPU consumer.
+		MAHO_TEST_CHECK(Context, Host->Pump() == (bCancel ? 2u : 1u));
+		MAHO_TEST_CHECK(Context, !Device.Active.IsValid() && !Device.bInvalid);
+		if (!bCancel)
+		{
+			MAHO_TEST_CHECK(Context, !Delivered && Host->InFlight() == 1 && Graphs.InFlight() == 1);
+			Tasks.Wait();
+			MAHO_TEST_CHECK(Context, Host->Pump() == 2);
+		}
+		MAHO_TEST_CHECK(Context, Delivered == 1 && !Host->InFlight() && !Graphs.InFlight());
+		Host->Drain();
+		MAHO_TEST_CHECK(Context, Delivered == 1 && Result.Ticket == Submission.Ticket && Result.Status == Scenario.Expected);
+		MAHO_TEST_CHECK(Context, Device.Input.expired() && Device.Output.expired() && Dispatches == 1 && Device.Offers == Before + 1);
+		MAHO_TEST_CHECK(Context, Cpu == (bCancel ? 1u : 2u) && Copies == Cpu);
+		MAHO_TEST_CHECK(Context, Result.CpuTasks == Cpu && Result.DeviceTasks == 1
+			&& Result.Transfers == Copies && Result.TransferBytes == Copies * sizeof(int));
+		if (bCancel) { MAHO_TEST_CHECK(Context, Result.Outputs.empty()); }
+		else
+		{
+			MAHO_TEST_CHECK(Context, Result.Outputs.size() == 1 && Result.Outputs.front().Target == R.Targets.front()
+				&& Read(Result.Outputs.front()) == 43);
+		}
+	}
+}
+
+// A pending physical operation must still resolve to its original graph
+// after both the live slot order and the list of graph instances have changed.
+void MixedRetirement(FCaseContext& Context)
+{
+	FDelayed Direct, Fast, Slow;
+	unsigned Prepared = 0;
+	FComputeOperation Private;
+	struct FObservation
+	{
+		FComputeTicket Ticket;
+		EComputeStatus Status;
+		std::size_t Physical, Graphs;
+	};
+	std::vector<FObservation> Events;
+	FEngineConfig Config;
+	Config.NumWorkers = 1;
+	Config.ComputeCapacity = 3;
+	FEngineRuntime Runtime;
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	auto* Host = GetService<ICompute>();
+	MAHO_TEST_REQUIRE(Context, Host);
+	auto& Graphs = Host->Graphs();
+	FComputeRegistration A, B, C;
+	MAHO_TEST_REQUIRE(Context, A.Bind(*Host, "Direct", Direct) && B.Bind(*Host, "Fast", Fast) && C.Bind(*Host, "Slow", Slow));
+	const auto DirectId = Host->FindBackend("Direct");
+	const FGraphFormat F{ 1, sizeof(int), "Fast", Host->FindBackend("Fast") };
+	const FGraphFormat S{ 1, sizeof(int), "Slow", Host->FindBackend("Slow") };
+	const auto Record = [&](FGraphResult Done)
+	{
+		Events.push_back({ Done.Ticket, Done.Status, Host->InFlight(), Graphs.InFlight() });
+		MAHO_TEST_CHECK(Context, Done.DeviceTasks == 1);
+		if (Done.Status == EComputeStatus::Succeeded)
+		{
+			MAHO_TEST_CHECK(Context, Done.Outputs.size() == 1 && Read(Done.Outputs.front()) == 41);
+		}
+		else { MAHO_TEST_CHECK(Context, Done.Outputs.empty()); }
+	};
+	const auto SubmitDirect = [&](bool bThrow)
+	{
+		auto Op = FComputeOperation::Make(FIncrement{ std::make_shared<int>(60), std::make_shared<int>(0) });
+		return Host->Submit(DirectId, std::move(Op), [&, bThrow](FComputeResult Done)
+		{
+			Events.push_back({ Done.Ticket, Done.Status, Host->InFlight(), Graphs.InFlight() });
+			const auto Value = Direct.Output.lock();
+			MAHO_TEST_CHECK(Context, Value && *Value == 61);
+			if (bThrow) { throw std::runtime_error("direct callback"); }
+		});
+	};
+	const auto First = SubmitDirect(true);
+	auto Producer = One(F, Prepared);
+	auto& Factory = Producer.Implementations.front().Prepare;
+	Factory = [Prepare = std::move(Factory), &Private](const auto& Call, auto Inputs, auto Outputs)
+	{
+		auto Work = Prepare(Call, Inputs, Outputs);
+		Private = Work.Outputs.front().Storage;
+		return Work;
+	};
+	const auto Quick = Graphs.Submit(std::move(Producer), Record);
+	MAHO_TEST_REQUIRE(Context, First.Ticket.IsValid() && Quick.Ticket.IsValid() && Private);
+
+	// The envelope is already a private output. Capacity is available, but
+	// admitting this same envelope as an immutable source would expose a write.
+	auto Alias = One(F, Prepared);
+	Alias.Values = { Key(2), Key(3) };
+	Alias.Sources.front().Storage = std::move(Private);
+	const auto Bad = Graphs.Submit(std::move(Alias), Record);
+	MAHO_TEST_CHECK(Context, Bad.Admission == EComputeAdmission::Invalid && Bad.Error == EGraphError::Invalid
+		&& !Bad.Ticket.IsValid() && Prepared == 1 && Graphs.InFlight() == 1 && Host->InFlight() == 2);
+
+	Slow.Wait = 2;
+	const auto Pending = Graphs.Submit(One(S, Prepared), Record);
+	MAHO_TEST_REQUIRE(Context, Pending.Ticket.IsValid() && Events.empty());
+	MAHO_TEST_CHECK(Context, Host->Pump() == 3 && Slow.Wait == 1 && Direct.Output.expired());
+	MAHO_TEST_REQUIRE(Context, Events.size() == 2);
+	MAHO_TEST_CHECK(Context, Events[0].Ticket == First.Ticket && Events[0].Status == EComputeStatus::Succeeded
+		&& Events[0].Physical == 3 && Events[0].Graphs == 2);
+	MAHO_TEST_CHECK(Context, Events[1].Ticket == Quick.Ticket && Events[1].Status == EComputeStatus::Succeeded
+		&& Events[1].Physical == 1 && Events[1].Graphs == 2);
+	MAHO_TEST_CHECK(Context, Host->InFlight() == 1 && Graphs.InFlight() == 1);
+
+	// Reuse both free slots, with the previous graph slot now serving a direct request.
+	const auto Next = SubmitDirect(false);
+	Fast.Wait = 1;
+	const auto Last = Graphs.Submit(One(F, Prepared), Record);
+	MAHO_TEST_REQUIRE(Context, Next.Ticket.IsValid() && Last.Ticket.IsValid());
+	MAHO_TEST_CHECK(Context, !Host->Cancel(First.Ticket) && !Graphs.Cancel(Quick.Ticket));
+	MAHO_TEST_CHECK(Context, Graphs.Cancel(Pending.Ticket));
+	MAHO_TEST_CHECK(Context, Host->Pump() == 1 && Slow.bCancelled && !Direct.bCancelled && !Fast.bCancelled);
+	MAHO_TEST_REQUIRE(Context, Events.size() == 3);
+	MAHO_TEST_CHECK(Context, Events[2].Ticket == Next.Ticket && Events[2].Status == EComputeStatus::Succeeded
+		&& Events[2].Physical == 3 && Events[2].Graphs == 2);
+	MAHO_TEST_CHECK(Context, Host->Pump() == 4);
+	Host->Drain();
+	MAHO_TEST_REQUIRE(Context, Events.size() == 5);
+	MAHO_TEST_CHECK(Context, Events[3].Ticket == Pending.Ticket && Events[3].Status == EComputeStatus::Cancelled
+		&& Events[3].Physical == 0 && Events[3].Graphs == 2);
+	MAHO_TEST_CHECK(Context, Events[4].Ticket == Last.Ticket && Events[4].Status == EComputeStatus::Succeeded
+		&& Events[4].Physical == 0 && Events[4].Graphs == 1);
+	MAHO_TEST_CHECK(Context, !Host->InFlight() && !Graphs.InFlight() && Prepared == 3);
+	MAHO_TEST_CHECK(Context, !Direct.bInvalid && !Fast.bInvalid && !Slow.bInvalid);
+}
+
+void PreparedRetry(FCaseContext& Context)
+{
+	FDelayed Device;
+	unsigned Prepared = 0;
+	std::vector<FComputeTicket> Delivered;
+	FEngineConfig Config;
+	Config.NumWorkers = 1;
+	Config.ComputeCapacity = 2;
+	FEngineRuntime Runtime;
+	MAHO_TEST_REQUIRE(Context, Runtime.Initialize(Context.GetArgc(), Context.GetArgv(), Config));
+	auto* Host = GetService<ICompute>();
+	MAHO_TEST_REQUIRE(Context, Host);
+	auto& Graphs = Host->Graphs();
+	FComputeRegistration Registration;
+	MAHO_TEST_REQUIRE(Context, Registration.Bind(*Host, "Device", Device));
+	auto R = One({ 1, sizeof(int), "Device", Host->FindBackend("Device") }, Prepared);
+	const auto Record = [&](FGraphResult Done)
+	{
+		Delivered.push_back(Done.Ticket);
+		MAHO_TEST_CHECK(Context, Done.Status == EComputeStatus::Succeeded && Done.DeviceTasks == 1
+			&& Done.Outputs.size() == 1 && Read(Done.Outputs.front()) == 41);
+	};
+
+	// The first run retains its factory result across Busy. The second run
+	// borrows the same source before the first run retries, leaving one free slot.
+	Device.Response = EComputeAdmission::Busy;
+	const auto First = Graphs.Submit(R, Record);
+	MAHO_TEST_REQUIRE(Context, First.Ticket.IsValid() && Prepared == 1 && Device.Offers == 1 && !Host->InFlight());
+	Device.Response = EComputeAdmission::Accepted;
+	Device.Wait = 1;
+	const auto Second = Graphs.Submit(R, Record);
+	MAHO_TEST_REQUIRE(Context, Second.Ticket.IsValid() && Prepared == 2 && Device.Offers == 2 && Host->InFlight() == 1);
+	MAHO_TEST_CHECK(Context, Host->Pump() == 0 && Prepared == 2 && Device.Offers == 2 && Delivered.empty());
+	MAHO_TEST_CHECK(Context, Host->Pump() == 2 && Prepared == 2 && Device.Offers == 3 && Host->InFlight() == 1);
+	MAHO_TEST_CHECK(Context, Delivered.size() == 1 && Delivered[0] == Second.Ticket);
+	MAHO_TEST_CHECK(Context, Host->Pump() == 2 && !Graphs.InFlight() && !Host->InFlight());
+	Host->Drain();
+	MAHO_TEST_CHECK(Context, Delivered.size() == 2 && Delivered[1] == First.Ticket);
+	MAHO_TEST_CHECK(Context, Prepared == 2 && Device.Offers == 3 && !Device.bInvalid);
+}
+
 void Profile(FCaseContext& Context)
 {
 	using namespace std::chrono_literals;
@@ -608,4 +878,7 @@ MAHO_TEST_CASE("Runtime.ComputeExecution", Execution)
 MAHO_TEST_CASE("Runtime.ComputePortMapping", PortMapping)
 MAHO_TEST_CASE("Runtime.ComputeProfile", Profile)
 MAHO_TEST_CASE("Runtime.ComputeGraphRetirement", Retirement)
+MAHO_TEST_CASE("Runtime.ComputeRoundTrip", RoundTrip)
+MAHO_TEST_CASE("Runtime.ComputeMixedRetirement", MixedRetirement)
+MAHO_TEST_CASE("Runtime.ComputePreparedRetry", PreparedRetry)
 MAHO_TEST_CASE("Runtime.ComputeGraphFailure", Failure)

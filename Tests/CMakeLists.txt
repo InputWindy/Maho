@@ -43,6 +43,9 @@ maho_add_contract_test("Runtime.ComputeIncremental"         Private/ComputeHisto
 maho_add_contract_test("Runtime.ComputeExecution"           Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputePortMapping"         Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeGraphRetirement"     Private/ComputeExecutionTests.cpp)
+maho_add_contract_test("Runtime.ComputeRoundTrip"           Private/ComputeExecutionTests.cpp)
+maho_add_contract_test("Runtime.ComputeMixedRetirement"     Private/ComputeExecutionTests.cpp)
+maho_add_contract_test("Runtime.ComputePreparedRetry"       Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeGraphFailure"        Private/ComputeExecutionTests.cpp)
 maho_add_contract_test("Runtime.ComputeProfile"             Private/ComputeExecutionTests.cpp)
 
