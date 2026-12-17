@@ -183,10 +183,10 @@ class ISurfaceResolve;
 class IDirectLighting;
 class IIndirectLighting;
 
-class IGpuSceneV13
+class IGpuSceneV14
 {
 public:
-	virtual ~IGpuSceneV13() = default;
+	virtual ~IGpuSceneV14() = default;
 	[[nodiscard]] virtual std::unique_ptr<IScene> CreateScene() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IVertexFactory> CreateVertexFactory() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IDepthRaster> CreateDepthRaster() = 0;
@@ -196,5 +196,5 @@ public:
 	[[nodiscard]] virtual std::unique_ptr<IDirectLighting> CreateDirectLighting() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IIndirectLighting> CreateIndirectLighting() = 0;
 };
-using IGpuScene = IGpuSceneV13;
+using IGpuScene = IGpuSceneV14;
 } // namespace Maho::GpuScene

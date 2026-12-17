@@ -72,7 +72,7 @@ struct FViewCulling
 		return Programs("GpuScene.ViewInstance",8,false,Instance) &&
 			Programs("GpuScene.ViewArgs",3,false,Args) &&
 			Programs("GpuScene.ViewTree",8,false,Tree) &&
-			(!Budget.ShadowCasters || Programs("GpuScene.ViewCasters",8,false,Casters)) &&
+			(!Budget.ShadowCasters || Budget.VirtualShadowMap || Programs("GpuScene.ViewCasters",8,false,Casters)) &&
 			Programs("GpuScene.ViewPart",8,false,Part);
 	}
 
@@ -87,7 +87,7 @@ struct FViewCulling
 			{R.At(0,0),R.At(1,0),R.At(2,0)}, {R.At(0,1),R.At(1,1),R.At(2,1)},
 			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},Camera.NearZ,Camera.FarZ,
 			P.At(0,0),-P.At(1,1),-P.At(1,1)*(0.5f*float(Camera.Height)),Camera.PixelError,
-			Budget.Instances,Budget.Parts,Budget.Demands,Budget.ShadowCasters?2u:0u};
+			Budget.Instances,Budget.Parts,Budget.Demands,Budget.VirtualShadowMap?6u:Budget.ShadowCasters?2u:0u};
 
 		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;
@@ -115,7 +115,7 @@ struct FViewCulling
 		Stage.Pipeline = Tree;
 		Stage.Indirect = F.TreeArguments;
 		if (!Stage.Add(G,"View.Tree",Work)) return false;
-		if (Budget.ShadowCasters)
+		if (Budget.ShadowCasters && !Budget.VirtualShadowMap)
 		{
 			// The tree has published the complete slot map. Direct dispatch
 			// includes sparse slots. PartArgs observes the same fault latch.

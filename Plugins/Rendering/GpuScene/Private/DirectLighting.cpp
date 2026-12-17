@@ -16,6 +16,7 @@ struct FDirectPending
 	FRHIFrameReceipt Receipt;
 	U64 TermOffset{}, PixelOffset{}, ShadowOffset{}, ReportOffset{}, VisibleTermOffset{}, VisiblePixelOffset{};
 	U32 Casters{}, SceneSlots{};
+	U64 MetaOffset{}, DepthOffset{};
 };
 
 bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
@@ -104,6 +105,64 @@ bool CheckPixels(const FDirectResult& R)
 		Unresolved==R.Unresolved && Coincident==R.Coincident && Lit==R.Lit && Contributions==R.Contributions;
 }
 
+// Reconstruct the inverse map for every physical page. Aliases are legal
+// only when a strictly coarser level owns the same projection footprint.
+bool CheckVsmTable(const FVsmReport& R)
+{
+	const auto& H = R.Header;
+	if (!std::equal(H.begin(),H.end(),R.Meta.begin())) return false;
+	std::vector<U32> Owners(H[7],KInvalid);
+	constexpr U32 Pages = KVsmPagesPerAxis*KVsmPagesPerAxis;
+	for (U32 I=KVsmTableBase; I<KVsmTableEnd; ++I)
+	{
+		const U32 Entry = R.Meta[I];
+		if (!Entry) continue;
+		const U32 Page = Entry&0xfffffu;
+		const U32 Offset = (Entry>>20)&63u;
+		const U32 Level = (I-KVsmTableBase)/Pages;
+		if ((Entry&0xbc000000u)!=0x80000000u || Page>=Owners.size() || Offset>=KVsmLevels-Level ||
+			(((Entry>>30)&1u)!=0)!=(Offset==0)) return false;
+		if (!Offset)
+		{
+			if (Owners[Page]!=KInvalid) return false;
+			Owners[Page] = I;
+			continue;
+		}
+		// Signed page translations are independent of float sampling.
+		std::int64_t X = (I-KVsmTableBase)%KVsmPagesPerAxis;
+		std::int64_t Y = (I-KVsmTableBase)%Pages/KVsmPagesPerAxis;
+		for (U32 K=Level; K<Level+Offset; ++K)
+		{
+			const auto* L = R.Meta.data()+KVsmHeaderWords+K*KVsmLevelWords;
+			X = X/2+std::bit_cast<std::int32_t>(L[7]);
+			Y = Y/2+std::bit_cast<std::int32_t>(L[8]);
+			if (X<0 || Y<0 || X>=KVsmPagesPerAxis || Y>=KVsmPagesPerAxis) return false;
+		}
+		const U32 Coarse = KVsmTableBase+(Level+Offset)*Pages+U32(Y)*KVsmPagesPerAxis+U32(X);
+		if (R.Meta[Coarse]!=(0xc0000000u|Page)) return false;
+	}
+	return std::ranges::find(Owners,KInvalid)==Owners.end();
+}
+
+bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& Error)
+{
+	const auto& B = P.Frame.Vsm.Budget;
+	const auto& V = R.Vsm.Header;
+	const auto& H = R.ShadowHeader;
+	if (V[1] || V[17]) return Fail(Error,std::format(
+		"VSM fault {} in view {} ({} pages requested, {} mapped, {} unserved, {} tasks)",
+		V[1],R.View,V[6],V[7],V[17],V[9]));
+	if (V[0]!=KVsmVersion || V[2]!=B.Pages || V[3]!=B.Clusters || V[4]>R.HighWater ||
+		V[7]>V[6] || V[7]>B.Pages || V[8]!=P.Casters || V[9]>B.Clusters ||
+		V[10]>128ull*V[9] || V[13]>V[12] || V[16]>H[16] || Float(V[36])!=B.ResolutionLodBias ||
+		Float(V[37])!=B.NormalBias || V[38]!=static_cast<U32>(B.FilterType) ||
+		(!V[4] && (V[6] || H[16])) || (!V[7] && (V[9] || H[16])) ||
+		!std::equal(V.begin()+12,V.begin()+16,H.begin()+18) ||
+		!std::all_of(H.begin()+24,H.end(),[](U32 X){ return X==0; }))
+		return Fail(Error,"VSM publication or page, task and coverage counts invalid");
+	return true;
+}
+
 bool CheckShadowHeader(const FDirectPending& P,const FDirectResult& R,const FDirectResult& S,std::string& Error)
 {
 	const auto& H = R.ShadowHeader;
@@ -117,17 +176,18 @@ bool CheckShadowHeader(const FDirectPending& P,const FDirectResult& R,const FDir
 	const U64 Probes = Pair(H[24],H[25]), Visits = Pair(H[26],H[27]);
 	const U64 Blocks = ViewBlockCount(P.SceneSlots);
 	const U64 Rays = H[16], Blocked = H[17];
-	if (Blocked>Rays || P.Casters>P.SceneSlots || Blocks>KMaxWords/KViewBlockWords ||
+	const bool Vsm = P.Frame.Vsm.Budget.Pages!=0;
+	if (!Vsm && (Blocked>Rays || P.Casters>P.SceneSlots || Blocks>KMaxWords/KViewBlockWords ||
 		Probes<(Rays-Blocked)*Blocks+Blocked || Probes>Rays*Blocks*KViewBlockNodes ||
 		Visits<Blocked || Visits>Probes || Visits>Rays*P.Casters ||
-		(!P.Casters && Probes!=Rays*Blocks))
+		(!P.Casters && Probes!=Rays*Blocks)))
 		return Fail(Error,"Shadow hierarchy traversal counts invalid");
 	// Only the energy and its positive counts may change between evaluations.
 	// An accepted masked hit terminates one ray. Transparent hits do not.
 	if (!std::equal(R.Header.begin(),R.Header.begin()+24,S.Header.begin()) ||
 		R.DirectionalTests!=S.DirectionalTests || R.LocalTests!=S.LocalTests ||
 		S.Lit>R.Lit || S.Contributions+H[17]!=R.Contributions || H[17]>H[16] ||
-		H[16]>R.Contributions || H[19]>H[18] || H[18]-H[19]>H[17] ||
+		H[16]>R.Contributions || H[19]>H[18] || (!Vsm && H[18]-H[19]>H[17]) ||
 		(!H[16] && H[18]) || (!P.Casters && (H[17] || H[18])))
 		return Fail(Error,"Shadow receiver or light counts invalid");
 	if (H[20]>H[18] || (!R.TextureSnapshot && H[20]) ||
@@ -149,9 +209,10 @@ bool CheckMaskWitnesses(const FDirectPending& P,const FDirectResult& R,const U32
 		if (Pixel>=H[23] || Slot>=R.HighWater || A[2]>=P.SceneSlots ||
 			A[4]>=128 || !(Flags&3u) || (Flags&~127u) || Levels>2) return false;
 		const U32 Bit = 1u<<(Slot%32);
-		const auto* Mask = Rows+Pixel*Stride+KShadowPixelWords+Slot/32;
+		const auto* Row = Rows+Pixel*Stride+KShadowPixelWords;
+		const U32 Occlusion = (Row[W+Slot/2]>>(16u*(Slot%2)))&0xffffu;
 		const bool Sampled = (Flags&16u)!=0, Passed = (Flags&32u)!=0;
-		if (!(Mask[0]&Bit) || (Passed && !(Mask[W]&Bit)) ||
+		if (!(Row[Slot/32]&Bit) || (Passed && Occlusion!=65535u) ||
 			Sampled!=((Flags&12u)==12u) || Sampled!=(Levels!=0) || bool(Flags&8u)!=(A[17]!=KInvalid))
 			return false;
 		for (U32 J=8; J<=16; ++J) if (!std::isfinite(Float(A[J]))) return false;
@@ -175,7 +236,8 @@ bool CheckMaskWitnesses(const FDirectPending& P,const FDirectResult& R,const U32
 bool CheckShadowPixels(const FDirectPending& P,const FDirectResult& R,const FDirectResult& S)
 {
 	const U32 W = ShadowMaskWords(R.HighWater);
-	const U32 Stride = KShadowPixelWords+2*W;
+	const U32 F = ShadowFactorWords(R.HighWater);
+	const U32 Stride = KShadowPixelWords+W+F;
 	const auto* Lights = R.Shadow.data()+ShadowWords(0,0,true);
 	const auto* Rows = Lights+KShadowLightWords*R.HighWater;
 	const auto& H = R.ShadowHeader;
@@ -201,18 +263,35 @@ bool CheckShadowPixels(const FDirectPending& P,const FDirectResult& R,const FDir
 		if ((A[9]>>7)>=P.SceneSlots) return false;
 		for (U32 J=0; J<9; ++J) if (!std::isfinite(Float(A[J]))) return false;
 		U32 Requested{}, Hits{};
+		const auto* Request = A+KShadowPixelWords;
+		const auto* Factor = Request+W;
 		for (U32 J=0; J<W; ++J)
 		{
-			const U32 Request = A[KShadowPixelWords+J], Hit = A[KShadowPixelWords+W+J];
-			if ((Request&~Eligible[J]) || (Hit&~Request)) return false;
-			Requested += U32(std::popcount(Request));
-			Hits += U32(std::popcount(Hit));
+			if (Request[J]&~Eligible[J]) return false;
+			Requested += U32(std::popcount(Request[J]));
 		}
+		for (U32 Slot=0; Slot<R.HighWater; ++Slot)
+		{
+			const U32 Occlusion = (Factor[Slot/2]>>(16u*(Slot%2)))&0xffffu;
+			if (!(Request[Slot/32]&(1u<<(Slot%32))))
+			{
+				if (Occlusion) return false;
+				continue;
+			}
+			Hits += U32(Occlusion==65535u);
+		}
+		if (R.HighWater&1u && Factor[F-1u]>>16u) return false;
 		if (Requested>Before[7] || After[7]+Hits!=Before[7]) return false;
 		Rays += Requested;
 		Blocked += Hits;
 	}
-	return Rays==H[16] && Blocked==H[17] && CheckMaskWitnesses(P,R,Rows,Stride);
+	if (Rays!=H[16] || Blocked!=H[17]) return false;
+	if (!P.Frame.Vsm.Budget.Pages) return CheckMaskWitnesses(P,R,Rows,Stride);
+	if (!std::all_of(R.Shadow.data()+KShadowHeaderWords,Lights,[](U32 X){ return X==0; })) return false;
+	const U32 Light = R.Vsm.Header[4];
+	if (!Light) return !Rays;
+	const auto* Source = Lights+(Light-1)*KShadowLightWords;
+	return Source[1]==0 && (Source[0]&3u)==3u;
 }
 
 class FDirectLighting final : public IDirectLighting
@@ -220,6 +299,7 @@ class FDirectLighting final : public IDirectLighting
 	IRHI* Rhi{};
 	U64 Device{};
 	U32 Limit{}, ShadowSlots{};
+	FVsmBudget Vsm;
 	bool Inspection{}, Recording{};
 	FDirectPasses Passes;
 	FPageTransferRing Ring;
@@ -231,7 +311,7 @@ class FDirectLighting final : public IDirectLighting
 	}
 
 public:
-	bool Initialize(U32 MaxPixels,bool AllowInspection,std::string& Error,U32 ShadowLightSlots) override
+	bool Initialize(U32 MaxPixels,bool AllowInspection,std::string& Error,U32 ShadowLightSlots,FVsmBudget Budget) override
 	{
 		Error.clear();
 		if (Rhi || !MaxPixels || MaxPixels>KMaxWords/KDirectTermWords)
@@ -246,17 +326,25 @@ public:
 		if (!Generation || !Hardware->GetFramesInFlight() || Hardware->GetFramesInFlight()>=UINT32_MAX ||
 			!Render || !Library || !Library->IsLibraryLoaded())
 			return Fail(Error,"Direct lighting requires device, renderer and shader library");
-		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Error)) return false;
+		if (!std::isfinite(Budget.ResolutionLodBias) || !std::isfinite(Budget.NormalBias) ||
+			Budget.NormalBias<0 ||
+			(Budget.FilterType!=EVsmFilterType::Point && Budget.FilterType!=EVsmFilterType::ManualPcf3x3) ||
+			(!Budget.Pages && (Budget.Clusters || Budget.ResolutionLodBias!=0)) ||
+			(Budget.Pages && (!ShadowLightSlots || !Budget.Clusters || Budget.MetaWords()>KMaxWords ||
+			 Budget.DepthWords()>KMaxWords || !Hardware->GetCapabilities().bShaderBufferInt64Atomics)))
+			return Fail(Error,"Invalid VSM page or cluster budget, projection or 64-bit arithmetic support");
+		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Budget.Pages!=0,Error)) return false;
 
 		const U32 Frames = Lo(Hardware->GetFramesInFlight());
 		Pending.resize(Frames);
-		const U64 Bytes = FeedbackBytes(MaxPixels,ShadowLightSlots,AllowInspection);
-		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,ShadowLightSlots?7u:3u,Bytes}))
+		const U64 Bytes = FeedbackBytes(MaxPixels,ShadowLightSlots,AllowInspection)+Budget.CaptureBytes(AllowInspection);
+		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,Budget.Pages?9u:ShadowLightSlots?7u:3u,Bytes}))
 			return Fail(Error,"Direct readback allocation failed");
 		Rhi = Hardware;
 		Device = Generation;
 		Limit = MaxPixels;
 		ShadowSlots = ShadowLightSlots;
+		Vsm = Budget;
 		Inspection = AllowInspection;
 		return true;
 	}
@@ -267,6 +355,7 @@ public:
 		Pending.clear();
 		Passes = {};
 		Limit = ShadowSlots = 0;
+		Vsm = {};
 		Rhi = nullptr;
 		return true;
 	}
@@ -299,6 +388,13 @@ private:
 				F.ReadbackBytes += TermBytes(N)+PixelBytes(N);
 			}
 		}
+		if (Vsm.Pages)
+		{
+			const U64 Bytes = 4ull*(F.Inspect?KVsmTableEnd:KVsmHeaderWords);
+			if (!Ring.Capture(F.Readback,G,{F.Vsm.Meta},Bytes,P.MetaOffset) ||
+				(F.Inspect && !Ring.Capture(F.Readback,G,{F.Vsm.Depth},4*Vsm.DepthWords(),P.DepthOffset))) return false;
+			F.ReadbackBytes += Vsm.CaptureBytes(F.Inspect);
+		}
 		return Ring.Record(F.Readback,G);
 	}
 
@@ -330,6 +426,8 @@ public:
 			if (!V.Budget.ShadowCasters || !Receiver.Differentials.IsValid() ||
 				G.GetBufferSize(V.Culling)!=4*V.Budget.Words(V.Scene->HighWater))
 				return Reject("Shadow visibility requires the full caster cut and receiver derivatives");
+			if (V.Budget.VirtualShadowMap!=(Vsm.Pages!=0)) return Reject("Shadow producer disagrees with view budget");
+			F.Vsm.Budget = Vsm;
 			if (Grid.HighWater>ShadowSlots) return Reject("Shadow light slot capacity exceeded");
 			P.Casters = V.Scene->Casters;
 			P.SceneSlots = V.Scene->HighWater;
@@ -399,6 +497,11 @@ private:
 
 		if (!Read(R.ShadowHeader,P.ShadowOffset) || !Read(R.ShadowReport,P.ReportOffset))
 			return Fail(Error,"Shadow header readback failed");
+		if (F.Vsm.Budget.Pages && (!Read(R.Vsm.Header,P.MetaOffset) || !CheckVsmHeader(P,R,Error)))
+		{
+			if (Error.empty()) Error = "VSM header readback failed";
+			return false;
+		}
 		if (R.ShadowHeader[15])
 			return Fail(Error,std::format("Shadow trace fault {} in view {}",R.ShadowHeader[15],R.View));
 		FDirectResult S;
@@ -406,6 +509,14 @@ private:
 		if (!DecodeHeader(F,S,Error) || !CheckShadowHeader(P,R,S,Error)) return false;
 		if (!F.Inspect) return true;
 
+		if (F.Vsm.Budget.Pages)
+		{
+			R.Vsm.Meta.resize(KVsmTableEnd);
+			R.Vsm.Depth.resize(U64(R.Vsm.Header[7])*KVsmPageWords);
+			if (!Read(R.Vsm.Meta,P.MetaOffset) || !CheckVsmTable(R.Vsm) ||
+				(!R.Vsm.Depth.empty() && !Read(R.Vsm.Depth,P.DepthOffset)))
+				return Fail(Error,"VSM inspection table or depth invalid");
+		}
 		R.Shadow.resize(ShadowWords(F.Width*F.Height,F.HighWater,true));
 		if (!Read(R.Shadow,P.ShadowOffset) ||
 			!std::equal(R.ShadowHeader.begin(),R.ShadowHeader.end(),R.Shadow.begin()) ||
@@ -431,6 +542,8 @@ public:
 			R.Pixels.clear();
 			R.Terms.clear();
 			R.Shadow.clear();
+			R.Vsm.Meta.clear();
+			R.Vsm.Depth.clear();
 			R.ShadowTerms.clear();
 			R.ShadowPixels.clear();
 		}

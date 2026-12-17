@@ -370,18 +370,21 @@ void InspectShadow(FCaseContext& Context,const std::filesystem::path& Exe,const 
 		const auto Base = Number(Shadow,"bufferOffset"), Terms = Number(Shadow,"termsOffset");
 		const auto Pixels = Number(Shadow,"pixelsOffset");
 		MAHO_TEST_REQUIRE(Context,Original>=0 && Base==Original+16*Area &&
-			Number(Shadow,"bufferWords")==Prefix+14*Area && Terms==Base+4*(Prefix+14*Area) &&
+			Number(Shadow,"bufferWords")==Prefix+17*Area && Terms==Base+4*(Prefix+17*Area) &&
 			Number(Shadow,"termsWords")==8*Area && Pixels==Terms+32*Area &&
 			Number(Shadow,"pixelsWords")==4*Area && Pixels+16*Area<=Size);
 		std::int64_t Rays{}, Blocked{};
 		for (std::int64_t I=0; I<Area; ++I)
 		{
-			const auto P = Base+4*(Prefix+14*I);
-			const auto Request = Word(P+48), Hit = Word(P+52);
+			const auto P = Base+4*(Prefix+17*I);
+			const auto Request = Word(P+60), Occlusion = Word(P+64);
+			const auto Low = Occlusion&0xffffu;
+			const bool Hit = Low==65535u;
 			Rays += Request;
 			Blocked += Hit;
 			const auto Clear = Word(Original+16*I);
-			MAHO_TEST_CHECK(Context,Request==std::uint32_t(Clear!=0) && Hit<=Request &&
+			MAHO_TEST_CHECK(Context,Request==std::uint32_t(Clear!=0) && (!Hit || Request) &&
+				(Low==0u || Hit) && (Occlusion>>16)==0u &&
 				Word(Pixels+16*I)==(Hit?0:Clear) && Word(Terms+32*I+28)==Request-Hit);
 		}
 		MAHO_TEST_CHECK(Context,Rays==Covered && Rays==Word(Base+64) && Blocked==Word(Base+68) &&

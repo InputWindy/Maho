@@ -299,23 +299,26 @@ void shCountWide(uint a,uint delta) {
 }
 
 void shTrace(uint pixel) {
-    uint base=shPixel(pixel)+12u;
+    uint base=shRequest(pixel),factors=shFactor(pixel);
     uint rays=0u,blocked=0u;
     for (uint k=0u;k<shWords();++k) {
-        uint bits=shBuffer[base+k],result=0u;
+        uint bits=shBuffer[base+k];
         rays+=bitCount(bits);
         while (bits!=0u) {
             uint bit=uint(findLSB(bits));
             bits&=bits-1u;
+            uint slot=32u*k+bit;
             ShRay ray;
-            if (!shGenerate(pixel,32u*k+bit,ray)) { shFault(16u); return; }
+            if (!shGenerate(pixel,slot,ray)) { shFault(16u); return; }
             uvec2 counts;
-            if (shObstructed(ray,counts)) result|=1u<<bit;
+            if (shObstructed(ray,counts)) {
+                // Full occlusion occupies the slot's 16-bit lane; a miss remains zero.
+                shBuffer[factors+(slot>>1u)]|=0xffffu<<(16u*(slot&1u));
+                ++blocked;
+            }
             shCountWide(24u,counts.x);
             shCountWide(26u,counts.y);
         }
-        shBuffer[base+shWords()+k]=result;
-        blocked+=bitCount(result);
     }
     // 64 * (max table bytes / 144 bytes per light) fits in uint.
     if (rays!=0u) atomicAdd(shRays,rays);

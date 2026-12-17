@@ -4,6 +4,7 @@
 
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/ISurfaceResolve.h>
+#include <GpuScene/IVirtualShadowMap.h>
 
 namespace Maho::GpuScene
 {
@@ -16,23 +17,32 @@ inline constexpr U32 KShadowHeaderWords = 32;
 inline constexpr U32 KShadowWitnessWords = 32;
 inline constexpr U32 KShadowMaxWitnesses = 1024;
 inline constexpr U32 KShadowLightWords = 12;
-inline constexpr U32 KShadowPixelWords = 12; // followed by requested and blocked bit sets
+inline constexpr U32 KShadowPixelWords = 15; // followed by requested bitsets and occlusion words
 
 [[nodiscard]] inline constexpr U32 ShadowMaskWords(U32 HighWater)
 {
 	return HighWater/32u + (HighWater%32u!=0);
 }
 
+// Each slot is a 16-bit linear UNORM occlusion in [0,65535], two slots per word.
+[[nodiscard]] inline constexpr U32 ShadowFactorWords(U32 HighWater)
+{
+	return (HighWater+1u)/2u;
+}
+
 [[nodiscard]] inline constexpr U64 ShadowWords(U32 Pixels,U32 HighWater,bool Inspect)
 {
 	return KShadowHeaderWords + (Inspect?KShadowMaxWitnesses*KShadowWitnessWords:0)
-		+ U64(KShadowLightWords)*HighWater + U64(Pixels)*(KShadowPixelWords+2*ShadowMaskWords(HighWater));
+		+ U64(KShadowLightWords)*HighWater
+		+ U64(Pixels)*(KShadowPixelWords+ShadowMaskWords(HighWater)+ShadowFactorWords(HighWater));
 }
 
 /// One shared reset and transfer lane. Shadows add the packed ray data,
 /// a second report and two outputs, plus trace, apply and accumulate.
-[[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false)
+[[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false,FVsmBudget Vsm={})
 {
+	// Three buffers and ten passes (reset plus nine kernels) replace Trace.
+	if (ShadowVisibility && Vsm.Pages) return {11,0,16};
 	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
 }
 
@@ -51,6 +61,7 @@ struct FDirectFrame
 	// Present together when shadow slots were reserved. ShadowPixels is
 	// the sum after per-light visibility. Pixels remains unoccluded.
 	FRDGBufferHandle Shadow, ShadowTerms, ShadowPixels, ShadowReport;
+	FVsmFrame Vsm;
 
 	[[nodiscard]] bool operator==(const FDirectFrame&) const noexcept = default;
 };
@@ -80,8 +91,10 @@ struct FDirectResult
 	std::vector<U32> Terms, Pixels;
 
 	// ShadowHeader mirrors words 0..14 of Header. 15..23 are fault,
-	// rays, blocked, masked, rejected, texture samples, texture requests,
-	// caster instances and completed pixels. 24..25 count top-level
+	// requests, blocked, masked, rejected, texture samples, texture requests,
+	// caster instances and completed pixels. VSM counts mask fragments,
+	// leaves 24..31 and the ray witness window zero, and supplies its
+	// own report and page readback. For rays 24..25 count top-level
 	// node probes (including empty nodes) and 26..27 count actual GPAG
 	// caster visits, both low word first. 28..31 are reserved zeros.
 	// ShadowReport, ShadowTerms and ShadowPixels use the original layouts
@@ -91,9 +104,12 @@ struct FDirectResult
 	// Inspection only. Shadow includes the header, fixed witness window,
 	// one light record per slot and one variable-stride record per pixel.
 	// Pixel record: position xyz, surface differentials (8 words), flags,
-	// requested bits then blocked bits. Each bit set uses ShadowMaskWords
-	// words, addressed by light slot. The witness window never limits tracing.
+	// faced unit shading normal, requested bitsets then 16-bit linear
+	// occlusion words (two slots per word). Each bitset or occlusion array
+	// uses ShadowMaskWords(HighWater) or ShadowFactorWords(HighWater) words,
+	// addressed by light slot. The witness window never limits tracing.
 	std::vector<U32> Shadow, ShadowTerms, ShadowPixels;
+	FVsmReport Vsm;
 };
 
 /// One lane per concurrent camera. Use only the matching final surface
@@ -105,7 +121,7 @@ public:
 	/// Reserve at least one shadow slot even for an empty light set to
 	/// enable visibility. Requires ShadowCasters and surface differentials.
 	[[nodiscard]] virtual bool Initialize(U32 MaxPixels,bool AllowInspection,std::string& Error,
-		U32 ShadowLightSlots=0) = 0;
+		U32 ShadowLightSlots=0,FVsmBudget Vsm={}) = 0;
 	[[nodiscard]] virtual bool Record(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
 		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
 		const FSurfaceFrame& Surface,bool Inspect,FDirectFrame& Out,std::string& Error) = 0;

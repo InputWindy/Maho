@@ -37,8 +37,16 @@ uint vcPartAt(uint n) { return vcInstanceAt(vcInstances())+VC_PART*n; }
 uint vcArena() { return vcPartAt(vcParts()); }
 uint vcSlotMap() { return uint(vQueue.length())-(vcShadows()?vcHighWater()+1u:0u); }
 uint vcBlockCount() {
+    // Phase bit 2 keeps the full cut and slot map but omits the ray tree.
+#ifdef VSM_CULL
+    return 0u;
+#else
+#ifndef SH_TRACING
+    if ((vfWork.Phase&4u)!=0u) return 0u;
+#endif
     if (!vcShadows() || vcHighWater()==0u) return 0u;
     return 1u+(vcHighWater()-1u)/VC_BLOCK_SLOTS;
+#endif
 }
 
 // The binding covers exactly this view's workspace. Check every subtraction

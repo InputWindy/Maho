@@ -60,13 +60,21 @@ bool Captured(const FDirectResult& D)
 		std::equal(D.Header.begin(),D.Header.begin()+15,H.begin()) &&
 		std::equal(D.Header.begin(),D.Header.begin()+15,R.begin()) &&
 		D.ShadowTerms.size()==8ull*N && D.ShadowPixels.size()==4ull*N &&
-		D.Shadow.size()==LightBase+12ull*D.HighWater+(12ull+2*((D.HighWater+31)/32))*N &&
+		D.Shadow.size()==LightBase+12ull*D.HighWater+
+			(KShadowPixelWords+ShadowMaskWords(D.HighWater)+ShadowFactorWords(D.HighWater))*N &&
 		std::equal(H.begin(),H.end(),D.Shadow.begin());
 }
 
 const U32* Receiver(const FDirectResult& D,U32 I)
 {
-	return D.Shadow.data()+LightBase+12*D.HighWater+(12+2*((D.HighWater+31)/32))*I;
+	const U32 Stride=KShadowPixelWords+ShadowMaskWords(D.HighWater)+ShadowFactorWords(D.HighWater);
+	return D.Shadow.data()+LightBase+12*D.HighWater+Stride*I;
+}
+
+U32 Occlusion(const FDirectResult& D,const U32* P,U32 Slot)
+{
+	const U32* Factors=P+KShadowPixelWords+ShadowMaskWords(D.HighWater);
+	return (Factors[Slot/2]>>(16u*(Slot%2)))&0xffffu;
 }
 
 void Directional(Test::FCaseContext& Context)
@@ -89,7 +97,8 @@ void Directional(Test::FCaseContext& Context)
 		const auto* P = Receiver(D,I);
 		const auto* Sum = D.ShadowPixels.data()+4*I;
 		MAHO_TEST_CHECK(Context,Near(P[0],X(I)) && Near(P[1],Y(I)) && Near(P[2],-2) &&
-			Near(P[3],4./17) && Near(P[7],-4./17) && P[12]==3 && P[13]==U32(Hit) &&
+			Near(P[3],4./17) && Near(P[7],-4./17) && P[KShadowPixelWords]==3 &&
+			Occlusion(D,P,0)==(Hit?65535u:0u) && Occlusion(D,P,1)==0u &&
 			Near(D.Pixels[4*I],1) && Near(D.Pixels[4*I+1],2) &&
 			Near(Sum[0],Hit?0:1) && Near(Sum[1],2) && !Sum[2] &&
 			D.ShadowTerms[8*I+7]==(Hit?1u:2u));
@@ -120,7 +129,9 @@ void Local(Test::FCaseContext& Context)
 		const double R2 = 4+Square(6-X(I))+Square(Y(I));
 		const double E = 40*Square(1-Square(R2/100))/(R2*std::sqrt(R2));
 		const auto* P = Receiver(D,I);
-		MAHO_TEST_CHECK(Context,P[12]==3 && P[13]==Mask && Near(D.Pixels[4*I+2],E) &&
+		MAHO_TEST_CHECK(Context,P[KShadowPixelWords]==3 &&
+			Occlusion(D,P,0)==(A?65535u:0u) && Occlusion(D,P,1)==(B?65535u:0u) &&
+			Near(D.Pixels[4*I+2],E) &&
 			Near(D.ShadowPixels[4*I],A?0:1) && Near(D.ShadowPixels[4*I+2],B?0:E));
 	}
 	MAHO_TEST_CHECK(Context,Counts[0] && Counts[2] && Counts[3] &&
@@ -134,7 +145,7 @@ void Local(Test::FCaseContext& Context)
 		MAHO_TEST_REQUIRE_MSG(Context,F.Run({Session,false,{C}}),F.Error);
 		MAHO_TEST_REQUIRE(Context,Captured(D) && D.ShadowHeader[17]==Area);
 		for (U32 I=0; I<Area; ++I)
-			MAHO_TEST_CHECK(Context,Receiver(D,I)[13]==1 && !D.ShadowPixels[4*I] &&
+			MAHO_TEST_CHECK(Context,Occlusion(D,Receiver(D,I),0)==65535u && !D.ShadowPixels[4*I] &&
 				D.Pixels[4*I+2] && D.Pixels[4*I+2]==D.ShadowPixels[4*I+2]);
 	}
 	F.Close(Context);
@@ -190,7 +201,8 @@ void Facing(Test::FCaseContext& Context)
 				MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup(C)),F.Error);
 				MAHO_TEST_REQUIRE(Context,Captured(D));
 				const bool Blocks = Type==TwoSided || ((Type==Opaque || Type==Equal) && ZSign>0);
-				MAHO_TEST_CHECK(Context,(D.ShadowHeader[17]>0)==Blocks && (Receiver(D,Center)[13]!=0)==Blocks);
+				MAHO_TEST_CHECK(Context,(D.ShadowHeader[17]>0)==Blocks &&
+					(Occlusion(D,Receiver(D,Center),0)!=0)==Blocks);
 				if (ZSign>0 && (Type==Equal || Type==Below))
 					MAHO_TEST_CHECK(Context,D.ShadowHeader[18]>0 &&
 						D.ShadowHeader[19]==(Type==Below?D.ShadowHeader[18]:0u) && !D.ShadowHeader[21]);
@@ -243,7 +255,7 @@ void Mask(Test::FCaseContext& Context)
 		for (U32 I=0; I<Area; ++I)
 		{
 			MAHO_TEST_CHECK(Context,Seen[I]==(std::abs(X(I)-.125)<1) &&
-				Receiver(D,I)[13]==U32(Seen[I] && Sign*(X(I)-.125)>0));
+				Occlusion(D,Receiver(D,I),0)==(Seen[I] && Sign*(X(I)-.125)>0?65535u:0u));
 		}
 	}
 	// After the transparent intersections a further opaque sheet blocks
@@ -276,8 +288,15 @@ void MaskWords(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context,Captured(D) && D.HighWater==65 && D.ShadowHeader[16]==63 &&
 		D.ShadowHeader[17]==62 && D.ShadowTerms[7]==3);
 	const auto* P = Receiver(D,0);
-	MAHO_TEST_CHECK(Context,P[12]==0x7fffffffu && P[13]==0x7fffffffu && P[14]==1 &&
-		P[15]==0x7fffffffu && P[16]==0x7fffffffu && !P[17] &&
+	const U32 W = ShadowMaskWords(D.HighWater), FactorWords = ShadowFactorWords(D.HighWater);
+	const auto* Request = P+KShadowPixelWords;
+	const auto* Factor = Request+W;
+	MAHO_TEST_CHECK(Context,W==3 && FactorWords==33 &&
+		Request[0]==0x7fffffffu && Request[1]==0x7fffffffu && Request[2]==1u &&
+		std::all_of(Factor,Factor+15,[](U32 V){ return V==0xffffffffu; }) &&
+		Factor[15]==0x0000ffffu &&
+		std::all_of(Factor+16,Factor+31,[](U32 V){ return V==0xffffffffu; }) &&
+		Factor[31]==0x0000ffffu && !Factor[32] &&
 		Near(D.ShadowPixels[0],2+std::sqrt(10.)) && D.Pixels[2] && !D.ShadowPixels[2]);
 	F.Sources.clear();
 	MAHO_TEST_REQUIRE_MSG(Context,F.Run({Session,false,{}},V),F.Error);

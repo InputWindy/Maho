@@ -1,0 +1,3 @@
+block VsmDepth buffer binding 14 cppprefix VsmDepth;
+
+uint Words[] as vDepth;

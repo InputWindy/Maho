@@ -42,7 +42,8 @@ public:
 
 	bool InitializeView(U32 Capacity,bool EnableInspection,FViewBudget Budget,std::string& Error) override
 	{
-		if (!Budget.Instances || !Budget.Parts || !Budget.ScratchWords || Budget.Words()>KMaxWords)
+		if ((Budget.VirtualShadowMap && !Budget.ShadowCasters) || !Budget.Instances ||
+			!Budget.Parts || !Budget.ScratchWords || Budget.Words()>KMaxWords)
 			return Fail(Error,"Invalid view traversal capacity");
 		return Open(Capacity,EnableInspection,&Budget,Error);
 	}

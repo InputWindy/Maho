@@ -129,6 +129,21 @@ bool EmitShadow(std::ostream& Out,const GpuScene::FDirectFrame& Frame,
 		}
 	}
 	Out << '}';
+	if (Frame.Vsm.Budget.Pages)
+	{
+		Out << std::format(R"(,"vsm":{{"metaWords":{},"depthWords":{},"header":)",L.Vsm.Meta.size(),L.Vsm.Depth.size());
+		Words(Out,L.Vsm.Header);
+		if (Frame.Inspect && Report.Dump && Report.Error.empty())
+		{
+			Out << R"(,"metaOffset":)" << Report.DumpBytes;
+			if (Report.Write(L.Vsm.Meta))
+			{
+				Out << R"(,"depthOffset":)" << Report.DumpBytes;
+				if (!L.Vsm.Depth.empty()) (void)Report.Write(L.Vsm.Depth);
+			}
+		}
+		Out << '}';
+	}
 	return Report.Error.empty();
 }
 

@@ -89,12 +89,14 @@ struct FViewBudget
 {
 	U32 Instances{}, Parts{}, Demands{}, ScratchWords{};
 	bool ShadowCasters{};
+	bool VirtualShadowMap{}; // full cut and slot map without the ray hierarchy
 
 	/// Pass the scene's high-water mark, or its capacity for an upper bound.
 	[[nodiscard]] constexpr U64 Words(U32 HighWater=0) const
 	{
 		return KViewHeaderWords + U64(KViewDemandWords)*Demands + 4ull*Instances + 2ull*Parts + ScratchWords
-			+ (ShadowCasters?U64(KViewBlockWords)*ViewBlockCount(HighWater)+HighWater+1:0);
+			+ (ShadowCasters?U64(HighWater)+1:0)
+			+ (ShadowCasters && !VirtualShadowMap?U64(KViewBlockWords)*ViewBlockCount(HighWater):0);
 	}
 };
 

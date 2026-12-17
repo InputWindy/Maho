@@ -165,7 +165,7 @@ bool MatchesShadow(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult
 		}
 	}
 	const auto* Pixel = Lights+G.HighWater*KShadowLightWords;
-	const auto Stride = KShadowPixelWords+2*ShadowMaskWords(G.HighWater);
+	const auto Stride = KShadowPixelWords+ShadowMaskWords(G.HighWater)+ShadowFactorWords(G.HighWater);
 	for (U32 I=0; I<Count; ++I,Pixel+=Stride)
 	{
 		const auto Low = D.Visibility[2*I];
@@ -392,6 +392,11 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(Budget.SurfaceResolve && !Budget.MaxPixels) ||
 		(Budget.DirectLighting && (!Budget.SurfaceResolve || !Budget.LightSlots)) ||
 		(Budget.ShadowVisibility && !Budget.DirectLighting) ||
+		(Budget.Vsm.Pages && (!Budget.ShadowVisibility || Budget.Vsm.Clusters!=Budget.Clusters)) ||
+		(!Budget.Vsm.Pages && (Budget.Vsm.Clusters || Budget.Vsm.ResolutionLodBias!=0)) ||
+		!std::isfinite(Budget.Vsm.NormalBias) || Budget.Vsm.NormalBias<0 ||
+		(Budget.Vsm.FilterType!=GpuScene::EVsmFilterType::Point &&
+		 Budget.Vsm.FilterType!=GpuScene::EVsmFilterType::ManualPcf3x3) ||
 		(Budget.IndirectLighting && !Budget.ShadowVisibility) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
@@ -400,6 +405,7 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		return false;
 	}
 	Budget.Limits.ShadowCasters = Budget.ShadowVisibility;
+	Budget.Limits.VirtualShadowMap = Budget.Vsm.Pages!=0;
 	// MSI1 preserves presence separately from the resolved values. A missing
 	// block must never contribute the parser's default sky. The lower
 	// hemisphere is independent of the upper intensity (WorldEnvironment.cpp).
@@ -460,7 +466,7 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		{
 			auto& Direct = DirectEvaluators.emplace_back(Service->CreateDirectLighting());
 			if (!Direct || !Direct->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error,
-				Budget.ShadowVisibility ? Budget.LightSlots : 0))
+				Budget.ShadowVisibility ? Budget.LightSlots : 0,Budget.Vsm))
 			{
 				if (Error.empty()) Error = "Direct lighting initialization failed";
 				return false;
@@ -722,7 +728,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		!AccumulateScenePlan(Out.Planned,GpuScene::KVertexViewPlan,Out.Vertices.size()) ||
 		(Views.LightSlots && (!AccumulateScenePlan(Out.Planned,GpuScene::LightScenePlan(Views.LightSlots)) ||
 			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
-		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility),Out.DirectLights.size()) ||
+		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))
 		return Fail("Scene graph declaration count overflow");

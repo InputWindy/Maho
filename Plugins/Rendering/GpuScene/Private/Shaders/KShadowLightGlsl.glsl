@@ -35,7 +35,18 @@ void shPreparePixel(uint pixel) {
     uint a=shPixel(pixel),p=pixel*8u;
     for (uint k=0u;k<3u;++k) shBuffer[a+k]=dlSurface[p+k];
     for (uint k=0u;k<8u;++k) shBuffer[a+3u+k]=shDifferentials[p+k];
-    for (uint k=0u;k<2u*shWords();++k) shBuffer[a+12u+k]=0u;
+    uint flags=dlSurface[p+6u];
+    vec3 normal=uintBitsToFloat(uvec3(dlSurface[p+3u],dlSurface[p+4u],dlSurface[p+5u]));
+    float size=max(max(abs(normal.x),abs(normal.y)),abs(normal.z));
+    float magnitude=size>0.0?size*length(normal/size):0.0;
+    bool valid=(flags&33u)==33u && !any(isnan(normal)) && !any(isinf(normal)) &&
+        magnitude>0.0 && !isinf(magnitude);
+    normal=valid?normal/magnitude:vec3(0.0);
+    if (valid && (flags&2u)==0u) normal=-normal;
+    for (uint k=0u;k<3u;++k) shBuffer[a+12u+k]=floatBitsToUint(normal[k]);
+    // This invocation owns the complete request bitmap and occlusion array.
+    for (uint k=0u;k<shWords();++k) shBuffer[shRequest(pixel)+k]=0u;
+    for (uint k=0u;k<shFactorWords();++k) shBuffer[shFactor(pixel)+k]=0u;
 }
 #else
 bool shMatch(uint row,uint slot) {
@@ -52,18 +63,18 @@ bool shMatch(uint row,uint slot) {
 
 vec3 shTerm(uint pixel,uint row,vec3 term) {
     uint slot=row/LG_ROW;
-    uint a=shPixel(pixel)+12u+(slot>>5u);
+    uint a=shRequest(pixel)+(slot>>5u);
     uint bit=1u<<(slot&31u);
     bool request=(lgTable[row]&2u)!=0u && any(greaterThan(term,vec3(0.0)));
 #ifdef SH_PREPARE
-    // This invocation owns both complete bitsets for this pixel.
+    // This invocation owns both complete arrays for this pixel.
     if (request) shBuffer[a]|=bit;
     return term;
 #else
-    bool blocked=(shBuffer[a+shWords()]&bit)!=0u;
-    if (!shMatch(row,slot) || ((shBuffer[a]&bit)!=0u)!=request || (blocked && !request))
+    uint occlusion=(shBuffer[shFactor(pixel)+(slot>>1u)]>>(16u*(slot&1u)))&0xffffu;
+    if (!shMatch(row,slot) || ((shBuffer[a]&bit)!=0u)!=request || (!request && occlusion!=0u))
         lgFault(8u);
-    float visibility=blocked?0.0:1.0;
+    float visibility=1.0-float(occlusion)/65535.0;
     return term*visibility;
 #endif
 }

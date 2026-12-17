@@ -47,6 +47,7 @@ struct FDevice final : FFixture
 	std::unique_ptr<IIndirectLighting> Indirect;
 	std::optional<FSkySource> Sky;
 	TUniqueFunction<bool(IRDGBuilder&,std::size_t,const FIndirectFrame&)> AfterLighting;
+	FVsmBudget Vsm{};
 	FInputs Work;
 	FLightGridResult Candidates;
 	FSurfaceResult Surface;
@@ -59,6 +60,7 @@ struct FDevice final : FFixture
 		bool Textured=false,U32 Capacity=1,const FCatalog* Custom=nullptr)
 	{
 		MaxPixels = Area;
+		VirtualShadowMap = Vsm.Pages!=0;
 		RasterType = ERasterType::Hybrid;
 		if (!Start(Context,Textured,Capacity,0,Mesh,Custom)) return false;
 		auto* Gpu = GetService<IGpuScene>();
@@ -68,14 +70,14 @@ struct FDevice final : FFixture
 		Direct = Gpu->CreateDirectLighting();
 		if (!Table || !Grid || !Resolver || !Direct || !Table->Initialize(MaxLights,Error) ||
 			!Grid->Initialize(MaxPixels,MaxLights,PerTile,true,Error) ||
-			!Resolver->Initialize(MaxPixels,true,0,Error) || !Direct->Initialize(MaxPixels,true,Error,ShadowCasters?MaxLights:0)) return false;
+			!Resolver->Initialize(MaxPixels,true,0,Error) || !Direct->Initialize(MaxPixels,true,Error,ShadowCasters?MaxLights:0,Vsm)) return false;
 		if (Sky)
 		{
 			Indirect = Gpu->CreateIndirectLighting();
 			if (!Indirect || !Indirect->Initialize(MaxPixels,true,Error)) return false;
 		}
 		ConsumerPlan = SurfacePlan(Eye.Width,Eye.Height,ShadowCasters);
-		for (const auto& P : {LightScenePlan(MaxLights),LightGridPlan(),DirectPlan(ShadowCasters),Sky?IndirectPlan():FRDGPlan{}})
+		for (const auto& P : {LightScenePlan(MaxLights),LightGridPlan(),DirectPlan(ShadowCasters,Vsm),Sky?IndirectPlan():FRDGPlan{}})
 		{
 			ConsumerPlan.Buffers += P.Buffers;
 			ConsumerPlan.Textures += P.Textures;

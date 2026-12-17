@@ -496,6 +496,34 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     ):
         programs.append((f"GpuScene.Shadow.{name}", STAGE_COMPUTE, "#version 450\n" + body))
 
+    # Reuse the exact camera push layout, receiver records and shadow
+    # bitset layout. Only the caster stages need the GPAG factory.
+    vsm_work = ("#define vfWork lgWork\n" + scene_part("VertexDomain", "LightWork")
+                + vertex_part("Work"))
+    vsm_meta = vsm_work + scene_part("VsmCommon", "VsmMeta")
+    vsm_receiver = ("#define VSM_RECEIVER\n" + vsm_work + scene_part("ShadowLayout", "VsmShadow")
+                    + scene_part("VsmCommon", "VsmMeta"))
+    vsm_projection = vsm_receiver + scene_block("VsmDepth") + "\n"
+    vsm_caster = (vertex_layout + vsm_work + vertex_factory + geometry_index
+                  + view_transform + scene_part("VsmCommon", "VsmTarget"))
+    vsm_cull = ("#define SH_TRACING\n#define VSM_CULL\n" + vsm_caster
+                + scene_part("ViewQueue", "ShadowQueue") + scene_part("VsmCull"))
+    vsm_raster = ("#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                  + vsm_caster + depth_grid + scene_block("VsmPool") + "\n")
+    for name, body in (
+        ("Setup", vsm_projection + scene_part("VsmSetup")),
+        ("Mark", vsm_receiver + scene_part("VsmMark")),
+        ("Allocate", vsm_meta + scene_part("VsmAllocate")),
+        ("Propagate", vsm_meta + scene_part("VsmPropagate")),
+        ("Clear", vsm_meta + scene_block("VsmClear") + "\n" + scene_part("VsmClear")),
+        ("Cull", vsm_cull),
+        ("Seal", vsm_meta + scene_block("VsmArgs") + "\n" + scene_part("VsmSeal")),
+        ("Raster", vsm_raster + scene_part("VsmRaster")),
+        ("RasterTextures", vsm_raster + "#define VF_WITH_TEXTURES\n" + texture_sample + scene_part("VsmRaster")),
+        ("Project", vsm_projection + scene_part("VsmProject")),
+    ):
+        programs.append((f"GpuScene.Vsm.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
     # Indirect and shadowed direct irradiance share the same resolved surface.
     for name, report, buffers in (
         ("Evaluate", "IndirectReport", ("IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance")),

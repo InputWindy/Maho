@@ -1,0 +1,3 @@
+block VsmArgs buffer binding 13 cppprefix VsmArgs;
+
+uint Words[] as vArgs;

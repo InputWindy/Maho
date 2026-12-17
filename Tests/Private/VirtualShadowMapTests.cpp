@@ -1,0 +1,458 @@
+/// Directional VSM from a real GPAG sheet through the shared irradiance
+/// consumer. The projector lies behind the eye and is absent from camera
+/// work. The vertical light admits an exact world-space depth oracle.
+#include "DirectLightingDevice.h"
+
+#include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace
+{
+using namespace Maho::Test::DirectDevice;
+
+FLight Sun()
+{
+	auto L = Lamp(0);
+	L.CastShadow = true;
+	L.Color = {1,0,0};
+	return L;
+}
+
+FVsmBudget PointBudget(U32 Pages=32,U32 Clusters=3)
+{
+	return {Pages,Clusters,0.0f,0.0f,EVsmFilterType::Point};
+}
+
+FVsmBudget PcfBudget(float NormalBias=0.0f,U32 Pages=32,U32 Clusters=3)
+{
+	return {Pages,Clusters,0.0f,NormalBias,EVsmFilterType::ManualPcf3x3};
+}
+
+const U32* PixelRecord(const FDirectResult& D,U32 Pixel)
+{
+	const U32 Stride=KShadowPixelWords+ShadowMaskWords(D.HighWater)+ShadowFactorWords(D.HighWater);
+	return D.Shadow.data()+ShadowWords(0,D.HighWater,true)+U64(Pixel)*Stride;
+}
+
+bool Requested(const FDirectResult& D,U32 Pixel,U32 Slot)
+{
+	return (PixelRecord(D,Pixel)[KShadowPixelWords+Slot/32]&(1u<<(Slot%32)))!=0u;
+}
+
+U32 Occlusion(const FDirectResult& D,U32 Pixel,U32 Slot)
+{
+	const U32 W=ShadowMaskWords(D.HighWater);
+	const U32* P=PixelRecord(D,Pixel);
+	return (P[KShadowPixelWords+W+Slot/2]>>(16u*(Slot%2)))&0xffffu;
+}
+
+FChange Blocker(EBindingType Type=Opaque)
+{
+	auto C = Plane(1,Type,1);
+	C.Position.Z = 3;
+	C.Scale = {1,3,1};
+	return C;
+}
+
+FBatch Setup(FChange C=Blocker()) { return {Session,true,{Plane(0,Opaque,2),C}}; }
+
+// The analytic coverage cases compare exact world-space occluders, so they
+// deliberately select the single-texel filter with the geometric receiver.
+bool Enable(FDevice& F,Test::FCaseContext& Context,bool Textured=false,FVsmBudget Budget=PointBudget())
+{
+	F.ShadowCasters = true;
+	F.Vsm = Budget;
+	F.Sources = {Sun()};
+	auto Catalog3 = Catalog(Textured);
+	Catalog3.Instances.push_back({Session,3});
+	return F.Enable(Context,4,Sheet(),Textured,3,&Catalog3);
+}
+
+bool CheckPages(const FVsmReport& V)
+{
+	// W=+Z, U=-Y, V=+X. At a texel centre the receiver square is
+	// [-2,2)^2 and the blocker is [-3,3) x [-1,1) in this basis.
+	// Both depths are exactly representable. The two faces per sheet
+	// must write each covered texel once even along the shared edge.
+	const auto& H = V.Header;
+	if (H[0]!=KVsmVersion || H[1] || !H[5] || H[6]!=H[7] || H[7]<4 || H[8]!=2 || H[9]!=2 ||
+		H[10]!=4 || H[16] || H[17] || V.Meta.size()!=KVsmTableEnd || V.Depth.size()!=H[7]*KVsmPageWords)
+		return false;
+	constexpr U32 Side = KVsmPageSize, Dim = KVsmPagesPerAxis;
+	U32 Pages{}, Writes{}, Levels{};
+	for (U32 I=KVsmTableBase; I<KVsmTableEnd; ++I)
+	{
+		const auto Entry = V.Meta[I];
+		if ((Entry&0xc0000000u)!=0xc0000000u) continue;
+		const auto Page = Entry&0xfffffu;
+		if (Page>=H[7]) return false;
+		const U32 Ordinal = I-KVsmTableBase, Level = Ordinal/(Dim*Dim);
+		const U32 X = Ordinal%Dim*Side, Y = Ordinal/Dim%Dim*Side;
+		const auto* L = V.Meta.data()+KVsmHeaderWords+Level*KVsmLevelWords;
+		const double Scale = std::ldexp(2048.,-int(H[33])-int(Level));
+		if (std::bit_cast<float>(L[0])!=Scale || !Near(L[1],8192) || !Near(L[2],8192)) return false;
+		Levels |= 1u<<Level;
+		++Pages;
+		for (U32 K=0; K<KVsmPageWords; ++K)
+		{
+			const double U = (X+K%Side+.5-8192)/Scale, B = (Y+K/Side+.5-8192)/Scale;
+			const bool Receiver = std::abs(U)<2 && std::abs(B)<2;
+			const bool Blocked = std::abs(U)<3 && std::abs(B)<1;
+			Writes += U32(Receiver)+U32(Blocked);
+			const U32 Expected = Blocked?0xbf800000u:Receiver?0x3fffffffu:0u;
+			if (V.Depth[Page*KVsmPageWords+K]!=Expected) return false;
+		}
+	}
+	return Pages==H[7] && Levels==H[5] && Writes==H[11];
+}
+
+void Pages(Test::FCaseContext& Context)
+{
+	FDevice F;
+	F.Sky = FSkySource{1,true,{.5f,.25f,1},{.5f,.25f,1},1};
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context),F.Error);
+	auto Fill = Lamp(0,2);
+	Fill.Color = {0,1,0};
+	F.Sources.push_back(Fill);
+	const auto& D = F.Value;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	MAHO_TEST_REQUIRE(Context,F.Result.Valid==1 && F.Pixels.Faces==2 && CheckPages(D.Vsm));
+	MAHO_TEST_REQUIRE(Context,D.ShadowHeader[16]==Area && D.ShadowHeader[17]==9*17 && D.ShadowReport[24]==Area);
+	const auto& E = F.Environment;
+	const U32 W = ShadowMaskWords(D.HighWater), FactorWords = ShadowFactorWords(D.HighWater);
+	const U32 Stride = KShadowPixelWords+W+FactorWords;
+	for (U32 I=0; I<Area; ++I)
+	{
+		const bool Hit = std::abs(int(I%17)-8)<=4;
+		const auto* P = D.Shadow.data()+ShadowWords(0,D.HighWater,true)+I*Stride;
+		MAHO_TEST_CHECK(Context,P[KShadowPixelWords]==1 &&
+			((P[KShadowPixelWords+W]>>(16u*(0u)))&0xffffu)==(Hit?65535u:0u) &&
+			Near(D.Pixels[4*I],1) && Near(D.ShadowPixels[4*I],Hit?0:1) &&
+			Near(D.ShadowPixels[4*I+1],1));
+		for (U32 K=4*I; K<4*I+3; ++K)
+			MAHO_TEST_CHECK(Context,E.Irradiance[K] && std::bit_cast<float>(E.Pixels[K])==
+				std::bit_cast<float>(D.ShadowPixels[K])+std::bit_cast<float>(E.Irradiance[K]));
+	}
+	F.Close(Context);
+}
+
+void Coverage(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context),F.Error);
+	const auto& D = F.Value;
+	for (auto Type : {Opaque,TwoSided,Translucent,Equal,Below})
+		for (float X : {1.f,-1.f})
+			for (float Z : {1.f,-1.f})
+			{
+				auto C = Blocker(Type);
+				C.Scale.X = X;
+				C.Scale.Z = Z;
+				MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup(C)),F.Error);
+				const bool Blocks = Type==TwoSided || ((Type==Opaque || Type==Equal) && Z>0);
+				MAHO_TEST_CHECK(Context,D.ShadowHeader[17]==(Blocks?9u*17:0u) &&
+					Near(D.ShadowPixels[4*Center],Blocks?0:1));
+				const auto& H = D.Vsm.Header;
+				if (Z>0 && (Type==Equal || Type==Below))
+					MAHO_TEST_CHECK(Context,H[12] && H[13]==(Type==Below?H[12]:0u) && !H[14] && !H[15]);
+			}
+	// An oblique emitter exercises slope compensation on the receiver.
+	F.Sources[0].Direction = {-3,0,-1};
+	auto C = Plane(1,Opaque,1);
+	C.Position.X = 3;
+	C.Scale = {1,3,1};
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup(C)),F.Error);
+	MAHO_TEST_CHECK(Context,D.ShadowHeader[17] && !D.ShadowPixels[4*Center] && F.Result.Valid==1);
+	C.CastShadow = false;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run({Session,false,{C}}),F.Error);
+	MAHO_TEST_CHECK(Context,D.Vsm.Header[8]==1 && D.Pixels==D.ShadowPixels && !D.ShadowHeader[17]);
+	F.Close(Context);
+}
+
+void Mask(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,true),F.Error);
+	auto View = Eye;
+	View.FovYRadians = 2*std::atan(.25f);
+	auto C = Blocker(Leaf);
+	const auto& D = F.Value;
+	for (float X : {1.f,-1.f})
+	{
+		C.Scale.X = X;
+		MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup(C),View),F.Error);
+		const auto& H = D.Vsm.Header;
+		MAHO_TEST_REQUIRE(Context,H[12]>0 && H[12]==2*H[13] && H[14]==H[12] && H[15]==H[14]);
+		MAHO_TEST_CHECK(Context,!F.Result.TextureSamples && !F.Pixels.TextureRequests && !F.Surface.TextureRequests &&
+			F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==H[15] &&
+			F.Feedback.Feedback[0].Hits==H[15] && !F.Feedback.Feedback[0].Misses);
+		for (U32 I=0; I<Area; ++I)
+		{
+			// At x=0 the half-open virtual page owns the positive
+			// texel centre. Mirroring reverses only the UV gradient.
+			MAHO_TEST_CHECK(Context,Near(D.ShadowPixels[4*I],((I%17>=8)==(X>0))?0:1));
+		}
+	}
+	// A second, opaque layer on the light side of the eye projects
+	// through every hole of the masked sheet.
+	auto Back = Plane(2,Opaque,1);
+	Back.Position.Z = 2.5f;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run({Session,false,{Back}},View),F.Error);
+	MAHO_TEST_CHECK(Context,D.ShadowHeader[17]==Area && D.Vsm.Header[13] && !D.ShadowReport[24]);
+	F.Close(Context);
+}
+
+void Submission(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context),F.Error);
+	const auto& D = F.Value;
+	MAHO_TEST_CHECK(Context,!F.Submit(Setup(),Eye,EMode::Reject) && F.Recorded);
+	const auto Rejected = F.Work.Direct;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Submit(Setup(),Eye),F.Error);
+	const auto Old = F.Work;
+	const auto Frame = F.Frame;
+	const auto Ticket = F.Depth;
+	const auto Receipt = F.Receipt;
+	F.Sources.clear();
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(),F.Error);
+	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Rejected) && !F.Direct->Matches(Old.Direct,F.Receipt) &&
+		!D.Vsm.Header[4] && !D.Vsm.Header[7] && !D.Vsm.Header[9] && D.Vsm.Depth.empty());
+	auto Bad = Old.Direct;
+	Bad.Vsm.Depth = Bad.Vsm.Meta;
+	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Bad) && !F.Direct->Matches(Bad,Receipt) &&
+		!F.Direct->Consume(Bad,F.Value,F.Error));
+	MAHO_TEST_REQUIRE_MSG(Context,F.ReadAll(Frame,Ticket,Old,Receipt),F.Error);
+	MAHO_TEST_CHECK(Context,CheckPages(D.Vsm) && !F.Direct->Ready(Old.Direct));
+	F.Sources = {Sun()};
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup(),Eye,EMode::Production),F.Error);
+	MAHO_TEST_CHECK(Context,F.Work.Direct.ReadbackBytes==384+F.Vsm.CaptureBytes(false) &&
+		D.Vsm.Meta.empty() && D.Vsm.Depth.empty() && D.Vsm.Header[7] && D.ShadowHeader[17]==9*17);
+	F.Close(Context);
+}
+
+void Budget(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PointBudget(2,3)),F.Error);
+	// Shift the receiver onto the junction of four fine pages sharing
+	// a single parent. The second level receives the distant corners.
+	auto B = Setup();
+	auto View = Eye;
+	for (auto& C : B.Changes) C.Position.X = C.Position.Y = 32;
+	View.Position.X = View.Position.Y = View.Target.X = View.Target.Y = 32;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(B,View),F.Error);
+	const auto& H = F.Value.Vsm.Header;
+	MAHO_TEST_CHECK(Context,H[6]>H[7] && H[7]==2 && H[16]>0 && !H[17] &&
+		F.Value.ShadowHeader[17]==9*17);
+	// Four quadrants at the common grid origin remain disjoint all
+	// the way up. Two pages cannot serve every quadrant.
+	MAHO_TEST_CHECK(Context,!F.Run(Setup()) && !F.Error.empty());
+	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
+	for (FVsmBudget Invalid : {FVsmBudget{0,1},FVsmBudget{1,0},FVsmBudget{2049,1},FVsmBudget{1,UINT32_MAX}})
+		MAHO_TEST_CHECK(Context,!F.Direct->Initialize(Area,true,F.Error,MaxLights,Invalid));
+	MAHO_TEST_REQUIRE_MSG(Context,F.Direct->Initialize(Area,true,F.Error,MaxLights,PointBudget(32,1)),F.Error);
+	MAHO_TEST_CHECK(Context,!F.Run(Setup()) && !F.Error.empty());
+	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
+	MAHO_TEST_REQUIRE_MSG(Context,F.Direct->Initialize(Area,true,F.Error,MaxLights,PointBudget(32,3)),F.Error);
+	// Unsupported projecting lights must never silently become visible.
+	auto Second = Lamp(0,2);
+	Second.CastShadow = true;
+	F.Sources = {Sun(),Second};
+	MAHO_TEST_CHECK(Context,!F.Run(Setup()) && !F.Error.empty());
+	auto Local = Lamp(1,3);
+	Local.CastShadow = true;
+	F.Sources = {Local};
+	MAHO_TEST_CHECK(Context,!F.Run(Setup()) && !F.Error.empty());
+	F.Sources = {Sun()};
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	MAHO_TEST_CHECK(Context,CheckPages(F.Value.Vsm));
+	F.Close(Context);
+}
+
+void PcfEdges(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PcfBudget()),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& D = F.Value;
+	U32 Partial{}, Blocked{}, Requests{};
+	for (U32 I=0; I<Area; ++I)
+	{
+		const bool Request = Requested(D,I,0);
+		const U32 Value = Occlusion(D,I,0);
+		if (!Request)
+		{
+			MAHO_TEST_CHECK(Context,Value==0u);
+			continue;
+		}
+		++Requests;
+		const float Unoccluded = std::bit_cast<float>(D.Pixels[4*I]);
+		const float Visible = std::bit_cast<float>(D.ShadowPixels[4*I]);
+		if (Value==65535u)
+		{
+			++Blocked;
+			MAHO_TEST_CHECK(Context,Visible==0.0f);
+		}
+		else if (Value!=0u)
+		{
+			++Partial;
+			const float Expected = Unoccluded*(1.0f-float(Value)/65535.0f);
+			MAHO_TEST_CHECK(Context,Visible>0.0f && Visible<Unoccluded &&
+				std::abs(Visible-Expected)<=1.e-4f*(1.0f+Unoccluded));
+		}
+		else MAHO_TEST_CHECK(Context,Visible==Unoccluded);
+	}
+	MAHO_TEST_CHECK(Context,Partial>0 && D.ShadowHeader[16]==Requests &&
+		D.ShadowHeader[17]==Blocked);
+	const U64 Before = D.Header[30]+(U64(D.Header[31])<<32);
+	const U64 After = D.ShadowReport[30]+(U64(D.ShadowReport[31])<<32);
+	MAHO_TEST_CHECK(Context,After+D.ShadowHeader[17]==Before);
+	F.Close(Context);
+}
+
+void PcfBoundary(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PcfBudget(0.0f,1,3)),F.Error);
+	// The receiver sits just left of the V page boundary at world x=0, so its
+	// footprint reaches into a page requested only by dilation. One physical
+	// page serves the receiver through its parent while that neighbour stays
+	// invalid: the tap must drop its weight instead of faulting or darkening.
+	auto B = FBatch{Session,true,{Plane(0,Opaque,2)}};
+	for (auto& C : B.Changes)
+	{
+		C.Position.X = -2;
+		C.Position.Y = 16;
+	}
+	auto View = Eye;
+	View.Position.X = View.Target.X = -2;
+	View.Position.Y = View.Target.Y = 16;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(B,View),F.Error);
+	const auto& D = F.Value;
+	const auto& H = D.Vsm.Header;
+	MAHO_TEST_CHECK(Context,!H[1] && !H[17] && H[7]==1 && H[16]>0 &&
+		!D.ShadowHeader[15]);
+	U32 Requests{};
+	for (U32 I=0; I<Area; ++I)
+	{
+		if (!Requested(D,I,0)) continue;
+		++Requests;
+		MAHO_TEST_CHECK(Context,Occlusion(D,I,0)==0u);
+	}
+	MAHO_TEST_CHECK(Context,Requests>0 && D.ShadowHeader[16]==Requests && !D.ShadowHeader[17]);
+
+	// The last column of the centre row is 0.47 texel left of the boundary.
+	constexpr U32 Probe = 8*17+16;
+	const auto* P = PixelRecord(D,Probe);
+	const float Point[3] = {std::bit_cast<float>(P[0]),std::bit_cast<float>(P[1]),
+		std::bit_cast<float>(P[2])};
+	auto Axis = [&](U32 A,U32 K) { return std::bit_cast<float>(D.Vsm.Meta[24u+A*3u+K]); };
+	auto Project = [&](U32 A) { return Point[0]*Axis(A,0)+Point[1]*Axis(A,1)+Point[2]*Axis(A,2); };
+	const double Distance = std::sqrt(double(Point[0])*Point[0]+double(Point[1])*Point[1]+
+		double(Point[2])*Point[2]);
+	const U32 First = D.Vsm.Header[33];
+	const float Bias = std::bit_cast<float>(D.Vsm.Meta[34]);
+	const int Absolute = Distance>0.0?int(std::floor(std::log2(Distance)+double(Bias))):int(First);
+	const U32 Level = U32((std::max)(Absolute-int(First),0));
+	MAHO_TEST_REQUIRE(Context,Level<KVsmLevels);
+	const U32* L = D.Vsm.Meta.data()+KVsmHeaderWords+Level*KVsmLevelWords;
+	const float Scale = std::bit_cast<float>(L[0]);
+	const float U = Project(0)*Scale+std::bit_cast<float>(L[1]);
+	const float V = Project(1)*Scale+std::bit_cast<float>(L[2]);
+	const U32 PageX = U32(U)/KVsmPagesPerAxis, PageY = U32(V)/KVsmPagesPerAxis;
+	const U32 Base = KVsmTableBase+Level*KVsmPagesPerAxis*KVsmPagesPerAxis;
+	const U32 CenterEntry = D.Vsm.Meta[Base+PageY*KVsmPagesPerAxis+PageX];
+	const U32 NeighborEntry = D.Vsm.Meta[Base+(PageY+1u)*KVsmPagesPerAxis+PageX];
+	MAHO_TEST_CHECK(Context,(CenterEntry&0x80000000u)!=0u && ((CenterEntry>>20u)&63u)>0u &&
+		(NeighborEntry&0x80000000u)==0u);
+	const float Texel = V-0.5f;
+	MAHO_TEST_CHECK(Context,U32(std::floor(Texel))+2u>=(PageY+1u)*KVsmPageSize);
+	F.Close(Context);
+}
+
+void NormalBias(Test::FCaseContext& Context)
+{
+	FDevice F;
+	// Tilt the shading normal so a positive receiver-plane offset moves the
+	// shadow lookup sideways, while N.L stays positive for the vertical sun.
+	auto Mesh = Sheet();
+	for (auto& V : Mesh.Clusters[0].Vertices) V.Normal = {0.6f,0,0.8f};
+	F.ShadowCasters = true;
+	F.Vsm = PointBudget();
+	F.Sources = {Sun()};
+	auto Catalog3 = Catalog(false);
+	Catalog3.Instances.push_back({Session,3});
+	MAHO_TEST_REQUIRE_MSG(Context,F.Enable(Context,4,Mesh,false,3,&Catalog3),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& D = F.Value;
+	std::vector<U32> Base(Area);
+	std::array<std::array<float,3>,Area> Points{}, Normals{};
+	for (U32 I=0; I<Area; ++I)
+	{
+		const auto* P = PixelRecord(D,I);
+		Base[I] = Occlusion(D,I,0);
+		MAHO_TEST_CHECK(Context,Base[I]==0u || Base[I]==65535u);
+		Points[I] = {std::bit_cast<float>(P[0]),std::bit_cast<float>(P[1]),
+			std::bit_cast<float>(P[2])};
+		Normals[I] = {std::bit_cast<float>(P[12]),std::bit_cast<float>(P[13]),
+			std::bit_cast<float>(P[14])};
+		const float ExpectedX = (0.6f/2.0f)/std::sqrt((0.6f/2.0f)*(0.6f/2.0f)+0.8f*0.8f);
+		const float ExpectedZ = 0.8f/std::sqrt((0.6f/2.0f)*(0.6f/2.0f)+0.8f*0.8f);
+		const bool NormalOK = (P[11]&2u)!=0u &&
+			std::abs(Normals[I][0]-ExpectedX)<1.e-4f && std::abs(Normals[I][1])<1.e-4f &&
+			std::abs(Normals[I][2]-ExpectedZ)<1.e-4f;
+		MAHO_TEST_CHECK(Context,NormalOK);
+	}
+	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
+	for (FVsmBudget Invalid : {
+		FVsmBudget{32,3,0.0f,-0.5f,EVsmFilterType::ManualPcf3x3},
+		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::quiet_NaN(),EVsmFilterType::ManualPcf3x3},
+		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::infinity(),EVsmFilterType::ManualPcf3x3},
+		FVsmBudget{32,3,0.0f,0.5f,static_cast<EVsmFilterType>(2)}})
+		MAHO_TEST_CHECK(Context,!F.Direct->Initialize(Area,true,F.Error,MaxLights,Invalid));
+	const float NormalBiasValue = 1000.0f;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Direct->Initialize(Area,true,F.Error,MaxLights,
+		{32,3,0.0f,NormalBiasValue,EVsmFilterType::Point}),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& B = F.Value;
+	const float Aspect = float(Eye.Width)/float(Eye.Height);
+	const float CotHalfFovX = 1.0f/(std::tan(0.5f*Eye.FovYRadians)*Aspect);
+	U32 BecameBlocked{}, BecameVisible{}, Predicted{};
+	for (U32 I=0; I<Area; ++I)
+	{
+		const float PX = Points[I][0], PY = Points[I][1], PZ = Points[I][2];
+		const float NX = Normals[I][0], NY = Normals[I][1], NZ = Normals[I][2];
+		const double Distance = std::sqrt(double(PX)*PX+double(PY)*PY+double(PZ)*PZ);
+		const float Length = (std::max)(0.0002f,
+			NormalBiasValue/1000.0f*float(Distance)/CotHalfFovX);
+		const float X = PX+NX*Length, Y = PY+NY*Length, Z = PZ+NZ*Length;
+		if (std::abs(std::abs(X)-1.0f)<0.35f || std::abs(std::abs(Y)-3.0f)<0.35f ||
+			std::abs(Z-1.0f)<0.08f) continue;
+		const bool Blocked = std::abs(X)<1.0f && std::abs(Y)<3.0f && Z<1.0f;
+		const U32 Actual = Occlusion(B,I,0);
+		if (!Requested(B,I,0))
+		{
+			MAHO_TEST_CHECK(Context,Actual==0u);
+			continue;
+		}
+		++Predicted;
+		MAHO_TEST_CHECK(Context,Actual==(Blocked?65535u:0u));
+		if (Blocked && Base[I]==0u) ++BecameBlocked;
+		if (!Blocked && Base[I]==65535u) ++BecameVisible;
+	}
+	MAHO_TEST_CHECK(Context,Predicted>0 && BecameBlocked>0 && BecameVisible>0);
+	F.Close(Context);
+}
+} // namespace
+
+MAHO_TEST_CASE("VirtualShadowMap.Pages",Pages)
+MAHO_TEST_CASE("VirtualShadowMap.Coverage",Coverage)
+MAHO_TEST_CASE("VirtualShadowMap.Mask",Mask)
+MAHO_TEST_CASE("VirtualShadowMap.Submission",Submission)
+MAHO_TEST_CASE("VirtualShadowMap.Budget",Budget)
+MAHO_TEST_CASE("VirtualShadowMap.PcfEdges",PcfEdges)
+MAHO_TEST_CASE("VirtualShadowMap.PcfBoundary",PcfBoundary)
+MAHO_TEST_CASE("VirtualShadowMap.NormalBias",NormalBias)

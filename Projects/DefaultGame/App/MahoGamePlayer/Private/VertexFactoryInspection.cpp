@@ -82,6 +82,7 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 	bool LightGrid{}, ExplicitTileLimit{}, SurfaceResolve{}, DirectLighting{}, ShadowVisibility{}, IndirectLighting{};
 	U32 SurfaceSamples{}, SurfaceFirst{};
 	U32 LightSlots{}, LightsPerTile{};
+	VF::FVsmBudget Vsm;
 	FViewSweep Sweep;
 	FDepthMotion Motion;
 
@@ -124,6 +125,35 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 				!Flag("cycle-sky",Motion.CycleSky))) return false;
 			if ((Motion.CycleSky && !IndirectLighting) || (IndirectLighting && !ShadowVisibility)) return false;
 			if (ShadowVisibility && !DirectLighting) return false;
+			if (ShadowVisibility && !Limit("vsm-pages",Vsm.Pages)) return false;
+			if (Line.Has("vsm-bias"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				const auto Bias = Line.Get("vsm-bias");
+				const auto* End = Bias.data()+Bias.size();
+				const auto [Ptr,Ec] = std::from_chars(Bias.data(),End,Vsm.ResolutionLodBias);
+				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(Vsm.ResolutionLodBias)) return false;
+			}
+			if (Line.Has("vsm-normal-bias"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				const auto Bias = Line.Get("vsm-normal-bias");
+				const auto* End = Bias.data()+Bias.size();
+				const auto [Ptr,Ec] = std::from_chars(Bias.data(),End,Vsm.NormalBias);
+				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(Vsm.NormalBias) || Vsm.NormalBias<0)
+					return false;
+			}
+			if (Line.Has("vsm-filter"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				const auto Type = Line.Get("vsm-filter");
+				if (Type=="point") Vsm.FilterType = VF::EVsmFilterType::Point;
+				else if (Type=="pcf3x3") Vsm.FilterType = VF::EVsmFilterType::ManualPcf3x3;
+				else return false;
+			}
 			if (DirectLighting && (!LightGrid || !SurfaceResolve)) return false;
 			if (SurfaceResolve)
 			{
@@ -713,6 +743,8 @@ bool Bind(const FLoadedRenderScene& Scene,FRenderGpuSceneWorld& World,U32 SlotCa
 		if (Report.Pinned && O.Capacity>VF::KVertexCapacity/O.Sweep.PerFrame)
 			return Report.Fail("Shared texture feedback budget exceeded");
 		L.ShadowCasters = O.ShadowVisibility;
+		L.VirtualShadowMap = O.Vsm.Pages!=0;
+		if (O.Vsm.Pages) O.Vsm.Clusters = O.Capacity;
 		O.Sweep.Describe(Out,O.StreamViews ? "views" : O.All ? "all" : O.Demands.empty() ? "roots" : "explicit",
 			static_cast<U32>(Catalog.Instances.size()),SlotCapacity);
 	}
@@ -1125,7 +1157,7 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 	if (Ready && O.StreamViews)
 		Ready = Pipeline.EnableViews({O.Sweep.PerFrame,O.Capacity,O.Sweep.Limits,O.Trim,true,O.Pixels(),O.MaskSamples,
 			O.Occlusion,O.LightSlots,O.LightsPerTile,O.RasterType,O.SurfaceResolve,O.SurfaceSamples,O.DirectLighting,
-			O.ShadowVisibility,O.IndirectLighting},
+			O.ShadowVisibility,O.IndirectLighting,O.Vsm},
 			Report.Error,
 			[&](const auto& Frame,U64 Completed,const auto& D){ Report.Decision(Frame,Completed,D); });
 	if (Ready && O.SurfaceResolve)
@@ -1144,6 +1176,14 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			R"("pixelWords":{},"termWords":{},"resultWords":{}}},)",
 			VF::KShadowHeaderWords,VF::KShadowWitnessWords,VF::KShadowMaxWitnesses,VF::KShadowLightWords,
 			VF::KShadowPixelWords,VF::KDirectTermWords,VF::KDirectPixelWords);
+	if (Ready && O.Vsm.Pages)
+		Report.Registry << std::format(
+			R"("vsm":{{"version":{},"pages":{},"clusters":{},"resolutionLodBias":{},"normalBias":{},"filterType":{},"pageSize":{},"levels":{},)"
+			R"("levelWords":{},"tableBase":{},"tableEnd":{},"metaBytes":{},"depthBytes":{},"captureBytes":{}}},)",
+			VF::KVsmVersion,O.Vsm.Pages,O.Vsm.Clusters,O.Vsm.ResolutionLodBias,O.Vsm.NormalBias,
+			static_cast<U32>(O.Vsm.FilterType),VF::KVsmPageSize,VF::KVsmLevels,
+			VF::KVsmLevelWords,VF::KVsmTableBase,VF::KVsmTableEnd,
+			4*O.Vsm.MetaWords(),4*O.Vsm.DepthWords(),O.Vsm.CaptureBytes(true));
 	if (Ready && O.IndirectLighting) DescribeIndirect(Report.Registry,Pipeline.DefaultSky());
 	if (Ready && O.LightGrid)
 		DescribeLights(Report.Registry,Pipeline.Lights(),O.LightSlots,O.LightsPerTile);

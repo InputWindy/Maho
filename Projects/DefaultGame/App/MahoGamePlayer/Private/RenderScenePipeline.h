@@ -234,6 +234,7 @@ struct FSceneViewBudget
 	bool DirectLighting{}; // requires both SurfaceResolve and a light grid
 	bool ShadowVisibility{}; // requires DirectLighting and extends traversal to off-camera casters
 	bool IndirectLighting{}; // composes with the shadowed direct output
+	GpuScene::FVsmBudget Vsm; // optional, tied to the full view cut
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };

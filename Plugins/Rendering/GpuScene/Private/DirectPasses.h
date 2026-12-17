@@ -4,6 +4,7 @@
 #pragma once
 
 #include "DirectPublication.h"
+#include "VirtualShadowMap.h"
 
 namespace Maho::GpuScene::Detail::Direct
 {
@@ -38,22 +39,24 @@ static_assert(KShadowDifferentialsBinding==KStorageBufferBindingBase+6 &&
 	KShadowOutputBinding==KStorageBufferBindingBase+7 && KShadowQueueBinding==KStorageBufferBindingBase+4 &&
 	KShadowTargetBinding==KStorageBufferBindingBase+5 && KShadowReadBinding==KStorageBufferBindingBase+6);
 static_assert(KShadowHeaderWords==32 && KShadowWitnessWords==32 && KShadowMaxWitnesses==1024 &&
-	KShadowLightWords==12 && KShadowPixelWords==12 && KSurfaceDifferentialWords==8 &&
+	KShadowLightWords==12 && KShadowPixelWords==15 && KSurfaceDifferentialWords==8 &&
 	KViewVersion==1 && KViewHeaderWords==32 && KViewDemandWords==12 && KMaxWords/KRow<=(1u<<25));
 
 struct FDirectPasses
 {
 	FRHIComputePipelineHandle Evaluate, Consume, Prepare, Trace, TraceTextures, Apply;
+	FVirtualShadowMap Virtual;
 
-	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,bool Shadows,std::string& Error)
+	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,bool Shadows,bool UseVsm,std::string& Error)
 	{
 		// LightGridPasses pins every offset against the same push block.
 		const FComputePrograms Build{Render,Library,sizeof(Lights::FGridWork),Error};
 		if (!Build("GpuScene.Direct.Consume",3,false,Consume)) return false;
 		if (!Shadows) return Build("GpuScene.Direct.Evaluate",6,false,Evaluate);
 		return Build("GpuScene.Shadow.Prepare",8,false,Prepare) &&
-			Build("GpuScene.Shadow.Trace",6,false,Trace) &&
-			Build("GpuScene.Shadow.TraceTextures",8,true,TraceTextures) &&
+			(UseVsm ? Virtual.Initialize(Build) :
+				(Build("GpuScene.Shadow.Trace",6,false,Trace) &&
+				 Build("GpuScene.Shadow.TraceTextures",8,true,TraceTextures))) &&
 			Build("GpuScene.Shadow.Apply",7,false,Apply);
 	}
 
@@ -131,7 +134,8 @@ struct FDirectPasses
 		}
 		const FKernel Final{Consume,{F.ShadowTerms,F.ShadowPixels,F.ShadowReport},3,(1u<<1)|(1u<<2),{},{},Groups};
 		return Incident.Add(G,"Shadow.Prepare",Work) && Sum.Add(G,"Direct.Consume",Work) &&
-			Rays.Add(G,"Shadow.Trace",Work) && Visible.Add(G,"Shadow.Apply",Work) &&
+			(F.Vsm.Budget.Pages ? Virtual.Add(G,Inputs,Work,F) : Rays.Add(G,"Shadow.Trace",Work)) &&
+			Visible.Add(G,"Shadow.Apply",Work) &&
 			Final.Add(G,"Shadow.Consume",Work);
 	}
 };

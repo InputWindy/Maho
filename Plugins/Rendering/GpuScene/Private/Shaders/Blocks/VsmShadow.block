@@ -1,0 +1,3 @@
+block VsmShadow buffer binding 13 cppprefix VsmShadow;
+
+uint Words[] as shBuffer;

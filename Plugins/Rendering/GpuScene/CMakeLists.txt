@@ -3,13 +3,13 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS Public/GpuScene/IGpuScene.h Public/GpuScene/IVertexFactory.h Public/GpuScene/IDepthRaster.h
 		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
-		Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
+		Public/GpuScene/IVirtualShadowMap.h Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
 	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
 		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
 		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
 		Private/LightGrid.cpp Private/LightGridPasses.h Private/LightGridPublication.h
 		Private/SurfaceResolve.cpp Private/SurfacePasses.h Private/SurfacePublication.h
-		Private/DirectLighting.cpp Private/DirectPasses.h Private/DirectPublication.h
+		Private/VirtualShadowMap.h Private/DirectLighting.cpp Private/DirectPasses.h Private/DirectPublication.h
 		Private/IndirectLighting.cpp Private/IndirectPasses.h Private/IndirectPublication.h
 	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
 	PRIVATE_DEPS ShaderProgram.Interfaces
@@ -71,6 +71,13 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/ShadowQueue.block
 	Private/Shaders/Blocks/ShadowTarget.block
 	Private/Shaders/Blocks/ShadowRead.block
+	Private/Shaders/Blocks/VsmMeta.block
+	Private/Shaders/Blocks/VsmTarget.block
+	Private/Shaders/Blocks/VsmShadow.block
+	Private/Shaders/Blocks/VsmDepth.block
+	Private/Shaders/Blocks/VsmClear.block
+	Private/Shaders/Blocks/VsmPool.block
+	Private/Shaders/Blocks/VsmArgs.block
 	Private/Shaders/Blocks/IndirectWork.block
 	Private/Shaders/Blocks/IndirectSurface.block
 	Private/Shaders/Blocks/IndirectSurfaceReport.block

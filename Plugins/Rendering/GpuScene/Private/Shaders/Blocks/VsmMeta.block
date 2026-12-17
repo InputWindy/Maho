@@ -1,0 +1,3 @@
+block VsmMeta buffer binding 12 cppprefix VsmMeta;
+
+uint Words[] as vMeta;

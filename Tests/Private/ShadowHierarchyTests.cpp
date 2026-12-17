@@ -52,8 +52,11 @@ bool Trace(const FDevice& F,U32 Slots,U32 Casters,U32 Blocked)
 
 bool MaskAt(const FDirectResult& D,U32 Pixel,bool Blocked)
 {
-	const auto Base = ShadowWords(0,1,true)+14ull*Pixel;
-	return Base+14<=D.Shadow.size() && D.Shadow[Base+12]==1 && D.Shadow[Base+13]==U32(Blocked) &&
+	const U32 W = ShadowMaskWords(1), FactorWords = ShadowFactorWords(1);
+	const U32 Stride = KShadowPixelWords+W+FactorWords;
+	const auto Base = ShadowWords(0,1,true)+U64(Stride)*Pixel;
+	return Base+Stride<=D.Shadow.size() && D.Shadow[Base+KShadowPixelWords]==1 &&
+		((D.Shadow[Base+KShadowPixelWords+W]&0xffffu)==(Blocked?65535u:0u)) &&
 		D.Pixels[4*Pixel] && D.ShadowPixels[4*Pixel]==(Blocked?0u:D.Pixels[4*Pixel]);
 }
 

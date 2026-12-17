@@ -60,7 +60,7 @@ struct FFixture : FVertexDevice
 	U64 Sequence{};
 	ERasterType RasterType = ERasterType::Hardware;
 	U32 MaxPixels = 256, TaskCapacity{};
-	bool ShadowCasters{};
+	bool ShadowCasters{}, VirtualShadowMap{};
 	// Optional graph-local consumer. Its passes run before TEX8 compaction.
 	FRDGPlan ConsumerPlan{};
 	TUniqueFunction<bool(IRDGBuilder&,std::size_t,const FView&,const FDepthFrame&,bool)> AfterDepth;
@@ -114,7 +114,7 @@ struct FFixture : FVertexDevice
 		Raster = GetService<IGpuScene>()->CreateDepthRaster();
 		TaskCapacity = Capacity;
 		const auto Instances = Custom?static_cast<U32>(Custom->Instances.size()):2u;
-		const FViewBudget Budget{Instances,Instances,0,Instances*static_cast<U32>(Directory->Nodes.size()),ShadowCasters};
+		const FViewBudget Budget{Instances,Instances,0,Instances*static_cast<U32>(Directory->Nodes.size()),ShadowCasters,VirtualShadowMap};
 		return Raster && Scene->Initialize(Custom?*Custom:Catalog(Textured),Instances,0,Error) &&
 			Factory->InitializeView(Capacity,true,Budget,Error) &&
 			Raster->Initialize(MaxPixels,true,MaxSamples,Error,Sequence?Capacity:0,RasterType,Capacity);
