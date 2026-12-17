@@ -29,6 +29,22 @@
 namespace Maho::RHI
 {
 
+/// Empty attachment sets encode storage rasterization. Validate before key normalization
+/// so an invalid count or attachment state cannot alias a legal prewarm entry.
+[[nodiscard]] inline bool ValidRasterLayout(const FRHIGraphicsPipelineDesc& Desc) noexcept
+{
+	if (Desc.ColorFormat != ERHIFormat::Unknown || Desc.DepthFormat != ERHIFormat::Unknown) return true;
+	return Desc.ExtraColorFormats.empty() && !Desc.VertexSpirv.empty() && !Desc.FragmentSpirv.empty()
+		&& !Desc.bDepthTest && !Desc.bDepthWrite && !Desc.bDepthBias
+		&& ResolvePipelineBlendMode(Desc) == ERHIBlendModeType::Opaque
+		&& (Desc.StorageBufferBindingCount != 0 || Desc.StorageImageBindingCount != 0)
+		&& Desc.StorageBufferBindingCount <= KMaxStorageBufferBindings
+		&& Desc.StorageImageBindingCount <= KMaxStorageImageBindings
+		&& Desc.UniformBindingCount <= KMaxUniformBindings
+		&& Desc.SampledTextureBindingCount <= KMaxSampledTextureBindings
+		&& (Desc.PushConstantBytes % 4u) == 0;
+}
+
 /// @brief One catalogued pipeline state: everything a replay needs to REBUILD the descriptor, OWNED.
 ///
 /// The public descriptors (`FRHIGraphicsPipelineDesc` / `FRHIComputePipelineDesc`) carry NON-OWNING spans

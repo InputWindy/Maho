@@ -1,0 +1,8 @@
+block DepthOrderPush as drOrder pushconstant cppprefix DepthOrder;
+
+uint Capacity;
+uint Pixels;
+uint Phase;
+uint Span;
+uint Source;
+uint Destination;

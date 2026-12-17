@@ -12,10 +12,10 @@
 #include "VulkanTypes.h"
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <source_location>
 #include <span>
 #include <vector>
 
@@ -23,6 +23,15 @@ namespace Maho::RHI
 {
 
 class FVulkanContext;
+
+/// @brief Replayed in batch order after all workers join. Untouched gaps in a fresh pool
+/// must never be passed to vkGetQueryPoolResults, even with availability enabled.
+enum class ETimestampState : std::uint8_t { Untouched, Reset, Written };
+struct FTimestampWrites
+{
+	std::vector<ETimestampState> States;
+	std::uint32_t HighWater{};
+};
 
 /// @brief Per `(slot, worker)` recording bucket. `DescriptorPool` grows by retiring a full pool and
 ///        opening a new one; every pool is reset (or destroyed) once per slot cycle.
@@ -37,12 +46,7 @@ struct FWorkerCommandBucket
 	/// It lives here rather than in the command list because the list is reused across ring cycles: the
 	/// pool is a property of the SLOT, the list only records into it.
 	VkQueryPool                   TimestampQueryPool = VK_NULL_HANDLE;
-	/// @brief The slot's "highest query index written this round + 1" counter (shared by the slot).
-	///
-	/// `vkGetQueryPoolResults` may only be called on queries that were RESET (validation
-	/// `VUID-vkGetQueryPoolResults-None-09401`), so the readback is narrowed to exactly the range the
-	/// previous round actually wrote instead of blindly sweeping the whole pool on the very first frame.
-	std::atomic<std::uint32_t>*   TimestampHighWater = nullptr;
+	std::uint32_t                 TimestampCapacity = 0;
 	/// @brief Lists recorded from this bucket; owned here so a pool and its lists die together.
 	std::vector<std::unique_ptr<class FVulkanCommandList>> Lists;
 };
@@ -65,7 +69,22 @@ public:
 	/// @note A list object is reused every ring cycle (its `VkCommandBuffer` is reset, not recreated), so
 	///       the generation it was born with is stale from the second cycle on. Re-stamping here is what
 	///       makes `FRHICommandListHandle` genuinely generation-checked instead of accidentally frozen.
-	void RefreshGeneration(std::uint32_t Generation) noexcept { Handle.Generation = Generation; }
+	void RefreshGeneration(std::uint32_t Generation) noexcept
+	{
+		Handle.Generation = Generation;
+		TimestampOps.clear();
+		bRecording = bRendering = bEnded = bConsumed = bFailed = false;
+	}
+	[[nodiscard]] bool IsRecordingValid() const noexcept override
+	{
+		return (bRecording || bEnded) && !bFailed;
+	}
+	void FailRecording() noexcept override { Reject(); }
+	[[nodiscard]] bool CanSubmit() const noexcept { return bEnded && !bConsumed && !bFailed; }
+	void Consume() noexcept { bConsumed = true; }
+	[[nodiscard]] bool HasPendingWork() const noexcept { return !bConsumed && !bFailed; }
+
+	[[nodiscard]] bool AccumulateTimestamps(FTimestampWrites& Writes) const noexcept;
 
 	void Begin() override;
 	void End() override;
@@ -193,14 +212,26 @@ private:
 	void               ResetPendingBindings();
 	[[nodiscard]] bool EnsureDescriptorPool();
 
+	/// Each list owns its operations until submission. A zero ResetCount denotes a single write.
+	struct FTimestampOp { std::uint32_t First, ResetCount; };
+	std::vector<FTimestampOp> TimestampOps;
+
 	FVulkanContext&         Context;
 	FVulkanResourceManager& Resources;
 	FWorkerCommandBucket&   Bucket;
 
 	VkCommandBuffer       CommandBuffer = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
+	void Reject(std::source_location Where = std::source_location::current()) noexcept;
+	[[nodiscard]] bool PrepareExecution(VkPipelineBindPoint Point, bool bIndexed = false);
+	[[nodiscard]] bool IsAsync() const noexcept;
+	bool                  bEnded = false;
+	bool                  bConsumed = false;
+	bool                  bFailed = false;
+	bool                  bHasIndex = false;
 	bool                  bRecording = false;
 	bool                  bRendering = false;
+	bool                  bStorageRaster = false;
 
 	FVulkanPipeline BoundPipeline{};
 	bool            bHasBoundPipeline = false;
@@ -229,24 +260,19 @@ public:
 	void Shutdown();
 
 	/// @brief Waits nothing (the module already waited the slot fence), resets every worker bucket.
-	void BeginFrameSlot(std::size_t Slot);
+	[[nodiscard]] bool BeginFrameSlot(std::size_t Slot);
+	[[nodiscard]] std::size_t AcquiredCount(std::size_t Slot) const noexcept;
 
 	/// @brief Hands out the bucket-local list for `(Slot, ParallelWorkerSlot)`; allocation only grows.
 	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t ParallelWorkerSlot);
 
-	/// @brief Installs the per-slot TIMESTAMP query pools into every worker bucket of that slot.
-	///
-	/// Called by the module right after the pools exist (they are created with the frame sync objects,
-	/// i.e. after this manager is initialized), so a command list never has to look a slot up: the pool
-	/// it must write into is handed to it through the bucket it already records from.
-	void SetTimestampPools(std::span<const VkQueryPool> Pools);
-
-	/// @brief Installs the per-slot "highest query written" counters (one atomic per ring slot).
-	void SetTimestampHighWater(std::span<std::atomic<std::uint32_t>*> Counters);
+	/// @brief Replace only this slot's pool, after admission and before worker recording.
+	void SetTimestampPool(std::size_t Slot, VkQueryPool Pool, std::uint32_t Capacity) noexcept;
+	[[nodiscard]] std::uint32_t GraphTimestampLimit() const noexcept;
 
 	/// @brief Resolves a value handle back to its `VkCommandBuffer` (O(1), generation checked).
 	[[nodiscard]] bool Resolve(FRHICommandListHandle Handle, std::size_t Slot,
-		VkCommandBuffer& OutCommandBuffer) const;
+		VkCommandBuffer& OutCommandBuffer, FTimestampWrites& Writes) const;
 
 	// ── Dedicated async-compute recording bucket (Wave 2C / W2C.3) ─────────────────────────
 	//
@@ -269,7 +295,8 @@ public:
 	///
 	/// The caller MUST have made every async submission complete first: resetting a pool whose command
 	/// buffers are still pending is a validation error and would corrupt the recording.
-	void ResetAsyncPool();
+	[[nodiscard]] bool ResetAsyncPool();
+	[[nodiscard]] bool CanResetAsync() const noexcept;
 
 	/// @brief Resolves an async handle (encoded with the `0xFF` slot sentinel) to its command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
@@ -300,7 +327,8 @@ private:
 
 	/// Flat `[Slot * WorkerSlots + Worker]`; sized once so bucket addresses never move.
 	std::vector<FWorkerCommandBucket> Buckets;
-	std::vector<std::uint32_t>        SlotGenerations;
+	// Persist across device reconstruction so older value handles never alias a new list.
+	std::array<std::uint32_t, KMaxFramesInFlight> SlotGenerations{};
 
 	/// @brief The async-compute bucket (Wave 2C / W2C.3): ONE pool for the compute queue family.
 	///

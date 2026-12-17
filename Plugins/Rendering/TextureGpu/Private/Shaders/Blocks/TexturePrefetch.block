@@ -1,0 +1,6 @@
+block TexturePrefetchPush as vtPrefetch pushconstant cppprefix TexturePrefetch;
+
+uint SnapshotLo;
+uint SnapshotHi;
+uint FirstProbe;
+uint Count;

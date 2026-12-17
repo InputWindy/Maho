@@ -1,0 +1,3 @@
+block SceneChanges buffer readonly binding 13 cppprefix SceneChanges;
+
+uint Words[] as gsChanges;

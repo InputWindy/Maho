@@ -1,0 +1,69 @@
+#version 450
+// UE ClusteredDeferredShadingPixelShader.usf:139-194,
+// DeferredLightingCommon.ush:355-363,454-455. Keep the unoccluded
+// evaluation and shadow consumption on exactly the same light loop.
+bool shPublication() {
+    if (!shStorage()) return false;
+#ifdef SH_PREPARE
+    return lgWork.Width*lgWork.Height<=uint(shDifferentials.length())/8u;
+#else
+    if (shBuffer[0]!=DL_VERSION || shBuffer[15]!=0u ||
+        shBuffer[23]!=lgWork.Width*lgWork.Height || shBuffer[17]>shBuffer[16]) return false;
+    for (uint k=1u;k<=14u;++k) if (shBuffer[k]!=lgGrid[k]) return false;
+    return true;
+#endif
+}
+
+#ifdef SH_PREPARE
+void shPrepareLight(uint slot) {
+    uint a=shLight(slot),row=slot*LG_ROW;
+    if (lgTable[row]==0u) {
+        for (uint k=0u;k<12u;++k) shBuffer[a+k]=0u;
+        return;
+    }
+    uint type=lgTable[row+1u];
+    if (!lgSlotValid(row,slot,type)) { lgFault(8u); return; }
+    shBuffer[a]=lgTable[row];
+    shBuffer[a+1u]=type;
+    for (uint k=0u;k<6u;++k) shBuffer[a+2u+k]=lgTable[row+4u+k];
+    vec3 target=type==0u?-lgVec(row+28u):lgVec(row+12u);
+    for (uint k=0u;k<3u;++k) shBuffer[a+8u+k]=floatBitsToUint(target[k]);
+    shBuffer[a+11u]=slot;
+}
+
+void shPreparePixel(uint pixel) {
+    uint a=shPixel(pixel),p=pixel*8u;
+    for (uint k=0u;k<3u;++k) shBuffer[a+k]=dlSurface[p+k];
+    for (uint k=0u;k<8u;++k) shBuffer[a+3u+k]=shDifferentials[p+k];
+    for (uint k=0u;k<2u*shWords();++k) shBuffer[a+12u+k]=0u;
+}
+#else
+bool shMatch(uint row,uint slot) {
+    uint a=shLight(slot);
+    uint type=lgTable[row+1u];
+    if (!lgSlotValid(row,slot,type) || shBuffer[a]!=lgTable[row] ||
+        shBuffer[a+1u]!=type || shBuffer[a+11u]!=slot) return false;
+    for (uint k=0u;k<6u;++k) if (shBuffer[a+2u+k]!=lgTable[row+4u+k]) return false;
+    vec3 target=type==0u?-lgVec(row+28u):lgVec(row+12u);
+    for (uint k=0u;k<3u;++k) if (shBuffer[a+8u+k]!=floatBitsToUint(target[k])) return false;
+    return true;
+}
+#endif
+
+vec3 shTerm(uint pixel,uint row,vec3 term) {
+    uint slot=row/LG_ROW;
+    uint a=shPixel(pixel)+12u+(slot>>5u);
+    uint bit=1u<<(slot&31u);
+    bool request=(lgTable[row]&2u)!=0u && any(greaterThan(term,vec3(0.0)));
+#ifdef SH_PREPARE
+    // This invocation owns both complete bitsets for this pixel.
+    if (request) shBuffer[a]|=bit;
+    return term;
+#else
+    bool blocked=(shBuffer[a+shWords()]&bit)!=0u;
+    if (!shMatch(row,slot) || ((shBuffer[a]&bit)!=0u)!=request || (blocked && !request))
+        lgFault(8u);
+    float visibility=blocked?0.0:1.0;
+    return term*visibility;
+#endif
+}

@@ -1,0 +1,3 @@
+block IndirectResult buffer binding 15 cppprefix IndirectResult;
+
+uint Words[] as ilReport;

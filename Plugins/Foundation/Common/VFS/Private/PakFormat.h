@@ -368,7 +368,11 @@ struct FPakEntry
 	{
 		return false;
 	}
-	if (OutHeader.TocOffset < KPakHeaderBytes
+	// Bound allocation by the v1 record count and path limits, even on a very large sparse file.
+	const auto Count = static_cast<std::uint64_t>(OutHeader.EntryCount);
+	if (OutHeader.TocBytes < Count * (KPakTocFixedBytes + 1u)
+		|| OutHeader.TocBytes > Count * (KPakTocFixedBytes + KPakMaxPathBytes)
+		|| OutHeader.TocOffset < KPakHeaderBytes
 		|| OutHeader.TocOffset > TotalBytes
 		|| OutHeader.TocBytes > TotalBytes - OutHeader.TocOffset)
 	{

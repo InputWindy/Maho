@@ -1,0 +1,3 @@
+block GeometrySeeds buffer readonly binding 18 cppprefix GeometrySeeds;
+
+uint Words[] as gSeeds;

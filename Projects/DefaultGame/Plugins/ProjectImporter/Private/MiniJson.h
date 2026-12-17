@@ -18,12 +18,15 @@
 /// Naming: the value's classification field is spelled `Type`, matching the engine-wide rule.
 #pragma once
 
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -212,9 +215,10 @@ namespace Detail
 class CParser
 {
 public:
-	CParser(std::string_view InText, std::string* InError) noexcept
+	CParser(std::string_view InText, std::string* InError, bool bInStrict) noexcept
 		: Text(InText)
 		, Error(InError)
+		, bStrict(bInStrict)
 	{
 	}
 
@@ -330,6 +334,7 @@ private:
 	{
 		++Cursor; // '{'
 		Out.Type = EJsonValueType::Object;
+		std::unordered_set<std::string> Names;
 		SkipWhitespace();
 		if (!AtEnd() && Peek() == '}')
 		{
@@ -348,6 +353,7 @@ private:
 			{
 				return false;
 			}
+			if (bStrict && !Names.insert(Name).second) return Fail("duplicate member name");
 			SkipWhitespace();
 			if (AtEnd() || Peek() != ':')
 			{
@@ -580,6 +586,27 @@ private:
 			return Fail("expected a value");
 		}
 		const std::size_t Length = Cursor - Begin;
+		if (bStrict)
+		{
+			// Reject malformed numbers before a permissive parser can turn "1e"
+			// into a valid slot. from_chars also avoids the process decimal locale.
+			const auto Literal = Text.substr(Begin, Length);
+			const auto First = Literal.front() == '-' ? 1u : 0u;
+			const auto Dot = Literal.find('.');
+			const auto Digit = [Literal](std::size_t I)
+			{
+				return I < Literal.size() && Literal[I] >= '0' && Literal[I] <= '9';
+			};
+			double Value{};
+			const auto Parsed = std::from_chars(Literal.data(), Literal.data() + Length, Value);
+			if (!Digit(First) || (Literal[First] == '0' && Digit(First + 1))
+				|| (Dot != Literal.npos && !Digit(Dot + 1)) || Parsed.ec != std::errc{}
+				|| Parsed.ptr != Literal.data() + Length || !std::isfinite(Value))
+				return Fail("malformed or out-of-range numeric literal");
+			Out.Type = EJsonValueType::Number;
+			Out.Number = Value;
+			return true;
+		}
 		if (Length >= 63u)
 		{
 			return Fail("numeric literal too long");
@@ -600,6 +627,7 @@ private:
 
 	std::string_view Text;
 	std::string*     Error = nullptr;
+	bool             bStrict = false;
 	std::size_t      Cursor = 0;
 };
 
@@ -607,14 +635,15 @@ private:
 
 /// @brief Parses one complete JSON document.
 /// @return `false` (with `OutError` filled) on any syntax error; `Out` is then left in a "cleared" state.
-[[nodiscard]] inline bool Parse(std::string_view Text, FJsonValue& Out, std::string* OutError = nullptr)
+[[nodiscard]] inline bool Parse(std::string_view Text, FJsonValue& Out, std::string* OutError = nullptr,
+	bool bStrict = false)
 {
 	Out = FJsonValue{};
 	if (OutError != nullptr)
 	{
 		OutError->clear();
 	}
-	Detail::CParser Parser(Text, OutError);
+	Detail::CParser Parser(Text, OutError, bStrict);
 	if (!Parser.ParseDocument(Out))
 	{
 		Out = FJsonValue{};

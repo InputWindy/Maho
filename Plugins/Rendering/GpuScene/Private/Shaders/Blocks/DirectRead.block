@@ -1,0 +1,3 @@
+block DirectRead buffer readonly binding 12 cppprefix DirectRead;
+
+uint Words[] as dlTerms;

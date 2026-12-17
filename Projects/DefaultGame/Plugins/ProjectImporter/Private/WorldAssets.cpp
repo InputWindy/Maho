@@ -183,32 +183,6 @@ static void DownsampleRgba8IfNeeded(std::vector<std::byte>& Rgba8, std::uint32_t
 namespace
 {
 
-/// @brief Visits every texture-slot field a material authors (`FieldName`, `TextureId`).
-///
-/// ONE list of the eight slots, used by both the pre-filter and the upload step: a new texture slot must be
-/// added HERE (and the compiler then shows every consumer that has to learn about it) instead of being
-/// appended to two hand-written loops that would drift apart.
-template <typename TSink>
-void ForEachMaterialTextureId(const Maho::FProjectMaterialDesc& Material, TSink&& Sink)
-{
-	// A slot the material left empty binds nothing, so it is not a reference and never reaches `Sink`.
-	const auto Visit = [&Sink](std::string_view FieldName, const std::string& TextureId)
-	{
-		if (!TextureId.empty())
-		{
-			Sink(FieldName, TextureId);
-		}
-	};
-	Visit("albedoTextureId", Material.AlbedoTextureId);
-	Visit("normalTextureId", Material.NormalTextureId);
-	Visit("ormTextureId", Material.OrmTextureId);
-	Visit("emissiveTextureId", Material.EmissiveTextureId);
-	Visit("rampTextureId", Material.RampTextureId);
-	Visit("roughnessTextureId", Material.RoughnessTextureId);
-	Visit("metallicTextureId", Material.MetallicTextureId);
-	Visit("ambientOcclusionTextureId", Material.AmbientOcclusionTextureId);
-}
-
 /// @brief Big-endian / little-endian readers over a raw byte span (bounds are the caller's job).
 [[nodiscard]] std::uint32_t ReadLittleEndian32(std::span<const std::byte> Bytes, std::size_t Offset) noexcept
 {
@@ -306,6 +280,8 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 	return Maho::EProjectImportValidationType::None;
 }
 
+} // namespace
+
 /// @brief Proves `Bytes` is a complete PNG stream (signature + a well-formed chunk chain ending in IEND).
 ///
 /// The same "the file says how long it is" argument as the `.glb`: every PNG chunk states its length, so a
@@ -376,6 +352,8 @@ inline constexpr std::uint16_t KGlbVersion = 2u;
 	return Maho::EProjectImportValidationType::None;
 }
 
+namespace
+{
 /// @brief Maps a cooked-material rejection onto the diagnostic vocabulary.
 [[nodiscard]] Maho::EProjectImportValidationType ClassifyCookedError(
 	Maho::EMaterialCookedErrorType Error) noexcept

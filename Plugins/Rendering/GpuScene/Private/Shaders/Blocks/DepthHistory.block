@@ -1,0 +1,3 @@
+block DepthHistory buffer readonly binding 18 cppprefix DepthHistory;
+
+uint Words[] as drPyramid;

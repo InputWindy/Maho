@@ -1,0 +1,3 @@
+block GeometryLinks buffer readonly binding 16 cppprefix GeometryLinks;
+
+uint Words[] as gLinks;

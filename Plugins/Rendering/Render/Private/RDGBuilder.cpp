@@ -10,6 +10,7 @@
 #include <Log/ILog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -21,66 +22,75 @@ namespace Maho::Render
 namespace
 {
 
-/// @brief How many entries of `Pool` carry `Type` right now.
-template <typename TPool>
-[[nodiscard]] std::size_t CountType(const TPool& Pool, ERDGResourceType Type) noexcept
+/// Pool sizes retain each slot's high water mark. Never add cached transients to the forecast,
+/// since an idle entry is replaceable. A refused declaration triggers growth on the next visit.
+/// Return zero for an unrepresentable number of records, including the renderer's own additions.
+[[nodiscard]] std::size_t NextPoolCapacity(std::size_t Capacity, std::size_t GrowthStep,
+	bool bExhausted, std::uint64_t Forecast, std::size_t Extra, std::size_t VectorLimit) noexcept
 {
-	std::size_t Count = 0;
-	for (const auto& Entry : Pool)
+	const std::size_t Limit = std::min<std::size_t>(VectorLimit, UINT32_MAX);
+	if (Extra > Limit || Forecast > Limit - Extra || GrowthStep > Limit) return 0;
+	const std::size_t Demand = static_cast<std::size_t>(Forecast) + Extra;
+	std::size_t Target = std::min(std::max(Capacity, GrowthStep), Limit);
+	while (bExhausted || Target < Demand)
 	{
-		if (Entry.Type == Type)
-		{
-			++Count;
-		}
-	}
-	return Count;
-}
-
-/// @brief How many entries of `Pool` carry `Type` AND are live right now.
-///
-/// The distinction matters for the transient region: an idle transient holds an allocation that the next
-/// descriptor can RECYCLE, so only the CONCURRENT peak is real demand. Counting the idle ones as demand
-/// would double the pool for no reason and never let it settle.
-template <typename TPool>
-[[nodiscard]] std::size_t CountActiveType(const TPool& Pool, ERDGResourceType Type) noexcept
-{
-	std::size_t Count = 0;
-	for (const auto& Entry : Pool)
-	{
-		if (Entry.Type == Type && Entry.bActive)
-		{
-			++Count;
-		}
-	}
-	return Count;
-}
-
-/// @brief The capacity a per-slot pool needs for the round that is about to start.
-///
-/// Two independent reasons to grow, both observable:
-///   - the outgoing round could not be served at all (`bExhausted`: a declaration was REFUSED), so the
-///     pool doubles — that is what makes a refusal a one-frame event instead of a permanent ceiling;
-///   - the outgoing round simply reached further than the pool (`Demand > Capacity`).
-/// A pool that was neither saturated nor full keeps exactly its capacity, which is what makes cross-frame
-/// reuse cost zero allocations. There is no ceiling in either direction: `GrowthStep` is only the first
-/// reservation.
-[[nodiscard]] std::size_t NextPoolCapacity(std::size_t Capacity, std::size_t Demand,
-	std::size_t GrowthStep, bool bExhausted) noexcept
-{
-	std::size_t Target = (Capacity == 0) ? GrowthStep : Capacity;
-	if (bExhausted)
-	{
-		const std::size_t Doubled = (Capacity == 0) ? GrowthStep : Capacity * 2;
-		if (Doubled > Target)
-		{
-			Target = Doubled;
-		}
-	}
-	while (Target < Demand)
-	{
-		Target = (Target == 0) ? GrowthStep : Target * 2;
+		Target = Target > Limit / 2 ? Limit : Target * 2;
+		bExhausted = false;
 	}
 	return Target;
+}
+
+// Unlike UE's append-only payloads, all command cells of this graph have a stable upper
+// bound before the first worker records. Reserve pairs for that entire range at once.
+// See docs/ue_distill/RenderTimestampQueries.md.
+[[nodiscard]] std::uint32_t ReserveQueries(IRHI* Device, std::size_t Slot, std::size_t PassCapacity)
+try
+{
+	auto* Service = GetRHITimestamps();
+	if (!Service) return 0;
+	// A deliberately large forecast can exceed the command handle address space.
+	// It must not disable timing for smaller graphs reusing that same array.
+	const auto MaxPasses = Service->TimestampQueryLimit(Device) / 2u;
+	if (!MaxPasses) return 0;
+	std::uint32_t Required{};
+	if (TimestampQueryCount(std::min<std::size_t>(PassCapacity, MaxPasses), Required))
+	{
+		const auto Reserved = Service->ReserveTimestampQueries(Device, Slot, Required);
+		if (Reserved >= Required) return Reserved;
+	}
+	MAHO_LOG_WARN("Render.RDG", "GPU timing unavailable for slot {} ({} pass records)", Slot, PassCapacity);
+	return 0;
+}
+catch (...)
+{
+	MAHO_LOG_WARN("Render.RDG", "GPU timing reservation failed for slot {}", Slot);
+	return 0;
+}
+
+/// Prefer free records, then reclaim one idle allocation owned by this slot after slot admission.
+/// Named reservations (even inactive ones) and external bindings are never eviction candidates.
+/// Keep this graph's generation and ledger anchor when changing ownership.
+template <typename TEntry, typename THandle>
+[[nodiscard]] std::size_t AcquireEntry(std::vector<TEntry>& Pool, IRHI& Driver,
+	void (IRHI::*Destroy)(THandle))
+{
+	std::size_t Idle = Pool.size();
+	for (std::size_t Index = 0; Index < Pool.size(); ++Index)
+	{
+		const auto& Entry = Pool[Index];
+		if (Entry.bActive) continue;
+		if (Entry.Type == ERDGResourceType::Free) return Index;
+		if (Entry.Type == ERDGResourceType::Transient && Idle == Pool.size()) Idle = Index;
+	}
+	if (Idle != Pool.size())
+	{
+		auto& Entry = Pool[Idle];
+		if (Entry.RHIHandle.IsValid()) (Driver.*Destroy)(Entry.RHIHandle);
+		Entry.RHIHandle = {};
+		Entry.Desc = {};
+		Entry.Type = ERDGResourceType::Free;
+	}
+	return Idle;
 }
 
 } // namespace
@@ -89,10 +99,14 @@ template <typename TPool>
 
 void FRDGBuilder::FPassSetup::AddBarrier(FRDGSlotResource& Resource, ERHITextureState DesiredState)
 {
-	if (Resource.TrackedState == DesiredState)
+	// Unchanged layouts still carry RAW and WAW dependencies. Whole image
+	// tracking is conservative. See docs/ue_distill/RenderSubmission.md.
+	const bool bWritable = DesiredState == ERHITextureState::StorageWrite
+		|| DesiredState == ERHITextureState::TransferDst
+		|| DesiredState == ERHITextureState::ColorAttachment
+		|| DesiredState == ERHITextureState::DepthStencilAttachment;
+	if (Resource.TrackedState == DesiredState && !bWritable)
 	{
-		// Already in the requested layout: NO barrier is emitted. This is what keeps an owner's clear
-		// pass's ColorAttachment from being re-transitioned by every feature that draws into it.
 		return;
 	}
 
@@ -114,6 +128,7 @@ void FRDGBuilder::FPassSetup::ReadTexture(FRDGTextureHandle Handle, ERHITextureS
 	FRDGSlotResource* Resource = State.Resolve(Handle);
 	if (Resource == nullptr)
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "ReadTexture got a stale RDG handle ({}/{})", Handle.Index,
 			Handle.Generation);
 		return;
@@ -135,6 +150,7 @@ void FRDGBuilder::FPassSetup::WriteTexture(FRDGTextureHandle Handle, ERHITexture
 	FRDGSlotResource* Resource = State.Resolve(Handle);
 	if (Resource == nullptr)
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "WriteTexture got a stale RDG handle ({}/{})", Handle.Index,
 			Handle.Generation);
 		return;
@@ -154,12 +170,13 @@ void FRDGBuilder::FPassSetup::WriteTexture(FRDGTextureHandle Handle, ERHITexture
 void FRDGBuilder::FPassSetup::AddBufferBarrier(FRDGSlotBuffer& Resource, ERHIBufferState DesiredState)
 {
 	// A buffer has no layout, so an IDENTICAL read-only state needs no dependency (`ShaderRead ->
-	// ShaderRead`, `IndirectRead -> IndirectRead`). `StorageReadWrite` is the exception: two compute
+	// ShaderRead`, `IndirectRead -> IndirectRead`). `StorageReadWrite` and transfer writes need dependencies: two compute
 	// passes reading/writing the same SSBO (or a `FillBuffer` followed by a storage pass) MUST get an
 	// explicit UAV barrier even when the tracked state does not change, otherwise the second pass can
 	// observe the first one's writes out of order.
 	const bool bSameState = Resource.TrackedState == DesiredState;
-	if (bSameState && DesiredState != ERHIBufferState::StorageReadWrite)
+	if (bSameState && DesiredState != ERHIBufferState::StorageReadWrite
+		&& DesiredState != ERHIBufferState::TransferDst)
 	{
 		return;
 	}
@@ -178,6 +195,7 @@ void FRDGBuilder::FPassSetup::ReadBuffer(FRDGBufferHandle Handle, ERHIBufferStat
 	FRDGSlotBuffer* Resource = State.Resolve(Handle);
 	if (Resource == nullptr)
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "ReadBuffer got a stale RDG buffer handle ({}/{})", Handle.Index,
 			Handle.Generation);
 		return;
@@ -199,6 +217,7 @@ void FRDGBuilder::FPassSetup::WriteBuffer(FRDGBufferHandle Handle, ERHIBufferSta
 	FRDGSlotBuffer* Resource = State.Resolve(Handle);
 	if (Resource == nullptr)
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "WriteBuffer got a stale RDG buffer handle ({}/{})", Handle.Index,
 			Handle.Generation);
 		return;
@@ -251,16 +270,6 @@ bool FRDGBuilder::Initialize(IRHI& InRHI, FWorkerPool& InPool, std::size_t Frame
 	Slots.assign(FrameSlotCount, FRDGSlotState{});
 	ActiveSlot = 0;
 
-	// GPU timestamps: the RHI answers the per-slot query budget (0 when the device cannot write
-	// timestamps at all), and one pass costs TWO queries (start + end).
-	TimestampQueryCapacity = RHI->GetMaxTimestampQueriesPerSlot();
-	TimestampPassCapacity  = TimestampQueryCapacity / 2u;
-	bTimestampsEnabled     = TimestampQueryCapacity >= 2u
-		&& RHI->GetTimestampPeriodNs() > 0.0
-		&& TimestampPassCapacity > 0;
-	// No clamp against a pass ceiling here any more: the pass record array has none. A pass beyond the
-	// device's query budget simply records no timestamps (`bTimestamped` is decided per pass), which is
-	// exactly the "timing is an observable, never a limit" contract.
 	return true;
 }
 
@@ -313,9 +322,6 @@ void FRDGBuilder::Shutdown()
 	NamedTargetResolver = nullptr;
 	FrameSlotCount = 0;
 	ActiveSlot     = 0;
-	TimestampQueryCapacity = 0;
-	TimestampPassCapacity  = 0;
-	bTimestampsEnabled     = false;
 }
 
 // ── Frame opening / closing ───────────────────────────────────────────────────────────────
@@ -342,61 +348,50 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 
 	// ── Capacity: raised HERE and only here ────────────────────────────────────────────────────────
 	//
-	// A claim records the ADDRESS of a `LedgerToken`, and the pool is indexed by workers while the setup
-	// thread is still adding passes — so the pools may not move or be structurally mutated while the
-	// frame is open. They are therefore sized for the round about to start, from the demand the OUTGOING
-	// round actually reached, and reused across frames (UE sizes its pooled buffers the same way:
-	// `Engine/Source/Runtime/RenderCore/Private/RenderGraphResourcePool.cpp:148` `FindFreeBuffer`).
-	// A frame that outgrows its pool is refused explicitly below — never truncated — and the doubling in
-	// `NextPoolCapacity` makes that refusal a one-frame event instead of a permanent ceiling.
-	const std::size_t PreviousNamed     = CountType(State.Resources, ERDGResourceType::Named);
-	const std::size_t PreviousTransient = CountActiveType(State.Resources,
-		ERDGResourceType::Transient);
-	const std::size_t PreviousExternal  = CountType(State.Resources, ERDGResourceType::External);
-	const std::size_t BufferDemand      = CountActiveType(State.Buffers, ERDGResourceType::Transient)
-		+ CountType(State.Buffers, ERDGResourceType::External);
-	const std::size_t PassDemand        = State.PassCommandHandles.size();
-
-	// The owner's named-target snapshot is demand this frame ALREADY knows about, so it is folded in
-	// instead of costing a refused frame.
-	const std::size_t NamedDemand   = FrameDesc.NamedTargets.size();
-	const std::size_t TextureDemand = PreviousTransient + PreviousExternal
-		+ ((NamedDemand > PreviousNamed) ? NamedDemand : PreviousNamed);
-
-	State.Resources.resize(NextPoolCapacity(State.Resources.size(), TextureDemand,
-		KRDGPoolGrowthStep, State.bTexturePoolExhausted));
-	State.Buffers.resize(NextPoolCapacity(State.Buffers.size(), BufferDemand, KRDGPoolGrowthStep,
-		State.bBufferPoolExhausted));
-
-	// The pass records are contiguous and stationary for the whole frame (the submit pass claims the
-	// range by address), so only their CAPACITY is touched here.
-	const std::size_t PassCapacity = NextPoolCapacity(State.PassCommandHandles.capacity(), PassDemand,
-		KRDGPassGrowthStep, State.bPassArrayExhausted);
-	if (PassCapacity > State.PassCommandHandles.capacity())
-	{
-		State.PassCommandHandles.reserve(PassCapacity);
-		State.PassTaskHandles.reserve(PassCapacity);
-		State.PassNames.reserve(PassCapacity);
+	// Ledger anchors and the contiguous command span become address claims during setup. Size
+	// all records before publishing the first one. See docs/ue_distill/RenderGraphCapacity.md.
+	const FRDGPlan& Plan = FrameDesc.Plan;
+	const auto TextureCapacity = NextPoolCapacity(State.Resources.size(), KRDGPoolGrowthStep,
+		State.bTexturePoolExhausted, Plan.Textures, FrameDesc.NamedTargets.size(), State.Resources.max_size());
+	const auto BufferCapacity = NextPoolCapacity(State.Buffers.size(), KRDGPoolGrowthStep,
+		State.bBufferPoolExhausted, Plan.Buffers, 0, State.Buffers.max_size());
+	const auto PassLimit = std::min({State.PassCommandHandles.max_size(), State.PassTaskHandles.max_size(),
+		State.Passes.max_size()
 #if MAHO_DO_CHECK
-		// The frame-order ring entry grows with the same capacity, so a steady-state frame appends its
-		// pass roles without a single allocation (the same "no allocation in the recording path" rule the
-		// pass records above follow).
-		State.PassIds.reserve(PassCapacity);
+		, State.PassIds.max_size()
 #endif
+	});
+	const auto PassCapacity = NextPoolCapacity(State.PassCommandHandles.capacity(), KRDGPassGrowthStep,
+		State.bPassArrayExhausted, Plan.Passes, 1, PassLimit);
+	if (!TextureCapacity || !BufferCapacity || !PassCapacity)
+	{
+		MAHO_LOG_ERROR("Render.RDG",
+			"unrepresentable graph plan (buffers={}, textures={}, named={}, passes={})",
+			Plan.Buffers, Plan.Textures, FrameDesc.NamedTargets.size(), Plan.Passes);
+		return false;
 	}
+	State.Resources.resize(TextureCapacity);
+	State.Buffers.resize(BufferCapacity);
+	State.PassCommandHandles.reserve(PassCapacity);
+	State.PassTaskHandles.reserve(PassCapacity);
+	State.Passes.reserve(PassCapacity);
+#if MAHO_DO_CHECK
+	State.PassIds.reserve(PassCapacity);
+#endif
 	// The refusals of the outgoing round have now been paid for.
 	State.bTexturePoolExhausted = false;
 	State.bBufferPoolExhausted  = false;
 	State.bPassArrayExhausted   = false;
 
-	// Snapshot the OUTGOING round's pass list BEFORE this frame resets it: the GPU-timing readback of
-	// this frame runs on a worker (gated only by the slot's admission task) and must never observe the
-	// setup thread rewriting `PassNames`. Copying here — serial, before any task exists — makes the two
-	// buffers disjoint by construction, with no lock in the recording path.
-	State.LastPassNames.assign(State.PassNames.begin(), State.PassNames.end());
-	// The frame number travels with those names: a GPU timing published after this point describes the
-	// OUTGOING round, so reporting the incoming frame number would misattribute every pass by one frame.
-	State.LastFrameNumber = State.FrameNumber;
+	// The admission task retired the previous receipt before this slot opened.
+	State.Receipt = {};
+	State.TimingView = 0;
+	State.QueryCapacity = ReserveQueries(RHI, Slot, State.PassCommandHandles.capacity());
+	State.bSetupFailed = false;
+	// One generation per graph, shared across all ring positions. A handle from
+	// the previous frame cannot alias a live entry in a different ring slot.
+	if (Generation == UINT64_MAX) return false;
+	++Generation;
 
 	State.Extent          = FrameDesc.SwapchainExtent;
 	State.FrameNumber     = FrameNumber;
@@ -405,7 +400,7 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 	State.PresentSource   = FRDGTextureHandle{};
 	State.PassCommandHandles.clear();
 	State.PassTaskHandles.clear();
-	State.PassNames.clear();
+	State.Passes.clear();
 #if MAHO_DO_CHECK
 	// A ring slot is a SLOT: its contract sequence is the one THIS round records. Clearing here (serial,
 	// before any task of this frame exists) is what makes the ring's depth the device's K -- there is no
@@ -413,17 +408,14 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 	State.PassIds.clear();
 #endif
 
-	// Generation bump for EVERY entry: a handle captured by a previous frame can never resolve to the
+	// New graph generation for EVERY entry: a handle captured by a previous frame can never resolve to the
 	// texture that now occupies the same slot. A TRANSIENT entry keeps its `RHIHandle`, which is what
 	// makes the descriptor match in `CreateTransientTexture` a zero-allocation reuse; every other region
 	// holds no GPU object of its own (the owner keeps the lifetime), so it returns to the FREE pool.
 	for (FRDGSlotResource& Resource : State.Resources)
 	{
-		++Resource.Generation;
-		if (Resource.Generation == 0)
-		{
-			Resource.Generation = 1;
-		}
+		Resource.Generation   = Generation;
+		Resource.InitialState = ERHITextureState::Undefined;
 		Resource.TrackedState = ERHITextureState::Undefined;
 		Resource.bActive      = false;
 		Resource.Name.clear();
@@ -438,11 +430,8 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 	// Same rule for the buffer ledger.
 	for (FRDGSlotBuffer& Buffer : State.Buffers)
 	{
-		++Buffer.Generation;
-		if (Buffer.Generation == 0)
-		{
-			Buffer.Generation = 1;
-		}
+		Buffer.Generation   = Generation;
+		Buffer.InitialState = ERHIBufferState::Undefined;
 		Buffer.TrackedState = ERHIBufferState::Undefined;
 		Buffer.bActive      = false;
 		if (Buffer.Type != ERDGResourceType::Transient)
@@ -459,19 +448,12 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 	// fallback for when the owner's lazy resolver has no answer.
 	for (const FRDGNamedTarget& Target : FrameDesc.NamedTargets)
 	{
-		std::size_t FreeIndex = State.Resources.size();
-		for (std::size_t Index = 0; Index < State.Resources.size(); ++Index)
-		{
-			if (State.Resources[Index].Type == ERDGResourceType::Free)
-			{
-				FreeIndex = Index;
-				break;
-			}
-		}
+		const auto FreeIndex = AcquireEntry(State.Resources, *RHI, &IRHI::DestroyTexture);
 		if (FreeIndex >= State.Resources.size())
 		{
 			// The growth above folds the snapshot size in, so this can only mean the pool was capped by
 			// an unexpected extra demand this same frame: refuse loudly, never bind a wrong entry.
+			State.bSetupFailed = true;
 			State.bTexturePoolExhausted = true;
 			MAHO_LOG_ERROR("Render.RDG",
 				"named target pool exhausted ({} entries) — '{}' not reserved this frame",
@@ -487,6 +469,49 @@ bool FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 		Entry.Desc.DebugName    = {};
 	}
 	return true;
+}
+
+void FRDGBuilder::OnFrameSubmitted(TUniqueFunction<void(const FRHIFrameReceipt&)> Callback)
+{
+	if (!Active().bActive || !Callback)
+	{
+		FailFrame();
+		return;
+	}
+	SubmissionCallbacks.push_back(std::move(Callback));
+}
+
+void FRDGBuilder::ResolveSubmission(const FRHIFrameReceipt& Receipt)
+{
+	auto& State = Active();
+	State.bActive = false;
+	State.Receipt = Receipt;
+	auto Notify = [&Receipt](auto& Callback)
+	{
+		try
+		{
+			Callback(Receipt);
+		}
+		catch (...)
+		{
+			// One observer must never strand another producer's staging ring.
+			MAHO_LOG_ERROR("Render.RDG", "submission observer threw (epoch={})", Receipt.Epoch);
+		}
+	};
+	if (Receipt.Epoch)
+	{
+		for (auto& Callback : SubmissionCallbacks) Notify(Callback);
+	}
+	else
+	{
+		for (auto& Resource : State.Resources) Resource.TrackedState = Resource.InitialState;
+		for (auto& Buffer : State.Buffers) Buffer.TrackedState = Buffer.InitialState;
+		for (auto It = SubmissionCallbacks.rbegin(); It != SubmissionCallbacks.rend(); ++It)
+		{
+			Notify(*It);
+		}
+	}
+	SubmissionCallbacks.clear();
 }
 
 void FRDGBuilder::EndFrame()
@@ -530,7 +555,7 @@ void FRDGBuilder::EndFrame()
 			// the name at that index).
 			const auto RoleAt = [&State](std::size_t Index) -> std::string_view
 			{
-				return (Index < State.PassNames.size()) ? std::string_view(State.PassNames[Index])
+				return (Index < State.Passes.size()) ? std::string_view(State.Passes[Index].PassName)
 														: std::string_view("<out of range>");
 			};
 			MAHO_LOG_ERROR("Render.RDG",
@@ -594,9 +619,26 @@ FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name)
 
 	if (!bFound || !Resolved.Texture.IsValid())
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG",
 			"ImportRenderTarget('{}') failed: no render target of that name is registered", Name);
 		return {};
+	}
+
+	// Even when a target is also imported externally, keep exactly one token.
+	for (std::size_t Index = 0; Index < State.Resources.size(); ++Index)
+	{
+		const auto& Existing = State.Resources[Index];
+		if (Existing.bActive && Existing.RHIHandle == Resolved.Texture)
+		{
+			if (!SameTextureDesc(Existing.Desc, Resolved.Desc)
+				|| Existing.InitialState != ERHITextureState::Undefined)
+			{
+				State.bSetupFailed = true;
+				return {};
+			}
+			return FRDGTextureHandle{ static_cast<std::uint32_t>(Index), Existing.Generation };
+		}
 	}
 
 	// 3) A name the snapshot did not have (a target created DURING this frame, which is the whole point
@@ -604,16 +646,10 @@ FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name)
 	//    here is an explicit refusal, never a silent rebinding onto somebody else's entry.
 	if (BoundIndex >= State.Resources.size())
 	{
-		for (std::size_t Index = 0; Index < State.Resources.size(); ++Index)
-		{
-			if (State.Resources[Index].Type == ERDGResourceType::Free)
-			{
-				BoundIndex = Index;
-				break;
-			}
-		}
+		BoundIndex = AcquireEntry(State.Resources, *RHI, &IRHI::DestroyTexture);
 		if (BoundIndex >= State.Resources.size())
 		{
+			State.bSetupFailed = true;
 			State.bTexturePoolExhausted = true;
 			MAHO_LOG_ERROR("Render.RDG", "named target pool exhausted ({} entries) — '{}' refused",
 				State.Resources.size(), Name);
@@ -647,6 +683,7 @@ FRDGTextureHandle FRDGBuilder::ImportExternalTexture(std::string_view Name,
 	}
 	if (!Texture.IsValid())
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "ImportExternalTexture('{}') got an invalid texture handle", Name);
 		return {};
 	}
@@ -656,28 +693,23 @@ FRDGTextureHandle FRDGBuilder::ImportExternalTexture(std::string_view Name,
 	for (std::size_t Index = 0; Index < State.Resources.size(); ++Index)
 	{
 		FRDGSlotResource& Resource = State.Resources[Index];
-		if (Resource.Type == ERDGResourceType::External && Resource.bActive
-			&& Resource.RHIHandle == Texture)
+		if (Resource.bActive && Resource.RHIHandle == Texture)
 		{
+			if (!SameTextureDesc(Resource.Desc, Desc) || Resource.InitialState != InitialState)
+			{
+				State.bSetupFailed = true;
+				MAHO_LOG_ERROR("Render.RDG", "conflicting Texture import '{}'", Name);
+				return {};
+			}
 			return FRDGTextureHandle{ static_cast<std::uint32_t>(Index), Resource.Generation };
 		}
 	}
 
-	// 2) A FREE pool entry. Nothing is ever destroyed here: the texture's lifetime belongs to the
-	//    caller, so an entry only holds a binding for the duration of this frame (and returns to FREE at
-	//    the next `BeginFrame`). Running out is an explicit refusal — never a silently dropped import,
-	//    which used to leave a pass reading a texture the graph had never tracked.
-	std::size_t FreeIndex = State.Resources.size();
-	for (std::size_t Index = 0; Index < State.Resources.size(); ++Index)
-	{
-		if (State.Resources[Index].Type == ERDGResourceType::Free)
-		{
-			FreeIndex = Index;
-			break;
-		}
-	}
+	// External ownership ends only at the caller. An idle transient can yield its record here.
+	const auto FreeIndex = AcquireEntry(State.Resources, *RHI, &IRHI::DestroyTexture);
 	if (FreeIndex >= State.Resources.size())
 	{
+		State.bSetupFailed = true;
 		State.bTexturePoolExhausted = true;
 		MAHO_LOG_ERROR("Render.RDG", "external texture pool exhausted ({} entries) — '{}' refused",
 			State.Resources.size(), Name);
@@ -691,13 +723,9 @@ FRDGTextureHandle FRDGBuilder::ImportExternalTexture(std::string_view Name,
 	Resource.Desc.DebugName    = {};
 	// Unlike a named target (which the RDG re-derives from `Undefined` every frame), an external
 	// texture arrives in a KNOWN layout — that is the whole point of asking the caller for it.
+	Resource.InitialState = InitialState;
 	Resource.TrackedState      = InitialState;
 	Resource.bActive           = true;
-	++Resource.Generation;
-	if (Resource.Generation == 0)
-	{
-		Resource.Generation = 1;
-	}
 	return FRDGTextureHandle{ static_cast<std::uint32_t>(FreeIndex), Resource.Generation };
 }
 
@@ -734,6 +762,7 @@ FRDGBufferHandle FRDGBuilder::ImportExternalBuffer(std::string_view Name,
 	}
 	if (!Buffer.IsValid())
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "ImportExternalBuffer('{}') got an invalid buffer handle", Name);
 		return {};
 	}
@@ -743,26 +772,23 @@ FRDGBufferHandle FRDGBuilder::ImportExternalBuffer(std::string_view Name,
 	for (std::size_t Index = 0; Index < State.Buffers.size(); ++Index)
 	{
 		FRDGSlotBuffer& Entry = State.Buffers[Index];
-		if (Entry.Type == ERDGResourceType::External && Entry.bActive && Entry.RHIHandle == Buffer)
+		if (Entry.bActive && Entry.RHIHandle == Buffer)
 		{
+			if (!SameBufferDesc(Entry.Desc, Desc) || Entry.InitialState != InitialState)
+			{
+				State.bSetupFailed = true;
+				MAHO_LOG_ERROR("Render.RDG", "conflicting Buffer import '{}'", Name);
+				return {};
+			}
 			return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Entry.Generation };
 		}
 	}
 
-	// 2) A FREE pool entry: the buffer's lifetime belongs to the caller, so an entry only holds a
-	//    binding for this frame and returns to FREE at the next `BeginFrame`. Running out is an explicit
-	//    refusal, never a silently dropped import.
-	std::size_t FreeIndex = State.Buffers.size();
-	for (std::size_t Index = 0; Index < State.Buffers.size(); ++Index)
-	{
-		if (State.Buffers[Index].Type == ERDGResourceType::Free)
-		{
-			FreeIndex = Index;
-			break;
-		}
-	}
+	// External ownership ends only at the caller. An idle transient can yield its record here.
+	const auto FreeIndex = AcquireEntry(State.Buffers, *RHI, &IRHI::DestroyBuffer);
 	if (FreeIndex >= State.Buffers.size())
 	{
+		State.bSetupFailed = true;
 		State.bBufferPoolExhausted = true;
 		MAHO_LOG_ERROR("Render.RDG", "external buffer pool exhausted ({} entries) — '{}' refused",
 			State.Buffers.size(), Name);
@@ -776,13 +802,9 @@ FRDGBufferHandle FRDGBuilder::ImportExternalBuffer(std::string_view Name,
 	Entry.Desc.DebugName  = {};
 	// Unlike a transient (which the pool re-derives from `Undefined`), an imported buffer arrives in
 	// the state the caller knows about — that is the whole point of asking for `InitialState`.
+	Entry.InitialState = InitialState;
 	Entry.TrackedState    = InitialState;
 	Entry.bActive         = true;
-	++Entry.Generation;
-	if (Entry.Generation == 0)
-	{
-		Entry.Generation = 1;
-	}
 	return FRDGBufferHandle{ static_cast<std::uint32_t>(FreeIndex), Entry.Generation };
 }
 
@@ -797,6 +819,7 @@ std::uint64_t FRDGBuilder::GetBufferSize(FRDGBufferHandle Handle) const noexcept
 bool FRDGBuilder::SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
 {
 	return Lhs.Width == Rhs.Width && Lhs.Height == Rhs.Height && Lhs.MipLevels == Rhs.MipLevels
+		&& Lhs.Depth == Rhs.Depth && Lhs.Dimension == Rhs.Dimension
 		&& Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage;
 }
 
@@ -839,36 +862,10 @@ FRDGTextureHandle FRDGBuilder::CreateTransientTexture(const FRHITextureDesc& Des
 		return FRDGTextureHandle{ static_cast<std::uint32_t>(Index), Resource.Generation };
 	}
 
-	// 2) A FREE pool entry (cheapest: nothing to destroy), else an idle transient whose descriptor
-	//    differs. An older texture goes through the RHI's two-cycle deferred destroy, so releasing it
-	//    here can never free memory a frame in flight still uses.
-	std::size_t Index = State.Resources.size();
-	for (std::size_t Candidate = 0; Candidate < State.Resources.size(); ++Candidate)
-	{
-		const FRDGSlotResource& Entry = State.Resources[Candidate];
-		if (Entry.Type == ERDGResourceType::Free && !Entry.bActive)
-		{
-			Index = Candidate;
-			break;
-		}
-	}
+	const auto Index = AcquireEntry(State.Resources, *RHI, &IRHI::DestroyTexture);
 	if (Index >= State.Resources.size())
 	{
-		for (std::size_t Candidate = 0; Candidate < State.Resources.size(); ++Candidate)
-		{
-			const FRDGSlotResource& Entry = State.Resources[Candidate];
-			if (Entry.Type == ERDGResourceType::Transient && !Entry.bActive)
-			{
-				Index = Candidate;
-				break;
-			}
-		}
-	}
-	if (Index >= State.Resources.size())
-	{
-		// The pool is sized at `BeginFrame` from the outgoing round's demand; it doubles whenever a
-		// round fills it (`NextPoolCapacity`). Until then a declaration that does not fit is REFUSED
-		// loudly — the old behaviour silently dropped it and the pass then read an undeclared image.
+		State.bSetupFailed = true;
 		State.bTexturePoolExhausted = true;
 		MAHO_LOG_ERROR("Render.RDG",
 			"transient texture pool exhausted ({} entries) — declaration refused, capacity doubles next "
@@ -878,24 +875,15 @@ FRDGTextureHandle FRDGBuilder::CreateTransientTexture(const FRHITextureDesc& Des
 	}
 
 	FRDGSlotResource& Resource = State.Resources[Index];
-	if (Resource.RHIHandle.IsValid())
-	{
-		RHI->DestroyTexture(Resource.RHIHandle);
-		Resource.RHIHandle = {};
-	}
 	Resource.Type         = ERDGResourceType::Transient;
 	Resource.RHIHandle    = RHI->CreateTexture(CleanDesc);
 	Resource.Desc         = CleanDesc;
 	Resource.Name.clear();
 	Resource.TrackedState = ERHITextureState::Undefined;
 	Resource.bActive      = Resource.RHIHandle.IsValid();
-	++Resource.Generation;
-	if (Resource.Generation == 0)
-	{
-		Resource.Generation = 1;
-	}
 	if (!Resource.bActive)
 	{
+		State.bSetupFailed = true;
 		return {};
 	}
 	++TransientCreates;
@@ -912,6 +900,7 @@ FRDGBufferHandle FRDGBuilder::CreateTransientBuffer(const FRHIBufferDesc& Desc)
 	}
 	if (Desc.SizeBytes == 0)
 	{
+		State.bSetupFailed = true;
 		MAHO_LOG_ERROR("Render.RDG", "CreateTransientBuffer rejected a zero-sized descriptor");
 		return {};
 	}
@@ -938,32 +927,10 @@ FRDGBufferHandle FRDGBuilder::CreateTransientBuffer(const FRHIBufferDesc& Desc)
 		return FRDGBufferHandle{ static_cast<std::uint32_t>(Index), Buffer.Generation };
 	}
 
-	// 2) A FREE pool entry, else an idle transient with a different descriptor (same rule as the
-	//    texture pool: an older buffer goes through the RHI's two-cycle deferred destroy).
-	std::size_t Index = State.Buffers.size();
-	for (std::size_t Candidate = 0; Candidate < State.Buffers.size(); ++Candidate)
-	{
-		const FRDGSlotBuffer& Entry = State.Buffers[Candidate];
-		if (Entry.Type == ERDGResourceType::Free && !Entry.bActive)
-		{
-			Index = Candidate;
-			break;
-		}
-	}
+	const auto Index = AcquireEntry(State.Buffers, *RHI, &IRHI::DestroyBuffer);
 	if (Index >= State.Buffers.size())
 	{
-		for (std::size_t Candidate = 0; Candidate < State.Buffers.size(); ++Candidate)
-		{
-			const FRDGSlotBuffer& Entry = State.Buffers[Candidate];
-			if (Entry.Type == ERDGResourceType::Transient && !Entry.bActive)
-			{
-				Index = Candidate;
-				break;
-			}
-		}
-	}
-	if (Index >= State.Buffers.size())
-	{
+		State.bSetupFailed = true;
 		State.bBufferPoolExhausted = true;
 		MAHO_LOG_ERROR("Render.RDG",
 			"transient buffer pool exhausted ({} entries) — declaration refused, capacity doubles next "
@@ -973,23 +940,14 @@ FRDGBufferHandle FRDGBuilder::CreateTransientBuffer(const FRHIBufferDesc& Desc)
 	}
 
 	FRDGSlotBuffer& Buffer = State.Buffers[Index];
-	if (Buffer.RHIHandle.IsValid())
-	{
-		RHI->DestroyBuffer(Buffer.RHIHandle);
-		Buffer.RHIHandle = {};
-	}
 	Buffer.Type         = ERDGResourceType::Transient;
 	Buffer.RHIHandle    = RHI->CreateBuffer(CleanDesc);
 	Buffer.Desc         = CleanDesc;
 	Buffer.TrackedState = ERHIBufferState::Undefined;
 	Buffer.bActive      = Buffer.RHIHandle.IsValid();
-	++Buffer.Generation;
-	if (Buffer.Generation == 0)
-	{
-		Buffer.Generation = 1;
-	}
 	if (!Buffer.bActive)
 	{
+		State.bSetupFailed = true;
 		return {};
 	}
 	++TransientBufferCreates;
@@ -1013,12 +971,18 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 		MAHO_LOG_ERROR("Render.RDG", "AddPass('{}') outside an open frame", Name);
 		return KInvalidTaskHandle;
 	}
+	if (!SetupFn)
+	{
+		FailFrame();
+		return KInvalidTaskHandle;
+	}
 	// The pass records must be CONTIGUOUS and STATIONARY for the whole frame: `PassCommandHandles` is
 	// handed to the submit pass as a `ReadSpan` claim (an address INTERVAL) and every pass holds the
-	// address of its own cell. The capacity is therefore raised only in `BeginFrame`, from the demand of
-	// the previous round; a frame that outgrows it is REFUSED here, loudly, and never truncated.
-	if (State.PassCommandHandles.size() >= State.PassCommandHandles.capacity())
+	// address of its own cell. Only BeginFrame can grow this array.
+	if (State.PassCommandHandles.size() >= State.PassCommandHandles.capacity()
+		|| State.PassCommandHandles.size() >= UINT32_MAX)
 	{
+		State.bSetupFailed = true;
 		State.bPassArrayExhausted = true;
 		MAHO_LOG_ERROR("Render.RDG",
 			"pass record capacity exhausted ({} passes) — '{}' refused, capacity doubles next frame",
@@ -1026,9 +990,18 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 		return KInvalidTaskHandle;
 	}
 
+	// A successful reservation covers every command list the RHI can address or
+	// every cell of this graph, whichever is smaller. Never record a partial range.
+	if (State.QueryCapacity && State.PassCommandHandles.size() >= State.QueryCapacity / 2u)
+	{
+		FailFrame();
+		MAHO_LOG_ERROR("Render.RDG", "pass '{}' exceeds the command handle address space", Name);
+		return KInvalidTaskHandle;
+	}
+
 	State.PassCommandHandles.emplace_back();
 	State.PassTaskHandles.emplace_back(KInvalidTaskHandle);
-	State.PassNames.emplace_back(Name.data(), Name.size());
+	State.Passes.push_back({std::string(Name), State.TimingView});
 #if MAHO_DO_CHECK
 	// The frame-order contract's recording half: the ROLE goes into this ring slot's sequence, in exactly
 	// the order the passes were added (which is the order they are submitted in). `Unknown` is recorded
@@ -1052,13 +1025,12 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 	IRHI*                          Rhi       = RHI;
 	FWorkerPool*                   WorkerPool = Pool;
 
-	// One query PAIR per pass: `2 * PassIndex` is the start, `2 * PassIndex + 1` the end. Passes past the
-	// budget simply record no timestamps (their ticks read back as 0 and are skipped).
-	const bool          bTimestamped   = bTimestampsEnabled && PassIndex < TimestampPassCapacity;
+	// Pair addressing was checked against both slot capacities before adding this pass.
+	const std::uint32_t QueryCapacity  = State.QueryCapacity;
+	const bool          bTimestamped   = QueryCapacity != 0;
 	const bool          bResetQueries  = bTimestamped && PassIndex == 0;
-	const std::uint32_t StartQuery     = 2u * PassIndex;
-	const std::uint32_t EndQuery       = 2u * PassIndex + 1u;
-	const std::uint32_t QueryCapacity  = TimestampQueryCapacity;
+	const std::uint32_t StartQuery     = bTimestamped ? 2u * PassIndex : 0u;
+	const std::uint32_t EndQuery       = StartQuery + 1u;
 
 	const FTaskHandle Handle = TaskSystem->AddTask(Name,
 		[StatePtr, OutSlot, Slot, Frame, Extent, Admission, Rhi, WorkerPool, bTimestamped,
@@ -1069,10 +1041,14 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 			// list is derived from the current `TrackedState`, and the claims are registered on THIS
 			// task's builder so the host ledger can order it.
 			FPassSetup PassSetup(*StatePtr, TaskBuilder);
-			FRDGExecuteFn Execute = Setup(PassSetup);
-			if (!Execute)
+			FRDGExecuteFn Execute;
+			try
 			{
-				return FTaskCallable{ []() {} };
+				Execute = Setup(PassSetup);
+			}
+			catch (...)
+			{
+				StatePtr->bSetupFailed = true;
 			}
 
 			// Slot admission first: the ring position's command pools must be reset before ANY pass
@@ -1080,11 +1056,16 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 			TaskBuilder.DependsOn(Admission);
 			// The command handle this pass will publish, consumed by the present pass.
 			auto PublishedHandle = TaskBuilder.Write(*OutSlot);
+			if (!Execute)
+			{
+				StatePtr->bSetupFailed = true;
+				return FTaskCallable{ []() {} };
+			}
 
 			FRDGPassBarrierList Barriers = PassSetup.TakeBarriers();
 			FRDGPassBufferBarrierList BufferBarriers = PassSetup.TakeBufferBarriers();
 			return FTaskCallable{
-				[StatePtr, OutSlot, PublishedHandle, Slot, Frame, Extent, Rhi, WorkerPool,
+				[StatePtr, PublishedHandle, Slot, Frame, Extent, Rhi, WorkerPool,
 					Barriers = std::move(Barriers), BufferBarriers = std::move(BufferBarriers),
 					bTimestamped, bResetQueries, StartQuery, EndQuery, QueryCapacity,
 					Execute = std::move(Execute)]() mutable
@@ -1100,6 +1081,7 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 					}
 
 					CommandList->Begin();
+					if (!CommandList->IsRecordingValid()) return;
 
 					// The slot's query pool is recycled HERE, at the head of the frame's FIRST command
 					// list, and never on the host: `vkResetQueryPool` is a Vulkan 1.2 entry point that
@@ -1131,7 +1113,14 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 
 					FRDGPassContext Context{ *CommandList, Extent, Slot, Frame,
 						&FRDGBuilder::ResolveTexture, StatePtr, &FRDGBuilder::ResolveBuffer };
-					Execute(Context);
+					try
+					{
+						if (CommandList->IsRecordingValid()) Execute(Context);
+					}
+					catch (...)
+					{
+						CommandList->FailRecording();
+					}
 
 					// `bottomOfPipe`: the end timestamp is written once everything this pass recorded has
 					// completed, so `end - start` is the pass's real GPU residency, not a CPU guess.
@@ -1141,10 +1130,14 @@ FTaskHandle FRDGBuilder::AddPass(std::string_view Name,
 					}
 
 					CommandList->End();
-					PublishedHandle.Get() = CommandList->GetHandle();
+					if (CommandList->IsRecordingValid())
+					{
+						PublishedHandle.Get() = CommandList->GetHandle();
+					}
 				} };
 		});
 
+	if (!Handle.IsValid()) FailFrame();
 	State.PassTaskHandles[PassIndex] = Handle;
 	return Handle;
 }
@@ -1165,65 +1158,82 @@ bool FRDGBuilder::GetLastCompletedPassOrder(std::vector<ERenderPassId>& OutOrder
 #endif
 }
 
-bool FRDGBuilder::CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings)
+bool FRDGBuilder::SetTimingView(IRDGBuilder& Graph, std::uint32_t View) noexcept
 {
-	OutTimings.clear();
-	if (!bTimestampsEnabled || RHI == nullptr || TimestampQueryCapacity == 0)
-	{
-		return false;
-	}
+	if (&Graph != this || ActiveSlot >= FrameSlotCount || !Active().bActive) return false;
+	Active().TimingView = View;
+	return true;
+}
 
-	const FRDGSlotState& State = Active();
-	if (State.LastPassNames.empty())
-	{
-		return false;
-	}
+bool FRDGBuilder::ReadTimingQueries(const FRDGSlotState& State, bool Retired, FRHITimestampSnapshot& Out) const
+{
+	const auto& Receipt = State.Receipt;
+	if (!RHI || !Receipt.Epoch || !State.QueryCapacity) return false;
+	auto* Service = GetRHITimestamps();
+	if (!Service) return false;
+	const bool Read = Retired ? Service->ReadRetiredTimestampSnapshot(RHI, Receipt, Out)
+		: Service->ReadTimestampSnapshot(RHI, Receipt, Out);
 
-	// A pure CPU copy: `BeginFrameSlot(Slot)` already waited this slot's fence and snapshotted the whole
-	// pool, so nothing here touches the GPU or blocks on it.
-	std::vector<std::uint64_t> Ticks(TimestampQueryCapacity, 0);
-	const std::uint32_t        ReadCount = RHI->ReadFrameTimestamps(ActiveSlot,
-		std::span<std::uint64_t>(Ticks));
-	if (ReadCount == 0)
-	{
-		return false;
-	}
+	// The written prefix is dense in AddPass order. A truncated range must never yield
+	// a plausible partial result. Availability is independent of each tick's numeric value.
+	std::uint32_t Count{};
+	return Read && Out.Receipt.DeviceGeneration == Receipt.DeviceGeneration &&
+		Out.Receipt.Slot == Receipt.Slot && Out.Receipt.Epoch == Receipt.Epoch &&
+		Out.ValidBits && Out.ValidBits <= 64u && Out.PeriodNs > 0 && std::isfinite(Out.PeriodNs) &&
+		TimestampQueryCount(State.Passes.size(), Count) && Out.Capacity == State.QueryCapacity &&
+		Count <= Out.Capacity && Out.Ticks.size() == Count && Out.Available.size() == Count;
+}
 
-	const double PeriodNs = RHI->GetTimestampPeriodNs();
-	if (!(PeriodNs > 0.0))
-	{
-		return false;
-	}
+bool FRDGBuilder::ReadGpuTimings(const FRHIFrameReceipt& Receipt, FRDGTimingSnapshot& Out) const
+try
+{
+	const auto Requested = Receipt;
+	Out = {};
+	if (!Requested.Epoch || Requested.Slot >= FrameSlotCount) return false;
+	const auto& State = Slots[Requested.Slot];
+	if (State.Receipt.DeviceGeneration != Requested.DeviceGeneration || State.Receipt.Slot != Requested.Slot ||
+		State.Receipt.Epoch != Requested.Epoch) return false;
+	FRHITimestampSnapshot Queries;
+	if (!ReadTimingQueries(State, false, Queries)) return false;
+	Out.Passes = State.Passes;
+	Out.FrameNumber = State.FrameNumber;
+	Out.Queries = std::move(Queries);
+	return true;
+}
+catch (...)
+{
+	Out = {};
+	return false;
+}
 
-	const std::uint32_t TimedPasses = (std::min)(static_cast<std::uint32_t>(State.LastPassNames.size()),
-		TimestampPassCapacity);
-	for (std::uint32_t PassIndex = 0; PassIndex < TimedPasses; ++PassIndex)
+std::vector<FRDGPassGpuTiming> FRDGBuilder::RetiredGpuTimings(std::size_t Slot) const
+try
+{
+	const auto& State = Slots[Slot];
+	FRHITimestampSnapshot Queries;
+	if (State.Passes.empty() || !ReadTimingQueries(State, true, Queries)) return {};
+
+	std::vector<FRDGPassGpuTiming> Timings;
+	Timings.reserve(State.Passes.size());
+	for (std::size_t Pass = 0; Pass < State.Passes.size(); ++Pass)
 	{
-		const std::uint32_t StartQuery = 2u * PassIndex;
-		const std::uint32_t EndQuery   = 2u * PassIndex + 1u;
-		if (EndQuery >= ReadCount)
+		const auto Begin = 2 * Pass;
+		const auto End = Begin + 1;
+		std::uint64_t Delta{};
+		if (Queries.Available[Begin] && Queries.Available[End] &&
+			TimestampDelta(Queries.Ticks[Begin], Queries.Ticks[End], Queries.ValidBits, Delta))
 		{
-			break;
+			Timings.push_back({State.Passes[Pass].PassName,
+				static_cast<double>(Delta) * Queries.PeriodNs / 1.0e6, State.FrameNumber});
 		}
-
-		const std::uint64_t StartTicks = Ticks[StartQuery];
-		const std::uint64_t EndTicks   = Ticks[EndQuery];
-		// 0 == "this query was reset but never written" (the pass list was shorter than the budget, or
-		// the first round of a slot whose pool had not been used yet). Skipping it instead of publishing
-		// an absurd duration is what keeps the reported numbers honest.
-		if (StartTicks == 0 || EndTicks <= StartTicks)
-		{
-			continue;
-		}
-
-		FRDGPassGpuTiming Timing{};
-		Timing.PassName    = State.LastPassNames[PassIndex];
-		Timing.DurationMs  = static_cast<double>(EndTicks - StartTicks) * PeriodNs / 1.0e6;
-		Timing.FrameNumber = State.LastFrameNumber;
-		OutTimings.push_back(std::move(Timing));
 	}
-
-	return !OutTimings.empty();
+	return Timings;
+}
+catch (...)
+{
+	// Profiler allocation or readback failures do not change slot admission.
+	MAHO_LOG_WARN("Render.RDG", "GPU timing read failed for retired slot {}", Slot);
+	return {};
 }
 
 // ── Render-internal accessors ─────────────────────────────────────────────────────────────
@@ -1245,7 +1255,7 @@ std::uint32_t FRDGBuilder::GetPassCount() const noexcept
 std::string_view FRDGBuilder::GetPassName(std::uint32_t PassIndex) const noexcept
 {
 	const FRDGSlotState& State = Active();
-	return (PassIndex < State.PassNames.size()) ? std::string_view(State.PassNames[PassIndex])
+	return (PassIndex < State.Passes.size()) ? std::string_view(State.Passes[PassIndex].PassName)
 												: std::string_view{};
 }
 
@@ -1273,9 +1283,10 @@ std::size_t FRDGBuilder::GetTransientTextureCount() const noexcept
 void FRDGBuilder::SetPresentSource(FRDGTextureHandle Handle) noexcept
 {
 	// Resolving here keeps the present pass from ever blitting a stale generation: a feature that names a
-	// handle from a previous frame is silently ignored instead of presenting garbage.
+	// handle from a previous frame invalidates the batch.
 	if (Active().Resolve(Handle) == nullptr)
 	{
+		FailFrame();
 		return;
 	}
 	Active().PresentSource = Handle;

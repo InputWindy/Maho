@@ -1,0 +1,3 @@
+block GeometryIndirect buffer binding 19 cppprefix GeometryIndirect;
+
+uint Words[] as gIndirect;

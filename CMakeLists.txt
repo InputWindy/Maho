@@ -71,6 +71,9 @@ add_custom_command(
 		${_maho_offline_shader_inputs}
 		Material
 		RenderKit
+		GeometryGpu
+		TextureGpu
+		GpuScene
 		SceneRenderer
 		Atmosphere
 		PostProcess

@@ -1904,11 +1904,18 @@ struct FPostProcessStats
 // 5) The service
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+class IRDGBuilder;
+
 /// @brief The post-processing mechanism: a CPU reference half that needs no device, and a GPU half.
 class IPostProcessService
 {
 public:
 	virtual ~IPostProcessService() = default;
+
+	/// @brief Before scheduling any recording through this service, enlist its
+	/// private layouts and temporal history in the current graph transaction.
+	/// Idempotent for multiple passes in the same graph.
+	virtual void TrackFrame(IRDGBuilder& Graph, std::size_t Slot) = 0;
 
 	// ── The CPU reference half (deterministic, no device, usable from a cook / CLI process) ───────
 

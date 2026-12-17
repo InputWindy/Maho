@@ -1,0 +1,3 @@
+block GeometryPatch buffer binding 14 cppprefix GeometryPatch;
+
+uint Words[] as gTable;

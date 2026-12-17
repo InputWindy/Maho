@@ -1,0 +1,12 @@
+block VertexWorkPush as vfWork pushconstant cppprefix VertexWork;
+
+uint SceneLo;
+uint SceneHi;
+uint GeometryLo;
+uint GeometryHi;
+uint TextureLo;
+uint TextureHi;
+uint Count;
+uint Capacity;
+uint View;
+uint Inspect;

@@ -266,6 +266,244 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     programs.append(("SceneRenderer.Mesh.Vertex", STAGE_VERTEX, sr_v))
     programs.append(("SceneRenderer.Mesh.Fragment", STAGE_FRAGMENT, sr_f))
 
+    # Shared GPAG address and exact-column fetch for stream-out and later
+    # raster/resolve programs. All source fragments have a version at byte 0.
+    def geometry_part(name: str, *blocks: str) -> str:
+        root = "Plugins/Rendering/GeometryGpu"
+        source = glsl(f"{root}/Private/Shaders/KGeometry{name}Glsl.glsl")
+        version, _, body = source.partition("\n")
+        if version != "#version 450":
+            raise RuntimeError(f"Geometry{name}: incompatible GLSL version")
+        return splice_blocks(body, [
+            (blk(f"{root}/GeneratedUboLayout/Geometry{block}.generated.h"), None)
+            for block in blocks
+        ])
+
+    geometry_fetch = geometry_part("Fetch", "Directory", "Table", "Pool")
+    geometry_stream = geometry_part("Stream", "Stream", "Scan")
+    for kernel in ("Scan", "Args", "Decode"):
+        body = geometry_part("Args", "Args") if kernel == "Args" else geometry_fetch + geometry_part(kernel)
+        programs.append((f"Geometry.{kernel}", STAGE_COMPUTE, "#version 450\n" + geometry_stream + body))
+    # The page table is mutable during the sparse mapping pass only.
+    geometry_patch = geometry_part("Fetch", "Directory", "Patch", "Pool")
+    geometry_index = geometry_part("Index")
+    geometry_cut = geometry_index + geometry_part("Cut", "Links", "State")
+    geometry_work = geometry_part("Work", "Stream", "Seeds", "Work")
+    for kernel in ("Map", "Pages", "Install", "Demand", "Request", "Compact",
+                   "Seal", "CutScan", "Witness", "Count"):
+        body = geometry_part(kernel, "Indirect") if kernel == "Count" else geometry_part(kernel)
+        common = (geometry_patch if kernel == "Map" else geometry_fetch) + geometry_cut + geometry_work
+        programs.append((f"Geometry.{kernel}", STAGE_COMPUTE, "#version 450\n" + common + body))
+
+    # TEX8 consumers share one exact page-table lookup, filter and feedback ABI.
+    def texture_part(name: str, *blocks: str) -> str:
+        root = "Plugins/Rendering/TextureGpu"
+        source = glsl(f"{root}/Private/Shaders/KTexture{name}Glsl.glsl")
+        version, _, body = source.partition("\n")
+        if version != "#version 450":
+            raise RuntimeError(f"Texture{name}: incompatible GLSL version")
+        return splice_blocks(body, [
+            (blk(f"{root}/GeneratedUboLayout/Texture{block}.generated.h"), None)
+            for block in blocks
+        ])
+
+    texture_address = texture_part("Address", "Table", "Feedback")
+    texture_patch = texture_part("Address", "Patch", "Feedback")
+    texture_sample = texture_address + texture_part("Sample")
+    texture_batch = texture_sample + texture_part("Batch", "Input")
+    texture_prefetch = texture_batch + texture_part("Prefetch", "Prefetch")
+    programs.append(("Texture.Prefetch", STAGE_COMPUTE, "#version 450\n" + texture_prefetch))
+    texture_work = texture_part("Work", "Work")
+    for kernel, common, body in (
+        ("Map", texture_patch, texture_part("Map", "Input")),
+        ("Probe", texture_batch, texture_part("Probe")),
+        ("Count", texture_address, texture_part("Count", "Arguments")),
+        ("Compact", texture_address, texture_part("Compact")),
+    ):
+        programs.append((f"Texture.{kernel}", STAGE_COMPUTE, "#version 450\n" + common + texture_work + body))
+
+    # The shared scene reader occupies only binding 12. Resolve geometry
+    # and page identities with the existing GPAG and TEX8 accessors.
+    def scene_block(name: str) -> str:
+        return blk(f"Plugins/Rendering/GpuScene/GeneratedUboLayout/{name}.generated.h")
+
+    def scene_part(name: str, *blocks: str) -> str:
+        root = "Plugins/Rendering/GpuScene"
+        source = glsl(f"{root}/Private/Shaders/K{name}Glsl.glsl")
+        version, _, body = source.partition("\n")
+        if version != "#version 450":
+            raise RuntimeError(f"{name}: incompatible GLSL version")
+        return splice_blocks(body, [
+            (scene_block(block), None)
+            for block in blocks
+        ])
+
+    scene_read = scene_part("SceneAddress", "SceneTable") + scene_part("SceneRead")
+    scene_write = scene_part("SceneAddress", "SceneDestination") + scene_part("SceneScatter", "SceneChanges", "SceneWork")
+    programs.append(("GpuScene.Scatter", STAGE_COMPUTE, "#version 450\n" + scene_write))
+    scene_inspect = splice_blocks(
+        glsl("Plugins/Rendering/GpuScene/Private/Shaders/KSceneInspectGlsl.glsl").partition("\n")[2],
+        [(blk("Plugins/Rendering/GeometryGpu/GeneratedUboLayout/GeometryState.generated.h"), None),
+         (blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/SceneResults.generated.h"), None),
+         (blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/SceneWork.generated.h"), None)],
+    )
+    for name, textures in (("Inspect", ""), ("InspectTextures", "#define GS_WITH_TEXTURES\n" + texture_sample)):
+        programs.append((f"GpuScene.{name}", STAGE_COMPUTE,
+                         "#version 450\n" + geometry_fetch + scene_read + textures + scene_inspect))
+
+    # The virtual vertex factory exposes the same GPAG + Scene fetch in
+    # position, masked and full attribute paths. The task producer needs
+    # installation links at 16/17. Consumers reuse these slots for tasks
+    # and products, leaving 18/19 free for TEX8.
+    def vertex_part(name: str, *blocks: str) -> str:
+        return scene_part(f"Vertex{name}", *(f"Vertex{block}" for block in blocks))
+
+    vertex_layout = vertex_part("Layout")
+    vertex_factory = geometry_fetch + scene_read + vertex_part("Factory")
+    vertex_attributes = vertex_part("Attributes")
+    vertex_work = vertex_layout + vertex_part("Domain", "Work") + vertex_part("Work")
+    vertex_emit = geometry_fetch + scene_read + geometry_cut + vertex_part("Enqueue", "Queue")
+    vertex_task = vertex_part("Task", "Tasks")
+    vertex_consumer = vertex_work + vertex_factory + vertex_task + vertex_part("Consumer", "Results")
+    vertex_full = vertex_consumer + vertex_attributes
+    for name, body in (
+        ("Scan", vertex_work + vertex_emit + vertex_part("Scan")),
+        ("Args", vertex_work + vertex_part("Args", "Build", "Args")),
+        ("Position", vertex_consumer + vertex_part("Position")),
+        ("Full", vertex_full + vertex_part("Full")),
+        ("FullTextures", vertex_full + "#define VF_WITH_TEXTURES\n" + texture_sample + vertex_part("Full")),
+    ):
+        programs.append((f"GpuScene.Vertex{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # GPAG selection for one camera. The view push block extends the vertex
+    # work prefix. The queue is rebound when writing indirect commands.
+    view_work = vertex_layout + scene_part("VertexDomain", "ViewWork") + vertex_part("Work")
+    view_transform = scene_part("ViewTransform")
+    view_cull = view_work + vertex_emit + scene_part("ViewQueue", "ViewScratch") + view_transform + scene_part("ViewCulling")
+    view_args = view_work + scene_part("ViewQueue", "ViewFeedback") + scene_part("ViewArgs", "VertexBuild", "VertexArgs")
+    for name, body in (
+        ("Instance", view_cull + scene_part("ViewInstance")),
+        ("Tree", view_cull + scene_part("ViewLod") + scene_part("ViewTree")),
+        ("Casters", view_cull + scene_part("ViewCasters")),
+        ("Part", view_cull + scene_part("ViewPart")),
+        ("Args", view_args),
+    ):
+        programs.append((f"GpuScene.View{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Both raster backends use the same factory, projection and coverage.
+    # Keep workgroup built-ins out of the two graphics stages.
+    visibility = scene_part("Visibility")
+    visibility_atomic = scene_part("VisibilityAtomic", "DepthVisibility")
+    depth_work = visibility + vertex_layout + scene_part("VertexDomain", "DepthWork")
+    depth_order = (visibility + vertex_layout + scene_read + vertex_part("Work")
+                   + scene_part("VertexTask", "DepthOrderTasks")
+                   + scene_part("DepthTarget", "DepthOrderTarget")
+                   + scene_part("DepthOrder", "DepthCommand", "DepthOrder"))
+    depth_prepare = scene_part("DepthPrepare", "DepthTasks", "DepthProducts", "DepthIndices",
+                               "DepthCommand", "DepthPrepare")
+    depth_reduce = scene_part("DepthReduce", "DepthSource", "DepthPyramid", "DepthReduce")
+    depth_common = (depth_work + vertex_factory + vertex_task + view_transform
+                    + scene_part("DepthTarget", "DepthTarget") + scene_part("DepthLayout") + scene_part("DepthCommon"))
+    surface_pair = scene_part("SurfacePair")
+    surface_gradient = surface_pair + scene_part("SurfaceGradient")
+    depth_cover = surface_gradient + scene_part("DepthCoverage")
+    depth_grid = scene_part("DepthGrid")
+    depth_route = depth_grid + scene_part("DepthRoute")
+    depth_fragment = depth_grid + depth_cover + scene_part("DepthFragment")
+    depth_compute = vertex_part("Work") + depth_route
+    depth_seal = (depth_work + scene_part("DepthTarget", "DepthSealTarget") + scene_part("DepthLayout")
+                  + vertex_part("Work")
+                  + scene_part("DepthSeal", "DepthSealArguments"))
+    depth_software = depth_compute + "#define DR_SOFTWARE\n" + depth_cover + scene_part("DepthSoftware")
+    depth_textured = depth_common + "#define VF_WITH_TEXTURES\n" + texture_sample
+    for name, stage, body in (
+        ("Prepare", STAGE_COMPUTE, depth_work + depth_prepare),
+        ("Order", STAGE_COMPUTE, depth_order),
+        ("Classify", STAGE_COMPUTE, depth_common + vertex_part("Work")
+         + scene_part("DepthClassify", "DepthHistory", "DepthArguments")),
+        ("Reduce", STAGE_COMPUTE, depth_reduce),
+        ("Vertex", STAGE_VERTEX, depth_common + depth_route + scene_part("DepthVertex")),
+        ("Fragment", STAGE_FRAGMENT, visibility_atomic + depth_common + depth_fragment),
+        ("FragmentTextures", STAGE_FRAGMENT, visibility_atomic + depth_textured + depth_fragment),
+        ("Bin", STAGE_COMPUTE, depth_common + depth_compute + scene_part("DepthBin")),
+        ("Seal", STAGE_COMPUTE, depth_seal),
+        ("Software", STAGE_COMPUTE, visibility_atomic + depth_common + depth_software),
+        ("SoftwareTextures", STAGE_COMPUTE, visibility_atomic + depth_textured + depth_software),
+    ):
+        programs.append((f"GpuScene.Depth.{name}", stage, "#version 450\n" + body))
+
+    # The winner and its source task are bound in both stages. Geometry
+    # and texture descriptors never coexist in one surface dispatch.
+    receiver = scene_part("DepthReceiver")
+    surface_source = (vertex_task + scene_part("SurfaceCommon", "SurfaceSource")
+                      + scene_part("VisibilityRead"))
+    surface_resolve = (depth_work + vertex_factory + vertex_attributes + surface_source + view_transform
+                       + scene_part("DepthCommon") + surface_gradient + receiver
+                       + scene_part("SurfaceResolve", "SurfaceScratch"))
+    surface_consumer = depth_work + scene_read + surface_source
+    surface_samples = scene_part("SurfaceConsume", "SurfaceRead", "SurfaceReport", "SurfacePixels")
+    for name, body in (
+        ("Resolve", surface_resolve),
+        ("ResolveShadow", "#define SR_SHADOW\n" + scene_block("SurfaceDifferentials") + "\n" + surface_resolve),
+        ("Consume", surface_consumer + surface_samples),
+        ("ConsumeTextures", surface_consumer + "#define VF_WITH_TEXTURES\n" + texture_sample + surface_samples),
+    ):
+        programs.append((f"GpuScene.Surface.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # One light publication, then one view list, tile assignment and
+    # independent receiver pass per finished depth target.
+    light_scatter = scene_part("LightScatter", "SceneDestination", "SceneChanges", "SceneWork")
+    programs.append(("GpuScene.LightScatter", STAGE_COMPUTE, "#version 450\n" + light_scatter))
+    light_common = visibility + scene_part("LightCommon", "DepthSource", "LightTable", "LightGrid", "LightWork")
+    light_common += scene_part("LightWrite")
+    light_read = light_common + receiver + scene_part("LightRead") + scene_part("LightReceiver")
+    for name, body in (
+        ("View", light_common + scene_part("LightView")),
+        ("Tiles", light_read + scene_part("LightTiles")),
+        ("Consume", light_read + vertex_layout + vertex_task + scene_part("VisibilityRead")
+         + scene_part("LightConsume", "LightPixels")),
+    ):
+        programs.append((f"GpuScene.Light.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # A downstream grid reader binds the actual resolved triangle position.
+    # It reports its own errors and only reads the upstream publications.
+    direct_input = scene_part("LightCommon", "DirectSurface", "LightTable", "DirectGrid", "LightWork")
+    direct_common = (direct_input + scene_part("DirectInput", "DirectSurfaceReport", "DirectReport", "DirectTerms")
+                     + scene_part("LightRead") + surface_pair + scene_part("DirectLight"))
+    direct_loop = scene_part("DirectEvaluate")
+    direct_evaluate = direct_common + direct_loop
+    direct_consume = scene_part("DirectConsume", "DirectRead", "DirectPixels", "DirectResult", "LightWork")
+    for name, body in (("Evaluate", direct_evaluate), ("Consume", direct_consume)):
+        programs.append((f"GpuScene.Direct.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Shadow bitsets are indexed by light slot across both direct loops.
+    # Trace reads the complete resident view cut, independent of raster tasks.
+    shadow_direct = "#define SH_VISIBILITY\n" + direct_common
+    shadow_light = scene_part("ShadowLight") + direct_loop
+    shadow_prepare = ("#define SH_PREPARE\n" + shadow_direct + scene_block("ShadowDifferentials") + "\n"
+                      + scene_part("ShadowLayout", "ShadowOutput") + shadow_light)
+    shadow_apply = shadow_direct + scene_part("ShadowLayout", "ShadowRead") + shadow_light
+    shadow_trace = ("#define SH_TRACING\n#define vfWork lgWork\n"
+                    + vertex_layout + scene_part("VertexDomain", "LightWork") + vertex_part("Work")
+                    + vertex_factory + geometry_index + view_transform + scene_part("ViewQueue", "ShadowQueue")
+                    + scene_part("ShadowLayout", "ShadowTarget") + surface_pair + scene_part("ShadowRay"))
+    shadow_intersect = scene_part("ShadowCoverage") + scene_part("ShadowTrace")
+    for name, body in (
+        ("Prepare", shadow_prepare),
+        ("Trace", shadow_trace + shadow_intersect),
+        ("TraceTextures", shadow_trace + "#define VF_WITH_TEXTURES\n" + texture_sample + shadow_intersect),
+        ("Apply", shadow_apply),
+    ):
+        programs.append((f"GpuScene.Shadow.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Indirect and shadowed direct irradiance share the same resolved surface.
+    for name, report, buffers in (
+        ("Evaluate", "IndirectReport", ("IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance")),
+        ("Compose", "IndirectResult", ("IndirectRead", "IndirectShadow", "IndirectShadowReport", "IndirectPixels")),
+    ):
+        body = scene_part("IndirectCommon", "IndirectWork", report) + scene_part(f"Indirect{name}", *buffers)
+        programs.append((f"GpuScene.Indirect.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
     # ── 4. Atmosphere (10 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")

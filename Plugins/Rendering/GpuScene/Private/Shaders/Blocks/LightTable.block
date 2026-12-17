@@ -1,0 +1,3 @@
+block LightTable buffer readonly binding 13 cppprefix LightTable;
+
+uint Words[] as lgTable;

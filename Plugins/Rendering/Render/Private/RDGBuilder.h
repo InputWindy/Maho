@@ -44,22 +44,12 @@ namespace Maho::Render
 
 /// @brief First-reservation granule of a per-slot resource pool (named / transient / external entries).
 ///
-/// This is a CAPACITY HINT, not a limit. UE's RDG sizes its per-pass transition array exactly this way —
-/// an inline bucket plus an unbounded array behind it (`Engine/Source/Runtime/RenderCore/Private/`
-/// `RenderGraphBuilder.cpp:1425` `TInlineAllocator<32, FRDGArrayAllocator>` over `TArray`): the bucket
-/// only decides how much is reserved up front, never how much fits. Here the pool is reserved to this
-/// granule on the first frame, doubles whenever a frame fills it, and keeps its capacity otherwise
-/// (`NextPoolCapacity`), so "steady state" costs zero allocation and no declaration is ever dropped for
-/// want of a slot.
+/// First-reservation hints use UE's inline candidate array sizes (RenderGraphBuilder.cpp:1419,
+/// 2816). See docs/ue_distill/RenderGraphCapacity.md. Each slot retains its high water mark,
+/// admits larger forecasts on opening and grows again after a refused frame.
 inline constexpr std::size_t KRDGPoolGrowthStep = 32;
 
 /// @brief First-reservation granule of the per-frame PASS record array.
-///
-/// Same rule, and 64 is taken from UE's own bucket for "a realistic number of passes in one graph"
-/// (`Engine/Source/Runtime/RenderCore/Private/RenderGraphBuilder.cpp:3129`
-/// `TInlineAllocator<64, FRDGArrayAllocator>`). It is a hint: a frame that needs more than this grows the
-/// array at the NEXT frame boundary and is explicitly REFUSED (fail-fast, logged) until then — it is
-/// never silently truncated, because a dropped pass is a missing barrier and a missing submit.
 inline constexpr std::size_t KRDGPassGrowthStep = 64;
 
 /// @brief Which region of a per-slot pool an entry belongs to.
@@ -103,6 +93,7 @@ using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::string_view 
 /// @brief The per-frame inputs of the flat RDG (swapchain size + this slot's named targets).
 struct FRDGFrameDesc
 {
+	FRDGPlan                        Plan{};
 	FRHIExtent2D                    SwapchainExtent{};
 	std::span<const FRDGNamedTarget> NamedTargets;
 	/// @brief Optional lazy lookup for names created during THIS frame (see `FRDGNamedTargetResolver`).
@@ -117,7 +108,8 @@ struct FRDGSlotResource
 	std::uint8_t      LedgerToken  = 0;
 	FRHITextureHandle RHIHandle{};
 	FRHITextureDesc   Desc{};
-	std::uint32_t     Generation   = 1;
+	std::uint64_t     Generation   = 0;
+	ERHITextureState  InitialState = ERHITextureState::Undefined;
 	ERHITextureState  TrackedState = ERHITextureState::Undefined;
 	/// @brief Which region owns this entry this frame (`Free` == reusable by any of them).
 	ERDGResourceType  Type         = ERDGResourceType::Free;
@@ -154,7 +146,8 @@ struct FRDGSlotBuffer
 	std::uint8_t      LedgerToken  = 0;
 	FRHIBufferHandle  RHIHandle{};
 	FRHIBufferDesc    Desc{};
-	std::uint32_t     Generation   = 1;
+	std::uint64_t     Generation   = 0;
+	ERHIBufferState   InitialState = ERHIBufferState::Undefined;
 	ERHIBufferState   TrackedState = ERHIBufferState::Undefined;
 	/// @brief `Transient` (pool-owned, recycled by descriptor) or `External` (never destroyed here).
 	///        Buffers never carry `Named`; `Free` marks an entry no region owns this frame.
@@ -184,7 +177,7 @@ struct FRDGSlotState
 {
 	/// @brief The texture pool: named persistent targets, transients and external bindings.
 	///
-	/// One pool with a per-entry region, sized at `BeginFrame` from the demand of the PREVIOUS round
+	/// One pool with a per-entry region, sized at `BeginFrame` from the forecast and high water mark
 	/// (`NextPoolCapacity`): transients keep their `FRHITextureHandle` across frames, so a steady-state
 	/// frame issues zero `vkCreateImage`. It may not be resized while the frame is open — a claim records
 	/// the ADDRESS of `LedgerToken` and the workers index these entries concurrently.
@@ -197,7 +190,7 @@ struct FRDGSlotState
 	/// Contiguous AND stationary for the whole frame: the submit pass claims this memory as a
 	/// `ReadSpan` (`Begin = data()`, `End = Begin + size * sizeof`) and every pass claims its own cell
 	/// (`TWrite`) before it publishes. Its CAPACITY is therefore raised only in `BeginFrame`, from the
-	/// demand of the previous round; a frame that outgrows it is refused loudly, never truncated.
+	/// forecast and past demand. A frame that outgrows it is refused.
 	std::vector<FRHICommandListHandle> PassCommandHandles;
 	std::vector<FTaskHandle>           PassTaskHandles;
 	/// @brief The name of each pass, in SUBMISSION order (`AddPass` order).
@@ -205,7 +198,7 @@ struct FRDGSlotState
 	/// Kept purely as an observable: the renderer prints the submission order of the first frame so a
 	/// human can verify "3D before UI" at a glance, and after a stage-ordering regression the log line
 	/// itself names the offending pass. It is never consulted to derive an order.
-	std::vector<std::string>           PassNames;
+	std::vector<FRDGTimedPass>         Passes;
 
 #if MAHO_DO_CHECK
 	/// @brief The CONTRACT ROLE of each pass, in SUBMISSION order (`AddPass` order) -- the ring entry of
@@ -222,24 +215,16 @@ struct FRDGSlotState
 	std::vector<ERenderPassId>         PassIds;
 #endif
 
-	/// @brief The pass names of the PREVIOUS round of this slot, snapshotted by `BeginFrame`.
-	///
-	/// The GPU-timing readback runs on a worker while the setup thread is still adding this frame's
-	/// passes, so it must read a buffer the setup thread is NOT touching. `BeginFrame` (serial, before
-	/// any task exists) copies the outgoing names here, which makes the readback race-free by
-	/// construction instead of by a lock.
-	std::vector<std::string>           LastPassNames;
-
-	/// @brief The frame number the PREVIOUS round of this slot was submitted with.
-	///
-	/// Snapshotted by `BeginFrame` next to `LastPassNames` for exactly the same reason: the GPU-timing
-	/// readback runs on a worker and reports WHICH frame its numbers belong to, so it must read a value the
-	/// setup thread is not rewriting while it runs.
-	std::uint64_t                                  LastFrameNumber = 0;
+	/// Passes, FrameNumber and the actual reservation stay with this receipt until slot reuse.
+	/// Zero capacity disables timestamps for the entire graph without changing its commands.
+	FRHIFrameReceipt                               Receipt{};
+	std::uint32_t                                  QueryCapacity{};
+	std::uint32_t                                  TimingView{};
 
 	FRHIExtent2D                                   Extent{};
 	std::uint64_t                                  FrameNumber      = 0;
 	FTaskHandle                                    AdmissionHandle{};
+	bool                                           bSetupFailed     = false;
 	bool                                           bActive          = false;
 	/// @brief The texture this frame's present pass blits (`{}` unless a feature names one).
 	FRDGTextureHandle                              PresentSource{};
@@ -261,7 +246,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGSlotResource& Resource = Resources[Handle.Index];
-		if (Resource.Generation != Handle.Generation || !Resource.RHIHandle.IsValid())
+		if (!Resource.bActive || Resource.Generation != Handle.Generation || !Resource.RHIHandle.IsValid())
 		{
 			return nullptr;
 		}
@@ -282,7 +267,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGSlotBuffer& Buffer = Buffers[Handle.Index];
-		if (Buffer.Generation != Handle.Generation || !Buffer.RHIHandle.IsValid())
+		if (!Buffer.bActive || Buffer.Generation != Handle.Generation || !Buffer.RHIHandle.IsValid())
 		{
 			return nullptr;
 		}
@@ -323,16 +308,19 @@ public:
 	/// @brief Releases every texture still held by the pools (the caller already fenced the GPU).
 	void Shutdown();
 
-	/// @brief Opens `Slot` for a new frame: grows the pools from the previous round's demand, returns every
-	///        non-transient entry to the FREE pool, re-reserves the named targets and keeps the transient
-	///        allocations for descriptor reuse.
-	/// @return `false` when `Slot` is outside the device's ring (`IRHI::GetFramesInFlight()`), or before
-	///         `Initialize`: the frame is NOT opened, one error line names the rejected slot, and every
-	///         later entry point of this frame refuses through the closed `bActive` state.
+	/// @brief Opens a slot, sizes CPU pools from the plan and prior demand, then reserves named
+	/// entries and retains idle transients for descriptor reuse. Returns false for invalid slots,
+	/// an uninitialized builder, unrepresentable plans or generation exhaustion.
 	bool BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
 		FTaskHandle AdmissionHandle, std::uint64_t FrameNumber);
 	/// @brief Closes the frame opened by `BeginFrame`.
 	void EndFrame();
+
+	/// Close the transaction after all recording tasks joined.
+	[[nodiscard]] bool IsSetupValid() const noexcept { return !Active().bSetupFailed; }
+	void ResolveSubmission(const FRHIFrameReceipt& Receipt);
+	void FailFrame() noexcept override { Active().bSetupFailed = true; }
+	void OnFrameSubmitted(TUniqueFunction<void(const FRHIFrameReceipt&)> Callback) override;
 
 	// ── IRDGBuilder ────────────────────────────────────────────────────────────────────────
 
@@ -400,24 +388,11 @@ public:
 
 	// ── GPU timestamps (per-pass profiling) ────────────────────────────────────────────────
 
-	/// @brief Whether this builder records start/end timestamps around every pass.
-	[[nodiscard]] bool IsGpuTimingEnabled() const noexcept { return bTimestampsEnabled; }
+	bool SetTimingView(IRDGBuilder& Graph, std::uint32_t View) noexcept;
+	bool ReadGpuTimings(const FRHIFrameReceipt& Receipt, FRDGTimingSnapshot& Out) const;
 
-	/// @brief How many passes per frame can be timed (`GetTimestampQueryCapacity() / 2`).
-	[[nodiscard]] std::uint32_t GetTimestampPassCapacity() const noexcept
-	{
-		return TimestampPassCapacity;
-	}
-
-	/// @brief Converts the ticks captured from the PREVIOUS round of the open slot into pass timings.
-	///
-	/// Call from a task that depends on the frame's admission task (`BeginFrameSlot`): that task waits
-	/// the slot fence, which is what makes the previous round's timestamps readable without a
-	/// `vkDeviceWaitIdle`. A pass whose pair is missing / out of order is simply skipped, so a frame
-	/// that used more passes than the timestamp budget still publishes the ones it could time.
-	/// @param OutTimings Cleared first; one `FRDGPassGpuTiming` per measurable pass, in submission order.
-	/// @return `true` when at least one timing was produced.
-	bool CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings);
+	/// Called by the admission task after the slot fence and before BeginFrame overwrites the slot.
+	[[nodiscard]] std::vector<FRDGPassGpuTiming> RetiredGpuTimings(std::size_t Slot) const;
 
 	// ── Frame order contract (the runtime witness; check builds only) ─────────────────────
 
@@ -501,7 +476,11 @@ private:
 
 	[[nodiscard]] FRDGSlotState&       Active();
 	[[nodiscard]] const FRDGSlotState& Active() const;
+	[[nodiscard]] bool ReadTimingQueries(const FRDGSlotState& State, bool Retired,
+		FRHITimestampSnapshot& Out) const;
 
+	std::uint64_t               Generation = 0;
+	std::vector<TUniqueFunction<void(const FRHIFrameReceipt&)>> SubmissionCallbacks;
 	IRHI*                       RHI            = nullptr;
 	FWorkerPool*                Pool           = nullptr;
 	FTaskSystem*                TaskSystem     = nullptr;
@@ -514,13 +493,6 @@ private:
 	std::size_t                 TransientReuses  = 0;
 	std::size_t                 TransientBufferCreates = 0;
 	std::size_t                 TransientBufferReuses  = 0;
-
-	/// @brief Timestamp queries per ring slot (`IRHI::GetMaxTimestampQueriesPerSlot()`), `0` = off.
-	std::uint32_t               TimestampQueryCapacity = 0;
-	/// @brief Timed passes per frame (`TimestampQueryCapacity / 2`).
-	std::uint32_t               TimestampPassCapacity  = 0;
-	/// @brief `TimestampQueryCapacity > 0` AND the device reports a usable period.
-	bool                        bTimestampsEnabled     = false;
 
 #if MAHO_DO_CHECK
 	/// @brief The pass-role sequence of the most recently COMPLETED frame.

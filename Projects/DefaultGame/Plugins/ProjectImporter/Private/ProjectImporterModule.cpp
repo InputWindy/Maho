@@ -500,7 +500,10 @@ void FProjectImporterModule::Fail(const std::string& Label, const std::string& R
 } // namespace ProjectImportDetail
 } // namespace Maho
 
-static constexpr const char* KProjectImporterDependencies[] = { "ECS", "GameWorld", "Asset",
+// World import requires the host to install GameWorld (which owns the ECS registry).
+// CPU asset inspection does not. ImportWorld probes it before acquiring anything,
+// and ReleaseWorld resolves it again on teardown, never holding a borrowed world.
+static constexpr const char* KProjectImporterDependencies[] = { "Asset",
 	"StandardAssets", "Log", nullptr };
 
 MAHO_IMPLEMENT_MODULE(Maho::ProjectImportDetail::FProjectImporterModule, "ProjectImporter",

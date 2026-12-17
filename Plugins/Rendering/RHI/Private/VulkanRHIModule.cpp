@@ -34,13 +34,16 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,7 +91,27 @@ constexpr const char* KValidationCVar      = "r.RHI.Validation";
 	return Fallback;
 }
 
-class FVulkanRHIModule final : public IModule, public IRHI
+/// One graphics slot owns one pool. Recording workers see a stable handle until the next
+/// admission. The RHI thread resolves each accepted batch once, even when the graph ends
+/// before the slot wraps. Only the retired CPU snapshot is shared outside the RHI thread.
+struct FTimestampSlot
+{
+	VkQueryPool Pool = VK_NULL_HANDLE;
+	FTimestampWrites Writes;
+	FRHIFrameReceipt Submitted{};
+	FRHITimestampSnapshot Current;
+	FRHITimestampSnapshot Retired;
+
+	[[nodiscard]] std::uint32_t Capacity() const noexcept
+	{
+		return static_cast<std::uint32_t>(Writes.States.size());
+	}
+};
+
+enum class ETimestampPhase : std::uint8_t { Setup, Reserving, Recording };
+
+class FVulkanRHIModule final : public IModule, public IRHI, public IRHIRasterV1,
+	public IRHIBufferLimitsV1, public IRHITimestampsV1
 {
 public:
 	FVulkanRHIModule()           = default;
@@ -146,12 +169,34 @@ public:
 	[[nodiscard]] std::uint32_t ReadFrameTimestamps(std::size_t Slot,
 		std::span<std::uint64_t> OutTicks) const override;
 
+	[[nodiscard]] std::uint32_t ReserveTimestampQueries(IRHI* Device, std::size_t Slot,
+		std::uint32_t Count) override;
+	[[nodiscard]] bool ReadTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+		FRHITimestampSnapshot& Out) override;
+	[[nodiscard]] bool ReadRetiredTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+		FRHITimestampSnapshot& Out) override;
+	[[nodiscard]] std::uint32_t TimestampQueryLimit(const IRHI* Device) const noexcept override
+	{
+		return Device == this && GetDeviceGeneration() ? TimestampLimit.load(std::memory_order_acquire) : 0;
+	}
+
 	// ── IRHI frame execution ─────────────────────────────────────────────────────────────
 
-	void BeginFrameSlot(std::size_t Slot) override;
+	bool BeginFrameSlot(std::size_t Slot) override;
+	[[nodiscard]] std::uint64_t GetDeviceGeneration() const noexcept override
+	{
+		return Context.HasFault() ? 0 : DeviceGeneration.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] std::uint64_t GetWaitIdleCount() const noexcept override { return Context.GetWaitIdleCount(); }
+	bool PollFrameEpochs() override;
 	IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) override;
-	bool SubmitFrameAndPresent(std::size_t Slot, std::span<const FRHICommandListHandle> CommandLists,
-		FRHITextureHandle PresentSrcTexture) override;
+	bool SubmitFrameAndPresent(std::size_t Slot, std::span<const FRHICommandListHandle> Lists,
+		FRHITextureHandle PresentSrcTexture) override
+	{
+		return SubmitFrameAndPresent(Slot, Lists, PresentSrcTexture, nullptr);
+	}
+	bool SubmitFrameAndPresent(std::size_t Slot, std::span<const FRHICommandListHandle> Lists,
+		FRHITextureHandle Source, FRHIFrameReceipt* OutReceipt) override;
 
 	// ── IRHI read-only state ─────────────────────────────────────────────────────────────
 
@@ -167,6 +212,17 @@ public:
 	[[nodiscard]] const FRHICapabilities& GetCapabilities() const noexcept override
 	{
 		return Context.Capabilities();
+	}
+	[[nodiscard]] FRHIRasterCapabilities RasterCapabilities(const IRHI* Device) const noexcept override
+	{
+		if (Device != static_cast<const IRHI*>(this) || !GetDeviceGeneration()) return {};
+		return Context.Support().Raster;
+	}
+	[[nodiscard]] FRHIBufferLimits BufferLimits(const IRHI* Device) const noexcept override
+	{
+		if (Device != static_cast<const IRHI*>(this) || !IsInitialized() || !GetDeviceGeneration()) return {};
+		const auto& S = Context.Support();
+		return {S.Limits.maxStorageBufferRange, S.MaxBufferSize, S.MaxMemoryAllocationSize};
 	}
 	[[nodiscard]] FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept override;
 	// The two validation counters live in `FVulkanContext` and are reset ONLY by `Initialize`, so a host can
@@ -299,19 +355,20 @@ private:
 	[[nodiscard]] bool RecreateFenceSignalled(std::size_t Slot);
 
 	[[nodiscard]] bool SubmitOnServer(std::size_t Slot,
-		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture);
-	[[nodiscard]] bool SubmitWithoutPresent(std::size_t Slot,
-		const std::vector<VkCommandBuffer>& CommandBuffers);
-	void               RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
-		FRHITextureHandle PresentSrcTexture);
+		std::span<const FRHICommandListHandle> Lists, FRHITextureHandle Source,
+		FRHIFrameReceipt& Receipt);
+	[[nodiscard]] bool SubmitBatch(std::size_t Slot, const VkSubmitInfo& Info, FRHIFrameReceipt& Receipt);
+	void AbandonAcquiredImage(std::size_t Slot);
+	[[nodiscard]] bool RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
+		const FVulkanTexture& PresentTexture);
 
 	/// @brief Creates one `VkQueryPool(TIMESTAMP)` per ring slot (only when the queue family can write
 	///        timestamps at all) and hands them to the command-list manager.
 	[[nodiscard]] bool CreateTimestampQueryPools();
 	void               DestroyTimestampQueryPools();
-	/// @brief `vkGetQueryPoolResults` on slot `Slot`'s pool, AFTER its fence was waited (CPU only).
-	/// @param UsedQueries How many queries the previous round actually wrote (`0` = nothing to read).
-	void               CaptureTimestamps(std::size_t Slot, std::uint32_t UsedQueries);
+	[[nodiscard]] bool ResizeTimestampPool(std::size_t Slot, std::uint32_t Capacity);
+	[[nodiscard]] bool CaptureTimestamps(std::size_t Slot);
+	void               RetireTimestamps(std::size_t Slot);
 
 	[[nodiscard]] ERHIFeatureLevel ResolveRequestedFeatureLevel() const;
 	[[nodiscard]] bool             ReadValidationRequest() const;
@@ -361,7 +418,7 @@ private:
 	[[nodiscard]] bool SubmitAsyncComputeOnServer(FRHICommandListHandle CommandList,
 		std::uint64_t& OutAsyncEpoch);
 	/// @brief Advances `CompletedAsyncEpoch` over every CONTIGUOUS signalled epoch (RHI thread only).
-	void               PollAsyncCompletionsOnServer() noexcept;
+	bool               PollAsyncCompletionsOnServer() noexcept;
 	/// @brief `true` when nothing is in flight (RHI thread only; polls first).
 	[[nodiscard]] bool IsAsyncComputeIdleOnServer() noexcept;
 	/// @brief Destroys + recreates ONE ring fence in the SIGNALLED state (a failed submit must not wedge).
@@ -379,6 +436,13 @@ private:
 	std::size_t       FramesInFlight = 0;
 	std::size_t       WorkerSlots    = 0;
 	std::atomic<bool> bInitialized{ false };
+	std::atomic<std::uint64_t> DeviceGeneration{};
+	std::uint64_t LastDeviceGeneration = 0;
+	std::array<std::atomic<bool>, KMaxFramesInFlight> Admitted{};
+	std::array<std::atomic<ETimestampPhase>, KMaxFramesInFlight> TimestampPhases{};
+	std::array<std::atomic<bool>, KMaxFramesInFlight> AcquisitionFailed{};
+	std::array<std::uint64_t, KMaxFramesInFlight> QuarantineGraphics{};
+	std::array<std::uint64_t, KMaxFramesInFlight> QuarantineAsync{};
 	std::atomic<bool> bHeadless{ false };
 
 	std::atomic<bool>          bResizeRequested{ false };
@@ -408,27 +472,16 @@ private:
 	std::array<std::atomic<std::uint64_t>, KMaxFramesInFlight> SlotSubmittedEpoch{};
 	std::array<std::atomic<std::uint64_t>, KMaxFramesInFlight> SlotCompleteEpoch{};
 
-	/// @brief Per ring slot `VkQueryPool(VK_QUERY_TYPE_TIMESTAMP)` (`VK_NULL_HANDLE` when unsupported).
-	std::vector<VkQueryPool> TimestampQueryPools;
-
-	/// @brief Per ring slot, the ticks captured from the slot's PREVIOUS round (`BeginFrameSlot` fills it).
-	mutable std::mutex                      TimestampMutex;
-	std::vector<std::vector<std::uint64_t>> SlotTimestampTicks;
-
-	/// @brief `VkPhysicalDeviceLimits::timestampPeriod` (`0.0` when timestamps are unusable here).
-	double        TimestampPeriodNs = 0.0;
-	std::uint32_t MaxTimestampQueries = 0;
-
-	/// @brief Per slot: the highest query index written since the last capture, plus one.
-	///
-	/// Recording is parallel (one command list per worker) while the capture is serial, so the counter
-	/// is a max-CAS atomic. Its whole job is to narrow `vkGetQueryPoolResults` to the queries this slot
-	/// has actually written AND reset — asking for an untouched query is a validation error
-	/// (`VUID-vkGetQueryPoolResults-None-09401`), not a harmless read of zeros.
-	std::unique_ptr<std::atomic<std::uint32_t>[]> SlotQueryHighWater;
-
-	/// @brief Pointer view of the same array, for the command-list manager.
-	std::vector<std::atomic<std::uint32_t>*>       SlotQueryHighWaterView;
+	/// @brief Graphics timestamps. Server scratch is reused sequentially across all slots.
+	std::array<FTimestampSlot, KMaxFramesInFlight> TimestampSlots{};
+	struct FQueryResult { std::uint64_t Value, Available; };
+	std::vector<FQueryResult> TimestampScratch;
+	mutable std::mutex TimestampMutex;
+	double TimestampPeriodNs{};
+	std::uint32_t TimestampValidBits{};
+	std::atomic<std::uint32_t> TimestampLimit{};
+	std::uint32_t MaxTimestampQueries{};
+	std::uint64_t TimestampPoolsCreated{}, TimestampPoolsDestroyed{};
 
 	/// @brief The async-compute fence ring + its published epochs (Wave 2C / W2C.3).
 	std::array<VkFence, KAsyncComputeFenceRing> AsyncFences{};
@@ -441,7 +494,7 @@ private:
 	///
 	/// The pool can only be reset once every async submission finished; until then the bucket simply
 	/// allocates another command buffer, which is why this flag exists instead of a blocking reset.
-	bool bAsyncPoolDirty = false;
+
 };
 
 // ── Module lifecycle ───────────────────────────────────────────────────────────────────────
@@ -475,12 +528,39 @@ bool FVulkanRHIModule::Startup(FModuleContext& ModuleContext)
 		return false;
 	}
 
+	if (!ModuleContext.Services.Register<IRHIRasterV1>(this))
+	{
+		ModuleContext.Services.Unregister<IRHI>(this);
+		MAHO_LOG_ERROR("RHI", "IRHIRasterV1 service registration failed");
+		Server.Shutdown();
+		return false;
+	}
+	if (!ModuleContext.Services.Register<IRHIBufferLimitsV1>(this))
+	{
+		ModuleContext.Services.Unregister<IRHIRasterV1>(this);
+		ModuleContext.Services.Unregister<IRHI>(this);
+		MAHO_LOG_ERROR("RHI", "IRHIBufferLimitsV1 service registration failed");
+		Server.Shutdown();
+		return false;
+	}
+	if (!ModuleContext.Services.Register<IRHITimestampsV1>(this))
+	{
+		ModuleContext.Services.Unregister<IRHIBufferLimitsV1>(this);
+		ModuleContext.Services.Unregister<IRHIRasterV1>(this);
+		ModuleContext.Services.Unregister<IRHI>(this);
+		MAHO_LOG_ERROR("RHI", "IRHITimestampsV1 service registration failed");
+		Server.Shutdown();
+		return false;
+	}
 	MAHO_LOG_INFO("RHI", "anonymous RHI plugin ready (dedicated 'RHI' submission thread)");
 	return true;
 }
 
 void FVulkanRHIModule::Shutdown(FModuleContext& ModuleContext)
 {
+	ModuleContext.Services.Unregister<IRHITimestampsV1>(this);
+	ModuleContext.Services.Unregister<IRHIBufferLimitsV1>(this);
+	ModuleContext.Services.Unregister<IRHIRasterV1>(this);
 	ModuleContext.Services.Unregister<IRHI>(this);
 
 	// Whole device teardown is marshalled onto the RHI thread: no host thread ever touches a queue.
@@ -551,14 +631,14 @@ bool FVulkanRHIModule::InitializeForPlatform(std::size_t InFramesInFlight,
 {
 	if (bInitialized.load(std::memory_order_acquire))
 	{
-		return true;
+		return GetDeviceGeneration() != 0;
 	}
 	if (!Server.IsRunning())
 	{
 		MAHO_LOG_ERROR("RHI", "InitializeForPlatform called before the RHI server started");
 		return false;
 	}
-	if (InFramesInFlight == 0 || InFramesInFlight > KMaxFramesInFlight)
+	if (ParallelWorkerSlots > 4096 || InFramesInFlight == 0 || InFramesInFlight > KMaxFramesInFlight)
 	{
 		MAHO_LOG_ERROR("RHI", "InitializeForPlatform rejected K={} (allowed 1..{})",
 			InFramesInFlight, KMaxFramesInFlight);
@@ -597,9 +677,10 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 {
 	if (bInitialized.load(std::memory_order_acquire))
 	{
-		return true;
+		return GetDeviceGeneration() != 0;
 	}
 
+	if (LastDeviceGeneration == UINT64_MAX) return false;
 	FramesInFlight = InFramesInFlight;
 	WorkerSlots    = (std::max)(std::size_t{ 1 }, ParallelWorkerSlots);
 	bHeadless.store(bHeadlessMode, std::memory_order_release);
@@ -636,6 +717,11 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 	}
 	if (!CreateTimestampQueryPools())
 	{
+		if (Context.HasFault())
+		{
+			ShutdownOnServer();
+			return false;
+		}
 		// Profiling is an OPTIONAL capability: a device whose graphics queue family reports
 		// `timestampValidBits == 0` still renders, it just cannot be profiled.
 		MAHO_LOG_WARN("RHI", "GPU timestamps are unavailable on this device; per-pass profiling is off");
@@ -648,6 +734,7 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 	}
 
 	PublishSwapchainState();
+	DeviceGeneration.store(++LastDeviceGeneration, std::memory_order_release);
 	bInitialized.store(true, std::memory_order_release);
 	return true;
 }
@@ -720,7 +807,7 @@ bool FVulkanRHIModule::CreateTimestampQueryPools()
 
 	VkPhysicalDeviceProperties Properties{};
 	vkGetPhysicalDeviceProperties(PhysicalDevice, &Properties);
-	if (!(Properties.limits.timestampPeriod > 0.0f))
+	if (!(Properties.limits.timestampPeriod > 0.0f) || !std::isfinite(Properties.limits.timestampPeriod))
 	{
 		return false;
 	}
@@ -737,148 +824,247 @@ bool FVulkanRHIModule::CreateTimestampQueryPools()
 	vkGetPhysicalDeviceQueueFamilyProperties(PhysicalDevice, &FamilyCount, Families.data());
 
 	const std::uint32_t GraphicsFamily = Context.GetGraphicsFamily();
-	if (GraphicsFamily >= Families.size() || Families[GraphicsFamily].timestampValidBits == 0)
+	if (GraphicsFamily >= Families.size() || !Families[GraphicsFamily].timestampValidBits
+		|| Families[GraphicsFamily].timestampValidBits > 64)
 	{
 		return false;
 	}
 
-	const VkDevice Device = Context.GetDevice();
-
-	VkQueryPoolCreateInfo PoolInfo{};
-	PoolInfo.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-	PoolInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-	PoolInfo.queryCount = KMaxTimestampQueriesPerSlot;
-
-	TimestampQueryPools.assign(FramesInFlight, VK_NULL_HANDLE);
 	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
 	{
-		if (vkCreateQueryPool(Device, &PoolInfo, nullptr, &TimestampQueryPools[Slot]) != VK_SUCCESS)
+		if (!ResizeTimestampPool(Slot, KInitialTimestampQueriesPerSlot))
 		{
-			MAHO_LOG_ERROR("RHI", "timestamp query pool creation failed for slot {}", Slot);
 			DestroyTimestampQueryPools();
 			return false;
 		}
 	}
-
-	{
-		const std::lock_guard Lock(TimestampMutex);
-		SlotTimestampTicks.assign(FramesInFlight,
-			std::vector<std::uint64_t>(KMaxTimestampQueriesPerSlot, 0));
-	}
-
-	// Per-slot "highest query written" counters: recording is parallel, so they are atomics, and the
-	// command-list buckets of one slot share the same counter object.
-	SlotQueryHighWater     = std::make_unique<std::atomic<std::uint32_t>[]>(FramesInFlight);
-	SlotQueryHighWaterView.assign(FramesInFlight, nullptr);
-	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
-	{
-		SlotQueryHighWater[Slot].store(0, std::memory_order_relaxed);
-		SlotQueryHighWaterView[Slot] = &SlotQueryHighWater[Slot];
-	}
-
-	// The recording side reaches its slot's pool through the per-(slot, worker) bucket it already owns.
-	CommandLists.SetTimestampPools(std::span<const VkQueryPool>(TimestampQueryPools));
-	CommandLists.SetTimestampHighWater(std::span<std::atomic<std::uint32_t>*>(SlotQueryHighWaterView));
-
-	TimestampPeriodNs   = static_cast<double>(Properties.limits.timestampPeriod);
-	MaxTimestampQueries = KMaxTimestampQueriesPerSlot;
-
-	MAHO_LOG_INFO("RHI", "GPU timestamps ready: {} queries x {} slots, {} ns/tick", MaxTimestampQueries,
-		FramesInFlight, TimestampPeriodNs);
+	TimestampPeriodNs = static_cast<double>(Properties.limits.timestampPeriod);
+	TimestampValidBits = Families[GraphicsFamily].timestampValidBits;
+	MaxTimestampQueries = KInitialTimestampQueriesPerSlot;
+	TimestampLimit.store(CommandLists.GraphTimestampLimit(), std::memory_order_release);
+	MAHO_LOG_INFO("RHI", "GPU timestamps ready: {} queries x {} slots, {} ns/tick, {} valid bits",
+		MaxTimestampQueries, FramesInFlight, TimestampPeriodNs, TimestampValidBits);
 	return true;
+}
+
+bool FVulkanRHIModule::ResizeTimestampPool(std::size_t Slot, std::uint32_t Capacity)
+{
+	auto& State = TimestampSlots[Slot];
+	const auto Previous = State.Capacity();
+	// Prepare bookkeeping first. Failure leaves the original handle, workers and snapshots intact.
+	FTimestampWrites Writes;
+	try
+	{
+		Writes.States.resize(Capacity);
+	}
+	catch (const std::bad_alloc&)
+	{
+		return false;
+	}
+	VkQueryPoolCreateInfo Info{};
+	Info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	Info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+	Info.queryCount = Capacity;
+	VkQueryPool Pool = VK_NULL_HANDLE;
+	const auto Device = Context.GetDevice();
+	if (!Context.CheckResult(vkCreateQueryPool(Device, &Info, nullptr, &Pool))) return false;
+	++TimestampPoolsCreated;
+	CommandLists.SetTimestampPool(Slot, Pool, Capacity);
+	if (State.Pool)
+	{
+		vkDestroyQueryPool(Device, State.Pool, nullptr);
+		++TimestampPoolsDestroyed;
+	}
+	State.Pool = Pool;
+	State.Writes = std::move(Writes);
+	(void)Previous;
+	MAHO_LOG_INFO("RHI", "GPU timestamp pool slot={} capacity={} previous={} created={} destroyed={}",
+		Slot, Capacity, Previous, TimestampPoolsCreated, TimestampPoolsDestroyed);
+	return true;
+}
+
+std::uint32_t FVulkanRHIModule::ReserveTimestampQueries(IRHI* Device, std::size_t Slot,
+	std::uint32_t Count)
+{
+	const auto Generation = GetDeviceGeneration();
+	if (Device != this || !Generation || !Server.IsRunning() || Count == 0 || Count % 2) return 0;
+	return Server.Invoke([this, Generation, Slot, Count]() -> std::uint32_t
+	{
+		if (Generation != GetDeviceGeneration() || !MaxTimestampQueries || Slot >= FramesInFlight
+			|| !Admitted[Slot].load(std::memory_order_acquire)) return 0;
+		const auto Limit = TimestampQueryLimit(this);
+		if (Count > Limit) return 0;
+		auto Expected = ETimestampPhase::Setup;
+		if (!TimestampPhases[Slot].compare_exchange_strong(Expected, ETimestampPhase::Reserving)) return 0;
+		struct FEndReservation
+		{
+			std::atomic<ETimestampPhase>& Phase;
+			~FEndReservation() { Phase.store(ETimestampPhase::Setup, std::memory_order_release); }
+		} EndReservation{TimestampPhases[Slot]};
+		const auto Previous = TimestampSlots[Slot].Capacity();
+		auto Capacity = Previous;
+		while (Capacity < Count)
+		{
+			Capacity = Capacity <= Limit / 2 ? Capacity * 2u : Limit;
+		}
+		return (Capacity == Previous || ResizeTimestampPool(Slot, Capacity)) ? Capacity : 0;
+	});
 }
 
 void FVulkanRHIModule::DestroyTimestampQueryPools()
 {
-	const VkDevice Device = Context.GetDevice();
-	if (Device != VK_NULL_HANDLE)
-	{
-		for (VkQueryPool& Pool : TimestampQueryPools)
-		{
-			if (Pool != VK_NULL_HANDLE)
-			{
-				vkDestroyQueryPool(Device, Pool, nullptr);
-			}
-			Pool = VK_NULL_HANDLE;
-		}
-	}
-	TimestampQueryPools.clear();
-	SlotQueryHighWater.reset();
-	SlotQueryHighWaterView.clear();
-
+	const auto Device = Context.GetDevice();
 	const std::lock_guard Lock(TimestampMutex);
-	SlotTimestampTicks.clear();
-	TimestampPeriodNs   = 0.0;
-	MaxTimestampQueries = 0;
+	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
+	{
+		auto& State = TimestampSlots[Slot];
+		if (State.Pool && Device)
+		{
+			CommandLists.SetTimestampPool(Slot, VK_NULL_HANDLE, 0);
+			vkDestroyQueryPool(Device, State.Pool, nullptr);
+			++TimestampPoolsDestroyed;
+		}
+		State = {};
+	}
+	if (TimestampPoolsCreated)
+	{
+		MAHO_LOG_INFO("RHI", "GPU timestamp pools released: created={} destroyed={} live={}",
+			TimestampPoolsCreated, TimestampPoolsDestroyed, TimestampPoolsCreated - TimestampPoolsDestroyed);
+	}
+	// Shipping strips the logger, but every configuration checks the native handle balance.
+	MAHO_VERIFY(TimestampPoolsCreated == TimestampPoolsDestroyed);
+	TimestampPoolsCreated = TimestampPoolsDestroyed = 0;
+	std::vector<FQueryResult>().swap(TimestampScratch);
+	TimestampPeriodNs = 0.0;
+	TimestampValidBits = MaxTimestampQueries = 0;
+	TimestampLimit.store(0, std::memory_order_release);
 }
 
-void FVulkanRHIModule::CaptureTimestamps(std::size_t Slot, std::uint32_t UsedQueries)
+bool FVulkanRHIModule::CaptureTimestamps(std::size_t Slot)
 {
-	if (Slot >= TimestampQueryPools.size() || TimestampQueryPools[Slot] == VK_NULL_HANDLE
-		|| MaxTimestampQueries == 0)
+	auto& State = TimestampSlots[Slot];
+	if (!State.Submitted.Epoch || !State.Pool) return false;
+	auto& Current = State.Current;
+	if (Current.Receipt.Epoch) return true;
+	const auto Count = State.Writes.HighWater;
+	try
 	{
-		return;
+		TimestampScratch.resize(Count);
+		Current.Ticks.assign(Count, 0);
+		Current.Available.assign(Count, 0);
+	}
+	catch (const std::bad_alloc&)
+	{
+		return false;
 	}
 
-	// Nothing was written on this slot's previous round: publishing zeros is the honest answer, and it
-	// keeps `vkGetQueryPoolResults` away from queries that were never reset (a validation error).
-	if (UsedQueries == 0)
+	// Never submit an untouched query to vkGetQueryPoolResults (VUID 09401). RDG resets
+	// the entire range, so a dense graph reaches the driver once. General callers can
+	// reset separate ranges and leave holes. Only this batch's writes can become available.
+	const auto& States = State.Writes.States;
+	for (std::uint32_t First = 0; First < Count;)
 	{
-		const std::lock_guard Lock(TimestampMutex);
-		std::vector<std::uint64_t>& Ticks = SlotTimestampTicks[Slot];
-		Ticks.assign(MaxTimestampQueries, 0);
-		return;
+		while (First < Count && States[First] != ETimestampState::Written) ++First;
+		if (First == Count) break;
+		auto End = First + 1u;
+		while (End < Count && States[End] == ETimestampState::Written) ++End;
+		const auto Result = vkGetQueryPoolResults(Context.GetDevice(), State.Pool, First, End - First,
+			sizeof(FQueryResult) * (End - First), TimestampScratch.data() + First, sizeof(FQueryResult),
+			VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+		if (Result != VK_NOT_READY && !Context.CheckResult(Result)) return false;
+		for (auto Index = First; Index < End; ++Index)
+		{
+			const auto& Raw = TimestampScratch[Index];
+			if (Raw.Available)
+			{
+				Current.Available[Index] = 1;
+				Current.Ticks[Index] = Raw.Value;
+			}
+		}
+		First = End;
 	}
+	Current.Capacity = State.Capacity();
+	Current.ValidBits = TimestampValidBits;
+	Current.PeriodNs = TimestampPeriodNs;
+	Current.Receipt = State.Submitted;
+	return true;
+}
 
-	const std::uint32_t QueryCount = (std::min)(UsedQueries, MaxTimestampQueries);
-
-	// `value, availability` per query: the availability word is what makes a partially used pool safe —
-	// a query reset but never written (a frame with fewer passes than the budget) reports unavailable
-	// and is stored as 0 instead of the driver's leftover garbage.
-	std::vector<std::uint64_t> Raw(static_cast<std::size_t>(QueryCount) * 2, 0);
-	const VkResult Result = vkGetQueryPoolResults(Context.GetDevice(), TimestampQueryPools[Slot], 0,
-		QueryCount, Raw.size() * sizeof(std::uint64_t), Raw.data(), 2 * sizeof(std::uint64_t),
-		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-
-	if (Result != VK_SUCCESS && Result != VK_NOT_READY)
-	{
-		return; // a lost device / unused pool: keep the previous snapshot rather than publish garbage
-	}
-
+void FVulkanRHIModule::RetireTimestamps(std::size_t Slot)
+{
+	if (!MaxTimestampQueries) return;
+	auto& State = TimestampSlots[Slot];
+	const bool Captured = CaptureTimestamps(Slot);
 	const std::lock_guard Lock(TimestampMutex);
-	std::vector<std::uint64_t>& Ticks = SlotTimestampTicks[Slot];
-	if (Ticks.size() != MaxTimestampQueries)
+	std::swap(State.Retired, State.Current);
+	if (!Captured) State.Retired.Receipt = {};
+	State.Current.Receipt = {};
+	State.Submitted = {};
+}
+
+bool FVulkanRHIModule::ReadTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+	FRHITimestampSnapshot& Out)
+try
+{
+	const auto Requested = Receipt;
+	Out = {};
+	if (Device != this || !Requested.Epoch || !Requested.DeviceGeneration || !Server.IsRunning())
+		return false;
+	return Server.Invoke([this, Requested, &Out]()
 	{
-		Ticks.assign(MaxTimestampQueries, 0);
-	}
-	for (std::uint32_t Query = 0; Query < MaxTimestampQueries; ++Query)
-	{
-		// Queries beyond the written range keep a 0, so a pass pair that was not recorded is skipped by
-		// the RDG's `end > start` test instead of being reported as a bogus duration.
-		Ticks[Query] = (Query < QueryCount && Raw[Query * 2 + 1] != 0) ? Raw[Query * 2] : 0;
-	}
+		const auto Slot = Requested.Slot;
+		if (Requested.DeviceGeneration != GetDeviceGeneration() || Slot >= FramesInFlight
+			|| TimestampSlots[Slot].Submitted.Epoch != Requested.Epoch) return false;
+		if (!IsSlotComplete(Slot))
+		{
+			const auto Result = vkGetFenceStatus(Context.GetDevice(), InFlightFences[Slot]);
+			if (Result == VK_NOT_READY || !Context.CheckResult(Result)) return false;
+			PublishSlotCompletion(Slot);
+		}
+		if (!CaptureTimestamps(Slot)) return false;
+		Out = TimestampSlots[Slot].Current;
+		return true;
+	});
+}
+catch (const std::bad_alloc&)
+{
+	Out = {};
+	return false;
+}
+
+bool FVulkanRHIModule::ReadRetiredTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+	FRHITimestampSnapshot& Out)
+try
+{
+	const auto Requested = Receipt;
+	Out = {};
+	const std::lock_guard Lock(TimestampMutex);
+	if (Device != this || !Requested.Epoch || !Requested.DeviceGeneration
+		|| Requested.DeviceGeneration != GetDeviceGeneration() || Requested.Slot >= TimestampSlots.size())
+		return false;
+	const auto& Retired = TimestampSlots[Requested.Slot].Retired;
+	if (Retired.Receipt.Epoch != Requested.Epoch || Retired.Receipt.DeviceGeneration != Requested.DeviceGeneration)
+		return false;
+	Out = Retired;
+	return true;
+}
+catch (const std::bad_alloc&)
+{
+	Out = {};
+	return false;
 }
 
 std::uint32_t FVulkanRHIModule::ReadFrameTimestamps(std::size_t Slot,
 	std::span<std::uint64_t> OutTicks) const
 {
-	if (OutTicks.empty())
-	{
-		return 0;
-	}
-
 	const std::lock_guard Lock(TimestampMutex);
-	if (Slot >= SlotTimestampTicks.size())
-	{
-		return 0;
-	}
-
-	const std::vector<std::uint64_t>& Ticks = SlotTimestampTicks[Slot];
-	const std::size_t Count = (std::min)(OutTicks.size(), Ticks.size());
-	for (std::size_t Index = 0; Index < Count; ++Index)
-	{
-		OutTicks[Index] = Ticks[Index];
-	}
+	if (OutTicks.empty() || !GetDeviceGeneration() || !MaxTimestampQueries || Slot >= FramesInFlight) return 0;
+	const auto& Retired = TimestampSlots[Slot].Retired;
+	const auto Used = Retired.Receipt.Epoch ? Retired.Ticks.size() : 0;
+	const auto Count = (std::min)(OutTicks.size(), (std::max<std::size_t>)(Used, MaxTimestampQueries));
+	const auto Copy = (std::min)(Used, Count);
+	std::copy_n(Retired.Ticks.begin(), Copy, OutTicks.begin());
+	std::fill(OutTicks.begin() + Copy, OutTicks.begin() + Count, 0);
 	return static_cast<std::uint32_t>(Count);
 }
 
@@ -1016,6 +1202,11 @@ void FVulkanRHIModule::ResetFrameEpochs() noexcept
 	CompletedFrameEpoch.store(0, std::memory_order_release);
 	for (std::size_t Slot = 0; Slot < KMaxFramesInFlight; ++Slot)
 	{
+		TimestampPhases[Slot].store(ETimestampPhase::Setup, std::memory_order_release);
+		Admitted[Slot].store(false, std::memory_order_release);
+		AcquisitionFailed[Slot].store(false, std::memory_order_release);
+		QuarantineGraphics[Slot] = 0;
+		QuarantineAsync[Slot] = 0;
 		SlotSubmittedEpoch[Slot].store(0, std::memory_order_release);
 		SlotCompleteEpoch[Slot].store(0, std::memory_order_release);
 	}
@@ -1061,7 +1252,7 @@ bool FVulkanRHIModule::CreateAsyncComputeObjects()
 	CurrentAsyncEpoch.store(0, std::memory_order_release);
 	CompletedAsyncEpoch.store(0, std::memory_order_release);
 	AsyncSubmitCount.store(0, std::memory_order_release);
-	bAsyncPoolDirty = false;
+
 
 	MAHO_LOG_INFO("RHI",
 		"async compute ready: queue family {}{}, {} fence ring", Context.GetComputeFamily(),
@@ -1087,7 +1278,7 @@ void FVulkanRHIModule::DestroyAsyncComputeObjects()
 	AsyncFenceEpochs.fill(0);
 	CurrentAsyncEpoch.store(0, std::memory_order_release);
 	CompletedAsyncEpoch.store(0, std::memory_order_release);
-	bAsyncPoolDirty = false;
+
 
 	// The recording pool dies with the device; the manager owns it and is shut down separately, but this
 	// call keeps the "no async list outlives its pool" order explicit.
@@ -1112,14 +1303,10 @@ bool FVulkanRHIModule::RecreateAsyncFenceSignalled(std::size_t Index)
 	return vkCreateFence(Context.GetDevice(), &FenceInfo, nullptr, &AsyncFences[Index]) == VK_SUCCESS;
 }
 
-void FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
+bool FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
 {
 	const VkDevice Device = Context.GetDevice();
-	if (Device == VK_NULL_HANDLE)
-	{
-		return;
-	}
-
+	if (Device == VK_NULL_HANDLE || Context.HasFault()) return false;
 	std::uint64_t Completed = CompletedAsyncEpoch.load(std::memory_order_acquire);
 	const std::uint64_t Current = CurrentAsyncEpoch.load(std::memory_order_acquire);
 
@@ -1129,14 +1316,10 @@ void FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
 	{
 		const std::uint64_t Next  = Completed + 1;
 		const std::size_t   Index = static_cast<std::size_t>(Next % KAsyncComputeFenceRing);
-		if (AsyncFenceEpochs[Index] != Next || AsyncFences[Index] == VK_NULL_HANDLE)
-		{
-			break;
-		}
-		if (vkGetFenceStatus(Device, AsyncFences[Index]) != VK_SUCCESS)
-		{
-			break;
-		}
+		if (AsyncFenceEpochs[Index] != Next || AsyncFences[Index] == VK_NULL_HANDLE) return false;
+		const auto Status = vkGetFenceStatus(Device, AsyncFences[Index]);
+		if (Status == VK_NOT_READY) break;
+		if (!Context.CheckResult(Status)) return false;
 		++Completed;
 	}
 
@@ -1144,11 +1327,12 @@ void FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
 	{
 		CompletedAsyncEpoch.store(Completed, std::memory_order_release);
 	}
+	return true;
 }
 
 bool FVulkanRHIModule::IsAsyncComputeIdleOnServer() noexcept
 {
-	PollAsyncCompletionsOnServer();
+	if (!PollAsyncCompletionsOnServer()) return false;
 	return CompletedAsyncEpoch.load(std::memory_order_acquire)
 		>= CurrentAsyncEpoch.load(std::memory_order_acquire);
 }
@@ -1158,7 +1342,7 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 {
 	OutAsyncEpoch = 0;
 
-	if (!Context.IsInitialized() || Context.GetDevice() == VK_NULL_HANDLE)
+	if (!GetDeviceGeneration() || !Context.IsInitialized() || Context.GetDevice() == VK_NULL_HANDLE)
 	{
 		return false;
 	}
@@ -1191,7 +1375,7 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 
 	// Publish whatever already finished first: it keeps the ring bookkeeping tight and means a caller that
 	// polls `IsAsyncComputeComplete` never has to wait for an unrelated submit to observe the truth.
-	PollAsyncCompletionsOnServer();
+	if (!PollAsyncCompletionsOnServer() || CurrentAsyncEpoch.load() == UINT64_MAX) return false;
 
 	const std::uint64_t Epoch = CurrentAsyncEpoch.load(std::memory_order_acquire) + 1;
 	const std::size_t   Index = static_cast<std::size_t>(Epoch % KAsyncComputeFenceRing);
@@ -1199,18 +1383,16 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 	// Ring slot reuse: wait for the submission that used it `KAsyncComputeFenceRing` epochs ago. This is
 	// the documented back-pressure, and it is also what makes the completed high-water mark contiguous:
 	// after this wait every epoch <= Epoch - ring is provably finished.
-	if (AsyncFenceEpochs[Index] != 0 && AsyncFences[Index] != VK_NULL_HANDLE)
+	if (AsyncFences[Index] == VK_NULL_HANDLE) return false;
+	if (AsyncFenceEpochs[Index] > CompletedAsyncEpoch.load(std::memory_order_acquire))
 	{
-		(void)vkWaitForFences(Device, 1, &AsyncFences[Index], VK_TRUE, UINT64_MAX);
-	}
-	if (AsyncFences[Index] == VK_NULL_HANDLE || vkResetFences(Device, 1, &AsyncFences[Index]) != VK_SUCCESS)
-	{
-		if (!RecreateAsyncFenceSignalled(Index))
-		{
-			MAHO_LOG_ERROR("RHI", "SubmitAsyncCompute could not reset async fence {}", Index);
+		if (!Context.CheckResult(vkWaitForFences(Device, 1, &AsyncFences[Index], VK_TRUE, UINT64_MAX)))
 			return false;
-		}
+		// Preserve this completion BEFORE reassigning the fence; otherwise a full
+		// ring could permanently lose the next contiguous epoch.
+		CompletedAsyncEpoch.store(AsyncFenceEpochs[Index], std::memory_order_release);
 	}
+	if (!Context.CheckResult(vkResetFences(Device, 1, &AsyncFences[Index]))) return false;
 
 	VkSubmitInfo SubmitInfo{};
 	SubmitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1220,12 +1402,12 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 	SubmitInfo.signalSemaphoreCount = 0;
 
 	const VkResult Result = vkQueueSubmit(Queue, 1, &SubmitInfo, AsyncFences[Index]);
-	if (Result != VK_SUCCESS)
+	if (!Context.CheckResult(Result))
 	{
 		MAHO_LOG_ERROR("RHI", "async-compute vkQueueSubmit failed: {}", static_cast<int>(Result));
 		// The fence was reset and will never be signalled: recreate it signalled so the NEXT submit (and the
 		// teardown) cannot wedge on work that was never queued.
-		(void)RecreateAsyncFenceSignalled(Index);
+		if (!Context.HasFault() && !RecreateAsyncFenceSignalled(Index)) Context.Invalidate();
 		AsyncFenceEpochs[Index] = 0;
 		return false;
 	}
@@ -1234,7 +1416,7 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 	CurrentAsyncEpoch.store(Epoch, std::memory_order_release);
 	AsyncSubmitCount.fetch_add(1, std::memory_order_relaxed);
 	// The pool now owns a submitted buffer: it may not be reset until this epoch completes.
-	bAsyncPoolDirty = true;
+
 	OutAsyncEpoch   = Epoch;
 
 	// Opportunistic publication (a very short dispatch is often already done here), never a wait.
@@ -1312,12 +1494,12 @@ IRHICommandList* FVulkanRHIModule::AcquireAsyncComputeCommandList(std::size_t Sl
 		}
 		// Recycle the pool ONLY when every async submission has finished; otherwise the bucket allocates a
 		// fresh command buffer, which is what lets two async passes be recorded before either completes.
-		if (bAsyncPoolDirty && IsAsyncComputeIdleOnServer())
+		if (!GetDeviceGeneration()) return nullptr;
+		if (CommandLists.CanResetAsync() && IsAsyncComputeIdleOnServer())
 		{
-			CommandLists.ResetAsyncPool();
-			bAsyncPoolDirty = false;
+			if (!CommandLists.ResetAsyncPool()) return nullptr;
 		}
-		return CommandLists.AcquireAsync();
+		return Context.HasFault() ? nullptr : CommandLists.AcquireAsync();
 	});
 }
 
@@ -1508,6 +1690,7 @@ void FVulkanRHIModule::ResetPipelinePrewarm()
 
 void FVulkanRHIModule::ShutdownOnServer()
 {
+	DeviceGeneration.store(0, std::memory_order_release);
 	if (!Context.IsInitialized())
 	{
 		bInitialized.store(false, std::memory_order_release);
@@ -1515,10 +1698,7 @@ void FVulkanRHIModule::ShutdownOnServer()
 		return;
 	}
 
-	Context.WaitDeviceIdle();
-	// Nothing can be in flight after the device idle: publish the last submitted epoch before the ring
-	// bookkeeping goes away, so a query that races the teardown never reports "work still running".
-	PublishAllEpochsComplete();
+	if (Context.WaitDeviceIdle()) PublishAllEpochsComplete();
 
 	// W2C.3: the async fences must be destroyed while the device is still alive, and BEFORE the command
 	// pools their submissions used (the pool destroy is legal only once nothing references it).
@@ -1552,7 +1732,7 @@ void FVulkanRHIModule::WaitIdle()
 	}
 	Server.Invoke([this]()
 	{
-		Context.WaitDeviceIdle();
+		if (!Context.WaitDeviceIdle()) return;
 		// W0-1: the explicit-sync contract -- after `WaitIdle` EVERY submitted epoch is complete, so
 		// `IsFrameEpochComplete(GetCurrentFrameEpoch())` is true for every caller that returns from here.
 		PublishAllEpochsComplete();
@@ -1599,7 +1779,7 @@ bool FVulkanRHIModule::Resize(std::uint32_t Width, std::uint32_t Height)
 		PendingWidth.store(Width, std::memory_order_release);
 		PendingHeight.store(Height, std::memory_order_release);
 
-		Context.WaitDeviceIdle();
+		if (!Context.WaitDeviceIdle()) return false;
 		const bool bOk = Swapchain.Recreate(Width, Height, ReadVSyncRequest());
 		// A FAILED create is not final: the surface can go out of date between the capabilities query and
 		// `vkCreateSwapchainKHR` (exactly what a live drag does). Keep the request armed so the next submit
@@ -1792,139 +1972,157 @@ bool FVulkanRHIModule::ReadbackTexture(FRHITextureHandle Texture, std::uint32_t&
 
 // ── Frame protocol ─────────────────────────────────────────────────────────────────────
 
-void FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
+bool FVulkanRHIModule::PollFrameEpochs()
 {
-	if (!bInitialized.load(std::memory_order_acquire) || !Server.IsRunning())
+	if (!GetDeviceGeneration() || !Server.IsRunning()) return false;
+	return Server.Invoke([this]()
 	{
-		return;
-	}
-
-	Server.Invoke([this, Slot]()
-	{
-		if (!Context.IsInitialized() || Slot >= InFlightFences.size())
+		if (!GetDeviceGeneration()) return false;
+		for (std::size_t Slot = 0; Slot < InFlightFences.size(); ++Slot)
 		{
-			return;
+			if (IsSlotComplete(Slot)) continue;
+			if (!InFlightFences[Slot]) return false;
+			const auto Result = vkGetFenceStatus(Context.GetDevice(), InFlightFences[Slot]);
+			if (Result == VK_NOT_READY) continue;
+			if (!Context.CheckResult(Result)) return false;
+			PublishSlotCompletion(Slot);
 		}
+		return true;
+	});
+}
 
+bool FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
+{
+	if (!GetDeviceGeneration() || !Server.IsRunning()) return false;
+	return Server.Invoke([this, Slot]()
+	{
+		if (!GetDeviceGeneration() || Slot >= InFlightFences.size()) return false;
+		Admitted[Slot].store(false, std::memory_order_release);
 		const VkDevice Device = Context.GetDevice();
-		if (InFlightFences[Slot] != VK_NULL_HANDLE)
-		{
-			(void)vkWaitForFences(Device, 1, &InFlightFences[Slot], VK_TRUE, UINT64_MAX);
-		}
-
-		// W0-1: the wait above IS the completion proof for this slot's previous submission, so its epoch
-		// (and, transitively, every earlier epoch any slot submitted) is now known to be GPU-complete.
+		if (!InFlightFences[Slot] || !Context.CheckResult(
+				vkWaitForFences(Device, 1, &InFlightFences[Slot], VK_TRUE, UINT64_MAX))) return false;
 		PublishSlotCompletion(Slot);
 
-		// The fence above IS the completion guarantee for this slot's previous submission, so the
-		// timestamps that submission wrote are readable RIGHT NOW — with no `vkDeviceWaitIdle` and no
-		// extra stall. This is the whole "async profiling" contract: read the previous round here, let
-		// the frame's first command list reset the pool, and never block on a query mid-frame.
-		const std::uint32_t UsedQueries =
-			(SlotQueryHighWater != nullptr && Slot < FramesInFlight)
-			? SlotQueryHighWater[Slot].exchange(0, std::memory_order_acq_rel)
-			: 0u;
-		CaptureTimestamps(Slot, UsedQueries);
+		if (Context.HasFault() || !CommandLists.BeginFrameSlot(Slot)
+			|| !PresentCommandPools[Slot]
+			|| !Context.CheckResult(vkResetCommandPool(Device, PresentCommandPools[Slot], 0))
+			|| !PollAsyncCompletionsOnServer()) return false;
 
+		// A failed command-pool reset must not consume the previous receipt.
+		RetireTimestamps(Slot);
+		if (Context.HasFault()) return false;
 		Resources.SetActiveSlot(Slot);
-		Resources.FlushDeferredDeletes(Slot);
-		CommandLists.BeginFrameSlot(Slot);
-		// W2C.3: opportunistic async publication. This runs on the RHI thread with no stall of its own, so
-		// an async completion is observed by the frame that follows it without the consumer ever polling.
-		PollAsyncCompletionsOnServer();
-
-		if (Slot < PresentCommandPools.size() && PresentCommandPools[Slot] != VK_NULL_HANDLE)
+		// A retry, or repeatedly admitting one slot, need not fence any other slot.
+		// Rotate the deferred queues only when both queues passed the watermarks
+		// taken at the previous promotion from pending into quarantine.
+		if (QuarantineGraphics[Slot] <= GetCompletedFrameEpoch()
+			&& QuarantineAsync[Slot] <= CompletedAsyncEpoch.load(std::memory_order_acquire))
 		{
-			(void)vkResetCommandPool(Device, PresentCommandPools[Slot], 0);
+			Resources.FlushDeferredDeletes(Slot);
+			QuarantineGraphics[Slot] = GetCurrentFrameEpoch();
+			QuarantineAsync[Slot] = CurrentAsyncEpoch.load(std::memory_order_acquire);
 		}
+		AcquisitionFailed[Slot].store(false, std::memory_order_release);
+		TimestampPhases[Slot].store(ETimestampPhase::Setup, std::memory_order_release);
+		Admitted[Slot].store(true, std::memory_order_release);
+		return true;
 	});
 }
 
 IRHICommandList* FVulkanRHIModule::AcquireCommandList(std::size_t Slot,
 	std::size_t ParallelWorkerSlot)
 {
-	if (!bInitialized.load(std::memory_order_acquire))
+	if (!GetDeviceGeneration() || Slot >= FramesInFlight
+		|| !Admitted[Slot].load(std::memory_order_acquire)) return nullptr;
+	auto Expected = ETimestampPhase::Setup;
+	if (TimestampPhases[Slot].load(std::memory_order_acquire) != ETimestampPhase::Recording
+		&& !TimestampPhases[Slot].compare_exchange_strong(Expected, ETimestampPhase::Recording)
+		&& Expected != ETimestampPhase::Recording)
 	{
+		AcquisitionFailed[Slot].store(true, std::memory_order_release);
 		return nullptr;
 	}
-	// Deliberately NOT marshalled: this is the lock-free parallel recording path.
-	return CommandLists.Acquire(Slot, ParallelWorkerSlot);
+	auto* List = CommandLists.Acquire(Slot, ParallelWorkerSlot);
+	if (!List) AcquisitionFailed[Slot].store(true, std::memory_order_release);
+	return List;
 }
 
 bool FVulkanRHIModule::SubmitFrameAndPresent(std::size_t Slot,
-	std::span<const FRHICommandListHandle> CommandListsToSubmit, FRHITextureHandle PresentSrcTexture)
+	std::span<const FRHICommandListHandle> Lists, FRHITextureHandle Source,
+	FRHIFrameReceipt* OutReceipt)
 {
-	if (!bInitialized.load(std::memory_order_acquire) || !Server.IsRunning())
-	{
-		return false;
-	}
-
-	return Server.Invoke([this, Slot, CommandListsToSubmit, PresentSrcTexture]() -> bool
-	{
-		return SubmitOnServer(Slot, CommandListsToSubmit, PresentSrcTexture);
-	});
+	FRHIFrameReceipt Receipt{};
+	const bool bOk = GetDeviceGeneration() && Server.IsRunning()
+		&& Server.Invoke([this, Slot, Lists, Source, &Receipt]()
+		{
+			const bool Ok = SubmitOnServer(Slot, Lists, Source, Receipt);
+			// An accepted batch retains its queries even if a subsequent present fails.
+			if (Receipt.Epoch && MaxTimestampQueries) TimestampSlots[Slot].Submitted = Receipt;
+			return Ok;
+		});
+	if (OutReceipt) *OutReceipt = Receipt;
+	return bOk;
 }
 
-bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
-	const std::vector<VkCommandBuffer>& CommandBuffers)
+bool FVulkanRHIModule::SubmitBatch(std::size_t Slot, const VkSubmitInfo& Info, FRHIFrameReceipt& Receipt)
 {
-	if (Slot >= InFlightFences.size() || InFlightFences[Slot] == VK_NULL_HANDLE)
+	const auto Generation = GetDeviceGeneration();
+	if (!Generation || GetCurrentFrameEpoch() == UINT64_MAX || !InFlightFences[Slot]) return false;
+	if (!Context.CheckResult(vkResetFences(Context.GetDevice(), 1, &InFlightFences[Slot]))
+		|| !Context.CheckResult(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Info, InFlightFences[Slot])))
 	{
+		// The previous slot fence was waited successfully at admission. No new
+		// submission owns it. Never reuse an unsignalled or lost fence.
+		if (!Context.HasFault() && !RecreateFenceSignalled(Slot)) Context.Invalidate();
 		return false;
 	}
-
-	const VkDevice Device = Context.GetDevice();
-
-	VkSubmitInfo SubmitInfo{};
-	SubmitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	SubmitInfo.waitSemaphoreCount   = 0;
-	SubmitInfo.commandBufferCount   = static_cast<std::uint32_t>(CommandBuffers.size());
-	SubmitInfo.pCommandBuffers      = CommandBuffers.empty() ? nullptr : CommandBuffers.data();
-	SubmitInfo.signalSemaphoreCount = 0;
-
-	// Fence reset happens here, immediately before the submit that signals it.
-	(void)vkResetFences(Device, 1, &InFlightFences[Slot]);
-	const VkResult Result = vkQueueSubmit(Context.GetGraphicsQueue(), 1, &SubmitInfo,
-		InFlightFences[Slot]);
-	if (Result != VK_SUCCESS)
-	{
-		MAHO_LOG_ERROR("RHI", "headless/off-screen vkQueueSubmit failed: {}",
-			static_cast<int>(Result));
-		(void)RecreateFenceSignalled(Slot);
-		return false;
-	}
-	// W0-1: the frame is ACCEPTED -- it gets the next epoch (a FAILED submit never consumes one, so the
-	// epoch sequence can never have a hole that a consumer would mistake for "work still running").
 	AdvanceSubmittedEpoch(Slot);
+	Receipt.DeviceGeneration = Generation;
+	Receipt.Slot = Slot;
+	Receipt.Epoch = SlotSubmittedEpoch[Slot].load(std::memory_order_acquire);
 	return true;
 }
 
-void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
-	FRHITextureHandle PresentSrcTexture)
+void FVulkanRHIModule::AbandonAcquiredImage(std::size_t Slot)
 {
-	if (Slot >= PresentCommandBuffers.size() || PresentCommandBuffers[Slot] == VK_NULL_HANDLE)
+	// The acquisition signal must be consumed even on a failed present recording.
+	// An empty semaphore drain has no user work and no submission epoch. Retire the
+	// entire swapchain (including the acquired image) before the next acquisition.
+	bResizeRequested.store(true, std::memory_order_release);
+	if (Context.HasFault()) return;
+	const VkPipelineStageFlags Stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkSubmitInfo Drain{};
+	Drain.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	Drain.waitSemaphoreCount = 1;
+	Drain.pWaitSemaphores = &ImageAvailableSemaphores[Slot];
+	Drain.pWaitDstStageMask = &Stage;
+	if (!Context.CheckResult(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Drain, VK_NULL_HANDLE))
+		|| !Context.WaitDeviceIdle())
 	{
+		Context.Invalidate();
 		return;
 	}
+	(void)Swapchain.Recreate(0, 0, ReadVSyncRequest());
+	PublishSwapchainState();
+}
 
+bool FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
+	const FVulkanTexture& PresentTexture)
+{
+	if (Slot >= PresentCommandBuffers.size() || !PresentCommandBuffers[Slot]
+		|| !Swapchain.GetImage(ImageIndex)) return false;
 	const VkCommandBuffer CommandBuffer = PresentCommandBuffers[Slot];
 
 	VkCommandBufferBeginInfo BeginInfo{};
 	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) != VK_SUCCESS)
+	if (!Context.CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 	{
 		MAHO_LOG_ERROR("RHI", "present command buffer begin failed");
-		return;
+		return false;
 	}
 
 	const VkImage SwapchainImage = Swapchain.GetImage(ImageIndex);
-	FVulkanTexture PresentTexture;
-	const bool     bBlit = PresentSrcTexture.IsValid()
-		&& Resources.GetTexture(PresentSrcTexture, PresentTexture)
-		&& PresentTexture.Width > 0 && PresentTexture.Height > 0;
-
-	if (bBlit)
 	{
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
 			ERHITextureState::Undefined, ERHITextureState::TransferDst);
@@ -1945,36 +2143,35 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
 			ERHITextureState::TransferDst, ERHITextureState::Present);
 	}
-	else
-	{
-		// No usable source texture: still hand the image over to the presentation engine legally.
-		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::Undefined, ERHITextureState::Present);
-	}
-
-	if (vkEndCommandBuffer(CommandBuffer) != VK_SUCCESS)
-	{
-		MAHO_LOG_ERROR("RHI", "present command buffer end failed");
-	}
+	return Context.CheckResult(vkEndCommandBuffer(CommandBuffer));
 }
 
 bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
-	std::span<const FRHICommandListHandle> CommandListHandles, FRHITextureHandle PresentSrcTexture)
+	std::span<const FRHICommandListHandle> CommandListHandles, FRHITextureHandle PresentSrcTexture,
+	FRHIFrameReceipt& Receipt)
 {
-	if (!Context.IsInitialized() || Slot >= InFlightFences.size())
+	if (!GetDeviceGeneration() || Slot >= InFlightFences.size()
+		|| !Admitted[Slot].exchange(false, std::memory_order_acq_rel)
+		|| AcquisitionFailed[Slot].load(std::memory_order_acquire)
+		|| CommandLists.AcquiredCount(Slot) != CommandListHandles.size())
 	{
 		return false;
 	}
 
+	auto& Writes = TimestampSlots[Slot].Writes;
+	Writes.HighWater = 0;
+	std::fill(Writes.States.begin(), Writes.States.end(), ETimestampState::Untouched);
 	std::vector<VkCommandBuffer> CommandBuffers;
 	CommandBuffers.reserve(CommandListHandles.size() + 1);
+	std::unordered_set<std::uint32_t> Seen;
+	Seen.reserve(CommandListHandles.size());
 	for (const FRHICommandListHandle Handle : CommandListHandles)
 	{
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (!CommandLists.Resolve(Handle, Slot, CommandBuffer))
+		if (!Seen.insert(Handle.Index).second || !CommandLists.Resolve(Handle, Slot, CommandBuffer, Writes))
 		{
 			MAHO_LOG_ERROR("RHI",
-				"SubmitFrameAndPresent rejected a stale command list (index={} gen={}) slot={} "
+				"SubmitFrameAndPresent rejected an invalid or duplicate command list (index={} gen={}) slot={} "
 				"currentGeneration={} encodedSlot={} encodedWorker={}",
 				Handle.Index, Handle.Generation, Slot,
 				CommandLists.GetSlotGeneration(Slot), (Handle.Index >> 24) & 0xFFu,
@@ -1985,7 +2182,22 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	}
 
 	const bool bPresent  = PresentSrcTexture.IsValid() && !bHeadless.load(std::memory_order_acquire);
-	const int  VSync     = ReadVSyncRequest();
+	FVulkanTexture PresentTexture;
+	if (bPresent && (!Resources.GetTexture(PresentSrcTexture, PresentTexture)
+		|| !HasFlag(PresentTexture.Usage, ERHITextureUsage::TransferSrc)
+		|| PresentTexture.Aspect != VK_IMAGE_ASPECT_COLOR_BIT)) return false;
+
+	const auto WithoutPresent = [&](ERHIPresentStatus Status)
+	{
+		Receipt.PresentStatus = Status;
+		VkSubmitInfo Info{};
+		Info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		Info.commandBufferCount = static_cast<std::uint32_t>(CommandBuffers.size());
+		Info.pCommandBuffers = CommandBuffers.data();
+		return SubmitBatch(Slot, Info, Receipt) && Status != ERHIPresentStatus::Failed;
+	};
+	if (!bPresent) return WithoutPresent(ERHIPresentStatus::NotRequested);
+	const int VSync = ReadVSyncRequest();
 
 	// The window's client area as the Platform last published it — the ground truth every swapchain has to
 	// match. During a live drag this changes on nearly every submit; after a drag it settles. Two different
@@ -2010,7 +2222,7 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		&& (bResizeRequested.load(std::memory_order_acquire) || VSync != Swapchain.GetVSync()
 			|| bSwapchainStale))
 	{
-		Context.WaitDeviceIdle();
+		if (!Context.WaitDeviceIdle()) return false;
 		std::uint32_t RequestedWidth  = PendingWidth.exchange(0);
 		std::uint32_t RequestedHeight = PendingHeight.exchange(0);
 		if (RequestedWidth == 0 || RequestedHeight == 0)
@@ -2027,12 +2239,11 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		PublishSwapchainState();
 	}
 
-	if (!bPresent || !Swapchain.IsValid())
+	if (!Swapchain.IsValid())
 	{
-		return SubmitWithoutPresent(Slot, CommandBuffers);
+		return WithoutPresent(Swapchain.IsMinimized() ? ERHIPresentStatus::Skipped : ERHIPresentStatus::Failed);
 	}
 
-	const VkDevice Device = Context.GetDevice();
 	const VkQueue  Queue  = Context.GetGraphicsQueue();
 
 	std::uint32_t  ImageIndex    = 0;
@@ -2041,7 +2252,7 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	if (AcquireResult == VK_ERROR_OUT_OF_DATE_KHR)
 	{
 		// A FAILED acquire does NOT signal the semaphore, so a fence-only submit is safe here.
-		Context.WaitDeviceIdle();
+		if (!Context.WaitDeviceIdle()) return false;
 		// Re-query: this is exactly the case where the window changed between the rebuild above and the
 		// acquire, so the earlier `Window` snapshot is already stale.
 		const FRHIExtent2D LiveWindow = QueryWindowExtent();
@@ -2049,12 +2260,14 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		const bool bRebuilt = Swapchain.Recreate(LiveWindow.Width, LiveWindow.Height, VSync);
 		bResizeRequested.store(!bRebuilt, std::memory_order_release);
 		PublishSwapchainState();
-		return SubmitWithoutPresent(Slot, CommandBuffers);
+		return WithoutPresent(ERHIPresentStatus::OutOfDate);
 	}
 	if (AcquireResult != VK_SUCCESS && AcquireResult != VK_SUBOPTIMAL_KHR)
 	{
 		MAHO_LOG_ERROR("RHI", "vkAcquireNextImageKHR failed: {}", static_cast<int>(AcquireResult));
-		return SubmitWithoutPresent(Slot, CommandBuffers);
+		bResizeRequested.store(true, std::memory_order_release);
+		(void)Context.CheckResult(AcquireResult);
+		return WithoutPresent(ERHIPresentStatus::Failed);
 	}
 	if (AcquireResult == VK_SUBOPTIMAL_KHR)
 	{
@@ -2062,11 +2275,14 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	}
 
 	// Swapchain image + present blit always travel in the SAME submit as the caller's command lists.
-	RecordPresentBlit(Slot, ImageIndex, PresentSrcTexture);
-	if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+	if (!Swapchain.GetRenderFinishedSemaphore(ImageIndex)
+		|| !RecordPresentBlit(Slot, ImageIndex, PresentTexture))
 	{
-		CommandBuffers.push_back(PresentCommandBuffers[Slot]);
+		Receipt.PresentStatus = ERHIPresentStatus::Failed;
+		AbandonAcquiredImage(Slot);
+		return false;
 	}
+	CommandBuffers.push_back(PresentCommandBuffers[Slot]);
 
 	const VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
 		| VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2084,28 +2300,23 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	SubmitInfo.signalSemaphoreCount = 1;
 	SubmitInfo.pSignalSemaphores    = &SignalSemaphore;
 
-	(void)vkResetFences(Device, 1, &InFlightFences[Slot]);
-	const VkResult SubmitResult = vkQueueSubmit(Queue, 1, &SubmitInfo, InFlightFences[Slot]);
-	if (SubmitResult != VK_SUCCESS)
+	if (!SubmitBatch(Slot, SubmitInfo, Receipt))
 	{
-		MAHO_LOG_ERROR("RHI", "vkQueueSubmit failed: {}", static_cast<int>(SubmitResult));
-		(void)RecreateFenceSignalled(Slot);
+		Receipt.PresentStatus = ERHIPresentStatus::Failed;
+		AbandonAcquiredImage(Slot);
 		return false;
 	}
-
-	// W0-1: the frame is ACCEPTED, so it owns the next epoch. Published BEFORE the present call: an
-	// OUT_OF_DATE present still leaves perfectly valid GPU work that a consumer must be able to gate on.
-	AdvanceSubmittedEpoch(Slot);
-
 	const VkResult PresentResult = Swapchain.Present(Queue, ImageIndex);
-	if (PresentResult == VK_ERROR_OUT_OF_DATE_KHR || PresentResult == VK_SUBOPTIMAL_KHR)
+	if (PresentResult != VK_SUCCESS) bResizeRequested.store(true, std::memory_order_release);
+	if (PresentResult == VK_ERROR_OUT_OF_DATE_KHR) Receipt.PresentStatus = ERHIPresentStatus::OutOfDate;
+	else if (PresentResult == VK_SUBOPTIMAL_KHR) Receipt.PresentStatus = ERHIPresentStatus::Suboptimal;
+	else if (!Context.CheckResult(PresentResult))
 	{
-		bResizeRequested.store(true, std::memory_order_release);
-	}
-	else if (PresentResult != VK_SUCCESS)
-	{
+		Receipt.PresentStatus = ERHIPresentStatus::Failed;
 		MAHO_LOG_ERROR("RHI", "vkQueuePresentKHR failed: {}", static_cast<int>(PresentResult));
+		return false;
 	}
+	else Receipt.PresentStatus = ERHIPresentStatus::Presented;
 	return true;
 }
 

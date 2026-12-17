@@ -138,15 +138,12 @@ void FPipelinePrewarmQueue::FillRecord(FPipelinePrewarmRecord& Record,
 
 bool FPipelinePrewarmQueue::RegisterGraphics(const FRHIGraphicsPipelineDesc& Desc)
 {
-	// The one precondition that makes a record UNBUILDABLE by construction: no vertex stage. It is not
-	// duplicated validation of the creation path's full contract — that path stays the single authority
-	// for state legality and logs its own reason, which is what `FailedCount` reports. This check exists
-	// because a record with no vertex module can never be built, so cataloguing it would turn a caller's
-	// mistake into permanent prewarm "failures".
-	if (Desc.VertexSpirv.empty())
+	// A record with no vertex module cannot be built. Storage rasterization must
+	// additionally pass the same layout checks as direct creation before keying.
+	if (Desc.VertexSpirv.empty() || !ValidRasterLayout(Desc))
 	{
 		MAHO_LOG_ERROR(KPrewarmLogCategory,
-			"refused a graphics prewarm record with no vertex shader ('{}')", Desc.DebugName);
+			"refused an invalid graphics prewarm record ('{}')", Desc.DebugName);
 		return false;
 	}
 

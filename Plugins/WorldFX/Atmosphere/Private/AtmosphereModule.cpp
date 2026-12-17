@@ -20,6 +20,7 @@
 ///   - **Zero leaked GPU handles.** Every texture and buffer is created in `Initialize` and destroyed in
 ///     `ReleaseGpuResources` (idempotent, callable from either the feature's teardown or `Shutdown`). The
 ///     pipelines come out of the RENDERER's PSO cache, so they are cleared here and released there.
+#include <Render/FrameUpload.h>
 #include "AtmosphereMath.h"
 // Kept included although no builder is called any more: this header owns the ten `FShaderProgramDesc`s and
 // the BUILD-time gates that pin the shader BYTES the offline packer bakes (the marker counts, the single
@@ -187,14 +188,44 @@ private:
 	FAtmosphereModule& Owner;
 };
 
+// Value state only. Allocation, descriptors, and the owner of GPU objects
+// outlive any individual submission, including a rejected resize.
+struct FAtmosphereSubmission
+{
+	Maho::FAtmosphereStats     Stats{};
+	bool                    bLutDirty         = true;
+	/// @brief Which history half holds the NEWEST resolved frame (`0` or `1`).
+	std::uint32_t FroxelHistoryIndex = 0;
+	/// @brief `false` until the first temporal resolve has written a half (so frame 0 always resets).
+	bool bFroxelHistoryValid = false;
+	/// @brief `true` when the LAST recorded volume adopted the current frame instead of blending history.
+	bool bLastHistoryReset = false;
+	/// @brief `true` when the LAST `ResolveTemporalState` decided the temporal resolve runs.
+	bool bTemporalThisFrame = false;
+	/// @brief Honest layout tracking for the textures the CALLER's command list transitions.
+	bool bTransmittanceShaderRead   = false;
+	bool bMultiScatteringShaderRead = false;
+	bool bSkyViewShaderRead         = false;
+	bool bFroxelScatterShaderRead   = false;
+	bool bFroxelIntegratedShaderRead = false;
+	bool bFroxelFilteredShaderRead  = false;
+	bool bFroxelHistoryShaderRead[2] = { false, false };
+	/// @brief The view-projection of the last volume this module rendered (the reprojection fallback).
+	Maho::FMat4 LastViewProj{};
+	bool        bHaveLastViewProj = false;
+};
+
 /// @brief The anonymous `Atmosphere` module: `IModule` lifecycle plus the whole service.
 class FAtmosphereModule final
 	: public Maho::IModule
 	, public Maho::IAtmosphereService
+	, private FAtmosphereSubmission
 {
 public:
 	FAtmosphereModule();
 	~FAtmosphereModule() override;
+
+	void TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot) override;
 
 	FAtmosphereModule(const FAtmosphereModule&)            = delete;
 	FAtmosphereModule& operator=(const FAtmosphereModule&) = delete;
@@ -443,10 +474,11 @@ private:
 	Maho::IRHI*          RHI    = nullptr;
 	Maho::IRenderService* Render = nullptr;
 	Maho::FAtmosphereConfig Config{};
-	bool                    bInitialized      = false;
+	bool bTrackingFrame = false;
+	std::size_t AdmittedSlot = 0;
+	bool bInitialized = false;
 	bool                    bFrameRegistered  = false;
 	bool                    bFogRegistered    = false;
-	bool                    bLutDirty         = true;
 	bool                    bFrameValid       = false;
 
 	Maho::FAtmosphereParams Params{};
@@ -462,14 +494,6 @@ private:
 	// ── Wave 2B.2 volumes: the filtered scatter and the two ping-pong history halves ──────────
 	Maho::FRHITextureHandle FroxelFiltered{};
 	Maho::FRHITextureHandle FroxelHistory[2]{};
-	/// @brief Which history half holds the NEWEST resolved frame (`0` or `1`).
-	std::uint32_t FroxelHistoryIndex = 0;
-	/// @brief `false` until the first temporal resolve has written a half (so frame 0 always resets).
-	bool bFroxelHistoryValid = false;
-	/// @brief `true` when the LAST recorded volume adopted the current frame instead of blending history.
-	bool bLastHistoryReset = false;
-	/// @brief `true` when the LAST `ResolveTemporalState` decided the temporal resolve runs.
-	bool bTemporalThisFrame = false;
 
 	std::vector<Maho::FRHIBufferHandle> LutBlocks;
 	std::vector<Maho::FRHIBufferHandle> FrameBlocks;
@@ -493,24 +517,12 @@ private:
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> SkyVariants{};
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> FogVariants{};
 
-	/// @brief Honest layout tracking for the textures the CALLER's command list transitions.
-	bool bTransmittanceShaderRead   = false;
-	bool bMultiScatteringShaderRead = false;
-	bool bSkyViewShaderRead         = false;
-	bool bFroxelScatterShaderRead   = false;
-	bool bFroxelIntegratedShaderRead = false;
-	bool bFroxelFilteredShaderRead  = false;
-	bool bFroxelHistoryShaderRead[2] = { false, false };
 
-	/// @brief The view-projection of the last volume this module rendered (the reprojection fallback).
-	Maho::FMat4 LastViewProj{};
-	bool        bHaveLastViewProj = false;
 
 	/// @brief The light descriptors the frame-graph path holds (a snapshot, never a caller pointer).
 	std::array<Maho::FAtmosphereLocalLightDesc, Maho::KAtmosphereMaxLocalLights> CurrentFrameLights{};
 	std::uint32_t CurrentFrameLightCount = 0;
 
-	Maho::FAtmosphereStats     Stats{};
 	Maho::FAtmospherePassState SkyPassState{};
 	Maho::FAtmosphereFrameDesc CurrentFrame{};
 
@@ -1334,11 +1346,15 @@ void FAtmosphereModule::FillLutUniforms(Maho::FAtmosphereLutUniforms& OutUniform
 
 Maho::FRHIBufferHandle FAtmosphereModule::AcquireLutBlock()
 {
-	if (LutBlocks.empty())
+	if (LutBlocks.empty() || !RHI)
 	{
 		return {};
 	}
-	const Maho::FRHIBufferHandle Block = LutBlocks[LutCursor % LutBlocks.size()];
+	const Maho::FRHIBufferHandle Block = bTrackingFrame
+		? Maho::AcquireFrameUpload(*RHI, LutBlocks, KAtmosphereParamSlots, AdmittedSlot, LutCursor,
+			{ KLutBlockBytes, Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst,
+				Maho::ERHIMemoryUsage::CpuToGpu, "Atmosphere.Lut" })
+		: LutBlocks[LutCursor % KAtmosphereParamSlots];
 	++LutCursor;
 	if (!Block.IsValid() || RHI == nullptr)
 	{
@@ -1357,11 +1373,15 @@ Maho::FRHIBufferHandle FAtmosphereModule::AcquireLutBlock()
 
 Maho::FRHIBufferHandle FAtmosphereModule::AcquireFrameBlock()
 {
-	if (FrameBlocks.empty() || !bFrameValid)
+	if (FrameBlocks.empty() || !bFrameValid || !RHI)
 	{
 		return {};
 	}
-	const Maho::FRHIBufferHandle Block = FrameBlocks[FrameCursor % FrameBlocks.size()];
+	const Maho::FRHIBufferHandle Block = bTrackingFrame
+		? Maho::AcquireFrameUpload(*RHI, FrameBlocks, KAtmosphereParamSlots, AdmittedSlot, FrameCursor,
+			{ KFrameBlockBytes, Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst,
+				Maho::ERHIMemoryUsage::CpuToGpu, "Atmosphere.Frame" })
+		: FrameBlocks[FrameCursor % KAtmosphereParamSlots];
 	++FrameCursor;
 	if (!Block.IsValid() || RHI == nullptr)
 	{
@@ -1386,7 +1406,11 @@ Maho::FRHIBufferHandle FAtmosphereModule::UploadFrameBlock(const Maho::FAtmosphe
 	{
 		return {};
 	}
-	const Maho::FRHIBufferHandle Block = FrameBlocks[FrameCursor % FrameBlocks.size()];
+	const Maho::FRHIBufferHandle Block = bTrackingFrame
+		? Maho::AcquireFrameUpload(*RHI, FrameBlocks, KAtmosphereParamSlots, AdmittedSlot, FrameCursor,
+			{ KFrameBlockBytes, Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst,
+				Maho::ERHIMemoryUsage::CpuToGpu, "Atmosphere.Frame" })
+		: FrameBlocks[FrameCursor % KAtmosphereParamSlots];
 	++FrameCursor;
 	if (!Block.IsValid())
 	{
@@ -1462,7 +1486,11 @@ Maho::FRHIBufferHandle FAtmosphereModule::UploadVolumeBlock(
 	{
 		return {};
 	}
-	const Maho::FRHIBufferHandle Block = VolumeBlocks[VolumeCursor % VolumeBlocks.size()];
+	const Maho::FRHIBufferHandle Block = bTrackingFrame
+		? Maho::AcquireFrameUpload(*RHI, VolumeBlocks, KAtmosphereParamSlots, AdmittedSlot, VolumeCursor,
+			{ KVolumeBlockBytes, Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst,
+				Maho::ERHIMemoryUsage::CpuToGpu, "Atmosphere.Volume" })
+		: VolumeBlocks[VolumeCursor % KAtmosphereParamSlots];
 	++VolumeCursor;
 	if (!Block.IsValid())
 	{
@@ -1499,7 +1527,11 @@ Maho::FRHIBufferHandle FAtmosphereModule::AcquireLocalLightBuffer(
 	{
 		return {};
 	}
-	const Maho::FRHIBufferHandle Buffer = LocalLightBuffers[LocalLightCursor % LocalLightBuffers.size()];
+	const Maho::FRHIBufferHandle Buffer = bTrackingFrame
+		? Maho::AcquireFrameUpload(*RHI, LocalLightBuffers, KAtmosphereParamSlots, AdmittedSlot, LocalLightCursor,
+			{ KLocalLightBytes, Maho::ERHIBufferUsage::Storage | Maho::ERHIBufferUsage::TransferDst,
+				Maho::ERHIMemoryUsage::CpuToGpu, "Atmosphere.LocalLight" })
+		: LocalLightBuffers[LocalLightCursor % KAtmosphereParamSlots];
 	++LocalLightCursor;
 	if (!Buffer.IsValid())
 	{
@@ -2089,6 +2121,23 @@ bool FAtmosphereModule::RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& L
 // The frame-graph path (the features' contribution)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+void FAtmosphereModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
+{
+	if (bTrackingFrame) return;
+	Graph.OnFrameSubmitted([this, Saved = static_cast<FAtmosphereSubmission&>(*this)]
+		(const Maho::FRHIFrameReceipt& Receipt) mutable
+	{
+		bTrackingFrame = false;
+		if (!Receipt.Epoch)
+		{
+			static_cast<FAtmosphereSubmission&>(*this) = Saved;
+		}
+	});
+	AdmittedSlot = Slot;
+	LutCursor = FrameCursor = VolumeCursor = LocalLightCursor = 0;
+	bTrackingFrame = true;
+}
+
 void FAtmosphereModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
 {
 	if (!bInitialized)
@@ -2096,6 +2145,7 @@ void FAtmosphereModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FFr
 		return;
 	}
 	(void)Adv;
+	TrackFrame(RDG, Adv.Slot);
 	++Stats.FeatureFrames;
 
 	// ── 1) The LUT bake: three chained compute passes, recorded only when something changed ────────

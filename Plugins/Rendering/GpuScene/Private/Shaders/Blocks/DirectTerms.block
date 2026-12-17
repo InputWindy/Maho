@@ -1,0 +1,3 @@
+block DirectTerms buffer binding 17 cppprefix DirectTerms;
+
+uint Words[] as dlTerms;

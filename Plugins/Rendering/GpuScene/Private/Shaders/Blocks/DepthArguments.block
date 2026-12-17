@@ -1,0 +1,3 @@
+block DepthArguments buffer binding 19 cppprefix DepthArguments;
+
+uint Words[] as drArgs;

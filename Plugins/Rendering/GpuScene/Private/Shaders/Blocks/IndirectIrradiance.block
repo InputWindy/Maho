@@ -1,0 +1,3 @@
+block IndirectIrradiance buffer writeonly binding 15 cppprefix IndirectIrradiance;
+
+uint Words[] as ilIrradiance;

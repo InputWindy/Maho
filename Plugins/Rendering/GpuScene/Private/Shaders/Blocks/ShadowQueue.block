@@ -1,0 +1,3 @@
+block ShadowQueue buffer readonly binding 16 cppprefix ShadowQueue;
+
+uint Words[] as vQueue;

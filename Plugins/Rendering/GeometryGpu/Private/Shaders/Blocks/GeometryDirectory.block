@@ -1,0 +1,3 @@
+block GeometryDirectory buffer readonly binding 13 cppprefix GeometryDirectory;
+
+uint Words[] as gDirectory;

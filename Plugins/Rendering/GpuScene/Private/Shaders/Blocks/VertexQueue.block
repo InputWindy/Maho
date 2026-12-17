@@ -1,0 +1,3 @@
+block VertexQueue buffer binding 18 cppprefix VertexQueue;
+
+uint Words[] as vfQueue;

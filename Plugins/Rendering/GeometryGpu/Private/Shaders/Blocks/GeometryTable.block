@@ -1,0 +1,3 @@
+block GeometryTable buffer readonly binding 14 cppprefix GeometryTable;
+
+uint Words[] as gTable;

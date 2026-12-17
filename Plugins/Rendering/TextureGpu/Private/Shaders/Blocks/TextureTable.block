@@ -1,0 +1,3 @@
+block TextureTable buffer readonly binding 18 cppprefix TextureTable;
+
+uint Words[] as vtTable;

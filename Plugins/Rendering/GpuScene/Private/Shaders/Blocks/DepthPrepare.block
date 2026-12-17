@@ -1,0 +1,3 @@
+block DepthPrepare buffer binding 16 cppprefix DepthPrepare;
+
+uint Words[] as drTarget;

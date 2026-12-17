@@ -234,14 +234,18 @@ public:
 	FLogModule()
 		: LogServer("Log")
 	{
-		// The console stream is resolved in `Startup` — ONE place, after the service exists — from
-		// `Log.ConsoleStream` (see `ResolveConsoleStream`). Nothing is read here: a constructor-time read
-		// was the second place the stream could be decided, and it could not report a rejected value
-		// because no logger exists yet.
+		// Startup resolves the host policy or the configuration default.
 	}
 
 	bool Startup(Maho::FModuleContext& Context) override
 	{
+		const auto* Host = Maho::GetService<Maho::FLogStartupOptions>();
+		const Maho::FLogStartupOptions Options = Host ? *Host : Maho::FLogStartupOptions{};
+		if (Host)
+		{
+			// Select the stream before registration makes this logger reachable by other modules.
+			SetConsoleStream(Options.ConsoleStream);
+		}
 		NextSequence.store(1, std::memory_order_relaxed);
 		MinLevel.store(static_cast<std::uint8_t>(Maho::ELogLevel::Info), std::memory_order_relaxed);
 
@@ -260,21 +264,24 @@ public:
 		bStdoutAnsi = EnableConsoleUtf8AndAnsi(Maho::ELogConsoleStreamType::Stdout);
 		bStderrAnsi = EnableConsoleUtf8AndAnsi(Maho::ELogConsoleStreamType::Stderr);
 
-		std::filesystem::path ResolvedLogPath;
-		if (Maho::IPaths* Paths = Maho::GetPaths())
+		if (Options.bLogToFile)
 		{
-			ResolvedLogPath = Paths->Resolve("Saved/Logs/Maho.log");
-		}
-		if (ResolvedLogPath.empty())
-		{
-			ResolvedLogPath = std::filesystem::path("Saved") / "Logs" / "Maho.log";
-		}
+			std::filesystem::path ResolvedLogPath;
+			if (Maho::IPaths* Paths = Maho::GetPaths())
+			{
+				ResolvedLogPath = Paths->Resolve("Saved/Logs/Maho.log");
+			}
+			if (ResolvedLogPath.empty())
+			{
+				ResolvedLogPath = std::filesystem::path("Saved") / "Logs" / "Maho.log";
+			}
 
-		LogServer.Invoke([this, Path = std::move(ResolvedLogPath)]() mutable
-		{
-			LogFilePath = std::move(Path);
-			OpenLogFileOnServer();
-		});
+			LogServer.Invoke([this, Path = std::move(ResolvedLogPath)]() mutable
+			{
+				LogFilePath = std::move(Path);
+				OpenLogFileOnServer();
+			});
+		}
 #endif
 
 		if (!Context.Services.Register<Maho::ILog>(this))
@@ -283,10 +290,7 @@ public:
 			return false;
 		}
 
-		// The console stream is decided HERE, once, after the service exists (so a rejected value can be
-		// reported). It must happen before the first line anyone else writes, which is exactly why it runs
-		// before `GActiveLogModule` is published.
-		ResolveConsoleStream();
+		ResolveConsoleStream(Host ? &Options : nullptr);
 
 		GActiveLogModule.store(this, std::memory_order_release);
 		Maho::SetErrorSink(&FLogModule::ErrorSinkCallback);
@@ -410,7 +414,7 @@ public:
 private:
 	/// @brief Resolves the console stream from `Log.ConsoleStream` and stores it.
 	///
-	/// Precedence, and there is no third path:
+	/// In the absence of an explicit host policy, precedence is unchanged.
 	///   1. `Log.ConsoleStream` — registered here, so `Config/*.ini`'s `[ConsoleVariables]` section (or any
 	///      later `IConsoleVariable::SetString`) decides it;
 	///   2. the environment seed (see `ConsoleStreamFromEnvironment`) as the variable's DEFAULT only, kept
@@ -418,12 +422,12 @@ private:
 	///   3. `stdout`, the documented default of `ELogConsoleStreamType` when neither says anything.
 	/// `ILog::SetConsoleStream` overrides the live value for the rest of the process (an explicit runtime
 	/// request beats a configuration default), and never writes back into the variable.
-	void ResolveConsoleStream()
+	void ResolveConsoleStream(const Maho::FLogStartupOptions* Host)
 	{
 		const Maho::ELogConsoleStreamType Seed = ConsoleStreamFromEnvironment()
 			? Maho::ELogConsoleStreamType::Stderr
 			: Maho::ELogConsoleStreamType::Stdout;
-		Maho::ELogConsoleStreamType Resolved = Seed;
+		Maho::ELogConsoleStreamType Resolved = Host ? Host->ConsoleStream : Seed;
 
 		if (Maho::ICVarRegistry* Registry = Maho::GetCVarRegistry())
 		{
@@ -431,7 +435,7 @@ private:
 				ConsoleStreamName(Seed),
 				"Console log stream: stdout | stderr | none. The rotating file log is unaffected.",
 				Maho::ECVarFlags::None);
-			if (Variable != nullptr && !ParseConsoleStreamName(Variable->GetString(), Resolved))
+			if (!Host && Variable != nullptr && !ParseConsoleStreamName(Variable->GetString(), Resolved))
 			{
 				MAHO_LOG_ERROR("Log", "{}='{}' is not stdout | stderr | none: keeping '{}'",
 					KConsoleStreamCVar, Variable->GetString(), ConsoleStreamName(Seed));

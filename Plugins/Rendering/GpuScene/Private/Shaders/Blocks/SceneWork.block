@@ -1,0 +1,10 @@
+block SceneWorkPush as gsWork pushconstant cppprefix SceneWork;
+
+uint SceneLo;
+uint SceneHi;
+uint GeometryLo;
+uint GeometryHi;
+uint TextureLo;
+uint TextureHi;
+uint Count;
+uint SectionLimit;

@@ -33,15 +33,8 @@ inline constexpr std::uint32_t KMaxColorAttachments = 4;
 ///        honest without a heap allocation per slot.
 inline constexpr std::size_t KMaxFramesInFlight = 16;
 
-/// @brief Timestamp queries ONE ring slot owns (`IRHI::GetMaxTimestampQueriesPerSlot`).
-///
-/// This is the per-slot GPU query BUDGET the device is asked to allocate: one `VK_QUERY_TYPE_TIMESTAMP`
-/// pool of exactly this size is created per ring slot (`VulkanRHIModule.cpp` `CreateTimestampQueryPools`,
-/// which first refuses when the graphics family's `timestampValidBits` is 0). It is NOT a cap on how many
-/// passes a frame may contain: the RDG derives `GetMaxTimestampQueriesPerSlot() / 2` passes per frame from
-/// it as the profiling budget, and a pass past that budget records no timestamps (its ticks read back as
-/// `0`) while the pass array itself grows on its own demand.
-inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
+/// @brief Minimum guarantee for existing IRHI clients. Graphs reserve larger per-slot pools.
+inline constexpr std::uint32_t KInitialTimestampQueriesPerSlot = 128;
 
 // ----------------------------------------------------------------------------------------------
 
@@ -225,8 +218,15 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	const std::uint64_t Rows = IsBlockCompressedFormat(Format)
 		? (static_cast<std::uint64_t>(Height) + 3u) / 4u
 		: static_cast<std::uint64_t>(Height);
-	return RowBytes * Rows * static_cast<std::uint64_t>(Depth)
-		* static_cast<std::uint64_t>(LayerCount);
+	if (RowBytes > UINT64_MAX / Rows / Depth / LayerCount) return 0;
+	return RowBytes * Rows * Depth * LayerCount;
+}
+
+/// An end offset need not be representable for a rejected range.
+[[nodiscard]] constexpr bool FitsRange(std::uint64_t Capacity, std::uint64_t Offset,
+	std::uint64_t Length) noexcept
+{
+	return Offset <= Capacity && Length <= Capacity - Offset;
 }
 
 /// @brief The offset alignment a buffer -> image copy must honour for `Format`.
@@ -464,8 +464,9 @@ struct FVulkanStateMapping
 		break;
 	case ERHITextureState::StorageWrite:
 		// A storage image is ALWAYS in GENERAL: a shader may read what it just wrote, so the access mask
-		// has to carry READ too, and the stage is the compute (and fragment) shader that touches it.
-		Mapping.Stage2       = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		// has to carry READ too, including vertex, fragment and compute consumers.
+		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_GENERAL;
 		break;
@@ -505,7 +506,7 @@ struct FVulkanBufferStateMapping
 		break;
 	case ERHIBufferState::StorageReadWrite:
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		break;
 	case ERHIBufferState::VertexInput:
@@ -529,6 +530,17 @@ struct FVulkanBufferStateMapping
 	return Mapping;
 }
 
+/// A compute-only queue cannot name graphics shader stages. Invalid graphics-only
+/// accesses are rejected rather than transformed into an empty dependency.
+inline bool RestrictComputeStages(VkPipelineStageFlags2& Stages) noexcept
+{
+	constexpr VkPipelineStageFlags2 Allowed = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+		| VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+		| VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	Stages &= Allowed;
+	return Stages != 0;
+}
+
 /// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
 ///
 /// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
@@ -538,7 +550,8 @@ struct FVulkanBufferStateMapping
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
-	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS)
+	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
+	bool bComputeOnly = false)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
@@ -555,6 +568,8 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	Barrier.srcAccessMask       = Source.Access2;
 	Barrier.dstStageMask        = Destination.Stage2;
 	Barrier.dstAccessMask       = Destination.Access2;
+	if (bComputeOnly && (!RestrictComputeStages(Barrier.srcStageMask)
+		|| !RestrictComputeStages(Barrier.dstStageMask))) return false;
 	Barrier.oldLayout           = Source.Layout;
 	Barrier.newLayout           = Destination.Layout;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -691,7 +706,7 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 /// hand-off needs. `Offset == 0 && Size == VK_WHOLE_SIZE` covers the whole buffer, so the caller never
 /// has to pass a size it may not know.
 inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
-	ERHIBufferState OldState, ERHIBufferState NewState)
+	ERHIBufferState OldState, ERHIBufferState NewState, bool bComputeOnly = false)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Buffer == VK_NULL_HANDLE)
 	{
@@ -708,6 +723,8 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 	Barrier.srcAccessMask       = Source.Access2;
 	Barrier.dstStageMask        = Destination.Stage2;
 	Barrier.dstAccessMask       = Destination.Access2;
+	if (bComputeOnly && (!RestrictComputeStages(Barrier.srcStageMask)
+		|| !RestrictComputeStages(Barrier.dstStageMask))) return false;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.buffer              = Buffer;

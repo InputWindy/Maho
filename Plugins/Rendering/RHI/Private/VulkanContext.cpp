@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,12 +72,13 @@ FVulkanContext::~FVulkanContext()
 	Shutdown();
 }
 
-void FVulkanContext::WaitDeviceIdle() const
+bool FVulkanContext::WaitDeviceIdle() const
 {
-	if (Device != VK_NULL_HANDLE)
-	{
-		(void)vkDeviceWaitIdle(Device);
-	}
+	if (Device == VK_NULL_HANDLE) return false;
+	WaitIdleCount.fetch_add(1, std::memory_order_relaxed);
+	if (vkDeviceWaitIdle(Device) == VK_SUCCESS) return true;
+	Invalidate();
+	return false;
 }
 
 bool FVulkanContext::LoaderInstanceVersion(std::uint32_t& OutVersion) const
@@ -248,6 +250,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 
 	VkPhysicalDeviceProperties Properties{};
 	vkGetPhysicalDeviceProperties(Physical, &Properties);
+	Support.Limits = Properties.limits;
 	Support.ApiVersion            = Properties.apiVersion;
 	Support.MaxPushConstantBytes  = Properties.limits.maxPushConstantsSize;
 	Support.MaxTextureDimension2D = Properties.limits.maxImageDimension2D;
@@ -262,6 +265,24 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	// headers -- referring to one is a compile error).
 	VkPhysicalDeviceFeatures CoreFeatures{};
 	vkGetPhysicalDeviceFeatures(Physical, &CoreFeatures);
+
+	// Empty render targets provide no implicit bounds. Intersect the limits for the
+	// dynamic rendering area, viewport and signed scissor end used by BeginRendering.
+	const auto& Limits = Support.Limits;
+	const auto RasterLimit = [&Limits](std::uint32_t Axis, std::uint32_t Framebuffer)
+	{
+		const double Bound = (std::min)({double(Framebuffer), double(Limits.maxViewportDimensions[Axis]),
+			double(Limits.viewportBoundsRange[1]), double((std::numeric_limits<std::int32_t>::max)())});
+		return static_cast<std::uint32_t>(Bound);
+	};
+	Support.Raster.MaxRasterWidth = RasterLimit(0, Limits.maxFramebufferWidth);
+	Support.Raster.MaxRasterHeight = RasterLimit(1, Limits.maxFramebufferHeight);
+	Support.Raster.SubPixelPrecisionBits = Limits.subPixelPrecisionBits;
+	Support.Raster.bSingleSampleNoAttachments =
+		(Limits.framebufferNoAttachmentsSampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
+	Support.Raster.bVertexPipelineStoresAndAtomics = CoreFeatures.vertexPipelineStoresAndAtomics == VK_TRUE;
+	Support.Raster.bFragmentStoresAndAtomics = CoreFeatures.fragmentStoresAndAtomics == VK_TRUE;
+
 	Support.bSamplerAnisotropy = CoreFeatures.samplerAnisotropy == VK_TRUE
 		&& Properties.limits.maxSamplerAnisotropy > 1.0f;
 	Support.MaxSamplerAnisotropy = (std::max)(1.0f, Properties.limits.maxSamplerAnisotropy);
@@ -277,6 +298,23 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
+
+	// The probe can enumerate older devices. Query both core maintenance properties
+	// only on 1.3 candidates and repeat for the actual presentation adapter.
+	if (bCanQuery13)
+	{
+		VkPhysicalDeviceMaintenance4Properties Maintenance4{};
+		Maintenance4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+		VkPhysicalDeviceMaintenance3Properties Maintenance3{};
+		Maintenance3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+		Maintenance3.pNext = &Maintenance4;
+		VkPhysicalDeviceProperties2 Properties2{};
+		Properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+		Properties2.pNext = &Maintenance3;
+		vkGetPhysicalDeviceProperties2(Physical, &Properties2);
+		Support.MaxBufferSize = Maintenance4.maxBufferSize;
+		Support.MaxMemoryAllocationSize = Maintenance3.maxMemoryAllocationSize;
+	}
 
 	// `VK_EXT_shader_image_atomic_int64` is OPTIONAL, and its feature struct may only appear in a
 	// `vkGetPhysicalDeviceFeatures2` pNext chain when the physical device actually enumerates the
@@ -727,13 +765,15 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	CreateInfo.enabledExtensionCount   = static_cast<std::uint32_t>(DeviceExtensions.size());
 	CreateInfo.ppEnabledExtensionNames = DeviceExtensions.empty() ? nullptr : DeviceExtensions.data();
 
-	// Core 1.0 features stay disabled EXCEPT `samplerAnisotropy` / `shaderStorageImageExtendedFormats`
-	// and `multiDrawIndirect` + `drawIndirectFirstInstance`, plus `shaderInt64` whenever the 64-bit
+	// Request supported core features explicitly, including shaderInt64 whenever the 64-bit
 	// buffer atomics the Wave-3 software rasteriser relies on are live. The probe above already
 	// conjoins `shaderInt64` into that bit, and a shader that declares the SPIR-V `Int64` capability
 	// is ILLEGAL to create without the device feature enabled
 	// (`VUID-VkShaderModuleCreateInfo-pCode-08740`).
 	VkPhysicalDeviceFeatures CoreFeatures{};
+	CoreFeatures.vertexPipelineStoresAndAtomics =
+		HardwareSupport.Raster.bVertexPipelineStoresAndAtomics ? VK_TRUE : VK_FALSE;
+	CoreFeatures.fragmentStoresAndAtomics = HardwareSupport.Raster.bFragmentStoresAndAtomics ? VK_TRUE : VK_FALSE;
 	CoreFeatures.samplerAnisotropy = HardwareSupport.bSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 	CoreFeatures.shaderStorageImageExtendedFormats =
 		HardwareSupport.bExtendedStorageImageFormats ? VK_TRUE : VK_FALSE;
@@ -873,8 +913,9 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMa
 {
 	if (IsInitialized())
 	{
-		return true;
+		return !HasFault();
 	}
+	bFault.store(false, std::memory_order_release);
 
 	bHeadless       = bHeadlessMode;
 	FramesInFlight  = InFramesInFlight;
@@ -1064,7 +1105,7 @@ void FVulkanContext::Shutdown()
 {
 	if (Device != VK_NULL_HANDLE)
 	{
-		(void)vkDeviceWaitIdle(Device);
+		(void)WaitDeviceIdle();
 	}
 
 	if (Allocator != VK_NULL_HANDLE)

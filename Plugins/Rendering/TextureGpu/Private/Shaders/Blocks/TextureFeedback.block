@@ -1,0 +1,3 @@
+block TextureFeedback buffer binding 19 cppprefix TextureFeedback;
+
+uint Words[] as vtFeedback;

@@ -24,6 +24,7 @@ maho_add_plugin(
 	TYPE Runtime
 	HEADERS
 		Public/Render/IRender.h
+		Public/Render/FrameUpload.h
 		# `IRender.h` includes it, and it owns the stage / part / desc vocabulary the RDG passes carry --
 		# header-only, no translation unit, no export.
 		Public/Render/ShaderProgramDesc.h

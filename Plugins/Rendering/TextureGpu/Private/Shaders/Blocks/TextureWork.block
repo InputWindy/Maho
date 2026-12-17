@@ -1,0 +1,10 @@
+block TextureWorkPush as vtWork pushconstant cppprefix TextureWork;
+
+uint SnapshotLo;
+uint SnapshotHi;
+uint View;
+uint Changes;
+uint Probes;
+uint PageLimit;
+uint SampleOffset;
+uint Reserved;

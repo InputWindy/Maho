@@ -1,0 +1,447 @@
+/// Same-graph surface and light consumption. See docs/ue_distill/
+/// {RenderDirectLighting,RenderShadowReception,RenderSubmission}.md.
+#include "DirectPasses.h"
+
+namespace Maho::GpuScene
+{
+namespace
+{
+using namespace Detail;
+using namespace Detail::Direct;
+using namespace PageStreaming;
+
+struct FDirectPending
+{
+	FDirectFrame Frame;
+	FRHIFrameReceipt Receipt;
+	U64 TermOffset{}, PixelOffset{}, ShadowOffset{}, ReportOffset{}, VisibleTermOffset{}, VisiblePixelOffset{};
+	U32 Casters{}, SceneSlots{};
+};
+
+bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
+{
+	const auto& H = R.Header;
+	R.Version = H[0];
+	R.View = H[1];
+	R.Width = H[2];
+	R.Height = H[3];
+	R.SceneSnapshot = Pair(H[4],H[5]);
+	R.GeometrySnapshot = Pair(H[6],H[7]);
+	R.TextureSnapshot = Pair(H[8],H[9]);
+	R.Revision = Pair(H[10],H[11]);
+	R.HighWater = H[12];
+	R.Live = H[13];
+	R.TileCapacity = H[14];
+	R.Fault = H[15];
+	R.Covered = H[16];
+	R.WithNormal = H[17];
+	R.BackFacing = H[18];
+	R.Mirrored = H[19];
+	R.Outside = H[20];
+	R.Overflow = H[21];
+	R.Unresolved = H[22];
+	R.Coincident = H[23];
+	R.Lit = H[24];
+	R.Consumed = H[25];
+	R.DirectionalTests = Pair(H[26],H[27]);
+	R.LocalTests = Pair(H[28],H[29]);
+	R.Contributions = Pair(H[30],H[31]);
+
+	if (R.Fault) return Fail(Error,std::format("Direct lighting fault {} in view {}",R.Fault,F.View));
+	if (R.Version!=KDirectVersion || R.View!=F.View || R.Width!=F.Width || R.Height!=F.Height ||
+		R.SceneSnapshot!=F.SceneSnapshot || R.GeometrySnapshot!=F.GeometrySnapshot ||
+		R.TextureSnapshot!=F.TextureSnapshot || R.Revision!=F.Revision ||
+		R.HighWater!=F.HighWater || R.Live!=F.Live || R.TileCapacity!=F.TileCapacity)
+		return Fail(Error,"Direct lighting publication mismatch");
+	const U64 Maximum = U64(R.WithNormal)*R.Live;
+	if (R.Covered>U64(F.Width)*F.Height || R.Consumed!=R.Covered || R.WithNormal>R.Covered ||
+		R.BackFacing>R.Covered || R.Mirrored>R.Covered || U64(R.Outside)+R.Overflow>R.WithNormal ||
+		R.Unresolved>R.WithNormal || R.Coincident>R.WithNormal || R.Lit>R.WithNormal ||
+		R.DirectionalTests>Maximum || R.LocalTests>Maximum-R.DirectionalTests ||
+		R.Contributions>R.DirectionalTests+R.LocalTests || R.Contributions<R.Lit ||
+		R.Contributions>U64(R.Lit)*R.Live || R.Coincident>R.LocalTests ||
+		R.Unresolved>R.DirectionalTests+R.LocalTests)
+		return Fail(Error,"Direct lighting receiver or light counts invalid");
+	return true;
+}
+
+// Inspection only. Verify both stages against one another, including
+// unlit geometry and backgrounds. The owner separately matches the grid
+// and surface details to their own readbacks from the same submission.
+bool CheckPixels(const FDirectResult& R)
+{
+	U32 Covered{}, WithNormal{}, BackFacing{}, Mirrored{}, Outside{}, Overflow{}, Unresolved{}, Coincident{}, Lit{};
+	U64 Contributions{};
+	for (U64 I=0; I<U64(R.Width)*R.Height; ++I)
+	{
+		const auto* T = R.Terms.data()+I*KDirectTermWords;
+		const auto* P = R.Pixels.data()+I*KDirectPixelWords;
+		const U32 Flags = T[3];
+		if (Flags!=P[3] || (Flags&~(47u|3840u)) || (Flags&768u)==768u ||
+			(!(Flags&1u) && Flags) || (!(Flags&32u) && Flags>=256u) || T[7]>R.Live)
+			return false;
+		bool Positive = false;
+		for (U32 Channel=0; Channel<3; ++Channel)
+		{
+			const float A = Float(T[Channel]), B = Float(T[Channel+4]), C = Float(P[Channel]);
+			if (!std::isfinite(C) || A<0 || B<0 || C!=A+B || (!(Flags&32u) && C!=0)) return false;
+			Positive = Positive || C>0;
+		}
+		if (Positive!=(T[7]!=0)) return false;
+		Covered += Flags&1u;
+		WithNormal += (Flags>>5)&1u;
+		BackFacing += (Flags&3u)==1u;
+		Mirrored += (Flags>>3)&1u;
+		Outside += (Flags>>8)&1u;
+		Overflow += (Flags>>9)&1u;
+		Unresolved += (Flags>>10)&1u;
+		Coincident += (Flags>>11)&1u;
+		Lit += Positive;
+		Contributions += T[7];
+	}
+	return Covered==R.Covered && WithNormal==R.WithNormal && BackFacing==R.BackFacing &&
+		Mirrored==R.Mirrored && Outside==R.Outside && Overflow==R.Overflow &&
+		Unresolved==R.Unresolved && Coincident==R.Coincident && Lit==R.Lit && Contributions==R.Contributions;
+}
+
+bool CheckShadowHeader(const FDirectPending& P,const FDirectResult& R,const FDirectResult& S,std::string& Error)
+{
+	const auto& H = R.ShadowHeader;
+	if (!std::equal(H.begin(),H.begin()+15,R.Header.begin()) ||
+		!std::all_of(H.begin()+28,H.end(),[](U32 V){ return V==0; }) ||
+		H[22]!=P.Casters || H[23]!=U64(R.Width)*R.Height)
+		return Fail(Error,"Shadow publication or caster count mismatch");
+	// Each surviving ray must have inspected every block root. A blocked
+	// ray may terminate in the first block. Both counters include only
+	// ray work, never the once-per-view directory integrity check.
+	const U64 Probes = Pair(H[24],H[25]), Visits = Pair(H[26],H[27]);
+	const U64 Blocks = ViewBlockCount(P.SceneSlots);
+	const U64 Rays = H[16], Blocked = H[17];
+	if (Blocked>Rays || P.Casters>P.SceneSlots || Blocks>KMaxWords/KViewBlockWords ||
+		Probes<(Rays-Blocked)*Blocks+Blocked || Probes>Rays*Blocks*KViewBlockNodes ||
+		Visits<Blocked || Visits>Probes || Visits>Rays*P.Casters ||
+		(!P.Casters && Probes!=Rays*Blocks))
+		return Fail(Error,"Shadow hierarchy traversal counts invalid");
+	// Only the energy and its positive counts may change between evaluations.
+	// An accepted masked hit terminates one ray. Transparent hits do not.
+	if (!std::equal(R.Header.begin(),R.Header.begin()+24,S.Header.begin()) ||
+		R.DirectionalTests!=S.DirectionalTests || R.LocalTests!=S.LocalTests ||
+		S.Lit>R.Lit || S.Contributions+H[17]!=R.Contributions || H[17]>H[16] ||
+		H[16]>R.Contributions || H[19]>H[18] || H[18]-H[19]>H[17] ||
+		(!H[16] && H[18]) || (!P.Casters && (H[17] || H[18])))
+		return Fail(Error,"Shadow receiver or light counts invalid");
+	if (H[20]>H[18] || (!R.TextureSnapshot && H[20]) ||
+		H[21]<H[20] || H[21]>2ull*H[20])
+		return Fail(Error,"Shadow texture feedback counts invalid");
+	return true;
+}
+
+bool CheckMaskWitnesses(const FDirectPending& P,const FDirectResult& R,const U32* Rows,U32 Stride)
+{
+	const auto& H = R.ShadowHeader;
+	const U32 Count = (std::min)(H[18],KShadowMaxWitnesses);
+	const U32 W = ShadowMaskWords(R.HighWater);
+	U32 Rejected{}, Samples{}, Requests{};
+	for (U32 I=0; I<Count; ++I)
+	{
+		const auto* A = R.Shadow.data()+KShadowHeaderWords+I*KShadowWitnessWords;
+		const U32 Pixel = A[0], Slot = A[1], Flags = A[7], Levels = A[31];
+		if (Pixel>=H[23] || Slot>=R.HighWater || A[2]>=P.SceneSlots ||
+			A[4]>=128 || !(Flags&3u) || (Flags&~127u) || Levels>2) return false;
+		const U32 Bit = 1u<<(Slot%32);
+		const auto* Mask = Rows+Pixel*Stride+KShadowPixelWords+Slot/32;
+		const bool Sampled = (Flags&16u)!=0, Passed = (Flags&32u)!=0;
+		if (!(Mask[0]&Bit) || (Passed && !(Mask[W]&Bit)) ||
+			Sampled!=((Flags&12u)==12u) || Sampled!=(Levels!=0) || bool(Flags&8u)!=(A[17]!=KInvalid))
+			return false;
+		for (U32 J=8; J<=16; ++J) if (!std::isfinite(Float(A[J]))) return false;
+		if (!(Float(A[30])>0) || !std::isfinite(Float(A[30]))) return false;
+		for (U32 J=0; J<Levels; ++J)
+		{
+			const auto* L = A+18+6*J;
+			if (!L[0] || !L[1] || !Pair(L[4],L[5])) return false;
+		}
+		if (!Passed) ++Rejected;
+		if (Sampled) ++Samples;
+		Requests += Levels;
+	}
+	const auto Unseen = H[18]-Count;
+	return Rejected<=H[19] && H[19]-Rejected<=Unseen && Samples<=H[20] &&
+		H[20]-Samples<=Unseen && Requests<=H[21] && H[21]-Requests<=2ull*(H[20]-Samples);
+}
+
+// Inspection validates every production bit and every visible sum even
+// if the separate, bounded mask witness list filled up during traversal.
+bool CheckShadowPixels(const FDirectPending& P,const FDirectResult& R,const FDirectResult& S)
+{
+	const U32 W = ShadowMaskWords(R.HighWater);
+	const U32 Stride = KShadowPixelWords+2*W;
+	const auto* Lights = R.Shadow.data()+ShadowWords(0,0,true);
+	const auto* Rows = Lights+KShadowLightWords*R.HighWater;
+	const auto& H = R.ShadowHeader;
+	FWords Eligible(W,0);
+	for (U32 Slot=0; Slot<R.HighWater; ++Slot)
+	{
+		const auto* Light = Lights+Slot*KShadowLightWords;
+		if ((Light[0]&11u)==11u && Light[1]<4u)
+			Eligible[Slot/32] |= 1u<<(Slot%32);
+	}
+	U64 Rays{}, Blocked{};
+	for (U32 I=0; I<H[23]; ++I)
+	{
+		const auto* A = Rows+I*Stride;
+		const auto* Before = R.Terms.data()+I*KDirectTermWords;
+		const auto* After = S.Terms.data()+I*KDirectTermWords;
+		if (A[11]!=Before[3] || A[11]!=After[3]) return false;
+		if (!A[11])
+		{
+			if (!std::all_of(A,A+Stride,[](U32 V){ return V==0; })) return false;
+			continue;
+		}
+		if ((A[9]>>7)>=P.SceneSlots) return false;
+		for (U32 J=0; J<9; ++J) if (!std::isfinite(Float(A[J]))) return false;
+		U32 Requested{}, Hits{};
+		for (U32 J=0; J<W; ++J)
+		{
+			const U32 Request = A[KShadowPixelWords+J], Hit = A[KShadowPixelWords+W+J];
+			if ((Request&~Eligible[J]) || (Hit&~Request)) return false;
+			Requested += U32(std::popcount(Request));
+			Hits += U32(std::popcount(Hit));
+		}
+		if (Requested>Before[7] || After[7]+Hits!=Before[7]) return false;
+		Rays += Requested;
+		Blocked += Hits;
+	}
+	return Rays==H[16] && Blocked==H[17] && CheckMaskWitnesses(P,R,Rows,Stride);
+}
+
+class FDirectLighting final : public IDirectLighting
+{
+	IRHI* Rhi{};
+	U64 Device{};
+	U32 Limit{}, ShadowSlots{};
+	bool Inspection{}, Recording{};
+	FDirectPasses Passes;
+	FPageTransferRing Ring;
+	std::vector<FDirectPending> Pending;
+
+	bool Current() const
+	{
+		return Limit && Rhi && Rhi->IsInitialized() && Rhi->GetDeviceGeneration()==Device;
+	}
+
+public:
+	bool Initialize(U32 MaxPixels,bool AllowInspection,std::string& Error,U32 ShadowLightSlots) override
+	{
+		Error.clear();
+		if (Rhi || !MaxPixels || MaxPixels>KMaxWords/KDirectTermWords)
+			return Fail(Error,"Invalid direct lighting lifetime or pixel capacity");
+		if (ShadowLightSlots && (ShadowLightSlots>KMaxWords/KLightWords ||
+			ShadowWords(MaxPixels,ShadowLightSlots,AllowInspection)>KMaxWords))
+			return Fail(Error,"Shadow light or visibility capacity exceeds storage buffer limit");
+		auto* Hardware = GetRHI();
+		auto* Render = GetRenderService();
+		auto* Library = GetShaderProgramLibrary();
+		const U64 Generation = Hardware && Hardware->IsInitialized()?Hardware->GetDeviceGeneration():0;
+		if (!Generation || !Hardware->GetFramesInFlight() || Hardware->GetFramesInFlight()>=UINT32_MAX ||
+			!Render || !Library || !Library->IsLibraryLoaded())
+			return Fail(Error,"Direct lighting requires device, renderer and shader library");
+		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Error)) return false;
+
+		const U32 Frames = Lo(Hardware->GetFramesInFlight());
+		Pending.resize(Frames);
+		const U64 Bytes = FeedbackBytes(MaxPixels,ShadowLightSlots,AllowInspection);
+		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,ShadowLightSlots?7u:3u,Bytes}))
+			return Fail(Error,"Direct readback allocation failed");
+		Rhi = Hardware;
+		Device = Generation;
+		Limit = MaxPixels;
+		ShadowSlots = ShadowLightSlots;
+		Inspection = AllowInspection;
+		return true;
+	}
+
+	bool Close() override
+	{
+		if (Recording || !Ring.Close()) return false;
+		Pending.clear();
+		Passes = {};
+		Limit = ShadowSlots = 0;
+		Rhi = nullptr;
+		return true;
+	}
+
+private:
+	bool Capture(IRDGBuilder& G,FDirectPending& P)
+	{
+		auto& F = P.Frame;
+		U64 Offset{};
+		F.ReadbackBytes = ReportBytes;
+		if (!Ring.Capture(F.Readback,G,{F.Report},F.ReadbackBytes,Offset)) return false;
+		if (F.Inspect)
+		{
+			const U32 N = F.Width*F.Height;
+			if (!Ring.Capture(F.Readback,G,{F.Terms},TermBytes(N),P.TermOffset) ||
+				!Ring.Capture(F.Readback,G,{F.Pixels},PixelBytes(N),P.PixelOffset)) return false;
+			F.ReadbackBytes += TermBytes(N)+PixelBytes(N);
+		}
+		if (ShadowSlots)
+		{
+			const U64 Bytes = F.Inspect?ShadowBytes(F):4*KShadowHeaderWords;
+			if (!Ring.Capture(F.Readback,G,{F.Shadow},Bytes,P.ShadowOffset) ||
+				!Ring.Capture(F.Readback,G,{F.ShadowReport},ReportBytes,P.ReportOffset)) return false;
+			F.ReadbackBytes += Bytes+ReportBytes;
+			if (F.Inspect)
+			{
+				const U32 N = F.Width*F.Height;
+				if (!Ring.Capture(F.Readback,G,{F.ShadowTerms},TermBytes(N),P.VisibleTermOffset) ||
+					!Ring.Capture(F.Readback,G,{F.ShadowPixels},PixelBytes(N),P.VisiblePixelOffset)) return false;
+				F.ReadbackBytes += TermBytes(N)+PixelBytes(N);
+			}
+		}
+		return Ring.Record(F.Readback,G);
+	}
+
+public:
+	bool Record(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		bool Inspect,FDirectFrame& Out,std::string& Error) override
+	{
+		Out = {};
+		Error.clear();
+		FDirectPending P;
+		auto& F = P.Frame;
+		const auto Reject = [&](const char* Reason)
+		{
+			G.FailFrame();
+			(void)Ring.Cancel(F.Readback);
+			return Fail(Error,Reason);
+		};
+		if (!Current() || Recording || Slot>=Pending.size() || (Inspect && !Inspection) ||
+			!Camera.Width || !Camera.Height || U64(Camera.Width)*Camera.Height>Limit)
+			return Reject("Invalid direct lighting device, slot, inspection mode or extent");
+		if (!Lights::MatchesGrid(G,Slot,Camera,Source,Table,Grid) ||
+			!Surface::MatchesSurface(G,Slot,Camera,Source,Receiver))
+			return Reject("Direct lighting requires matching depth, light table, grid and surface publications");
+
+		if (ShadowSlots)
+		{
+			const auto& V = *Source.Recording->Inputs;
+			if (!V.Budget.ShadowCasters || !Receiver.Differentials.IsValid() ||
+				G.GetBufferSize(V.Culling)!=4*V.Budget.Words(V.Scene->HighWater))
+				return Reject("Shadow visibility requires the full caster cut and receiver derivatives");
+			if (Grid.HighWater>ShadowSlots) return Reject("Shadow light slot capacity exceeded");
+			P.Casters = V.Scene->Casters;
+			P.SceneSlots = V.Scene->HighWater;
+		}
+
+		F.SceneSnapshot = Source.SceneSnapshot;
+		F.GeometrySnapshot = Source.GeometrySnapshot;
+		F.TextureSnapshot = Source.TextureSnapshot;
+		F.View = Source.View;
+		F.Width = Source.Width;
+		F.Height = Source.Height;
+		F.Inspect = Inspect;
+		F.HighWater = Grid.HighWater;
+		F.Live = Grid.Live;
+		F.Revision = Grid.Revision;
+		F.TileCapacity = Grid.TileCapacity;
+		if (!Ring.Open(Slot,F.Readback)) return Reject("Direct readback ring full");
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F) || !Capture(G,P))
+			return Reject("Direct graph or readback recording failed");
+		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
+			Grid.Recording,Receiver.Recording,F});
+		Pending[F.Readback.Index] = P;
+		Out = F;
+		Recording = true;
+		G.OnFrameSubmitted([this,Index=F.Readback.Index](const FRHIFrameReceipt& Receipt)
+		{
+			Recording = false;
+			if (Receipt.Epoch) Pending[Index].Receipt = Receipt;
+			else Pending[Index] = {};
+		});
+		return true;
+	}
+
+	bool Ready(const FDirectFrame& F) const override
+	{
+		return Current() && F.Readback.Index<Pending.size() && Ring.Ready(F.Readback) &&
+			Pending[F.Readback.Index].Frame==F;
+	}
+
+	bool Matches(const FDirectFrame& F,const FRHIFrameReceipt& Receipt) const override
+	{
+		if (!Current() || Recording || F.Readback.Index>=Pending.size()) return false;
+		const auto& P = Pending[F.Readback.Index];
+		return Receipt.Epoch && P.Frame==F && P.Receipt.DeviceGeneration==Receipt.DeviceGeneration &&
+			P.Receipt.Epoch==Receipt.Epoch && P.Receipt.Slot==Receipt.Slot;
+	}
+
+private:
+	bool Decode(const FDirectPending& P,FDirectResult& R,std::string& Error) const
+	{
+		const auto& F = P.Frame;
+		const auto Read = [&](auto& Data,U64 Offset)
+		{
+			return Ring.Read(F.Readback,std::as_writable_bytes(std::span(Data)),Offset);
+		};
+		if (!Read(R.Header,0)) return Fail(Error,"Direct header readback failed");
+		if (!DecodeHeader(F,R,Error)) return false;
+		const auto ReadPixels = [&](FDirectResult& D,U64 TermOffset,U64 PixelOffset)
+		{
+			D.Terms.resize(U64(F.Width)*F.Height*KDirectTermWords);
+			D.Pixels.resize(U64(F.Width)*F.Height*KDirectPixelWords);
+			return Read(D.Terms,TermOffset) && Read(D.Pixels,PixelOffset) && CheckPixels(D);
+		};
+		if (F.Inspect && !ReadPixels(R,P.TermOffset,P.PixelOffset))
+			return Fail(Error,"Direct lighting inspection readback or records invalid");
+		if (!F.Shadow.IsValid()) return true;
+
+		if (!Read(R.ShadowHeader,P.ShadowOffset) || !Read(R.ShadowReport,P.ReportOffset))
+			return Fail(Error,"Shadow header readback failed");
+		if (R.ShadowHeader[15])
+			return Fail(Error,std::format("Shadow trace fault {} in view {}",R.ShadowHeader[15],R.View));
+		FDirectResult S;
+		S.Header = R.ShadowReport;
+		if (!DecodeHeader(F,S,Error) || !CheckShadowHeader(P,R,S,Error)) return false;
+		if (!F.Inspect) return true;
+
+		R.Shadow.resize(ShadowWords(F.Width*F.Height,F.HighWater,true));
+		if (!Read(R.Shadow,P.ShadowOffset) ||
+			!std::equal(R.ShadowHeader.begin(),R.ShadowHeader.end(),R.Shadow.begin()) ||
+			!ReadPixels(S,P.VisibleTermOffset,P.VisiblePixelOffset) || !CheckShadowPixels(P,R,S))
+			return Fail(Error,"Shadow visibility or lighting inspection invalid");
+		R.ShadowTerms = std::move(S.Terms);
+		R.ShadowPixels = std::move(S.Pixels);
+		return true;
+	}
+
+public:
+	bool Consume(const FDirectFrame& F,FDirectResult& Out,std::string& Error) override
+	{
+		Error.clear();
+		if (!Ready(F)) return Fail(Error,"Direct feedback stale or pending");
+		FDirectResult R;
+		auto& P = Pending[F.Readback.Index];
+		const bool Ok = Decode(P,R,Error);
+		if (!Ring.Retire(F.Readback)) return Fail(Error,"Direct feedback retirement failed");
+		P = {};
+		if (!Ok)
+		{
+			R.Pixels.clear();
+			R.Terms.clear();
+			R.Shadow.clear();
+			R.ShadowTerms.clear();
+			R.ShadowPixels.clear();
+		}
+		Out = std::move(R);
+		return Ok;
+	}
+};
+} // namespace
+
+std::unique_ptr<IDirectLighting> MakeDirectLighting()
+{
+	return std::make_unique<FDirectLighting>();
+}
+} // namespace Maho::GpuScene

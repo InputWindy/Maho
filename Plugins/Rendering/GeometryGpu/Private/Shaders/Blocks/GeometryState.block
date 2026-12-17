@@ -1,0 +1,3 @@
+block GeometryState buffer binding 17 cppprefix GeometryState;
+
+uint Words[] as gState;

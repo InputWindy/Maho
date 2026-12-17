@@ -1,0 +1,320 @@
+/// Project-side owner of one deployed revision, its published world and the
+/// graphics-queue tables. See docs/ue_distill/RenderGpuScene.md
+/// and docs/ue_distill/{RenderGraphCapacity,RenderViewStreaming}.md.
+#pragma once
+
+#include <GeometryGpu/GeometryStream.h>
+#include <GpuScene/IDirectLighting.h>
+#include <GpuScene/IIndirectLighting.h>
+#include <GpuScene/ILightGrid.h>
+#include <GpuScene/ISurfaceResolve.h>
+#include <GpuScene/ViewStreaming.h>
+#include <Render/IRender.h>
+#include <TextureGpu/TextureStream.h>
+#include <ProjectImporter/RenderGpuSceneWorld.h>
+
+#include <map>
+#include <optional>
+
+namespace Maho
+{
+/// Serial camera recording is bracketed by shared publication and feedback passes.
+/// Keep the same scope in production and the explicit-install inspection path.
+class FSceneViewTiming final
+{
+	IRDGBuilder& Graph;
+	IRenderTimingsV1* Timings = GetRenderTimings();
+public:
+	FSceneViewTiming(IRDGBuilder& InGraph, std::uint32_t View) : Graph(InGraph)
+	{
+		if (Timings && !Timings->SetTimingView(Graph,View)) Timings = nullptr;
+	}
+	FSceneViewTiming(const FSceneViewTiming&) = delete;
+	FSceneViewTiming& operator=(const FSceneViewTiming&) = delete;
+	~FSceneViewTiming()
+	{
+		if (Timings) (void)Timings->SetTimingView(Graph,0);
+	}
+};
+
+struct FScenePageBudget
+{
+	// Total slots including pinned pages. Zero means pinned pages only.
+	// Batch limits subsequent changes. Zero uses the initial pinned count.
+	std::uint32_t Slots{}, Batch{};
+	PageStreaming::FReadBudget Reads;
+};
+
+struct FScenePipelineBudget
+{
+	FScenePageBudget Geometry, Texture;
+	std::size_t JournalCapacity{};
+	std::uint32_t InstanceSlots{}, InspectionSections{};
+	std::uint32_t GeometryFeedbackPages = UINT32_MAX;
+};
+
+/// Invoked synchronously during graph construction. Never retain graph handles
+/// or column borrows. Texture.Snapshot == 0 means no TEX8 in this revision.
+using FScenePasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, std::string&)>;
+
+/// Runs once per camera after view traversal, before shared VT compaction.
+/// Consumers use the task queue from this graph, never a readback count.
+using FViewPasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, std::string&)>;
+
+/// The final depth and its furthest pyramid are borrowed in this graph
+/// only, with the exact camera, task addresses and mappings used to draw.
+using FDepthPasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, const GpuScene::FDepthFrame&, std::string&)>;
+
+/// The grid and its source table use the exact same depth and identity.
+/// Work recorded by downstream consumers must declare these dependencies.
+using FLightPasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, const GpuScene::FDepthFrame&, const GpuScene::FLightFrame&,
+	const GpuScene::FLightGridFrame&, std::string&)>;
+
+/// Borrow the final surface and optional light sources in the same graph.
+/// The light table and tile grid are both null when disabled.
+using FSurfacePasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, const GpuScene::FDepthFrame&, const GpuScene::FLightFrame*,
+	const GpuScene::FLightGridFrame*, const GpuScene::FSurfaceFrame&, std::string&)>;
+
+/// Borrow direct irradiance, its optional shadowed counterpart and the
+/// publications used to evaluate both, before VT compaction.
+using FDirectPasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, const GpuScene::FDepthFrame&, const GpuScene::FLightFrame&,
+	const GpuScene::FLightGridFrame&, const GpuScene::FSurfaceFrame&, const GpuScene::FDirectFrame&, std::string&)>;
+
+/// Both indirect incident irradiance and its sum with shadowed direct
+/// irradiance are readable for the lifetime of the current graph.
+using FIndirectPasses = std::function<bool(IRDGBuilder&, std::size_t FrameSlot, const GpuScene::FSceneFrame&,
+	const GeometryGpu::FGeometryFrame&, const TextureGpu::FTextureFrame&, const GpuScene::FView&,
+	const GpuScene::FVertexFrame&, const GpuScene::FDepthFrame&, const GpuScene::FLightFrame&,
+	const GpuScene::FLightGridFrame&, const GpuScene::FSurfaceFrame&, const GpuScene::FDirectFrame&,
+	const GpuScene::FIndirectFrame&, std::string&)>;
+
+/// One immutable ID dictionary per deployment. The index of a row in
+/// the set of active lights never determines its identity.
+class FSceneLightCatalog
+{
+public:
+	[[nodiscard]] bool Open(std::span<const FProjectLightDesc> Source, std::string& Error);
+	[[nodiscard]] std::uint64_t Find(std::string_view Name) const
+	{
+		const auto It = Ids.find(Name);
+		return It==Ids.end() ? 0 : It->second;
+	}
+	[[nodiscard]] std::string_view Name(std::uint64_t Id) const
+	{
+		return Id && Id<=Names.size() ? std::string_view(Names[Id-1]) : std::string_view{};
+	}
+	[[nodiscard]] std::span<const GpuScene::FLight> Defaults() const { return Lights; }
+
+private:
+	std::map<std::string,std::uint64_t,std::less<>> Ids;
+	std::vector<std::string> Names;
+	std::vector<GpuScene::FLight> Lights;
+};
+
+/// Borrowed through the synchronous notification only, after joining CPU
+/// submission and before the streaming tickets release their byte spans.
+/// An empty receipt rejects the complete set of proposed changes.
+using FSceneTransfers = std::function<void(std::span<const GeometryGpu::FPageChange>,
+	std::span<const TextureGpu::FPageChange>, const FRHIFrameReceipt&)>;
+
+/// Add declarations before opening a frame. The renderer checks the final
+/// counts against its handle and container ranges after adding its own work.
+[[nodiscard]] inline bool AccumulateScenePlan(FRDGPlan& Total, FRDGPlan Each, std::uint64_t Count = 1)
+{
+	if (!Count) return true;
+	if (Each.Buffers > (UINT64_MAX-Total.Buffers)/Count ||
+		Each.Textures > (UINT64_MAX-Total.Textures)/Count ||
+		Each.Passes > (UINT64_MAX-Total.Passes)/Count) return false;
+	Total.Buffers += Each.Buffers*Count;
+	Total.Textures += Each.Textures*Count;
+	Total.Passes += Each.Passes*Count;
+	return true;
+}
+
+struct FSceneRequest
+{
+	// Only for the installation reference. EnableViews makes the device
+	// feedback owner the sole source of subsequent closure requests.
+	std::span<const GeometryGpu::FDemand> Demands;
+	FScenePasses Consumers;
+	FSceneTransfers ObserveTransfers;
+	std::uint32_t View{};
+	bool Inspect{};
+	FRDGPlan ConsumerPlan{}; // Additional declarations from all callbacks.
+	std::span<const GpuScene::FView> Cameras;
+	FViewPasses ViewConsumers;
+	FDepthPasses DepthConsumers;
+	bool InspectViews{};
+	// Stable view IDs that start a new history despite retaining their
+	// dimensions. Normal camera motion uses the previous projection.
+	std::span<const std::uint32_t> CameraCuts;
+	/// Absent selects the deployment. A present span replaces the complete
+	/// active set, including the case of no lights. IDs must be registered.
+	std::optional<std::span<const GpuScene::FLight>> Lights;
+	FLightPasses LightConsumers;
+	std::uint32_t SurfaceFirstPixel{}; // linear inspection range in each view
+	FSurfacePasses SurfaceConsumers;
+	FDirectPasses DirectConsumers;
+	/// Absent selects the deployment. To remove the sky, supply a zero
+	/// source. Only the pipeline assigns revisions, so pass Revision=0.
+	std::optional<GpuScene::FSkySource> Sky;
+	FIndirectPasses IndirectConsumers;
+};
+
+struct FSceneSubmission
+{
+	FRHIFrameReceipt Receipt;
+	std::uint64_t Frame{}, CompletedBefore{};
+	GeometryGpu::FGeometryFrame Geometry;
+	TextureGpu::FTextureFrame Texture;
+	GpuScene::FSceneFrame Scene;
+	FRenderGpuSceneDelta Delta;
+	bool Inspect{};
+	FRDGPlan Planned{};
+	GpuScene::FViewStreaming::FBatch Batch;
+	std::vector<std::uint32_t> ViewIds;
+	std::vector<GpuScene::FVertexFrame> Vertices;
+	std::vector<GpuScene::FDepthFrame> Depths;
+	GpuScene::FLightFrame Lights;
+	std::vector<GpuScene::FLightGridFrame> LightGrids;
+	std::vector<GpuScene::FSurfaceFrame> Surfaces;
+	std::vector<GpuScene::FDirectFrame> DirectLights;
+	GpuScene::FSkySource Sky;
+	std::vector<GpuScene::FIndirectFrame> IndirectLights;
+	// Immutable receipt routing, indexed in this submission's camera order.
+	std::vector<std::uint32_t> RasterLanes;
+	bool AdditionalConsumers{};
+};
+
+struct FSceneFeedback
+{
+	GeometryGpu::FGeometryResult Geometry;
+	TextureGpu::FTextureResult Texture;
+	GpuScene::FSceneResult Scene;
+	std::vector<GpuScene::FVertexResult> Vertices;
+	std::vector<GpuScene::FDepthResult> Depths;
+	std::vector<GpuScene::FLightGridResult> LightGrids;
+	std::vector<GpuScene::FSurfaceResult> Surfaces;
+	std::vector<GpuScene::FDirectResult> DirectLights;
+	std::vector<GpuScene::FIndirectResult> IndirectLights;
+	TextureGpu::FStreamStats TextureSelection;
+};
+
+using FViewDecision = std::function<void(const FSceneSubmission&, std::uint64_t Completed,
+	const GpuScene::FViewStreaming::FDecision&)>;
+
+struct FSceneViewBudget
+{
+	std::uint32_t MaxViews{}, Clusters{};
+	GpuScene::FViewBudget Limits;
+	bool Trim{}, AllowInspection{};
+	// Zero pixels selects traversal only. The optional witness budget
+	// limits exported mask samples, never the number of rasterized pixels.
+	std::uint32_t MaxPixels{}, MaskSamples{};
+	bool Occlusion{};
+	// Zero slots disables the light scene. A grid with zero local slots
+	// per tile is valid and uses the complete view source on overflow.
+	std::uint32_t LightSlots{}, LightsPerTile{};
+	// Hybrid and Software both use the GPU face lists. Software still
+	// routes work outside the fixed-point coverage domain to hardware.
+	GpuScene::ERasterType RasterType = GpuScene::ERasterType::Hardware;
+	bool SurfaceResolve{};
+	std::uint32_t SurfaceSamples{}; // diagnostic positions only, independent of production coverage
+	bool DirectLighting{}; // requires both SurfaceResolve and a light grid
+	bool ShadowVisibility{}; // requires DirectLighting and extends traversal to off-camera casters
+	bool IndirectLighting{}; // composes with the shadowed direct output
+};
+
+enum class ESceneSubmissionType { Submitted, Rejected, Failed };
+
+/// One serialized host. Keep renderer, device, task system, VFS and modules
+/// alive. Consume every submitted frame before wrapping its feedback lanes.
+/// EnableViews routes completed feedback to both streams. Close after the
+/// last receipt retires, before renderer shutdown.
+class FRenderScenePipeline final : private IRenderFeature
+{
+public:
+	FRenderScenePipeline(IRHI& Device, IRenderService& Renderer, FTaskSystem& System)
+		: Rhi(Device), Render(Renderer), Tasks(System) {}
+
+	[[nodiscard]] bool Open(std::shared_ptr<const FLoadedRenderScene> Revision, FScenePipelineBudget Budget,
+		std::string& Error, std::span<const FRenderGpuSceneBinding> Extra = {});
+	[[nodiscard]] FRenderGpuSceneWorld& World() { return *Published; }
+	[[nodiscard]] GeometryGpu::FGeometryStream& Geometry() { return GeometryStream; }
+	[[nodiscard]] TextureGpu::FTextureStream& Textures() { return TextureStream; }
+
+	/// Configure after Open, before the first Submit. Submit one or more
+	/// Cameras every frame. Consume retires all lanes and advances streaming
+	/// only after the whole submission validates. Observe is synchronous.
+	[[nodiscard]] bool EnableViews(FSceneViewBudget Budget, std::string& Error, FViewDecision Observe = {});
+	[[nodiscard]] const FSceneLightCatalog& Lights() const { return LightCatalog; }
+	[[nodiscard]] const GpuScene::FSkySource& DefaultSky() const { return DeploymentSky; }
+	[[nodiscard]] const GpuScene::FViewStreaming& ViewStreaming() const { return Flow; }
+
+	/// Joins CPU recording and submission only. Rejection leaves the window
+	/// and page changes pending. A failure after enqueue requires teardown.
+	[[nodiscard]] ESceneSubmissionType Submit(const FSceneRequest& Request, FSceneSubmission& Out, std::string& Error);
+	/// Caller polls the queue. Consumption never waits for an in-flight frame.
+	[[nodiscard]] bool Consume(const FSceneSubmission& Frame, FSceneFeedback& Out, std::string& Error);
+	[[nodiscard]] bool Close();
+
+private:
+	using U32 = std::uint32_t;
+	using U64 = std::uint64_t;
+
+	std::string_view GetName() const noexcept override { return "Scene.Pipeline"; }
+	bool InitializeResources(IRenderService&, IRHI&) override;
+	void ReleaseResources(IRHI&) override;
+	void SetupPasses(IRDGBuilder&, const FFrameAdvance&) override;
+	bool Record(IRDGBuilder&, std::size_t Slot, const FSceneRequest&, FSceneSubmission&);
+	void RouteDepths(FSceneSubmission&) const;
+	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);
+
+	IRHI& Rhi;
+	IRenderService& Render;
+	FTaskSystem& Tasks;
+	std::shared_ptr<const FLoadedRenderScene> Deployment;
+	std::unique_ptr<FRenderGpuSceneWorld> Published;
+	GeometryGpu::FGeometryStream GeometryStream;
+	TextureGpu::FTextureStream TextureStream;
+	GpuScene::FViewStreaming Flow{GeometryStream};
+	std::vector<std::unique_ptr<GpuScene::IVertexFactory>> Factories;
+	std::vector<std::unique_ptr<GpuScene::IDepthRaster>> Rasters;
+	FSceneLightCatalog LightCatalog;
+	std::unique_ptr<GpuScene::ILightScene> LightDevice;
+	std::vector<std::unique_ptr<GpuScene::ILightGrid>> LightGrids;
+	std::vector<std::unique_ptr<GpuScene::ISurfaceResolve>> Resolvers;
+	std::vector<std::unique_ptr<GpuScene::IDirectLighting>> DirectEvaluators;
+	std::vector<std::unique_ptr<GpuScene::IIndirectLighting>> IndirectEvaluators;
+	GpuScene::FSkySource DeploymentSky, SubmittedSky;
+	struct FDepthBinding
+	{
+		U32 Lane{}, Width{}, Height{};
+		U64 Session{}, Sequence{};
+	};
+	std::map<U32,FDepthBinding> PreviousViews; // Last successful submit, independent of completion.
+	FViewDecision ObserveDecision;
+	FSceneViewBudget Views;
+	U64 TextureEpoch{};
+	std::unique_ptr<GeometryGpu::IGeometryResidency> GeometryDevice;
+	std::unique_ptr<TextureGpu::ITextureResidency> TextureDevice;
+	std::unique_ptr<GpuScene::IScene> SceneDevice;
+	FScenePipelineBudget Limits;
+	U64 Generation{}, LastEpoch{};
+	bool Registered{}, Released{}, Recorded{};
+	const FSceneRequest* Input{};
+	FSceneSubmission* Current{};
+	std::string Failure;
+};
+} // namespace Maho

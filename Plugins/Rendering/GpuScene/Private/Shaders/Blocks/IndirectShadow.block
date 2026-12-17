@@ -1,0 +1,3 @@
+block IndirectShadow buffer readonly binding 13 cppprefix IndirectShadow;
+
+uint Words[] as ilShadow;

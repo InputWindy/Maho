@@ -29,6 +29,7 @@
 #pragma once
 
 #include <ProjectImporter/ProjectImporterTypes.h>
+#include <ProjectImporter/RenderAssetInputs.h>
 
 #include <Components/StandardComponents.h>
 #include <Core/Module/ServiceRegistry.h>
@@ -283,6 +284,10 @@ public:
 	/// `.mcmat` is opened, so a tool with no device can grade the document alone.
 	virtual bool LoadWorldManifest(const std::filesystem::path& ProjectDir, FProjectManifest& OutManifest,
 		std::string* OutError) = 0;
+
+	/// CPU-only snapshot. Requires StandardAssets for images. Failure empties Out.
+	virtual bool LoadRenderAssetInputs(const std::filesystem::path& ProjectDir,
+		const FRenderAssetSelection& Selection, FRenderAssetInputs& Out, std::string* OutError) = 0;
 };
 
 /// @brief Anonymous service probe (header-only, `nullptr` when `ProjectImporter.dll` is absent).

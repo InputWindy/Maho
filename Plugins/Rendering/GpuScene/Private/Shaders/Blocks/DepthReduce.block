@@ -1,0 +1,7 @@
+block DepthReducePush as drReduce pushconstant cppprefix DepthReduce;
+
+uint Width;
+uint Height;
+uint InputOffset;
+uint OutputOffset;
+uint First;

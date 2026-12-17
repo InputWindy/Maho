@@ -1,0 +1,138 @@
+/// Per-receiver inputs from the immutable grid and full surface buffer.
+/// UE DeferredLightingCommon.ush:538-580. See RenderDirectLighting.md
+/// and RenderShadowRays.md for the per-light query and composition.
+#pragma once
+
+#include "DirectPublication.h"
+
+namespace Maho::GpuScene::Detail::Direct
+{
+using namespace Vertex;
+
+#include "DirectSurface.generated.h"
+#include "LightTable.generated.h"
+#include "DirectGrid.generated.h"
+#include "DirectSurfaceReport.generated.h"
+#include "DirectReport.generated.h"
+#include "DirectTerms.generated.h"
+#include "DirectRead.generated.h"
+#include "DirectPixels.generated.h"
+#include "DirectResult.generated.h"
+#include "ShadowDifferentials.generated.h"
+#include "ShadowOutput.generated.h"
+#include "ShadowQueue.generated.h"
+#include "ShadowTarget.generated.h"
+#include "ShadowRead.generated.h"
+
+static_assert(KDirectSurfaceBinding==KStorageBufferBindingBase &&
+	KLightTableBinding==KStorageBufferBindingBase+1 && KDirectGridBinding==KStorageBufferBindingBase+2 &&
+	KDirectSurfaceReportBinding==KStorageBufferBindingBase+3 && KDirectReportBinding==KStorageBufferBindingBase+4 &&
+	KDirectTermsBinding==KStorageBufferBindingBase+5 && KDirectReadBinding==KStorageBufferBindingBase &&
+	KDirectPixelsBinding==KStorageBufferBindingBase+1 && KDirectResultBinding==KStorageBufferBindingBase+2);
+static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWords==8 &&
+	KLightGridVersion==1 && KLightGridHeaderWords==32 && KLightTileSize==16 && KLightTileWords==10 &&
+	KLightGridEntryWords==4 && KLightVersion==1 && KLightWords==36 && KDirectVersion==1 &&
+	KDirectHeaderWords==32 && KDirectTermWords==8 && KDirectPixelWords==4 && sizeof(Lights::FGridWork)==124);
+
+static_assert(KShadowDifferentialsBinding==KStorageBufferBindingBase+6 &&
+	KShadowOutputBinding==KStorageBufferBindingBase+7 && KShadowQueueBinding==KStorageBufferBindingBase+4 &&
+	KShadowTargetBinding==KStorageBufferBindingBase+5 && KShadowReadBinding==KStorageBufferBindingBase+6);
+static_assert(KShadowHeaderWords==32 && KShadowWitnessWords==32 && KShadowMaxWitnesses==1024 &&
+	KShadowLightWords==12 && KShadowPixelWords==12 && KSurfaceDifferentialWords==8 &&
+	KViewVersion==1 && KViewHeaderWords==32 && KViewDemandWords==12 && KMaxWords/KRow<=(1u<<25));
+
+struct FDirectPasses
+{
+	FRHIComputePipelineHandle Evaluate, Consume, Prepare, Trace, TraceTextures, Apply;
+
+	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,bool Shadows,std::string& Error)
+	{
+		// LightGridPasses pins every offset against the same push block.
+		const FComputePrograms Build{Render,Library,sizeof(Lights::FGridWork),Error};
+		if (!Build("GpuScene.Direct.Consume",3,false,Consume)) return false;
+		if (!Shadows) return Build("GpuScene.Direct.Evaluate",6,false,Evaluate);
+		return Build("GpuScene.Shadow.Prepare",8,false,Prepare) &&
+			Build("GpuScene.Shadow.Trace",6,false,Trace) &&
+			Build("GpuScene.Shadow.TraceTextures",8,true,TraceTextures) &&
+			Build("GpuScene.Shadow.Apply",7,false,Apply);
+	}
+
+	bool Add(IRDGBuilder& G,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		bool Shadows,FDirectFrame& F) const
+	{
+		const U32 Pixels = F.Width*F.Height;
+		const auto Memory = ERHIMemoryUsage::GpuOnly;
+		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
+		F.Report = G.CreateTransientBuffer({ReportBytes,Usage|EUsage::TransferDst,Memory,"Direct.Report"});
+		F.Terms = G.CreateTransientBuffer({TermBytes(Pixels),Usage,Memory,"Direct.Terms"});
+		F.Pixels = G.CreateTransientBuffer({PixelBytes(Pixels),Usage,Memory,"Direct.Pixels"});
+		if (!F.Report.IsValid() || !F.Terms.IsValid() || !F.Pixels.IsValid()) return false;
+		if (Shadows)
+		{
+			F.Shadow = G.CreateTransientBuffer({ShadowBytes(F),Usage|EUsage::TransferDst,Memory,"Shadow.Visibility"});
+			F.ShadowReport = G.CreateTransientBuffer({ReportBytes,Usage|EUsage::TransferDst,Memory,"Shadow.Report"});
+			F.ShadowTerms = G.CreateTransientBuffer({TermBytes(Pixels),Usage,Memory,"Shadow.Terms"});
+			F.ShadowPixels = G.CreateTransientBuffer({PixelBytes(Pixels),Usage,Memory,"Shadow.Pixels"});
+			if (!F.Shadow.IsValid() || !F.ShadowReport.IsValid() ||
+				!F.ShadowTerms.IsValid() || !F.ShadowPixels.IsValid()) return false;
+		}
+		// The packed light and pixel records are fully overwritten by
+		// Prepare. Reset only counters and any exposed witness window.
+		const U64 Prefix = 4*ShadowWords(0,0,F.Inspect);
+		const std::array Targets{F.Report,F.ShadowReport,F.Shadow};
+		if (!G.AddPass("Direct.Reset",[=](IRDGPassBuilder& B)->FRDGExecuteFn
+			{
+				for (auto H : Targets) if (H.IsValid()) B.WriteBuffer(H,EState::TransferDst);
+				return [=](const FRDGPassContext& C)
+				{
+					for (auto H : Targets)
+						if (H.IsValid()) C.CommandList.FillBuffer(C.GetRHIBuffer(H),0,
+							H==Targets[2]?Prefix:ReportBytes,0);
+				};
+			}).IsValid()) return false;
+
+		// Use the exact projection constants from the producer. Inspection
+		// only controls export. Both stages write every pixel on every frame.
+		auto Work = Grid.Recording->Work;
+		Work.Inspect = F.Inspect?1u:0u;
+		const U32 Groups = (Pixels+63u)/64u;
+		FKernel Incident{Evaluate,{Receiver.Pixels,Grid.Table,Grid.Grid,Receiver.Report,F.Report,F.Terms},
+			6,(1u<<4)|(1u<<5),{},{},Groups};
+		const FKernel Sum{Consume,{F.Terms,F.Pixels,F.Report},3,(1u<<1)|(1u<<2),{},{},Groups};
+		if (!Shadows) return Incident.Add(G,"Direct.Evaluate",Work) && Sum.Add(G,"Direct.Consume",Work);
+
+		// The two evaluations share the exact same tiled domain, light
+		// publication, receiver and camera. Apply repeats the light loop
+		// and uses this light's bit before adding each RGB contribution.
+		FKernel Visible = Incident;
+		Visible.Pipeline = Apply;
+		Visible.Buffers[4] = F.ShadowReport;
+		Visible.Buffers[5] = F.ShadowTerms;
+		Visible.Buffers[6] = F.Shadow;
+		Visible.Count = 7;
+		Incident.Pipeline = Prepare;
+		Incident.Buffers[6] = Receiver.Differentials;
+		Incident.Buffers[7] = F.Shadow;
+		Incident.Writes |= 1u<<7;
+		Incident.Count = 8;
+		Incident.Groups = ((std::max)(Pixels,F.HighWater)+63u)/64u;
+
+		const auto& Inputs = *Grid.Recording->Source->Inputs;
+		FKernel Rays{Trace,{Inputs.Scene->Table,Inputs.Directory,Inputs.Table,Inputs.Pool,Inputs.Culling,F.Shadow},
+			6,1u<<5,{},{},Groups};
+		if (F.TextureSnapshot)
+		{
+			Rays.Pipeline = TraceTextures;
+			Rays.Buffers[6] = Inputs.TextureTable;
+			Rays.Buffers[7] = Inputs.Feedback;
+			Rays.Count = 8;
+			Rays.Writes |= 1u<<7;
+			Rays.Atlas = Inputs.Atlas;
+		}
+		const FKernel Final{Consume,{F.ShadowTerms,F.ShadowPixels,F.ShadowReport},3,(1u<<1)|(1u<<2),{},{},Groups};
+		return Incident.Add(G,"Shadow.Prepare",Work) && Sum.Add(G,"Direct.Consume",Work) &&
+			Rays.Add(G,"Shadow.Trace",Work) && Visible.Add(G,"Shadow.Apply",Work) &&
+			Final.Add(G,"Shadow.Consume",Work);
+	}
+};
+} // namespace Maho::GpuScene::Detail::Direct

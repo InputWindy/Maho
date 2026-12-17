@@ -1,0 +1,3 @@
+block GeometryArgs buffer binding 13 cppprefix GeometryArgs;
+
+uint Words[] as gArgs;

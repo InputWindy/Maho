@@ -1617,11 +1617,18 @@ struct FAtmospherePassState
 // 6) The service
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
+class IRDGBuilder;
+
 /// @brief The atmosphere mechanism: a CPU reference half that needs no device, and a GPU half.
 class IAtmosphereService
 {
 public:
 	virtual ~IAtmosphereService() = default;
+
+	/// @brief Before scheduling any recording through this service, enlist its
+	/// private layouts and temporal history in the current graph transaction.
+	/// Idempotent for multiple passes in the same graph.
+	virtual void TrackFrame(IRDGBuilder& Graph, std::size_t Slot) = 0;
 
 	// 鈹€鈹€ The CPU reference half (deterministic, no device, usable from a cook / CLI process) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 

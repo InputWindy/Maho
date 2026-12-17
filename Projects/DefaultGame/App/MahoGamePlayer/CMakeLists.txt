@@ -22,6 +22,33 @@
 # link edge, and it is deliberately restricted to the whitelist below.
 add_executable(MahoGamePlayer
 	Private/Main.cpp
+	Private/InspectionHost.h
+	Private/ResidencyInspection.h
+	Private/RenderInputInspection.h
+	Private/RenderInputInspection.cpp
+	Private/PageStreamingInspection.h
+	Private/PageStreamingInspection.cpp
+	Private/GeometryResidencyInspection.h
+	Private/GeometryResidencyInspection.cpp
+	Private/TextureResidencyInspection.h
+	Private/TextureResidencyInspection.cpp
+	Private/RenderScenePipeline.h
+	Private/RenderScenePipeline.cpp
+	Private/SceneInspection.h
+	Private/GeometryDemandOptions.h
+	Private/ViewCullingInspection.h
+	Private/LightInspection.h
+	Private/VertexFactoryInspection.h
+	Private/VertexFactoryInspection.cpp
+	Private/GpuSceneInspection.h
+	Private/GpuSceneInspection.cpp
+	Private/GeometryGpuInspection.h
+	Private/GeometryGpuInspection.cpp
+	Private/RenderSceneInspection.h
+	Private/RenderSceneInspection.cpp
+	Private/RenderSceneIndexInspection.h
+	Private/RenderDerivationInspection.h
+	Private/VirtualPageInspection.h
 	Private/PlayerWorldTrace.h
 	Private/GameplaySession.h
 )
@@ -57,12 +84,18 @@ target_link_libraries(MahoGamePlayer PRIVATE
 	# Foundation interfaces: the player resolves each service at run time.
 	Paths.Interfaces
 	Config.Interfaces
+	Log.Interfaces
 	VFS.Interfaces
 	Platform.Interfaces
 	Asset.Interfaces
+	VirtualResource
 
 	# Graphics interfaces (`IRHI`, the shader library + its content hash, the renderer, the kit, the
 	# material service, the two WorldFX services the kit drives).
+	PageStreaming
+	GeometryGpu.Interfaces
+	TextureGpu.Interfaces
+	GpuScene.Interfaces
 	RHI.Interfaces
 	ShaderProgram.Interfaces
 	Render.Interfaces
@@ -101,6 +134,9 @@ add_dependencies(MahoGamePlayer
 	Archive
 	Asset
 	StandardAssets
+	GeometryGpu
+	TextureGpu
+	GpuScene
 	RHI
 	ShaderProgram
 	Render

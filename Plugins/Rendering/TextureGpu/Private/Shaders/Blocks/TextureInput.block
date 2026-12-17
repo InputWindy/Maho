@@ -1,0 +1,3 @@
+block TextureInput buffer readonly binding 12 cppprefix TextureInput;
+
+uint Words[] as vtInput;

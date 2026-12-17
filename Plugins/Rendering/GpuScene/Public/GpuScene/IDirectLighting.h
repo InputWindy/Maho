@@ -1,0 +1,118 @@
+/// Per-pixel incident irradiance before material response. See
+/// docs/ue_distill/{RenderDirectLighting,RenderShadowRays,RenderSubmission}.md.
+#pragma once
+
+#include <GpuScene/ILightGrid.h>
+#include <GpuScene/ISurfaceResolve.h>
+
+namespace Maho::GpuScene
+{
+inline constexpr U32 KDirectVersion = 1;
+inline constexpr U32 KDirectHeaderWords = 32;
+inline constexpr U32 KDirectTermWords = 8;
+inline constexpr U32 KDirectPixelWords = 4;
+
+inline constexpr U32 KShadowHeaderWords = 32;
+inline constexpr U32 KShadowWitnessWords = 32;
+inline constexpr U32 KShadowMaxWitnesses = 1024;
+inline constexpr U32 KShadowLightWords = 12;
+inline constexpr U32 KShadowPixelWords = 12; // followed by requested and blocked bit sets
+
+[[nodiscard]] inline constexpr U32 ShadowMaskWords(U32 HighWater)
+{
+	return HighWater/32u + (HighWater%32u!=0);
+}
+
+[[nodiscard]] inline constexpr U64 ShadowWords(U32 Pixels,U32 HighWater,bool Inspect)
+{
+	return KShadowHeaderWords + (Inspect?KShadowMaxWitnesses*KShadowWitnessWords:0)
+		+ U64(KShadowLightWords)*HighWater + U64(Pixels)*(KShadowPixelWords+2*ShadowMaskWords(HighWater));
+}
+
+/// One shared reset and transfer lane. Shadows add the packed ray data,
+/// a second report and two outputs, plus trace, apply and accumulate.
+[[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false)
+{
+	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
+}
+
+namespace Detail::Direct { struct FDirectRecording; }
+
+struct FDirectFrame
+{
+	U64 SceneSnapshot{}, GeometrySnapshot{}, TextureSnapshot{}, Revision{}, ReadbackBytes{};
+	U32 View{}, Width{}, Height{}, HighWater{}, Live{}, TileCapacity{};
+	bool Inspect{};
+	// Borrow only within this graph. All pixels participate even when
+	// only the header is copied out.
+	FRDGBufferHandle Report, Terms, Pixels;
+	PageStreaming::FTransferTicket Readback;
+	std::shared_ptr<const Detail::Direct::FDirectRecording> Recording;
+	// Present together when shadow slots were reserved. ShadowPixels is
+	// the sum after per-light visibility. Pixels remains unoccluded.
+	FRDGBufferHandle Shadow, ShadowTerms, ShadowPixels, ShadowReport;
+
+	[[nodiscard]] bool operator==(const FDirectFrame&) const noexcept = default;
+};
+
+struct FDirectResult
+{
+	U64 SceneSnapshot{}, GeometrySnapshot{}, TextureSnapshot{}, Revision{};
+	U32 Version{}, View{}, Width{}, Height{}, HighWater{}, Live{}, TileCapacity{}, Fault{};
+	U32 Covered{}, WithNormal{}, BackFacing{}, Mirrored{}, Outside{}, Overflow{}, Unresolved{}, Coincident{};
+	U32 Lit{}, Consumed{};
+	U64 DirectionalTests{}, LocalTests{}, Contributions{};
+
+	// Words 0..15 follow the grid header with this stage's version and
+	// fault. 16..25 pixel counts Covered through Consumed. 26..31 light
+	// counts DirectionalTests through Contributions (pairs, low first).
+	std::array<U32,KDirectHeaderWords> Header{};
+
+	// Inspection only, row-major. Terms holds directional RGB, flags,
+	// local RGB and count of lights with any positive channel. Pixels
+	// holds their summed RGB and flags. No material, exposure, visibility
+	// or indirect contribution is applied. RGB channels are float bits.
+	// Flags 1 covered, 2 front, 4 masked, 8 mirrored, 32 normal valid,
+	// 256 outside grid domain (full source scan), 512 overflowing tile
+	// (view scan), 1024 unresolved input, 2048 coincident light.
+	// Empty pixels are zero. A covered pixel without a normal keeps
+	// only the surface flags and is counted as consumed but unlit.
+	std::vector<U32> Terms, Pixels;
+
+	// ShadowHeader mirrors words 0..14 of Header. 15..23 are fault,
+	// rays, blocked, masked, rejected, texture samples, texture requests,
+	// caster instances and completed pixels. 24..25 count top-level
+	// node probes (including empty nodes) and 26..27 count actual GPAG
+	// caster visits, both low word first. 28..31 are reserved zeros.
+	// ShadowReport, ShadowTerms and ShadowPixels use the original layouts
+	// with counts and irradiance after visibility has been applied.
+	std::array<U32,KShadowHeaderWords> ShadowHeader{};
+	std::array<U32,KDirectHeaderWords> ShadowReport{};
+	// Inspection only. Shadow includes the header, fixed witness window,
+	// one light record per slot and one variable-stride record per pixel.
+	// Pixel record: position xyz, surface differentials (8 words), flags,
+	// requested bits then blocked bits. Each bit set uses ShadowMaskWords
+	// words, addressed by light slot. The witness window never limits tracing.
+	std::vector<U32> Shadow, ShadowTerms, ShadowPixels;
+};
+
+/// One lane per concurrent camera. Use only the matching final surface
+/// and light grid from this submission, before feedback compaction.
+class IDirectLighting
+{
+public:
+	virtual ~IDirectLighting() = default;
+	/// Reserve at least one shadow slot even for an empty light set to
+	/// enable visibility. Requires ShadowCasters and surface differentials.
+	[[nodiscard]] virtual bool Initialize(U32 MaxPixels,bool AllowInspection,std::string& Error,
+		U32 ShadowLightSlots=0) = 0;
+	[[nodiscard]] virtual bool Record(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
+		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
+		const FSurfaceFrame& Surface,bool Inspect,FDirectFrame& Out,std::string& Error) = 0;
+	[[nodiscard]] virtual bool Ready(const FDirectFrame& Frame) const = 0;
+	[[nodiscard]] virtual bool Matches(const FDirectFrame& Frame,const FRHIFrameReceipt& Receipt) const = 0;
+	/// Consume exactly once before publishing history and stream decisions.
+	[[nodiscard]] virtual bool Consume(const FDirectFrame& Frame,FDirectResult& Out,std::string& Error) = 0;
+	[[nodiscard]] virtual bool Close() = 0;
+};
+} // namespace Maho::GpuScene

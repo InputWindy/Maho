@@ -1,0 +1,3 @@
+block IndirectSurface buffer readonly binding 12 cppprefix IndirectSurface;
+
+uint Words[] as ilSurface;

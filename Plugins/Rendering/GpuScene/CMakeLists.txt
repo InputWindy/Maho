@@ -1,0 +1,83 @@
+maho_add_plugin(
+	NAME GpuScene
+	TYPE Runtime
+	HEADERS Public/GpuScene/IGpuScene.h Public/GpuScene/IVertexFactory.h Public/GpuScene/IDepthRaster.h
+		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
+		Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
+	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
+		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
+		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
+		Private/LightGrid.cpp Private/LightGridPasses.h Private/LightGridPublication.h
+		Private/SurfaceResolve.cpp Private/SurfacePasses.h Private/SurfacePublication.h
+		Private/DirectLighting.cpp Private/DirectPasses.h Private/DirectPublication.h
+		Private/IndirectLighting.cpp Private/IndirectPasses.h Private/IndirectPublication.h
+	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
+	PRIVATE_DEPS ShaderProgram.Interfaces
+)
+maho_embed_shaders(TARGET GpuScene)
+maho_generate_ubo_layout(TARGET GpuScene BLOCKS
+	Private/Shaders/Blocks/SceneTable.block
+	Private/Shaders/Blocks/SceneDestination.block
+	Private/Shaders/Blocks/SceneChanges.block
+	Private/Shaders/Blocks/SceneResults.block
+	Private/Shaders/Blocks/SceneWork.block
+	Private/Shaders/Blocks/ViewWork.block
+	Private/Shaders/Blocks/ViewScratch.block
+	Private/Shaders/Blocks/ViewFeedback.block
+	Private/Shaders/Blocks/VertexWork.block
+	Private/Shaders/Blocks/VertexQueue.block
+	Private/Shaders/Blocks/VertexBuild.block
+	Private/Shaders/Blocks/VertexArgs.block
+	Private/Shaders/Blocks/VertexTasks.block
+	Private/Shaders/Blocks/VertexResults.block
+	Private/Shaders/Blocks/DepthTasks.block
+	Private/Shaders/Blocks/DepthProducts.block
+	Private/Shaders/Blocks/DepthIndices.block
+	Private/Shaders/Blocks/DepthCommand.block
+	Private/Shaders/Blocks/DepthPrepare.block
+	Private/Shaders/Blocks/DepthOrder.block
+	Private/Shaders/Blocks/DepthOrderTasks.block
+	Private/Shaders/Blocks/DepthOrderTarget.block
+	Private/Shaders/Blocks/DepthVisibility.block
+	Private/Shaders/Blocks/DepthTarget.block
+	Private/Shaders/Blocks/DepthSource.block
+	Private/Shaders/Blocks/DepthPyramid.block
+	Private/Shaders/Blocks/DepthHistory.block
+	Private/Shaders/Blocks/DepthArguments.block
+	Private/Shaders/Blocks/DepthSealTarget.block
+	Private/Shaders/Blocks/DepthSealArguments.block
+	Private/Shaders/Blocks/DepthReduce.block
+	Private/Shaders/Blocks/DepthWork.block
+	Private/Shaders/Blocks/LightWork.block
+	Private/Shaders/Blocks/LightTable.block
+	Private/Shaders/Blocks/LightGrid.block
+	Private/Shaders/Blocks/LightPixels.block
+	Private/Shaders/Blocks/SurfaceSource.block
+	Private/Shaders/Blocks/SurfaceScratch.block
+	Private/Shaders/Blocks/SurfaceDifferentials.block
+	Private/Shaders/Blocks/SurfaceRead.block
+	Private/Shaders/Blocks/SurfaceReport.block
+	Private/Shaders/Blocks/SurfacePixels.block
+	Private/Shaders/Blocks/DirectSurface.block
+	Private/Shaders/Blocks/DirectGrid.block
+	Private/Shaders/Blocks/DirectSurfaceReport.block
+	Private/Shaders/Blocks/DirectReport.block
+	Private/Shaders/Blocks/DirectTerms.block
+	Private/Shaders/Blocks/DirectRead.block
+	Private/Shaders/Blocks/DirectPixels.block
+	Private/Shaders/Blocks/DirectResult.block
+	Private/Shaders/Blocks/ShadowDifferentials.block
+	Private/Shaders/Blocks/ShadowOutput.block
+	Private/Shaders/Blocks/ShadowQueue.block
+	Private/Shaders/Blocks/ShadowTarget.block
+	Private/Shaders/Blocks/ShadowRead.block
+	Private/Shaders/Blocks/IndirectWork.block
+	Private/Shaders/Blocks/IndirectSurface.block
+	Private/Shaders/Blocks/IndirectSurfaceReport.block
+	Private/Shaders/Blocks/IndirectReport.block
+	Private/Shaders/Blocks/IndirectIrradiance.block
+	Private/Shaders/Blocks/IndirectRead.block
+	Private/Shaders/Blocks/IndirectShadow.block
+	Private/Shaders/Blocks/IndirectShadowReport.block
+	Private/Shaders/Blocks/IndirectResult.block
+	Private/Shaders/Blocks/IndirectPixels.block)

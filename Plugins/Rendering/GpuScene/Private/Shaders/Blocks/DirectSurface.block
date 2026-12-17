@@ -1,0 +1,3 @@
+block DirectSurface buffer readonly binding 12 cppprefix DirectSurface;
+
+uint Words[] as dlSurface;

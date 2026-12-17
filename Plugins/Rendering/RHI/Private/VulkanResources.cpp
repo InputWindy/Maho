@@ -331,6 +331,25 @@ bool FVulkanResourceManager::CreateSamplers()
 	return true;
 }
 
+bool FVulkanResourceManager::SubmitBlocking(VkCommandBuffer CommandBuffer, bool bUpload)
+{
+	if (UploadFence == VK_NULL_HANDLE || Context->HasFault()
+		|| !Context->CheckResult(vkResetFences(Device, 1, &UploadFence))) return false;
+	VkSubmitInfo Info{};
+	Info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	Info.commandBufferCount = 1;
+	Info.pCommandBuffers = &CommandBuffer;
+	if (!Context->CheckResult(vkQueueSubmit(Context->GetGraphicsQueue(), 1, &Info, UploadFence)))
+		return false;
+	if (bUpload) BlockingUploadCounter.fetch_add(1, std::memory_order_relaxed);
+	const auto Wait = vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX);
+	if (Context->CheckResult(Wait)) return true;
+	// This blocking path owns transient allocations until the queue is known idle.
+	// On device loss only teardown is legal. Never expose a failed read as data.
+	if (Wait != VK_ERROR_DEVICE_LOST) (void)Context->WaitDeviceIdle();
+	return false;
+}
+
 bool FVulkanResourceManager::CreateUploadPool()
 {
 	VkCommandPoolCreateInfo PoolInfo{};
@@ -735,10 +754,20 @@ bool FVulkanResourceManager::GetPipeline(FRHIPipelineHandle Handle, FVulkanPipel
 
 FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc)
 {
-	if (Device == VK_NULL_HANDLE || Desc.SizeBytes == 0)
+	if (Device == VK_NULL_HANDLE || !Context || Desc.SizeBytes == 0)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "CreateBuffer rejected (device={}, size={})",
 			Device != VK_NULL_HANDLE, Desc.SizeBytes);
+		return {};
+	}
+
+	// This path binds the whole buffer to one allocation. A descriptor can still
+	// expose a smaller range, which BindStorageBuffer validates independently.
+	const auto& Support = Context->Support();
+	if (Desc.SizeBytes > Support.MaxBufferSize || Desc.SizeBytes > Support.MaxMemoryAllocationSize)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "CreateBuffer size {} exceeds buffer or allocation limit ({}, {})",
+			Desc.SizeBytes, Support.MaxBufferSize, Support.MaxMemoryAllocationSize);
 		return {};
 	}
 
@@ -748,7 +777,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc
 	// BDA: every buffer created while the device enables `bufferDeviceAddress` advertises the address bit,
 	// so a shader can address it through `buffer_reference` without spending a Set 0 descriptor slot. The
 	// capability is read once here rather than at each call site.
-	const bool bDeviceAddress = (Context != nullptr) && Context->Capabilities().bBufferDeviceAddress;
+	const bool bDeviceAddress = Context->Capabilities().bBufferDeviceAddress;
 	BufferInfo.usage = ToVkBufferUsage(Desc.Usage);
 	if (bDeviceAddress)
 	{
@@ -849,16 +878,8 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 	{
 		return false;
 	}
-	// G1 ("steady state never synchronizes"): this path stages through host-visible memory, submits and
-	// WAITS a fence, so it is exactly the stall a per-frame writer must avoid. Counted here so a
-	// regression can prove the counter does not move across a steady-state frame window.
-	BlockingUploadCounter.fetch_add(1, std::memory_order_relaxed);
-	if (DestinationOffset + Data.size() > Destination.Size)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
-			DestinationOffset, Data.size(), Destination.Size);
-		return false;
-	}
+	if (!HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst)
+		|| !FitsRange(Destination.Size, DestinationOffset, Data.size())) return false;
 
 	VkBufferCreateInfo StagingInfo{};
 	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -881,7 +902,11 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 	if (StagingDetails.pMappedData != nullptr)
 	{
 		std::memcpy(StagingDetails.pMappedData, Data.data(), Data.size());
-		vmaFlushAllocation(Allocator, StagingAllocation, 0, Data.size());
+		if (!Context->CheckResult(vmaFlushAllocation(Allocator, StagingAllocation, 0, Data.size())))
+		{
+			vmaDestroyBuffer(Allocator, Staging, StagingAllocation);
+			return false;
+		}
 
 		VkCommandBufferAllocateInfo CommandAllocateInfo{};
 		CommandAllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -896,7 +921,7 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
+			if (Context->CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 			{
 				VkBufferCopy Region{};
 				Region.srcOffset = 0;
@@ -904,19 +929,9 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 				Region.size      = Data.size();
 				vkCmdCopyBuffer(CommandBuffer, Staging, Destination.Buffer, 1, &Region);
 
-				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+				if (Context->CheckResult(vkEndCommandBuffer(CommandBuffer)))
 				{
-					vkResetFences(Device, 1, &UploadFence);
-
-					VkSubmitInfo SubmitInfo{};
-					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					SubmitInfo.commandBufferCount = 1;
-					SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitBlocking(CommandBuffer, true))
 					{
 						bSucceeded = true;
 					}
@@ -956,7 +971,7 @@ bool FVulkanResourceManager::UploadBuffer(FRHIBufferHandle Handle, std::span<con
 			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer requires a persistently mapped allocation");
 			return false;
 		}
-		if (DestinationOffset + Data.size() > Entry.Size)
+		if (!FitsRange(Entry.Size, DestinationOffset, Data.size()))
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
 				DestinationOffset, Data.size(), Entry.Size);
@@ -964,8 +979,8 @@ bool FVulkanResourceManager::UploadBuffer(FRHIBufferHandle Handle, std::span<con
 		}
 		auto* Destination = static_cast<std::byte*>(Entry.MappedData) + DestinationOffset;
 		std::memcpy(Destination, Data.data(), Data.size());
-		vmaFlushAllocation(Allocator, Entry.Allocation, DestinationOffset, Data.size());
-		return true;
+		return Context->CheckResult(vmaFlushAllocation(Allocator, Entry.Allocation,
+			DestinationOffset, Data.size()));
 	}
 
 	return CopyThroughStaging(Entry, Data, DestinationOffset);
@@ -1015,7 +1030,7 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
+			if (Context->CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 			{
 				VkBufferCopy Region{};
 				Region.srcOffset = SourceOffset;
@@ -1023,21 +1038,12 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 				Region.size      = OutData.size();
 				vkCmdCopyBuffer(CommandBuffer, Source.Buffer, Staging, 1, &Region);
 
-				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+				if (Context->CheckResult(vkEndCommandBuffer(CommandBuffer)))
 				{
-					vkResetFences(Device, 1, &UploadFence);
-
-					VkSubmitInfo SubmitInfo{};
-					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					SubmitInfo.commandBufferCount = 1;
-					SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitBlocking(CommandBuffer, false)
+						&& Context->CheckResult(vmaInvalidateAllocation(Allocator, StagingAllocation,
+							0, OutData.size())))
 					{
-						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, OutData.size());
 						std::memcpy(OutData.data(), StagingDetails.pMappedData, OutData.size());
 						bSucceeded = true;
 					}
@@ -1070,7 +1076,7 @@ bool FVulkanResourceManager::ReadbackBuffer(FRHIBufferHandle Handle, std::span<s
 	{
 		return true;
 	}
-	if (SourceOffset + OutData.size() > Entry.Size)
+	if (!FitsRange(Entry.Size, SourceOffset, OutData.size()))
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "ReadbackBuffer overflow ({} + {} > {})", SourceOffset,
 			OutData.size(), Entry.Size);
@@ -1081,13 +1087,15 @@ bool FVulkanResourceManager::ReadbackBuffer(FRHIBufferHandle Handle, std::span<s
 	// thing needed is to make the GPU's writes visible to the CPU, i.e. invalidate the allocation range.
 	if (Entry.MappedData != nullptr)
 	{
-		vmaInvalidateAllocation(Allocator, Entry.Allocation, SourceOffset, OutData.size());
+		if (!Context->CheckResult(vmaInvalidateAllocation(Allocator, Entry.Allocation,
+			SourceOffset, OutData.size()))) return false;
 		std::memcpy(OutData.data(), static_cast<const std::byte*>(Entry.MappedData) + SourceOffset,
 			OutData.size());
 		return true;
 	}
 
-	return CopyBackThroughStaging(Entry, OutData, SourceOffset);
+	return HasFlag(Entry.Usage, ERHIBufferUsage::TransferSrc)
+		&& CopyBackThroughStaging(Entry, OutData, SourceOffset);
 }
 
 bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint32_t& OutWidth,
@@ -1134,7 +1142,7 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 	// G1: this IS a blocking readback (a full device idle), so it must be counted -- otherwise the "a
 	// steady-state frame performs no device readback" assertion is blind to every texture capture.
 	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
-	Context->WaitDeviceIdle();
+	if (!Context->WaitDeviceIdle()) return false;
 
 	const std::uint64_t ByteCount =
 		static_cast<std::uint64_t>(Entry.Width) * Entry.Height * 4ull;
@@ -1173,7 +1181,7 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
+			if (Context->CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 			{
 				// The caller told us the layout the image is in RIGHT NOW. A render target that was just
 				// presented is already `TransferSrc`, so the first barrier is skipped in the common case —
@@ -1206,21 +1214,12 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 						ERHITextureState::TransferSrc, CurrentState);
 				}
 
-				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+				if (Context->CheckResult(vkEndCommandBuffer(CommandBuffer)))
 				{
-					vkResetFences(Device, 1, &UploadFence);
-
-					VkSubmitInfo SubmitInfo{};
-					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					SubmitInfo.commandBufferCount = 1;
-					SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitBlocking(CommandBuffer, false)
+						&& Context->CheckResult(vmaInvalidateAllocation(Allocator, StagingAllocation,
+							0, ByteCount)))
 					{
-						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount);
 
 						OutRgba8.resize(static_cast<std::size_t>(ByteCount));
 						std::memcpy(OutRgba8.data(), StagingDetails.pMappedData,
@@ -1528,7 +1527,11 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 	if (StagingDetails.pMappedData != nullptr)
 	{
 		std::memcpy(StagingDetails.pMappedData, PixelData.data(), PixelData.size());
-		vmaFlushAllocation(Allocator, StagingAllocation, 0, PixelData.size());
+		if (!Context->CheckResult(vmaFlushAllocation(Allocator, StagingAllocation, 0, PixelData.size())))
+		{
+			vmaDestroyBuffer(Allocator, Staging, StagingAllocation);
+			return false;
+		}
 
 		VkCommandBufferAllocateInfo CommandAllocateInfo{};
 		CommandAllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1543,7 +1546,7 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
+			if (Context->CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 			{
 				// The image was created with `initialLayout = UNDEFINED` and nothing has recorded against
 				// it yet, so "discard whatever was there" is the correct source state.
@@ -1570,19 +1573,9 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
 					ERHITextureState::TransferDst, FinalState);
 
-				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+				if (Context->CheckResult(vkEndCommandBuffer(CommandBuffer)))
 				{
-					vkResetFences(Device, 1, &UploadFence);
-
-					VkSubmitInfo SubmitInfo{};
-					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					SubmitInfo.commandBufferCount = 1;
-					SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitBlocking(CommandBuffer, true))
 					{
 						bSucceeded = true;
 					}
@@ -1618,107 +1611,14 @@ bool FVulkanResourceManager::UploadTexture(FRHITextureHandle Handle,
 		return true; // nothing to upload is not an error (an empty texture stays as created)
 	}
 
-	const std::uint32_t TexelBlockBytes = GetFormatTexelBlockBytes(Entry.Format);
-	if (TexelBlockBytes == 0)
-	{
-		// `0` covers both "no host layout at all" (depth) and "unknown": a buffer -> image upload of one
-		// of those is meaningless rather than "4 bytes". A BCn format answers its BLOCK size here (8 / 16),
-		// which is why the check is `GetFormatTexelBlockBytes` and not `GetFormatBytesPerPixel`.
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected format {} (not a color format)",
-			static_cast<int>(Entry.Format));
-		return false;
-	}
-
-	if (Region.MipLevel >= Entry.MipLevels)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture mip {} out of range (texture has {})",
-			Region.MipLevel, Entry.MipLevels);
-		return false;
-	}
-
-	// `{0, 0, 0}` resolves to the WHOLE mip — the convention this interface hard-requires, because the
-	// inherited `{1, 1, 1}` default silently uploaded a single texel and produced a grey screen.
-	const std::uint32_t MipWidth  = (std::max)(1u, Entry.Width >> Region.MipLevel);
-	const std::uint32_t MipHeight = (std::max)(1u, Entry.Height >> Region.MipLevel);
-	const std::uint32_t MipDepth  = (std::max)(1u, Entry.Depth >> Region.MipLevel);
-	const bool          b3D       = Entry.Dimension == ERHITextureDimension::Texture3D;
-
 	FRHITextureCopyRegion Resolved = Region;
-	if (Resolved.Extent.Width == 0)
+	std::uint64_t Needed = 0;
+	if (!HasFlag(Entry.Usage, ERHITextureUsage::TransferDst) || FinalState == ERHITextureState::Undefined
+		|| !ResolveTextureCopy(Entry, Resolved, 0, PixelData.size(), Needed))
 	{
-		Resolved.Extent.Width = MipWidth;
-	}
-	if (Resolved.Extent.Height == 0)
-	{
-		Resolved.Extent.Height = MipHeight;
-	}
-	if (Resolved.Extent.Depth == 0)
-	{
-		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
-	}
-	if (Resolved.LayerCount == 0)
-	{
-		Resolved.LayerCount = 1;
-	}
-
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected an empty extent {}x{}x{}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
+		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected texture, region or byte count");
 		return false;
 	}
-	if (!b3D && Resolved.Extent.Depth != 1)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected extent {}x{}x{} (a 2D / cube upload is "
-			"one layer deep)", Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return false;
-	}
-	if (Resolved.BaseArrayLayer + Resolved.LayerCount > Entry.ArrayLayers)
-	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"UploadTexture rejected layers {}..{} (the texture has {})", Resolved.BaseArrayLayer,
-			Resolved.BaseArrayLayer + Resolved.LayerCount, Entry.ArrayLayers);
-		return false;
-	}
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0
-		|| Resolved.DstOffset.Z < 0
-		|| (!b3D && Resolved.DstOffset.Z != 0)
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
-	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"UploadTexture region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
-			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
-		return false;
-	}
-
-	// A cube face range is `LayerCount` images of `Width * Height * Depth` texels each; a 3D sub-block is
-	// one image of `Width * Height * Depth`. Both are exactly what `vkCmdCopyBufferToImage` consumes.
-	//
-	// Wave 2C / W2C.3: the size comes from `GetFormatLinearSize`, i.e. the ONE rule that also owns the
-	// BCn block arithmetic (`ceil(W / 4) * ceil(H / 4) * blockBytes`). A 136x136 BC1 upload is therefore
-	// 9,248 bytes and a span of 9,247 is REJECTED -- the failure mode a hand-rolled `W * H * bpp` has is
-	// a silently accepted half-texture.
-	const std::uint64_t Needed = GetFormatLinearSize(Entry.Format, Resolved.Extent.Width,
-		Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.LayerCount);
-	if (Needed == 0)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture could not size a {}x{}x{} x{} upload of format {}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth,
-			Resolved.LayerCount, static_cast<int>(Entry.Format));
-		return false;
-	}
-	if (static_cast<std::uint64_t>(PixelData.size()) < Needed)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture pixel span too small ({} < {} bytes)",
-			PixelData.size(), Needed);
-		return false;
-	}
-
-	// `Region.SrcOffset` is unused for a buffer -> image upload: the pixel span IS the source region,
-	// packed row-major, and `DstOffset` decides where it lands inside the mip.
 	return CopyThroughStagingToImage(Entry, PixelData.first(static_cast<std::size_t>(Needed)),
 		Resolved, FinalState);
 }
@@ -1766,22 +1666,14 @@ bool FVulkanResourceManager::GenerateTextureMipmaps(FRHITextureHandle Handle,
 	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
+	if (Context->CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 	{
 		(void)RecordMipmapChain(CommandBuffer, Entry.Image, Entry.Aspect, Entry.Width, Entry.Height,
 			Entry.MipLevels, CurrentState, FinalState);
 
-		if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+		if (Context->CheckResult(vkEndCommandBuffer(CommandBuffer)))
 		{
-			vkResetFences(Device, 1, &UploadFence);
-
-			VkSubmitInfo SubmitInfo{};
-			SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			SubmitInfo.commandBufferCount = 1;
-			SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-			if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence) == VK_SUCCESS
-				&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+			if (SubmitBlocking(CommandBuffer, true))
 			{
 				bSucceeded = true;
 			}
@@ -2475,9 +2367,16 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	}
 	if (!bHasColor && !bHasDepth)
 	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"CreateGraphicsPipeline needs a color format, a depth format, or both");
-		return {};
+		// Raster-only pass. See docs/ue_distill/RenderStorageRaster.md.
+		if (!ValidRasterLayout(Desc) || !Context || !Context->Support().Raster.bSingleSampleNoAttachments
+			|| !Context->Support().Raster.bFragmentStoresAndAtomics
+			|| Desc.PushConstantBytes > Context->Capabilities().MaxPushConstantBytes)
+		{
+			MAHO_LOG_ERROR("RHI.Resources",
+				"CreateGraphicsPipeline('{}') invalid or unsupported attachment-free raster state",
+				Desc.DebugName);
+			return {};
+		}
 	}
 	if (Desc.FragmentSpirv.empty() && bHasColor)
 	{
@@ -2865,6 +2764,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
 	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.bCompute                   = false;
+	Entry.bStorageRaster             = !bHasColor && !bHasDepth;
 	return Pipelines.Add(Entry);
 }
 

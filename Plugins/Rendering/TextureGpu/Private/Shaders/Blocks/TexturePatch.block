@@ -1,0 +1,3 @@
+block TexturePatch buffer binding 18 cppprefix TexturePatch;
+
+uint Words[] as vtTable;

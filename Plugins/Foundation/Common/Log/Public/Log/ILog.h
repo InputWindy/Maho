@@ -27,7 +27,7 @@ enum class ELogLevel : std::uint8_t
 
 /// @brief Which console stream the synchronous copy of every log line goes to.
 ///
-/// The rotating FILE sink is unaffected: it always receives every line. Only the console mirror is
+/// The rotating file sink, if enabled, is independent. Only the console mirror is
 /// switchable, and the reason is a protocol one rather than a cosmetic one -- an MCP client that mounts
 /// the engine as a CHILD PROCESS parses the child's `stdout` line by line, so a single `[INFO ] ...` line
 /// written there breaks the JSON-RPC 2.0 stream. A stdio host therefore selects `Stderr` (or `None`) and
@@ -36,7 +36,15 @@ enum class ELogConsoleStreamType : std::uint8_t
 {
 	Stdout = 0, ///< default: the process `stdout` (100% backwards compatible with every existing host)
 	Stderr = 1, ///< `stderr`: the stream an MCP `stdio` client does NOT parse as protocol
-	None   = 2, ///< no console mirror at all (the rotating file still gets everything)
+	None   = 2, ///< no console mirror at all
+};
+
+/// Optional host policy for the installation batch. Register before startup, unregister when the
+/// batch returns. Log copies the values and never retains the host pointer or changes the CVar.
+struct FLogStartupOptions
+{
+	ELogConsoleStreamType ConsoleStream = ELogConsoleStreamType::Stdout;
+	bool bLogToFile = true;
 };
 
 struct FLogEntry
@@ -60,10 +68,8 @@ public:
 
 	/// @brief Selects where the console copy goes (`stdout` by default).
 	///
-	/// A `stdio` MCP host MUST call `SetConsoleStream(ELogConsoleStreamType::Stderr)` before it starts
-	/// serving, and should additionally export `MAHO_LOG_STDERR=1` BEFORE the plugin batch is installed --
-	/// that environment variable is read by `Log.dll` itself, so even the very first line of the process
-	/// (the batch's own install diagnostics) never lands on `stdout`.
+	/// Hosts reserving stdout for a protocol can register FLogStartupOptions before the batch.
+	/// Without a policy the configuration variable and legacy environment seed apply as usual.
 	///
 	/// @note Thread safe: the log writer runs on its own thread, so the selection is one atomic.
 	virtual void SetConsoleStream(ELogConsoleStreamType StreamType) noexcept = 0;

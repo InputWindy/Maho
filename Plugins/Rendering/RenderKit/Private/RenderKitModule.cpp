@@ -2956,6 +2956,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 	}
 	if (Atmosphere != nullptr && Atmosphere->IsInitialized())
 	{
+		Atmosphere->TrackFrame(RDG, Advance.Slot);
 		const Maho::FAtmosphereFrameDesc SkyFrame = Owner.BuildAtmosphereFrameDesc(Extent);
 		(void)RDG.AddPass("Atmosphere.SkyPass",
 			[Hdr, Depth, SkyFrame](IRDGPassBuilder& Pass) -> FRDGExecuteFn
@@ -2971,18 +2972,27 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 					IRHI* const Rhi = GetRHI();
 					if (Service == nullptr || Rhi == nullptr)
 					{
+						Context.CommandList.FailRecording();
 						return;
 					}
 					// The LUTs are re-baked only when the sun / parameters changed (a static-sun frame pays
 					// three ~0.05 ms dispatches at most), and the sky then fetches the view LUT.
-					(void)Service->UpdatePrecomputedLuts(*Rhi, Context.CommandList);
+					if (!Service->UpdatePrecomputedLuts(*Rhi, Context.CommandList))
+					{
+						Context.CommandList.FailRecording();
+						return;
+					}
 
 					Maho::FAtmosphereSkyPassDesc Desc{};
 					Desc.Frame        = SkyFrame;
 					Desc.ColorTarget  = Context.GetRHITexture(Hdr);
 					Desc.DepthTarget  = Context.GetRHITexture(Depth);
 					Desc.ColorFormat  = KHdrSceneColorFormat;
-					(void)Service->RecordSkyPass(*Rhi, Context.CommandList, Desc);
+					if (!Service->RecordSkyPass(*Rhi, Context.CommandList, Desc))
+					{
+						Context.CommandList.FailRecording();
+						return;
+					}
 				};
 			});
 	}
@@ -3074,6 +3084,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 						IRHI* const Rhi = GetRHI();
 						if (Service == nullptr || Rhi == nullptr || !Service->IsInitialized())
 						{
+							Context.CommandList.FailRecording();
 							return;
 						}
 						const FRHITextureHandle Source = Context.GetRHITexture(Hdr);
@@ -3081,6 +3092,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 						const FRHITextureHandle Color = Context.GetRHITexture(Fogged);
 						if (!Source.IsValid() || !SceneDepth.IsValid() || !Color.IsValid())
 						{
+							Context.CommandList.FailRecording();
 							return;
 						}
 
@@ -3119,9 +3131,12 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 						// fog wash". A consumer must consume; the DEGRADE lives in the producer, which counts
 						// the failed fit and publishes zero cascades itself (see `BuildAtmosphereFrameDesc`).
 
-						// 1) the volume. A failure leaves the PREVIOUS frame's integrated volume bound,
-						//    which `ApplyFog` then samples -- a stale-but-valid read, never a hole.
-						(void)Service->RenderFroxelVolume(Frame, *Rhi, Context.CommandList);
+						// 1) The composite requires this frame’s integrated volume.
+						if (!Service->RenderFroxelVolume(Frame, *Rhi, Context.CommandList))
+						{
+							Context.CommandList.FailRecording();
+							return;
+						}
 
 						// 2) the composite into the transient HDR target.
 						Maho::FAtmosphereFogPassDesc Desc{};
@@ -3130,7 +3145,11 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 						Desc.DepthTexture = SceneDepth;
 						Desc.ColorTarget = Color;
 						Desc.ColorFormat = KHdrSceneColorFormat;
-						(void)Service->RecordApplyFog(*Rhi, Context.CommandList, Desc);
+						if (!Service->RecordApplyFog(*Rhi, Context.CommandList, Desc))
+						{
+							Context.CommandList.FailRecording();
+							return;
+						}
 					};
 				});
 		}
@@ -3210,6 +3229,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 		}
 
 		const Maho::ERHIFormat LdrFormat = Maho::ERHIFormat::R8G8B8A8_UNorm;
+		Post->TrackFrame(RDG, Advance.Slot);
 		(void)RDG.AddPass("RenderKit.HdrPostProcess",
 			[this, HdrForChain, Depth, Ldr, Extent, LdrFormat, bTaa, Contract](
 				IRDGPassBuilder& Pass) -> FRDGExecuteFn
@@ -3228,6 +3248,7 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 					IRHI* const Rhi = GetRHI();
 					if (Service == nullptr || Rhi == nullptr)
 					{
+						Context.CommandList.FailRecording();
 						return;
 					}
 					Maho::FPostProcessFrameDesc Frame;
@@ -3248,10 +3269,13 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 						Frame.PrevJitterPixels = Contract.PrevJitterPixels;
 						Frame.bResetTaaHistory = Contract.bResetHistory;
 					}
-					// A failure here leaves the LDR target at the frame's clear value, which is a COUNTED
-					// degradation the caller can see: `RecordPostProcess` logs its own reason.
+					// The LDR target is a required output of this pass.
 					const std::uint64_t TaaPassesBefore = Service->GetStats().TaaPasses;
-					(void)Service->RecordPostProcess(*Rhi, Context.CommandList, Frame);
+					if (!Service->RecordPostProcess(*Rhi, Context.CommandList, Frame))
+					{
+						Context.CommandList.FailRecording();
+						return;
+					}
 					Owner.bHdrUsesTaa = Service->GetStats().TaaPasses > TaaPassesBefore;
 				};
 			});
@@ -3277,16 +3301,19 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 			{
 				if (!ResolvePipeline.IsValid() || Context.Slot >= SlotCount)
 				{
+					Context.CommandList.FailRecording();
 					return;
 				}
 				const FRHIBufferHandle Buffer = UniformBuffers[Context.Slot];
 				if (!Buffer.IsValid())
 				{
+					Context.CommandList.FailRecording();
 					return;
 				}
 				IRHI* const Rhi = GetRHI();
 				if (Rhi == nullptr)
 				{
+					Context.CommandList.FailRecording();
 					return;
 				}
 
@@ -3296,8 +3323,12 @@ void FRenderKitModule::FHdrResolveFeature::SetupPasses(IRDGBuilder& RDG, const F
 				Local.Viewport = FVec4{ static_cast<float>(Extent.Width),
 					static_cast<float>(Extent.Height), 1.0f / static_cast<float>(Extent.Width),
 					1.0f / static_cast<float>(Extent.Height) };
-				(void)Rhi->UploadBuffer(Buffer,
-					std::as_bytes(std::span<const FHdrResolveUniforms>(&Local, 1)));
+				if (!Rhi->UploadBuffer(Buffer,
+					std::as_bytes(std::span<const FHdrResolveUniforms>(&Local, 1))))
+				{
+					Context.CommandList.FailRecording();
+					return;
+				}
 
 				IRHICommandList& Commands = Context.CommandList;
 				FRHIRenderingColorAttachment ColorAttachment{};

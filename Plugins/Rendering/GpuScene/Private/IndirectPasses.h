@@ -1,0 +1,104 @@
+/// Material-independent incident energy. Evaluate the sky against the
+/// winning surface, then add its irradiance to the post-visibility RGB.
+/// See docs/ue_distill/RenderSkyIrradiance.md.
+#pragma once
+
+#include "IndirectPublication.h"
+
+namespace Maho::GpuScene::Detail::Indirect
+{
+using namespace Vertex;
+
+#include "IndirectWork.generated.h"
+#include "IndirectSurface.generated.h"
+#include "IndirectSurfaceReport.generated.h"
+#include "IndirectReport.generated.h"
+#include "IndirectIrradiance.generated.h"
+#include "IndirectRead.generated.h"
+#include "IndirectShadow.generated.h"
+#include "IndirectShadowReport.generated.h"
+#include "IndirectResult.generated.h"
+#include "IndirectPixels.generated.h"
+
+struct FIndirectWork
+{
+	U32 SceneLo, SceneHi, GeometryLo, GeometryHi, TextureLo, TextureHi, RevisionLo, RevisionHi;
+	U32 View, Width, Height, SkyLo, SkyHi, Present;
+	U32 Red, Green, Blue, LowerRed, LowerGreen, LowerBlue, Intensity;
+};
+
+static_assert(KIndirectWorkBlockBytes==sizeof(FIndirectWork) && KIndirectWorkBlockBytes==84 &&
+	KIndirectWorkOffset_SceneLo==offsetof(FIndirectWork,SceneLo) &&
+	KIndirectWorkOffset_SceneHi==offsetof(FIndirectWork,SceneHi) &&
+	KIndirectWorkOffset_GeometryLo==offsetof(FIndirectWork,GeometryLo) &&
+	KIndirectWorkOffset_GeometryHi==offsetof(FIndirectWork,GeometryHi) &&
+	KIndirectWorkOffset_TextureLo==offsetof(FIndirectWork,TextureLo) &&
+	KIndirectWorkOffset_TextureHi==offsetof(FIndirectWork,TextureHi) &&
+	KIndirectWorkOffset_RevisionLo==offsetof(FIndirectWork,RevisionLo) &&
+	KIndirectWorkOffset_RevisionHi==offsetof(FIndirectWork,RevisionHi) &&
+	KIndirectWorkOffset_View==offsetof(FIndirectWork,View) &&
+	KIndirectWorkOffset_Width==offsetof(FIndirectWork,Width) &&
+	KIndirectWorkOffset_Height==offsetof(FIndirectWork,Height) &&
+	KIndirectWorkOffset_SkyLo==offsetof(FIndirectWork,SkyLo) &&
+	KIndirectWorkOffset_SkyHi==offsetof(FIndirectWork,SkyHi) &&
+	KIndirectWorkOffset_Present==offsetof(FIndirectWork,Present) &&
+	KIndirectWorkOffset_Red==offsetof(FIndirectWork,Red) &&
+	KIndirectWorkOffset_Green==offsetof(FIndirectWork,Green) &&
+	KIndirectWorkOffset_Blue==offsetof(FIndirectWork,Blue) &&
+	KIndirectWorkOffset_LowerRed==offsetof(FIndirectWork,LowerRed) &&
+	KIndirectWorkOffset_LowerGreen==offsetof(FIndirectWork,LowerGreen) &&
+	KIndirectWorkOffset_LowerBlue==offsetof(FIndirectWork,LowerBlue) &&
+	KIndirectWorkOffset_Intensity==offsetof(FIndirectWork,Intensity));
+static_assert(KIndirectSurfaceBinding==KStorageBufferBindingBase &&
+	KIndirectSurfaceReportBinding==KStorageBufferBindingBase+1 && KIndirectReportBinding==KStorageBufferBindingBase+2 &&
+	KIndirectIrradianceBinding==KStorageBufferBindingBase+3 && KIndirectReadBinding==KStorageBufferBindingBase &&
+	KIndirectShadowBinding==KStorageBufferBindingBase+1 && KIndirectShadowReportBinding==KStorageBufferBindingBase+2 &&
+	KIndirectResultBinding==KStorageBufferBindingBase+3 && KIndirectPixelsBinding==KStorageBufferBindingBase+4);
+static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWords==8 &&
+	KDirectVersion==1 && KDirectHeaderWords==32 && KDirectPixelWords==4 &&
+	KIndirectVersion==1 && KIndirectHeaderWords==32 && KIndirectPixelWords==4);
+
+struct FIndirectPasses
+{
+	FRHIComputePipelineHandle Evaluate, Compose;
+
+	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,std::string& Error)
+	{
+		const FComputePrograms Build{Render,Library,KIndirectWorkBlockBytes,Error};
+		return Build("GpuScene.Indirect.Evaluate",4,false,Evaluate) &&
+			Build("GpuScene.Indirect.Compose",5,false,Compose);
+	}
+
+	bool Add(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,FIndirectFrame& F) const
+	{
+		const U32 Pixels = F.Width*F.Height;
+		const auto Memory = ERHIMemoryUsage::GpuOnly;
+		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
+		F.Report = G.CreateTransientBuffer({ReportBytes,Usage|EUsage::TransferDst,Memory,"Indirect.Report"});
+		F.Irradiance = G.CreateTransientBuffer({PixelBytes(Pixels),Usage,Memory,"Indirect.Irradiance"});
+		F.Pixels = G.CreateTransientBuffer({PixelBytes(Pixels),Usage,Memory,"Indirect.Pixels"});
+		if (!F.Report.IsValid() || !F.Irradiance.IsValid() || !F.Pixels.IsValid()) return false;
+		// Both full-size buffers are overwritten, including uncovered pixels.
+		if (!G.AddPass("Indirect.Reset",[Report=F.Report](IRDGPassBuilder& B)->FRDGExecuteFn
+			{
+				B.WriteBuffer(Report,EState::TransferDst);
+				return [Report](const FRDGPassContext& C)
+				{
+					C.CommandList.FillBuffer(C.GetRHIBuffer(Report),0,ReportBytes,0);
+				};
+			}).IsValid()) return false;
+
+		const auto P = F.Sky.Parameters();
+		const FIndirectWork Work{Lo(F.SceneSnapshot),Hi(F.SceneSnapshot),Lo(F.GeometrySnapshot),Hi(F.GeometrySnapshot),
+			Lo(F.TextureSnapshot),Hi(F.TextureSnapshot),Lo(F.Revision),Hi(F.Revision),
+			F.View,F.Width,F.Height,Lo(F.Sky.Revision),Hi(F.Sky.Revision),F.Sky.Present?1u:0u,
+			P[0],P[1],P[2],P[3],P[4],P[5],P[6]};
+		const U32 Groups = (Pixels+63u)/64u;
+		const FKernel Sky{Evaluate,{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance},
+			4,(1u<<2)|(1u<<3),{},{},Groups};
+		const FKernel Sum{Compose,{F.Irradiance,Visible.ShadowPixels,Visible.ShadowReport,F.Report,F.Pixels},
+			5,(1u<<3)|(1u<<4),{},{},Groups};
+		return Sky.Add(G,"Indirect.Evaluate",Work) && Sum.Add(G,"Indirect.Compose",Work);
+	}
+};
+} // namespace Maho::GpuScene::Detail::Indirect

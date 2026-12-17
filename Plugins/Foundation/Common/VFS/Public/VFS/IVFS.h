@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Maho
@@ -125,6 +126,38 @@ public:
 		std::vector<std::string>& OutRelativePaths) const = 0;
 };
 
+/// @brief One resolved backend and file. Mount changes never redirect later reads.
+/// The backend is kept alive across unmount, so release this value before unloading its DLL.
+/// This pins resolution, not the contents of a mutable file. Consumers verify their own digests.
+class FVFSRangeSource
+{
+public:
+	FVFSRangeSource() = default;
+	FVFSRangeSource(std::shared_ptr<const IVFSBackend> InBackend, std::string InPath, std::uint64_t InSize)
+		: Backend(std::move(InBackend)), Path(std::move(InPath)), Size(InSize) {}
+
+	[[nodiscard]] std::uint64_t GetSize() const noexcept { return Size; }
+
+	[[nodiscard]] bool ReadExact(std::uint64_t Offset, std::size_t Count, std::vector<std::byte>& Out) const
+	{
+		Out.clear();
+		std::uint64_t Current = 0;
+		if (!Backend || Offset > Size || Count > Size - Offset
+			|| !Backend->GetFileSize(Path, Current) || Current != Size
+			|| !Backend->ReadFileRange(Path, Offset, Count, Out) || Out.size() != Count)
+		{
+			Out.clear();
+			return false;
+		}
+		return true;
+	}
+
+private:
+	std::shared_ptr<const IVFSBackend> Backend;
+	std::string Path;
+	std::uint64_t Size = 0;
+};
+
 /// @brief The virtual file system service: a priority-ordered mount table over N storage mechanisms.
 ///
 /// Mount resolution is "highest `Priority` wins; at equal priority the LATER mount wins", which is
@@ -217,6 +250,9 @@ public:
 	/// @brief Packs `Entries` into an in-memory `.mpak` image (`false` for the same reasons).
 	virtual bool BuildPakBytes(std::span<const FVFSPakEntryInput> Entries,
 		std::vector<std::byte>& OutPakBytes) const = 0;
+
+	/// Resolve once. An unreadable file at high priority shadows all lower copies.
+	[[nodiscard]] virtual bool OpenRangeSource(std::string_view VirtualPath, FVFSRangeSource& Out) const = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the virtual file system (`nullptr` when `VFS` is not installed).

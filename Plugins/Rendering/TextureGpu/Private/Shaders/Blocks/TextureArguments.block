@@ -1,0 +1,3 @@
+block TextureArguments buffer binding 13 cppprefix TextureArguments;
+
+uint Words[] as vtArgs;

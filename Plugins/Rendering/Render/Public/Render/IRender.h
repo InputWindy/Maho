@@ -67,9 +67,8 @@ inline constexpr std::uint32_t KInvalidMeshId = 0xFFFFFFFFu;
 /// @brief One RDG pass's REAL GPU duration, as measured by `VkQueryPool(TIMESTAMP)`.
 ///
 /// The pair of queries is written by `RDGBuilder` around the pass's command list (start before the
-/// derived barriers, end after the pass body), and the duration is computed one ring cycle later from
-/// the ticks `IRHI::ReadFrameTimestamps` copied out AFTER the slot fence was waited. Nothing here is a
-/// CPU-side estimate: `DurationMs` is the interval the GPU itself spent executing that pass's commands.
+/// derived barriers, end after the pass body). TOP to BOTTOM intervals can include pipeline waits
+/// and overlap other passes. They must not be summed to infer a frame time.
 struct FRDGPassGpuTiming
 {
 	/// @brief The pass name as it was submitted (`"MeshFeature.DrawMeshes"`, ...).
@@ -91,7 +90,7 @@ struct FRDGPassGpuTiming
 struct FRDGTextureHandle
 {
 	std::uint32_t Index      = 0;
-	std::uint32_t Generation = 0;
+	std::uint64_t Generation = 0;
 
 	[[nodiscard]] constexpr bool IsValid() const noexcept
 	{
@@ -106,7 +105,7 @@ struct FRDGTextureHandle
 struct FRDGBufferHandle
 {
 	std::uint32_t Index      = 0;
-	std::uint32_t Generation = 0;
+	std::uint64_t Generation = 0;
 
 	[[nodiscard]] constexpr bool IsValid() const noexcept
 	{
@@ -133,12 +132,16 @@ struct FRDGPassContext
 
 	[[nodiscard]] FRHITextureHandle GetRHITexture(FRDGTextureHandle Handle) const noexcept
 	{
-		return (ResolveTexture != nullptr) ? ResolveTexture(ResolveUserData, Handle) : FRHITextureHandle{};
+		const auto Result = ResolveTexture ? ResolveTexture(ResolveUserData, Handle) : FRHITextureHandle{};
+		if (!Result.IsValid()) CommandList.FailRecording();
+		return Result;
 	}
 
 	[[nodiscard]] FRHIBufferHandle GetRHIBuffer(FRDGBufferHandle Handle) const noexcept
 	{
-		return (ResolveBuffer != nullptr) ? ResolveBuffer(ResolveUserData, Handle) : FRHIBufferHandle{};
+		const auto Result = ResolveBuffer ? ResolveBuffer(ResolveUserData, Handle) : FRHIBufferHandle{};
+		if (!Result.IsValid()) CommandList.FailRecording();
+		return Result;
 	}
 };
 
@@ -795,6 +798,19 @@ class IRDGBuilder
 public:
 	virtual ~IRDGBuilder() = default;
 
+	/// @brief Setup thread. Reject this graph, including any passes already recorded.
+	/// A recording callback instead calls CommandList.FailRecording(). An omitted execute
+	/// body is an error. For a barrier-only pass, supply an explicit empty callable.
+	virtual void FailFrame() noexcept = 0;
+
+	/// @brief Setup thread. Resolve speculative producer state once all recording tasks
+	/// are joined, before the host can finish waiting for the submit task. Epoch zero
+	/// undoes the batch in reverse registration order. Nonzero publishes it in order.
+	/// The callback may run on the submit worker. Never record, wait or edit the graph
+	/// from the callback, and keep the captured owners alive through that CPU join.
+	/// Submission is not GPU completion. External layouts advance only on acceptance.
+	virtual void OnFrameSubmitted(TUniqueFunction<void(const FRHIFrameReceipt&)> Callback) = 0;
+
 	/// @brief Adds one render pass task to the host's single flat `FTaskSystem`.
 	/// @param Name    Pass name (trace / debug label).
 	/// @param SetupFn Called immediately with an `IRDGPassBuilder`; returns the execute body that runs on
@@ -845,7 +861,8 @@ public:
 	/// @param InitialState The layout the texture is in on entry. Unlike a named target, this is NOT reset
 	///                     to `Undefined`: a history buffer really is in `ShaderRead` when the frame starts.
 	/// @return A frame-local RDG handle. Importing the SAME texture twice in one frame is idempotent and
-	///         returns the same handle; an invalid texture / budget exhaustion returns an invalid handle.
+	///         returns the same handle. Conflicting descriptors or entry states, invalid input or exhausted
+	///         capacity reject the entire graph and return an invalid handle.
 	/// @note Setup-phase only; the RDG never destroys an external texture.
 	[[nodiscard]] virtual FRDGTextureHandle ImportExternalTexture(std::string_view Name,
 		FRHITextureHandle Texture, const FRHITextureDesc& Desc,
@@ -1099,14 +1116,11 @@ public:
 
 	/// @brief Copies the GPU timings of the most recently completed profiled frame.
 	///
-	/// Filled from the timestamps `RDGBuilder` records around every pass: the ticks are read back
-	/// asynchronously when their ring slot is reused (`IRHI::ReadFrameTimestamps`, after that slot's
-	/// fence was waited), then converted with `IRHI::GetTimestampPeriodNs`. There is NO
-	/// `vkDeviceWaitIdle` anywhere on this path.
+	/// At slot reuse the admission task converts the retired receipt's timestamps. For exact
+	/// per-submission reads (including the last round of slots) use IRenderTimingsV1.
 	///
-	/// @param OutTimings Cleared, then filled with one entry per pass of that frame, in submission order.
-	///        An empty result means "no frame has completed a full profiling round yet" (or the device
-	///        cannot write timestamps at all), never "timing failed".
+	/// @param OutTimings Cleared, then filled with the measured passes in submission order.
+	///        Empty when that round has no usable measurements.
 	/// @return `true` when at least one pass timing is available.
 	/// @note Thread safe: the published list is swapped under a lock, and the vector is copied out.
 	virtual bool GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const = 0;
@@ -1134,6 +1148,13 @@ public:
 	/// any tasks it scheduled before releasing the CPU scene or its resources.
 	[[nodiscard]] virtual FTaskHandle GetLastSubmitTaskHandle() const noexcept = 0;
 
+	/// @brief Read after waiting the last submit task and before the next BuildFrame.
+	/// A zero epoch means no GPU work was accepted, even when a join task exists.
+	/// A nonzero epoch stays valid on presentation failure. Check the device generation
+	/// and actual GPU completion before recycling storage. On an invalid task handle
+	/// BuildFrame itself has already joined any recording work it started.
+	[[nodiscard]] virtual FRHIFrameReceipt GetLastFrameReceipt() const noexcept = 0;
+
 	/// @brief Whether `Initialize` has completed.
 	[[nodiscard]] virtual bool IsInitialized() const noexcept = 0;
 
@@ -1158,6 +1179,90 @@ public:
 [[nodiscard]] inline IRenderService* GetRenderService() noexcept
 {
 	return GetService<IRenderService>();
+}
+
+/// @brief Upper bounds on graph declarations across all features in one frame.
+/// Count distinct buffers and textures (including external imports) and all feature passes.
+/// Render adds existing named targets and a possible present pass. Include names created during
+/// setup in Textures. The plan reserves CPU records and sizes optional timestamp storage.
+/// Actual render targets and buffers are still allocated from their declarations.
+struct FRDGPlan
+{
+	std::uint64_t Buffers{};
+	std::uint64_t Textures{};
+	std::uint64_t Passes{};
+};
+
+/// @brief Optional companion to IRenderService. Keeps the original service vtable intact.
+class IRenderGraphPlanV1
+{
+public:
+	virtual ~IRenderGraphPlanV1() = default;
+
+	/// Same frame, wait and receipt contract as IRenderService::BuildFrame. An unrepresentable
+	/// plan is rejected before feature setup with no submit task and a zero receipt. Underestimates
+	/// still use available capacity and follow the usual fail-frame path on exhaustion.
+	virtual void BuildPlannedFrame(FTaskSystem& System, const FFrameAdvance& Adv, FRDGPlan Plan) = 0;
+};
+
+[[nodiscard]] inline IRenderGraphPlanV1* GetRenderGraphPlan() noexcept
+{
+	return GetService<IRenderGraphPlanV1>();
+}
+
+/// Two query indices per pass. Test before multiplying even for 64-bit forecasts.
+[[nodiscard]] constexpr bool TimestampQueryCount(std::uint64_t Passes, std::uint32_t& Count) noexcept
+{
+	Count = 0;
+	if (Passes > UINT32_MAX / 2u) return false;
+	Count = static_cast<std::uint32_t>(Passes * 2u);
+	return true;
+}
+
+/// Both endpoints must be available. The interval must be shorter than one counter period.
+/// Equal timestamps are valid, and unsigned subtraction handles the 64-bit wrap directly.
+[[nodiscard]] constexpr bool TimestampDelta(std::uint64_t Start, std::uint64_t End,
+	std::uint32_t ValidBits, std::uint64_t& Delta) noexcept
+{
+	Delta = 0;
+	if (!ValidBits || ValidBits > 64u) return false;
+	Delta = (End - Start) & (UINT64_MAX >> (64u - ValidBits));
+	return true;
+}
+
+struct FRDGTimedPass
+{
+	std::string PassName;
+	std::uint32_t View{}; // 0 for work shared across views.
+};
+
+struct FRDGTimingSnapshot
+{
+	std::uint64_t FrameNumber{};
+	FRHITimestampSnapshot Queries;
+	// Pass i owns endpoints 2*i and 2*i+1. Check both availability bytes before conversion.
+	std::vector<FRDGTimedPass> Passes;
+};
+
+/// Optional companion to IRenderService. See docs/ue_distill/RenderTimestampQueries.md.
+class IRenderTimingsV1
+{
+public:
+	virtual ~IRenderTimingsV1() = default;
+
+	/// Serial setup only. Tags subsequent AddPass calls on this open graph, until changed.
+	/// The owner restores 0 for shared work. Each graph opens with view 0.
+	virtual bool SetTimingView(IRDGBuilder& Graph, std::uint32_t View) = 0;
+
+	/// Frame owner only, after joining the submit task and before admitting this slot again.
+	/// Never waits for the GPU. Returns a copy for the exact completed receipt, including any
+	/// unavailable endpoints. False clears Out (unsupported, pending, stale or failed).
+	virtual bool ReadGpuTimings(const FRHIFrameReceipt& Receipt, FRDGTimingSnapshot& Out) = 0;
+};
+
+[[nodiscard]] inline IRenderTimingsV1* GetRenderTimings() noexcept
+{
+	return GetService<IRenderTimingsV1>();
 }
 
 } // namespace Maho

@@ -31,6 +31,10 @@ namespace Maho::RHI
 /// @brief What the physical device itself can do, independent of the requested ceiling.
 struct FVulkanDeviceSupport
 {
+	VkPhysicalDeviceLimits Limits{};
+	VkDeviceSize MaxBufferSize{};
+	VkDeviceSize MaxMemoryAllocationSize{};
+	FRHIRasterCapabilities Raster{};
 	ERHIFeatureLevel HardwareLevel        = ERHIFeatureLevel::Desktop;
 	bool             bDynamicRendering    = false;
 	bool             bSynchronization2    = false;
@@ -142,9 +146,22 @@ public:
 	}
 
 	/// @brief `vkDeviceWaitIdle` (no-op on a torn-down context).
-	void WaitDeviceIdle() const;
+	bool WaitDeviceIdle() const;
+	[[nodiscard]] std::uint64_t GetWaitIdleCount() const noexcept
+	{
+		return WaitIdleCount.load(std::memory_order_relaxed);
+	}
+	void Invalidate() const noexcept { bFault.store(true, std::memory_order_release); }
+	[[nodiscard]] bool HasFault() const noexcept { return bFault.load(std::memory_order_acquire); }
+	[[nodiscard]] bool CheckResult(VkResult Result) const noexcept
+	{
+		if (Result == VK_ERROR_DEVICE_LOST) Invalidate();
+		return Result == VK_SUCCESS;
+	}
 
 private:
+	mutable std::atomic<bool> bFault{};
+	mutable std::atomic<std::uint64_t> WaitIdleCount{};
 	/// @brief One candidate produced by the hardware probe (before a surface exists).
 	struct FProbeCandidate
 	{

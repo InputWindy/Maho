@@ -37,6 +37,7 @@
 ///       lets `<Asset/IAsset.h>` include THIS one for `FAssetGuid` without a cycle.
 #pragma once
 
+#include <BinaryData/ByteStream.h>
 #include <Core/Base/TypeToken.h>
 
 #include <algorithm>
@@ -116,37 +117,10 @@ namespace AssetContainerDetail
 	return Value ^ (Value >> 31);
 }
 
-/// @brief Appends one byte (the writers below all emit little-endian field values).
-inline void AppendByte(std::vector<std::byte>& Out, std::uint8_t Value)
-{
-	Out.push_back(static_cast<std::byte>(Value));
-}
-
-/// @brief Appends a 32-bit little-endian value.
-inline void AppendU32(std::vector<std::byte>& Out, std::uint32_t Value)
-{
-	for (int Shift = 0; Shift < 32; Shift += 8)
-	{
-		AppendByte(Out, static_cast<std::uint8_t>((Value >> Shift) & 0xFFu));
-	}
-}
-
-/// @brief Appends a 64-bit little-endian value.
-inline void AppendU64(std::vector<std::byte>& Out, std::uint64_t Value)
-{
-	for (int Shift = 0; Shift < 64; Shift += 8)
-	{
-		AppendByte(Out, static_cast<std::uint8_t>((Value >> Shift) & 0xFFu));
-	}
-}
-
-/// @brief Appends one 32-bit float (its IEEE-754 bit pattern, little endian).
-inline void AppendF32(std::vector<std::byte>& Out, float Value)
-{
-	std::uint32_t Bits = 0;
-	std::memcpy(&Bits, &Value, sizeof(Bits));
-	AppendU32(Out, Bits);
-}
+using BinaryData::AppendByte;
+using BinaryData::AppendU32;
+using BinaryData::AppendU64;
+using BinaryData::AppendF32;
 
 /// @brief Appends a length-prefixed UTF-8 string (`u32` length + bytes).
 inline void AppendString(std::vector<std::byte>& Out, std::string_view Text)
@@ -163,99 +137,32 @@ inline void AppendGuid(std::vector<std::byte>& Out, const FAssetGuid& Guid)
 	AppendU64(Out, Guid.Low);
 }
 
-/// @brief Bounds-checked little-endian reader over an immutable byte view.
-class FByteReader
+/// @brief Adds the asset-specific string and GUID records to the shared scalar reader.
+class FByteReader : public BinaryData::FByteReader
 {
 public:
-	explicit FByteReader(std::span<const std::byte> InBytes) noexcept : Bytes(InBytes) {}
+	using BinaryData::FByteReader::FByteReader;
 
-	[[nodiscard]] bool ReadU32(std::uint32_t& Out) noexcept
-	{
-		if (!Has(4))
-		{
-			return false;
-		}
-		Out = 0;
-		for (int Shift = 0; Shift < 32; Shift += 8)
-		{
-			Out |= static_cast<std::uint32_t>(ByteAt(Cursor++)) << Shift;
-		}
-		return true;
-	}
-
-	[[nodiscard]] bool ReadU64(std::uint64_t& Out) noexcept
-	{
-		if (!Has(8))
-		{
-			return false;
-		}
-		Out = 0;
-		for (int Shift = 0; Shift < 64; Shift += 8)
-		{
-			Out |= static_cast<std::uint64_t>(ByteAt(Cursor++)) << Shift;
-		}
-		return true;
-	}
-
-	[[nodiscard]] bool ReadF32(float& Out) noexcept
-	{
-		std::uint32_t Bits = 0;
-		if (!ReadU32(Bits))
-		{
-			return false;
-		}
-		std::memcpy(&Out, &Bits, sizeof(Out));
-		return true;
-	}
+	[[nodiscard]] std::size_t GetCursor() const noexcept { return Position(); }
 
 	[[nodiscard]] bool ReadString(std::string& Out)
 	{
+		FByteReader Next = *this;
 		std::uint32_t Length = 0;
-		if (!ReadU32(Length) || !Has(Length))
+		std::span<const std::byte> Text;
+		if (!Next.ReadU32(Length) || !Next.ReadBytes(Length, Text))
 		{
 			return false;
 		}
-		const char* Characters = reinterpret_cast<const char*>(Bytes.data() + Cursor);
-		Out.assign(Characters, Characters + Length);
-		Cursor += Length;
+		Out.assign(reinterpret_cast<const char*>(Text.data()), Text.size());
+		*this = Next;
 		return true;
 	}
 
 	[[nodiscard]] bool ReadGuid(FAssetGuid& Out) noexcept
 	{
-		return ReadU64(Out.High) && ReadU64(Out.Low);
+		return Has(16) && ReadU64(Out.High) && ReadU64(Out.Low);
 	}
-
-	[[nodiscard]] bool Skip(std::size_t Count) noexcept
-	{
-		if (!Has(Count))
-		{
-			return false;
-		}
-		Cursor += Count;
-		return true;
-	}
-
-	[[nodiscard]] std::size_t GetCursor() const noexcept { return Cursor; }
-	[[nodiscard]] bool        Has(std::size_t Count) const noexcept
-	{
-		return Cursor <= Bytes.size() && Count <= Bytes.size() - Cursor;
-	}
-
-	/// @brief The remaining bytes, as a view (no copy).
-	[[nodiscard]] std::span<const std::byte> Rest() const noexcept
-	{
-		return Bytes.subspan((Cursor < Bytes.size()) ? Cursor : Bytes.size());
-	}
-
-private:
-	[[nodiscard]] std::uint8_t ByteAt(std::size_t Index) const noexcept
-	{
-		return static_cast<std::uint8_t>(Bytes[Index]);
-	}
-
-	std::span<const std::byte> Bytes;
-	std::size_t                Cursor = 0;
 };
 
 } // namespace AssetContainerDetail

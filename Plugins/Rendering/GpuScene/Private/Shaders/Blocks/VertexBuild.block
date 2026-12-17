@@ -1,0 +1,3 @@
+block VertexBuild buffer binding 12 cppprefix VertexBuild;
+
+uint Words[] as vfQueue;

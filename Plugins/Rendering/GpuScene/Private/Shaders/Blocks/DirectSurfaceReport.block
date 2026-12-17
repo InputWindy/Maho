@@ -1,0 +1,3 @@
+block DirectSurfaceReport buffer readonly binding 15 cppprefix DirectSurfaceReport;
+
+uint Words[] as dlSurfaceReport;

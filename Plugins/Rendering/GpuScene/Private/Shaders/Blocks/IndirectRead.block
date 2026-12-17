@@ -1,0 +1,3 @@
+block IndirectRead buffer readonly binding 12 cppprefix IndirectRead;
+
+uint Words[] as ilIrradiance;

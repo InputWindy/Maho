@@ -5,7 +5,7 @@
 #
 # Purity (verified with `dumpbin /DEPENDENTS`, see docs/M4_HANDOFF.md):
 #   - **No Math, no RHI, no Render, no Platform, no image / mesh format, no zlib / zstd / lz4 / oodle
-#     -- build level AND run time.** There is NO `INTERFACE_DEPS` at all (not even `Math`), and
+#     -- build level AND run time.** Only the standalone BinaryData headers are public.
 #     `PRIVATE_DEPS` is the five header-only `.Interfaces` targets `Paths` / `Name` / `Log` / `VFS` /
 #     `Config`. R0 / A5 of `docs/MAHO_ENGINEERING_RED_LINES.md`: the decode worker count used to be read
 #     from the `MAHO_ASSET_DECODE_WORKERS` environment variable (an invisible per-shell switch) and is
@@ -28,6 +28,8 @@ maho_add_plugin(
 		Public/Asset/AssetPackContainer.h
 	SOURCES
 		Private/AssetModule.cpp
+	INTERFACE_DEPS
+		BinaryData
 	PRIVATE_DEPS
 		Paths.Interfaces
 		Name.Interfaces

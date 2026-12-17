@@ -1,0 +1,3 @@
+block DepthVisibility buffer binding 17 cppprefix DepthVisibility;
+
+uint64_t Winners[] as drWinners;

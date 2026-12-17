@@ -1,0 +1,10 @@
+block GeometryScanPush as gScan pushconstant cppprefix GeometryScan;
+
+uint Resource;
+uint GenerationLo;
+uint GenerationHi;
+uint SnapshotLo;
+uint SnapshotHi;
+uint FirstPage;
+uint PageCount;
+uint Capacity;

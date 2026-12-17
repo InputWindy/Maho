@@ -1,0 +1,3 @@
+block DepthCommand buffer binding 15 cppprefix DepthCommand;
+
+uint Words[] as drArgs;

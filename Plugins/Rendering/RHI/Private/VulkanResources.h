@@ -7,9 +7,9 @@
 /// @note Deferred destruction is the core dangling-reference defence. A destroyed resource is removed
 ///       from its pool IMMEDIATELY (its generation bumps, so new recordings cannot resolve the stale
 ///       handle) while the underlying `Vk*` object waits two full ring cycles before it is freed.
-///       Two cycles are required, not one: the pending entry is pushed into the CURRENT slot's queue,
-///       so only after that slot has been fenced twice has every other slot also been fenced at least
-///       once — i.e. every submit that could still reference the object has provably completed.
+///       The module gates each rotation on the graphics and compute completion values observed at
+///       the previous promotion into quarantine. Merely admitting the slot twice would be insufficient
+///       for arbitrary submission order — i.e. every submit that could still reference the object has provably completed.
 #pragma once
 
 #if defined(_MSC_VER)
@@ -120,6 +120,35 @@ struct FVulkanTexture
 	}
 };
 
+/// Shared tightly packed buffer/image contract for staging, upload and readback.
+/// BC subrectangles start at a block boundary and may end inside the final block
+/// only at the edge of a mip. Layer ranges and byte offsets never wrap.
+[[nodiscard]] inline bool ResolveTextureCopy(const FVulkanTexture& Image, FRHITextureCopyRegion& Region,
+	std::uint64_t Offset, std::uint64_t Capacity, std::uint64_t& Bytes) noexcept
+{
+	const auto Block = GetFormatTexelBlockBytes(Image.Format);
+	if (!Block || Offset % Block || Region.MipLevel >= Image.MipLevels) return false;
+	if (!Region.LayerCount) Region.LayerCount = 1;
+	if (!FitsRange(Image.ArrayLayers, Region.BaseArrayLayer, Region.LayerCount)) return false;
+
+	const auto Axis = [&](std::uint32_t Size, std::int32_t Start, std::uint32_t& Extent,
+		bool bCompressed)
+	{
+		const auto Limit = (std::max)(1u, Size >> Region.MipLevel);
+		if (!Extent) Extent = Limit;
+		if (Start < 0 || !FitsRange(Limit, static_cast<std::uint32_t>(Start), Extent)) return false;
+		return !bCompressed || (Start % 4 == 0 &&
+			(Extent % 4 == 0 || Limit - Extent == static_cast<std::uint32_t>(Start)));
+	};
+	const bool bBC = IsBlockCompressedFormat(Image.Format);
+	if (!Axis(Image.Width, Region.DstOffset.X, Region.Extent.Width, bBC)
+		|| !Axis(Image.Height, Region.DstOffset.Y, Region.Extent.Height, bBC)
+		|| !Axis(Image.Depth, Region.DstOffset.Z, Region.Extent.Depth, false)) return false;
+	Bytes = GetFormatLinearSize(Image.Format, Region.Extent.Width, Region.Extent.Height,
+		Region.Extent.Depth, Region.LayerCount);
+	return Bytes != 0 && FitsRange(Capacity, Offset, Bytes);
+}
+
 struct FVulkanPipeline
 {
 	VkPipeline       Pipeline            = VK_NULL_HANDLE;
@@ -134,6 +163,7 @@ struct FVulkanPipeline
 	/// @brief `true` when the pipeline layout includes Set 1 (the global Bindless texture table).
 	bool             bUseBindlessSet1    = false;	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
 	bool             bCompute            = false;
+	bool             bStorageRaster      = false;
 };
 
 /// @brief Slot pool keyed by a value handle. Readers take a shared lock only long enough to copy the
@@ -148,26 +178,27 @@ public:
 	{
 		std::unique_lock Lock(Mutex);
 
+		// Retain only the generation high-water marks across ShutdownDevice.
+		// An exhausted index is retired permanently instead of aliasing generation 1.
 		std::uint32_t Index = 0;
 		if (!FreeIndices.empty())
 		{
 			Index = FreeIndices.back();
 			FreeIndices.pop_back();
-			Slots[Index].Entry = std::move(Entry);
 		}
 		else
 		{
+			while (Slots.size() < Generations.size() && Generations[Slots.size()] == UINT32_MAX)
+				Slots.emplace_back();
 			Index = static_cast<std::uint32_t>(Slots.size());
 			Slots.emplace_back();
-			Slots.back().Entry = std::move(Entry);
-			Slots.back().Generation = 1;
+			if (Index == Generations.size()) Generations.push_back(0);
 		}
 
 		FSlot& Slot = Slots[Index];
-		if (Slot.Generation == 0)
-		{
-			Slot.Generation = 1; // 0 is reserved for "invalid handle".
-		}
+		Slot.Entry = std::move(Entry);
+		Slot.Generation = ++Generations[Index];
+		++Live;
 		return FHandle{ Index, Slot.Generation };
 	}
 
@@ -201,21 +232,18 @@ public:
 			return false;
 		}
 
-		Out = Slot.Entry;
-		++Slot.Generation;
-		if (Slot.Generation == 0)
-		{
-			Slot.Generation = 1;
-		}
+		Out = std::move(Slot.Entry);
+		Slot.Generation = 0;
 		Slot.Entry = TEntry{};
-		FreeIndices.push_back(Handle.Index);
+		--Live;
+		if (Generations[Handle.Index] != UINT32_MAX) FreeIndices.push_back(Handle.Index);
 		return true;
 	}
 
 	[[nodiscard]] std::size_t LiveCount() const
 	{
 		std::shared_lock Lock(Mutex);
-		return Slots.size() - FreeIndices.size();
+		return Live;
 	}
 
 	/// @brief Detaches EVERY still-live entry (and clears the pool), handing ownership to the caller.
@@ -229,30 +257,25 @@ public:
 		std::unique_lock Lock(Mutex);
 
 		std::vector<TEntry> Drained;
-		Drained.reserve(Slots.size() - FreeIndices.size());
+		Drained.reserve(Live);
 		for (FSlot& Slot : Slots)
 		{
 			if (Slot.Generation == 0)
 			{
 				continue;
 			}
-			Drained.push_back(Slot.Entry);
-			Slot.Entry = TEntry{};
-			++Slot.Generation;
-			if (Slot.Generation == 0)
-			{
-				Slot.Generation = 1;
-			}
+			Drained.push_back(std::move(Slot.Entry));
 		}
-
 		Slots.clear();
 		FreeIndices.clear();
+		Live = 0;
 		return Drained;
 	}
 
 	void Clear()
 	{
 		std::unique_lock Lock(Mutex);
+		Live = 0;
 		Slots.clear();
 		FreeIndices.clear();
 	}
@@ -267,6 +290,8 @@ private:
 	mutable std::shared_mutex   Mutex;
 	std::vector<FSlot>          Slots;
 	std::vector<std::uint32_t>  FreeIndices;
+	std::vector<std::uint32_t>  Generations;
+	std::size_t Live = 0;
 };
 
 class FVulkanResourceManager
@@ -581,6 +606,7 @@ private:
 
 	[[nodiscard]] bool CreateSamplers();
 	[[nodiscard]] bool CreateUploadPool();
+	[[nodiscard]] bool SubmitBlocking(VkCommandBuffer CommandBuffer, bool bUpload);
 	[[nodiscard]] bool CreateBindlessTable();
 	void               DestroyBindlessTable();
 	[[nodiscard]] bool CopyThroughStaging(FVulkanBuffer& Destination, std::span<const std::byte> Data,

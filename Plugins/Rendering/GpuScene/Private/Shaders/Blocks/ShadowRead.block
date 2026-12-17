@@ -1,0 +1,3 @@
+block ShadowRead buffer readonly binding 18 cppprefix ShadowRead;
+
+uint Words[] as shBuffer;

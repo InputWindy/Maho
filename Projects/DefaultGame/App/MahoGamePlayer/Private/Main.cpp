@@ -46,6 +46,15 @@
 
 #include "GameplaySession.h"
 #include "PlayerWorldTrace.h"
+#include "RenderInputInspection.h"
+#include "RenderSceneInspection.h"
+#include "GeometryGpuInspection.h"
+#include "PageStreamingInspection.h"
+#include "GeometryResidencyInspection.h"
+#include "TextureResidencyInspection.h"
+#include "GpuSceneInspection.h"
+#include "VertexFactoryInspection.h"
+#include "VirtualPageInspection.h"
 #include "SimulationMetrics.h"
 #include "SimulationTrace.h"
 #include <Core/Task/WorkerPool.h>
@@ -345,58 +354,8 @@ constexpr std::string_view KSupportedScriptLanguage = "Lua";
 
 // ── JSON text ───────────────────────────────────────────────────────────────────────────────────
 
-[[nodiscard]] std::string JsonEscape(std::string_view Text)
-{
-	std::string Result;
-	Result.reserve(Text.size() + 8u);
-	for (const char Character : Text)
-	{
-		switch (Character)
-		{
-		case '"':  Result += "\\\""; break;
-		case '\\': Result += "\\\\"; break;
-		case '\n': Result += "\\n"; break;
-		case '\r': Result += "\\r"; break;
-		case '\t': Result += "\\t"; break;
-		default:
-		{
-			const unsigned char Byte = static_cast<unsigned char>(Character);
-			if (Byte < 0x20u)
-			{
-				char Buffer[8] = {};
-				std::snprintf(Buffer, sizeof(Buffer), "\\u%04x", static_cast<unsigned int>(Byte));
-				Result += Buffer;
-			}
-			else
-			{
-				Result += Character;
-			}
-			break;
-		}
-		}
-	}
-	return Result;
-}
-
-[[nodiscard]] std::string JsonQuoted(std::string_view Text)
-{
-	return std::string("\"") + JsonEscape(Text) + "\"";
-}
-
-[[nodiscard]] std::string JsonStringArray(const std::vector<std::string>& Items)
-{
-	std::string Result = "[";
-	for (std::size_t Index = 0; Index < Items.size(); ++Index)
-	{
-		if (Index != 0u)
-		{
-			Result += ", ";
-		}
-		Result += JsonQuoted(Items[Index]);
-	}
-	Result += "]";
-	return Result;
-}
+using Maho::Inspection::JsonQuoted;
+using Maho::Inspection::JsonStringArray;
 
 // ── Files ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -2862,11 +2821,24 @@ bool FPlayer::SubmitRenderFrame(Maho::FTaskSystem& Tasks, const Maho::FFrameAdva
 
 	try
 	{
+		const auto Previous = Services.Rhi->GetCurrentFrameEpoch();
 		Services.Render->BuildFrame(Tasks, Advance);
 		const auto Submit = Services.Render->GetLastSubmitTaskHandle();
 		if (Submit.IsValid())
 		{
 			Tasks.Wait(Submit);
+			const auto Receipt = Services.Render->GetLastFrameReceipt();
+			if (Receipt.Epoch <= Previous || Receipt.Slot != Advance.Slot ||
+				!Receipt.DeviceGeneration || Receipt.DeviceGeneration != Services.Rhi->GetDeviceGeneration())
+			{
+				Fail("RenderFrameFailed: graphics submission rejected");
+				return false;
+			}
+			if (Receipt.PresentStatus == Maho::ERHIPresentStatus::Failed)
+			{
+				Fail("RenderFrameFailed: presentation failed after submission");
+				return false;
+			}
 			return true;
 		}
 	}
@@ -3750,7 +3722,18 @@ int FPlayer::Execute(int Argc, char** Argv)
 	CommandLine.Parse(Argc, Argv);
 
 	// `--version`: one machine-readable line, no device, no file, exit 0.
-	if (CommandLine.Has("version"))
+	const bool InspectVertex = CommandLine.Has("inspect-vertex-factory") || CommandLine.Has("inspect-view-culling");
+	const bool InspectGpuScene = CommandLine.Has("inspect-gpu-scene");
+	const bool InspectTexture = CommandLine.Has("inspect-texture-residency");
+	const bool InspectStream = CommandLine.Has("inspect-page-streaming");
+	const bool InspectResidency = CommandLine.Has("inspect-geometry-residency");
+	const bool InspectPage = CommandLine.Has("inspect-virtual-page");
+	const bool InspectInputs = CommandLine.Has("inspect-render-inputs") || CommandLine.Has("build-render-assets")
+		|| CommandLine.Has("publish-render-scene");
+	const bool InspectScene = CommandLine.Has("inspect-render-scene");
+	const bool InspectGeometry = CommandLine.Has("inspect-geometry-gpu");
+	if (!InspectTexture && !InspectStream && !InspectResidency && !InspectPage && !InspectInputs && !InspectScene &&
+		!InspectGeometry && !InspectGpuScene && !InspectVertex && CommandLine.Has("version"))
 	{
 #if defined(MAHO_SPIRV_ONLY) && (MAHO_SPIRV_ONLY != 0)
 		const char* Mode = "spirv-only";
@@ -3781,6 +3764,42 @@ int FPlayer::Execute(int Argc, char** Argv)
 	{
 		std::fprintf(stderr, "[%s] error: cannot determine the executable path\n", KAppName);
 		return 1;
+	}
+	if (InspectVertex)
+	{
+		return Maho::Inspection::RunVertexFactoryInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectGpuScene)
+	{
+		return Maho::Inspection::RunGpuSceneInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectTexture)
+	{
+		return Maho::Inspection::RunTextureResidencyInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectResidency)
+	{
+		return Maho::Inspection::RunGeometryResidencyInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectStream)
+	{
+		return Maho::Inspection::RunPageStreamingInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectGeometry)
+	{
+		return Maho::Inspection::RunGeometryGpuInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectScene)
+	{
+		return Maho::Inspection::RunRenderSceneInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectPage)
+	{
+		return Maho::Inspection::RunVirtualPageInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
+	}
+	if (InspectInputs)
+	{
+		return Maho::Inspection::RunRenderInputInspection(Argc, Argv, CommandLine, ProgramPath.parent_path());
 	}
 	Options.ProgramDirectoryText = Maho::ProjectImport::ToUtf8Text(ProgramPath.parent_path());
 

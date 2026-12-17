@@ -1,0 +1,3 @@
+block DepthSealTarget buffer binding 12 cppprefix DepthSealTarget;
+
+uint Words[] as drTarget;

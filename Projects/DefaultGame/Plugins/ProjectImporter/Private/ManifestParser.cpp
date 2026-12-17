@@ -688,10 +688,20 @@ void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStag
 
 /// @brief Parses `world_scene_manifest.json` from `ProjectDir` (recursively searched).
 [[nodiscard]] bool FProjectImporterModule::ParseWorldManifest(const std::filesystem::path& ProjectDir,
-	Maho::FProjectManifest& Out, std::string* OutError)
+	Maho::FProjectManifest& Out, std::string* OutError, FRenderManifestSource* Source)
 {
 	Out = Maho::FProjectManifest{};
-	const std::filesystem::path ManifestPath = FindManifestFile(ProjectDir);
+	std::filesystem::path ManifestPath = FindManifestFile(ProjectDir);
+	if (Source && !ManifestPath.empty())
+	{
+		std::filesystem::path Canonical;
+		if (!ResolveRenderInput(ProjectDir, ManifestPath, Canonical, Source->Read.RelativePath))
+		{
+			if (OutError) *OutError = "manifest is outside the native project directory";
+			return false;
+		}
+		ManifestPath = std::move(Canonical);
+	}
 	if (ManifestPath.empty())
 	{
 		const std::string Reason = "no world_scene_manifest.json found under '" + ToUtf8Text(ProjectDir) + "'";
@@ -717,7 +727,7 @@ void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStag
 	}
 	MahoProjectImportJson::FJsonValue Root;
 	std::string                             ParseError;
-	if (!MahoProjectImportJson::Parse(Text, Root, &ParseError) || !Root.IsObject())
+	if (!MahoProjectImportJson::Parse(Text, Root, &ParseError, Source != nullptr) || !Root.IsObject())
 	{
 		const std::string Reason = "world_scene_manifest.json is not a valid JSON object: " + ParseError;
 		ReportManifestFailure(Out, Maho::EProjectImportStageType::Parse,
@@ -986,6 +996,7 @@ void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStag
 			(void)Node.GetStringAny({ "rampTextureId", "rampLutTextureId" }, Material.RampTextureId);
 			Material.VertexTintSlot = ReadAuxSlotBinding(Node, { "vertexTintSlot", "vertexColorSlot" },
 				Material.VertexTintSlot);
+			Material.bTangentSlotAuthored = Node.Find("tangentSlot") != nullptr;
 			Material.TangentSlot = ReadAuxSlotBinding(Node, { "tangentSlot" }, Material.TangentSlot);
 			Material.OutlineNormalSlot = ReadAuxSlotBinding(Node, { "outlineNormalSlot" },
 				Material.OutlineNormalSlot);
@@ -1512,11 +1523,12 @@ void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStag
 				float FilmShoulder = 0.26f;
 				float FilmBlack    = 0.0f;
 				float FilmWhite    = 0.04f;
-				const bool bAnyFilm = Grade->GetFloat("filmSlope", FilmSlope)
-					|| Grade->GetFloat("filmToe", FilmToe)
-					|| Grade->GetFloat("filmShoulder", FilmShoulder)
-					|| Grade->GetFloat("filmBlackClip", FilmBlack)
-					|| Grade->GetFloat("filmWhiteClip", FilmWhite);
+				// Read every authored control even when an earlier one is present.
+				bool bAnyFilm = Grade->GetFloat("filmSlope", FilmSlope);
+				bAnyFilm |= Grade->GetFloat("filmToe", FilmToe);
+				bAnyFilm |= Grade->GetFloat("filmShoulder", FilmShoulder);
+				bAnyFilm |= Grade->GetFloat("filmBlackClip", FilmBlack);
+				bAnyFilm |= Grade->GetFloat("filmWhiteClip", FilmWhite);
 				if (bAnyFilm)
 				{
 					Out.WorldFx.FilmSlope       = ClampFloat(FilmSlope, 1.0e-3f, 4.0f);
@@ -1749,6 +1761,12 @@ void ReportManifestFailure(Maho::FProjectManifest& Out, Maho::EProjectImportStag
 	}
 
 	Out.bValid = true;
+	if (Source)
+	{
+		Source->Root = std::move(Root);
+		Source->Read.ByteCount = Text.size();
+		Source->Read.Sha256 = ComputeSha256(std::as_bytes(std::span(Text)));
+	}
 	return true;
 }
 

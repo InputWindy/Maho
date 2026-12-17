@@ -225,6 +225,7 @@ struct FComputePipelineCacheEntry
 [[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
 {
 	return Lhs.Width == Rhs.Width && Lhs.Height == Rhs.Height && Lhs.MipLevels == Rhs.MipLevels
+		&& Lhs.Depth == Rhs.Depth && Lhs.Dimension == Rhs.Dimension
 		&& Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage;
 }
 
@@ -240,7 +241,7 @@ struct FNamedRenderTarget
 };
 
 /// @brief The anonymous `Render` module: `IModule` + `IRenderService`.
-class FRenderModule final : public IModule, public IRenderService
+class FRenderModule final : public IModule, public IRenderService, public IRenderGraphPlanV1, public IRenderTimingsV1
 {
 public:
 	FRenderModule()           = default;
@@ -259,7 +260,11 @@ public:
 	bool RegisterFeature(IRenderFeature* Feature) override;
 	bool UnregisterFeature(IRenderFeature* Feature) override;
 
-	void BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv) override;
+	void BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv) override
+	{
+		BuildPlannedFrame(System, Adv, {});
+	}
+	void BuildPlannedFrame(FTaskSystem& System, const FFrameAdvance& Adv, FRDGPlan Plan) override;
 
 	// ── IRenderService: resources / shaders ────────────────────────────────────────────────
 
@@ -302,6 +307,14 @@ public:
 	}
 
 	bool GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
+	bool SetTimingView(IRDGBuilder& Graph, std::uint32_t View) override
+	{
+		return Builder.SetTimingView(Graph, View);
+	}
+	bool ReadGpuTimings(const FRHIFrameReceipt& Receipt, FRDGTimingSnapshot& Out) override
+	{
+		return Builder.ReadGpuTimings(Receipt, Out);
+	}
 
 	[[nodiscard]] bool GetExecutedPassOrder(std::vector<ERenderPassId>& OutOrder) const override;
 
@@ -310,6 +323,11 @@ public:
 	[[nodiscard]] FTaskHandle GetLastSubmitTaskHandle() const noexcept override
 	{
 		return LastSubmitTaskHandle;
+	}
+
+	[[nodiscard]] FRHIFrameReceipt GetLastFrameReceipt() const noexcept override
+	{
+		return LastFrameReceipt;
 	}
 	[[nodiscard]] bool IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] std::size_t GetFramesInFlight() const noexcept override { return FrameSlotCount; }
@@ -345,14 +363,10 @@ private:
 	void ReleasePipelineCache();
 	void ReleaseNamedTargets();
 
-	/// @brief Adds the task that reads the PREVIOUS round's GPU timestamps for the ring slot.
-	[[nodiscard]] FTaskHandle AddTimingReadbackTask(FTaskSystem& System, FTaskHandle Admission);
-
-	/// @brief Swaps in a freshly collected timing list (called by the readback task, any worker thread).
+	/// @brief Swaps in the retired timing list on the admission worker.
 	void PublishGpuTimings(std::vector<FRDGPassGpuTiming>&& Timings);
 
-	[[nodiscard]] FTaskHandle AddPresentPass(FTaskSystem& System, std::size_t Slot,
-		FTaskHandle TimingReadback);
+	[[nodiscard]] FTaskHandle AddPresentPass(FTaskSystem& System, std::size_t Slot);
 
 	IRHI*         RHI      = nullptr;
 	FWorkerPool*  Pool     = nullptr;
@@ -411,6 +425,8 @@ private:
 
 	FRDGBuilder Builder;
 	FTaskHandle LastSubmitTaskHandle{};
+	FRHIFrameReceipt LastFrameReceipt{};
+	bool bAdmitted = false;
 	bool        bInitialized = false;
 };
 
@@ -424,6 +440,21 @@ bool FRenderModule::Startup(FModuleContext& ModuleContext)
 		return false;
 	}
 
+	if (!ModuleContext.Services.Register<IRenderGraphPlanV1>(static_cast<IRenderGraphPlanV1*>(this)))
+	{
+		ModuleContext.Services.Unregister<IRenderService>(static_cast<IRenderService*>(this));
+		MAHO_LOG_ERROR("Render", "IRenderGraphPlanV1 service registration failed");
+		return false;
+	}
+
+	if (!ModuleContext.Services.Register<IRenderTimingsV1>(this))
+	{
+		ModuleContext.Services.Unregister<IRenderGraphPlanV1>(this);
+		ModuleContext.Services.Unregister<IRenderService>(this);
+		MAHO_LOG_ERROR("Render", "IRenderTimingsV1 service registration failed");
+		return false;
+	}
+
 	MAHO_LOG_INFO("Render", "anonymous render plugin ready (flat RDG on the host task system)");
 	return true;
 }
@@ -431,6 +462,8 @@ bool FRenderModule::Startup(FModuleContext& ModuleContext)
 void FRenderModule::Shutdown(FModuleContext& ModuleContext)
 {
 	Shutdown();
+	ModuleContext.Services.Unregister<IRenderTimingsV1>(this);
+	ModuleContext.Services.Unregister<IRenderGraphPlanV1>(static_cast<IRenderGraphPlanV1*>(this));
 	ModuleContext.Services.Unregister<IRenderService>(static_cast<IRenderService*>(this));
 	MAHO_LOG_INFO("Render", "anonymous render plugin shut down");
 }
@@ -588,6 +621,7 @@ void FRenderModule::Shutdown()
 	}
 	Builder.Shutdown();
 	LastSubmitTaskHandle = {};
+	LastFrameReceipt = {};
 
 	if (RHI != nullptr)
 	{
@@ -1321,31 +1355,6 @@ FRHIComputePipelineHandle FRenderModule::GetOrCreateComputePipeline(
 	return Created;
 }
 
-FTaskHandle FRenderModule::AddTimingReadbackTask(FTaskSystem& System, FTaskHandle Admission)
-{
-	if (!Builder.IsGpuTimingEnabled())
-	{
-		return KInvalidTaskHandle;
-	}
-
-	FRDGBuilder*   BuilderPtr = &Builder;
-	FRenderModule* Self       = this;
-
-	return System.AddTask("Render.ReadGpuTimings",
-		[BuilderPtr, Self, Admission](FTaskBuilder& TaskBuilder)
-		{
-			// The admission task waited this slot's fence, so the PREVIOUS round's timestamps are
-			// readable here — no `vkDeviceWaitIdle`, no query stall, no extra submit.
-			TaskBuilder.DependsOn(Admission);
-			return [BuilderPtr, Self]()
-			{
-				std::vector<FRDGPassGpuTiming> Timings;
-				(void)BuilderPtr->CollectGpuTimings(Timings);
-				Self->PublishGpuTimings(std::move(Timings));
-			};
-		});
-}
-
 bool FRenderModule::GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const
 {
 	const std::lock_guard Lock(TimingMutex);
@@ -1409,8 +1418,7 @@ FRHIExtent2D FRenderModule::ResolveSwapchainExtent()
 	return LastSwapchainExtent;
 }
 
-FTaskHandle FRenderModule::AddPresentPass(FTaskSystem& System, std::size_t Slot,
-	FTaskHandle TimingReadback)
+FTaskHandle FRenderModule::AddPresentPass(FTaskSystem& System, std::size_t Slot)
 {
 	IRHI* const Rhi = RHI;
 
@@ -1455,60 +1463,88 @@ FTaskHandle FRenderModule::AddPresentPass(FTaskSystem& System, std::size_t Slot,
 			ERenderPassId::Present);
 	}
 
-	// 2) Submit: reads every command handle (including the present pass's) and issues ONE
-	//    `SubmitFrameAndPresent`, which the host then waits as this frame's boundary. An INVALID present
-	//    texture makes the RHI submit only (no present), so a headless process still runs its graph.
-	const std::span<const FRHICommandListHandle> AllHandles = Builder.GetPassCommandHandles();
+	// Seal setup before a worker can publish the result. Every pass, including
+	// a failed producer, participates in this join. Empty graphs still submit
+	// an empty batch and own a real fence.
+	Builder.EndFrame();
+	const auto AllHandles = Builder.GetPassCommandHandles();
+	const bool bReady = Builder.IsSetupValid()
+		&& (!PresentSourceHandle.IsValid() || (PresentHandle.IsValid() && PresentSrcTexture.IsValid()));
 	LastSubmitTaskHandle = System.AddTask("Render.SubmitFrame",
-		[Rhi, Slot, PresentSrcTexture, AllHandles, PresentHandle,
-			TimingReadback](FTaskBuilder& TaskBuilder)
+		[this, Rhi, Slot, PresentSrcTexture, AllHandles, bReady](FTaskBuilder& TaskBuilder)
 		{
 			auto CommandHandles = TaskBuilder.ReadSpan(AllHandles);
-			if (PresentHandle.IsValid())
+			for (std::uint32_t Index = 0; Index < Builder.GetPassCount(); ++Index)
 			{
-				TaskBuilder.DependsOn(PresentHandle);
+				TaskBuilder.DependsOn(Builder.GetPassTaskHandle(Index));
 			}
-			// The host waits THIS task as the frame boundary, so making it depend on the timing readback
-			// is what guarantees "this frame's GPU timings are published by the time the next frame
-			// starts" — with no extra wait anywhere else.
-			if (TimingReadback.IsValid())
+			return [this, Rhi, Slot, PresentSrcTexture, CommandHandles, bReady]()
 			{
-				TaskBuilder.DependsOn(TimingReadback);
-			}
-			return [Rhi, Slot, PresentSrcTexture, CommandHandles]()
-			{
-				std::vector<FRHICommandListHandle> Submit;
-				Submit.reserve(CommandHandles.size());
-				for (std::size_t Index = 0; Index < CommandHandles.size(); ++Index)
+				bool bComplete = bReady;
+				for (std::uint32_t Index = 0; Index < CommandHandles.size(); ++Index)
 				{
-					const FRHICommandListHandle Handle = CommandHandles[Index];
-					if (Handle.IsValid())
+					if (!CommandHandles[Index].IsValid())
 					{
-						Submit.push_back(Handle);
+						MAHO_LOG_ERROR("Render", "rejecting frame: pass '{}' failed (slot={})",
+							Builder.GetPassName(Index), Slot);
+						bComplete = false;
+						break;
 					}
 				}
-
-				if (!Rhi->SubmitFrameAndPresent(Slot, Submit, PresentSrcTexture))
+				try
 				{
-					MAHO_LOG_ERROR("Render", "SubmitFrameAndPresent failed (slot={}, lists={})", Slot,
-						Submit.size());
+					if (bComplete && !Rhi->SubmitFrameAndPresent(Slot, CommandHandles.View(),
+						PresentSrcTexture, &LastFrameReceipt))
+					{
+						MAHO_LOG_ERROR("Render", "frame submit/present failed (slot={}, submitted epoch={})",
+							Slot, LastFrameReceipt.Epoch);
+					}
 				}
+				catch (...)
+				{
+					MAHO_LOG_ERROR("Render", "submission threw (slot={})", Slot);
+				}
+				Builder.ResolveSubmission(LastFrameReceipt);
+#if MAHO_DO_CHECK
+				const std::lock_guard Lock(FrameOrderMutex);
+				if (LastFrameReceipt.Epoch != 0)
+				{
+					(void)Builder.GetLastCompletedPassOrder(LastExecutedPassOrder);
+				}
+#endif
 			};
 		});
+	if (!LastSubmitTaskHandle.IsValid())
+	{
+		for (std::uint32_t Index = 0; Index < Builder.GetPassCount(); ++Index)
+		{
+			const auto Task = Builder.GetPassTaskHandle(Index);
+			if (Task.IsValid()) System.Wait(Task);
+		}
+		Builder.ResolveSubmission({});
+	}
 
 	return LastSubmitTaskHandle;
 }
 
-void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
+void FRenderModule::BuildPlannedFrame(FTaskSystem& System, const FFrameAdvance& Adv, FRDGPlan Plan)
+try
 {
 	// A rejected frame has no join. Never expose a completed task from an earlier frame.
 	LastSubmitTaskHandle = {};
+	LastFrameReceipt = {};
 	if (!bInitialized || RHI == nullptr || FrameSlotCount == 0)
 	{
 		return;
 	}
 
-	const std::size_t Slot = Adv.Slot % FrameSlotCount;
+	if (Adv.Frame == 0 || Adv.Frame != System.Frame() || Adv.Slot != System.Slot()
+		|| Adv.Slot >= FrameSlotCount || System.FramesInFlight() != FrameSlotCount)
+	{
+		MAHO_LOG_ERROR("Render", "frame advance did not match the active task system and device ring");
+		return;
+	}
+	const std::size_t Slot = Adv.Slot;
 	FrameNumber            = Adv.Frame;
 	FrameExtent            = ResolveSwapchainExtent();
 
@@ -1518,11 +1554,19 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	// 1) Ring admission. EVERY pass depends on this task, so no pass can acquire a command list from a
 	//    pool that is still about to be reset for this ring position.
 	IRHI* const       Rhi       = RHI;
+	bAdmitted = false;
 	const FTaskHandle Admission = System.AddTask("Render.BeginFrameSlot",
-		[Rhi, Slot](FTaskBuilder&)
+		[this, Rhi, Slot](FTaskBuilder&)
 		{
-			return [Rhi, Slot]() { Rhi->BeginFrameSlot(Slot); };
+			return [this, Rhi, Slot]()
+			{
+				bAdmitted = Rhi->BeginFrameSlot(Slot);
+				// This task owns the outgoing slot until the existing admission join. Publish
+				// the legacy view before resizing or reusing any of its records or queries.
+				if (bAdmitted) PublishGpuTimings(Builder.RetiredGpuTimings(Slot));
+			};
 		});
+	if (!Admission.IsValid()) return;
 
 	// 2) This frame's named-target snapshot. Each entry carries THIS ring slot's texture, so the RDG's
 	//    `ImportRenderTarget(Name)` never has to consult a second owner. An out-of-range slot snapshots
@@ -1535,12 +1579,16 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	FNamedTargetResolveContext ResolveContext{ this, Slot };
 
 	FRDGFrameDesc FrameDesc{};
+	FrameDesc.Plan                = Plan;
 	FrameDesc.SwapchainExtent     = FrameExtent;
 	FrameDesc.NamedTargets        = NamedTargets;
 	FrameDesc.NamedTargetUserData = &ResolveContext;
 	FrameDesc.ResolveNamedTarget  = &FRenderModule::ResolveNamedTargetCallback;
 
-	if (!Builder.BeginFrame(System, Slot, FrameDesc, Admission, Adv.Frame))
+	// A feature may populate this slot's mapped upload range during setup.
+	// Complete only this slot's fence before allowing any such CPU writes.
+	System.Wait(Admission);
+	if (!bAdmitted || !Builder.BeginFrame(System, Slot, FrameDesc, Admission, Adv.Frame))
 	{
 		// The RDG refused the ring position (it already logged why): do NOT contribute passes to a frame
 		// that is not open, and do not submit one either. The ring position is simply skipped this frame.
@@ -1548,10 +1596,6 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 			Adv.Frame, Slot, FrameSlotCount);
 		return;
 	}
-
-	// 2b) GPU timings: convert the PREVIOUS round's ticks for this slot into pass durations. Gated on
-	//     the admission task (which waited the slot fence), never on a device-wide idle.
-	const FTaskHandle TimingReadback = AddTimingReadbackTask(System, Admission);
 
 	// 3) Every registered feature contributes its own passes to the SAME flat task system — in a
 	//    DECLARED STAGE order, never in registration order. A copy of the count is used so a feature
@@ -1570,7 +1614,7 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	}
 
 	// 4) Optional present barrier + submit.
-	(void)AddPresentPass(System, Slot, TimingReadback);
+	(void)AddPresentPass(System, Slot);
 
 	// First-frame observable: the SUBMISSION order of every pass of frame 1, as one line, so
 	// "3D before UI" is verifiable by eye and a stage regression names itself.
@@ -1588,20 +1632,7 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 		MAHO_LOG_INFO("Render", "frame 1 pass order: {}", Order);
 	}
 
-	Builder.EndFrame();
-
 #if MAHO_DO_CHECK
-	// Publish the frame-order contract's runtime witness for THIS frame: the roles the RDG just closed,
-	// in submission order, plus the read-only view `GetExecutedPassOrder` hands out. The RDG has
-	// already validated them in `EndFrame`; this is the observable half, not a second check.
-	{
-		std::vector<ERenderPassId> Recorded;
-		if (Builder.GetLastCompletedPassOrder(Recorded))
-		{
-			const std::lock_guard Lock(FrameOrderMutex);
-			LastExecutedPassOrder = std::move(Recorded);
-		}
-	}
 	if (Adv.Frame == 1)
 	{
 		// The first frame reports the contract's own verdict next to the pass-order line: "the contract
@@ -1624,6 +1655,14 @@ void FRenderModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 			Builder.GetTransientCreateCount(), Builder.GetTransientReuseCount(),
 			Builder.GetTransientBufferCreateCount(), Builder.GetTransientBufferReuseCount());
 	}
+}
+catch (...)
+{
+	// A task registration can throw after enqueueing work but before delivering
+	// its handle. Only this exceptional boundary needs a whole CPU graph join.
+	System.Wait();
+	Builder.ResolveSubmission(LastFrameReceipt);
+	MAHO_LOG_ERROR("Render", "graph setup failed (slot={}, epoch={})", Adv.Slot, LastFrameReceipt.Epoch);
 }
 
 } // namespace

@@ -64,6 +64,21 @@ namespace Maho
 namespace ProjectImportDetail
 {
 
+struct FRenderManifestSource
+{
+	MahoProjectImportJson::FJsonValue Root;
+	FRenderAssetRead Read;
+};
+
+[[nodiscard]] EProjectImportValidationType ValidatePngStructure(std::span<const std::byte> Bytes,
+	std::string& OutReason);
+
+[[nodiscard]] bool DecodeRenderSections(std::span<const std::byte> Bytes,
+	FRenderAssetMesh& Mesh, std::string& Error);
+
+[[nodiscard]] bool ResolveRenderInput(const std::filesystem::path& Root,
+	const std::filesystem::path& Path, std::filesystem::path& Canonical, std::string& Relative);
+
 /// @brief The import pipeline: `IModule` + the anonymous `IProjectImporter` service.
 class FProjectImporterModule final : public Maho::IModule, public Maho::IProjectImporter
 {
@@ -89,6 +104,8 @@ public:
 	/// @brief The manifest-only door -- the public face of the private `ParseWorldManifest` below.
 	[[nodiscard]] bool LoadWorldManifest(const std::filesystem::path& ProjectDir,
 		Maho::FProjectManifest& OutManifest, std::string* OutError) override;
+	[[nodiscard]] bool LoadRenderAssetInputs(const std::filesystem::path& ProjectDir,
+		const FRenderAssetSelection& Selection, FRenderAssetInputs& Out, std::string* OutError) override;
 
 private:
 	// ── the services THIS plugin resolves, all of them OPTIONAL by construction ─────────────────
@@ -125,7 +142,7 @@ private:
 	/// ids, dangling references, unsupported capabilities, the explicit-empty-world statement) happens HERE,
 	/// on the RAW document, before any record could be filtered away.
 	[[nodiscard]] static bool ParseWorldManifest(const std::filesystem::path& ProjectDir,
-		Maho::FProjectManifest& Out, std::string* OutError);
+		Maho::FProjectManifest& Out, std::string* OutError, FRenderManifestSource* Source = nullptr);
 
 	// ── WorldStreaming.cpp ──────────────────────────────────────────────────────────────────────
 	/// @brief Mounts the Wave A `.mworld` package (`GameWorld::LoadWorldPackageFromDirectory`).

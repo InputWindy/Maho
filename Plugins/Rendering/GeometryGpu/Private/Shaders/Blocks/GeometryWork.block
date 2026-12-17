@@ -1,0 +1,14 @@
+block GeometryWorkPush as gWork pushconstant cppprefix GeometryWork;
+
+uint Queue;
+uint SnapshotLo;
+uint SnapshotHi;
+uint Resource;
+uint SampleBase;
+uint SampleLimit;
+uint Roots;
+uint Changes;
+uint Demands;
+uint PageLimit;
+uint Tasks;
+uint Reserved;

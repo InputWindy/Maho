@@ -1,0 +1,3 @@
+block VertexResults buffer binding 17 cppprefix VertexResults;
+
+uint Words[] as vfResults;

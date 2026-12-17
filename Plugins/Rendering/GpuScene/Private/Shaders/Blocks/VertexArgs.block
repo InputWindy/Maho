@@ -1,0 +1,3 @@
+block VertexArgs buffer binding 13 cppprefix VertexArgs;
+
+uint Words[] as vfArgs;

@@ -351,6 +351,18 @@ private:
 		{
 			return {};
 		}
+		// A lexical prefix alone cannot prevent junction or symlink escapes. Read-only
+		// packages can be supplied by the user, so resolve every access, including
+		// delayed page reads. A writer may still mount a not-yet-created root.
+		if (bReadOnly)
+		{
+			std::error_code Error;
+			const auto Physical = std::filesystem::canonical(Candidate, Error);
+			if (Error) return {};
+			const auto Within = Physical.lexically_relative(Root);
+			if (Within.empty() || *Within.begin() == "..") return {};
+			return Physical;
+		}
 		return Candidate;
 	}
 
@@ -874,6 +886,13 @@ public:
 				Root = Absolute;
 			}
 		}
+		if (bReadOnly)
+		{
+			// Pin the physical directory behind an alias, including an existing
+			// parent when the last component has not been created yet.
+			Root = std::filesystem::weakly_canonical(Root, ErrorCode);
+			if (ErrorCode || !Root.is_absolute()) return {};
+		}
 		Root = Root.lexically_normal();
 
 		return AddMount(MountPoint, std::make_shared<FPhysicalBackend>(std::move(Root), bReadOnly), Priority);
@@ -977,9 +996,14 @@ public:
 		for (const FMountRecord& Mount : SnapshotMounts())
 		{
 			const std::string Relative = RelativeToMount(Mount, Normalized);
-			if (!Relative.empty() && Mount.Backend->ReadFile(Relative, OutBytes))
+			if (!Relative.empty() && Mount.Backend->Exists(Relative))
 			{
-				return true;
+				if (Mount.Backend->ReadFile(Relative, OutBytes))
+				{
+					return true;
+				}
+				OutBytes.clear();
+				return false;
 			}
 		}
 		return false;
@@ -997,9 +1021,14 @@ public:
 		for (const FMountRecord& Mount : SnapshotMounts())
 		{
 			const std::string Relative = RelativeToMount(Mount, Normalized);
-			if (!Relative.empty() && Mount.Backend->ReadFileRange(Relative, Offset, MaxBytes, OutBytes))
+			if (!Relative.empty() && Mount.Backend->Exists(Relative))
 			{
-				return true;
+				if (Mount.Backend->ReadFileRange(Relative, Offset, MaxBytes, OutBytes))
+				{
+					return true;
+				}
+				OutBytes.clear();
+				return false;
 			}
 		}
 		return false;
@@ -1065,6 +1094,32 @@ public:
 		return false;
 	}
 
+	[[nodiscard]] bool OpenRangeSource(std::string_view VirtualPath, Maho::FVFSRangeSource& Out) const override
+	{
+		Out = {};
+		std::string Normalized;
+		if (!Maho::VFSDetail::TryNormalizeVirtualPath(VirtualPath, Normalized))
+		{
+			return false;
+		}
+		for (const FMountRecord& Mount : SnapshotMounts())
+		{
+			std::string Relative = RelativeToMount(Mount, Normalized);
+			if (Relative.empty() || !Mount.Backend->Exists(Relative))
+			{
+				continue;
+			}
+			std::uint64_t Size = 0;
+			if (!Mount.Backend->GetFileSize(Relative, Size))
+			{
+				return false;
+			}
+			Out = Maho::FVFSRangeSource(Mount.Backend, std::move(Relative), Size);
+			return true;
+		}
+		return false;
+	}
+
 	[[nodiscard]] bool GetFileInfo(std::string_view VirtualPath,
 		Maho::FVFSFileInfo& OutInfo) const override
 	{
@@ -1078,9 +1133,13 @@ public:
 		{
 			const std::string Relative = RelativeToMount(Mount, Normalized);
 			std::uint64_t     Size     = 0;
-			if (Relative.empty() || !Mount.Backend->GetFileSize(Relative, Size))
+			if (Relative.empty() || !Mount.Backend->Exists(Relative))
 			{
 				continue;
+			}
+			if (!Mount.Backend->GetFileSize(Relative, Size))
+			{
+				return false;
 			}
 			OutInfo.VirtualPath = Normalized;
 			OutInfo.SizeBytes   = Size;

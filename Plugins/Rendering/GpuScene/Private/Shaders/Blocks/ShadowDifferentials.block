@@ -1,0 +1,3 @@
+block ShadowDifferentials buffer readonly binding 18 cppprefix ShadowDifferentials;
+
+uint Words[] as shDifferentials;

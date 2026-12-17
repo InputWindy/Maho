@@ -43,6 +43,21 @@ maho_add_plugin(
 	HEADERS
 		Public/ProjectImporter/IProjectImporter.h
 		Public/ProjectImporter/ProjectImporterTypes.h
+		Public/ProjectImporter/RenderAssetInputs.h
+		Public/ProjectImporter/DerivedRenderResource.h
+		Public/ProjectImporter/DerivedRenderInputs.h
+		Public/ProjectImporter/RenderDerivation.h
+		Public/ProjectImporter/RenderSceneDeployment.h
+		Public/ProjectImporter/RenderSceneIndex.h
+		Public/ProjectImporter/RenderSceneIndexBuilder.h
+		Public/ProjectImporter/RenderSceneIndexFields.h
+		Public/ProjectImporter/RenderSceneIndexSlots.h
+		Public/ProjectImporter/RenderSceneIndexTexture.h
+		Public/ProjectImporter/RenderSceneIndexValidation.h
+		Public/ProjectImporter/RenderSceneIndexWire.h
+		Public/ProjectImporter/RenderSceneLoading.h
+		Public/ProjectImporter/RenderGpuSceneWorld.h
+		Public/ProjectImporter/RenderGpuSceneCatalog.h
 		Public/ProjectImporter/InstanceIdentity.h
 		Private/GlbLoader.h
 		Private/MiniJson.h
@@ -51,6 +66,8 @@ maho_add_plugin(
 	SOURCES
 		Private/ProjectImporterModule.cpp
 		Private/ManifestParser.cpp
+		Private/RenderAssetInputs.cpp
+		Private/RenderAssetGeometry.cpp
 		Private/WorldAssets.cpp
 		Private/WorldEnvironment.cpp
 		Private/WorldStreaming.cpp
@@ -60,12 +77,18 @@ maho_add_plugin(
 		# `RHI.Interfaces` carries the handle types and `Render.Interfaces` the mesh-id space). None of
 		# them is a `.lib`.
 		Math
+		BinaryData
+		VirtualResource
+		TextureBuilder
+		GeometryBuilder
 		RHI.Interfaces
 		Render.Interfaces
 		# The ECS container the imported entities land in -- `IGameWorld` owns the active registry, and
 		# the importer creates / destroys entities through it. Header-only, no `.lib`.
 		ECS.Interfaces
 		GameWorld.Interfaces
+		GpuScene.Interfaces
+		SceneMirror.Interfaces
 		StandardAssets.Interfaces
 		# `ProjectImporterTypes.h` PUBLISHES `FEntityGuid` (the persistent identity of a logical instance
 		# and of each of its material slots), so a consumer of this plugin's interface target needs that
@@ -76,7 +99,6 @@ maho_add_plugin(
 		# Every one of these is an INCLUDE PATH only: the duck-typed service is probed through
 		# `Maho::GetService<T>()` inside the call that needs it, so a process that installs none of them
 		# still loads the manifest and reports why nothing could be uploaded.
-		SceneMirror.Interfaces
 		RenderKit.Interfaces
 		Log.Interfaces
 		# `IMaterialService` -- the converted `.mmat` / `.mmatinst` / cooked `.mcmat` records this importer

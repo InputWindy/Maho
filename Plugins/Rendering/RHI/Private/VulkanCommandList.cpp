@@ -60,10 +60,40 @@ bool FVulkanCommandList::ResolveTexture(FRHITextureHandle Texture, FVulkanTextur
 	return true;
 }
 
+void FVulkanCommandList::Reject(std::source_location Where) noexcept
+{
+	if (!bFailed)
+	{
+		(void)Where; // Logging can be compiled out.
+		bFailed = true;
+		MAHO_LOG_ERROR("RHI.CommandList", "rejected list {}/{} at {} line {}",
+			Handle.Index, Handle.Generation, Where.function_name(), Where.line());
+	}
+}
+
+bool FVulkanCommandList::IsAsync() const noexcept
+{
+	return (Handle.Index >> KSlotShift) == KAsyncSlotSentinel;
+}
+
+bool FVulkanCommandList::PrepareExecution(VkPipelineBindPoint Point, bool bIndexed)
+{
+	if (!bHasBoundPipeline || BoundBindPoint != Point || (bIndexed && !bHasIndex)
+		|| bRendering != (Point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+		|| (bRendering && BoundPipeline.bStorageRaster != bStorageRaster))
+	{
+		Reject();
+		return false;
+	}
+	FlushPendingDescriptors();
+	return !bFailed;
+}
+
 void FVulkanCommandList::Begin()
 {
-	if (CommandBuffer == VK_NULL_HANDLE || bRecording)
+	if (CommandBuffer == VK_NULL_HANDLE || bRecording || bEnded || bFailed || Context.HasFault())
 	{
+		Reject();
 		return;
 	}
 
@@ -71,22 +101,18 @@ void FVulkanCommandList::Begin()
 	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-	// A per-slot pool reset is what normally puts a recycled buffer back into the initial state, and it
-	// always runs after that slot's fence was waited. The ASYNC list (Wave 2C / W2C.3) is handed out from
-	// a pool that is still live, so it is reset explicitly here: `vkResetCommandBuffer` on an already-
-	// initial buffer is a no-op by specification, which makes `Begin()` legal in every reachable state
-	// instead of relying on "somebody else reset the pool first".
-	(void)vkResetCommandBuffer(CommandBuffer, 0);
-
-	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) != VK_SUCCESS)
+	// Every acquisition owns either a new or a successfully pool-reset command buffer.
+	if (!Context.CheckResult(vkBeginCommandBuffer(CommandBuffer, &BeginInfo)))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "vkBeginCommandBuffer failed");
+		Reject();
 		return;
 	}
 
 	bRecording        = true;
 	bRendering        = false;
 	bHasBoundPipeline = false;
+	bHasIndex = false;
 	BoundPipeline     = FVulkanPipeline{};
 	BoundBindPoint    = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	ResetPendingBindings();
@@ -94,7 +120,9 @@ void FVulkanCommandList::Begin()
 
 void FVulkanCommandList::ResetPendingBindings()
 {
-	bDescriptorsDirty = false;
+	// The first draw/dispatch after binding a pipeline must validate even if
+	// the caller supplied no descriptors. Subsequent work can reuse that set.
+	bDescriptorsDirty = true;
 	for (FPendingUniform& Pending : PendingUniforms)
 	{
 		Pending = FPendingUniform{};
@@ -117,41 +145,60 @@ void FVulkanCommandList::End()
 {
 	if (!bRecording)
 	{
+		Reject();
 		return;
 	}
 
 	if (bRendering)
 	{
-		EndRendering();
+		Reject();
+		vkCmdEndRendering(CommandBuffer);
+		bRendering = false;
 	}
-	if (vkEndCommandBuffer(CommandBuffer) != VK_SUCCESS)
+	if (!Context.CheckResult(vkEndCommandBuffer(CommandBuffer)))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "vkEndCommandBuffer failed");
+		Reject();
 	}
 	bRecording = false;
+	bEnded = true;
 }
 
 void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState,
 	ERHITextureState NewState)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering)
 	{
+		Reject();
 		return;
 	}
 
 	FVulkanTexture Resolved;
 	if (!ResolveTexture(Texture, Resolved))
 	{
+		Reject();
 		return;
 	}
 
-	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState);
+	if (NewState == ERHITextureState::Undefined || !RecordImageBarrier(CommandBuffer, Resolved.Image,
+		Resolved.Aspect, OldState, NewState, 0, VK_REMAINING_MIP_LEVELS,
+		0, VK_REMAINING_ARRAY_LAYERS, IsAsync())) Reject();
 }
 
 void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 {
-	if (!bRecording || bRendering)
+	if (!bRecording || bFailed || bRendering || IsAsync() || !Info.RenderArea.Width || !Info.RenderArea.Height)
 	{
+		Reject();
+		return;
+	}
+
+	bStorageRaster = Info.ColorAttachments.empty() && !Info.DepthAttachment;
+	const auto& Raster = Context.Support().Raster;
+	if (Info.RenderArea.Width > Raster.MaxRasterWidth || Info.RenderArea.Height > Raster.MaxRasterHeight
+		|| (bStorageRaster && !Raster.bSingleSampleNoAttachments))
+	{
+		Reject();
 		return;
 	}
 
@@ -164,12 +211,16 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 		{
 			MAHO_LOG_ERROR("RHI.CommandList", "BeginRendering exceeds {} color attachments",
 				KMaxColorAttachments);
+			Reject();
 			return;
 		}
 
 		FVulkanTexture Resolved;
-		if (!ResolveTexture(Attachment.Texture, Resolved))
+		if (!ResolveTexture(Attachment.Texture, Resolved) || !HasFlag(Resolved.Usage, ERHITextureUsage::ColorAttachment)
+			|| Resolved.Width < Info.RenderArea.Width || Resolved.Height < Info.RenderArea.Height
+			|| Resolved.View == VK_NULL_HANDLE || Resolved.MipLevels != 1)
 		{
+			Reject();
 			return;
 		}
 
@@ -205,8 +256,11 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 	if (Info.DepthAttachment != nullptr)
 	{
 		FVulkanTexture Resolved;
-		if (!ResolveTexture(Info.DepthAttachment->Texture, Resolved))
+		if (!ResolveTexture(Info.DepthAttachment->Texture, Resolved) || !HasFlag(Resolved.Usage, ERHITextureUsage::DepthStencilAttachment)
+			|| Resolved.Width < Info.RenderArea.Width || Resolved.Height < Info.RenderArea.Height
+			|| Resolved.View == VK_NULL_HANDLE || Resolved.MipLevels != 1)
 		{
+			Reject();
 			return;
 		}
 
@@ -245,8 +299,9 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 
 void FVulkanCommandList::EndRendering()
 {
-	if (!bRecording || !bRendering)
+	if (!bRecording || bFailed || !bRendering)
 	{
+		Reject();
 		return;
 	}
 
@@ -257,8 +312,9 @@ void FVulkanCommandList::EndRendering()
 void FVulkanCommandList::SetViewport(float X, float Y, float Width, float Height, float MinDepth,
 	float MaxDepth)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || IsAsync())
 	{
+		Reject();
 		return;
 	}
 	VkViewport Viewport{ X, Y, Width, Height, MinDepth, MaxDepth };
@@ -268,8 +324,9 @@ void FVulkanCommandList::SetViewport(float X, float Y, float Width, float Height
 void FVulkanCommandList::SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width,
 	std::uint32_t Height)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || IsAsync())
 	{
+		Reject();
 		return;
 	}
 	VkRect2D Scissor{ VkOffset2D{ X, Y }, VkExtent2D{ Width, Height } };
@@ -278,8 +335,9 @@ void FVulkanCommandList::SetScissor(std::int32_t X, std::int32_t Y, std::uint32_
 
 void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || IsAsync())
 	{
+		Reject();
 		return;
 	}
 
@@ -288,6 +346,7 @@ void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindPipeline referenced a stale pipeline handle ({}/{})",
 			Pipeline.Index, Pipeline.Generation);
+		Reject();
 		return;
 	}
 
@@ -299,7 +358,11 @@ void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 	if (BoundPipeline.bUseBindlessSet1)
 	{
 		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
-		if (BindlessSet != VK_NULL_HANDLE)
+		if (BindlessSet == VK_NULL_HANDLE)
+		{
+			Reject();
+			return;
+		}
 		{
 			vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 				BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
@@ -309,8 +372,9 @@ void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 
 void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 
@@ -320,6 +384,7 @@ void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindComputePipeline referenced a stale compute handle ({}/{})", Pipeline.Index,
 			Pipeline.Generation);
+		Reject();
 		return;
 	}
 
@@ -331,7 +396,11 @@ void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 	if (BoundPipeline.bUseBindlessSet1)
 	{
 		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
-		if (BindlessSet != VK_NULL_HANDLE)
+		if (BindlessSet == VK_NULL_HANDLE)
+		{
+			Reject();
+			return;
+		}
 		{
 			vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
 				BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
@@ -342,14 +411,17 @@ void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 void FVulkanCommandList::BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
 	std::uint64_t Offset)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || IsAsync())
 	{
+		Reject();
 		return;
 	}
 	FVulkanBuffer Resolved;
-	if (!Resources.GetBuffer(Buffer, Resolved))
+	if (!Resources.GetBuffer(Buffer, Resolved) || !HasFlag(Resolved.Usage, ERHIBufferUsage::Vertex)
+		|| Offset >= Resolved.Size)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindVertexBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 	const VkDeviceSize VkOffset = Offset;
@@ -359,16 +431,20 @@ void FVulkanCommandList::BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandl
 void FVulkanCommandList::BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t Offset,
 	bool bIndex32)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || IsAsync())
 	{
+		Reject();
 		return;
 	}
 	FVulkanBuffer Resolved;
-	if (!Resources.GetBuffer(Buffer, Resolved))
+	if (!Resources.GetBuffer(Buffer, Resolved) || !HasFlag(Resolved.Usage, ERHIBufferUsage::Index)
+		|| Offset >= Resolved.Size || Offset % (bIndex32 ? 4u : 2u))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindIndexBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
+	bHasIndex = true;
 	vkCmdBindIndexBuffer(CommandBuffer, Resolved.Buffer, Offset,
 		bIndex32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 }
@@ -376,21 +452,28 @@ void FVulkanCommandList::BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t 
 void FVulkanCommandList::BindUniformBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
 	std::uint64_t Offset, std::uint64_t Range)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 	if (Binding >= KMaxUniformBindings)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindUniformBuffer binding {} exceeds KMaxUniformBindings",
 			Binding);
+		Reject();
 		return;
 	}
 
 	FVulkanBuffer Resolved;
-	if (!Resources.GetBuffer(Buffer, Resolved))
+	const auto& Limits = Context.Support().Limits;
+	if (!Resources.GetBuffer(Buffer, Resolved) || !HasFlag(Resolved.Usage, ERHIBufferUsage::Uniform)
+		|| Offset >= Resolved.Size || !FitsRange(Resolved.Size, Offset, Range)
+		|| Offset % Limits.minUniformBufferOffsetAlignment
+		|| (Range ? Range : Resolved.Size - Offset) > Limits.maxUniformBufferRange)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindUniformBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 
@@ -404,35 +487,44 @@ void FVulkanCommandList::BindUniformBuffer(std::uint32_t Binding, FRHIBufferHand
 void FVulkanCommandList::BindSampledTexture(std::uint32_t Binding, FRHITextureHandle Texture,
 	ERHISamplerType Sampler)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 	if (Binding >= KMaxSampledTextureBindings)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindSampledTexture slot {} exceeds KMaxSampledTextureBindings", Binding);
+		Reject();
 		return;
 	}
 
 	FVulkanTexture Resolved;
 	if (!ResolveTexture(Texture, Resolved))
 	{
+		Reject();
 		return;
 	}
 
-	if (Resolved.View == VK_NULL_HANDLE)
+	if (Resolved.View == VK_NULL_HANDLE || !HasFlag(Resolved.Usage, ERHITextureUsage::Sampled))
 	{
 		// A transfer-only texture has no image view, so it can never be sampled. Reporting it here is
 		// what turns a silently-black draw into one actionable line of log output.
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindSampledTexture slot {} requires a texture created with ERHITextureUsage::Sampled",
 			Binding);
+		Reject();
 		return;
 	}
 
 	PendingSampledTextures[Binding].Texture = Resolved;
 	PendingSampledTextures[Binding].Sampler = Resources.GetSampler(Sampler);
+	if (!PendingSampledTextures[Binding].Sampler)
+	{
+		Reject();
+		return;
+	}
 	PendingSampledTextures[Binding].bBound  = true;
 	bDescriptorsDirty                       = true;
 }
@@ -440,15 +532,18 @@ void FVulkanCommandList::BindSampledTexture(std::uint32_t Binding, FRHITextureHa
 void FVulkanCommandList::PushConstants(FRHIPipelineHandle Pipeline, std::uint32_t Offset,
 	std::uint32_t SizeBytes, const void* Data)
 {
-	if (!bRecording || Data == nullptr || SizeBytes == 0)
+	if (!bRecording || bFailed || IsAsync() || Data == nullptr || SizeBytes == 0)
 	{
+		Reject();
 		return;
 	}
 
 	FVulkanPipeline Resolved;
-	if (!Resources.GetPipeline(Pipeline, Resolved))
+	if (!Resources.GetPipeline(Pipeline, Resolved)
+		|| (Offset | SizeBytes) % 4 || !FitsRange(Resolved.PushConstantBytes, Offset, SizeBytes))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "PushConstants referenced a stale pipeline handle");
+		Reject();
 		return;
 	}
 
@@ -480,7 +575,7 @@ bool FVulkanCommandList::EnsureDescriptorPool()
 	CreateInfo.pPoolSizes    = PoolSizes.data();
 
 	const VkDevice Device = Context.GetDevice();
-	return vkCreateDescriptorPool(Device, &CreateInfo, nullptr, &Bucket.DescriptorPool) == VK_SUCCESS;
+	return Context.CheckResult(vkCreateDescriptorPool(Device, &CreateInfo, nullptr, &Bucket.DescriptorPool));
 }
 
 void FVulkanCommandList::FlushPendingDescriptors()
@@ -494,6 +589,18 @@ void FVulkanCommandList::FlushPendingDescriptors()
 	const std::uint32_t SampledCount = BoundPipeline.SampledTextureBindingCount;
 	const std::uint32_t StorageCount = BoundPipeline.StorageBufferBindingCount;
 	const std::uint32_t ImageCount   = BoundPipeline.StorageImageBindingCount;
+	const auto Complete = [](const auto& Bindings, std::uint32_t Count)
+	{
+		for (std::size_t I = 0; I < Bindings.size(); ++I)
+			if (Bindings[I].bBound != (I < Count)) return false;
+		return Count <= Bindings.size();
+	};
+	if (!Complete(PendingUniforms, UniformCount) || !Complete(PendingSampledTextures, SampledCount)
+		|| !Complete(PendingStorageBuffers, StorageCount) || !Complete(PendingStorageImages, ImageCount))
+	{
+		Reject();
+		return;
+	}
 	if (UniformCount == 0 && SampledCount == 0 && StorageCount == 0 && ImageCount == 0)
 	{
 		bDescriptorsDirty = false;
@@ -505,6 +612,7 @@ void FVulkanCommandList::FlushPendingDescriptors()
 	const VkDescriptorSetLayout SetLayout = BoundPipeline.SetLayout;
 	if (SetLayout == VK_NULL_HANDLE)
 	{
+		Reject();
 		bDescriptorsDirty = false;
 		return;
 	}
@@ -527,7 +635,7 @@ void FVulkanCommandList::FlushPendingDescriptors()
 		AllocateInfo.pSetLayouts        = &SetLayout;
 
 		const VkResult Result = vkAllocateDescriptorSets(Device, &AllocateInfo, &DescriptorSet);
-		if (Result == VK_SUCCESS)
+		if (Context.CheckResult(Result))
 		{
 			bAllocated = true;
 			break;
@@ -545,6 +653,7 @@ void FVulkanCommandList::FlushPendingDescriptors()
 	if (!bAllocated)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "transient descriptor pool allocation failed");
+		Reject();
 		bDescriptorsDirty = false;
 		return;
 	}
@@ -672,21 +781,28 @@ void FVulkanCommandList::FlushPendingDescriptors()
 void FVulkanCommandList::BindStorageBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
 	std::uint64_t Offset, std::uint64_t Range)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 	if (Binding >= KMaxStorageBufferBindings)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindStorageBuffer slot {} exceeds KMaxStorageBufferBindings", Binding);
+		Reject();
 		return;
 	}
 
 	FVulkanBuffer Resolved;
-	if (!Resources.GetBuffer(Buffer, Resolved))
+	const auto& Limits = Context.Support().Limits;
+	if (!Resources.GetBuffer(Buffer, Resolved) || !HasFlag(Resolved.Usage, ERHIBufferUsage::Storage)
+		|| Offset >= Resolved.Size || !FitsRange(Resolved.Size, Offset, Range)
+		|| Offset % Limits.minStorageBufferOffsetAlignment
+		|| (Range ? Range : Resolved.Size - Offset) > Limits.maxStorageBufferRange)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindStorageBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 
@@ -705,34 +821,39 @@ void FVulkanCommandList::BindStorageTexture(std::uint32_t Binding, FRHITextureHa
 void FVulkanCommandList::BindStorageTextureMip(std::uint32_t Binding, FRHITextureHandle Texture,
 	std::uint32_t MipLevel)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 	if (Binding >= KMaxStorageImageBindings)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindStorageTexture slot {} exceeds KMaxStorageImageBindings",
 			Binding);
+		Reject();
 		return;
 	}
 
 	FVulkanTexture Resolved;
 	if (!ResolveTexture(Texture, Resolved))
 	{
+		Reject();
 		return;
 	}
-	if (Resolved.View == VK_NULL_HANDLE)
+	if (Resolved.View == VK_NULL_HANDLE || !HasFlag(Resolved.Usage, ERHITextureUsage::Storage))
 	{
 		// A storage image is bound as an image VIEW in GENERAL; without a view there is no descriptor.
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindStorageTexture slot {} requires a texture created with ERHITextureUsage::Storage",
 			Binding);
+		Reject();
 		return;
 	}
 	if (MipLevel >= Resolved.MipLevels)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BindStorageTextureMip mip {} out of range (texture has {})",
 			MipLevel, Resolved.MipLevels);
+		Reject();
 		return;
 	}
 	// A storage descriptor may not reference a view with `levelCount > 1`. The per-level views exist for
@@ -743,6 +864,7 @@ void FVulkanCommandList::BindStorageTextureMip(std::uint32_t Binding, FRHITextur
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"BindStorageTextureMip has no single-level view for mip {} of texture {}/{}", MipLevel,
 			Texture.Index, Texture.Generation);
+		Reject();
 		return;
 	}
 
@@ -755,15 +877,18 @@ void FVulkanCommandList::BindStorageTextureMip(std::uint32_t Binding, FRHITextur
 void FVulkanCommandList::PushComputeConstants(FRHIComputePipelineHandle Pipeline,
 	std::uint32_t Offset, std::uint32_t SizeBytes, const void* Data)
 {
-	if (!bRecording || Data == nullptr || SizeBytes == 0)
+	if (!bRecording || bFailed || Data == nullptr || SizeBytes == 0)
 	{
+		Reject();
 		return;
 	}
 
 	FVulkanPipeline Resolved;
-	if (!Resources.GetComputePipeline(Pipeline, Resolved))
+	if (!Resources.GetComputePipeline(Pipeline, Resolved)
+		|| (Offset | SizeBytes) % 4 || !FitsRange(Resolved.PushConstantBytes, Offset, SizeBytes))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "PushComputeConstants referenced a stale compute handle");
+		Reject();
 		return;
 	}
 
@@ -774,22 +899,30 @@ void FVulkanCommandList::PushComputeConstants(FRHIComputePipelineHandle Pipeline
 void FVulkanCommandList::Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY,
 	std::uint32_t GroupCountZ)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering)
 	{
+		Reject();
 		return;
 	}
 	if (GroupCountX == 0 || GroupCountY == 0 || GroupCountZ == 0)
 	{
-		return; // a zero-group dispatch is a no-op, not an error (Vulkan forbids issuing it)
+		return; // a zero-group dispatch has no work
 	}
-	FlushPendingDescriptors();
+	const auto& Limit = Context.Support().Limits.maxComputeWorkGroupCount;
+	if (GroupCountX > Limit[0] || GroupCountY > Limit[1] || GroupCountZ > Limit[2])
+	{
+		Reject();
+		return;
+	}
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_COMPUTE)) return;
 	vkCmdDispatch(CommandBuffer, GroupCountX, GroupCountY, GroupCountZ);
 }
 
 void FVulkanCommandList::DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering)
 	{
+		Reject();
 		return;
 	}
 
@@ -797,25 +930,29 @@ void FVulkanCommandList::DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint6
 	if (!Resources.GetBuffer(ArgBuffer, Resolved))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "DispatchIndirect referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 	// Vulkan requires the indirect offset to be 4-byte aligned AND the whole command struct to be in
 	// range: both are checked here, so a bad caller is a logged rejection instead of a device fault.
-	if ((Offset % 4u) != 0u || Offset + sizeof(FRHIDispatchIndirectCommand) > Resolved.Size)
+	if ((Offset % 4u) != 0u || !HasFlag(Resolved.Usage, ERHIBufferUsage::Indirect)
+		|| !FitsRange(Resolved.Size, Offset, sizeof(FRHIDispatchIndirectCommand)))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DispatchIndirect offset {} is misaligned or exceeds buffer size {}", Offset, Resolved.Size);
+		Reject();
 		return;
 	}
-	FlushPendingDescriptors();
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_COMPUTE)) return;
 	vkCmdDispatchIndirect(CommandBuffer, Resolved.Buffer, Offset);
 }
 
 void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 	ERHIBufferState NewState)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering)
 	{
+		Reject();
 		return;
 	}
 
@@ -823,17 +960,19 @@ void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState 
 	if (!Resources.GetBuffer(Buffer, Resolved))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "BufferBarrier referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 
-	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState);
+	if (!RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState, IsAsync())) Reject();
 }
 
 void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
 	std::uint64_t SizeBytes, std::uint64_t SrcOffset, std::uint64_t DstOffset)
 {
-	if (!bRecording || SizeBytes == 0)
+	if (!bRecording || bFailed || bRendering || SizeBytes == 0)
 	{
+		Reject();
 		return;
 	}
 
@@ -842,12 +981,18 @@ void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
 	if (!Resources.GetBuffer(Src, Source) || !Resources.GetBuffer(Dst, Destination))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
-	if (SrcOffset + SizeBytes > Source.Size || DstOffset + SizeBytes > Destination.Size)
+	if (!FitsRange(Source.Size, SrcOffset, SizeBytes) || !FitsRange(Destination.Size, DstOffset, SizeBytes)
+		|| !HasFlag(Source.Usage, ERHIBufferUsage::TransferSrc)
+		|| !HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst)
+		|| (Source.Buffer == Destination.Buffer &&
+			(SrcOffset > DstOffset ? SrcOffset - DstOffset : DstOffset - SrcOffset) < SizeBytes))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyBuffer range overflow ({} bytes at {}/{})", SizeBytes,
 			SrcOffset, DstOffset);
+		Reject();
 		return;
 	}
 
@@ -861,13 +1006,15 @@ void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
 void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
 	std::uint64_t SizeBytes, std::uint32_t Data)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
 	if (bRendering)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer must be called outside a render pass");
+		Reject();
 		return;
 	}
 
@@ -875,6 +1022,7 @@ void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
 	if (!Resources.GetBuffer(Dst, Destination))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 	// `vkCmdFillBuffer` requires BOTH the offset and a non-`VK_WHOLE_SIZE` size to be 4-byte aligned;
@@ -884,13 +1032,16 @@ void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"FillBuffer range ({} bytes at {}) must be 4-byte aligned", SizeBytes, Offset);
+		Reject();
 		return;
 	}
 	const VkDeviceSize VkSize = (SizeBytes == 0) ? VK_WHOLE_SIZE : SizeBytes;
-	if (SizeBytes > 0 && Offset + SizeBytes > Destination.Size)
+	if (!HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst) || Offset >= Destination.Size
+		|| !FitsRange(Destination.Size, Offset, SizeBytes))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "FillBuffer range overflow ({} bytes at {})", SizeBytes,
 			Offset);
+		Reject();
 		return;
 	}
 	vkCmdFillBuffer(CommandBuffer, Destination.Buffer, Offset, VkSize, Data);
@@ -899,18 +1050,21 @@ void FVulkanCommandList::FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset,
 void FVulkanCommandList::GenerateMipmaps(FRHITextureHandle Texture, ERHITextureState CurrentState,
 	ERHITextureState FinalState)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering || IsAsync())
 	{
+		Reject();
 		return;
 	}
 
 	FVulkanTexture Resolved;
 	if (!ResolveTexture(Texture, Resolved))
 	{
+		Reject();
 		return;
 	}
 	if (Resolved.Image == VK_NULL_HANDLE)
 	{
+		Reject();
 		return;
 	}
 	if (!HasFlag(Resolved.Usage, ERHITextureUsage::TransferSrc)
@@ -919,20 +1073,22 @@ void FVulkanCommandList::GenerateMipmaps(FRHITextureHandle Texture, ERHITextureS
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"GenerateMipmaps requires ERHITextureUsage::TransferSrc | TransferDst on texture {}/{}",
 			Texture.Index, Texture.Generation);
+		Reject();
 		return;
 	}
 
 	// The ONE shared chain recorder (see `RecordMipmapChain`): per-level barriers and linear blits all
 	// live there so the command-list path and the one-shot `IRHI::GenerateTextureMipmaps` path cannot
 	// drift apart.
-	(void)RecordMipmapChain(CommandBuffer, Resolved.Image, Resolved.Aspect, Resolved.Width,
-		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState);
+	if (!RecordMipmapChain(CommandBuffer, Resolved.Image, Resolved.Aspect, Resolved.Width,
+		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState)) Reject();
 }
 
 void FVulkanCommandList::BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed || bRendering || IsAsync())
 	{
+		Reject();
 		return;
 	}
 
@@ -940,18 +1096,22 @@ void FVulkanCommandList::BlitTexture(FRHITextureHandle Src, FRHITextureHandle Ds
 	FVulkanTexture Destination;
 	if (!ResolveTexture(Src, Source) || !ResolveTexture(Dst, Destination))
 	{
+		Reject();
 		return;
 	}
-	if (Source.Image == VK_NULL_HANDLE || Destination.Image == VK_NULL_HANDLE)
+	if (Source.Image == VK_NULL_HANDLE || Destination.Image == VK_NULL_HANDLE
+		|| Source.Image == Destination.Image || !HasFlag(Source.Usage, ERHITextureUsage::TransferSrc)
+		|| !HasFlag(Destination.Usage, ERHITextureUsage::TransferDst))
 	{
+		Reject();
 		return;
 	}
 
 	// The caller owns the layouts: a blit asserts `TRANSFER_SRC_OPTIMAL` on the source and
 	// `TRANSFER_DST_OPTIMAL` on the destination, and silently picking a different layout here would
 	// contradict the barriers the upper layer just recorded.
-	(void)RecordTextureBlit(CommandBuffer, Source.Image, Source.Aspect, Source.Width, Source.Height,
-		Destination.Image, Destination.Aspect, Destination.Width, Destination.Height, bLinearFilter);
+	if (!RecordTextureBlit(CommandBuffer, Source.Image, Source.Aspect, Source.Width, Source.Height,
+		Destination.Image, Destination.Aspect, Destination.Width, Destination.Height, bLinearFilter)) Reject();
 }
 
 void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
@@ -961,10 +1121,11 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 	// frame's own command buffer. There is deliberately no submit, no fence and no
 	// `BlockingUploadCounter` bump below — the streaming paths (VT tiles, Nanite pages) assert exactly
 	// that counter stays put while they upload a tile per frame.
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyBufferToTexture requires a command list that is recording");
+		Reject();
 		return;
 	}
 	// `vkCmdCopyBufferToImage` is a transfer command: recording it inside a dynamic-rendering /
@@ -972,24 +1133,28 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 	if (bRendering)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture must be called outside a render pass");
+		Reject();
 		return;
 	}
 
 	FVulkanBuffer Source;
-	if (!Resources.GetBuffer(Src, Source))
+	if (!Resources.GetBuffer(Src, Source) || !HasFlag(Source.Usage, ERHIBufferUsage::TransferSrc))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyBufferToTexture referenced a stale buffer handle ({}/{})", Src.Index, Src.Generation);
+		Reject();
 		return;
 	}
 	FVulkanTexture Destination;
 	if (!ResolveTexture(Dst, Destination))
 	{
+		Reject();
 		return;
 	}
 	if (Source.Buffer == VK_NULL_HANDLE || Destination.Image == VK_NULL_HANDLE)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture referenced an empty buffer / image");
+		Reject();
 		return;
 	}
 	if (!HasFlag(Destination.Usage, ERHITextureUsage::TransferDst))
@@ -997,111 +1162,17 @@ void FVulkanCommandList::CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHa
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyBufferToTexture requires ERHITextureUsage::TransferDst on texture {}/{}",
 			Dst.Index, Dst.Generation);
+		Reject();
 		return;
 	}
-
-	if (Region.MipLevel >= Destination.MipLevels)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture mip {} out of range (texture has {})",
-			Region.MipLevel, Destination.MipLevels);
-		return;
-	}
-	// The DIMENSION decides which part of the region is meaningful:
-	//   * 2D     -- exactly one array layer, `Extent.Depth == 1`;
-	//   * 3D     -- one image whose `Extent.Depth` may be a SUB-BLOCK along Z, `DstOffset.Z` in range;
-	//   * CUBE   -- `LayerCount` faces starting at `BaseArrayLayer`, each `Width x Height` of one depth.
-	// Rejecting an out-of-range value here is what keeps the descriptor / copy ABI honest instead of
-	// silently copying into layer 0 of an image the caller thinks is a cube.
-	const bool b3D = Destination.Dimension == ERHITextureDimension::Texture3D;
-	if (Region.BaseArrayLayer + ((Region.LayerCount == 0) ? 1u : Region.LayerCount)
-		> Destination.ArrayLayers)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture layers {}..{} exceed the texture's {} array layer(s)",
-			Region.BaseArrayLayer, Region.BaseArrayLayer + Region.LayerCount, Destination.ArrayLayers);
-		return;
-	}
-
-	// `{0,0,0}` resolves to the WHOLE mip — the interface's hard requirement (the inherited `{1,1,1}`
-	// default would silently upload ONE texel, the bug that once produced a grey screen with every draw
-	// issued correctly and zero validation errors).
-	const std::uint32_t MipWidth  = (std::max)(1u, Destination.Width >> Region.MipLevel);
-	const std::uint32_t MipHeight = (std::max)(1u, Destination.Height >> Region.MipLevel);
-	const std::uint32_t MipDepth  = (std::max)(1u, Destination.Depth >> Region.MipLevel);
 
 	FRHITextureCopyRegion Resolved = Region;
-	if (Resolved.Extent.Width == 0)
+	std::uint64_t CopyBytes = 0;
+	if (!ResolveTextureCopy(Destination, Resolved, SrcBufferOffset, Source.Size, CopyBytes))
 	{
-		Resolved.Extent.Width = MipWidth;
-	}
-	if (Resolved.Extent.Height == 0)
-	{
-		Resolved.Extent.Height = MipHeight;
-	}
-	if (Resolved.Extent.Depth == 0)
-	{
-		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
-	}
-	if (Resolved.LayerCount == 0)
-	{
-		Resolved.LayerCount = 1;
-	}
-
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList", "CopyBufferToTexture rejected an empty extent {}x{}x{}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return;
-	}
-	if (!b3D && Resolved.Extent.Depth != 1)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture rejected extent {}x{}x{} (a 2D / cube copy is one layer deep)",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return;
-	}
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z < 0
-		|| (!b3D && Resolved.DstOffset.Z != 0)
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
-			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
-		return;
-	}
-
-	// The ONE size / alignment rule the blocking upload path uses too (Wave 2C / W2C.3): a BCn format has
-	// no "bytes per pixel", so a compressed copy is sized in 4x4 TEXEL BLOCKS and its source offset must be
-	// a multiple of the BLOCK size (8 for BC1, 16 for BC5 / BC7) -- a `% bytesPerPixel` check would divide
-	// by zero, and a `W * H * bpp` size would transfer four times the bytes the image can hold.
-	const std::uint32_t TexelBlockBytes = GetFormatTexelBlockBytes(Destination.Format);
-	if (TexelBlockBytes == 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture rejected format {} (not a CPU-copyable colour format)",
-			static_cast<int>(Destination.Format));
-		return;
-	}
-	// `VkBufferImageCopy::bufferOffset` must be a multiple of the texel-block size; a misaligned source
-	// would be a record-time validation error.
-	if ((SrcBufferOffset % TexelBlockBytes) != 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture source offset {} is not a multiple of the {} byte texel block",
-			SrcBufferOffset, TexelBlockBytes);
-		return;
-	}
-
-	const std::uint64_t CopyBytes = GetFormatLinearSize(Destination.Format, Resolved.Extent.Width,
-		Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.LayerCount);
-	if (SrcBufferOffset + CopyBytes > Source.Size)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyBufferToTexture range overflow ({} bytes at {} > buffer size {})", CopyBytes,
-			SrcBufferOffset, Source.Size);
+		MAHO_LOG_ERROR("RHI.CommandList", "Invalid buffer/image region at mip {} buffer offset {}",
+			Region.MipLevel, SrcBufferOffset);
+		Reject();
 		return;
 	}
 
@@ -1132,10 +1203,11 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 	// command buffer. There is deliberately no submit, no fence and no `BlockingReadbackCounter` bump below
 	// -- an async capture path asserts exactly that counter stays put while it pulls one view back per frame,
 	// and the bytes only become meaningful once the frame's epoch is complete (`IRHI::IsFrameEpochComplete`).
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyTextureToBuffer requires a command list that is recording");
+		Reject();
 		return;
 	}
 	// `vkCmdCopyImageToBuffer` is a transfer command: recording it inside a dynamic-rendering / render-pass
@@ -1143,12 +1215,14 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 	if (bRendering)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyTextureToBuffer must be called outside a render pass");
+		Reject();
 		return;
 	}
 
 	FVulkanTexture Source;
 	if (!ResolveTexture(Src, Source))
 	{
+		Reject();
 		return;
 	}
 	FVulkanBuffer Destination;
@@ -1156,11 +1230,13 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyTextureToBuffer referenced a stale buffer handle ({}/{})", Dst.Index, Dst.Generation);
+		Reject();
 		return;
 	}
 	if (Source.Image == VK_NULL_HANDLE || Destination.Buffer == VK_NULL_HANDLE)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "CopyTextureToBuffer referenced an empty image / buffer");
+		Reject();
 		return;
 	}
 	if (!HasFlag(Source.Usage, ERHITextureUsage::TransferSrc))
@@ -1168,6 +1244,7 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyTextureToBuffer requires ERHITextureUsage::TransferSrc on texture {}/{}",
 			Src.Index, Src.Generation);
+		Reject();
 		return;
 	}
 	if (!HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst))
@@ -1175,109 +1252,17 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"CopyTextureToBuffer requires ERHIBufferUsage::TransferDst on buffer {}/{}",
 			Dst.Index, Dst.Generation);
+		Reject();
 		return;
 	}
-
-	if (Region.MipLevel >= Source.MipLevels)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList", "CopyTextureToBuffer mip {} out of range (texture has {})",
-			Region.MipLevel, Source.MipLevels);
-		return;
-	}
-	// The DIMENSION decides which part of the region is meaningful, exactly as in `CopyBufferToTexture`:
-	//   * 2D     -- exactly one array layer, `Extent.Depth == 1`;
-	//   * 3D     -- one image whose `Extent.Depth` may be a SUB-BLOCK along Z, `SrcOffset.Z` in range;
-	//   * CUBE   -- `LayerCount` faces starting at `BaseArrayLayer`, each `Width x Height` of one depth.
-	const bool b3D = Source.Dimension == ERHITextureDimension::Texture3D;
-	if (Region.BaseArrayLayer + ((Region.LayerCount == 0) ? 1u : Region.LayerCount)
-		> Source.ArrayLayers)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer layers {}..{} exceed the texture's {} array layer(s)",
-			Region.BaseArrayLayer, Region.BaseArrayLayer + Region.LayerCount, Source.ArrayLayers);
-		return;
-	}
-
-	// `{0,0,0}` resolves to the WHOLE mip -- the interface's hard requirement, in both directions.
-	const std::uint32_t MipWidth  = (std::max)(1u, Source.Width >> Region.MipLevel);
-	const std::uint32_t MipHeight = (std::max)(1u, Source.Height >> Region.MipLevel);
-	const std::uint32_t MipDepth  = (std::max)(1u, Source.Depth >> Region.MipLevel);
 
 	FRHITextureCopyRegion Resolved = Region;
-	if (Resolved.Extent.Width == 0)
+	std::uint64_t CopyBytes = 0;
+	if (!ResolveTextureCopy(Source, Resolved, DstBufferOffset, Destination.Size, CopyBytes))
 	{
-		Resolved.Extent.Width = MipWidth;
-	}
-	if (Resolved.Extent.Height == 0)
-	{
-		Resolved.Extent.Height = MipHeight;
-	}
-	if (Resolved.Extent.Depth == 0)
-	{
-		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
-	}
-	if (Resolved.LayerCount == 0)
-	{
-		Resolved.LayerCount = 1;
-	}
-
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList", "CopyTextureToBuffer rejected an empty extent {}x{}x{}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return;
-	}
-	if (!b3D && Resolved.Extent.Depth != 1)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer rejected extent {}x{}x{} (a 2D / cube copy is one layer deep)",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return;
-	}
-	// `DstOffset` is reused as the SOURCE image offset (X, Y, Z) inside the mip, exactly as the interface
-	// documents: a readback of a sub-rectangle starts at a texel, not at the mip origin.
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0 || Resolved.DstOffset.Z < 0
-		|| (!b3D && Resolved.DstOffset.Z != 0)
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
-			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
-		return;
-	}
-
-	// The ONE size / alignment rule the upload path uses too (Wave 2C / W2C.3): a BCn format has no "bytes
-	// per pixel" at all, so the copy is sized in 4x4 TEXEL BLOCKS (`ceil(W/4) * ceil(H/4) * blockBytes`)
-	// and the buffer offset must be a multiple of the block size. Re-deriving that here with a bytes-per-
-	// pixel product is exactly how a compressed readback ends up a quarter of the bytes it needs.
-	const std::uint32_t TexelBlockBytes = GetFormatTexelBlockBytes(Source.Format);
-	if (TexelBlockBytes == 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer rejected format {} (not a CPU-copyable colour format)",
-			static_cast<int>(Source.Format));
-		return;
-	}
-	// `VkBufferImageCopy::bufferOffset` must be a multiple of the texel-block size; a misaligned
-	// destination would be a record-time validation error.
-	if ((DstBufferOffset % TexelBlockBytes) != 0)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer destination offset {} is not a multiple of the {} byte texel block",
-			DstBufferOffset, TexelBlockBytes);
-		return;
-	}
-
-	const std::uint64_t CopyBytes = GetFormatLinearSize(Source.Format, Resolved.Extent.Width,
-		Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.LayerCount);
-	if (DstBufferOffset + CopyBytes > Destination.Size)
-	{
-		MAHO_LOG_ERROR("RHI.CommandList",
-			"CopyTextureToBuffer range overflow ({} bytes at {} > buffer size {})", CopyBytes,
-			DstBufferOffset, Destination.Size);
+		MAHO_LOG_ERROR("RHI.CommandList", "Invalid buffer/image region at mip {} buffer offset {}",
+			Region.MipLevel, DstBufferOffset);
+		Reject();
 		return;
 	}
 
@@ -1303,71 +1288,86 @@ void FVulkanCommandList::CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHa
 
 void FVulkanCommandList::ResetTimestampQueries(std::uint32_t First, std::uint32_t Count)
 {
-	if (!bRecording || Count == 0 || Bucket.TimestampQueryPool == VK_NULL_HANDLE)
+	if (!bRecording || bFailed || bRendering || Bucket.TimestampQueryPool == VK_NULL_HANDLE)
 	{
+		Reject();
 		return;
 	}
-	if (First + Count > KMaxTimestampQueriesPerSlot)
+	if (!Count) return;
+	if (!FitsRange(Bucket.TimestampCapacity, First, Count))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "ResetTimestampQueries range {}..{} exceeds the {} per-slot "
-			"budget", First, First + Count, KMaxTimestampQueriesPerSlot);
+			"budget", First, std::uint64_t(First) + Count, Bucket.TimestampCapacity);
+		Reject();
 		return;
 	}
 
 	// The reset is recorded into the command stream so it stays ordered with the writes it protects,
 	// inside the same submission, and needs no extra host-side synchronization.
+	TimestampOps.push_back({First, Count});
 	vkCmdResetQueryPool(CommandBuffer, Bucket.TimestampQueryPool, First, Count);
 }
 
 void FVulkanCommandList::WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe)
 {
-	if (!bRecording || Bucket.TimestampQueryPool == VK_NULL_HANDLE)
+	if (!bRecording || bFailed || Bucket.TimestampQueryPool == VK_NULL_HANDLE)
 	{
+		Reject();
 		return;
 	}
-	if (QueryIndex >= KMaxTimestampQueriesPerSlot)
+	if (QueryIndex >= Bucket.TimestampCapacity)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "WriteTimestamp index {} exceeds the {} per-slot budget",
-			QueryIndex, KMaxTimestampQueriesPerSlot);
+			QueryIndex, Bucket.TimestampCapacity);
+		Reject();
 		return;
 	}
 
+	TimestampOps.push_back({QueryIndex, 0});
 	vkCmdWriteTimestamp(CommandBuffer,
 		bBottomOfPipe ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 		Bucket.TimestampQueryPool, QueryIndex);
+}
 
-	// Publish "how far this round reached" so the slot's readback never asks for a query that was never
-	// reset (a fresh pool's queries are NOT readable until they have been reset).
-	if (std::atomic<std::uint32_t>* HighWater = Bucket.TimestampHighWater)
+bool FVulkanCommandList::AccumulateTimestamps(FTimestampWrites& Writes) const noexcept
+{
+	// Recording order across workers is unrelated to execution order. Validate resets and
+	// writes here, in submit order, before passing the batch to the graphics queue.
+	for (const auto& Op : TimestampOps)
 	{
-		const std::uint32_t Wanted  = QueryIndex + 1u;
-		std::uint32_t       Current = HighWater->load(std::memory_order_relaxed);
-		while (Wanted > Current
-			&& !HighWater->compare_exchange_weak(Current, Wanted, std::memory_order_relaxed))
+		if (Op.ResetCount)
 		{
+			std::fill_n(Writes.States.data() + Op.First, Op.ResetCount, ETimestampState::Reset);
+			continue;
 		}
+		if (Writes.States[Op.First] != ETimestampState::Reset) return false;
+		Writes.States[Op.First] = ETimestampState::Written;
+		Writes.HighWater = (std::max)(Writes.HighWater, Op.First + 1u);
 	}
+	return true;
 }
 
 void FVulkanCommandList::Draw(std::uint32_t VertexCount, std::uint32_t InstanceCount,
 	std::uint32_t FirstVertex, std::uint32_t FirstInstance)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
-	FlushPendingDescriptors();
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_GRAPHICS)) return;
 	vkCmdDraw(CommandBuffer, VertexCount, InstanceCount, FirstVertex, FirstInstance);
 }
 
 void FVulkanCommandList::DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount,
 	std::uint32_t FirstIndex, std::int32_t VertexOffset, std::uint32_t FirstInstance)
 {
-	if (!bRecording)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
-	FlushPendingDescriptors();
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_GRAPHICS, true)) return;
 	vkCmdDrawIndexed(CommandBuffer, IndexCount, InstanceCount, FirstIndex, VertexOffset,
 		FirstInstance);
 }
@@ -1375,14 +1375,18 @@ void FVulkanCommandList::DrawIndexed(std::uint32_t IndexCount, std::uint32_t Ins
 void FVulkanCommandList::DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
 	std::uint32_t DrawCount, std::uint32_t Stride)
 {
-	if (!bRecording || DrawCount == 0)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
-	if (DrawCount > 1 && !Context.Capabilities().bMultiDrawIndirect)
+	if (!DrawCount) return;
+	if (DrawCount > Context.Support().Limits.maxDrawIndirectCount
+		|| (DrawCount > 1 && !Context.Capabilities().bMultiDrawIndirect))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DrawIndexedIndirect(DrawCount={}) requires multiDrawIndirect", DrawCount);
+		Reject();
 		return;
 	}
 
@@ -1390,6 +1394,7 @@ void FVulkanCommandList::DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::ui
 	if (!Resources.GetBuffer(ArgBuffer, Resolved))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList", "DrawIndexedIndirect referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 	const std::uint32_t EffectiveStride = (Stride == 0)
@@ -1398,18 +1403,20 @@ void FVulkanCommandList::DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::ui
 	// Vulkan: the stride must be a multiple of 4 and at least the command size, and EVERY entry the
 	// draw may read has to be inside the buffer. A truncated argument list is a device fault, so both
 	// are enforced here (`Offset % 4` too: the indirect offset is a 4-byte-aligned address).
-	const std::uint64_t LastCommandEnd =
-		Offset + static_cast<std::uint64_t>(DrawCount - 1u) * EffectiveStride
+	const std::uint64_t ArgumentBytes =
+		static_cast<std::uint64_t>(DrawCount - 1u) * EffectiveStride
 		+ sizeof(FRHIDrawIndexedIndirectCommand);
 	if ((EffectiveStride % 4u) != 0u || EffectiveStride < sizeof(FRHIDrawIndexedIndirectCommand)
-		|| (Offset % 4u) != 0u || LastCommandEnd > Resolved.Size)
+		|| (Offset % 4u) != 0u || !HasFlag(Resolved.Usage, ERHIBufferUsage::Indirect)
+		|| !FitsRange(Resolved.Size, Offset, ArgumentBytes))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DrawIndexedIndirect(Offset={}, DrawCount={}, Stride={}) does not fit the {} byte buffer",
 			Offset, DrawCount, EffectiveStride, Resolved.Size);
+		Reject();
 		return;
 	}
-	FlushPendingDescriptors();
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_GRAPHICS, true)) return;
 	vkCmdDrawIndexedIndirect(CommandBuffer, Resolved.Buffer, Offset, DrawCount, EffectiveStride);
 }
 
@@ -1417,14 +1424,17 @@ void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, st
 	FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
 	std::uint32_t Stride)
 {
-	if (!bRecording || MaxDrawCount == 0)
+	if (!bRecording || bFailed)
 	{
+		Reject();
 		return;
 	}
-	if (!Context.Capabilities().bDrawIndirectCount)
+	if (!MaxDrawCount) return;
+	if (!Context.Capabilities().bDrawIndirectCount || MaxDrawCount > Context.Support().Limits.maxDrawIndirectCount)
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DrawIndexedIndirectCount requires the Vulkan 1.2 drawIndirectCount feature");
+		Reject();
 		return;
 	}
 
@@ -1435,6 +1445,7 @@ void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, st
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DrawIndexedIndirectCount referenced a stale buffer handle");
+		Reject();
 		return;
 	}
 	const std::uint32_t EffectiveStride = (Stride == 0)
@@ -1443,21 +1454,24 @@ void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, st
 	// `MaxDrawCount` is the CEILING the device may read: the whole `MaxDrawCount * Stride` span has to
 	// be in the argument buffer, the count itself is one 4-byte word in the count buffer, and the
 	// stride must be a multiple of 4. The GPU's own count is clamped by the hardware, never by us.
-	const std::uint64_t LastCommandEnd =
-		Offset + static_cast<std::uint64_t>(MaxDrawCount - 1u) * EffectiveStride
+	const std::uint64_t ArgumentBytes =
+		static_cast<std::uint64_t>(MaxDrawCount - 1u) * EffectiveStride
 		+ sizeof(FRHIDrawIndexedIndirectCommand);
 	if ((EffectiveStride % 4u) != 0u || EffectiveStride < sizeof(FRHIDrawIndexedIndirectCommand)
 		|| (Offset % 4u) != 0u || (CountOffset % 4u) != 0u
-		|| LastCommandEnd > ArgResolved.Size
-		|| CountOffset + sizeof(std::uint32_t) > CountResolved.Size)
+		|| !HasFlag(ArgResolved.Usage, ERHIBufferUsage::Indirect)
+		|| !HasFlag(CountResolved.Usage, ERHIBufferUsage::Indirect)
+		|| !FitsRange(ArgResolved.Size, Offset, ArgumentBytes)
+		|| !FitsRange(CountResolved.Size, CountOffset, sizeof(std::uint32_t)))
 	{
 		MAHO_LOG_ERROR("RHI.CommandList",
 			"DrawIndexedIndirectCount(Offset={}, MaxDrawCount={}, Stride={}, CountOffset={}) does not "
 			"fit the {}/{} byte buffers",
 			Offset, MaxDrawCount, EffectiveStride, CountOffset, ArgResolved.Size, CountResolved.Size);
+		Reject();
 		return;
 	}
-	FlushPendingDescriptors();
+	if (!PrepareExecution(VK_PIPELINE_BIND_POINT_GRAPHICS, true)) return;
 	vkCmdDrawIndexedIndirectCount(CommandBuffer, ArgResolved.Buffer, Offset, CountResolved.Buffer,
 		CountOffset, MaxDrawCount, EffectiveStride);
 }
@@ -1481,7 +1495,6 @@ void FVulkanCommandListManager::Initialize(FVulkanContext& InContext,
 	WorkerSlots     = (std::max)(std::size_t{ 1 }, InParallelWorkerSlots);
 
 	Buckets.resize(FramesInFlight * WorkerSlots);
-	SlotGenerations.assign(FramesInFlight, 0);
 
 	const VkDevice Device = Context->GetDevice();
 
@@ -1540,56 +1553,49 @@ void FVulkanCommandListManager::Shutdown()
 			}
 			Bucket.CommandPool   = VK_NULL_HANDLE;
 			Bucket.TimestampQueryPool = VK_NULL_HANDLE;
-			Bucket.TimestampHighWater = nullptr;
+			Bucket.TimestampCapacity = 0;
 			Bucket.NextFreeIndex = 0;
 		}
 	}
 
 	Buckets.clear();
-	SlotGenerations.clear();
 	Context         = nullptr;
 	Resources       = nullptr;
 	FramesInFlight  = 0;
 	WorkerSlots     = 0;
 }
 
-void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
+static bool ResetBucket(FVulkanContext& Context, FWorkerCommandBucket& Bucket)
 {
-	if (Context == nullptr || Slot >= FramesInFlight)
-	{
-		return;
-	}
+	const VkDevice Device = Context.GetDevice();
+	if (Bucket.CommandPool == VK_NULL_HANDLE
+		|| !Context.CheckResult(vkResetCommandPool(Device, Bucket.CommandPool, 0))
+		|| (Bucket.DescriptorPool != VK_NULL_HANDLE
+			&& !Context.CheckResult(vkResetDescriptorPool(Device, Bucket.DescriptorPool, 0))))
+		return false;
+	for (auto Pool : Bucket.RetiredPools) vkDestroyDescriptorPool(Device, Pool, nullptr);
+	Bucket.RetiredPools.clear();
+	Bucket.NextFreeIndex = 0;
+	return true;
+}
 
-	++SlotGenerations[Slot];
-	if (SlotGenerations[Slot] == 0)
-	{
-		SlotGenerations[Slot] = 1; // 0 means "invalid handle".
-	}
-
-	const VkDevice Device = Context->GetDevice();
-
+bool FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
+{
+	if (!Context || Slot >= FramesInFlight || SlotGenerations[Slot] == UINT32_MAX) return false;
 	for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
 	{
-		FWorkerCommandBucket& Bucket = Buckets[Slot * WorkerSlots + Worker];
-		if (Bucket.CommandPool != VK_NULL_HANDLE)
-		{
-			(void)vkResetCommandPool(Device, Bucket.CommandPool, 0);
-		}
-
-		if (Bucket.DescriptorPool != VK_NULL_HANDLE)
-		{
-			(void)vkResetDescriptorPool(Device, Bucket.DescriptorPool, 0);
-		}
-		for (VkDescriptorPool Pool : Bucket.RetiredPools)
-		{
-			if (Pool != VK_NULL_HANDLE)
-			{
-				vkDestroyDescriptorPool(Device, Pool, nullptr);
-			}
-		}
-		Bucket.RetiredPools.clear();
-		Bucket.NextFreeIndex = 0;
+		if (!ResetBucket(*Context, Buckets[Slot * WorkerSlots + Worker])) return false;
 	}
+	++SlotGenerations[Slot];
+	return true;
+}
+
+std::size_t FVulkanCommandListManager::AcquiredCount(std::size_t Slot) const noexcept
+{
+	std::size_t Count = 0;
+	for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
+		Count += Buckets[Slot * WorkerSlots + Worker].NextFreeIndex;
+	return Count;
 }
 
 IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
@@ -1600,7 +1606,8 @@ IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
 		return nullptr;
 	}
 
-	const std::size_t Worker = (std::min)(ParallelWorkerSlot, WorkerSlots - 1);
+	if (ParallelWorkerSlot >= WorkerSlots) return nullptr;
+	const std::size_t Worker = ParallelWorkerSlot;
 	FWorkerCommandBucket& Bucket = Buckets[Slot * WorkerSlots + Worker];
 
 	if (Bucket.NextFreeIndex >= Bucket.Lists.size())
@@ -1623,8 +1630,7 @@ IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
 		AllocateInfo.commandBufferCount = 1;
 
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer)
-			!= VK_SUCCESS)
+		if (!Context->CheckResult(vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer)))
 		{
 			MAHO_LOG_ERROR("RHI.CommandList", "vkAllocateCommandBuffers failed");
 			return nullptr;
@@ -1644,31 +1650,26 @@ IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
 	return &Acquired;
 }
 
-void FVulkanCommandListManager::SetTimestampPools(std::span<const VkQueryPool> Pools)
+void FVulkanCommandListManager::SetTimestampPool(std::size_t Slot, VkQueryPool Pool,
+	std::uint32_t Capacity) noexcept
 {
-	for (std::size_t Slot = 0; Slot < FramesInFlight && Slot < Pools.size(); ++Slot)
+	if (Slot >= FramesInFlight) return;
+	for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
 	{
-		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
-		{
-			Buckets[Slot * WorkerSlots + Worker].TimestampQueryPool = Pools[Slot];
-		}
+		auto& Bucket = Buckets[Slot * WorkerSlots + Worker];
+		Bucket.TimestampQueryPool = Pool;
+		Bucket.TimestampCapacity = Capacity;
 	}
 }
 
-void FVulkanCommandListManager::SetTimestampHighWater(
-	std::span<std::atomic<std::uint32_t>*> Counters)
+std::uint32_t FVulkanCommandListManager::GraphTimestampLimit() const noexcept
 {
-	for (std::size_t Slot = 0; Slot < FramesInFlight && Slot < Counters.size(); ++Slot)
-	{
-		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
-		{
-			Buckets[Slot * WorkerSlots + Worker].TimestampHighWater = Counters[Slot];
-		}
-	}
+	// One pair per pass list. Both the worker and local indices occupy twelve bits.
+	return static_cast<std::uint32_t>(2u * WorkerSlots * (KLocalMask + 1u));
 }
 
 bool FVulkanCommandListManager::Resolve(FRHICommandListHandle Handle, std::size_t Slot,
-	VkCommandBuffer& OutCommandBuffer) const
+	VkCommandBuffer& OutCommandBuffer, FTimestampWrites& Writes) const
 {
 	OutCommandBuffer = VK_NULL_HANDLE;
 	if (Context == nullptr || Slot >= FramesInFlight || Handle.Generation == 0)
@@ -1689,11 +1690,12 @@ bool FVulkanCommandListManager::Resolve(FRHICommandListHandle Handle, std::size_
 	}
 
 	const FWorkerCommandBucket& Bucket = Buckets[Slot * WorkerSlots + EncodedWorker];
-	if (LocalIndex >= Bucket.Lists.size())
+	if (LocalIndex >= Bucket.NextFreeIndex || !Bucket.Lists[LocalIndex]->CanSubmit())
 	{
 		return false;
 	}
 
+	if (!Bucket.Lists[LocalIndex]->AccumulateTimestamps(Writes)) return false;
 	OutCommandBuffer = Bucket.Lists[LocalIndex]->GetNativeCommandBuffer();
 	return OutCommandBuffer != VK_NULL_HANDLE;
 }
@@ -1732,7 +1734,8 @@ bool FVulkanCommandListManager::InitializeAsync()
 		return false;
 	}
 
-	AsyncGeneration = 1; // 0 is reserved for "invalid handle"
+	if (AsyncGeneration == UINT32_MAX) return false;
+	++AsyncGeneration;
 	AsyncBucket.NextFreeIndex = 0;
 
 	MAHO_LOG_INFO("RHI.CommandList",
@@ -1768,7 +1771,6 @@ void FVulkanCommandListManager::ShutdownAsync()
 		}
 	}
 	AsyncBucket = FWorkerCommandBucket{};
-	AsyncGeneration = 0;
 }
 
 IRHICommandList* FVulkanCommandListManager::AcquireAsync()
@@ -1794,7 +1796,7 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 		AllocateInfo.commandBufferCount = 1;
 
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer) != VK_SUCCESS)
+		if (!Context->CheckResult(vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer)))
 		{
 			MAHO_LOG_ERROR("RHI.CommandList", "async vkAllocateCommandBuffers failed");
 			return nullptr;
@@ -1815,22 +1817,18 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 	return &Acquired;
 }
 
-void FVulkanCommandListManager::ResetAsyncPool()
+bool FVulkanCommandListManager::CanResetAsync() const noexcept
 {
-	if (Context == nullptr || AsyncBucket.CommandPool == VK_NULL_HANDLE)
-	{
-		return;
-	}
-	(void)vkResetCommandPool(Context->GetDevice(), AsyncBucket.CommandPool, 0);
-	AsyncBucket.NextFreeIndex = 0;
+	for (std::size_t Index = 0; Index < AsyncBucket.NextFreeIndex; ++Index)
+		if (AsyncBucket.Lists[Index]->HasPendingWork()) return false;
+	return true;
+}
 
-	// Bumping the generation is what makes every handle handed out BEFORE the reset stale: a caller that
-	// kept one would otherwise submit a command buffer the pool has already recycled (validation error).
+bool FVulkanCommandListManager::ResetAsyncPool()
+{
+	if (!Context || AsyncGeneration == UINT32_MAX || !ResetBucket(*Context, AsyncBucket)) return false;
 	++AsyncGeneration;
-	if (AsyncGeneration == 0)
-	{
-		AsyncGeneration = 1;
-	}
+	return true;
 }
 
 bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
@@ -1844,16 +1842,18 @@ bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
 	}
 
 	const std::uint32_t EncodedSlot = (Handle.Index >> KSlotShift) & 0xFFu;
-	if (EncodedSlot != KAsyncSlotSentinel)
+	if (EncodedSlot != KAsyncSlotSentinel || ((Handle.Index >> KWorkerShift) & KLocalMask) != 0)
 	{
 		return false; // a frame list, not an async one
 	}
 	const std::uint32_t LocalIndex = Handle.Index & KLocalMask;
-	if (LocalIndex >= AsyncBucket.Lists.size())
+	if (LocalIndex >= AsyncBucket.NextFreeIndex || !AsyncBucket.Lists[LocalIndex]->CanSubmit())
 	{
 		return false;
 	}
 
+	// One-time recording. Even a failed submit discards this list.
+	AsyncBucket.Lists[LocalIndex]->Consume();
 	OutCommandBuffer = AsyncBucket.Lists[LocalIndex]->GetNativeCommandBuffer();
 	return OutCommandBuffer != VK_NULL_HANDLE;
 }

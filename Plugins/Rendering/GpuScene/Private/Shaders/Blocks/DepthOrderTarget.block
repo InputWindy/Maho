@@ -1,0 +1,3 @@
+block DepthOrderTarget buffer binding 14 cppprefix DepthOrderTarget;
+
+uint Words[] as drTarget;

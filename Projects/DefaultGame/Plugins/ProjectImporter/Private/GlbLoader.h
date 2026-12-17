@@ -31,7 +31,7 @@
 
 #include "MiniJson.h"
 
-#include <StandardAssets/StandardAssets.h>
+#include <ProjectImporter/RenderSceneIndexSlots.h>
 
 #include <algorithm>
 #include <array>
@@ -436,30 +436,9 @@ struct FDocument
 	return true;
 }
 
-/// @brief Case-insensitive ASCII equality (the schema's enum names are a short, closed vocabulary).
-[[nodiscard]] inline bool EqualsNoCase(std::string_view Left, std::string_view Right) noexcept
-{
-	if (Left.size() != Right.size())
-	{
-		return false;
-	}
-	const auto Lower = [](char Character) noexcept
-	{
-		if (Character >= 'A' && Character <= 'Z')
-		{
-			return static_cast<char>(Character - 'A' + 'a');
-		}
-		return Character;
-	};
-	for (std::size_t Index = 0; Index < Left.size(); ++Index)
-	{
-		if (Lower(Left[Index]) != Lower(Right[Index]))
-		{
-			return false;
-		}
-	}
-	return true;
-}
+using Maho::ProjectImport::EqualsNoCase;
+using Maho::ProjectImport::TryApplyDeclaredInterpolation;
+using Maho::ProjectImport::TryApplyDeclaredTransform;
 
 /// @brief The physical metadata one generic `AuxSlot` carries (mirrors `Maho::FStaticMeshAuxSlot`).
 struct FGlbAuxSlotMetadata
@@ -607,72 +586,6 @@ constexpr std::string_view KDefaultAuxSlotAttributes[Maho::KStaticMeshMaxAuxSlot
 		Metadata.ComponentCount = static_cast<std::uint8_t>(2u);
 	}
 	return Metadata;
-}
-
-/// @brief Applies a DECLARED interpolation name over the intrinsic one (`false` when unknown / unusable).
-///
-/// A declaration that the DATA cannot satisfy is refused rather than accepted: `TangentVec4` needs exactly
-/// four components (there is no three-component tangent frame) and `NormalizedDirection` needs at least
-/// three. Accepting them anyway would produce an asset whose metadata lies about its own stream, which the
-/// asset layer's `IsValid()` refuses -- so the refusal happens HERE, where the reason is still known.
-[[nodiscard]] inline bool TryApplyDeclaredInterpolation(std::string_view Name, std::uint8_t ComponentCount,
-	Maho::EStaticMeshAuxSlotInterpolationType& Out) noexcept
-{
-	using EInterpolation = Maho::EStaticMeshAuxSlotInterpolationType;
-	EInterpolation Candidate = Out;
-	if (EqualsNoCase(Name, "Linear"))
-	{
-		Candidate = EInterpolation::Linear;
-	}
-	else if (EqualsNoCase(Name, "NormalizedDirection"))
-	{
-		if (ComponentCount < 3u)
-		{
-			return false;
-		}
-		Candidate = EInterpolation::NormalizedDirection;
-	}
-	else if (EqualsNoCase(Name, "TangentVec4"))
-	{
-		if (ComponentCount != 4u)
-		{
-			return false;
-		}
-		Candidate = EInterpolation::TangentVec4;
-	}
-	else if (EqualsNoCase(Name, "Discrete"))
-	{
-		Candidate = EInterpolation::Discrete;
-	}
-	else
-	{
-		return false;
-	}
-	Out = Candidate;
-	return true;
-}
-
-/// @brief Applies a DECLARED object-transform rule over the intrinsic one (`false` when unknown).
-[[nodiscard]] inline bool TryApplyDeclaredTransform(std::string_view Name,
-	Maho::EStaticMeshAuxSlotTransformType& Out) noexcept
-{
-	using ETransform = Maho::EStaticMeshAuxSlotTransformType;
-	if (EqualsNoCase(Name, "None"))
-	{
-		Out = ETransform::None;
-		return true;
-	}
-	if (EqualsNoCase(Name, "Direction"))
-	{
-		Out = ETransform::Direction;
-		return true;
-	}
-	if (EqualsNoCase(Name, "Tangent4"))
-	{
-		Out = ETransform::Tangent4;
-		return true;
-	}
-	return false;
 }
 
 /// @brief The 3x3 inverse-transpose of a matrix's linear part (identity fallback when singular).
@@ -1413,7 +1326,8 @@ struct FLoadContext
 /// @param OutRoots    Receives the node indices the mesh walk starts from.
 [[nodiscard]] inline bool ParseGlbDocument(std::span<const std::byte> Bytes,
 	MahoProjectImportJson::FJsonValue& OutRoot, FDocument& OutDocument,
-	std::vector<std::size_t>& OutRoots, std::string* OutError)
+	std::vector<std::size_t>& OutRoots, std::string* OutError,
+	bool (*ValidateLayout)(const MahoProjectImportJson::FJsonValue&, std::size_t) = nullptr)
 {
 	OutDocument = FDocument{};
 	OutRoots.clear();
@@ -1447,7 +1361,7 @@ struct FLoadContext
 	{
 		return Fail("glb: only glTF 2.0 is supported");
 	}
-	if (TotalLength < 20u || TotalLength > Bytes.size())
+	if (TotalLength < 20u || TotalLength > Bytes.size() || (ValidateLayout && TotalLength != Bytes.size()))
 	{
 		return Fail("glb: the declared length disagrees with the file size");
 	}
@@ -1471,6 +1385,9 @@ struct FLoadContext
 		{
 			return Fail("glb: a chunk runs past the declared file length");
 		}
+		if (ValidateLayout && (ChunkLength % 4u || (!JsonBytes && ChunkType != 0x4E4F534Au)
+			|| (JsonBytes && ChunkType == 0x4E4F534Au) || (BinaryBytes && ChunkType == 0x004E4942u)))
+			return Fail("glb: unaligned, duplicate or out-of-order chunk");
 		if (ChunkType == 0x4E4F534Au) // 'JSON'
 		{
 			JsonBytes  = Raw + Cursor;
@@ -1489,6 +1406,7 @@ struct FLoadContext
 			Cursor += 4u - Remainder;
 		}
 	}
+	if (ValidateLayout && Cursor != TotalLength) return Fail("glb: incomplete final chunk");
 	if (JsonBytes == nullptr || JsonLength == 0u)
 	{
 		return Fail("glb: no JSON chunk");
@@ -1499,7 +1417,7 @@ struct FLoadContext
 	MahoProjectImportJson::FJsonValue& Root = OutRoot;
 	std::string                 JsonError;
 	if (!MahoProjectImportJson::Parse(
-			std::string_view(reinterpret_cast<const char*>(JsonBytes), JsonLength), Root, &JsonError))
+			std::string_view(reinterpret_cast<const char*>(JsonBytes), JsonLength), Root, &JsonError, ValidateLayout != nullptr))
 	{
 		if (OutError != nullptr)
 		{
@@ -1513,6 +1431,12 @@ struct FLoadContext
 	}
 
 	FDocument& Document = OutDocument;
+	// The CPU asset path validates the raw numbers before BuildDocument narrows
+	// them and before stream allocations. Legacy callers keep their own policy.
+	if (ValidateLayout && !ValidateLayout(Root, BinaryLength))
+	{
+		return Fail("glb: invalid scene, accessor, buffer or node layout");
+	}
 	if (!BuildDocument(Root, BinaryBytes, BinaryLength, Document, OutError))
 	{
 		return false;

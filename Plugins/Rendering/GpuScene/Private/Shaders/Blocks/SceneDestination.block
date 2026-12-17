@@ -1,0 +1,3 @@
+block SceneDestination buffer binding 12 cppprefix SceneDestination;
+
+uint Words[] as gsTable;

@@ -1,0 +1,3 @@
+block SurfaceSource buffer readonly binding 17 cppprefix SurfaceSource;
+
+uint Words[] as drSource;

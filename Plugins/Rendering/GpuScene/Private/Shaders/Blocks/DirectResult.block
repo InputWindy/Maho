@@ -1,0 +1,3 @@
+block DirectResult buffer binding 14 cppprefix DirectResult;
+
+uint Words[] as dlReport;

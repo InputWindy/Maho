@@ -1,0 +1,987 @@
+#include "RenderScenePipeline.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <set>
+
+namespace Maho
+{
+namespace
+{
+bool Configure(FScenePageBudget& Budget, std::uint64_t Pins, std::uint32_t& DeviceBatch)
+{
+	if (!Pins || Pins > UINT32_MAX) return false;
+	const auto Minimum = static_cast<std::uint32_t>(Pins);
+	if (!Budget.Slots) Budget.Slots = Minimum;
+	// Prepare publishes the pinned set atomically on first use. Only the
+	// transfer lane needs to fit that burst. Keep the caller's steady-state
+	// limit even when it is smaller than the number of pinned pages.
+	if (!Budget.Batch) Budget.Batch = Minimum;
+	DeviceBatch = (std::max)(Budget.Batch,Minimum);
+	return DeviceBatch <= Budget.Slots;
+}
+
+// The decoded bounds are an independent consumer of the scene GUID.
+// Check all four words against the project catalog, plus the actual
+// cluster and original face from the same view snapshot. Inspection only.
+bool MatchesVisibility(const GpuScene::FCatalog& Catalog,const GpuScene::FVertexResult& V,
+	const GpuScene::FDepthResult& D)
+{
+	using namespace GpuScene;
+	if (V.Tasks.size()!=U64(V.Valid)*KVertexTaskWords || V.Products.size()!=U64(V.Valid)*KVertexBoundsWords ||
+		D.RankToTask.size()!=V.Valid || D.TaskToRank.size()!=V.Valid) return false;
+	std::array<U64,3> Previous{};
+	for (U32 Rank=0; Rank<V.Valid; ++Rank)
+	{
+		const auto Task = D.RankToTask[Rank];
+		if (Task>=V.Valid || D.TaskToRank[Task]!=Rank) return false;
+		const auto* T = V.Tasks.data()+Task*KVertexTaskWords;
+		if (T[3]>=Catalog.Instances.size() || !T[14] || T[14]>128) return false;
+		const auto& Id = Catalog.Instances[T[3]];
+		const auto* P = V.Products.data()+Task*KVertexBoundsWords;
+		if ((U64(P[10])<<32 | P[9])!=Id.High || (U64(P[12])<<32 | P[11])!=Id.Low) return false;
+		const std::array<U64,3> Key{Id.High,Id.Low,T[8]};
+		if (Rank && Key<=Previous) return false;
+		Previous = Key;
+	}
+	for (const auto* Plane : {&D.Visibility,&D.MainVisibility})
+		for (std::size_t I=0; I<Plane->size(); I+=2)
+		{
+			const auto Low = (*Plane)[I];
+			if (!Low) continue;
+			const auto Rank = VisibilityRank(Low);
+			if (Rank>=V.Valid || VisibilityFace(Low)>=V.Tasks[D.RankToTask[Rank]*KVertexTaskWords+14])
+				return false;
+		}
+	return true;
+}
+
+// Inspection only. Cross-check every occupied lane and sampled task
+// against the final winner, including far-plane hits with depth zero.
+bool MatchesSurface(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult& D,
+	const GpuScene::FSurfaceResult& S)
+{
+	using namespace GpuScene;
+	const U64 Count = U64(D.Width)*D.Height;
+	if (S.Pixels.size()!=Count*KSurfacePixelWords || S.Samples.size()!=U64(S.SampleCount)*KSurfaceSampleWords ||
+		D.Visibility.size()!=2*Count || (S.SampleCount && U64(S.FirstPixel)+S.SampleCount>Count)) return false;
+	U32 Covered{};
+	for (U64 I=0; I<Count; ++I)
+	{
+		const auto Low = D.Visibility[2*I];
+		const auto Flags = S.Pixels[I*KSurfacePixelWords+6];
+		if (bool(Low)!=bool(Flags&1u) || (Low && VisibilityFront(Low)!=bool(Flags&2u))) return false;
+		Covered += Flags&1u;
+	}
+	for (U32 J=0; J<S.SampleCount; ++J)
+	{
+		const U32 I = S.FirstPixel+J;
+		const auto* Row = S.Samples.data()+J*KSurfaceSampleWords;
+		const auto Low = D.Visibility[2*I];
+		if (Row[2]!=Low || Row[3]!=D.Visibility[2*I+1]) return false;
+		if (!Low) continue;
+		const auto Task = D.RankToTask[VisibilityRank(Low)];
+		if (Row[1]!=I || Row[4]!=Task ||
+			!std::equal(Row+5,Row+5+KVertexTaskWords,V.Tasks.data()+Task*KVertexTaskWords)) return false;
+	}
+	return Covered==S.Covered;
+}
+
+// Only the owner of all three results can match the receivers and
+// light ranges across producers. Detailed checks run on inspection only.
+bool MatchesDirect(const GpuScene::FSurfaceResult& S,const GpuScene::FLightGridResult& G,
+	const GpuScene::FDirectResult& L,bool Inspect)
+{
+	using namespace GpuScene;
+	const U64 AllLocal = U64(G.Local)+G.Rejected;
+	if (L.View!=S.View || L.Width!=S.Width || L.Height!=S.Height ||
+		L.SceneSnapshot!=S.SceneSnapshot || L.GeometrySnapshot!=S.GeometrySnapshot ||
+		L.TextureSnapshot!=S.TextureSnapshot || L.Revision!=G.Revision || L.Live!=G.Live ||
+		L.HighWater!=G.HighWater || L.TileCapacity!=G.TileCapacity || L.Covered!=S.Covered ||
+		L.Consumed!=S.Covered || L.WithNormal!=S.WithNormal || L.BackFacing!=S.BackFacing ||
+		L.Mirrored!=S.Mirrored || L.Overflow>G.OverflowPixels ||
+		L.DirectionalTests!=U64(S.WithNormal)*G.Directional ||
+		L.LocalTests<U64(L.Outside)*AllLocal+U64(L.Overflow)*G.Local ||
+		L.LocalTests>U64(S.WithNormal)*AllLocal) return false;
+	if (!Inspect) return true;
+
+	const U64 Count = U64(S.Width)*S.Height;
+	if (L.Terms.size()!=Count*KDirectTermWords || L.Pixels.size()!=Count*KDirectPixelWords ||
+		S.Pixels.size()!=Count*KSurfacePixelWords) return false;
+	const U64 Across = (U64(S.Width)+KLightTileSize-1)/KLightTileSize;
+	const U64 FirstTile = KLightGridHeaderWords+3ull*G.HighWater*KLightGridEntryWords;
+	U64 LocalTests{};
+	for (U64 I=0; I<Count; ++I)
+	{
+		const auto Surface = S.Pixels[I*KSurfacePixelWords+6];
+		const auto Flags = L.Terms[I*KDirectTermWords+3];
+		if ((Surface&47u)!=(Flags&47u) || L.Pixels[I*KDirectPixelWords+3]!=Flags) return false;
+		if (!(Surface&32u)) continue;
+		if (Flags&256u) // Outside the domain backed by the depth-based grid.
+		{
+			LocalTests += AllLocal;
+			continue;
+		}
+		const U64 Tile = (I/S.Width/KLightTileSize)*Across+(I%S.Width)/KLightTileSize;
+		const U64 Word = FirstTile+Tile*(KLightTileWords+U64(G.TileCapacity));
+		if (Word+1>=G.Grid.size()) return false;
+		const bool Overflow = G.Grid[Word]>G.TileCapacity;
+		if (bool(Flags&512u)!=Overflow) return false;
+		LocalTests += Overflow ? G.Local : G.Grid[Word+1];
+	}
+	return LocalTests==L.LocalTests;
+}
+
+// Match the projection input against the independent light table and
+// camera winner. The direct evaluator validates its masks and totals.
+bool MatchesShadow(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult& D,
+	const GpuScene::FSurfaceResult& S,const GpuScene::FLightGridResult& G,
+	const GpuScene::FDirectResult& L,bool Inspect)
+{
+	using namespace GpuScene;
+	if (L.ShadowHeader[22]>V.Culling.Header[1]) return false;
+	if (!Inspect) return true;
+
+	const U32 Count = S.Width*S.Height;
+	if (L.Shadow.size()!=ShadowWords(Count,G.HighWater,true) ||
+		G.Table.size()!=U64(G.HighWater)*KLightWords) return false;
+	const U32* Lights = L.Shadow.data()+KShadowHeaderWords+KShadowMaxWitnesses*KShadowWitnessWords;
+	for (U32 Slot=0; Slot<G.HighWater; ++Slot)
+	{
+		const auto* Row = G.Table.data()+Slot*KLightWords;
+		const auto* Source = Lights+Slot*KShadowLightWords;
+		if (!Row[0])
+		{
+			if (!std::all_of(Source,Source+KShadowLightWords,[](U32 W){ return !W; })) return false;
+			continue;
+		}
+		if (Source[0]!=Row[0] || Source[1]!=Row[1] || Source[11]!=Slot ||
+			!std::equal(Row+4,Row+10,Source+2)) return false;
+		for (U32 J=0; J<3; ++J)
+		{
+			const auto Value = std::bit_cast<float>(Source[8+J]);
+			if (Value!=(Row[1]?std::bit_cast<float>(Row[12+J]):-std::bit_cast<float>(Row[28+J]))) return false;
+		}
+	}
+	const auto* Pixel = Lights+G.HighWater*KShadowLightWords;
+	const auto Stride = KShadowPixelWords+2*ShadowMaskWords(G.HighWater);
+	for (U32 I=0; I<Count; ++I,Pixel+=Stride)
+	{
+		const auto Low = D.Visibility[2*I];
+		const auto* Point = S.Pixels.data()+I*KSurfacePixelWords;
+		if (!std::equal(Point,Point+3,Pixel) || Pixel[11]!=L.Terms[I*KDirectTermWords+3]) return false;
+		if (!Low) continue;
+		const auto Task = D.RankToTask[VisibilityRank(Low)];
+		const auto* T = V.Tasks.data()+Task*KVertexTaskWords;
+		if ((Pixel[9]>>7)!=T[0] || (Pixel[9]&127)!=VisibilityFace(Low) || Pixel[10]!=T[8]) return false;
+	}
+	return true;
+}
+
+// The deployment owns the source revision, and the direct consumer
+// owns the irradiance used by the compose pass. Match both against
+// this receipt, including when a newer sky is already in flight.
+bool MatchesIndirect(const GpuScene::FDirectResult& L,const GpuScene::FIndirectResult& E,
+	const GpuScene::FSkySource& Sky,bool Inspect)
+{
+	using namespace GpuScene;
+	const U64 Count = U64(L.Width)*L.Height;
+	if (E.Sky!=Sky || E.Revision!=L.Revision || E.View!=L.View || E.Width!=L.Width || E.Height!=L.Height ||
+		E.SceneSnapshot!=L.SceneSnapshot || E.GeometrySnapshot!=L.GeometrySnapshot ||
+		E.TextureSnapshot!=L.TextureSnapshot || E.Covered!=L.Covered || E.WithNormal!=L.WithNormal ||
+		E.Consumed!=L.Consumed || E.DirectLit!=L.ShadowReport[24] ||
+		E.EvaluatedPixels!=Count || E.ComposedPixels!=Count) return false;
+	if (!Inspect) return true;
+	if (E.Pixels.size()!=Count*KIndirectPixelWords || E.Irradiance.size()!=E.Pixels.size() ||
+		L.ShadowPixels.size()!=Count*KDirectPixelWords) return false;
+	for (U64 I=0; I<Count; ++I)
+	{
+		const auto* Input = L.ShadowPixels.data()+I*KDirectPixelWords;
+		const auto* SkyPixel = E.Irradiance.data()+I*KIndirectPixelWords;
+		const auto* Output = E.Pixels.data()+I*KIndirectPixelWords;
+		if (Output[3]!=Input[3] || SkyPixel[3]!=(Input[3]&47u)) return false;
+		for (U32 C=0; C<3; ++C)
+		{
+			const float Direct = std::bit_cast<float>(Input[C]);
+			const float Indirect = std::bit_cast<float>(SkyPixel[C]);
+			const float Sum = std::bit_cast<float>(Output[C]);
+			if (!std::isfinite(Sum) || Sum!=Direct+Indirect) return false;
+		}
+	}
+	return true;
+}
+
+// Inspection only. The rasterizer validates uniqueness and partition
+// membership. Only the owner of both readbacks can check a packed face
+// against the *actual* length of each original GPAG task (including the
+// culled tasks in the full control). See RenderHybridRaster.md.
+bool MatchesRasterTasks(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult& D,bool Temporal)
+{
+	using namespace GpuScene;
+	std::vector<U32> Remaining(V.Valid);
+	for (std::size_t Phase=0; Phase<(Temporal?KDepthBinCount:1u); ++Phase)
+	{
+		const auto& B = D.Bins[Phase];
+		const auto Faces = [&](U32 Task){ return V.Tasks[Task*KVertexTaskWords+14]; };
+		if (Temporal && Phase<2)
+		{
+			for (const U32 Task : Phase==0 ? D.MainTasks : D.PostTasks)
+			{
+				if (Task>=V.Valid) return false;
+				Remaining[Task] = Faces(Task);
+			}
+		}
+		else
+			for (U32 Task=0; Task<V.Valid; ++Task) Remaining[Task] = Faces(Task);
+		for (const auto* List : {&B.Hardware,&B.Software})
+			for (const U32 Key : *List)
+			{
+				const U32 Task = RasterTask(Key);
+				if (Task>=V.Valid || !Remaining[Task] || RasterFace(Key)>=Faces(Task)) return false;
+				--Remaining[Task];
+			}
+		if (std::ranges::any_of(Remaining,[](U32 N){ return N!=0; })) return false;
+	}
+	return true;
+}
+} // namespace
+
+bool FSceneLightCatalog::Open(std::span<const FProjectLightDesc> Source, std::string& Error)
+{
+	// Bind projects by the exact LightId bytes. Slot reuse and submission
+	// order never change the ID dictionary in this registration.
+	for (const auto& L : Source)
+		if (L.LightId.empty() || !Ids.emplace(L.LightId,0).second)
+		{
+			Error = "Empty or duplicate scene light identifier";
+			return false;
+		}
+	for (auto& [Key,Id] : Ids)
+	{
+		Names.push_back(Key);
+		Id = Names.size();
+	}
+	using Unit = FProjectLightDesc::EIntensityUnit;
+	static_assert(static_cast<int>(Unit::Lumens)==0 && static_cast<int>(Unit::Candelas)==1 &&
+		static_cast<int>(Unit::Unitless)==2 && static_cast<int>(Unit::Ev)==3 && static_cast<int>(Unit::Lux)==4);
+	Lights.reserve(Source.size());
+	for (const auto& L : Source)
+	{
+		auto& D = Lights.emplace_back();
+		D.Id = Find(L.LightId);
+		D.LightType = L.LightType;
+		D.IntensityUnit = static_cast<std::uint32_t>(L.IntensityUnit);
+		D.Position = L.Position;
+		D.Direction = L.Direction;
+		D.Color = L.Color;
+		D.Intensity = L.Intensity;
+		D.Radius = L.Radius;
+		D.SourceRadiusMeters = L.SourceRadiusMeters;
+		D.InnerConeDegrees = L.InnerConeDegrees;
+		D.OuterConeDegrees = L.OuterConeDegrees;
+		D.VolumetricScatteringIntensity = L.VolumetricScatteringIntensity;
+		D.CastShadow = L.bCastShadow;
+		D.IntensityUnitAuthored = L.bIntensityUnitAuthored;
+	}
+	return true;
+}
+
+bool FRenderScenePipeline::Open(std::shared_ptr<const FLoadedRenderScene> Revision,
+	FScenePipelineBudget Budget, std::string& Error, std::span<const FRenderGpuSceneBinding> Extra)
+{
+	Error.clear();
+	if (Generation || !Revision || !GetSceneMirror() || !Rhi.GetDeviceGeneration() ||
+		!Tasks.FramesInFlight() || Rhi.GetFramesInFlight()!=Tasks.FramesInFlight())
+	{
+		Error = "Invalid scene pipeline lifetime or frame ring";
+		return false;
+	}
+	Generation = Rhi.GetDeviceGeneration();
+	Limits = Budget;
+	Deployment = std::move(Revision);
+	Published = std::make_unique<FRenderGpuSceneWorld>();
+	if (!Published->Open(*Deployment,Limits.JournalCapacity,Error,Extra))
+	{
+		Published.reset();
+		Deployment.reset();
+		return false;
+	}
+	if (!Render.RegisterFeature(this))
+	{
+		ReleaseResources(Rhi);
+		Error = Failure.empty() ? "Scene pipeline registration failed" : Failure;
+		return false;
+	}
+	Registered = true;
+	return true;
+}
+
+bool FRenderScenePipeline::InitializeResources(IRenderService&, IRHI&)
+{
+	auto* GeometryService = GetService<GeometryGpu::IGeometryGpu>();
+	auto* SceneService = GetService<GpuScene::IGpuScene>();
+	if (!GeometryService || !SceneService) return false;
+
+	// Filter the validated directory order once. Local indices are per
+	// producer. Generations are scoped to this immutable registration.
+	std::vector<GeometryGpu::FStreamResource> Meshes;
+	std::vector<TextureGpu::FStreamResource> Images;
+	U64 Roots{}, Pinned{};
+	for (std::size_t I=0; I<Deployment->Resources.size(); ++I)
+	{
+		const auto& R = Deployment->Resources[I];
+		if (const auto* GeometryDir = std::get_if<GeometryBuilder::Pages::FDirectory>(&R.Directory))
+		{
+			auto& Mesh = Meshes.emplace_back();
+			Mesh.Generation = Published->GetRegistrationGeneration();
+			Mesh.Reader = {Deployment,&R.Reader};
+			Mesh.Directory = {Deployment,GeometryDir};
+			for (const auto& P : R.Pinned)
+			{
+				if (P.Id != Mesh.Roots.size()+1) return false;
+				Mesh.Roots.emplace_back(P.Bytes);
+			}
+			Roots += R.Pinned.size();
+		}
+		else
+		{
+			auto& Image = Images.emplace_back();
+			Image.Generation = Published->GetRegistrationGeneration();
+			Image.Reader = {Deployment,&R.Reader};
+			Image.Directory = {Deployment,&std::get<TextureBuilder::FDirectory>(R.Directory)};
+			for (const auto& P : R.Pinned)
+			{
+				if (!P.Id || P.Id>UINT32_MAX) return false;
+				Image.Pinned.push_back({static_cast<U32>(P.Id),P.Bytes});
+			}
+			Pinned += R.Pinned.size();
+		}
+	}
+
+	auto& G = Limits.Geometry;
+	U32 GeometryBatch{};
+	GeometryDevice = GeometryService->CreateResidency();
+	if (!GeometryDevice || !Configure(G,Roots,GeometryBatch) ||
+		!GeometryStream.Start(Meshes,G.Slots,G.Reads,Generation,Failure) ||
+		!GeometryDevice->Initialize(Meshes,G.Slots,GeometryBatch,false,Failure,Limits.GeometryFeedbackPages)) return false;
+	if (!Images.empty())
+	{
+		auto* Service = GetService<TextureGpu::ITextureGpu>();
+		if (!Service) return false;
+		auto& T = Limits.Texture;
+		U32 TextureBatch{};
+		TextureDevice = Service->CreateResidency();
+		if (!TextureDevice || !Configure(T,Pinned,TextureBatch) ||
+			!TextureStream.Start(Images,T.Slots,T.Reads,Generation,Failure) ||
+			!TextureDevice->Initialize(Images,T.Slots,TextureBatch,0,Failure)) return false;
+	}
+	SceneDevice = SceneService->CreateScene();
+	return SceneDevice && SceneDevice->Initialize(Published->GetCatalog(),
+		Limits.InstanceSlots,Limits.InspectionSections,Failure);
+}
+
+bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Error, FViewDecision Observe)
+{
+	Error.clear();
+	auto* Service = GetService<GpuScene::IGpuScene>();
+	if (!Registered || LastEpoch || Current || !Factories.empty() || !Service || !Budget.MaxViews ||
+		(Budget.MaskSamples && (!Budget.MaxPixels || !Budget.AllowInspection)) ||
+		((Budget.Occlusion || Budget.LightSlots || Budget.RasterType!=GpuScene::ERasterType::Hardware) && !Budget.MaxPixels) ||
+		(Budget.LightsPerTile && !Budget.LightSlots) || LightDevice ||
+		(Budget.SurfaceResolve && !Budget.MaxPixels) ||
+		(Budget.DirectLighting && (!Budget.SurfaceResolve || !Budget.LightSlots)) ||
+		(Budget.ShadowVisibility && !Budget.DirectLighting) ||
+		(Budget.IndirectLighting && !Budget.ShadowVisibility) ||
+		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
+		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
+	{
+		Error = "Invalid scene view configuration or shared texture feedback bound";
+		return false;
+	}
+	Budget.Limits.ShadowCasters = Budget.ShadowVisibility;
+	// MSI1 preserves presence separately from the resolved values. A missing
+	// block must never contribute the parser's default sky. The lower
+	// hemisphere is independent of the upper intensity (WorldEnvironment.cpp).
+	const auto& Environment = Deployment->Index.Environment;
+	if (Budget.IndirectLighting && Environment.bHasSkyLight)
+	{
+		const auto& Fx = Environment.WorldFx;
+		DeploymentSky = {0,true,Fx.SkyLightColor,Fx.SkyLowerHemisphereColor,Fx.SkyIntensityScale};
+	}
+	if (Budget.LightSlots)
+	{
+		LightDevice = Service->CreateLightScene();
+		if (!LightDevice || !LightCatalog.Open(Deployment->Index.Environment.Lights,Error) ||
+			!LightDevice->Initialize(Budget.LightSlots,Error))
+		{
+			if (Error.empty()) Error = "Light scene initialization failed";
+			return false;
+		}
+	}
+	for (U32 I=0; I<Budget.MaxViews; ++I)
+	{
+		auto& Lane = Factories.emplace_back(Service->CreateVertexFactory());
+		if (!Lane || !Lane->InitializeView(Budget.Clusters,Budget.AllowInspection,Budget.Limits,Error))
+		{
+			if (Error.empty()) Error = "View factory initialization failed";
+			return false; // Close releases partially initialized lanes too.
+		}
+		if (Budget.MaxPixels)
+		{
+			auto& Raster = Rasters.emplace_back(Service->CreateDepthRaster());
+			if (!Raster || !Raster->Initialize(Budget.MaxPixels,Budget.AllowInspection,Budget.MaskSamples,Error,
+				Budget.Occlusion ? Budget.Clusters : 0,Budget.RasterType,Budget.Clusters))
+			{
+				if (Error.empty()) Error = "View depth initialization failed";
+				return false;
+			}
+		}
+		if (Budget.LightSlots)
+		{
+			auto& Grid = LightGrids.emplace_back(Service->CreateLightGrid());
+			if (!Grid || !Grid->Initialize(Budget.MaxPixels,Budget.LightSlots,Budget.LightsPerTile,
+				Budget.AllowInspection,Error))
+			{
+				if (Error.empty()) Error = "Light grid initialization failed";
+				return false;
+			}
+		}
+		if (Budget.SurfaceResolve)
+		{
+			auto& Surface = Resolvers.emplace_back(Service->CreateSurfaceResolve());
+			if (!Surface || !Surface->Initialize(Budget.MaxPixels,Budget.AllowInspection,Budget.SurfaceSamples,Error))
+			{
+				if (Error.empty()) Error = "Surface resolve initialization failed";
+				return false;
+			}
+		}
+		if (Budget.DirectLighting)
+		{
+			auto& Direct = DirectEvaluators.emplace_back(Service->CreateDirectLighting());
+			if (!Direct || !Direct->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error,
+				Budget.ShadowVisibility ? Budget.LightSlots : 0))
+			{
+				if (Error.empty()) Error = "Direct lighting initialization failed";
+				return false;
+			}
+		}
+		if (Budget.IndirectLighting)
+		{
+			auto& Indirect = IndirectEvaluators.emplace_back(Service->CreateIndirectLighting());
+			if (!Indirect || !Indirect->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error))
+			{
+				if (Error.empty()) Error = "Indirect lighting initialization failed";
+				return false;
+			}
+		}
+	}
+	Views = Budget;
+	ObserveDecision = std::move(Observe);
+	return true;
+}
+
+void FRenderScenePipeline::ReleaseResources(IRHI&)
+{
+	GeometryStream.Shutdown();
+	TextureStream.Shutdown();
+	bool Lanes = true;
+	for (auto& Indirect : IndirectEvaluators) if (Indirect && !Indirect->Close()) Lanes = false;
+	IndirectEvaluators.clear();
+	DeploymentSky = SubmittedSky = {};
+	for (auto& Direct : DirectEvaluators) if (Direct && !Direct->Close()) Lanes = false;
+	DirectEvaluators.clear();
+	for (auto& Surface : Resolvers) if (Surface && !Surface->Close()) Lanes = false;
+	Resolvers.clear();
+	for (auto& Grid : LightGrids) if (Grid && !Grid->Close()) Lanes = false;
+	LightGrids.clear();
+	if (LightDevice && !LightDevice->Close()) Lanes = false;
+	LightDevice.reset();
+	LightCatalog = {};
+	for (auto& Raster : Rasters) if (Raster && !Raster->Close()) Lanes = false;
+	Rasters.clear();
+	PreviousViews.clear();
+	for (auto& Factory : Factories) if (Factory && !Factory->Close()) Lanes = false;
+	Factories.clear();
+	ObserveDecision = {};
+	const bool Instances = !SceneDevice || SceneDevice->Close();
+	const bool Images = !TextureDevice || TextureDevice->Close();
+	const bool Meshes = !GeometryDevice || GeometryDevice->Close();
+	Released = Lanes && Instances && Images && Meshes;
+	SceneDevice.reset();
+	TextureDevice.reset();
+	GeometryDevice.reset();
+	Published.reset();
+	Deployment.reset();
+}
+
+bool FRenderScenePipeline::Close()
+{
+	if (!Registered || Current || (LastEpoch && Rhi.GetDeviceGeneration()==Generation &&
+		!Rhi.IsFrameEpochComplete(LastEpoch)) || !Render.UnregisterFeature(this)) return false;
+	Registered = false;
+	return Released;
+}
+
+// Reserve *all* surviving views before assigning any new one, including
+// when the first camera in a batch is new. Only Submit commits this plan.
+void FRenderScenePipeline::RouteDepths(FSceneSubmission& Frame) const
+{
+	const auto Count = Frame.ViewIds.size();
+	Frame.Depths.resize(Count);
+	auto& Lanes = Frame.RasterLanes;
+	Lanes.assign(Count,GpuScene::KInvalid);
+	std::vector<bool> Used(Views.MaxViews);
+	for (std::size_t I=0; I<Count; ++I)
+		if (const auto It = PreviousViews.find(Frame.ViewIds[I]); It!=PreviousViews.end())
+		{
+			Lanes[I] = It->second.Lane;
+			Used[Lanes[I]] = true;
+		}
+	U32 Free{};
+	for (auto& Lane : Lanes)
+		if (Lane==GpuScene::KInvalid)
+		{
+			while (Used[Free]) ++Free;
+			Lane = Free++;
+		}
+}
+
+bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
+	const FSceneRequest& Request, FSceneSubmission& Frame)
+{
+	const auto Demands = Views.MaxViews ? std::span<const GeometryGpu::FDemand>(Frame.Batch.Demands) : Request.Demands;
+	if (!GeometryDevice->Record(Graph,Slot,GeometryStream.Changes(),Demands,false,Frame.Geometry,Failure) ||
+		!SceneDevice->Record(Graph,Slot,Frame.Delta.Batch,Frame.Scene,Failure)) return false;
+
+	if (Views.LightSlots && !LightDevice->Record(Graph,Slot,Frame.Scene,
+		Request.Lights.value_or(LightCatalog.Defaults()),Frame.Lights,Failure)) return false;
+
+	// Texture publication and feedback compaction bracket all consumers,
+	// including the optional readback. No atlas is bound in textureless worlds.
+	const auto Use = [&](IRDGBuilder& Builder,const TextureGpu::FTextureFrame& T)
+	{
+		if (Request.Inspect && !SceneDevice->Inspect(Builder,Frame.Geometry,T,Frame.Scene,Failure)) return false;
+		for (std::size_t I=0; I<Request.Cameras.size(); ++I)
+		{
+			auto Camera = Request.Cameras[I];
+			Camera.TextureView = T.View;
+			const FSceneViewTiming Timing(Builder,Camera.View);
+			auto& V = Frame.Vertices[I];
+			if (!Factories[I]->RecordView(Builder,Slot,Frame.Scene,Frame.Geometry,T,Camera,Request.InspectViews,V,Failure) ||
+				(Request.ViewConsumers && !Request.ViewConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,T,Camera,V,Failure)))
+				return false;
+			if (Views.MaxPixels)
+			{
+				auto& Depth = Frame.Depths[I];
+				U64 Sequence{};
+				if (Views.Occlusion)
+				{
+					const auto It = PreviousViews.find(Camera.View);
+					const bool Continuous = It!=PreviousViews.end() && !Frame.Delta.Batch.Rebuild &&
+						It->second.Session==Frame.Scene.Session && It->second.Width==Camera.Width &&
+						It->second.Height==Camera.Height &&
+						std::ranges::find(Request.CameraCuts,Camera.View)==Request.CameraCuts.end();
+					Sequence = Continuous ? It->second.Sequence : Frame.Scene.Snapshot;
+				}
+				if (!Rasters[Frame.RasterLanes[I]]->Record(Builder,Slot,Frame.Scene,Frame.Geometry,T,Camera,V,
+						Request.InspectViews,Depth,Failure,Sequence) ||
+					(Request.DepthConsumers && !Request.DepthConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
+						T,Camera,V,Depth,Failure))) return false;
+				if (Views.LightSlots)
+				{
+					auto& Grid = Frame.LightGrids[I];
+					if (!LightGrids[I]->Record(Builder,Slot,Frame.Lights,Camera,Depth,Request.InspectViews,Grid,Failure) ||
+						(Request.LightConsumers && !Request.LightConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
+							T,Camera,V,Depth,Frame.Lights,Grid,Failure))) return false;
+				}
+				if (Views.SurfaceResolve)
+				{
+					auto& S = Frame.Surfaces[I];
+					if (!Resolvers[I]->Record(Builder,Slot,Camera,Depth,Request.InspectViews,S,Failure,
+						Request.SurfaceFirstPixel)) return false;
+					if (Request.SurfaceConsumers && !Request.SurfaceConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
+						T,Camera,V,Depth,Views.LightSlots ? &Frame.Lights : nullptr,
+						Views.LightSlots ? &Frame.LightGrids[I] : nullptr,S,Failure)) return false;
+					if (Views.DirectLighting)
+					{
+						auto& Direct = Frame.DirectLights[I];
+						const auto& Grid = Frame.LightGrids[I];
+						if (!DirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+								Request.InspectViews,Direct,Failure) ||
+							(Request.DirectConsumers && !Request.DirectConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
+								T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Failure))) return false;
+						if (Views.IndirectLighting)
+						{
+							auto& Indirect = Frame.IndirectLights[I];
+							if (!IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
+									Frame.Sky,Request.InspectViews,Indirect,Failure) ||
+								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
+									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure))) return false;
+						}
+					}
+				}
+			}
+		}
+		return !Request.Consumers || Request.Consumers(Builder,Slot,Frame.Scene,Frame.Geometry,T,Failure);
+	};
+	if (!TextureDevice) return Use(Graph,{});
+	TextureGpu::FTexturePasses Passes;
+	if (Request.Inspect || Request.Consumers || Views.MaxViews) Passes = Use;
+	const auto TextureView = Views.MaxViews ? Frame.ViewIds.front() : Request.View;
+	return TextureDevice->Record(Graph,Slot,TextureStream.Changes(),{},false,
+		Frame.Texture,Failure,TextureView,Passes);
+}
+
+void FRenderScenePipeline::SetupPasses(IRDGBuilder& Graph, const FFrameAdvance& Adv)
+{
+	Recorded = Current && Current->Frame == Adv.Frame && Input && Record(Graph,Adv.Slot,*Input,*Current);
+	if (!Recorded) Graph.FailFrame();
+}
+
+ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
+	FSceneSubmission& Out, std::string& Error)
+{
+	using E = ESceneSubmissionType;
+	Error.clear();
+	const auto Fail = [&Error](const char* Reason)
+	{
+		if (Error.empty()) Error = Reason;
+		return E::Failed;
+	};
+	if (!Registered || Current || Rhi.GetDeviceGeneration()!=Generation ||
+		!Rhi.PollFrameEpochs() || Tasks.Frame()==UINT64_MAX) return Fail("Invalid scene frame");
+	auto* Plans = GetRenderGraphPlan();
+	if (!Plans) return Fail("Render graph planning service missing");
+	if (Factories.size()!=Views.MaxViews || bool(LightDevice)!=(Views.LightSlots!=0))
+		return Fail("Incomplete view configuration");
+	if ((Request.Lights || Request.LightConsumers) && !Views.LightSlots) return Fail("Light scene is disabled");
+	if (Request.Lights)
+		for (const auto& L : *Request.Lights)
+			if (LightCatalog.Name(L.Id).empty()) return Fail("Unregistered scene light identifier");
+	if (Request.DepthConsumers && !Views.MaxPixels) return Fail("Depth consumers require rasterized views");
+	if (Request.SurfaceConsumers && !Views.SurfaceResolve) return Fail("Surface resolve is disabled");
+	if (Request.DirectConsumers && !Views.DirectLighting) return Fail("Direct lighting is disabled");
+	if ((Request.Sky || Request.IndirectConsumers) && !Views.IndirectLighting)
+		return Fail("Indirect lighting is disabled");
+	if (Request.Sky && Request.Sky->Revision) return Fail("Sky revisions are assigned at submission");
+	if (Request.SurfaceFirstPixel && (!Request.InspectViews || !Views.SurfaceSamples))
+		return Fail("Surface range requires inspection samples");
+	if (!Request.CameraCuts.empty() && !Views.Occlusion) return Fail("Camera cuts require temporal occlusion");
+	Out = {};
+	if (Views.MaxViews)
+	{
+		if (Request.Cameras.empty() || Request.Cameras.size()>Views.MaxViews || !Request.Demands.empty() ||
+			Request.Inspect || (Request.InspectViews && !Views.AllowInspection))
+			return Fail("Views require cameras and device-owned geometry feedback");
+		std::set<U32> Seen;
+		for (const auto& Camera : Request.Cameras)
+		{
+			if (!Camera.View || !Seen.insert(Camera.View).second) return Fail("Invalid or duplicate view identifier");
+			if (Views.MaxPixels && (!Camera.Width || !Camera.Height || U64(Camera.Width)*Camera.Height>Views.MaxPixels))
+				return Fail("Invalid raster extent or pixel budget exceeded");
+			Out.ViewIds.push_back(Camera.View);
+		}
+		Out.Vertices.resize(Out.ViewIds.size());
+		for (const auto View : Request.CameraCuts)
+			if (!Seen.erase(View)) return Fail("Unknown or duplicate camera cut");
+		if (Views.MaxPixels) RouteDepths(Out);
+		if (Views.LightSlots) Out.LightGrids.resize(Out.ViewIds.size());
+		if (Views.SurfaceResolve) Out.Surfaces.resize(Out.ViewIds.size());
+		if (Views.DirectLighting) Out.DirectLights.resize(Out.ViewIds.size());
+		if (Views.IndirectLighting)
+		{
+			Out.IndirectLights.resize(Out.ViewIds.size());
+			Out.Sky = Request.Sky.value_or(DeploymentSky);
+			Out.Sky.Revision = SubmittedSky.Revision;
+			if (!Out.Sky.Revision || Out.Sky!=SubmittedSky)
+			{
+				if (Out.Sky.Revision==UINT64_MAX) return Fail("Sky revision exhausted");
+				++Out.Sky.Revision;
+			}
+		}
+		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
+			Request.SurfaceConsumers || Request.DirectConsumers || Request.IndirectConsumers || Request.Consumers;
+		Out.Batch = Flow.Next();
+	}
+	else if (!Request.Cameras.empty() || Request.ViewConsumers || Request.InspectViews)
+		return Fail("Scene views are not enabled");
+	Out.Frame = Tasks.Frame()+1;
+	Out.CompletedBefore = Rhi.GetCompletedFrameEpoch();
+	Out.Inspect = Request.Inspect;
+	FRenderSceneRead Read(*GetSceneMirror(),Out.Frame);
+	if (!Read || !Published->Prepare(Out.Delta,Error)) return Fail("Unpublished scene");
+	// Match Geometry/Texture Record and Scene Record + Inspect. Rejected
+	// submissions leave all three snapshots at the previous epoch. Changes
+	// that deduplicate during scene publication need no actual scatter.
+	const bool Bootstrap = !LastEpoch;
+	const bool Scatter = Out.Delta.Batch.Rebuild || !Out.Delta.Batch.Changes.empty();
+	Out.Planned = GeometryGpu::ResidencyPlan(Bootstrap);
+	if ((TextureDevice && !AccumulateScenePlan(Out.Planned,TextureGpu::ResidencyPlan(Bootstrap))) ||
+		!AccumulateScenePlan(Out.Planned,GpuScene::ScenePlan(Bootstrap,Scatter,Request.Inspect)) ||
+		!AccumulateScenePlan(Out.Planned,GpuScene::KVertexViewPlan,Out.Vertices.size()) ||
+		(Views.LightSlots && (!AccumulateScenePlan(Out.Planned,GpuScene::LightScenePlan(Views.LightSlots)) ||
+			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
+		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility),Out.DirectLights.size()) ||
+		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
+		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))
+		return Fail("Scene graph declaration count overflow");
+	if (Views.MaxPixels)
+		for (const auto& Camera : Request.Cameras)
+		{
+			if (!AccumulateScenePlan(Out.Planned,GpuScene::DepthPlan(Camera.Width,Camera.Height,
+				Views.Occlusion,Request.InspectViews,Views.RasterType,Views.Clusters)))
+				return Fail("Depth graph declaration count overflow");
+			if (Views.SurfaceResolve && !AccumulateScenePlan(Out.Planned,
+				GpuScene::SurfacePlan(Camera.Width,Camera.Height,Views.ShadowVisibility)))
+				return Fail("Surface graph declaration count overflow");
+		}
+	if (!GeometryStream.Prepare(Generation,Out.CompletedBefore,Limits.Geometry.Batch,Error))
+		return Fail("Geometry preparation failed");
+	if (TextureDevice && !TextureStream.Prepare(Generation,Out.CompletedBefore,Limits.Texture.Batch,Error))
+	{
+		if (!GeometryStream.Submit({})) Error = "Geometry rollback failed";
+		return Fail("Texture preparation failed");
+	}
+
+	Failure.clear();
+	Recorded = false;
+	const auto Adv = Tasks.Advance(Out.Frame);
+	Current = &Out;
+	Input = &Request;
+	Plans->BuildPlannedFrame(Tasks,Adv,Out.Planned);
+	const auto Task = Render.GetLastSubmitTaskHandle();
+	if (Task.IsValid()) Tasks.Wait(Task);
+	Input = nullptr;
+	Current = nullptr;
+	Out.Receipt = Render.GetLastFrameReceipt();
+	if (Out.Receipt.Epoch) LastEpoch = Out.Receipt.Epoch;
+	if (Request.ObserveTransfers)
+		Request.ObserveTransfers(GeometryStream.Changes(),TextureStream.Changes(),Out.Receipt);
+	// Notify both owners even if one rejects the receipt. The CPU cursor
+	// tracks submitted work, independent of presentation and GPU completion.
+	const bool Meshes = GeometryStream.Submit(Out.Receipt);
+	const bool Images = !TextureDevice || TextureStream.Submit(Out.Receipt);
+	const bool WorldAccepted = !Out.Receipt.Epoch || Published->Commit(Out.Delta);
+	const bool DemandAccepted = !Views.MaxViews || Flow.Submit(Out.Batch,Out.Receipt,Out.Geometry.Snapshot,
+		Out.Scene.Snapshot,Out.Texture.Snapshot,Out.ViewIds,Error);
+	if (!Meshes || !Images || !WorldAccepted || !DemandAccepted) return Fail("Scene receipt mismatch");
+	if (!Recorded || !Task.IsValid())
+	{
+		Error = Failure;
+		return Fail("Scene graph failed");
+	}
+	if (!Out.Receipt.Epoch) return E::Rejected;
+	if (Out.Receipt.DeviceGeneration!=Generation || Out.Receipt.Slot!=Adv.Slot)
+		return Fail("Unexpected scene submission");
+	if (Views.IndirectLighting) SubmittedSky = Out.Sky;
+	if (Views.Occlusion)
+	{
+		PreviousViews.clear();
+		for (std::size_t I=0; I<Out.Depths.size(); ++I)
+		{
+			const auto& D = Out.Depths[I];
+			PreviousViews.emplace(D.View,FDepthBinding{Out.RasterLanes[I],D.Width,D.Height,Out.Scene.Session,D.Sequence});
+		}
+	}
+	return E::Submitted;
+}
+
+bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback& Out, std::string& Error)
+{
+	if (!Registered || Current || !Frame.Receipt.Epoch || Frame.Receipt.DeviceGeneration!=Generation ||
+		Rhi.GetDeviceGeneration()!=Generation || Rhi.GetCompletedFrameEpoch()<Frame.Receipt.Epoch ||
+		!GeometryDevice->Ready(Frame.Geometry) || (TextureDevice && !TextureDevice->Ready(Frame.Texture)) ||
+		(Frame.Inspect && !SceneDevice->Ready(Frame.Scene)))
+	{
+		Error = "Scene feedback not ready";
+		return false;
+	}
+	if (Frame.Vertices.size()!=Frame.ViewIds.size() || Frame.Vertices.size()>Views.MaxViews ||
+		Frame.Depths.size()!=(Views.MaxPixels?Frame.ViewIds.size():0) ||
+		Frame.LightGrids.size()!=(Views.LightSlots?Frame.ViewIds.size():0) ||
+		Frame.Surfaces.size()!=(Views.SurfaceResolve?Frame.ViewIds.size():0) ||
+		Frame.DirectLights.size()!=(Views.DirectLighting?Frame.ViewIds.size():0) ||
+		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
+		Frame.RasterLanes.size()!=Frame.Depths.size() ||
+		(Views.MaxViews && Frame.Vertices.empty()))
+	{
+		Error = "Scene view set mismatch";
+		return false;
+	}
+	for (std::size_t I=0; I<Frame.Vertices.size(); ++I)
+		if (!Factories[I]->Ready(Frame.Vertices[I]) ||
+			(Views.IndirectLighting && (Frame.IndirectLights[I].Sky!=Frame.Sky ||
+				!IndirectEvaluators[I]->Ready(Frame.IndirectLights[I]) ||
+				!IndirectEvaluators[I]->Matches(Frame.IndirectLights[I],Frame.Receipt))) ||
+			(Views.DirectLighting && (!DirectEvaluators[I]->Ready(Frame.DirectLights[I]) ||
+				!DirectEvaluators[I]->Matches(Frame.DirectLights[I],Frame.Receipt))) ||
+			(Views.SurfaceResolve && (!Resolvers[I]->Ready(Frame.Surfaces[I]) ||
+				!Resolvers[I]->Matches(Frame.Surfaces[I],Frame.Receipt))) ||
+			(Views.LightSlots && (!LightGrids[I]->Ready(Frame.LightGrids[I]) ||
+				!LightGrids[I]->Matches(Frame.LightGrids[I],Frame.Receipt))) || (Views.MaxPixels &&
+			(Frame.RasterLanes[I]>=Rasters.size() || !Rasters[Frame.RasterLanes[I]]->Ready(Frame.Depths[I]))))
+		{
+			Error = "Scene view feedback not ready";
+			return false;
+		}
+
+	// Retire every lane even if one consumer reports a fault. An invalid
+	// view must never turn into an apparent empty request on either stream.
+	Error.clear();
+	std::string Reason;
+	const auto Check = [&](bool Valid)
+	{
+		if (!Valid && Error.empty()) Error = Reason.empty() ? "Scene feedback rejected" : Reason;
+	};
+	FSceneFeedback Feedback;
+	Check(GeometryDevice->Consume(Frame.Geometry,Feedback.Geometry,Reason));
+	if (TextureDevice) Check(TextureDevice->Consume(Frame.Texture,Feedback.Texture,Reason));
+	if (Frame.Inspect) Check(SceneDevice->Consume(Frame.Scene,Feedback.Scene,Reason));
+	Feedback.Vertices.resize(Frame.Vertices.size());
+	for (std::size_t I=0; I<Frame.Vertices.size(); ++I)
+		Check(Factories[I]->Consume(Frame.Vertices[I],Feedback.Vertices[I],Reason));
+	Feedback.Depths.resize(Frame.Depths.size());
+	for (std::size_t I=0; I<Frame.Depths.size(); ++I)
+		Check(Rasters[Frame.RasterLanes[I]]->Consume(Frame.Depths[I],Feedback.Depths[I],Reason));
+	Feedback.LightGrids.resize(Frame.LightGrids.size());
+	for (std::size_t I=0; I<Frame.LightGrids.size(); ++I)
+		Check(LightGrids[I]->Consume(Frame.LightGrids[I],Feedback.LightGrids[I],Reason));
+	Feedback.Surfaces.resize(Frame.Surfaces.size());
+	for (std::size_t I=0; I<Frame.Surfaces.size(); ++I)
+		Check(Resolvers[I]->Consume(Frame.Surfaces[I],Feedback.Surfaces[I],Reason));
+	Feedback.DirectLights.resize(Frame.DirectLights.size());
+	for (std::size_t I=0; I<Frame.DirectLights.size(); ++I)
+		Check(DirectEvaluators[I]->Consume(Frame.DirectLights[I],Feedback.DirectLights[I],Reason));
+	Feedback.IndirectLights.resize(Frame.IndirectLights.size());
+	for (std::size_t I=0; I<Frame.IndirectLights.size(); ++I)
+		Check(IndirectEvaluators[I]->Consume(Frame.IndirectLights[I],Feedback.IndirectLights[I],Reason));
+	Out = std::move(Feedback);
+	// No history changes during readback. Seal every lane against this
+	// receipt before advancing streaming. Reject the entire set on failure.
+	if (Views.Occlusion)
+		for (std::size_t I=0; I<Frame.Depths.size(); ++I)
+			if (!Rasters[Frame.RasterLanes[I]]->CanConfirm(Frame.Depths[I],Frame.Receipt) && Error.empty())
+				Error = "Depth history confirmation mismatch";
+	const bool Accepted = Error.empty() && (!Views.MaxViews || AcceptFeedback(Frame,Out,Error));
+	if (Views.Occlusion)
+		for (std::size_t I=0; I<Frame.Depths.size(); ++I)
+			if (!Rasters[Frame.RasterLanes[I]]->Confirm(Frame.Depths[I],Frame.Receipt,Accepted) && Error.empty())
+				Error = "Depth history retirement failed";
+	return Accepted && Error.empty();
+}
+
+bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneFeedback& Out, std::string& Error)
+{
+	if (Out.Texture.Snapshot!=Frame.Texture.Snapshot || Out.Texture.View!=Frame.Texture.View ||
+		Out.Geometry.Snapshot!=Frame.Geometry.Snapshot)
+	{
+		Error = "View feedback snapshot mismatch";
+		return false;
+	}
+	U64 Samples{}, Requests{}, Hits{}, SurfaceMisses{}, Misses{};
+	for (const auto& V : Out.Vertices) Samples += V.TextureSamples;
+	for (std::size_t I=0; I<Out.Depths.size(); ++I)
+	{
+		const auto& D = Out.Depths[I];
+		const auto& V = Out.Vertices[I];
+		if (D.View!=Frame.ViewIds[I] || D.View!=V.View || D.SceneSnapshot!=V.SceneSnapshot ||
+			D.GeometrySnapshot!=V.GeometrySnapshot || D.TextureSnapshot!=V.TextureSnapshot ||
+			D.Clusters!=V.Valid || D.Faces!=V.FullFaces || D.RasterType!=Views.RasterType ||
+			D.RasterType!=Frame.Depths[I].RasterType || Frame.Depths[I].Inspect!=Frame.Vertices[I].Inspect)
+		{
+			Error = "View depth snapshot or task mismatch";
+			return false;
+		}
+		if (Frame.Depths[I].Inspect && (!MatchesVisibility(Published->GetCatalog(),V,D) ||
+			(D.RasterType!=GpuScene::ERasterType::Hardware && !MatchesRasterTasks(V,D,Views.Occlusion))))
+		{
+			Error = "Raster visibility or face list disagrees with view tasks";
+			return false;
+		}
+		if (Views.LightSlots)
+		{
+			const auto& L = Frame.Lights;
+			const auto& G = Out.LightGrids[I];
+			if (L.Session!=Frame.Scene.Session || L.Snapshot!=Frame.Scene.Snapshot ||
+				L.Capacity!=Views.LightSlots || L.Table!=Frame.LightGrids[I].Table ||
+				G.SceneSnapshot!=L.Snapshot || G.GeometrySnapshot!=D.GeometrySnapshot ||
+				G.TextureSnapshot!=D.TextureSnapshot || G.View!=D.View || G.Width!=D.Width || G.Height!=D.Height ||
+				G.Revision!=L.Revision || G.HighWater!=L.HighWater || G.Live!=L.Live ||
+				G.TileCapacity!=Views.LightsPerTile || G.Covered>D.Accepted || (!G.Covered && D.Accepted))
+			{
+				Error = "View light scene, grid or depth mismatch";
+				return false;
+			}
+		}
+		// One request and one hit per tap per level, including masked
+		// fragments that failed coverage. Vertex prefetch uses one level.
+		Samples += D.TextureRequests;
+		if (Views.SurfaceResolve)
+		{
+			const auto& S = Out.Surfaces[I];
+			if (S.View!=D.View || S.Width!=D.Width || S.Height!=D.Height || S.SceneSnapshot!=D.SceneSnapshot ||
+				S.GeometrySnapshot!=D.GeometrySnapshot || S.TextureSnapshot!=D.TextureSnapshot ||
+				S.Covered>D.Accepted || (!S.Covered && D.Accepted) || S.Masked>D.Masked-D.MaskRejected ||
+				(Views.LightSlots && S.Covered!=Out.LightGrids[I].Covered) ||
+				Frame.Surfaces[I].Inspect!=Frame.Depths[I].Inspect ||
+				(Frame.Surfaces[I].Inspect && !MatchesSurface(V,D,S)))
+			{
+				Error = "View surface, visibility or light coverage mismatch";
+				return false;
+			}
+			if (Views.DirectLighting && (Frame.DirectLights[I].Inspect!=Frame.Surfaces[I].Inspect ||
+				Frame.DirectLights[I].Inspect!=Frame.LightGrids[I].Inspect ||
+				!MatchesDirect(S,Out.LightGrids[I],Out.DirectLights[I],Frame.DirectLights[I].Inspect)))
+			{
+				Error = "Direct light receivers or source ranges disagree with surface and grid";
+				return false;
+			}
+			if (Views.ShadowVisibility)
+			{
+				const auto& L = Out.DirectLights[I];
+				if (!MatchesShadow(V,D,S,Out.LightGrids[I],L,Frame.DirectLights[I].Inspect))
+				{
+					Error = "Shadow visibility disagrees with receiver, caster or light identity";
+					return false;
+				}
+				Samples += L.ShadowHeader[21];
+			}
+			if (Views.IndirectLighting && (Frame.IndirectLights[I].Inspect!=Frame.DirectLights[I].Inspect ||
+				!MatchesIndirect(Out.DirectLights[I],Out.IndirectLights[I],Frame.Sky,Frame.IndirectLights[I].Inspect)))
+			{
+				Error = "Indirect light source or composite disagrees with shadowed receivers";
+				return false;
+			}
+			Samples += S.TextureRequests;
+			SurfaceMisses += S.TextureMisses;
+		}
+	}
+	for (const auto& F : Out.Texture.Feedback)
+	{
+		Requests += F.Requests;
+		Hits += F.Hits;
+		Misses += F.Misses;
+	}
+	if (Requests!=Hits || SurfaceMisses>Misses || Samples>Requests || (!Frame.AdditionalConsumers && Samples!=Requests))
+	{
+		Error = "View texture request count mismatch";
+		return false;
+	}
+	const U64 Completed = Rhi.GetCompletedFrameEpoch();
+	GpuScene::FViewStreaming::FObserver Observe;
+	if (ObserveDecision)
+		Observe = [&](const auto& D){ ObserveDecision(Frame,Completed,D); };
+	if (!Flow.Consume(Frame.Batch,Frame.Receipt,Completed,Out.Geometry,Frame.Scene.Snapshot,Frame.Texture.Snapshot,
+		Frame.ViewIds,Out.Vertices,Views.Trim,Error,Observe)) return false;
+	// An older frame can still deliver a needed GPAG batch above. Its
+	// independent, already complete VT generation cannot replace a newer one.
+	if (TextureDevice && Frame.Receipt.Epoch>TextureEpoch)
+	{
+		if (!TextureStream.Select(Frame.Receipt.Epoch,Out.Texture.Feedback,Error,Views.Trim)) return false;
+		TextureEpoch = Frame.Receipt.Epoch;
+		Out.TextureSelection = TextureStream.Stats();
+	}
+	return true;
+}
+} // namespace Maho

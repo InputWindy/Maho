@@ -629,6 +629,9 @@ inline constexpr std::uint32_t KStorageBufferExtensionBindingBase =
 /// Depth-only pipelines are legal: `ColorFormat == Unknown && DepthFormat != Unknown` creates a
 /// pipeline with NO color attachment (ShadowMap / DepthPrepass). `FragmentSpirv` may then be empty
 /// (the depth-only case) or a real fragment stage whose outputs are simply discarded.
+/// With both formats Unknown, the pixel shader writes storage resources in a single-sample
+/// rendering area. Disable depth testing, writing, bias and blending. Callers check the
+/// store/atomic features of each writing stage through GetRHIRasterCapabilities.
 struct FRHIGraphicsPipelineDesc
 {
 	std::span<const std::uint32_t>          VertexSpirv;
@@ -783,6 +786,21 @@ static_assert(sizeof(FRHIDrawIndexedIndirectCommand) == 20 && sizeof(FRHIDispatc
 	"Indirect command structs must match Vulkan ABI verbatim");
 
 // ── Dynamic rendering attachments ───────────────────────────────────────────────────────────
+
+/// Receipt for one accepted graphics queue batch, including fence-only submissions.
+/// Zero Epoch means no GPU submission. Presentation never cancels a submitted batch.
+enum class ERHIPresentStatus : std::uint8_t
+{
+	NotRequested, Skipped, Presented, Suboptimal, OutOfDate, Failed
+};
+
+struct FRHIFrameReceipt
+{
+	std::uint64_t DeviceGeneration = 0;
+	std::uint64_t Epoch = 0;
+	std::size_t Slot = 0;
+	ERHIPresentStatus PresentStatus = ERHIPresentStatus::NotRequested;
+};
 
 struct FRHIClearColor
 {
@@ -997,7 +1015,8 @@ public:
 	/// @brief `vkCmdWriteTimestamp` into the CURRENT slot's timestamp pool at `QueryIndex`.
 	/// @param bBottomOfPipe `true` writes the timestamp once every previously recorded command in the
 	///        stream completed (the END of a pass); `false` writes it as early as possible (the START).
-	/// @note Silently ignored on a device whose graphics queue family reports `timestampValidBits == 0`.
+	/// @note Each write needs a reset earlier in this batch's submission order. Submit no
+	/// timestamp commands if the graphics queue lacks timestamp support.
 	virtual void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) = 0;
 
 	// ── Asynchronous (frame-recorded) buffer -> texture upload ────────────────────────────
@@ -1057,6 +1076,12 @@ public:
 	/// @note Must be recorded OUTSIDE a render pass. Never submits, never waits, never bumps `GetReadbackCount()`.
 	virtual void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
+
+	/// True between a successful Begin and End and after successful End. Errors are
+	/// sticky for this acquisition. A valid Begin/End pair with no commands is legal.
+	[[nodiscard]] virtual bool IsRecordingValid() const noexcept = 0;
+	/// Allows the pass to abort the batch on failure outside an RHI command.
+	virtual void FailRecording() noexcept = 0;
 };
 
 // ── Persistent pipeline cache container (Wave 2C / W2C.3) ──────────────────────────────────
@@ -1801,26 +1826,25 @@ public:
 	/// @return `0.0` when the device cannot write timestamps at all (the profiling path then stays off).
 	[[nodiscard]] virtual double GetTimestampPeriodNs() const noexcept = 0;
 
-	/// @brief How many timestamp queries ONE ring slot owns (`0` = timestamps unsupported here).
-	///
-	/// One RDG pass costs TWO queries (start + end), so this is also the per-frame pass budget of the
-	/// profiler: `GetMaxTimestampQueriesPerSlot() / 2` passes per frame.
+	/// @brief Guaranteed timestamp queries per slot before any reservation (zero if unsupported).
+	/// IRHITimestampsV1 can grow an individual slot above this baseline.
 	[[nodiscard]] virtual std::uint32_t GetMaxTimestampQueriesPerSlot() const noexcept = 0;
 
 	/// @brief Copies the timestamp ticks captured from the PREVIOUS round of ring slot `Slot`.
 	///
-	/// Reading contract: `BeginFrameSlot(Slot)` waits that slot's fence and then snapshots the whole
-	/// query pool into a CPU array, so this call is a pure CPU copy — it never stalls the GPU and never
-	/// issues `vkDeviceWaitIdle`. Queries that were reset but never written report `0`.
-	/// @param OutTicks Receives up to `min(OutTicks.size(), GetMaxTimestampQueriesPerSlot())` ticks.
-	/// @return Number of ticks written (`0` when the slot has no previous round / no timestamps).
+	/// On re-admission the completed slot publishes its previous ticks for CPU-only access.
+	/// The returned extent is the lesser of OutTicks.size() and the larger of the guaranteed
+	/// baseline and the written high-water mark. Missing queries read as zero for compatibility.
+	/// Use IRHITimestampsV1 to distinguish a genuine zero tick from a missing query.
 	[[nodiscard]] virtual std::uint32_t ReadFrameTimestamps(std::size_t Slot,
 		std::span<std::uint64_t> OutTicks) const = 0;
 
 	// ── Frame execution / parallel recording ───────────────────────────────────────────────
 
 	/// @brief Waits that slot's previous GPU fence and resets its per-worker command pools.
-	virtual void BeginFrameSlot(std::size_t Slot) = 0;
+	/// The caller must check admission before recording. A new admission discards any
+	/// unsubmitted recordings in that slot, after the previous host work has joined.
+	virtual bool BeginFrameSlot(std::size_t Slot) = 0;
 
 	/// @brief Hands out the command list owned by `(Slot, ParallelWorkerSlot)` (zero locking).
 	///
@@ -1868,7 +1892,7 @@ public:
 
 	/// @brief Count of BLOCKING one-shot uploads the RHI has performed (staging copy + fence wait).
 	///
-	/// This is the observable behind the GPU-driven "steady state never synchronizes" gate: an upload of a
+	/// This is the observable behind the GPU-driven "steady state never synchronizes" gate: a texture or an upload of a
 	/// `GpuOnly` buffer goes through a transient staging buffer and a fence, so every such call stalls the
 	/// caller for a full round trip. A `CpuToGpu` (persistently mapped) upload is a plain `memcpy` and is
 	/// therefore NOT counted — which is exactly why a per-frame writer should allocate mapped memory.
@@ -1895,7 +1919,7 @@ public:
 	// ring slot the work landed in:
 	//   - `GetCurrentFrameEpoch()`   increments by EXACTLY ONE per accepted `SubmitFrameAndPresent`, and is
 	//                                `0` before the first submit;
-	//   - `GetCompletedFrameEpoch()` advances when a ring slot's fence is waited (`BeginFrameSlot`) or when
+	//   - `GetCompletedFrameEpoch()` advances when polled or a ring slot's fence is waited (`BeginFrameSlot`) or when
 	//                                the caller returns from `WaitIdle()`; it never moves backwards and is
 	//                                only ever the epoch of a submission whose GPU work is finished;
 	//   - `IsFrameEpochComplete(E)`  is the gate a readback / staging-reuse / free-memory path must test
@@ -1915,7 +1939,7 @@ public:
 
 	/// @brief Highest epoch whose GPU work is known to have completed.
 	///
-	/// Published when a ring slot's fence is waited (`BeginFrameSlot`) as
+	/// Published when a ring slot's fence is observed signalled by polling or waited (`BeginFrameSlot`) as
 	/// `max(CompletedFrameEpoch, SlotSubmittedEpoch[Slot])`, and forced up to `GetCurrentFrameEpoch()` by
 	/// `WaitIdle()`. Monotonic; `0` means "nothing has been confirmed complete yet".
 	[[nodiscard]] virtual std::uint64_t GetCompletedFrameEpoch() const noexcept = 0;
@@ -2280,12 +2304,118 @@ public:
 	///       `GetValidationErrorCount()` to decide its exit code. A re-`InitializeForPlatform` generation
 	///       starts from its own shutdown, and a shutdown that reclaimed nothing reports `0`.
 	[[nodiscard]] virtual std::uint64_t GetLastReclaimedLeakCount() const noexcept = 0;
+
+	/// One submission per admission, with every acquired list exactly once, in caller order.
+	/// An empty batch (no lists acquired) signals a fence. OutReceipt is cleared on rejection.
+	/// On a presentation failure the call can return false with an accepted, live Epoch.
+	virtual bool SubmitFrameAndPresent(std::size_t Slot,
+		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture,
+		FRHIFrameReceipt* OutReceipt) = 0;
+	/// Nonzero only while the device accepts work. Compare before using any saved epoch.
+	[[nodiscard]] virtual std::uint64_t GetDeviceGeneration() const noexcept = 0;
+	/// Poll actual graphics fences on the RHI thread, without waiting for GPU work or resetting pools.
+	virtual bool PollFrameEpochs() = 0;
+	/// Counts every vkDeviceWaitIdle, including resize and diagnostic paths.
+	[[nodiscard]] virtual std::uint64_t GetWaitIdleCount() const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the RHI service (`nullptr` when `RHI` is not installed).
 [[nodiscard]] inline IRHI* GetRHI() noexcept
 {
 	return GetService<IRHI>();
+}
+
+/// @brief One accepted graphics batch. Ticks and Available extend to the highest written
+/// query plus one. Both are empty for an untimed submission. A zero tick can be valid.
+struct FRHITimestampSnapshot
+{
+	FRHIFrameReceipt Receipt{};
+	std::uint32_t Capacity{}, ValidBits{};
+	double PeriodNs{};
+	std::vector<std::uint64_t> Ticks;
+	std::vector<std::uint8_t> Available;
+};
+
+/// @brief Versioned graphics timestamp companion. See docs/ue_distill/RenderTimestampQueries.md.
+class IRHITimestampsV1
+{
+public:
+	virtual ~IRHITimestampsV1() = default;
+	/// Reserve query pairs during serial setup, after admission and before the first acquisition.
+	/// The graph can time at most one pair per addressable command list. Returns actual slot
+	/// capacity, or zero on rejection. An unsuccessful growth leaves the existing pool intact.
+	[[nodiscard]] virtual std::uint32_t ReserveTimestampQueries(IRHI* Device, std::size_t Slot,
+		std::uint32_t Count) = 0;
+	/// Nonblocking. Only the current completed receipt for this slot, until its next admission.
+	/// Both read methods clear Out on failure and identify batches by device generation, slot and epoch.
+	[[nodiscard]] virtual bool ReadTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+		FRHITimestampSnapshot& Out) = 0;
+	/// CPU-only view of the preceding round published by the most recent re-admission.
+	/// If that preceding round was abandoned or rejected there is no retired receipt.
+	[[nodiscard]] virtual bool ReadRetiredTimestampSnapshot(IRHI* Device, const FRHIFrameReceipt& Receipt,
+		FRHITimestampSnapshot& Out) = 0;
+	/// Addressable query count for a graph of one timed pass per command list.
+	/// Returns zero for unsupported, foreign or inactive devices.
+	[[nodiscard]] virtual std::uint32_t TimestampQueryLimit(const IRHI* Device) const noexcept = 0;
+};
+
+[[nodiscard]] inline IRHITimestampsV1* GetRHITimestamps() noexcept
+{
+	return GetService<IRHITimestampsV1>();
+}
+
+/// @brief Independent byte limits for one storage binding, one buffer and one allocation.
+/// A buffer may be bound in subranges. Alignment, allocator overhead and remaining heap
+/// capacity can still prevent allocations below these limits.
+struct FRHIBufferLimits
+{
+	std::uint64_t MaxStorageBufferRange = 0;
+	std::uint64_t MaxBufferSize = 0;
+	std::uint64_t MaxMemoryAllocationSize = 0;
+};
+
+/// @brief Versioned companion. Keep IRHI and FRHICapabilities binary compatible.
+class IRHIBufferLimitsV1
+{
+public:
+	virtual ~IRHIBufferLimitsV1() = default;
+	[[nodiscard]] virtual FRHIBufferLimits BufferLimits(const IRHI* Device) const noexcept = 0;
+};
+
+/// @brief Returns zeros for an absent service, foreign or inactive device.
+/// Query again after a device generation change.
+[[nodiscard]] inline FRHIBufferLimits GetRHIBufferLimits(const IRHI* Device = GetRHI()) noexcept
+{
+	const auto* Service = GetService<IRHIBufferLimitsV1>();
+	return Service ? Service->BufferLimits(Device) : FRHIBufferLimits{};
+}
+
+/// @brief Enabled raster features and limits of one device. The maximum area is for a
+/// positive, full-size viewport and scissor at the origin, without an attachment.
+struct FRHIRasterCapabilities
+{
+	bool bVertexPipelineStoresAndAtomics = false;
+	bool bFragmentStoresAndAtomics = false;
+	bool bSingleSampleNoAttachments = false;
+	std::uint32_t SubPixelPrecisionBits = 0;
+	std::uint32_t MaxRasterWidth = 0;
+	std::uint32_t MaxRasterHeight = 0;
+};
+
+/// @brief Versioned companion. Keep IRHI and FRHICapabilities binary compatible.
+class IRHIRasterV1
+{
+public:
+	virtual ~IRHIRasterV1() = default;
+	[[nodiscard]] virtual FRHIRasterCapabilities RasterCapabilities(const IRHI* Device) const noexcept = 0;
+};
+
+/// @brief Returns empty capabilities for an absent service, foreign or inactive device.
+/// Query again after a device generation change.
+[[nodiscard]] inline FRHIRasterCapabilities GetRHIRasterCapabilities(const IRHI* Device = GetRHI()) noexcept
+{
+	const auto* Service = GetService<IRHIRasterV1>();
+	return Service ? Service->RasterCapabilities(Device) : FRHIRasterCapabilities{};
 }
 
 } // namespace Maho

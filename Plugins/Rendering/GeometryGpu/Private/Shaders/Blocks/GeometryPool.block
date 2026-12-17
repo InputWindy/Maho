@@ -1,0 +1,3 @@
+block GeometryPool buffer readonly binding 15 cppprefix GeometryPool;
+
+uint Words[] as gPool;

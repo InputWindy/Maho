@@ -20,6 +20,7 @@
 ///     `EnsureGpuResources` and destroyed in `ReleaseGpuResources` (idempotent, callable from either the
 ///     feature's teardown or `Shutdown`). The pipelines come out of the RENDERER's PSO cache, so they are
 ///     cleared here and released there.
+#include <Render/FrameUpload.h>
 #include "PostProcessMath.h"
 // Kept included although no builder is called any more: this header owns the eleven `FShaderProgramDesc`s and
 // the BUILD-time gates that pin the shader BYTES the offline packer bakes (marker counts, the single
@@ -222,14 +223,40 @@ private:
 	FPostProcessModule& Owner;
 };
 
+// Value state only. Allocation, descriptors, and the owner of GPU objects
+// outlive any individual submission, including a rejected resize.
+struct FPostProcessSubmission
+{
+	Maho::FPostProcessStats     Stats{};
+	bool bExposureNeedsInit = true;
+	bool                    bBloomDownRead[Maho::KBloomMipCount]{};
+	bool                    bBloomUpRead[KUpsampleMipCount]{};
+	Maho::ERHITextureState  IntermediateState = Maho::ERHITextureState::Undefined;
+	Maho::ERHITextureState  TaaHistoryState[2]{ Maho::ERHITextureState::Undefined,
+		 Maho::ERHITextureState::Undefined };
+	std::uint32_t           TaaHistoryIndex = 0;
+	bool                    bTaaHistoryValid = false;
+	Maho::ERHITextureState  TsrHistoryState[2]{ Maho::ERHITextureState::Undefined,
+		 Maho::ERHITextureState::Undefined };
+	std::uint32_t           TsrHistoryIndex  = 0;
+	bool                    bTsrHistoryValid = false;
+	Maho::ERHIBufferState  HistogramState = Maho::ERHIBufferState::Undefined;
+	Maho::ERHIBufferState  ExposureState  = Maho::ERHIBufferState::Undefined;
+	Maho::FPostProcessFrameDesc CurrentFrame{};
+	bool bFrameValid        = false;
+};
+
 /// @brief The anonymous `PostProcess` module: `IModule` lifecycle plus the whole service.
 class FPostProcessModule final
 	: public Maho::IModule
 	, public Maho::IPostProcessService
+	, private FPostProcessSubmission
 {
 public:
 	FPostProcessModule();
 	~FPostProcessModule() override;
+
+	void TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot) override;
 
 	FPostProcessModule(const FPostProcessModule&)            = delete;
 	FPostProcessModule& operator=(const FPostProcessModule&) = delete;
@@ -514,10 +541,10 @@ private:
 	Maho::FPostProcessConfig Config{};
 	Maho::FPostProcessParams Params{};
 
-	bool bInitialized       = false;
+	bool bTrackingFrame = false;
+	std::size_t AdmittedSlot = 0;
+	bool bInitialized = false;
 	bool bFeatureRegistered = false;
-	bool bFrameValid        = false;
-	bool bExposureNeedsInit = true;
 
 	std::uint32_t Width  = 0;
 	std::uint32_t Height = 0;
@@ -526,11 +553,8 @@ private:
 	Maho::FRHITextureHandle BloomUp[KUpsampleMipCount]{};
 	std::uint32_t           BloomWidth[Maho::KBloomMipCount]{};
 	std::uint32_t           BloomHeight[Maho::KBloomMipCount]{};
-	bool                    bBloomDownRead[Maho::KBloomMipCount]{};
-	bool                    bBloomUpRead[KUpsampleMipCount]{};
 
 	Maho::FRHITextureHandle LdrIntermediate{};
-	Maho::ERHITextureState  IntermediateState = Maho::ERHITextureState::Undefined;
 	Maho::FRHITextureHandle BlackFallback{};
 
 	// ── TAA (W1B.3) ───────────────────────────────────────────────────────────────────────────
@@ -539,10 +563,6 @@ private:
 	// one and writes the other, so no image is ever sampled and written by the same dispatch, and the
 	// image the chain consumes is always the one written THIS frame.
 	Maho::FRHITextureHandle TaaHistory[2]{};
-	Maho::ERHITextureState  TaaHistoryState[2]{ Maho::ERHITextureState::Undefined,
-		 Maho::ERHITextureState::Undefined };
-	std::uint32_t           TaaHistoryIndex = 0;
-	bool                    bTaaHistoryValid = false;
 	Maho::FRHIComputePipelineHandle TaaPipeline{};
 
 	// ── TSR (W3.1) ───────────────────────────────────────────────────────────────────────────
@@ -550,18 +570,12 @@ private:
 	// The same ping-pong shape as the TAA pair, one dispatch, and the SAME extent as the LDR output: TSR
 	// reconstructs INTO the target extent even when the internal image it consumed was smaller.
 	Maho::FRHITextureHandle TsrHistory[2]{};
-	Maho::ERHITextureState  TsrHistoryState[2]{ Maho::ERHITextureState::Undefined,
-		 Maho::ERHITextureState::Undefined };
-	std::uint32_t           TsrHistoryIndex  = 0;
-	bool                    bTsrHistoryValid = false;
 	std::uint32_t           TsrInternalWidth = 0;
 	std::uint32_t           TsrInternalHeight = 0;
 	Maho::FRHIComputePipelineHandle TsrPipeline{};
 
 	Maho::FRHIBufferHandle HistogramBuffer{};
 	Maho::FRHIBufferHandle ExposureBuffer{};
-	Maho::ERHIBufferState  HistogramState = Maho::ERHIBufferState::Undefined;
-	Maho::ERHIBufferState  ExposureState  = Maho::ERHIBufferState::Undefined;
 
 	std::vector<Maho::FRHIBufferHandle> ParamBlocks;
 	std::size_t                         ParamCursor = 0;
@@ -579,8 +593,6 @@ private:
 	std::array<FFullscreenPipeline, KPipelineVariants> ToneMapVariants{};
 	std::array<FFullscreenPipeline, KPipelineVariants> FxaaVariants{};
 
-	Maho::FPostProcessStats     Stats{};
-	Maho::FPostProcessFrameDesc CurrentFrame{};
 
 	FPostProcessFeature Feature;
 };
@@ -1779,11 +1791,18 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 	{
 		return Blocks;
 	}
-	const std::size_t Slot = ParamCursor % ParamBlocks.size();
+	auto Acquire = [this](auto& Pool, std::string_view Name)
+	{
+		return bTrackingFrame
+			? Maho::AcquireFrameUpload(*RHI, Pool, KPostProcessParamSlots, AdmittedSlot, ParamCursor,
+				{ KPostProcessParamBytes, Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst,
+					Maho::ERHIMemoryUsage::CpuToGpu, Name })
+			: Pool[ParamCursor % KPostProcessParamSlots];
+	};
+	Blocks.Main = Acquire(ParamBlocks, "PostProcess.ParamBlock");
+	Blocks.Taa  = Acquire(TaaParamBlocks, "PostProcess.TaaParamBlock");
+	Blocks.Tsr  = Acquire(TsrParamBlocks, "PostProcess.TsrParamBlock");
 	++ParamCursor;
-	Blocks.Main = ParamBlocks[Slot];
-	Blocks.Taa  = TaaParamBlocks[Slot % TaaParamBlocks.size()];
-	Blocks.Tsr  = TsrParamBlocks[Slot % TsrParamBlocks.size()];
 	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
 	{
 		return FFrameParamBlocks{};
@@ -1833,7 +1852,8 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 void FPostProcessModule::TransitionBuffer(Maho::IRHICommandList& List,
 	Maho::FRHIBufferHandle Buffer, Maho::ERHIBufferState& Cursor, Maho::ERHIBufferState NewState)
 {
-	if (!Buffer.IsValid() || Cursor == NewState)
+	if (!Buffer.IsValid() || (Cursor == NewState && NewState != Maho::ERHIBufferState::StorageReadWrite
+		&& NewState != Maho::ERHIBufferState::TransferDst))
 	{
 		return;
 	}
@@ -2023,6 +2043,7 @@ void FPostProcessModule::RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBu
 		Maho::KPostProcessToneMapStorageBufferCount, "PostProcess.ToneMap");
 	if (!Pipeline.IsValid())
 	{
+		List.FailRecording();
 		return;
 	}
 
@@ -2072,6 +2093,7 @@ void FPostProcessModule::RecordFxaa(Maho::IRHICommandList& List, Maho::FRHIBuffe
 		"PostProcess.FXAA");
 	if (!Pipeline.IsValid())
 	{
+		List.FailRecording();
 		return;
 	}
 
@@ -2338,19 +2360,49 @@ bool FPostProcessModule::RecordPostProcess(Maho::IRHI& Rhi, Maho::IRHICommandLis
 // The frame-graph path (the feature's contribution)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
+void FPostProcessModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
+{
+	if (bTrackingFrame) return;
+	Graph.OnFrameSubmitted([this, Saved = static_cast<FPostProcessSubmission&>(*this), PriorImage = TaaHistory[0]]
+		(const Maho::FRHIFrameReceipt& Receipt) mutable
+	{
+		bTrackingFrame = false;
+		if (!Receipt.Epoch)
+		{
+			// A resized pyramid cannot regain its old images. Independent
+			// histogram and exposure buffers still have their previous states.
+			if (TaaHistory[0] != PriorImage)
+			{
+				Saved.bFrameValid = false;
+				Saved.CurrentFrame = {};
+				for (auto& Read : Saved.bBloomDownRead) Read = false;
+				for (auto& Read : Saved.bBloomUpRead) Read = false;
+				Saved.IntermediateState = Maho::ERHITextureState::Undefined;
+				for (auto& State : Saved.TaaHistoryState) State = Maho::ERHITextureState::Undefined;
+				for (auto& State : Saved.TsrHistoryState) State = Maho::ERHITextureState::Undefined;
+				Saved.TaaHistoryIndex = Saved.TsrHistoryIndex = 0;
+				Saved.bTaaHistoryValid = Saved.bTsrHistoryValid = false;
+				Saved.Stats.TsrInternalWidth = TsrInternalWidth;
+				Saved.Stats.TsrInternalHeight = TsrInternalHeight;
+			}
+			static_cast<FPostProcessSubmission&>(*this) = Saved;
+		}
+	});
+	AdmittedSlot = Slot;
+	ParamCursor = 0;
+	bTrackingFrame = true;
+}
+
 void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
 {
-	if (!bInitialized || !bFrameValid)
+	// A chain owned by another feature may already be recording. Inspect
+	// its frame state only when the standalone graph path is configured.
+	if (!bInitialized || !Config.SceneColorTargetName || !Config.LdrColorTargetName || !bFrameValid)
 	{
 		return;
 	}
-	(void)Adv;
+	TrackFrame(RDG, Adv.Slot);
 	++Stats.FeatureFrames;
-
-	if (Config.SceneColorTargetName == nullptr || Config.LdrColorTargetName == nullptr)
-	{
-		return;
-	}
 	const Maho::FRDGTextureHandle SceneGraph = RDG.ImportRenderTarget(Config.SceneColorTargetName);
 	const Maho::FRDGTextureHandle LdrGraph   = RDG.ImportRenderTarget(Config.LdrColorTargetName);
 	if (!SceneGraph.IsValid() || !LdrGraph.IsValid())
@@ -2369,6 +2421,7 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 	Desc.LdrColor   = {};
 	if (!EnsureGpuResources(Desc.Width, Desc.Height))
 	{
+		RDG.FailFrame();
 		return;
 	}
 	// The graph path must publish the same internal extent the explicit path does (`SetParams` may have moved
@@ -2383,8 +2436,9 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 	// the colour targets by NAME but has no notion of a depth / velocity buffer.
 	const FFrameParamBlocks Blocks = AcquireParamBlocks(Desc,
 		bExposureNeedsInit || Desc.bResetExposure, Params.Taa.bResetHistory || Desc.bResetTaaHistory);
-	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid())
+	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
 	{
+		RDG.FailFrame();
 		return;
 	}
 
@@ -2407,7 +2461,8 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 				Frame.SceneColor = Scene;
 				Frame.LdrColor   = Ldr;
 				CurrentFrame     = Frame;
-				(void)RecordChain(Context.CommandList, Blocks.Main, Blocks.Taa, Blocks.Tsr, Frame);
+				if (!RecordChain(Context.CommandList, Blocks.Main, Blocks.Taa, Blocks.Tsr, Frame))
+					Context.CommandList.FailRecording();
 			};
 		});
 }

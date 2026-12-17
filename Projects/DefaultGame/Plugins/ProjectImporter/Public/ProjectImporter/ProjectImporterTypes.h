@@ -438,6 +438,8 @@ struct FProjectMaterialDesc
 
 	/// @brief The generic slot that carries the baked SMOOTH OUTLINE normal, or `0xFF` for none.
 	std::uint8_t OutlineNormalSlot = ProjectImport::KUnboundVertexAuxSlot;
+	/// Omission keeps legacy slot zero without asserting the presence of a stream.
+	bool bTangentSlotAuthored = false;
 };
 
 /// @brief One `instances[]` entry.

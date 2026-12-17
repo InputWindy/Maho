@@ -1,8 +1,7 @@
 # `ShaderProgram.dll` -- the Runtime owner of the shader IDENTITY layer (F3-F7 / M0).
 #
 # What it owns (every header below is header-only, pure CPU, zero third-party):
-#   Public/Shader/ContentHash.h          the ONE FIPS 180-4 SHA-256 in the repository (64/128/256-bit
-#                                        truncations, non-destructive finalization)
+#   Public/Shader/ContentHash.h          compatibility include for the shared BinaryData SHA-256 types
 #   Public/Shader/ShaderPlatform.h       `EShaderStageType` (lifted out of Render/ShaderProgramDesc.h) and
 #                                        `EShaderPlatformType` + `GetDeviceShaderPlatform` (lifted out of
 #                                        Render/IRender.h) -- both source-compatible, both originals now
@@ -42,6 +41,7 @@ maho_add_plugin(
 		Private/ShaderProgramModule.cpp
 	INTERFACE_DEPS
 		RHI.Interfaces
+		BinaryData
 	PRIVATE_DEPS
 		Log.Interfaces
 )

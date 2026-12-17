@@ -1,0 +1,3 @@
+block DepthIndices buffer binding 14 cppprefix DepthIndices;
+
+uint Words[] as drIndices;
