@@ -396,7 +396,14 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(!Budget.Vsm.Pages && (Budget.Vsm.Clusters || Budget.Vsm.ResolutionLodBias!=0)) ||
 		!std::isfinite(Budget.Vsm.NormalBias) || Budget.Vsm.NormalBias<0 ||
 		(Budget.Vsm.FilterType!=GpuScene::EVsmFilterType::Point &&
-		 Budget.Vsm.FilterType!=GpuScene::EVsmFilterType::ManualPcf3x3) ||
+		 Budget.Vsm.FilterType!=GpuScene::EVsmFilterType::Smrt) ||
+		Budget.Vsm.SmrtRayCount<1 || Budget.Vsm.SmrtRayCount>64 ||
+		Budget.Vsm.SmrtSamplesPerRay<1 || Budget.Vsm.SmrtSamplesPerRay>64 ||
+		!std::isfinite(Budget.Vsm.SmrtRayLengthScale) || Budget.Vsm.SmrtRayLengthScale<=0 ||
+		!std::isfinite(Budget.Vsm.SmrtExtrapolateMaxSlope) || Budget.Vsm.SmrtExtrapolateMaxSlope<0 ||
+		!std::isfinite(Budget.Vsm.SmrtTexelDitherScale) || Budget.Vsm.SmrtTexelDitherScale<0 ||
+		!std::isfinite(Budget.Vsm.SmrtSourceAngleDegrees) || Budget.Vsm.SmrtSourceAngleDegrees<0 ||
+		Budget.Vsm.SmrtSourceAngleDegrees>60 ||
 		(Budget.IndirectLighting && !Budget.ShadowVisibility) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))

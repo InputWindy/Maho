@@ -51,17 +51,27 @@ struct FVirtualShadowMap
 		if (!V.Meta.IsValid() || !V.Depth.IsValid() || !V.Arguments.IsValid()) return false;
 		// Disjoint fills. Task records become visible only after Cull and Seal.
 		if (!G.AddPass("Vsm.Reset",[Meta=V.Meta,Bias=V.Budget.ResolutionLodBias,
-			NormalBias=V.Budget.NormalBias,FilterType=V.Budget.FilterType](IRDGPassBuilder& B)->FRDGExecuteFn
+			NormalBias=V.Budget.NormalBias,FilterType=V.Budget.FilterType,
+			RayCount=V.Budget.SmrtRayCount,Samples=V.Budget.SmrtSamplesPerRay,
+			RayLengthScale=V.Budget.SmrtRayLengthScale,Extrapolate=V.Budget.SmrtExtrapolateMaxSlope,
+			TexelDither=V.Budget.SmrtTexelDitherScale,SourceAngle=V.Budget.SmrtSourceAngleDegrees](IRDGPassBuilder& B)->FRDGExecuteFn
 			{
 				B.WriteBuffer(Meta,EState::TransferDst);
-				return [Meta,Bias,NormalBias,FilterType](const FRDGPassContext& C)
+				return [Meta,Bias,NormalBias,FilterType,RayCount,Samples,RayLengthScale,Extrapolate,
+					TexelDither,SourceAngle](const FRDGPassContext& C)
 				{
 					const auto H = C.GetRHIBuffer(Meta);
 					C.CommandList.FillBuffer(H,0,36*4,0);
 					C.CommandList.FillBuffer(H,36*4,4,std::bit_cast<U32>(Bias));
 					C.CommandList.FillBuffer(H,37*4,4,std::bit_cast<U32>(NormalBias));
 					C.CommandList.FillBuffer(H,38*4,4,static_cast<U32>(FilterType));
-					C.CommandList.FillBuffer(H,39*4,4*(KVsmTableEnd-39),0);
+					C.CommandList.FillBuffer(H,39*4,4,RayCount);
+					C.CommandList.FillBuffer(H,40*4,4,Samples);
+					C.CommandList.FillBuffer(H,41*4,4,std::bit_cast<U32>(RayLengthScale));
+					C.CommandList.FillBuffer(H,42*4,4,std::bit_cast<U32>(Extrapolate));
+					C.CommandList.FillBuffer(H,43*4,4,std::bit_cast<U32>(TexelDither));
+					C.CommandList.FillBuffer(H,44*4,4,std::bit_cast<U32>(SourceAngle));
+					C.CommandList.FillBuffer(H,45*4,4*(KVsmTableEnd-45),0);
 				};
 			}).IsValid()) return false;
 

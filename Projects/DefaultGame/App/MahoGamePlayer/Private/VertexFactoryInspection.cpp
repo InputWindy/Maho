@@ -151,9 +151,39 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 				++Extras;
 				const auto Type = Line.Get("vsm-filter");
 				if (Type=="point") Vsm.FilterType = VF::EVsmFilterType::Point;
-				else if (Type=="pcf3x3") Vsm.FilterType = VF::EVsmFilterType::ManualPcf3x3;
+				else if (Type=="smrt") Vsm.FilterType = VF::EVsmFilterType::Smrt;
 				else return false;
 			}
+			if (Line.Has("vsm-smrt-rays"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				if (!GeometryOptions::Number(Line.Get("vsm-smrt-rays"),Vsm.SmrtRayCount) ||
+					Vsm.SmrtRayCount<1 || Vsm.SmrtRayCount>64) return false;
+			}
+			if (Line.Has("vsm-smrt-samples"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				if (!GeometryOptions::Number(Line.Get("vsm-smrt-samples"),Vsm.SmrtSamplesPerRay) ||
+					Vsm.SmrtSamplesPerRay<1 || Vsm.SmrtSamplesPerRay>64) return false;
+			}
+			const auto SmrtFloat = [&](const char* Key,float& Value,float Lower,bool Inclusive)
+			{
+				if (!Line.Has(Key)) return true;
+				if (!Vsm.Pages) return false;
+				++Extras;
+				const auto Text = Line.Get(Key);
+				const auto* End = Text.data()+Text.size();
+				const auto [Ptr,Ec] = std::from_chars(Text.data(),End,Value);
+				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(Value)) return false;
+				return Inclusive?Value>=Lower:Value>Lower;
+			};
+			if (!SmrtFloat("vsm-smrt-ray-length-scale",Vsm.SmrtRayLengthScale,0.0f,false) ||
+				!SmrtFloat("vsm-smrt-extrapolate-slope",Vsm.SmrtExtrapolateMaxSlope,0.0f,true) ||
+				!SmrtFloat("vsm-smrt-texel-dither",Vsm.SmrtTexelDitherScale,0.0f,true) ||
+				!SmrtFloat("vsm-smrt-source-angle",Vsm.SmrtSourceAngleDegrees,0.0f,true) ||
+				Vsm.SmrtSourceAngleDegrees<0.0f || Vsm.SmrtSourceAngleDegrees>60.0f) return false;
 			if (DirectLighting && (!LightGrid || !SurfaceResolve)) return false;
 			if (SurfaceResolve)
 			{
@@ -1179,11 +1209,15 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 	if (Ready && O.Vsm.Pages)
 		Report.Registry << std::format(
 			R"("vsm":{{"version":{},"pages":{},"clusters":{},"resolutionLodBias":{},"normalBias":{},"filterType":{},"pageSize":{},"levels":{},)"
-			R"("levelWords":{},"tableBase":{},"tableEnd":{},"metaBytes":{},"depthBytes":{},"captureBytes":{}}},)",
+			R"("levelWords":{},"tableBase":{},"tableEnd":{},"metaBytes":{},"depthBytes":{},"captureBytes":{},)"
+			R"("smrtRayCount":{},"smrtSamplesPerRay":{},"smrtRayLengthScale":{},"smrtExtrapolateMaxSlope":{},)"
+			R"("smrtTexelDitherScale":{},"smrtSourceAngleDegrees":{}}},)",
 			VF::KVsmVersion,O.Vsm.Pages,O.Vsm.Clusters,O.Vsm.ResolutionLodBias,O.Vsm.NormalBias,
 			static_cast<U32>(O.Vsm.FilterType),VF::KVsmPageSize,VF::KVsmLevels,
 			VF::KVsmLevelWords,VF::KVsmTableBase,VF::KVsmTableEnd,
-			4*O.Vsm.MetaWords(),4*O.Vsm.DepthWords(),O.Vsm.CaptureBytes(true));
+			4*O.Vsm.MetaWords(),4*O.Vsm.DepthWords(),O.Vsm.CaptureBytes(true),
+			O.Vsm.SmrtRayCount,O.Vsm.SmrtSamplesPerRay,O.Vsm.SmrtRayLengthScale,
+			O.Vsm.SmrtExtrapolateMaxSlope,O.Vsm.SmrtTexelDitherScale,O.Vsm.SmrtSourceAngleDegrees);
 	if (Ready && O.IndirectLighting) DescribeIndirect(Report.Registry,Pipeline.DefaultSky());
 	if (Ready && O.LightGrid)
 		DescribeLights(Report.Registry,Pipeline.Lights(),O.LightSlots,O.LightsPerTile);

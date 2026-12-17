@@ -18,18 +18,26 @@ inline constexpr U32 KVsmTaskWords = 5;
 
 enum class EVsmFilterType : U32
 {
-	Point = 0,
-	ManualPcf3x3 = 1,
+	Point = 0, // UE SampleVirtualShadowMapDirectional (RayCount == 0 single-tap fallback)
+	Smrt = 1, // UE TraceDirectional + SMRTRayCast (default)
 };
 
 /// Zero-initialization leaves the original geometry visibility producer
 /// selected. Clusters bounds the complete caster cut, including offscreen work.
+/// The SMRT defaults mirror UE 5.6 r.Shadow.Virtual.SMRT.*Directional and
+/// UDirectionalLightComponent::LightSourceAngle.
 struct FVsmBudget
 {
 	U32 Pages{}, Clusters{};
 	float ResolutionLodBias{}; // additive to the projection scale, lower requests finer pages
 	float NormalBias = 0.5f; // UE r.Shadow.Virtual.NormalBias; 0 disables the receiver offset
-	EVsmFilterType FilterType = EVsmFilterType::ManualPcf3x3;
+	EVsmFilterType FilterType = EVsmFilterType::Smrt;
+	U32 SmrtRayCount = 7; // RayCountDirectional, [1,64]
+	U32 SmrtSamplesPerRay = 8; // SamplesPerRayDirectional, [1,64]
+	float SmrtRayLengthScale = 1.5f; // RayLengthScaleDirectional, finite and > 0
+	float SmrtExtrapolateMaxSlope = 5.0f; // ExtrapolateMaxSlopeDirectional in centimetres per t, finite and >= 0
+	float SmrtTexelDitherScale = 2.0f; // TexelDitherScaleDirectional, finite and >= 0
+	float SmrtSourceAngleDegrees = 0.5357f; // full sun angle, [0,60]; SourceRadius = sin(half angle)
 
 	[[nodiscard]] constexpr U64 MetaWords() const { return KVsmTableEnd+U64(KVsmTaskWords)*Clusters; }
 	[[nodiscard]] constexpr U64 DepthWords() const { return U64(KVsmPageWords)*Pages; }

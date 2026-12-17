@@ -156,6 +156,10 @@ bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& 
 		V[7]>V[6] || V[7]>B.Pages || V[8]!=P.Casters || V[9]>B.Clusters ||
 		V[10]>128ull*V[9] || V[13]>V[12] || V[16]>H[16] || Float(V[36])!=B.ResolutionLodBias ||
 		Float(V[37])!=B.NormalBias || V[38]!=static_cast<U32>(B.FilterType) ||
+		V[39]!=B.SmrtRayCount || V[40]!=B.SmrtSamplesPerRay ||
+		Float(V[41])!=B.SmrtRayLengthScale || Float(V[42])!=B.SmrtExtrapolateMaxSlope ||
+		Float(V[43])!=B.SmrtTexelDitherScale || Float(V[44])!=B.SmrtSourceAngleDegrees ||
+		!std::all_of(V.begin()+45,V.begin()+KVsmHeaderWords,[](U32 X){ return X==0; }) ||
 		(!V[4] && (V[6] || H[16])) || (!V[7] && (V[9] || H[16])) ||
 		!std::equal(V.begin()+12,V.begin()+16,H.begin()+18) ||
 		!std::all_of(H.begin()+24,H.end(),[](U32 X){ return X==0; }))
@@ -328,7 +332,14 @@ public:
 			return Fail(Error,"Direct lighting requires device, renderer and shader library");
 		if (!std::isfinite(Budget.ResolutionLodBias) || !std::isfinite(Budget.NormalBias) ||
 			Budget.NormalBias<0 ||
-			(Budget.FilterType!=EVsmFilterType::Point && Budget.FilterType!=EVsmFilterType::ManualPcf3x3) ||
+			(Budget.FilterType!=EVsmFilterType::Point && Budget.FilterType!=EVsmFilterType::Smrt) ||
+			Budget.SmrtRayCount<1 || Budget.SmrtRayCount>64 ||
+			Budget.SmrtSamplesPerRay<1 || Budget.SmrtSamplesPerRay>64 ||
+			!std::isfinite(Budget.SmrtRayLengthScale) || Budget.SmrtRayLengthScale<=0 ||
+			!std::isfinite(Budget.SmrtExtrapolateMaxSlope) || Budget.SmrtExtrapolateMaxSlope<0 ||
+			!std::isfinite(Budget.SmrtTexelDitherScale) || Budget.SmrtTexelDitherScale<0 ||
+			!std::isfinite(Budget.SmrtSourceAngleDegrees) || Budget.SmrtSourceAngleDegrees<0 ||
+			Budget.SmrtSourceAngleDegrees>60 ||
 			(!Budget.Pages && (Budget.Clusters || Budget.ResolutionLodBias!=0)) ||
 			(Budget.Pages && (!ShadowLightSlots || !Budget.Clusters || Budget.MetaWords()>KMaxWords ||
 			 Budget.DepthWords()>KMaxWords || !Hardware->GetCapabilities().bShaderBufferInt64Atomics)))

@@ -3,6 +3,7 @@
 /// work. The vertical light admits an exact world-space depth oracle.
 #include "DirectLightingDevice.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -25,9 +26,23 @@ FVsmBudget PointBudget(U32 Pages=32,U32 Clusters=3)
 	return {Pages,Clusters,0.0f,0.0f,EVsmFilterType::Point};
 }
 
-FVsmBudget PcfBudget(float NormalBias=0.0f,U32 Pages=32,U32 Clusters=3)
+FVsmBudget SmrtBudget(float SourceAngle=0.5357f,float NormalBias=0.0f,
+	U32 Pages=32,U32 Clusters=3,U32 Rays=7,U32 Samples=8,
+	float RayLengthScale=1.5f,float ExtrapolateMaxSlope=5.0f,float TexelDitherScale=2.0f)
 {
-	return {Pages,Clusters,0.0f,NormalBias,EVsmFilterType::ManualPcf3x3};
+	FVsmBudget B{};
+	B.Pages = Pages;
+	B.Clusters = Clusters;
+	B.ResolutionLodBias = 0.0f;
+	B.NormalBias = NormalBias;
+	B.FilterType = EVsmFilterType::Smrt;
+	B.SmrtRayCount = Rays;
+	B.SmrtSamplesPerRay = Samples;
+	B.SmrtRayLengthScale = RayLengthScale;
+	B.SmrtExtrapolateMaxSlope = ExtrapolateMaxSlope;
+	B.SmrtTexelDitherScale = TexelDitherScale;
+	B.SmrtSourceAngleDegrees = SourceAngle;
+	return B;
 }
 
 const U32* PixelRecord(const FDirectResult& D,U32 Pixel)
@@ -272,13 +287,15 @@ void Budget(Test::FCaseContext& Context)
 	F.Close(Context);
 }
 
-void PcfEdges(Test::FCaseContext& Context)
+void SmrtPenumbra(Test::FCaseContext& Context)
 {
 	FDevice F;
-	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PcfBudget()),F.Error);
+	// A 20-degree full sun makes the penumbra several pixels wide at this
+	// resolution while the blocker still keeps a full-shadow core.
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,SmrtBudget(20.0f)),F.Error);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
 	const auto& D = F.Value;
-	U32 Partial{}, Blocked{}, Requests{};
+	U32 Partial{}, Blocked{}, Lit{}, Requests{};
 	for (U32 I=0; I<Area; ++I)
 	{
 		const bool Request = Requested(D,I,0);
@@ -303,24 +320,32 @@ void PcfEdges(Test::FCaseContext& Context)
 			MAHO_TEST_CHECK(Context,Visible>0.0f && Visible<Unoccluded &&
 				std::abs(Visible-Expected)<=1.e-4f*(1.0f+Unoccluded));
 		}
-		else MAHO_TEST_CHECK(Context,Visible==Unoccluded);
+		else
+		{
+			++Lit;
+			MAHO_TEST_CHECK(Context,Visible==Unoccluded);
+		}
 	}
-	MAHO_TEST_CHECK(Context,Partial>0 && D.ShadowHeader[16]==Requests &&
-		D.ShadowHeader[17]==Blocked);
+	// All three SMRT visibility regimes exist, every request is accounted for,
+	// and the fully blocked count is exact and conserved.
+	MAHO_TEST_CHECK(Context,Partial>0 && Blocked>0 && Lit>0 &&
+		D.ShadowHeader[16]==Requests && D.ShadowHeader[17]==Blocked);
 	const U64 Before = D.Header[30]+(U64(D.Header[31])<<32);
 	const U64 After = D.ShadowReport[30]+(U64(D.ShadowReport[31])<<32);
 	MAHO_TEST_CHECK(Context,After+D.ShadowHeader[17]==Before);
+	MAHO_TEST_CHECK(Context,D.Vsm.Header[1]==0 && D.Vsm.Header[17]==0 && !D.ShadowHeader[15]);
 	F.Close(Context);
 }
 
-void PcfBoundary(Test::FCaseContext& Context)
+void SmrtBoundary(Test::FCaseContext& Context)
 {
 	FDevice F;
-	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PcfBudget(0.0f,1,3)),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,SmrtBudget(0.5357f,0.0f,1,3)),F.Error);
 	// The receiver sits just left of the V page boundary at world x=0, so its
 	// footprint reaches into a page requested only by dilation. One physical
 	// page serves the receiver through its parent while that neighbour stays
-	// invalid: the tap must drop its weight instead of faulting or darkening.
+	// invalid: GetMappedClipmapId starts in the coarse clipmap and every ray
+	// sample must drop out instead of faulting or darkening.
 	auto B = FBatch{Session,true,{Plane(0,Opaque,2)}};
 	for (auto& C : B.Changes)
 	{
@@ -373,6 +398,84 @@ void PcfBoundary(Test::FCaseContext& Context)
 	F.Close(Context);
 }
 
+void SmrtParameters(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,SmrtBudget()),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& D = F.Value;
+	MAHO_TEST_CHECK(Context,D.Vsm.Meta.size()==KVsmTableEnd);
+	MAHO_TEST_CHECK(Context,D.Vsm.Meta[38]==1u && D.Vsm.Meta[39]==7u && D.Vsm.Meta[40]==8u &&
+		std::bit_cast<float>(D.Vsm.Meta[41])==1.5f &&
+		std::bit_cast<float>(D.Vsm.Meta[42])==5.0f &&
+		std::bit_cast<float>(D.Vsm.Meta[43])==2.0f &&
+		std::bit_cast<float>(D.Vsm.Meta[44])==0.5357f);
+	MAHO_TEST_CHECK(Context,std::all_of(D.Vsm.Meta.begin()+45,D.Vsm.Meta.begin()+KVsmHeaderWords,
+		[](U32 V){ return V==0u; }));
+	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
+	const auto Denied = [&](auto Mutate)
+	{
+		FVsmBudget B = SmrtBudget();
+		Mutate(B);
+		MAHO_TEST_CHECK(Context,!F.Direct->Initialize(Area,true,F.Error,MaxLights,B));
+	};
+	Denied([](FVsmBudget& B){ B.SmrtRayCount = 0; });
+	Denied([](FVsmBudget& B){ B.SmrtRayCount = 65; });
+	Denied([](FVsmBudget& B){ B.SmrtSamplesPerRay = 0; });
+	Denied([](FVsmBudget& B){ B.SmrtSamplesPerRay = 65; });
+	Denied([](FVsmBudget& B){ B.SmrtRayLengthScale = 0.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtRayLengthScale = -1.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtRayLengthScale = std::numeric_limits<float>::quiet_NaN(); });
+	Denied([](FVsmBudget& B){ B.SmrtRayLengthScale = std::numeric_limits<float>::infinity(); });
+	Denied([](FVsmBudget& B){ B.SmrtExtrapolateMaxSlope = -1.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtExtrapolateMaxSlope = std::numeric_limits<float>::quiet_NaN(); });
+	Denied([](FVsmBudget& B){ B.SmrtExtrapolateMaxSlope = std::numeric_limits<float>::infinity(); });
+	Denied([](FVsmBudget& B){ B.SmrtTexelDitherScale = -1.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtTexelDitherScale = std::numeric_limits<float>::quiet_NaN(); });
+	Denied([](FVsmBudget& B){ B.SmrtTexelDitherScale = std::numeric_limits<float>::infinity(); });
+	Denied([](FVsmBudget& B){ B.SmrtSourceAngleDegrees = -1.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtSourceAngleDegrees = 61.0f; });
+	Denied([](FVsmBudget& B){ B.SmrtSourceAngleDegrees = std::numeric_limits<float>::quiet_NaN(); });
+	Denied([](FVsmBudget& B){ B.FilterType = static_cast<EVsmFilterType>(2); });
+
+	// Zero source angle, dither and slope extrapolation collapse SMRT to one
+	// deterministic central ray. It must stay stable and agree with the
+	// analytic Point visibility oracle on the same scene.
+	const auto Degenerate = SmrtBudget(0.0f,0.0f,32,3,7,8,1.5f,0.0f,0.0f);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Direct->Initialize(Area,true,F.Error,MaxLights,Degenerate),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& E = F.Value;
+	MAHO_TEST_CHECK(Context,E.Vsm.Meta[38]==1u && E.Vsm.Meta[39]==7u && E.Vsm.Meta[40]==8u &&
+		std::bit_cast<float>(E.Vsm.Meta[41])==1.5f &&
+		E.Vsm.Meta[42]==0u && E.Vsm.Meta[43]==0u && E.Vsm.Meta[44]==0u);
+	std::vector<U32> DegenerateOcclusion(Area), DegenerateRequest(Area);
+	for (U32 I=0; I<Area; ++I)
+	{
+		DegenerateRequest[I] = Requested(E,I,0)?1u:0u;
+		DegenerateOcclusion[I] = Requested(E,I,0)?Occlusion(E,I,0):0u;
+		if (!DegenerateRequest[I]) continue;
+		MAHO_TEST_CHECK(Context,DegenerateOcclusion[I]==0u || DegenerateOcclusion[I]==65535u);
+	}
+	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
+	MAHO_TEST_REQUIRE_MSG(Context,F.Direct->Initialize(Area,true,F.Error,MaxLights,PointBudget()),F.Error);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Run(Setup()),F.Error);
+	const auto& P = F.Value;
+	for (U32 I=0; I<Area; ++I)
+	{
+		const bool Request = Requested(P,I,0);
+		MAHO_TEST_CHECK(Context,(Request?1u:0u)==DegenerateRequest[I]);
+		if (!Request)
+		{
+			MAHO_TEST_CHECK(Context,Occlusion(P,I,0)==0u);
+			continue;
+		}
+		const U32 Expected = Occlusion(P,I,0);
+		MAHO_TEST_CHECK(Context,Expected==0u || Expected==65535u);
+		MAHO_TEST_CHECK(Context,DegenerateOcclusion[I]==Expected);
+	}
+	F.Close(Context);
+}
+
 void NormalBias(Test::FCaseContext& Context)
 {
 	FDevice F;
@@ -408,9 +511,9 @@ void NormalBias(Test::FCaseContext& Context)
 	}
 	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
 	for (FVsmBudget Invalid : {
-		FVsmBudget{32,3,0.0f,-0.5f,EVsmFilterType::ManualPcf3x3},
-		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::quiet_NaN(),EVsmFilterType::ManualPcf3x3},
-		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::infinity(),EVsmFilterType::ManualPcf3x3},
+		FVsmBudget{32,3,0.0f,-0.5f,EVsmFilterType::Smrt},
+		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::quiet_NaN(),EVsmFilterType::Smrt},
+		FVsmBudget{32,3,0.0f,std::numeric_limits<float>::infinity(),EVsmFilterType::Smrt},
 		FVsmBudget{32,3,0.0f,0.5f,static_cast<EVsmFilterType>(2)}})
 		MAHO_TEST_CHECK(Context,!F.Direct->Initialize(Area,true,F.Error,MaxLights,Invalid));
 	const float NormalBiasValue = 1000.0f;
@@ -453,6 +556,7 @@ MAHO_TEST_CASE("VirtualShadowMap.Coverage",Coverage)
 MAHO_TEST_CASE("VirtualShadowMap.Mask",Mask)
 MAHO_TEST_CASE("VirtualShadowMap.Submission",Submission)
 MAHO_TEST_CASE("VirtualShadowMap.Budget",Budget)
-MAHO_TEST_CASE("VirtualShadowMap.PcfEdges",PcfEdges)
-MAHO_TEST_CASE("VirtualShadowMap.PcfBoundary",PcfBoundary)
+MAHO_TEST_CASE("VirtualShadowMap.SmrtPenumbra",SmrtPenumbra)
+MAHO_TEST_CASE("VirtualShadowMap.SmrtBoundary",SmrtBoundary)
+MAHO_TEST_CASE("VirtualShadowMap.SmrtParameters",SmrtParameters)
 MAHO_TEST_CASE("VirtualShadowMap.NormalBias",NormalBias)
