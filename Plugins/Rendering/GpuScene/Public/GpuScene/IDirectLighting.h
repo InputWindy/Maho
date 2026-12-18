@@ -39,10 +39,13 @@ inline constexpr U32 KShadowPixelWords = 15; // followed by requested bitsets an
 
 /// One shared reset and transfer lane. Shadows add the packed ray data,
 /// a second report and two outputs, plus trace, apply and accumulate.
+/// VSM adds its per-frame report/depth/page metadata, the persistent
+/// invalidation buffer and its upload staging, plus the invalidation copy,
+/// Vsm.Invalidate and Vsm.Merge passes.
 [[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false,FVsmBudget Vsm={})
 {
 	// Reset, prepare and consume plus the persistent VSM cache passes.
-	if (ShadowVisibility && Vsm.Pages) return {12,0,19};
+	if (ShadowVisibility && Vsm.Pages) return {14,0,22};
 	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
 }
 

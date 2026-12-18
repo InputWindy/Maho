@@ -573,6 +573,30 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     ):
         programs.append((f"GpuScene.Vsm.{name}", STAGE_COMPUTE, "#version 450\n" + body))
 
+    # Per-bounds invalidation: binding 12 uploaded records, 13 GPAG
+    # directory, 14 GPAG table, 15 persistent page metadata and 16 the
+    # transient write meta. One workgroup per old/new caster record.
+    vsm_invalidate = (
+        scene_block("VsmInvalidations") + "\n"
+        + blk("Plugins/Rendering/GeometryGpu/GeneratedUboLayout/GeometryDirectory.generated.h") + "\n"
+        + blk("Plugins/Rendering/GeometryGpu/GeneratedUboLayout/GeometryTable.generated.h") + "\n"
+        + scene_block("VsmCache") + "\n"
+        + vsm_work
+        + scene_part("VsmCommon", "VsmInvalidateMeta") + "\n"
+        + scene_part("VsmPageMeta")
+        + scene_part("VsmInvalidate")
+    )
+    programs.append(("GpuScene.Vsm.Invalidate", STAGE_COMPUTE, "#version 450\n" + vsm_invalidate))
+
+    # Static/dynamic merge: binding 12 meta, 13 page metadata, 14 the two-slice
+    # depth pool.
+    vsm_merge = (
+        vsm_work + scene_part("VsmCommon", "VsmMeta")
+        + scene_block("VsmPageMeta") + "\n" + scene_part("VsmPageMeta")
+        + scene_block("VsmDepth") + "\n" + scene_part("VsmMerge")
+    )
+    programs.append(("GpuScene.Vsm.Merge", STAGE_COMPUTE, "#version 450\n" + vsm_merge))
+
     # Indirect and shadowed direct irradiance share the same resolved surface.
     for name, report, buffers in (
         ("Evaluate", "IndirectReport", ("IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance")),

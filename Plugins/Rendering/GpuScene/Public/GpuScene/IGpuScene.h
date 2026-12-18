@@ -81,6 +81,10 @@ struct FChange
 	U32 EntityIndex{}, EntityGeneration{}, Instance{}, BindingSet{};
 	FVec3 Position{}, RotationEuler{}, Scale{1,1,1};
 	bool Visible = true, CastShadow = true, Removed{}, ResetHistory{};
+	/// Shadow-cache classification. Static casters are cached in the persistent
+	/// static page slice; dynamic casters are redrawn whenever their pages are
+	/// invalidated. Default static keeps existing callers unchanged.
+	bool Dynamic{};
 };
 
 /// One final row per touched entity identity. Removed needs only identity.
@@ -120,6 +124,7 @@ struct FInstanceResult
 	U64 Generation{}, GeometryGeneration{}, Session{}, Updated{};
 	FGuid InstanceGuid;
 	bool Visible{}, CastShadow{}, Mirrored{}, HistoryValid{};
+	bool Dynamic{};
 	std::array<float,12> Current{}, Previous{}, Normal{};
 	U32 RootSlot{};
 	U64 RootGeneration{};

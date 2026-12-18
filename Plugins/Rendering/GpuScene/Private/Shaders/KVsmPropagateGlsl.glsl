@@ -8,7 +8,7 @@ void main() {
     uint address=VS_TABLE+i,entry=atomicOr(vMeta[address],0u);
     if (entry==0u) return;
     uint mapped=0u;
-    if ((entry&VS_WRITE)!=0u) mapped=VS_RESIDENT|(entry&VS_DIRTY)|(entry&VS_INDEX);
+    if ((entry&VS_WRITE)!=0u) mapped=VS_RESIDENT|(entry&VS_DIRTY_ANY)|(entry&VS_INDEX);
     else if ((entry&VS_REQUEST)!=0u) {
         uint level=i/VS_PAGES;
         uvec2 page=uvec2(i%VS_DIM,(i/VS_DIM)%VS_DIM);

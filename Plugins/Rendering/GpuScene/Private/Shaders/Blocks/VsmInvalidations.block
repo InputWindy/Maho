@@ -1,0 +1,3 @@
+block VsmInvalidations buffer binding 12 cppprefix VsmInvalidations;
+
+uint Words[] as vInvalidations;

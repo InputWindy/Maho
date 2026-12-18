@@ -18,6 +18,18 @@ namespace Maho::GpuScene::Detail
 // A new initialization must never inherit the old instance's history.
 struct FSceneIdentity {};
 
+/// One old or new caster transform collected by the scene publication.
+/// Vsm.Invalidate projects its GPAG root bounds through the transform and
+/// marks the overlapped cached pages, matching UE's PreSceneUpdate old-box
+/// and PostGPUSceneUpdate new-box invalidation order. Flags: bit0 static,
+/// bit1 dynamic, so a static<->dynamic switch marks both.
+struct FVsmInvalidation
+{
+	U32 Geometry{};
+	U32 Flags{};
+	std::array<float,12> Row{}; // 3x4 row-major world transform, same layout as Matrix()
+};
+
 // RDG handle generations alone cannot authenticate the display number
 // used by the previous transform accessor. One lease per scene, valid only
 // while building this particular graph. Its owner outlives submission.
@@ -31,6 +43,13 @@ struct FRecording
 	bool Textured{};
 	std::shared_ptr<const FSceneIdentity> Identity;
 	U32 Casters{}; // validation of the independent GPU enumeration
+	// Published content revision and the per-bounds shadow invalidations of
+	// this publication. A consumer must also compare its own accepted
+	// revision: a revision that advanced without these records means the
+	// publication cannot be covered locally and needs a full invalidation.
+	U64 ContentRevision{};
+	bool ForceFullInvalidation{};
+	std::vector<FVsmInvalidation> VsmInvalidations;
 };
 
 using FWords = std::vector<U32>;
@@ -235,8 +254,8 @@ inline bool Equal(FVec3 A,FVec3 B) { return A.X==B.X && A.Y==B.Y && A.Z==B.Z; }
 inline bool Same(const FChange& A,const FChange& B)
 {
 	return A.Instance==B.Instance && A.BindingSet==B.BindingSet &&
-		A.Visible==B.Visible && A.CastShadow==B.CastShadow && Equal(A.Position,B.Position) &&
-		Equal(A.RotationEuler,B.RotationEuler) && Equal(A.Scale,B.Scale);
+		A.Visible==B.Visible && A.CastShadow==B.CastShadow && A.Dynamic==B.Dynamic &&
+		Equal(A.Position,B.Position) && Equal(A.RotationEuler,B.RotationEuler) && Equal(A.Scale,B.Scale);
 }
 
 inline bool Matrix(FWords& W,const FChange& C,bool Normal=false)
@@ -273,6 +292,8 @@ struct FDraft
 {
 	U64 Session{}, Sections{}, ContentRevision{};
 	U32 HighWater{}, Reclaimed{}, Visible{}, Casters{};
+	bool ForceFullInvalidation{};
+	std::vector<FVsmInvalidation> VsmInvalidations;
 	std::map<U32,U32> Added;
 	std::vector<std::pair<U32,FOwner>> Updates;
 };
@@ -326,6 +347,34 @@ struct FPublication
 		// Content revision counts real row-content changes only. A full
 		// rebuild that rewrites identical rows keeps it strictly stable.
 		bool ContentChanged = Snapshot==0 || !SameWorld;
+		// UE PreSceneUpdate/PostGPUSceneUpdate: old caster bounds are
+		// collected while they are still readable, then new bounds after the
+		// row commit. Vsm.Invalidate consumes the list only when the consumer
+		// can prove this publication is the accepted revision plus one.
+		const auto IsShadowCaster = [](const FChange& C)
+		{
+			return !C.Removed && C.Visible && C.CastShadow;
+		};
+		D.ForceFullInvalidation = Snapshot==0 || !SameWorld;
+		D.VsmInvalidations.clear();
+		const auto PushInvalidation = [&](const FChange& C,U32 InvFlags)
+		{
+			if (!IsShadowCaster(C) || D.ForceFullInvalidation) return;
+			FWords Tmp;
+			if (!Matrix(Tmp,C))
+			{
+				// Without a finite transform the exact footprint is unknown:
+				// fall back to the complete-pool invalidation.
+				D.ForceFullInvalidation = true;
+				D.VsmInvalidations.clear();
+				return;
+			}
+			FVsmInvalidation Entry;
+			Entry.Geometry = Layout.Sets[C.BindingSet].Geometry;
+			Entry.Flags = InvFlags;
+			for (U32 I=0; I<12; ++I) Entry.Row[I] = Float(Tmp[I]);
+			D.VsmInvalidations.push_back(Entry);
+		};
 		// The window is already coalesced. A destroy of an entity not in the
 		// scene is harmless. Never apply it to a more recent generation.
 		std::set<U64> Seen;
@@ -359,6 +408,7 @@ struct FPublication
 		{
 			const auto& Old = Owners[Slot];
 			ContentChanged = true;
+			if (IsShadowCaster(Old.Row)) PushInvalidation(Old.Row,Old.Row.Dynamic?2u:1u);
 			D.Sections -= Layout.Sets[Old.Row.BindingSet].Sections;
 			D.Visible -= Old.Row.Visible?1u:0u;
 			if (Old.Row.Visible && Old.Row.CastShadow) --D.Casters;
@@ -397,12 +447,30 @@ struct FPublication
 			if (!New && !C.ResetHistory && !Batch.Rebuild && Same(Prev,C)) continue;
 			if (New && Old.Generation==UINT64_MAX) return Fail(Error,"Scene slot generation exhausted");
 
+			// Rows rewritten with identical content by a rebuild or history
+			// reset must not emit invalidations. Real changes push the old
+			// and the new caster footprint; a static<->dynamic switch marks
+			// both layers on both footprints so neither layer keeps a ghost.
+			if (New)
+			{
+				if (IsShadowCaster(C)) PushInvalidation(C,C.Dynamic?2u:1u);
+			}
+			else if (!Same(Prev,C))
+			{
+				const bool OldCast = IsShadowCaster(Prev);
+				const bool NewCast = IsShadowCaster(C);
+				const bool Toggle = Prev.Dynamic!=C.Dynamic;
+				if (OldCast) PushInvalidation(Prev,(Toggle&&NewCast)?3u:(Prev.Dynamic?2u:1u));
+				if (NewCast) PushInvalidation(C,(Toggle&&OldCast)?3u:(C.Dynamic?2u:1u));
+			}
+
 			const U64 Generation = Old.Generation+(New?1:0);
 			const auto& Set = Layout.Sets[C.BindingSet];
 			const bool History = !New && !Batch.Rebuild && !C.ResetHistory && Prev.Visible && C.Visible &&
 				Set.Geometry==Layout.Sets[Prev.BindingSet].Geometry;
 			const bool Mirror = ((C.Scale.X<0)!=(C.Scale.Y<0))!=(C.Scale.Z<0);
-			const U32 Flags = 1u|(C.Visible?2u:0u)|(C.CastShadow?4u:0u)|(Mirror?8u:0u)|(History?16u:0u);
+			const U32 Flags = 1u|(C.Visible?2u:0u)|(C.CastShadow?4u:0u)|(Mirror?8u:0u)|
+				(History?16u:0u)|(C.Dynamic?32u:0u);
 			W.insert(W.end(),{Slot,Lo(Generation),Hi(Generation),Flags,C.Instance,
 				Lo(D.Session),Hi(D.Session),Index,C.EntityGeneration,C.BindingSet,0,Lo(Out.Snapshot),Hi(Out.Snapshot)});
 			if (!Matrix(W,C) || !Matrix(W,History?Prev:C) || !Matrix(W,C,true))

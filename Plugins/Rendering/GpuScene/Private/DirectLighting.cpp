@@ -17,6 +17,9 @@ struct FDirectPending
 	U64 TermOffset{}, PixelOffset{}, ShadowOffset{}, ReportOffset{}, VisibleTermOffset{}, VisiblePixelOffset{};
 	U32 Casters{}, SceneSlots{};
 	U64 MetaOffset{}, DepthOffset{}, PageMetaOffset{};
+	// Upload lane owned by this frame's Vsm.Invalidations copy. Retired when
+	// the accepted frame is consumed; a rejected frame never installs it.
+	PageStreaming::FTransferTicket InvalidationTicket;
 };
 
 /// Identity of the page content a directional VSM cache entry may reuse.
@@ -28,6 +31,15 @@ struct FVsmCacheKey
 	U32 Width{}, Height{}, FovBits{}, NearBits{}, FarBits{};
 	FVsmBudget Budget{};
 	[[nodiscard]] bool operator==(const FVsmCacheKey&) const noexcept = default;
+
+	/// Same content and projection inputs except the scene content revision,
+	/// which may advance by one for a per-bounds local invalidation.
+	[[nodiscard]] bool SameExceptSceneContent(const FVsmCacheKey& O) const noexcept
+	{
+		return Scene==O.Scene && GeometryContent==O.GeometryContent && TextureContent==O.TextureContent &&
+			LightRevision==O.LightRevision && Width==O.Width && Height==O.Height &&
+			FovBits==O.FovBits && NearBits==O.NearBits && FarBits==O.FarBits && Budget==O.Budget;
+	}
 };
 
 bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
@@ -136,9 +148,12 @@ bool CheckVsmTable(const FVsmReport& R)
 		const U32 Page = Entry&0xfffffu;
 		const U32 Offset = (Entry>>20)&63u;
 		const U32 Level = (I-KVsmTableBase)/Pages;
-		if ((Entry&0xb8000000u)!=0x80000000u || Page>=Capacity || Offset>=KVsmLevels-Level ||
+		const U32 Dirty = Entry&(KVsmTableDirtyDynamic|KVsmTableDirtyStatic);
+		if ((Entry&0x80000000u)==0u || (Entry&0x30000000u)!=0u || Page>=Capacity ||
+			Offset>=KVsmLevels-Level ||
 			(((Entry>>30)&1u)!=0)!=(Offset==0) ||
-			((Entry&(1u<<26u))!=0u && (Entry&0x40000000u)==0u)) return false;
+			((Dirty&KVsmTableDirtyStatic)!=0u && (Dirty&KVsmTableDirtyDynamic)==0u) ||
+			(Dirty!=0u && (Entry&0x40000000u)==0u)) return false;
 		if (!Offset)
 		{
 			if (Owners[Page]!=KInvalid) return false;
@@ -157,7 +172,7 @@ bool CheckVsmTable(const FVsmReport& R)
 			if (X<0 || Y<0 || X>=KVsmPagesPerAxis || Y>=KVsmPagesPerAxis) return false;
 		}
 		const U32 Coarse = KVsmTableBase+(Level+Offset)*Pages+U32(Y)*KVsmPagesPerAxis+U32(X);
-		if ((R.Meta[Coarse]&~(1u<<26u))!=(0xc0000000u|Page)) return false;
+		if ((R.Meta[Coarse]&~KVsmTableDirtyAny)!=(0xc0000000u|Page)) return false;
 	}
 	if (Mapped!=H[7]) return false;
 	// Persistent physical page metadata. Every valid page owns exactly one
@@ -178,7 +193,12 @@ bool CheckVsmTable(const FVsmReport& R)
 		if (Level>=KVsmLevels || X>=KVsmPagesPerAxis || Y>=KVsmPagesPerAxis) return false;
 		const U32 Address = KVsmTableBase+Level*Pages+Y*KVsmPagesPerAxis+X;
 		if (Owners[P]!=Address) return false;
-		if (((R.Meta[Address]&(1u<<26u))!=0u)!=((M[0]&KVsmPageMetaDirty)!=0u)) return false;
+		if (((R.Meta[Address]&KVsmTableDirtyDynamic)!=0u)!=((M[0]&KVsmPageMetaDirtyDynamic)!=0u)) return false;
+		if (((R.Meta[Address]&KVsmTableDirtyStatic)!=0u)!=((M[0]&KVsmPageMetaDirtyStatic)!=0u)) return false;
+		// Pending per-bounds invalidations always carry the dynamic bit; the
+		// static bit is only set together with it.
+		if ((M[0]&KVsmPageMetaInvStatic)!=0u && (M[0]&KVsmPageMetaInvDynamic)==0u) return false;
+		if ((M[0]&KVsmPageMetaDirtyStatic)!=0u && (M[0]&KVsmPageMetaDirtyDynamic)==0u) return false;
 	}
 	if (Valid!=H[7]) return false;
 	const U32 Cursor = R.PageMeta[KVsmPageListCursor], Count = R.PageMeta[KVsmPageListCount];
@@ -218,17 +238,19 @@ bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& 
 		V[39]!=B.SmrtRayCount || V[40]!=B.SmrtSamplesPerRay ||
 		Float(V[41])!=B.SmrtRayLengthScale || Float(V[42])!=B.SmrtExtrapolateMaxSlope ||
 		Float(V[43])!=B.SmrtTexelDitherScale || Float(V[44])!=B.SmrtSourceAngleDegrees ||
-		(V[45]&~3u) || V[53] || V[KVsmHeaderDepthDeltaW]==0x80000000u ||
+		(V[45]&~3u) || V[KVsmHeaderDepthDeltaW]==0x80000000u ||
 		((V[45]&3u)!=1u && V[KVsmHeaderDepthDeltaW]) ||
 		!std::isfinite(Float(V[KVsmHeaderDepthDeltaW])) ||
 		V[7]>V[2] || V[48]>V[2] || V[52]>V[46] ||
 		V[46]>V[6]+V[35] || V[47]>V[6]+V[35] || V[54]+V[55]!=V[46] ||
-		V[7]!=V[47]+V[49]+V[52] || (V[5]==0)!=(V[52]==0) ||
+		V[7]!=V[47]+V[49]+V[52] ||
+		V[52]>V[53] || V[53]>V[57] || V[57]>V[7] ||
+		V[53]-V[52]>V[47] || V[57]-V[52]>V[47] ||
+		V[58]!=V[47]-(V[53]-V[52]) || V[60]!=V[57] || V[59]>V[7] ||
+		(V[5]==0)!=(V[57]==0) || V[61] || V[62] || V[63] ||
 		bool(V[45]&1u)!=B.StaticCache ||
 		(!(V[45]&1u) && (V[47] || V[49] || V[7]!=V[52])) ||
 		Pair(V[50],V[51])!=P.Frame.Vsm.CacheSerial ||
-		!std::all_of(V.begin()+KVsmHeaderDepthDeltaW+1,V.begin()+KVsmHeaderWords,
-			[](U32 X){ return X==0; }) ||
 		(!V[4] && (V[6] || H[16])) || (!V[7] && (V[9] || H[16])) ||
 		!std::equal(V.begin()+12,V.begin()+16,H.begin()+18) ||
 		!std::all_of(H.begin()+24,H.end(),[](U32 X){ return X==0; }))
@@ -379,8 +401,22 @@ class FDirectLighting final : public IDirectLighting
 	std::vector<FDirectPending> Pending;
 	FVirtualShadowMapCache Cache;
 	FVsmCacheKey LastVsmKey;
+	U64 LastVsmSceneContent{};
 	bool VsmHistory{};
 	U64 VsmSerial{};
+	// Per-bounds invalidation upload: a persistent GpuOnly record buffer fed
+	// by a small Upload ring when the accepted scene publication carries
+	// local caster invalidations. Both are destroyed in Close().
+	FRHIBufferHandle VsmInvalidations;
+	FRHIBufferDesc VsmInvalidationDesc;
+	FPageTransferRing InvalidationUpload;
+
+	void ReleaseVsmInvalidations(IRHI* Hardware)
+	{
+		if (Hardware && VsmInvalidations.IsValid()) Hardware->DestroyBuffer(VsmInvalidations);
+		VsmInvalidations = {};
+		VsmInvalidationDesc = {};
+	}
 
 	bool Current() const
 	{
@@ -429,6 +465,22 @@ public:
 			Cache.Release(Hardware);
 			return Fail(Error,"Direct readback allocation failed");
 		}
+		if (Budget.Pages)
+		{
+			using EUsage = ERHIBufferUsage;
+			VsmInvalidationDesc = {4ull*KVsmInvalidationWords,EUsage::Storage|EUsage::TransferDst,
+				ERHIMemoryUsage::GpuOnly,"Vsm.Invalidations"};
+			VsmInvalidations = Hardware->CreateBuffer(VsmInvalidationDesc);
+			if (!VsmInvalidations.IsValid() || !InvalidationUpload.Initialize(*Hardware,ETransfer::Upload,
+				{Frames+1,1,4ull*KVsmInvalidationWords}))
+			{
+				(void)InvalidationUpload.Close();
+				ReleaseVsmInvalidations(Hardware);
+				(void)Ring.Close();
+				Cache.Release(Hardware);
+				return Fail(Error,"VSM invalidation upload allocation failed");
+			}
+		}
 		Rhi = Hardware;
 		Device = Generation;
 		Limit = MaxPixels;
@@ -438,12 +490,15 @@ public:
 		VsmHistory = false;
 		VsmSerial = 0;
 		LastVsmKey = {};
+		LastVsmSceneContent = 0;
 		return true;
 	}
 
 	bool Close() override
 	{
 		if (Recording || !Ring.Close()) return false;
+		if (!InvalidationUpload.Close()) return false;
+		ReleaseVsmInvalidations(Current()?Rhi:nullptr);
 		Cache.Release(Current()?Rhi:nullptr);
 		Pending.clear();
 		Passes = {};
@@ -452,6 +507,7 @@ public:
 		VsmHistory = false;
 		VsmSerial = 0;
 		LastVsmKey = {};
+		LastVsmSceneContent = 0;
 		Rhi = nullptr;
 		return true;
 	}
@@ -505,10 +561,12 @@ public:
 		Error.clear();
 		FDirectPending P;
 		auto& F = P.Frame;
+		PageStreaming::FTransferTicket UploadTicket;
 		const auto Reject = [&](const char* Reason)
 		{
 			G.FailFrame();
 			(void)Ring.Cancel(F.Readback);
+			if (UploadTicket.Generation) (void)InvalidationUpload.Cancel(UploadTicket);
 			return Fail(Error,Reason);
 		};
 		if (!Current() || Recording || Slot>=Pending.size() || (Inspect && !Inspection) ||
@@ -547,6 +605,7 @@ public:
 		F.TileCapacity = Grid.TileCapacity;
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Direct readback ring full");
 		FVsmCacheKey Key;
+		FVsmInvalidations Invalidations;
 		if (Vsm.Pages)
 		{
 			Key.Scene = Source.Recording->Inputs->Scene->Session;
@@ -562,10 +621,71 @@ public:
 			Key.Budget = Vsm;
 			// Only a content or projection change invalidates. The per-frame
 			// snapshots and the camera position are deliberately absent.
-			F.Vsm.InvalidateCache = !Vsm.StaticCache || !VsmHistory || !(Key==LastVsmKey);
+			const auto SceneRec = Source.Recording->Inputs->Scene;
+			bool Full = !Vsm.StaticCache || !VsmHistory ||
+				!Key.SameExceptSceneContent(LastVsmKey);
+			U32 Count = 0;
+			if (!Full)
+			{
+				if (!SceneRec)
+				{
+					// Without the scene publication the local caveat cannot be
+					// proven: keep the complete-pool fallback.
+					Full = true;
+				}
+				else
+				{
+					Count = static_cast<U32>(SceneRec->VsmInvalidations.size());
+					if (Source.SceneContentRevision!=SceneRec->ContentRevision ||
+						SceneRec->ForceFullInvalidation || Count>KVsmMaxInvalidations)
+						Full = true;
+					else if (Source.SceneContentRevision==LastVsmSceneContent)
+					{
+						// The revision did not advance, so no record can belong
+						// to this frame.
+						if (Count) Full = true;
+					}
+					else if (Source.SceneContentRevision!=LastVsmSceneContent+1)
+					{
+						// A skipped publication cannot be covered piecewise.
+						Full = true;
+					}
+				}
+			}
+			F.Vsm.InvalidateCache = Full;
 			F.Vsm.CacheSerial = ++VsmSerial;
+			Invalidations.Buffer = G.ImportExternalBuffer(VsmInvalidationDesc.DebugName,
+				VsmInvalidations,VsmInvalidationDesc,ERHIBufferState::ShaderRead);
+			if (!Invalidations.Buffer.IsValid())
+				return Reject("VSM invalidation buffer import failed");
+			if (!Full && Count)
+			{
+				std::vector<U32> Words(4u+KVsmInvalidationRecordWords*Count);
+				Words[0] = Count;
+				for (U32 I=0; I<Count; ++I)
+				{
+					const auto& E = SceneRec->VsmInvalidations[I];
+					U32* R = Words.data()+4u+KVsmInvalidationRecordWords*I;
+					R[0] = E.Geometry;
+					R[1] = E.Flags;
+					R[2] = 0;
+					R[3] = 0;
+					for (U32 J=0; J<12; ++J) R[4+J] = std::bit_cast<U32>(E.Row[J]);
+				}
+				U64 Position{};
+				if (!InvalidationUpload.Open(Slot,UploadTicket) ||
+					!InvalidationUpload.Stage(UploadTicket,G,{Invalidations.Buffer},
+						std::as_bytes(std::span(Words)),Position) ||
+					!InvalidationUpload.Record(UploadTicket,G))
+				{
+					if (UploadTicket.Generation) (void)InvalidationUpload.Cancel(UploadTicket);
+					return Reject("VSM invalidation upload failed");
+				}
+				Invalidations.Count = Count;
+			}
+			P.InvalidationTicket = UploadTicket;
 		}
-		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache) || !Capture(G,P))
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations) || !Capture(G,P))
 			return Reject("Direct graph or readback recording failed");
 		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
 			Grid.Recording,Receiver.Recording,F});
@@ -573,7 +693,8 @@ public:
 		Out = F;
 		Recording = true;
 		const bool VsmEnabled = Vsm.Pages!=0;
-		G.OnFrameSubmitted([this,Index=F.Readback.Index,Key,VsmEnabled,Inspect](const FRHIFrameReceipt& Receipt)
+		const U64 SceneContent = Source.SceneContentRevision;
+		G.OnFrameSubmitted([this,Index=F.Readback.Index,Key,SceneContent,VsmEnabled,Inspect](const FRHIFrameReceipt& Receipt)
 		{
 			Recording = false;
 			if (Receipt.Epoch)
@@ -584,6 +705,7 @@ public:
 					// Only an accepted submission advances cache history.
 					// A rejected graph never executed and never touched the pool.
 					LastVsmKey = Key;
+					LastVsmSceneContent = SceneContent;
 					VsmHistory = true;
 					Cache.Submitted(Inspect);
 				}
@@ -648,7 +770,7 @@ private:
 		if (F.Vsm.Budget.Pages)
 		{
 			R.Vsm.Meta.resize(KVsmTableEnd);
-			R.Vsm.Depth.resize(U64(R.Vsm.Header[2])*KVsmPageWords);
+			R.Vsm.Depth.resize(U64(KVsmPoolSlices)*R.Vsm.Header[2]*KVsmPageWords);
 			R.Vsm.PageMeta.resize(KVsmPageMetaWords(R.Vsm.Header[2]));
 			if (!Read(R.Vsm.Meta,P.MetaOffset) || !Read(R.Vsm.Depth,P.DepthOffset) ||
 				!Read(R.Vsm.PageMeta,P.PageMetaOffset) || !CheckVsmTable(R.Vsm))
@@ -676,6 +798,14 @@ public:
 		FDirectResult R;
 		auto& P = Pending[F.Readback.Index];
 		const bool Ok = Decode(P,R,Error);
+		// The upload lane belongs to the same submission as the readback; both
+		// are complete when Ready(F) holds. Reclaim it before dropping P.
+		if (P.InvalidationTicket.Generation)
+		{
+			if (InvalidationUpload.Ready(P.InvalidationTicket))
+				(void)InvalidationUpload.Retire(P.InvalidationTicket);
+			else if (F.Vsm.Budget.Pages) VsmHistory = false;
+		}
 		if (!Ring.Retire(F.Readback)) return Fail(Error,"Direct feedback retirement failed");
 		P = {};
 		if (!Ok)

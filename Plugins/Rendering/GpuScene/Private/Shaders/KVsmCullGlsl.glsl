@@ -24,7 +24,7 @@ bool vsTiny(vec3 p) {
     return any(lessThan(mag-uvec3(1u),uvec3((25u<<23u)-1u)));
 }
 
-uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels) {
+uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels,bool dynamic) {
     if (!vfFinite(lo) || !vfFinite(hi) || any(greaterThan(lo,hi))) {
         vsFault(VS_GPAG_ERROR);
         return 0u;
@@ -63,7 +63,9 @@ uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels) {
         if (any(greaterThan(first,last))) continue;
         for (uint y=uint(first.y);y<=uint(last.y);++y) {
             for (uint x=uint(first.x);x<=uint(last.x);++x) {
-                if (vsDirtyPage(l,uvec2(x,y))==0u) continue;
+                // Static casters only target pages whose static slice is
+                // dirty; dynamic casters only target dynamic dirty pages.
+                if ((dynamic?vsDirtyDynamicPage(l,uvec2(x,y)):vsDirtyStaticPage(l,uvec2(x,y)))==0u) continue;
                 mask|=1u<<l;
                 break;
             }
@@ -77,7 +79,7 @@ uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels) {
 // expansion mask. The hierarchy's terminal boxes are indexed in parallel;
 // part ownership and replacement must both agree with that mask.
 void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint maps,
-                 uint groups,uint leaf,uint partId,uint levels) {
+                 uint groups,uint leaf,uint partId,uint levels,bool dynamic) {
     if (partId>=gDirectory[d+23u]) { vsFault(VS_GPAG_ERROR); return; }
     uint part=gcParts(d)+4u*partId;
     uint group=gDirectory[part];
@@ -85,7 +87,7 @@ void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint map
         if (group>=gDirectory[d+22u]) { vsFault(VS_GPAG_ERROR); return; }
         if (vQueue[groups+group]==0u) return;
     }
-    uint overlap=vsOverlaps(t,vcVector(leaf),vcVector(leaf+4u),levels);
+    uint overlap=vsOverlaps(t,vcVector(leaf),vcVector(leaf+4u),levels,dynamic);
     if (overlap==0u) return;
     uint pageId=gDirectory[part+1u],range=gDirectory[part+2u];
     uint start=range&65535u,count=range>>16u;
@@ -102,7 +104,7 @@ void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint map
         if (gDirectory[row]!=pageId || gDirectory[row+1u]!=k || gDirectory[row+4u]!=group ||
             (finer!=~0u && finer>=gDirectory[d+22u])) { vsFault(VS_GPAG_ERROR); return; }
         if (finer!=~0u && vQueue[groups+finer]!=0u) continue;
-        uint mask=vsOverlaps(t,vcVector(row+8u),vcVector(row+12u),overlap);
+        uint mask=vsOverlaps(t,vcVector(row+8u),vcVector(row+12u),overlap,dynamic);
         if (mask==0u) continue;
         uint n=vsCount(9u,1u);
         if (n>=vMeta[3]) { vsFault(VS_TASK_OVERFLOW); return; }
@@ -133,10 +135,12 @@ void main() {
         return;
     }
     if (lane==0u) vsCount(8u,1u);
-    if (vMeta[5]==0u) return;
-    // Cached pages are not rasterized. Nothing to cull when the frame
-    // allocated no uncached physical page.
-    if (vMeta[52u]==0u) return;
+    // Nothing is rasterized when no dynamic dirty page exists; a pure static
+    // dirty page always also carries the dynamic dirty bit. Static casters are
+    // skipped entirely when the static layer has no work (zero static redraw).
+    const bool dynamic=(id.z&GS_DYNAMIC)!=0u;
+    if (vMeta[57u]==0u) return;
+    if (!dynamic && vMeta[53u]==0u) return;
     GeometryResource ref=GeometryResource(i.geometry,i.geometryGeneration,vfInstallation());
     uint d,maps;
     if (!geoResource(ref,d,maps) || gDirectory[d+17u]!=i.sections) { vsFault(VS_GPAG_ERROR); return; }
@@ -156,11 +160,11 @@ void main() {
         lo=min(lo,vcVector(s));
         hi=max(hi,vcVector(s+4u));
     }
-    uint levels=vsOverlaps(t,lo,hi,vMeta[5]);
+    uint levels=vsOverlaps(t,lo,hi,vMeta[5],dynamic);
     if (levels==0u) return;
     for (uint k=lane;k<4u*nodes;k+=gl_WorkGroupSize.x) {
         uint s=tree+16u*k;
         uint part=gDirectory[s+12u];
-        if (part!=~0u) vsVisitPart(i,t,ref,d,maps,groups,s,part,levels);
+        if (part!=~0u) vsVisitPart(i,t,ref,d,maps,groups,s,part,levels,dynamic);
     }
 }

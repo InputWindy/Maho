@@ -15,15 +15,29 @@ namespace Maho::GpuScene::Detail::Direct
 #include "VsmArgs.generated.h"
 #include "VsmPageMeta.generated.h"
 #include "VsmCache.generated.h"
+#include "VsmInvalidations.generated.h"
+#include "VsmInvalidateMeta.generated.h"
 
 static_assert(KVsmMetaBinding==KStorageBufferBindingBase && KVsmTargetBinding==KStorageBufferBindingBase+5 &&
 	KVsmShadowBinding==KStorageBufferBindingBase+1 && KVsmDepthBinding==KStorageBufferBindingBase+2 &&
 	KVsmClearBinding==KStorageBufferBindingBase+2 && KVsmPoolBinding==KStorageBufferBindingBase+4 &&
 	KVsmArgsBinding==KStorageBufferBindingBase+1 &&
 	KVsmPageMetaBinding==KStorageBufferBindingBase+1 && KVsmCacheBinding==KStorageBufferBindingBase+3);
+// Vsm.Invalidate binds 12 invalidations, 13 GeometryDirectory, 14
+// GeometryTable, 15 VsmCache and 16 VsmInvalidateMeta. The GPAG directory and
+// table blocks are owned by GeometryGpu, whose generated headers are private:
+// pin their absolute slots here so the pack's block order cannot drift.
+static_assert(KVsmInvalidationsBinding==KStorageBufferBindingBase);
+static_assert(KVsmInvalidateMetaBinding==KStorageBufferBindingBase+4);
+static_assert(KStorageBufferBindingBase==12 && KStorageBufferBindingBase+1==13 &&
+	KStorageBufferBindingBase+2==14 && KStorageBufferBindingBase+3==15);
 static_assert(KVsmVersion==2 && KVsmTableBase==576 && KVsmTableEnd==524864 && KVsmPageWords==16384 &&
 	KVsmTaskWords==5 && KVsmLevels==32 && sizeof(FRHIDispatchIndirectCommand)==12 &&
 	KVsmPageMetaHeaderWords==256 && KVsmPageMetaPageWords==4);
+static_assert(KVsmPoolSlices==2 && KVsmHeaderStaticDirtyPages==53 &&
+	KVsmHeaderDynamicDirtyPages==57 && KVsmHeaderStaticHitPages==58 &&
+	KVsmHeaderLocalInvalidations==59 && KVsmHeaderMergedPages==60 &&
+	KVsmMaxInvalidations==4096 && KVsmInvalidationRecordWords==16);
 
 /// Persistent physical pool and page metadata owned by FDirectLighting.
 /// The depth buffer keeps cached texels across frames; PageMeta owns the
@@ -84,10 +98,19 @@ struct FVirtualShadowMapCache
 	}
 };
 
+/// Per-frame per-bounds invalidation input. Buffer is the persistent
+/// Vsm.Invalidations storage; Count is the number of uploaded old/new caster
+/// records (zero selects the FillBuffer header path with no upload copy).
+struct FVsmInvalidations
+{
+	FRDGBufferHandle Buffer;
+	U32 Count{};
+};
+
 struct FVirtualShadowMap
 {
 	FRHIComputePipelineHandle Setup, Mark, PageUpdate, Count, PageList, Allocate, Propagate,
-		Clear, Cull, Seal, Raster, RasterTextures, Project;
+		Clear, Cull, Seal, Raster, RasterTextures, Merge, Project, Invalidate;
 
 	bool Initialize(const FComputePrograms& Build)
 	{
@@ -103,11 +126,13 @@ struct FVirtualShadowMap
 			Build("GpuScene.Vsm.Seal",2,false,Seal) &&
 			Build("GpuScene.Vsm.Raster",6,false,Raster) &&
 			Build("GpuScene.Vsm.RasterTextures",8,true,RasterTextures) &&
-			Build("GpuScene.Vsm.Project",3,false,Project);
+			Build("GpuScene.Vsm.Project",3,false,Project) &&
+			Build("GpuScene.Vsm.Invalidate",5,false,Invalidate) &&
+			Build("GpuScene.Vsm.Merge",3,false,Merge);
 	}
 
 	bool Add(IRDGBuilder& G,const Vertex::FViewRecording& Inputs,const Lights::FGridWork& Work,
-		FDirectFrame& F,const FVirtualShadowMapCache& Cache) const
+		FDirectFrame& F,const FVirtualShadowMapCache& Cache,const FVsmInvalidations& Upload) const
 	{
 		using namespace Vertex;
 		auto& V = F.Vsm;
@@ -117,26 +142,32 @@ struct FVirtualShadowMap
 		V.Depth = Cache.ImportDepth(G);
 		V.PageMeta = Cache.ImportPageMeta(G);
 		V.Arguments = G.CreateTransientBuffer({KArgsBytes,EUsage::Storage|EUsage::Indirect,Memory,"Vsm.Arguments"});
-		if (!V.Meta.IsValid() || !V.Depth.IsValid() || !V.PageMeta.IsValid() || !V.Arguments.IsValid())
+		if (!V.Meta.IsValid() || !V.Depth.IsValid() || !V.PageMeta.IsValid() || !V.Arguments.IsValid() ||
+			!Upload.Buffer.IsValid())
 			return false;
 		const U32 CacheFlags = (V.Budget.StaticCache?1u:0u)|(V.InvalidateCache?2u:0u);
 		const U32 SerialLo = static_cast<U32>(V.CacheSerial);
 		const U32 SerialHi = static_cast<U32>(V.CacheSerial>>32);
+		const bool FillInvalidations = Upload.Count==0;
 		// Reset the per-frame report, level records and page table. Tasks are
 		// overwritten by Cull; the persistent physical pool is never touched.
+		// Without a local invalidation list the count word is zeroed here, so
+		// Vsm.Invalidate costs one early-out workgroup and no upload pass.
 		if (!G.AddPass("Vsm.Reset",[Meta=V.Meta,Bias=V.Budget.ResolutionLodBias,
 			NormalBias=V.Budget.NormalBias,FilterType=V.Budget.FilterType,
 			RayCount=V.Budget.SmrtRayCount,Samples=V.Budget.SmrtSamplesPerRay,
 			RayLengthScale=V.Budget.SmrtRayLengthScale,Extrapolate=V.Budget.SmrtExtrapolateMaxSlope,
 			TexelDither=V.Budget.SmrtTexelDitherScale,SourceAngle=V.Budget.SmrtSourceAngleDegrees,
-			CacheFlags,SerialLo,SerialHi](IRDGPassBuilder& B)->FRDGExecuteFn
+			CacheFlags,SerialLo,SerialHi,Inv=Upload.Buffer,Fill=FillInvalidations](IRDGPassBuilder& B)->FRDGExecuteFn
 			{
 				B.WriteBuffer(Meta,EState::TransferDst);
+				if (Fill) B.WriteBuffer(Inv,EState::TransferDst);
 				return [Meta,Bias,NormalBias,FilterType,RayCount,Samples,RayLengthScale,Extrapolate,
-					TexelDither,SourceAngle,CacheFlags,SerialLo,SerialHi](const FRDGPassContext& C)
+					TexelDither,SourceAngle,CacheFlags,SerialLo,SerialHi,Inv,Fill](const FRDGPassContext& C)
 				{
 					const auto H = C.GetRHIBuffer(Meta);
 					C.CommandList.FillBuffer(H,0,4*KVsmTableEnd,0);
+					if (Fill) C.CommandList.FillBuffer(C.GetRHIBuffer(Inv),0,4,0);
 					C.CommandList.FillBuffer(H,36*4,4,std::bit_cast<U32>(Bias));
 					C.CommandList.FillBuffer(H,37*4,4,std::bit_cast<U32>(NormalBias));
 					C.CommandList.FillBuffer(H,38*4,4,static_cast<U32>(FilterType));
@@ -158,6 +189,9 @@ struct FVirtualShadowMap
 		const FKernel Begin{Setup,{V.Meta,F.Shadow,V.Depth,V.PageMeta},4,15};
 		const FKernel Requests{Mark,{V.Meta,F.Shadow},2,1,{},{},Receivers};
 		const FKernel Update{PageUpdate,{V.Meta,V.PageMeta},2,3,{},{},PageGroups};
+		// Every uploaded old/new caster record: one workgroup, one level per lane.
+		const FKernel Local{Invalidate,{Upload.Buffer,Inputs.Directory,Inputs.Table,V.PageMeta,V.Meta},
+			5,(1u<<3)|(1u<<4),{},{},(std::max)(1u,Upload.Count)};
 		const FKernel Counts{Count,{V.Meta,V.PageMeta},2,3,{},{},TableGroups};
 		const FKernel List{PageList,{V.Meta,V.PageMeta},2,3,{},{},1};
 		const FKernel Map{Allocate,{V.Meta,V.PageMeta},2,3,{},{},TableGroups};
@@ -177,13 +211,18 @@ struct FVirtualShadowMap
 			Draw.Writes |= 1u<<7;
 			Draw.Atlas = Inputs.Atlas;
 		}
+		// Merge the cached static slice into the dynamic slice after Raster
+		// and before Project samples the final depth.
+		const FKernel MergeDepth{Merge,{V.Meta,V.PageMeta,V.Depth},3,(1u<<0)|(1u<<2),{},{},V.Budget.Pages};
 		const FKernel Sample{Project,{V.Meta,F.Shadow,V.Depth},3,3,{},{},Receivers};
 		return Begin.Add(G,"Vsm.Setup",Work) && Requests.Add(G,"Vsm.Mark",Work) &&
-			Update.Add(G,"Vsm.PageUpdate",Work) && Counts.Add(G,"Vsm.Count",Work) &&
+			Update.Add(G,"Vsm.PageUpdate",Work) && Local.Add(G,"Vsm.Invalidate",Work) &&
+			Counts.Add(G,"Vsm.Count",Work) &&
 			List.Add(G,"Vsm.PageList",Work) && Map.Add(G,"Vsm.Allocate",Work) &&
 			Fallback.Add(G,"Vsm.Propagate",Work) &&
 			InitializeDepth.Add(G,"Vsm.Clear",Work) && Select.Add(G,"Vsm.Cull",Work) &&
-			Arguments.Add(G,"Vsm.Seal",Work) && Draw.Add(G,"Vsm.Raster",Work) && Sample.Add(G,"Vsm.Project",Work);
+			Arguments.Add(G,"Vsm.Seal",Work) && Draw.Add(G,"Vsm.Raster",Work) &&
+			MergeDepth.Add(G,"Vsm.Merge",Work) && Sample.Add(G,"Vsm.Project",Work);
 	}
 };
 } // namespace Maho::GpuScene::Detail::Direct
