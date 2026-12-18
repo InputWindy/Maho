@@ -7,6 +7,7 @@ const uint GS_VISIBLE = 2u;
 const uint GS_SHADOW = 4u;
 const uint GS_MIRRORED = 8u;
 const uint GS_HISTORY = 16u;
+const uint GS_DYNAMIC = 32u;
 const uint GS_TEXTURE_ROLES = 8u;
 const uint GS_ALBEDO = 0u;
 const uint GS_NORMAL = 1u;

@@ -92,6 +92,8 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/VsmArgs.block
 	Private/Shaders/Blocks/VsmPageMeta.block
 	Private/Shaders/Blocks/VsmCache.block
+	Private/Shaders/Blocks/VsmInvalidations.block
+	Private/Shaders/Blocks/VsmInvalidateMeta.block
 	Private/Shaders/Blocks/IndirectWork.block
 	Private/Shaders/Blocks/IndirectSurface.block
 	Private/Shaders/Blocks/IndirectSurfaceReport.block

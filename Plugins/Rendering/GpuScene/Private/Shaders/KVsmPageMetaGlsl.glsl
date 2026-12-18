@@ -3,8 +3,15 @@
 // table is rebuilt every frame from this persistent metadata; content,
 // ownership, request age and dirty state are distinct flags.
 const uint VS_PM_VALID=1u;
-const uint VS_PM_DIRTY=2u;
+// bit0 valid, bit1 dirty dynamic, bit2 pinned, bit3 dirty static,
+// bit4 persistent pending dynamic invalidation, bit5 pending static
+// invalidation (UE VSM_EXTENDED_FLAG_INVALIDATE_DYNAMIC / STATIC).
+const uint VS_PM_DIRTY_DYNAMIC=2u;
+const uint VS_PM_DIRTY=VS_PM_DIRTY_DYNAMIC;
 const uint VS_PM_PINNED=4u;
+const uint VS_PM_DIRTY_STATIC=8u;
+const uint VS_PM_INV_DYNAMIC=16u;
+const uint VS_PM_INV_STATIC=32u;
 const uint VS_PM_PAGE_WORDS=4u;
 // Word 4 is the persistent light-axis depth anchor cacheOriginW in float
 // bits. It changes only on a true full cache invalidation, so a normal W

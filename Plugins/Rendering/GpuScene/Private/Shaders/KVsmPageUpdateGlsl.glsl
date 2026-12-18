@@ -35,8 +35,10 @@ void main() {
         vPageMeta[base+3u]=0u;
         return;
     }
-    // The dirty bit is per frame. Clear it and the previous request pin.
-    flags&=~(VS_PM_DIRTY|VS_PM_PINNED);
+    // The dirty bits are per frame. Clear them and the previous request pin;
+    // the persistent pending invalidation bits survive until the page is
+    // requested again or the page is recycled.
+    flags&=~(VS_PM_DIRTY_DYNAMIC|VS_PM_DIRTY_STATIC|VS_PM_PINNED);
     const uint level=vPageMeta[base+1u];
     const uint word=vPageMeta[base+2u];
     const uint offsetWord=vMeta[vsLevel(level)+14u];
@@ -61,7 +63,35 @@ void main() {
     const uvec2 page=uvec2(uint(nextX),uint(nextY));
     const uint entry=atomicOr(vMeta[vsAddress(level,page)],VS_RESIDENT|p);
     const bool requested=(entry&VS_REQUEST)!=0u || (vsOverload() && (entry&VS_ANCESTOR)!=0u);
-    vPageMeta[base]=flags|(requested?VS_PM_PINNED:0u);
+    uint dirtyBits=0u,metaDirty=0u;
+    if (requested) {
+        // Consume a per-bounds invalidation that was recorded while this
+        // physical page was retained. Static invalidation clears and repaints
+        // both layers; dynamic invalidation only repaints the dynamic layer
+        // and then re-merges the cached static layer.
+        const uint inv=flags&(VS_PM_INV_STATIC|VS_PM_INV_DYNAMIC);
+        if ((inv&VS_PM_INV_STATIC)!=0u) {
+            dirtyBits=VS_DIRTY_STATIC|VS_DIRTY_DYNAMIC;
+            metaDirty=VS_PM_DIRTY_STATIC|VS_PM_DIRTY_DYNAMIC;
+            vsCount(53u,1u);
+            vsCount(57u,1u);
+        } else if ((inv&VS_PM_INV_DYNAMIC)!=0u) {
+            dirtyBits=VS_DIRTY_DYNAMIC;
+            metaDirty=VS_PM_DIRTY_DYNAMIC;
+            vsCount(57u,1u);
+        }
+        flags&=~(VS_PM_INV_STATIC|VS_PM_INV_DYNAMIC);
+        if (dirtyBits!=0u) {
+            atomicOr(vMeta[vsAddress(level,page)],dirtyBits);
+            const uint a=vsLevel(level);
+            atomicOr(vMeta[5u],1u<<level);
+            atomicMin(vMeta[a+3u],page.x);
+            atomicMin(vMeta[a+4u],page.y);
+            atomicMax(vMeta[a+5u],page.x);
+            atomicMax(vMeta[a+6u],page.y);
+        }
+    }
+    vPageMeta[base]=flags|(requested?VS_PM_PINNED:0u)|metaDirty;
     vPageMeta[base+1u]=level;
     vPageMeta[base+2u]=page.x|(page.y<<8u);
     if (requested) {

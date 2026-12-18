@@ -61,7 +61,8 @@ struct FDirectPasses
 	}
 
 	bool Add(IRDGBuilder& G,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
-		bool Shadows,FDirectFrame& F,const FVirtualShadowMapCache& VsmCache) const
+		bool Shadows,FDirectFrame& F,const FVirtualShadowMapCache& VsmCache,
+		const FVsmInvalidations& VsmInvalidations) const
 	{
 		const U32 Pixels = F.Width*F.Height;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;
@@ -134,7 +135,7 @@ struct FDirectPasses
 		}
 		const FKernel Final{Consume,{F.ShadowTerms,F.ShadowPixels,F.ShadowReport},3,(1u<<1)|(1u<<2),{},{},Groups};
 		return Incident.Add(G,"Shadow.Prepare",Work) && Sum.Add(G,"Direct.Consume",Work) &&
-			(F.Vsm.Budget.Pages ? Virtual.Add(G,Inputs,Work,F,VsmCache) : Rays.Add(G,"Shadow.Trace",Work)) &&
+			(F.Vsm.Budget.Pages ? Virtual.Add(G,Inputs,Work,F,VsmCache,VsmInvalidations) : Rays.Add(G,"Shadow.Trace",Work)) &&
 			Visible.Add(G,"Shadow.Apply",Work) &&
 			Final.Add(G,"Shadow.Consume",Work);
 	}

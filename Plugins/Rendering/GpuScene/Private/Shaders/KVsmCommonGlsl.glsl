@@ -17,9 +17,12 @@ const uint VS_RESIDENT=VS_VALID|VS_WRITE;
 const uint VS_INDEX=(1u<<20u)-1u;
 const uint VS_REQUEST=1u<<29u;
 const uint VS_ANCESTOR=1u<<28u;
-// Page flag: this mapping is rebuilt (cleared and rasterized) this frame.
-// Cached mappings keep WRITE so projection can sample them but carry no DIRTY.
-const uint VS_DIRTY=1u<<26u;
+// Page flag bits: bit26 dynamic layer needs clear/raster/merge, bit27 static
+// layer needs clear/raster (UE VSM_FLAG_DYNAMIC_UNCACHED /
+// VSM_FLAG_STATIC_UNCACHED). Static dirty always implies dynamic dirty.
+const uint VS_DIRTY_DYNAMIC=1u<<26u;
+const uint VS_DIRTY_STATIC=1u<<27u;
+const uint VS_DIRTY_ANY=VS_DIRTY_DYNAMIC|VS_DIRTY_STATIC;
 // Persistent physical page metadata lives after the transient meta regions.
 const uint VS_PM_HEADER=256u;
 
@@ -59,12 +62,19 @@ uint vsPage(uint level,uvec2 page) {
     return (entry&VS_RESIDENT)==VS_RESIDENT?(entry&VS_INDEX)+1u:0u;
 }
 // Only pages rebuilt this frame may receive clear, cull or raster work.
-bool vsDirtyMapping(uint entry) {
-    return (entry&(VS_RESIDENT|VS_DIRTY))==(VS_RESIDENT|VS_DIRTY);
+bool vsDirtyDynamicMapping(uint entry) {
+    return (entry&(VS_RESIDENT|VS_DIRTY_DYNAMIC))==(VS_RESIDENT|VS_DIRTY_DYNAMIC);
 }
-uint vsDirtyPage(uint level,uvec2 page) {
+bool vsDirtyStaticMapping(uint entry) {
+    return (entry&(VS_RESIDENT|VS_DIRTY_STATIC))==(VS_RESIDENT|VS_DIRTY_STATIC);
+}
+uint vsDirtyDynamicPage(uint level,uvec2 page) {
     uint entry=vMeta[vsAddress(level,page)];
-    return vsDirtyMapping(entry)?(entry&VS_INDEX)+1u:0u;
+    return vsDirtyDynamicMapping(entry)?(entry&VS_INDEX)+1u:0u;
+}
+uint vsDirtyStaticPage(uint level,uvec2 page) {
+    uint entry=vMeta[vsAddress(level,page)];
+    return vsDirtyStaticMapping(entry)?(entry&VS_INDEX)+1u:0u;
 }
 // V1 admission: coarse ancestor requests are only used when the primary
 // request set does not fit the physical pool.

@@ -99,7 +99,8 @@ bool CheckPages(const FVsmReport& V)
 	// must write each covered texel once even along the shared edge.
 	const auto& H = V.Header;
 	if (H[0]!=KVsmVersion || H[1] || !H[5] || H[6]!=H[7] || H[7]<4 || H[8]!=2 || H[9]!=2 ||
-		H[10]!=4 || H[16] || H[17] || V.Meta.size()!=KVsmTableEnd || V.Depth.size()!=H[2]*KVsmPageWords)
+		H[10]!=4 || H[16] || H[17] || V.Meta.size()!=KVsmTableEnd ||
+		V.Depth.size()!=U64(KVsmPoolSlices)*H[2]*KVsmPageWords)
 		return false;
 	constexpr U32 Side = KVsmPageSize, Dim = KVsmPagesPerAxis;
 	U32 Pages{}, Writes{}, Levels{};
@@ -160,6 +161,66 @@ float VsmEyeDelta(const FVsmReport& V,const FView& From,const FView& To)
 		(To.Position.Z-From.Position.Z)*W.Z;
 }
 
+// A smaller caster placed at one side of the screen. The 17x17 view spans
+// both virtual page columns of the coarse level, so an object that stays
+// inside one half leaves the other half's cached pages untouched.
+FChange SideCaster(U32 Id,float X,float HalfX,float HalfY,bool Dynamic)
+{
+	auto C = Blocker();
+	C.Instance = Id;
+	C.EntityIndex = Id+1;
+	C.Position.X = X;
+	C.Scale = {HalfX,HalfY,1};
+	C.Dynamic = Dynamic;
+	return C;
+}
+
+FBatch SceneWithStatic(const FChange& Static)
+{
+	FBatch B{Session,true,{}};
+	B.Changes = {Plane(0,Opaque,2),Static};
+	B.Changes[0].Scale = {4096,4096,1};
+	return B;
+}
+
+FBatch SceneWithBoth(const FChange& Static,const FChange& Dynamic)
+{
+	FBatch B{Session,true,{}};
+	B.Changes = {Plane(0,Opaque,2),Static,Dynamic};
+	B.Changes[0].Scale = {4096,4096,1};
+	return B;
+}
+
+bool IsBlocked(const FDirectResult& D,U32 Pixel)
+{
+	return Requested(D,Pixel,0) && Occlusion(D,Pixel,0)==65535u;
+}
+
+bool AnyPendingInvalidation(const FVsmReport& V)
+{
+	for (U32 P=0; P<V.Header[2]; ++P)
+	{
+		const U32 Flags = V.PageMeta[KVsmPageMetaHeaderWords+KVsmPageMetaPageWords*P];
+		if ((Flags&(KVsmPageMetaInvDynamic|KVsmPageMetaInvStatic))!=0u) return true;
+	}
+	return false;
+}
+
+/// Run the cache-off per-frame redraw at the same scene state and view and
+/// require byte-identical shadow visibility and lighting.
+bool MatchesRedraw(Test::FCaseContext& Context,FDevice& F,const FBatch& Batch,const FView& View,
+	const FDirectResult& Cached)
+{
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(Batch,View))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Cached.ShadowPixels &&
+		F.Value.Pixels==Cached.Pixels);
+	return true;
+}
+
 bool CacheSteady(Test::FCaseContext& Context,FDevice& F)
 {
 	F.Alter = EAlter::None;
@@ -186,6 +247,9 @@ bool CacheSteady(Test::FCaseContext& Context,FDevice& F)
 	const auto Second = F.Value;
 	MAHO_TEST_CHECK(Context,Second.Vsm.Header[47]>0 && Second.Vsm.Header[52]==0);
 	MAHO_TEST_CHECK(Context,Second.Vsm.Header[7]==Second.Vsm.Header[47]+Second.Vsm.Header[49]);
+	// A steady frame redraws neither layer and merges nothing.
+	MAHO_TEST_CHECK(Context,Second.Vsm.Header[53]==0 && Second.Vsm.Header[57]==0 &&
+		Second.Vsm.Header[58]==Second.Vsm.Header[47] && Second.Vsm.Header[60]==0);
 	MAHO_TEST_CHECK(Context,Second.ShadowPixels==First.ShadowPixels &&
 		Second.Pixels==First.Pixels);
 	MAHO_TEST_CHECK(Context,F.Depth.SceneContentRevision==FirstDepth.SceneContentRevision &&
@@ -308,7 +372,9 @@ bool CacheInvalidations(Test::FCaseContext& Context,FDevice& F)
 	}
 	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==LightOut.ShadowPixels &&
 		F.Value.Pixels==LightOut.Pixels);
-	// 2) A real scene row write advances SceneContentRevision.
+	// 2) A real static caster move is a per-bounds local invalidation. Only
+	// the pages under the old and new bounds are redrawn; the revision still
+	// advances by exactly one and the image matches the per-frame redraw.
 	F.Sources = {Sun()};
 	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Setup()))
 	{
@@ -325,8 +391,13 @@ bool CacheInvalidations(Test::FCaseContext& Context,FDevice& F)
 		return false;
 	}
 	const auto SceneOut = F.Value;
-	MAHO_TEST_CHECK(Context,SceneOut.SceneContentRevision!=BeforeScene &&
-		SceneOut.Vsm.Header[47]==0 && SceneOut.Vsm.Header[52]>0);
+	const auto SceneHeader = SceneOut.Vsm.Header;
+	MAHO_TEST_CHECK(Context,SceneOut.SceneContentRevision==BeforeScene+1 &&
+		(SceneHeader[45]&2u)==0u && SceneHeader[47]>0 && SceneHeader[52]==0 &&
+		SceneHeader[53]>0 && SceneHeader[57]>0 && SceneHeader[59]>0 &&
+		SceneHeader[60]==SceneHeader[57]);
+	MAHO_TEST_CHECK(Context,SceneHeader[58]==SceneHeader[47]-(SceneHeader[53]-SceneHeader[52]));
+	// The local path must select the same caster state as a full redraw.
 	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(Moved))
 	{
 		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
@@ -334,6 +405,40 @@ bool CacheInvalidations(Test::FCaseContext& Context,FDevice& F)
 	}
 	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==SceneOut.ShadowPixels &&
 		F.Value.Pixels==SceneOut.Pixels);
+	// 2b) An externally bumped SceneContentRevision has no matching scene
+	// publication and cannot be covered by local records: invalidate the pool.
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	F.Alter = EAlter::SceneContent;
+	const bool TamperRun = F.Run(Moved);
+	if (!TamperRun)
+	{
+		F.Alter = EAlter::None;
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Tampered = F.Value;
+	F.Alter = EAlter::None;
+	MAHO_TEST_CHECK(Context,(Tampered.Vsm.Header[45]&2u)!=0u &&
+		Tampered.Vsm.Header[47]==0 && Tampered.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	F.Alter = EAlter::SceneContent;
+	const bool TamperBaseRun = F.Run(Moved);
+	F.Alter = EAlter::None;
+	if (!TamperBaseRun)
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Tampered.ShadowPixels &&
+		F.Value.Pixels==Tampered.Pixels);
 	// 3) A geometry page change advances GeometryContentRevision.
 	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Moved))
 	{
@@ -691,6 +796,302 @@ bool CacheRoamSmrt(Test::FCaseContext& Context,FDevice& F)
 	return true;
 }
 
+void DynamicCacheIsolationBody(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto Base = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,1.2f,0.4f,1.0f,true));
+	if (!F.Run(Base))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto First = F.Value;
+	MAHO_TEST_CHECK(Context,First.Vsm.Header[52]>0u &&
+		First.Vsm.Header[53]==First.Vsm.Header[52] &&
+		First.Vsm.Header[57]==First.Vsm.Header[52] && First.Vsm.Header[59]==0u &&
+		First.Vsm.Header[60]==First.Vsm.Header[57]);
+	// Only the dynamic caster moves. Its pages are dynamic dirty only: the
+	// cached static pages are not cleared, culled or rasterized, and the
+	// merge still runs once per dynamic dirty page.
+	auto Moved = FBatch{Session,false,{}};
+	Moved.Changes = {SideCaster(2,1.4f,0.4f,1.0f,true)};
+	if (!F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto Cached = F.Value;
+	const auto& H = Cached.Vsm.Header;
+	MAHO_TEST_CHECK_MSG(Context,(H[45]&2u)==0u && H[52]==0u && H[47]>0u,
+		std::format("h45={} h47={} h52={} scene={}",H[45],H[47],H[52],Cached.SceneContentRevision));
+	MAHO_TEST_CHECK_MSG(Context,H[53]==0u && H[57]>0u && H[59]>0u &&
+		H[60]==H[57] && H[58]==H[47],
+		std::format("h53={} h57={} h58={} h59={} h60={} h47={} h49={} h45={} h46={} scene={}",
+			H[53],H[57],H[58],H[59],H[60],H[47],H[49],H[45],H[46],Cached.SceneContentRevision));
+	MatchesRedraw(Context,F,Moved,Eye,Cached);
+}
+
+void PerBoundsOldAndNewBody(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	// A) The dynamic caster jumps completely off its old footprint. Old
+	// shadow pixels must recover light and the new footprint must block.
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto A = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,0.8f,0.4f,1.0f,true));
+	if (!F.Run(A))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto A1 = F.Value;
+	auto Jump = FBatch{Session,false,{}};
+	Jump.Changes = {SideCaster(2,1.8f,0.4f,1.0f,true)};
+	if (!F.Run(Jump))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto A2 = F.Value;
+	const auto& AH = A2.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(AH[45]&2u)==0u && AH[52]==0u && AH[53]==0u &&
+		AH[57]>0u && AH[59]>0u && AH[58]>0u && AH[60]==AH[57]);
+	U32 Gone{}, Fresh{};
+	for (U32 I=0; I<Area; ++I)
+	{
+		const bool Before = IsBlocked(A1,I), After = IsBlocked(A2,I);
+		if (Before && !After) ++Gone;
+		if (!Before && After) ++Fresh;
+	}
+	MAHO_TEST_CHECK(Context,Gone>0u && Fresh>0u);
+	MatchesRedraw(Context,F,Jump,Eye,A2);
+
+	// B) Removing the dynamic caster removes its last shadow and keeps the
+	// static layer untouched.
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto B = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,1.2f,0.4f,1.0f,true));
+	if (!F.Run(B))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto B1 = F.Value;
+	auto Removed = SideCaster(2,1.2f,0.4f,1.0f,true);
+	Removed.Removed = true;
+	auto RemoveBatch = FBatch{Session,false,{Removed}};
+	if (!F.Run(RemoveBatch))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto B2 = F.Value;
+	const auto& BH = B2.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(BH[45]&2u)==0u && BH[52]==0u && BH[53]==0u &&
+		BH[57]>0u && BH[59]>0u && BH[58]>0u && BH[60]==BH[57]);
+	U32 RemovedShadow{};
+	for (U32 I=0; I<Area; ++I)
+		if (IsBlocked(B1,I) && !IsBlocked(B2,I)) ++RemovedShadow;
+	MAHO_TEST_CHECK(Context,RemovedShadow>0u);
+	MatchesRedraw(Context,F,RemoveBatch,Eye,B2);
+
+	// C) A static<->dynamic switch invalidates both layers on both
+	// footprints, so the old layer cannot keep a ghost.
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	if (!F.Run(SceneWithStatic(SideCaster(1,1.2f,0.4f,1.0f,false))))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto C0 = F.Value;
+	auto ToDynamic = FBatch{Session,false,{SideCaster(1,1.2f,0.4f,1.0f,true)}};
+	if (!F.Run(ToDynamic))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto C1 = F.Value;
+	const auto& CH1 = C1.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(CH1[45]&2u)==0u && CH1[52]==0u && CH1[53]>0u &&
+		CH1[57]>0u && CH1[59]>0u && CH1[60]==CH1[57]);
+	MAHO_TEST_CHECK(Context,C1.ShadowPixels==C0.ShadowPixels && C1.Pixels==C0.Pixels);
+	MatchesRedraw(Context,F,ToDynamic,Eye,C1);
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(ToDynamic))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto C2 = F.Value;
+	auto ToStatic = FBatch{Session,false,{SideCaster(1,1.2f,0.4f,1.0f,false)}};
+	if (!F.Run(ToStatic))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto C3 = F.Value;
+	const auto& CH3 = C3.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(CH3[45]&2u)==0u && CH3[52]==0u && CH3[53]>0u &&
+		CH3[57]>0u && CH3[59]>0u && CH3[60]==CH3[57]);
+	MAHO_TEST_CHECK(Context,C3.ShadowPixels==C2.ShadowPixels && C3.Pixels==C2.Pixels);
+	MatchesRedraw(Context,F,ToStatic,Eye,C3);
+
+	// D) A local static caster move dirties only its old and new pages. The
+	// opposite half of the screen keeps its static cache hit.
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto D = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,1.2f,0.4f,1.0f,false));
+	if (!F.Run(D))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto StaticMove = FBatch{Session,false,{SideCaster(1,-1.0f,0.4f,1.5f,false)}};
+	if (!F.Run(StaticMove))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto D1 = F.Value;
+	const auto& DH = D1.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(DH[45]&2u)==0u && DH[52]==0u && DH[53]>0u &&
+		DH[57]>0u && DH[59]>0u && DH[58]>0u && DH[60]==DH[57] &&
+		DH[53]<DH[47]);
+	MAHO_TEST_CHECK(Context,DH[58]==DH[47]-(DH[53]-DH[52]));
+	MatchesRedraw(Context,F,StaticMove,Eye,D1);
+
+	// E) Deferred invalidation of a retained page. The caster moves while
+	// the camera looks 64 m away (its old pages are retained, not requested),
+	// then the camera returns: the old shadow must be gone, not a ghost.
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto E = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,0.6f,0.4f,1.0f,true));
+	if (!F.Run(E))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto E0 = F.Value;
+	auto Far = Eye;
+	Far.Position.X += 64.0f;
+	Far.Target.X += 64.0f;
+	auto Away = FBatch{Session,false,{SideCaster(2,1.4f,0.4f,1.0f,true)}};
+	if (!F.Run(Away,Far))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto E1 = F.Value;
+	MAHO_TEST_CHECK(Context,(E1.Vsm.Header[45]&2u)==0u && AnyPendingInvalidation(E1.Vsm));
+	if (!F.Run(FBatch{Session,false,{}},Eye))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto E2 = F.Value;
+	const auto& EH = E2.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(EH[45]&2u)==0u && EH[52]==0u && EH[53]==0u &&
+		EH[57]>0u && EH[58]>0u && EH[59]==0u && !AnyPendingInvalidation(E2.Vsm));
+	U32 Ghost{};
+	for (U32 I=0; I<Area; ++I)
+		if (IsBlocked(E0,I) && !IsBlocked(E2,I)) ++Ghost;
+	MAHO_TEST_CHECK(Context,Ghost>0u);
+	MatchesRedraw(Context,F,FBatch{Session,false,{}},Eye,E2);
+}
+
+void DynamicRoamCombinationBody(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	auto Base = SceneWithBoth(SideCaster(1,-1.2f,0.4f,1.5f,false),
+		SideCaster(2,1.2f,0.4f,1.0f,true));
+	if (!F.Run(Base))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto First = F.Value;
+	const U32 Origin = First.Vsm.PageMeta[4];
+	MAHO_TEST_CHECK(Context,(First.Vsm.Header[45]&2u)!=0u);
+	// Three-axis camera roam, including the light axis W, with a simultaneous
+	// dynamic caster movement. The cache origin stays fixed and the static
+	// layer is not redrawn; depthDeltaW carries the W translation.
+	auto View = Eye;
+	const FVec3 Walk{0.75f,0.5f,0.75f};
+	View.Position += Walk;
+	View.Target += Walk;
+	auto Roam = FBatch{Session,false,{SideCaster(2,1.4f,0.4f,1.0f,true)}};
+	if (!F.Run(Roam,View))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return;
+	}
+	const auto Cached = F.Value;
+	const auto& H = Cached.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(H[45]&2u)==0u && H[52]==0u && H[53]==0u &&
+		H[57]>0u && H[59]>0u && H[58]>0u && H[60]==H[57]);
+	MAHO_TEST_CHECK(Context,Cached.Vsm.PageMeta[4]==Origin);
+	MAHO_TEST_CHECK(Context,H[KVsmHeaderDepthDeltaW]==
+		std::bit_cast<U32>(VsmEyeDelta(Cached.Vsm,Eye,View)));
+	MatchesRedraw(Context,F,Roam,View,Cached);
+}
+
+
+void DynamicCacheIsolation(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PointBudget(64,3,true)),F.Error);
+	DynamicCacheIsolationBody(Context,F);
+	F.Close(Context);
+}
+
+void PerBoundsOldAndNew(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PointBudget(64,3,true)),F.Error);
+	PerBoundsOldAndNewBody(Context,F);
+	F.Close(Context);
+}
+
+void DynamicRoamCombination(Test::FCaseContext& Context)
+{
+	FDevice F;
+	MAHO_TEST_REQUIRE_MSG(Context,Enable(F,Context,false,PointBudget(64,3,true)),F.Error);
+	DynamicRoamCombinationBody(Context,F);
+	F.Close(Context);
+}
 void Pages(Test::FCaseContext& Context)
 {
 	FDevice F;
@@ -725,6 +1126,11 @@ void Pages(Test::FCaseContext& Context)
 		F.Close(Context);
 		return;
 	}
+	// Dual-page static/dynamic cache and per-bounds invalidation in the same
+	// device and case, so the registered CTest row exercises them.
+	DynamicCacheIsolationBody(Context,F);
+	PerBoundsOldAndNewBody(Context,F);
+	DynamicRoamCombinationBody(Context,F);
 	F.Close(Context);
 }
 
@@ -849,7 +1255,7 @@ void Submission(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Run(),F.Error);
 	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Rejected) && !F.Direct->Matches(Old.Direct,F.Receipt) &&
 		!D.Vsm.Header[4] && !D.Vsm.Header[7] && !D.Vsm.Header[9] &&
-		D.Vsm.Depth.size()==U64(D.Vsm.Header[2])*KVsmPageWords);
+		D.Vsm.Depth.size()==U64(KVsmPoolSlices)*D.Vsm.Header[2]*KVsmPageWords);
 	auto Bad = Old.Direct;
 	Bad.Vsm.Depth = Bad.Vsm.Meta;
 	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Bad) && !F.Direct->Matches(Bad,Receipt) &&
@@ -1025,9 +1431,11 @@ void SmrtParameters(Test::FCaseContext& Context)
 		std::bit_cast<float>(D.Vsm.Meta[42])==5.0f &&
 		std::bit_cast<float>(D.Vsm.Meta[43])==2.0f &&
 		std::bit_cast<float>(D.Vsm.Meta[44])==0.5357f);
-	MAHO_TEST_CHECK(Context,D.Vsm.Meta[53]==0u &&
-		std::all_of(D.Vsm.Meta.begin()+56,D.Vsm.Meta.begin()+KVsmHeaderWords,
-		[](U32 V){ return V==0u; }));
+	MAHO_TEST_CHECK(Context,D.Vsm.Meta[53]==D.Vsm.Meta[52] &&
+		D.Vsm.Meta[57]==D.Vsm.Meta[52] && D.Vsm.Meta[52]>0u &&
+		D.Vsm.Meta[58]==0u && D.Vsm.Meta[59]==0u &&
+		D.Vsm.Meta[60]==D.Vsm.Meta[57] && D.Vsm.Meta[56]==0u &&
+		D.Vsm.Meta[61]==0u && D.Vsm.Meta[62]==0u && D.Vsm.Meta[63]==0u);
 	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
 	const auto Denied = [&](auto Mutate)
 	{
@@ -1176,3 +1584,6 @@ MAHO_TEST_CASE("VirtualShadowMap.SmrtPenumbra",SmrtPenumbra)
 MAHO_TEST_CASE("VirtualShadowMap.SmrtBoundary",SmrtBoundary)
 MAHO_TEST_CASE("VirtualShadowMap.SmrtParameters",SmrtParameters)
 MAHO_TEST_CASE("VirtualShadowMap.NormalBias",NormalBias)
+MAHO_TEST_CASE("VirtualShadowMap.DynamicCacheIsolation",DynamicCacheIsolation)
+MAHO_TEST_CASE("VirtualShadowMap.PerBoundsOldAndNew",PerBoundsOldAndNew)
+MAHO_TEST_CASE("VirtualShadowMap.DynamicRoamCombination",DynamicRoamCombination)

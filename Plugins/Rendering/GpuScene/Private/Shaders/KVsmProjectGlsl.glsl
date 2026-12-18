@@ -58,7 +58,7 @@ bool vsResolveTap(uint level,vec3 projected,vec3 point,vec2 centre,
     offset=(entry>>20u)&63u;
     if ((entry&VS_VALID)==0u || offset>=VS_LEVELS-level) return false;
     physical=entry&VS_INDEX;
-    if (physical>=vMeta[2] || physical>=uint(vDepth.length())/VS_AREA) return false;
+    if (physical>=vMeta[2] || physical>=uint(vDepth.length())/(2u*VS_AREA)) return false;
     tapLevel=level;
     tapProjected=projected;
     if (offset!=0u) {

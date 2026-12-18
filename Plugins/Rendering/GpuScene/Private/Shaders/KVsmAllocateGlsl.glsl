@@ -74,12 +74,15 @@ void main() {
     else vsCount(7u,1u);
     const uint level=i/VS_PAGES;
     const uvec2 page=uvec2(i%VS_DIM,(i/VS_DIM)%VS_DIM);
-    vPageMeta[base]=VS_PM_VALID|VS_PM_DIRTY;
+    vPageMeta[base]=VS_PM_VALID|VS_PM_DIRTY_DYNAMIC|VS_PM_DIRTY_STATIC;
     vPageMeta[base+1u]=level;
     vPageMeta[base+2u]=page.x|(page.y<<8u);
     vPageMeta[base+3u]=vMeta[50u];
-    atomicOr(vMeta[VS_TABLE+i],VS_RESIDENT|VS_DIRTY|victim);
+    // A new physical page has no static or dynamic content in either slice.
+    atomicOr(vMeta[VS_TABLE+i],VS_RESIDENT|VS_DIRTY_DYNAMIC|VS_DIRTY_STATIC|victim);
     vsCount(52u,1u);
+    vsCount(53u,1u);
+    vsCount(57u,1u);
     const uint a=vsLevel(level);
     atomicOr(vMeta[5u],1u<<level);
     atomicMin(vMeta[a+3u],page.x);

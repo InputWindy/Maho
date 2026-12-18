@@ -93,7 +93,7 @@ float vsInterpolate(ivec2 point[3],vec3 z,ivec2 p,i64vec3 w) {
     return drBlend(z.x,yz,weights.x,wyz);
 }
 
-void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level) {
+void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level,bool dynamic) {
     const float depthDelta=vsDepthDeltaW();
     vec3 q[3];
     for (uint k=0u;k<3u;++k) {
@@ -145,9 +145,12 @@ void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level)
     VsCounts count=VsCounts(0u,0u,0u,0u,0u);
     for (int py=low.y/128;py<=(end.y-1)/128;++py)
         for (int px=low.x/128;px<=(end.x-1)/128;++px) {
-            uint page=vsDirtyPage(level,uvec2(px,py));
+            // Static instances write only the static slice (slice 1), dynamic
+            // instances only the dynamic slice (slice 0); each class is
+            // restricted to the pages whose own layer is dirty.
+            uint page=dynamic?vsDirtyDynamicPage(level,uvec2(px,py)):vsDirtyStaticPage(level,uvec2(px,py));
             if (page==0u) continue;
-            if (page>vMeta[2] || page>uint(vDepth.length())/16384u) { vsFault(VS_ADDRESS_ERROR); return; }
+            if (page>vMeta[2] || page>uint(vDepth.length())/(2u*VS_AREA)) { vsFault(VS_ADDRESS_ERROR); return; }
             ivec2 base=ivec2(px,py)*128;
             ivec2 first=max(low,base),last=min(end,base+128);
             ivec2 origin=first*DR_SUBPIXEL+DR_HALF;
@@ -162,7 +165,8 @@ void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level)
                     // Physical texels hold depth relative to cacheOriginW.
                     const float cachedDepth=depth+depthDelta;
                     if (isnan(cachedDepth) || isinf(cachedDepth)) { vsFault(VS_RANGE_ERROR); return; }
-                    uint target=(page-1u)*16384u+uint(y-base.y)*128u+uint(x-base.x);
+                    const uint pageBase=dynamic?(page-1u):(vMeta[2u]+page-1u);
+                    uint target=pageBase*16384u+uint(y-base.y)*128u+uint(x-base.x);
                     atomicMax(vDepth[target],vsDepth(cachedDepth));
                     ++count.writes;
                 }
@@ -205,10 +209,11 @@ void main() {
             relative[k]=position;
         }
         uint levels=mask;
+        const bool dynamic=(c.scene.flags&GS_DYNAMIC)!=0u;
         while (levels!=0u) {
             uint level=uint(findLSB(levels));
             levels&=levels-1u;
-            vsDraw(c,face,raster,relative,level);
+            vsDraw(c,face,raster,relative,level,dynamic);
         }
     }
 }

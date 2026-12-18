@@ -9,6 +9,22 @@ inline constexpr U32 KVsmVersion = 2;
 inline constexpr U32 KVsmHeaderWords = 64;
 // Header word holding float bits of depthDeltaW = currentEyeW - cacheOriginW.
 inline constexpr U32 KVsmHeaderDepthDeltaW = 56;
+// Static/dynamic page separation report. Slice 0 is the merged dynamic depth
+// consumed by Project; slice 1 is the persistent static depth cache
+// (UE StaticCachedArrayIndex). See docs/RENDER_VIRTUAL_SHADOW_MAP.md.
+inline constexpr U32 KVsmPoolSlices = 2;
+inline constexpr U32 KVsmHeaderStaticDirtyPages = 53;
+inline constexpr U32 KVsmHeaderDynamicDirtyPages = 57;
+inline constexpr U32 KVsmHeaderStaticHitPages = 58;
+inline constexpr U32 KVsmHeaderLocalInvalidations = 59;
+inline constexpr U32 KVsmHeaderMergedPages = 60;
+// Per-bounds invalidation upload: a four-word header followed by records of
+// Geometry, Flags, two reserved words and the 3x4 row-major transform.
+inline constexpr U32 KVsmInvalidationHeaderWords = 4;
+inline constexpr U32 KVsmInvalidationRecordWords = 16;
+inline constexpr U32 KVsmMaxInvalidations = 4096;
+inline constexpr U32 KVsmInvalidationWords =
+	KVsmInvalidationHeaderWords+KVsmInvalidationRecordWords*KVsmMaxInvalidations;
 inline constexpr U32 KVsmLevels = 32;
 inline constexpr U32 KVsmLevelWords = 16;
 inline constexpr U32 KVsmPageSize = 128;
@@ -25,8 +41,16 @@ inline constexpr U32 KVsmTaskWords = 5;
 inline constexpr U32 KVsmPageMetaHeaderWords = 256;
 inline constexpr U32 KVsmPageMetaPageWords = 4;
 inline constexpr U32 KVsmPageMetaValid = 1;
-inline constexpr U32 KVsmPageMetaDirty = 2;
+inline constexpr U32 KVsmPageMetaDirtyDynamic = 2;
+inline constexpr U32 KVsmPageMetaDirty = KVsmPageMetaDirtyDynamic;
 inline constexpr U32 KVsmPageMetaPinned = 4;
+inline constexpr U32 KVsmPageMetaDirtyStatic = 8;
+inline constexpr U32 KVsmPageMetaInvDynamic = 16;
+inline constexpr U32 KVsmPageMetaInvStatic = 32;
+// Page-table entry dirty bits (VS_DIRTY_DYNAMIC / VS_DIRTY_STATIC).
+inline constexpr U32 KVsmTableDirtyDynamic = 1u<<26u;
+inline constexpr U32 KVsmTableDirtyStatic = 1u<<27u;
+inline constexpr U32 KVsmTableDirtyAny = KVsmTableDirtyDynamic|KVsmTableDirtyStatic;
 inline constexpr U32 KVsmPageAnchorBase = 32;
 inline constexpr U32 KVsmPageAnchorWords = 4;
 inline constexpr U32 KVsmPageCountBase = 160;
@@ -74,7 +98,7 @@ struct FVsmBudget
 	bool StaticCache = true;
 
 	[[nodiscard]] constexpr U64 MetaWords() const { return KVsmTableEnd+U64(KVsmTaskWords)*Clusters; }
-	[[nodiscard]] constexpr U64 DepthWords() const { return U64(KVsmPageWords)*Pages; }
+	[[nodiscard]] constexpr U64 DepthWords() const { return U64(KVsmPoolSlices)*KVsmPageWords*Pages; }
 	[[nodiscard]] constexpr U64 CaptureBytes(bool Inspect) const
 	{
 		return Pages ? 4*(Inspect ? KVsmTableEnd+DepthWords()+KVsmPageMetaWords(Pages) : KVsmHeaderWords) : 0;
@@ -106,9 +130,12 @@ struct FVsmReport
 	// bit1 when the depth anchor guard overflows), 46 new requests,
 	// 47 cache hits, 48 invalidated pages, 49 retained cached pages,
 	// 50..51 frame serial low/high, 52 newly allocated (dirty) pages,
-	// 54 new ancestor requests, 55 new exact requests, 56 float bits of
-	// depthDeltaW = currentEyeW - cacheOriginW (canonical +0 on a fully
-	// invalidated frame), 53 and 57..63 are zero.
+	// 53 static-layer dirty pages, 54 new ancestor requests, 55 new exact
+	// requests, 56 float bits of depthDeltaW = currentEyeW - cacheOriginW
+	// (canonical +0 on a fully invalidated frame), 57 dynamic-layer dirty
+	// pages, 58 static-layer hit pages with no redraw, 59 pages hit by a
+	// per-bounds local invalidation, 60 pages merged by Vsm.Merge (equal to
+	// 57), 61..63 are zero.
 	std::array<U32,KVsmHeaderWords> Header{};
 	// Inspection only. Meta includes the header through the last table
 	// entry. Physical pages are the complete persistent pool. PageMeta is

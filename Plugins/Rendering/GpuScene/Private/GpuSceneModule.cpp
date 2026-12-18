@@ -197,7 +197,8 @@ public:
 		// A rejected publication may be retried with the same slot, session,
 		// snapshot and handles. Never reactivate a previously issued lease.
 		Recording = std::make_shared<FRecording>(FRecording{&G,Slot,Target,Frame.Session,Frame.Snapshot,
-			Frame.HighWater,Frame.Visible,Publication.Layout.Textured,Identity,D.Casters});
+			Frame.HighWater,Frame.Visible,Publication.Layout.Textured,Identity,D.Casters,
+			Frame.ContentRevision,D.ForceFullInvalidation,std::move(D.VsmInvalidations)});
 		Frame.Recording = Recording;
 		Lane = Slot;
 		Draft = {Frame.Snapshot,Frame.Session,D.Sections,0,0,Frame.Live,Frame.Visible,Frame.HighWater,Target,{}};
@@ -327,6 +328,7 @@ private:
 			I.Visible = (B[1]&2)!=0;
 			I.CastShadow = (B[1]&4)!=0;
 			I.Mirrored = (B[1]&8)!=0;
+			I.Dynamic = (B[1]&32)!=0;
 			I.EntityIndex = B[4];
 			I.EntityGeneration = B[5];
 			I.BindingSet = B[6];

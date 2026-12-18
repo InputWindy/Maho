@@ -26,12 +26,15 @@ const float VS_CACHE_ORIGIN_LIMIT=4096.0;
 void main() {
     if (gl_LocalInvocationID.x!=0u) return;
     uint words=uint(vMeta.length()),depthWords=uint(vDepth.length());
-    if (words<VS_TASKS || (words-VS_TASKS)%5u!=0u || depthWords<VS_AREA ||
-        depthWords%VS_AREA!=0u || depthWords/VS_AREA>VS_INDEX+1u || !vsInputs()) {
+    // Two physical slices per page: slice 0 is the merged dynamic depth and
+    // slice 1 the persistent static depth cache.
+    const uint poolArea=2u*VS_AREA;
+    if (words<VS_TASKS || (words-VS_TASKS)%5u!=0u || depthWords<poolArea ||
+        depthWords%poolArea!=0u || depthWords/poolArea>VS_INDEX+1u || !vsInputs()) {
         vsFault(1u);
         return;
     }
-    const uint capacity=depthWords/VS_AREA;
+    const uint capacity=depthWords/poolArea;
     // Persistent physical metadata, per-page owner/age and the eviction
     // list. Must cover every physical page twice (previous and next use).
     if (uint(vPageMeta.length())<VS_PM_HEADER+VS_PM_PAGE_WORDS*capacity+
