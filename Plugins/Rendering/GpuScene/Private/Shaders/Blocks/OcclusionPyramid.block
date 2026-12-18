@@ -1,0 +1,3 @@
+block OcclusionPyramid buffer readonly binding 13 cppprefix OcclusionPyramid;
+
+uint Words[] as occPyramid;

@@ -1,0 +1,3 @@
+block OcclusionDepth buffer readonly binding 12 cppprefix OcclusionDepth;
+
+uint Words[] as occDepth;

@@ -514,6 +514,13 @@ if(TEST "GamePlayer.HonestReporting")
 		TIMEOUT "${MAHO_CONTRACT_PLAYER_TEST_TIMEOUT}")
 endif()
 
+# ── Screen-space occlusion: GTAO with a bent normal and contact shadows ──────────────────────────
+maho_add_contract_test("ScreenSpaceOcclusion.GtaoOpenPlaneAndCorner"     Private/ScreenSpaceOcclusionTests.cpp)
+maho_add_contract_test("ScreenSpaceOcclusion.ContactShadowOccluderAndOpen" Private/ScreenSpaceOcclusionTests.cpp)
+maho_add_contract_test("ScreenSpaceOcclusion.DisabledEquivalence"        Private/ScreenSpaceOcclusionTests.cpp)
+maho_add_contract_test("ScreenSpaceOcclusion.IndirectAndContactCompose"  Private/ScreenSpaceOcclusionTests.cpp)
+maho_add_contract_test("ScreenSpaceOcclusion.ValidationAndSubmission"    Private/ScreenSpaceOcclusionTests.cpp)
+
 # ── The host the acceptance case drives ─────────────────────────────────────────────────────────
 #
 # `GamePlayer.HonestReporting` spawns `MahoGamePlayer.exe` from THIS executable's directory, so building

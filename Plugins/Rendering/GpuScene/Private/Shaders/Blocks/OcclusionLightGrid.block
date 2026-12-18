@@ -1,0 +1,3 @@
+block OcclusionLightGrid buffer readonly binding 17 cppprefix OcclusionLightGrid;
+
+uint Words[] as occLightGrid;

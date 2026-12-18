@@ -1,0 +1,3 @@
+block IndirectShadowTerms buffer readonly binding 17 cppprefix IndirectShadowTerms;
+
+uint Words[] as ilShadowTerms;

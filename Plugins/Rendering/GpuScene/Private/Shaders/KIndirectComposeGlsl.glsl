@@ -13,6 +13,10 @@ bool ilPublication() {
         ilReport[25]>ilReport[24] || ilReport[23]!=ilShadowReport[16] ||
         ilReport[24]!=ilShadowReport[17] || ilReport[23]!=ilShadowReport[25] ||
         ilShadowReport[24]>ilReport[24]) return false;
+#ifdef IL_WITH_CONTACT
+    if (ilWork.ContactEnabled==0u || uint(ilContact.length())<ilSize() ||
+        uint(ilShadowTerms.length())<8u*ilSize()) return false;
+#endif
     uint words[23];
     ilHeader(words);
     // Field 15 is a sticky atomic fault in both passes. Do not read or
@@ -26,6 +30,21 @@ vec3 ilCompose(uint a,out uint flags) {
     vec3 sky=uintBitsToFloat(uvec3(ilIrradiance[a],ilIrradiance[a+1u],ilIrradiance[a+2u]));
     vec3 direct=uintBitsToFloat(uvec3(ilShadow[a],ilShadow[a+1u],ilShadow[a+2u]));
     flags=ilShadow[a+3u];
+#ifdef IL_WITH_CONTACT
+    if (ilWork.ContactEnabled!=0u) {
+        uint b=8u*(a/4u);
+        vec3 sun=uintBitsToFloat(uvec3(ilShadowTerms[b],ilShadowTerms[b+1u],ilShadowTerms[b+2u]));
+        vec3 local=uintBitsToFloat(uvec3(ilShadowTerms[b+4u],ilShadowTerms[b+5u],ilShadowTerms[b+6u]));
+        float contact=uintBitsToFloat(ilContact[a/4u]);
+        if (ilShadowTerms[b+3u]!=flags || !(contact>=0.0 && contact<=1.0) ||
+            any(isnan(sun)) || any(isinf(sun)) || any(lessThan(sun,vec3(0.0))) ||
+            any(isnan(local)) || any(isinf(local)) || any(lessThan(local,vec3(0.0)))) {
+            ilFault(64u);
+            return vec3(0.0);
+        }
+        direct=sun*contact+local;
+    }
+#endif
     bool covered=(flags&1u)!=0u;
     if (ilIrradiance[a+3u]!=(flags&IL_RECEIVER_FLAGS) || (flags&~(IL_RECEIVER_FLAGS|3840u))!=0u ||
         (flags&768u)==768u || (!covered && flags!=0u) || !ilEnergy(sky) || !ilEnergy(direct) ||

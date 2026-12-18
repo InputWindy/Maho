@@ -38,6 +38,7 @@ struct FSkySource
 };
 
 namespace Detail::Indirect { struct FIndirectRecording; }
+struct FScreenSpaceOcclusionFrame;
 
 struct FIndirectFrame
 {
@@ -89,5 +90,15 @@ public:
 	/// depth history or using feedback to drive the next selection.
 	[[nodiscard]] virtual bool Consume(const FIndirectFrame& Frame,FIndirectResult& Out,std::string& Error) = 0;
 	[[nodiscard]] virtual bool Close() = 0;
+	/// Occlusion-aware composition. Null or a frame with no enabled
+	/// mechanism is exactly Record. With GTAO the sky term consumes the bent
+	/// normal and AO; with contact shadows the directional sun term in
+	/// ShadowTerms is scaled by the contact visibility while local lights are
+	/// left unchanged. Existing vtable positions are preserved.
+	[[nodiscard]] virtual bool RecordWithOcclusion(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
+		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
+		const FSurfaceFrame& Surface,const FDirectFrame& Direct,const FSkySource& Sky,
+		const FScreenSpaceOcclusionFrame* Occlusion,bool Inspect,FIndirectFrame& Out,
+		std::string& Error) = 0;
 };
 } // namespace Maho::GpuScene

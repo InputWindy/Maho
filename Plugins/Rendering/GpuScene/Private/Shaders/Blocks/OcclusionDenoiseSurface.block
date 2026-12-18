@@ -1,0 +1,3 @@
+block OcclusionDenoiseSurface buffer readonly binding 13 cppprefix OcclusionDenoiseSurface;
+
+uint Words[] as occDenoiseSurface;

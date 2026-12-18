@@ -1,0 +1,27 @@
+block IndirectOcclusionWorkPush as ilWork pushconstant cppprefix IndirectOcclusionWork;
+
+uint SceneLo;
+uint SceneHi;
+uint GeometryLo;
+uint GeometryHi;
+uint TextureLo;
+uint TextureHi;
+uint RevisionLo;
+uint RevisionHi;
+uint View;
+uint Width;
+uint Height;
+uint SkyLo;
+uint SkyHi;
+uint Present;
+uint Red;
+uint Green;
+uint Blue;
+uint LowerRed;
+uint LowerGreen;
+uint LowerBlue;
+uint Intensity;
+uint AoEnabled;
+uint ContactEnabled;
+uint BentNormalWeightBits;
+uint Reserved;

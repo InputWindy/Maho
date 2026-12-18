@@ -8,6 +8,7 @@
 #include <GpuScene/IFrameExport.h>
 #include <GpuScene/IIndirectLighting.h>
 #include <GpuScene/ILightGrid.h>
+#include <GpuScene/IScreenSpaceOcclusion.h>
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/ViewStreaming.h>
 #include <PostProcess/IPostProcess.h>
@@ -225,6 +226,7 @@ struct FSceneSubmission
 	std::vector<GpuScene::FDirectFrame> DirectLights;
 	GpuScene::FSkySource Sky;
 	std::vector<GpuScene::FIndirectFrame> IndirectLights;
+	std::vector<GpuScene::FScreenSpaceOcclusionFrame> ScreenSpaceOcclusions;
 	// Immutable receipt routing, indexed in this submission's camera order.
 	std::vector<std::uint32_t> RasterLanes;
 	bool AdditionalConsumers{};
@@ -244,6 +246,7 @@ struct FSceneFeedback
 	std::vector<GpuScene::FSurfaceResult> Surfaces;
 	std::vector<GpuScene::FDirectResult> DirectLights;
 	std::vector<GpuScene::FIndirectResult> IndirectLights;
+	std::vector<GpuScene::FScreenSpaceOcclusionResult> ScreenSpaceOcclusions;
 	TextureGpu::FStreamStats TextureSelection;
 };
 
@@ -279,6 +282,11 @@ struct FSceneViewBudget
 	float ExposureScale = 1.0f;
 	/// Halton(2, 3) phases the caller's jitter advances through (`1..16`).
 	std::uint32_t TaaJitterPhases = KPostProcessDefaultJitterPhases;
+	/// Screen-space ambient occlusion with a bent normal and screen-space
+	/// contact shadows. Off leaves every pre-existing frame byte for byte
+	/// identical (no evaluator, no pass, no allocation). Appended after every
+	/// existing field so existing aggregate initializations keep their order.
+	GpuScene::FScreenSpaceOcclusionDesc ScreenSpaceOcclusion{};
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -344,6 +352,7 @@ private:
 	std::vector<std::unique_ptr<GpuScene::ISurfaceResolve>> Resolvers;
 	std::vector<std::unique_ptr<GpuScene::IDirectLighting>> DirectEvaluators;
 	std::vector<std::unique_ptr<GpuScene::IIndirectLighting>> IndirectEvaluators;
+	std::vector<std::unique_ptr<GpuScene::IScreenSpaceOcclusion>> OcclusionEvaluators;
 	GpuScene::FSkySource DeploymentSky, SubmittedSky;
 	struct FDepthBinding
 	{
