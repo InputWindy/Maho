@@ -551,3 +551,7 @@ set_tests_properties("Guard.AssertionFailureIsReported" PROPERTIES
 	# through, which is a different bug and must not be hidden behind a matching self-test line.
 	FAIL_REGULAR_EXPRESSION "\\[       OK \\]"
 )
+
+# ── Wave 1B: per-pixel motion vectors and the dynamic TAA / TSR resolve ─────────────────────────────
+maho_add_contract_test("GpuScene.MotionVectorCameraAndMovingObject" Private/MotionVectorTsrTests.cpp)
+maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Private/MotionVectorTsrTests.cpp)
