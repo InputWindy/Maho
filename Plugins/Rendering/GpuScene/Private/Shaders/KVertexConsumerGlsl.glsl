@@ -36,7 +36,7 @@ bool vfBegin(uint n,out uint product,out VfCluster c) {
         vfFault(10u);
         return false;
     }
-    uint stride=VF_PRODUCT+(vfWork.Inspect!=0u?3u*VF_FACE:0u);
+    uint stride=VF_PRODUCT+((vfWork.Inspect&1u)!=0u?3u*VF_FACE:0u);
     if (n>=(uint(vfResults.length())-VF_HEADER)/stride) { vfFault(14u); return false; }
     product=VF_HEADER+n*stride;
     VfTask task=vfTask(n);
@@ -47,7 +47,7 @@ bool vfBegin(uint n,out uint product,out VfCluster c) {
 
 // At most three unique faces. For two faces, middle and last coincide.
 bool vfWitness(uint product,uint count,uint face,out uint position) {
-    if (vfWork.Inspect==0u) return false;
+    if ((vfWork.Inspect&1u)==0u) return false;
     uint index=face==0u?0u:(face==count/2u?1u:(face==count-1u?2u:3u));
     position=product+VF_PRODUCT+index*VF_FACE;
     return index<3u;

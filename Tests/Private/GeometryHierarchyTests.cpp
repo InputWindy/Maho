@@ -79,7 +79,10 @@ void RoundTrip(Test::FCaseContext& Context)
 
 	std::size_t StoredFaces = 0;
 	for (const auto& C : H.Clusters) StoredFaces += C.Triangles.size();
-	MAHO_TEST_CHECK(Context, StoredFaces <= 4ull * H.Leaves.TriangleCount);
+	// FitsBudget() now follows UE 5.6 ClusterDAG.cpp:713-743,798-801: every
+	// group consumes more clusters and never more triangles than it consumed.
+	MAHO_TEST_CHECK(Context, StoredFaces <= static_cast<std::uint64_t>(H.Leaves.TriangleCount)
+		* (H.Nodes.back().Level + 1));
 	std::vector<bool> Active(H.Clusters.size());
 	for (auto I : H.Roots) Active[I] = true;
 	std::size_t Locks = 0;
@@ -101,10 +104,8 @@ void RoundTrip(Test::FCaseContext& Context)
 				for (U32 K = 0; K < 3; ++K) T[K] = Cluster.Vertices[Face.Indices[K]].Position;
 			}
 		}
-		MAHO_TEST_REQUIRE(Context, Targets.size() < Group.Witnesses.size());
-		MAHO_TEST_CHECK(Context, Targets.size() * 4 <= Group.Witnesses.size() * 3);
-		MAHO_TEST_CHECK(Context, Group.Parents.size() < Group.Children.size()
-			|| (Group.Parents.size() == Group.Children.size() && Targets.size() <= Group.TargetTriangles));
+		MAHO_TEST_REQUIRE(Context, Targets.size() <= Group.Witnesses.size());
+		MAHO_TEST_CHECK(Context, Group.Parents.size() < Group.Children.size());
 		std::size_t Count = 0;
 		std::vector<U32> Survivors(Targets.size());
 		for (auto C : Group.Children)
@@ -119,6 +120,19 @@ void RoundTrip(Test::FCaseContext& Context)
 				MAHO_TEST_REQUIRE(Context, Count < Group.Witnesses.size());
 				const auto& W = Group.Witnesses[Count++];
 				MAHO_TEST_REQUIRE(Context, W.Triangle < Targets.size());
+				if (W.Deleted)
+				{
+					MAHO_TEST_REQUIRE(Context, W.Corners[0] < 3 && W.Corners[0] == W.Corners[1]
+						&& W.Corners[1] == W.Corners[2]);
+					for (U32 K = 0; K < 3; ++K)
+					{
+						const auto A = Cluster.Vertices[Face.Indices[K]].Position;
+						const auto B = Targets[W.Triangle][W.Corners[0]];
+						const double D = std::hypot(double(A.X)-B.X, double(A.Y)-B.Y, double(A.Z)-B.Z);
+						MAHO_TEST_CHECK(Context, D <= Group.LocalError);
+					}
+					continue;
+				}
 				if (W.Corners == std::array<U32, 3>{ 0, 1, 2 }) ++Survivors[W.Triangle];
 				for (U32 K = 0; K < 3; ++K)
 				{
@@ -136,8 +150,11 @@ void RoundTrip(Test::FCaseContext& Context)
 	MAHO_TEST_CHECK(Context, Locks > 0);
 	for (U32 I = 0; I < Active.size(); ++I) MAHO_TEST_CHECK(Context, Active[I] == (I < H.Leaves.ClusterCount));
 
-	// Independent open patches in one replacement. Empty capacity must not
-	// trigger a spatial jump between widely separated islands.
+	// Independent open patches in one replacement. UE 5.6 ClusterDAG.cpp:
+	// 710-748,798-801 has no AABB-growth rejection: spatial locality is only
+	// a packing preference, so a parent may span far islands when capacity
+	// requires it. Convergence and the zero-crack certificate are the hard
+	// contracts.
 	FStaticMeshAsset Patches;
 	const auto Tile = Grid(3);
 	for (U32 I = 0; I < 8; ++I)
@@ -153,10 +170,12 @@ void RoundTrip(Test::FCaseContext& Context)
 	}
 	FFixture Islands;
 	MAHO_TEST_REQUIRE(Context, Islands.Open(Patches, { 10, 20, 1 }) && !Islands.H.Groups.empty());
-	for (const auto& C : Islands.H.Clusters)
-		MAHO_TEST_CHECK(Context, C.Bounds.Max.X - C.Bounds.Min.X < 1024.0f);
+	MAHO_TEST_CHECK_MSG(Context, Islands.H.Roots.size() == 1,
+		"roots=" + std::to_string(Islands.H.Roots.size())
+		+ " stalled=" + std::to_string(Islands.H.StalledGroups));
 
-	// An irreducible degenerate and a disjoint triangle remain two roots.
+	// A degenerate and a disjoint triangle now merge into one root through
+	// the UE 5.6 MeshSimplify.cpp:1032-1056 target-reaching fallback.
 	auto Single = Grid(1);
 	Single.Positions.push_back({ 2, 0, 0 });
 	Single.Normals.push_back({ 0, 0, 1 });
@@ -164,8 +183,12 @@ void RoundTrip(Test::FCaseContext& Context)
 	Single.Indices = { 0, 1, 2, 4, 4, 4 };
 	FFixture Fixed;
 	MAHO_TEST_REQUIRE(Context, Fixed.Open(Single, { 1, 3, 1 }));
-	MAHO_TEST_CHECK(Context, Fixed.H.Groups.empty() && Fixed.H.Roots.size() == 2 && Fixed.H.StalledGroups == 1);
-	MAHO_TEST_CHECK(Context, !GH::Verify(Fixed.Fine, F.Dag, Fixed.H) && Fixed.H.Roots.size() == 2);
+	MAHO_TEST_CHECK_MSG(Context, Fixed.H.Groups.size() == 1 && Fixed.H.Roots.size() == 1
+		&& Fixed.H.StalledGroups == 0,
+		"groups=" + std::to_string(Fixed.H.Groups.size())
+		+ " roots=" + std::to_string(Fixed.H.Roots.size())
+		+ " stalled=" + std::to_string(Fixed.H.StalledGroups));
+	MAHO_TEST_CHECK(Context, !GH::Verify(Fixed.Fine, F.Dag, Fixed.H) && Fixed.H.Roots.size() == 1);
 }
 
 void Validation(Test::FCaseContext& Context)

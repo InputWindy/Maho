@@ -70,7 +70,7 @@ void Ties(Test::FCaseContext& Context)
 		MAHO_TEST_CHECK(Context,D.MaskRejected==64 && D.Accepted==64 && Sheet(D.Visibility,0,NearDepth-1));
 		A.BindingSet = Translucent;
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-		MAHO_TEST_CHECK(Context,D.Transparent==64 && D.Accepted==64 && Sheet(D.Visibility,0,NearDepth-1));
+		MAHO_TEST_CHECK(Context,!D.Transparent && D.Accepted==64 && Sheet(D.Visibility,0,NearDepth-1));
 	}
 	F.Stop(Context);
 }
@@ -196,7 +196,7 @@ void Temporal(Test::FCaseContext& Context)
 			VisibilityFront(D.MainVisibility[2*I]) && D.MainVisibility[2*I+1]==NearDepth-1);
 	const auto First = D.Visibility;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still,Camera,FFixture::EMode::Production),F.Error);
-	MAHO_TEST_CHECK(Context,D.Accepted==128 && !D.Deferred && NoInspection(D) && F.Depth.ReadbackBytes==380);
+	MAHO_TEST_CHECK(Context,D.Accepted==128 && !D.Deferred && NoInspection(D) && F.Depth.ReadbackBytes==396);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still),F.Error);
 	MAHO_TEST_CHECK(Context,TemporalProducts(D) && !D.Deferred && D.MainVisibility==First &&
 		D.Visibility==First && F.Depth.HistoryEpoch>0);

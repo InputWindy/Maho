@@ -82,7 +82,8 @@ void Coverage(Test::FCaseContext& Context)
 		Filled(D.Depth,NearDepth) && Filled(D.MaskDepth,0));
 	A.BindingSet = Translucent;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-	MAHO_TEST_CHECK(Context,D.Transparent==64 && !D.Masked && D.Accepted==64 && Filled(D.Depth,RearDepth));
+	// Translucent surfaces never reach the opaque/masked visibility raster.
+	MAHO_TEST_CHECK(Context,!D.Transparent && !D.Masked && D.Accepted==64 && Filled(D.Depth,RearDepth));
 	// Mirroring X changes the projected order. Mirroring Z leaves XY
 	// intact and inverts the front side of this sheet.
 	A.BindingSet = Opaque;
@@ -156,7 +157,7 @@ void Mask(Test::FCaseContext& Context)
 		const auto& T = F.Feedback.Feedback.front();
 		MAHO_TEST_CHECK(Context,D.Fragments==128 && D.Accepted==96 && D.Masked==64 &&
 			D.MaskRejected==32 && D.TextureSamples==64 && D.TextureRequests==64 && CorrectPyramid(D));
-		MAHO_TEST_CHECK(Context,F.Result.TextureSamples==6 && T.Page==1 && T.Hits==70 && T.Requests==70 && !T.Misses);
+		MAHO_TEST_CHECK(Context,F.Result.TextureSamples==6 && T.Page==1 && T.Hits==64 && T.Requests==64 && !T.Misses);
 		std::array<bool,64> Seen{};
 		for (U32 I=0; I<64; ++I)
 		{
@@ -180,7 +181,9 @@ void Mask(Test::FCaseContext& Context)
 		}
 	}
 	// Each 6x6 pixel spans 4/3 texels, so it reads two levels, including
-	// the pixels rejected by the mask. Vertex prefetch stays at mip zero.
+	// the pixels rejected by the mask. Inspection still samples the vertex
+	// prefetch level read-only; it does not feed the visible stream. The
+	// production path counts the sealed tasks instead.
 	auto Small = Camera;
 	Small.Width = Small.Height = 6;
 	const FBatch Pair{Session,true,{Plane(0,Leaf,2),Plane(1,Opaque,4)}};
@@ -194,7 +197,7 @@ void Mask(Test::FCaseContext& Context)
 			const auto& Rows = F.Feedback.Feedback;
 			const auto It = std::ranges::find(Rows,Page,&TextureGpu::FFeedback::Page);
 			MAHO_TEST_CHECK(Context,It!=Rows.end() && !It->Misses && It->Hits==It->Requests &&
-				It->Requests==(Page==1?42u:36u));
+				It->Requests==36u);
 		}
 		if (Mode==FFixture::EMode::Production)
 		{
@@ -332,15 +335,14 @@ void OcclusionCoverage(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A,B}}),F.Error);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still),F.Error);
 	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Culled==1 && D.ReferenceHeader[23]==64 &&
-		D.ReferenceHeader[24]==64 && !D.TextureSamples && !D.TextureRequests && F.Feedback.Feedback.size()==1);
-	MAHO_TEST_CHECK(Context,F.Feedback.Feedback[0].Requests==6 && F.Feedback.Feedback[0].Hits==6);
+		D.ReferenceHeader[24]==64 && !D.TextureSamples && !D.TextureRequests && F.Feedback.Feedback.empty());
 	A.BindingSet = Leaf;
 	A.Scale.X = -2;
 	B.BindingSet = Opaque;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A,B}}),F.Error);
 	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Deferred==1 && D.PostTasks.size()==1 &&
 		D.MaskRejected==32 && D.TextureSamples==64 && D.TextureRequests==64 && D.Accepted==96 &&
-		F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==70);
+		F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==64);
 	for (U32 I=0; I<64; ++I)
 		MAHO_TEST_CHECK(Context,D.MainDepth[I]==(I%8<4?NearDepth:0) && D.Depth[I]==(I%8<4?NearDepth:RearDepth));
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still),F.Error);
@@ -349,7 +351,7 @@ void OcclusionCoverage(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
 	A.BindingSet = Translucent;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-	MAHO_TEST_CHECK(Context,TemporalProducts(D) && D.Transparent==64 && D.PostTasks.size()==1 &&
+	MAHO_TEST_CHECK(Context,TemporalProducts(D) && !D.Transparent && D.PostTasks.size()==1 &&
 		Filled(D.MainDepth,0) && Filled(D.Depth,RearDepth));
 	F.Stop(Context);
 }

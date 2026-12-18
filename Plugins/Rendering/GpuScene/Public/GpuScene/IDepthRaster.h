@@ -31,23 +31,26 @@ inline constexpr U32 KDepthOrderGroup = 128;
 inline constexpr U32 KDepthSampleWords = 24;
 inline constexpr U32 KDepthClusterIndices = 3*128;
 inline constexpr U32 KDepthWitnessWords = 16;
-inline constexpr U32 KDepthBinWords = 16;
+inline constexpr U32 KDepthBinWords = 18;
 inline constexpr U32 KDepthBinCommands = 8;
 inline constexpr U32 KDepthBinCount = 3;
 
-/// Header words 0..5: hardware and software face counts, hardware
-/// reasons (clip, extent, uncertain snap, policy). 6..15: executed
+/// Header words: 0 hardware faces, 1 software faces, 2 clip, 3 extent,
+/// 4 translucent culled before rasterization, 5 policy. 6..15: executed
 /// software faces, degenerate faces, fragments, accepted, masked,
 /// mask rejected, back rejected, transparent, samples, requests.
-/// Binned hardware draws three indices per instance. Software dispatches
-/// one thread per face in 64-thread groups. Both commands come from Seal.
+/// 16: software clusters, 17: reserved. Binned hardware draws three
+/// indices per instance. Software dispatches one 64-thread group per
+/// software cluster. Both commands come from Seal. Software list entries
+/// are task indices, one word per cluster.
 struct FRasterBin
 {
 	std::array<U32,KDepthBinWords> Header{};
 	std::array<U32,5> Draw{};
 	std::array<U32,3> Dispatch{};
-	// Inspection only, in execution-list order. Bits 0..6: original
-	// face, 7..28: original task, 29..31: 0 software or 1..4 as above.
+	// Inspection only, in execution-list order. Hardware keys use bits
+	// 0..6 original face, 7..28 original task, 29..31 reason 1..4.
+	// Software entries are the original task index of each cluster.
 	std::vector<U32> Hardware, Software;
 };
 
@@ -150,8 +153,9 @@ struct FDepthFrame
 	// follow the cluster commands (word 5 full, or 15,23 and optionally
 	// 31 for temporal). Each pair is Draw followed by Dispatch. Depth
 	// appends two headers after the existing pixels, samples, lists and
-	// witnesses, then 128*Capacity words. Hardware grows from the front,
-	// software from the back. Post appends to both ends after main.
+	// witnesses, then 128*Capacity words. Hardware face keys grow from
+	// the front, software cluster task indices from the back. Post appends
+	// to both ends after main.
 	FRDGBufferHandle Depth, Pyramid, Arguments;
 	PageStreaming::FTransferTicket Readback;
 	U64 Sequence{}, HistoryEpoch{}, HistorySnapshot{}, TaskOffset{};

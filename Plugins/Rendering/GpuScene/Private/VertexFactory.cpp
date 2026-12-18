@@ -24,7 +24,7 @@ class FVirtualGeometryFactory final : public IVertexFactory
 	bool Inspection{}, Recording{};
 	IRHI* Rhi{};
 	U64 Device{};
-	FRHIComputePipelineHandle Select, Build, Position, Full, Textured;
+	FRHIComputePipelineHandle Select, Build, Position, Full, Textured, Count;
 	FViewCulling Culling;
 	FPageTransferRing Ring;
 	std::vector<FPending> Pending;
@@ -71,7 +71,8 @@ private:
 		if (!Pipeline("GpuScene.VertexArgs",2,false,Build) ||
 			!Pipeline("GpuScene.VertexPosition",6,false,Position) ||
 			!Pipeline("GpuScene.VertexFull",6,false,Full) ||
-			!Pipeline("GpuScene.VertexFullTextures",8,true,Textured)) return false;
+			!Pipeline("GpuScene.VertexFullTextures",8,true,Textured) ||
+			!Pipeline("GpuScene.VertexCount",2,false,Count)) return false;
 
 		const U32 Frames = static_cast<U32>(Rhi->GetFramesInFlight());
 		const U32 Rows = EnableInspection?Capacity:0;
@@ -124,8 +125,12 @@ private:
 				};
 			}).IsValid()) return false;
 
+		// Bit 0 covers the no-camera A12 witness. Bit 1 marks a main-view
+		// inspection frame: its read-only vertex sampling must not inject
+		// level-zero VT requests into the production feedback stream.
+		const U32 Inspect = Witness?1u:(Camera&&F.Inspect?2u:0u);
 		const FWork Work{Lo(S.Snapshot),Hi(S.Snapshot),Lo(Geo.Snapshot),Hi(Geo.Snapshot),
-			Lo(Tex.Snapshot),Hi(Tex.Snapshot),S.HighWater,Limit,F.View,Witness?1u:0u};
+			Lo(Tex.Snapshot),Hi(Tex.Snapshot),S.HighWater,Limit,F.View,Inspect};
 		if (Camera)
 		{
 			if (!Culling.Dispatch(G,S,Geo,Work,*Camera,F)) return false;
@@ -137,11 +142,22 @@ private:
 			if (!Scan.Add(G,"Vertex.Scan",Work)) return false;
 		}
 		const FKernel Args{Build,{Tasks,F.Arguments},2,3};
+		if (!Args.Add(G,"Vertex.Args",Work)) return false;
+		if (Camera && !F.Inspect)
+		{
+			// UE 5.6 NaniteCullRaster.cpp:6407-6519. The main-view
+			// production path consumes the sealed task counts directly.
+			// No vertex is decoded, no bounds are expanded and no vertex
+			// driven texture prefetch is issued; real pixel consumers own
+			// all texture demand.
+			const FKernel Counting{Count,{Tasks,Products},2,1u<<1,{},{},(Limit+63)/64};
+			return Counting.Add(G,"Vertex.Count",Work);
+		}
 		// Rebind the same task buffer at 16 after selection. Links and
 		// installation state have already been checked by the producer.
 		FKernel Fetch{Position,{S.Table,Geo.Directory,Geo.Table,Geo.Pool,Tasks,Products},
 			6,1u<<5,F.Arguments};
-		if (!Args.Add(G,"Vertex.Args",Work) || !Fetch.Add(G,"Vertex.Position",Work)) return false;
+		if (!Fetch.Add(G,"Vertex.Position",Work)) return false;
 		Fetch.Pipeline = Full;
 		if (Tex.Snapshot)
 		{

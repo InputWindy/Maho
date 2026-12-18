@@ -372,7 +372,9 @@ struct FReport : FSceneReport
 			R.Valid!=R.FullClusters || R.FullFaces!=R.PositionFaces ||
 			R.Tasks.size()!=Records*VF::KVertexTaskWords || R.Products.size()!=Records*Options.ProductWords())
 			return Fail("Vertex frame or dispatch mismatch");
-		TotalSamples += R.TextureSamples;
+		// A main-view inspection frame samples vertices read-only; those
+		// samples do not produce entries in the texture feedback stream.
+		if (!(V.Inspect && V.Recording)) TotalSamples += R.TextureSamples;
 		if (Dump && V.Inspect)
 		{
 			Out << R"(,"taskOffset":)" << DumpBytes;

@@ -372,6 +372,9 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         ("Position", vertex_consumer + vertex_part("Position")),
         ("Full", vertex_full + vertex_part("Full")),
         ("FullTextures", vertex_full + "#define VF_WITH_TEXTURES\n" + texture_sample + vertex_part("Full")),
+        # The main-view production path binds only the sealed task queue and
+        # the product counter header; it never decodes or prefetches a vertex.
+        ("Count", vertex_work + vertex_part("Count", "Build", "Args")),
     ):
         programs.append((f"GpuScene.Vertex{name}", STAGE_COMPUTE, "#version 450\n" + body))
 

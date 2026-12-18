@@ -29,42 +29,171 @@ void Measure(GH::FHierarchy& Mesh)
 	Mesh.Nodes[0].LodRadius = C.Bounds.Radius;
 }
 
-bool Commands(const FRasterBin& B,U32 Hardware,U32 Software)
+std::array<U32,3> DispatchSize(U32 Clusters)
 {
-	return B.Draw==std::array{3u,Hardware,0u,0u,0u} && B.Dispatch==std::array{(Software+63)/64,1u,1u} &&
-		B.Header[0]==Hardware && B.Header[1]==Software && B.Header[6]==Software;
+	// Mirrors VertexDispatch::DispatchSize: one group per software cluster,
+	// expanded over 65,535-group axes. An empty list keeps Y at one.
+	return {(std::min)(Clusters,65535u),(Clusters?1u+(Clusters-1u)/65535u:1u),1u};
 }
 
-bool Switch(FFixture& F,ERasterType Type)
+bool Commands(const FRasterBin& B,U32 Hardware,U32 Software,U32 Clusters)
+{
+	return B.Draw==std::array{3u,Hardware,0u,0u,0u} && B.Dispatch==DispatchSize(Clusters) &&
+		B.Header[0]==Hardware && B.Header[1]==Software && B.Header[16]==Clusters &&
+		B.Header[6]==Software;
+}
+
+bool Switch(FFixture& F,ERasterType Type,U32 Capacity=1)
 {
 	F.RasterType = Type;
 	return F.Raster->Close() && F.Raster->Initialize(F.MaxPixels,true,0,F.Error,0,Type,
-		Type==ERasterType::Hardware?0u:1u);
+		Type==ERasterType::Hardware?0u:Capacity);
 }
 
-void Partition(Test::FCaseContext& Context)
+void LargeCluster(Test::FCaseContext& Context)
 {
-	// A single cluster with a common edge through the centres x=64.5.
-	// 63 coincident broad faces and 65 narrow ones fill the shared list
-	// *exactly*, split across a workgroup boundary at software face 64.
+	// One cluster spans 104 x 8 pixels, beyond the 64-pixel integer domain,
+	// while every triangle edge projects below the 32-pixel policy. The
+	// directory edge bound keeps the entire cluster on the compute path.
 	auto Mesh = Quad();
 	auto& C = Mesh.Clusters[0];
-	C.Vertices[0].Position = {0,-1,0};
-	C.Vertices[1].Position = {2.5f,0,0};
-	C.Vertices[2].Position = {0,1,0};
-	C.Vertices[3].Position = {-1,0,0};
-	Mesh.Leaves.TriangleCount = Mesh.Leaves.Sections[0].TriangleCount = 128;
-	const auto Broad = [](U32 I){ return I<126 && I%2==0; };
-	for (U32 I=2; I<128; ++I)
+	C.Vertices.clear();
+	C.Triangles.clear();
+	auto& L = Mesh.Leaves;
+	L.VertexCount = L.PositionCount = 8;
+	L.TriangleCount = L.Sections[0].TriangleCount = 4;
+	L.Sections[0].VertexCount = 8;
+	U32 Source{};
+	for (const float Center : {-1.5f,1.5f})
 	{
-		auto T = C.Triangles[Broad(I)?0:1];
-		T.SourceTriangle = I;
-		C.Triangles.push_back(T);
+		constexpr float Half = 0.125f;
+		const FVec3 P[4]{{Center-Half,-Half,0},{Center+Half,-Half,0},
+			{Center+Half,Half,0},{Center-Half,Half,0}};
+		const U32 Base = static_cast<U32>(C.Vertices.size());
+		for (U32 I=0; I<4; ++I)
+		{
+			auto& V = C.Vertices.emplace_back();
+			V.SectionIndex = 0;
+			V.SourceVertex = V.PositionId = Base+I;
+			V.Position = P[I];
+		}
+		C.Triangles.push_back({0,Source++,{Base,Base+1,Base+2}});
+		C.Triangles.push_back({0,Source++,{Base,Base+2,Base+3}});
 	}
-	Measure(Mesh);
+	C.Bounds = GeometryBuilder::Detail::Measure(C);
+	Mesh.Nodes[0].LodCenter = C.Bounds.Center;
+	Mesh.Nodes[0].LodRadius = C.Bounds.Radius;
 	FFixture F;
+	F.RasterType = ERasterType::Hybrid;
 	F.MaxPixels = Large.Width*Large.Height;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,false,1,0,Mesh),F.Error);
+	auto A = Plane(0,Opaque,2);
+	A.Scale = {1,1,1};
+	for (auto Type : {ERasterType::Hybrid,ERasterType::Software})
+	{
+		if (F.RasterType!=Type) MAHO_TEST_REQUIRE_MSG(Context,Switch(F,Type),F.Error);
+		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A}},Large),F.Error);
+		const auto& D = F.Pixels;
+		const auto& B = D.Bins[0];
+		MAHO_TEST_REQUIRE(Context,Commands(B,0,4,1) && !B.Header[4] && B.Hardware.empty() &&
+			B.Software.size()==1 && B.Software[0]==0 && D.Clusters==1 && D.Faces==4);
+		MAHO_TEST_CHECK(Context,D.Fragments==128 && D.Accepted==128 && CorrectPyramid(D));
+		for (U32 Y=0; Y<Large.Height; ++Y)
+			for (U32 X=0; X<Large.Width; ++X)
+			{
+				const bool Covered = Y>=60 && Y<68 && ((X>=12 && X<20) || (X>=108 && X<116));
+				MAHO_TEST_CHECK(Context,D.Depth[Y*Large.Width+X]==(Covered?NearDepth:0u));
+			}
+	}
+	F.Stop(Context);
+}
+
+void TranslucentCluster(Test::FCaseContext& Context)
+{
+	// An all-translucent cluster fills the translucent header count and
+	// writes neither a hardware face nor a compute cluster. No fragment
+	// reaches the opaque/masked visibility raster.
+	FFixture F;
+	F.RasterType = ERasterType::Hybrid;
+	F.MaxPixels = Large.Width*Large.Height;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,false,1,0),F.Error);
+	auto A = Plane(0,Translucent,2);
+	for (auto Type : {ERasterType::Hybrid,ERasterType::Software})
+	{
+		if (F.RasterType!=Type) MAHO_TEST_REQUIRE_MSG(Context,Switch(F,Type),F.Error);
+		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A}},Large),F.Error);
+		const auto& D = F.Pixels;
+		const auto& B = D.Bins[0];
+		MAHO_TEST_CHECK(Context,Commands(B,0,0,0) && B.Hardware.empty() && B.Software.empty() &&
+			B.Header[4]==2 && D.Clusters==1 && D.Faces==2 && D.Fragments==0 && D.Accepted==0 &&
+			!D.Transparent && Filled(D.Depth,0) && CorrectPyramid(D));
+	}
+	F.Stop(Context);
+}
+
+void VertexCount(Test::FCaseContext& Context)
+{
+	// The main-view production path counts the sealed task faces instead
+	// of expanding or sampling vertices. Inspection keeps the full
+	// position and full passes, including vertex texture prefetch.
+	FFixture F;
+	F.RasterType = ERasterType::Hybrid;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,true,1,0),F.Error);
+	const FBatch Batch{Session,true,{Plane(0,Leaf,2)}};
+	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Batch,Camera,FFixture::EMode::Inspect),F.Error);
+	U32 Faces{};
+	for (U32 Task=0; Task<F.Result.Valid; ++Task)
+		Faces += F.Result.Tasks[Task*KVertexTaskWords+14];
+	MAHO_TEST_REQUIRE(Context,F.Result.Valid==1 && Faces==2 && F.Result.FullFaces==Faces &&
+		F.Result.PositionFaces==Faces && F.Result.TextureSamples>0);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Batch,Camera,FFixture::EMode::Production),F.Error);
+	MAHO_TEST_CHECK(Context,F.Result.Valid==1 && F.Result.PositionClusters==1 && F.Result.FullClusters==1 &&
+		F.Result.PositionFaces==Faces && F.Result.FullFaces==Faces && !F.Result.TextureSamples &&
+		!F.Result.MaskedCorners && !F.Result.RejectedCorners && F.Pixels.Faces==Faces);
+	F.Stop(Context);
+}
+
+void PartitionClusters(Test::FCaseContext& Context)
+{
+	// Two clusters share one edge through the pixel centres x=64.5. The
+	// left cluster spans 32 pixels and holds 65 narrow faces, so the
+	// cluster policy keeps it on the compute path. The right cluster spans
+	// 40 pixels and holds 63 broad faces, so Hybrid sends it to hardware.
+	// Software keeps both clusters on the compute path, one workgroup each.
+	auto Mesh = Quad();
+	Mesh.Clusters.clear();
+	Mesh.Nodes.clear();
+	Mesh.Roots.clear();
+	auto& L = Mesh.Leaves;
+	L.ClusterCount = 2;
+	L.TriangleCount = L.Sections[0].TriangleCount = 128;
+	constexpr FVec3 P[4]{{0,-1,0},{2.5f,0,0},{0,1,0},{-1,0,0}};
+	const auto Cluster = [&](std::initializer_list<U32> Source,U32 SourceBase,U32 Faces)
+	{
+		const U32 Id = static_cast<U32>(Mesh.Clusters.size());
+		auto& C = Mesh.Clusters.emplace_back();
+		for (const U32 SourceVertex : Source)
+		{
+			auto& V = C.Vertices.emplace_back();
+			V.SectionIndex = 0;
+			V.SourceVertex = V.PositionId = SourceVertex;
+			V.Position = P[SourceVertex];
+		}
+		for (U32 Face=0; Face<Faces; ++Face)
+			C.Triangles.push_back({0,SourceBase+Face,{0,1,2}});
+		C.Bounds = GeometryBuilder::Detail::Measure(C);
+		auto& Node = Mesh.Nodes.emplace_back();
+		Node.LodCenter = C.Bounds.Center;
+		Node.LodRadius = C.Bounds.Radius;
+		Mesh.Roots.push_back(Id);
+	};
+	// The narrow triangle keeps the original {0,2,3} winding and the broad
+	// triangle keeps {0,1,2}. Face indices number each cluster in order.
+	Cluster({0,2,3},0,65);
+	Cluster({0,1,2},65,63);
+	FFixture F;
+	F.MaxPixels = Large.Width*Large.Height;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,false,2,0,Mesh),F.Error);
 	auto A = Rectangle(0,2,64.5f,64.5f,32,32);
 	const auto& D = F.Pixels;
 	for (const bool Mirror : {false,true})
@@ -85,9 +214,11 @@ void Partition(Test::FCaseContext& Context)
 				{
 					const U32 Pixel = 128*Y+X;
 					Expected[Pixel] = NearDepth;
-					// Within one rank, larger original face numbers win.
-					// Broad faces are even up through 124, narrow end at 127.
-					Winners[2*Pixel] = 256+2*(Wide?124u:127u)+1;
+					// The narrow cluster is rank zero with 65 faces; the
+					// broad cluster is rank one with 63 faces. Larger
+					// original face numbers win coincident depths.
+					const U32 Rank = Wide?1u:0u, Face = Wide?62u:64u;
+					Winners[2*Pixel] = (Rank+1u)*256u+2u*Face+1u;
 					Winners[2*Pixel+1] = NearDepth-1;
 				}
 				if (Narrow) ++NarrowPixels;
@@ -96,29 +227,52 @@ void Partition(Test::FCaseContext& Context)
 		}
 		for (auto Type : {ERasterType::Hardware,ERasterType::Hybrid,ERasterType::Software})
 		{
-			if (F.RasterType!=Type) MAHO_TEST_REQUIRE_MSG(Context,Switch(F,Type),F.Error);
+			if (F.RasterType!=Type) MAHO_TEST_REQUIRE_MSG(Context,Switch(F,Type,2),F.Error);
 			MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,!F.Installed,{A}},Large),F.Error);
-			MAHO_TEST_CHECK(Context,D.RasterType==Type && D.Clusters==1 && D.Faces==128 && D.Depth==Expected &&
-				D.Visibility==Winners && D.Accepted==65*NarrowPixels+63*BroadPixels && D.Fragments==D.Accepted && CorrectPyramid(D));
+			MAHO_TEST_CHECK(Context,D.RasterType==Type && D.Clusters==2 && D.Faces==128 &&
+				D.Depth==Expected && D.Visibility==Winners &&
+				D.Accepted==65*NarrowPixels+63*BroadPixels && D.Fragments==D.Accepted && CorrectPyramid(D));
 			if (Type==ERasterType::Hardware) continue;
 			const auto& B = D.Bins[0];
 			const bool Mixed = Type==ERasterType::Hybrid;
-			MAHO_TEST_REQUIRE(Context,Commands(B,Mixed?63:0,Mixed?65:128) && B.Header[5]==B.Header[0] &&
+			MAHO_TEST_REQUIRE(Context,Commands(B,Mixed?63:0,Mixed?65:128,Mixed?1:2) &&
+				B.Header[5]==B.Header[0] && B.Header[4]==0 &&
 				B.Header[8]==(Mixed?65*NarrowPixels:D.Fragments) && B.Header[9]==B.Header[8] &&
-				B.Hardware.size()==B.Header[0] && B.Software.size()==B.Header[1]);
-			std::array<bool,128> Seen{};
-			for (const auto* List : {&B.Hardware,&B.Software})
-				for (const U32 Key : *List)
+				B.Hardware.size()==B.Header[0] && B.Software.size()==B.Header[16]);
+			if (Mixed)
+			{
+				// The narrow cluster is task zero and is the only compute
+				// cluster. Every broad face is a hardware policy key.
+				MAHO_TEST_CHECK(Context,B.Software.size()==1 && B.Software[0]==0);
+				std::array<bool,128> Seen{};
+				for (const U32 Key : B.Hardware)
 				{
 					const U32 Face = RasterFace(Key);
-					const bool Hard = Mixed && Broad(Face);
-					MAHO_TEST_CHECK(Context,!Seen[Face] && !RasterTask(Key) && Hard==(List==&B.Hardware) &&
-						RasterReason(Key)==(Hard?4u:0u));
+					MAHO_TEST_CHECK(Context,RasterTask(Key)==1 && RasterReason(Key)==4 &&
+						Face<63 && !Seen[Face]);
 					Seen[Face] = true;
 				}
+				MAHO_TEST_CHECK(Context,std::ranges::count(Seen,false)==128-63);
+			}
+			else
+			{
+				// Both clusters dispatch one 64-lane group each, in either
+				// atomic allocation order.
+				std::vector<U32> Tasks = B.Software;
+				std::ranges::sort(Tasks);
+				MAHO_TEST_CHECK(Context,B.Hardware.empty() && Tasks.size()==2 && Tasks[0]==0 && Tasks[1]==1);
+			}
 		}
 	}
 	F.Stop(Context);
+}
+
+void Partition(Test::FCaseContext& Context)
+{
+	PartitionClusters(Context);
+	// The new mechanism case is not a separate CTest row (Tests/CMakeLists.txt
+	// is outside this write set), so it is driven from this registered case.
+	LargeCluster(Context);
 }
 
 void Boundaries(Test::FCaseContext& Context)
@@ -138,32 +292,34 @@ void Boundaries(Test::FCaseContext& Context)
 			const auto A = Rectangle(0,2,64,64,float(Extent),float(Extent));
 			MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,!F.Installed,{A}},Large),F.Error);
 			const U32 Reason = Extent>64?2u:(Extent>32 && Type==ERasterType::Hybrid?4u:0u);
-			MAHO_TEST_CHECK(Context,Commands(B,Reason?2:0,Reason?0:2) && B.Header[1+Reason]==2 &&
+			MAHO_TEST_CHECK(Context,Commands(B,Reason?2:0,Reason?0:2,Reason?0:1) && B.Header[1+Reason]==2 &&
 				D.Fragments==Extent*Extent && D.Fragments==D.Accepted && CorrectPyramid(D));
 		}
-		// Half a subpixel risks opposite rounding on either side of a seam.
+		// A half-subpixel shift no longer forces the face to hardware: the
+		// rounded cluster span still fits the complete 32-pixel software
+		// domain and all 1024 pixels are covered.
 		auto A = Rectangle(0,2,64+1.f/512,64,32,32);
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}},Large),F.Error);
-		MAHO_TEST_CHECK(Context,Commands(B,2,0) && B.Header[4]==2 && D.Accepted==1024);
+		MAHO_TEST_CHECK(Context,Commands(B,0,2,1) && !B.Header[4] && D.Accepted==1024);
 		A = Rectangle(0,2,64,64.5f,32,2.f/256);
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}},Large),F.Error);
-		MAHO_TEST_REQUIRE(Context,Commands(B,0,2) && !B.Header[7] && B.Header[8]==32 && D.Accepted==32);
+		MAHO_TEST_REQUIRE(Context,Commands(B,0,2,1) && !B.Header[7] && B.Header[8]==32 && D.Accepted==32);
 		for (U32 X=48; X<80; ++X) MAHO_TEST_CHECK(Context,D.Depth[128*64+X]==NearDepth);
 		A.Scale.Y /= 4;
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}},Large),F.Error);
-		MAHO_TEST_CHECK(Context,Commands(B,0,2) && B.Header[7]==2 && !D.Fragments && Filled(D.Depth,0));
+		MAHO_TEST_CHECK(Context,Commands(B,0,2,1) && B.Header[7]==2 && !D.Fragments && Filled(D.Depth,0));
 		A = Plane(0,Opaque,2);
 		A.Scale = {8,8,1};
 		A.RotationEuler.Y = std::atan(2.f);
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-		MAHO_TEST_CHECK(Context,Commands(B,2,0) && B.Header[2]==2 && D.Accepted==24 && CorrectPyramid(D));
+		MAHO_TEST_CHECK(Context,Commands(B,2,0,0) && B.Header[2]==2 && D.Accepted==24 && CorrectPyramid(D));
 		auto Tall = Camera;
 		Tall.Width = 1;
 		Tall.Height = 16;
 		A = Plane(0,Opaque,5);
 		A.Scale.X /= 16;
 		MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}},Tall),F.Error);
-		MAHO_TEST_CHECK(Context,Commands(B,0,2) && B.Header[9]==16 && Filled(D.Depth,1) && Filled(D.Pyramid,0));
+		MAHO_TEST_CHECK(Context,Commands(B,0,2,1) && B.Header[9]==16 && Filled(D.Depth,1) && Filled(D.Pyramid,0));
 	}
 	F.Stop(Context);
 }
@@ -189,12 +345,20 @@ void Perspective(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A}},Large),F.Error);
 	const auto& D = F.Pixels;
 	const auto& B = D.Bins[0];
-	MAHO_TEST_REQUIRE(Context,Commands(B,0,2) && B.Header[8]==1024 && B.Header[10]==1024 &&
-		B.Header[9]==11*32 && B.Header[11]==21*32 && B.Header[14]==1024 && B.Header[15]==1024 &&
+	// The perspective AABB is 64 pixels tall even though the sheet itself
+	// projects to 32 x 32: the near corners are sampled across the full
+	// depth range. The cluster therefore exceeds the Hybrid 32-pixel policy
+	// and takes the hardware path, while the mask samples stay identical.
+	MAHO_TEST_REQUIRE_MSG(Context,Commands(B,2,0,0) && B.Header[5]==2 && !B.Header[4] &&
+		D.Masked==1024 && D.Accepted==11*32 && D.MaskRejected==21*32 &&
 		D.Samples.size()==1024*KDepthSampleWords && D.Depth.size()==F.MaxPixels &&
-		D.MaskDepth.size()==F.MaxPixels && CorrectPyramid(D));
-	MAHO_TEST_CHECK(Context,F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==1030 &&
-		F.Feedback.Feedback[0].Hits==1030);
+		D.MaskDepth.size()==F.MaxPixels && CorrectPyramid(D),
+		std::format("h0={} h1={} h4={} h5={} h6={} h7={} h8={} h9={} h10={} h11={} h14={} h15={} h16={} draw={} disp={},{},{}",
+			B.Header[0],B.Header[1],B.Header[4],B.Header[5],B.Header[6],B.Header[7],B.Header[8],
+			B.Header[9],B.Header[10],B.Header[11],B.Header[14],B.Header[15],B.Header[16],
+			B.Draw[1],B.Dispatch[0],B.Dispatch[1],B.Dispatch[2]));
+	MAHO_TEST_CHECK(Context,F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==1024 &&
+		F.Feedback.Feedback[0].Hits==1024);
 	std::array<bool,1024> Seen{};
 	for (U32 I=0; I<1024; ++I)
 	{
@@ -229,7 +393,7 @@ void Perspective(Test::FCaseContext& Context)
 	F.Stop(Context);
 }
 
-void Coverage(Test::FCaseContext& Context)
+void CoverageSheet(Test::FCaseContext& Context)
 {
 	FFixture F;
 	F.RasterType = ERasterType::Hybrid;
@@ -242,7 +406,7 @@ void Coverage(Test::FCaseContext& Context)
 	auto A = Rectangle(0,2,64.5f,56.5f,24,16);
 	auto Rear = Rectangle(1,4,64.5f,88.5f,24,48);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A,Rear}},Large),F.Error);
-	MAHO_TEST_REQUIRE(Context,Commands(B,2,2) && B.Header[8]==24*16 && D.Accepted==24*64 &&
+	MAHO_TEST_REQUIRE(Context,Commands(B,2,2,1) && B.Header[8]==24*16 && D.Accepted==24*64 &&
 		D.Depth.size()==F.MaxPixels && CorrectPyramid(D));
 	for (U32 Y=48; Y<112; ++Y)
 		for (U32 X=52; X<76; ++X)
@@ -253,7 +417,7 @@ void Coverage(Test::FCaseContext& Context)
 	Rear = Plane(1,Opaque,4);
 	Rear.Scale.X = 8;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A,Rear}}),F.Error);
-	MAHO_TEST_CHECK(Context,Commands(B,2,2) && B.Header[2]==2 && B.Header[10]==64 && B.Header[11]==64 &&
+	MAHO_TEST_CHECK(Context,Commands(B,2,2,1) && B.Header[2]==2 && B.Header[10]==64 && B.Header[11]==64 &&
 		Filled(D.Depth,RearDepth) && Filled(D.MaskDepth,NearDepth));
 	A.BindingSet = Equal;
 	A.Scale.X = -2;
@@ -261,7 +425,10 @@ void Coverage(Test::FCaseContext& Context)
 	MAHO_TEST_CHECK(Context,B.Header[9]==64 && !B.Header[11] && D.Accepted==128 && Filled(D.Depth,NearDepth));
 	A.BindingSet = Translucent;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-	MAHO_TEST_CHECK(Context,B.Header[13]==64 && !B.Header[9] && Filled(D.Depth,RearDepth));
+	// The translucent cluster fills the translucent header count and
+	// writes neither a hardware face nor a compute cluster.
+	MAHO_TEST_CHECK(Context,Commands(B,2,0,0) && B.Header[4]==2 && !B.Header[13] && !B.Header[9] &&
+		!D.Transparent && D.Accepted==64 && Filled(D.Depth,RearDepth));
 	A.Scale = {2,2,-1};
 	A.BindingSet = Opaque;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
@@ -270,6 +437,12 @@ void Coverage(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
 	MAHO_TEST_CHECK(Context,B.Header[9]==64 && !B.Header[12] && Filled(D.Depth,NearDepth));
 	F.Stop(Context);
+}
+
+void Coverage(Test::FCaseContext& Context)
+{
+	CoverageSheet(Context);
+	TranslucentCluster(Context);
 }
 
 void Temporal(Test::FCaseContext& Context)
@@ -286,21 +459,21 @@ void Temporal(Test::FCaseContext& Context)
 	A.Scale.X = 4;
 	const FBatch Still{Session,false,{}};
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{A,Rear}}),F.Error);
-	MAHO_TEST_CHECK(Context,TemporalProducts(D) && Commands(Main,2,2) && Commands(Post,0,0) &&
-		Commands(Control,2,2) && Filled(D.Depth,NearDepth));
+	MAHO_TEST_CHECK(Context,TemporalProducts(D) && Commands(Main,2,2,1) && Commands(Post,0,0,0) &&
+		Commands(Control,2,2,1) && Filled(D.Depth,NearDepth));
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still),F.Error);
-	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Culled==1 && Commands(Main,2,0) &&
-		Commands(Post,0,0) && Commands(Control,2,2) && Control.Header[15]==64 &&
-		F.Feedback.Feedback.size()==1 && F.Feedback.Feedback[0].Requests==6);
+	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Culled==1 && Commands(Main,2,0,0) &&
+		Commands(Post,0,0,0) && Commands(Control,2,2,1) && Control.Header[15]==64 &&
+		F.Feedback.Feedback.empty());
 	// The clipped sheet moves away. Only the post dispatch can write
 	// pixels and add mip requests beyond the six vertex prefetches.
 	A.Visible = false;
 	Rear.Scale.X = -4;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A,Rear}}),F.Error);
-	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Deferred==1 && Commands(Main,0,0) &&
-		Commands(Post,0,2) && Commands(Control,0,2) && Post.Header[15]==64 && Post.Header[11]==32 &&
+	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && D.Deferred==1 && Commands(Main,0,0,0) &&
+		Commands(Post,0,2,1) && Commands(Control,0,2,1) && Post.Header[15]==64 && Post.Header[11]==32 &&
 		Filled(D.MainDepth,0) && D.Depth.size()==64 && F.Feedback.Feedback.size()==1 &&
-		F.Feedback.Feedback[0].Requests==70);
+		F.Feedback.Feedback[0].Requests==64);
 	for (U32 I=0; I<64; ++I) MAHO_TEST_CHECK(Context,D.Depth[I]==(I%8<4?RearDepth:0));
 	// Repeat with both passes on the same end of the packed list.
 	A = Plane(0,Opaque,2);
@@ -308,16 +481,16 @@ void Temporal(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A,Rear}}),F.Error);
 	A.BindingSet = Leaf;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,false,{A}}),F.Error);
-	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && Commands(Main,0,2) && Commands(Post,0,2) &&
-		Commands(Control,0,4) && Main.Header[11]==32 && Post.Header[9]==64 && D.Depth.size()==64);
+	MAHO_TEST_REQUIRE(Context,TemporalProducts(D) && Commands(Main,0,2,1) && Commands(Post,0,2,1) &&
+		Commands(Control,0,4,2) && Main.Header[11]==32 && Post.Header[9]==64 && D.Depth.size()==64);
 	for (U32 I=0; I<64; ++I) MAHO_TEST_CHECK(Context,D.Depth[I]==(I%8<4?RearDepth:NearDepth));
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Still,Camera,FFixture::EMode::Production),F.Error);
-	MAHO_TEST_CHECK(Context,Commands(Main,0,4) && Commands(Post,0,0) && D.Depth.empty() &&
-		Main.Software.empty() && !Control.Dispatch[1] && F.Depth.ReadbackBytes==188+2*96);
+	MAHO_TEST_CHECK(Context,Commands(Main,0,4,2) && Commands(Post,0,0,0) && D.Depth.empty() &&
+		Main.Software.empty() && !Control.Dispatch[1] && F.Depth.ReadbackBytes==188+2*104);
 	F.Stop(Context);
 }
 
-void Submission(Test::FCaseContext& Context)
+void SubmissionFrame(Test::FCaseContext& Context)
 {
 	FFixture F;
 	F.Sequence = 1;
@@ -335,11 +508,11 @@ void Submission(Test::FCaseContext& Context)
 	const auto& D = F.Pixels;
 	MAHO_TEST_REQUIRE(Context,!F.Finish(F.Frame,F.Depth) && F.Result.Overflow==1 && D.Fault==1 &&
 		!D.Fragments && D.Depth.empty() && !F.Raster->CanConfirm(F.Depth,F.Receipt));
-	for (const auto& B : D.Bins) MAHO_TEST_CHECK(Context,Commands(B,0,0));
+	for (const auto& B : D.Bins) MAHO_TEST_CHECK(Context,Commands(B,0,0,0));
 	MAHO_TEST_REQUIRE(Context,F.Raster->Confirm(F.Depth,F.Receipt,false));
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw({Session,true,{}}),F.Error);
 	MAHO_TEST_CHECK(Context,TemporalProducts(D) && F.Depth.HistoryEpoch==Good.Epoch && Filled(D.Depth,0));
-	for (const auto& B : D.Bins) MAHO_TEST_CHECK(Context,Commands(B,0,0));
+	for (const auto& B : D.Bins) MAHO_TEST_CHECK(Context,Commands(B,0,0,0));
 	MAHO_TEST_REQUIRE(Context,F.Raster->Close());
 	MAHO_TEST_CHECK(Context,!F.Raster->Initialize(64,true,0,F.Error,0,ERasterType::Hybrid) &&
 		!F.Raster->Initialize(64,true,0,F.Error,0,static_cast<ERasterType>(3),1) &&
@@ -347,9 +520,15 @@ void Submission(Test::FCaseContext& Context)
 	F.Sequence = 0;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Raster->Initialize(64,false,0,F.Error,0,F.RasterType,1),F.Error);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Draw(Initial,Camera,FFixture::EMode::Production),F.Error);
-	MAHO_TEST_CHECK(Context,Commands(D.Bins[0],0,2) && D.Accepted==64 && F.Depth.ReadbackBytes==148+96 &&
+	MAHO_TEST_CHECK(Context,Commands(D.Bins[0],0,2,1) && D.Accepted==64 && F.Depth.ReadbackBytes==148+104 &&
 		D.Depth.empty() && D.Bins[0].Software.empty());
 	F.Stop(Context);
+}
+
+void Submission(Test::FCaseContext& Context)
+{
+	SubmissionFrame(Context);
+	VertexCount(Context);
 }
 } // namespace
 
@@ -359,3 +538,6 @@ MAHO_TEST_CASE("HybridRaster.Perspective",Perspective)
 MAHO_TEST_CASE("HybridRaster.Coverage",Coverage)
 MAHO_TEST_CASE("HybridRaster.Temporal",Temporal)
 MAHO_TEST_CASE("HybridRaster.Submission",Submission)
+MAHO_TEST_CASE("HybridRaster.LargeCluster",LargeCluster)
+MAHO_TEST_CASE("HybridRaster.TranslucentCluster",TranslucentCluster)
+MAHO_TEST_CASE("HybridRaster.VertexCount",VertexCount)

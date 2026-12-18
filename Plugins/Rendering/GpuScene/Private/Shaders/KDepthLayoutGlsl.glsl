@@ -21,31 +21,41 @@ uint drCount(uint offset,uint n,uvec2 triangle) {
 }
 
 // UE 5.6.1 NaniteClusterCulling.usf:627-658,899-952. The binned modes
-// add two pass headers and 128 face keys per task. Only temporal production
-// targets have three task lists and optionally sixteen witness words/task.
+// add two pass headers of 18 words and 128 face keys per task. Only
+// temporal production targets have three task lists and optionally
+// sixteen witness words/task.
 uint drBins() {
     bool temporal=vfWork.Phase==DR_MAIN || vfWork.Phase==DR_POST;
     return drList(temporal?(vfWork.Inspect!=0u?19u:3u):0u);
 }
 
-uint drBinHeader() { return drBins()+(vfWork.Phase==DR_POST?16u:0u); }
+uint drBinHeader() { return drBins()+(vfWork.Phase==DR_POST?18u:0u); }
 uint drFaceCapacity() { return 128u*vfWork.Capacity; }
 
 bool drBinRange() {
     uint size=uint(drTarget.length());
-    uint begin=drBins()+32u;
+    uint begin=drBins()+36u;
     return vfWork.Capacity<=(1u<<22u) && begin<=size && drFaceCapacity()<=size-begin;
 }
 
-// Hardware grows from the start, software from the end. The second pass
-// appends after the corresponding first pass without changing its keys.
-uint drPreviousFaces(bool software) {
-    return vfWork.Phase==DR_POST?drTarget[drBins()+uint(software)]:0u;
+// Hardware face keys grow from the start of the face region, software
+// cluster task indices grow from its end. The second pass appends after
+// the corresponding first pass without changing its keys.
+uint drPreviousHwFaces() {
+    return vfWork.Phase==DR_POST?drTarget[drBins()]:0u;
+}
+uint drPreviousSwClusters() {
+    return vfWork.Phase==DR_POST?drTarget[drBins()+16u]:0u;
 }
 
-uint drFaceAddress(bool software,uint slot) {
-    uint n=drPreviousFaces(software)+slot;
-    return drBins()+32u+(software?drFaceCapacity()-1u-n:n);
+uint drHwFaceAddress(uint slot) {
+    return drBins()+36u+drPreviousHwFaces()+slot;
+}
+
+// Software clusters occupy one word each. Slot zero is the last word of
+// the face region, so the list grows toward the hardware keys.
+uint drClusterAddress(uint slot) {
+    return drBins()+36u+drFaceCapacity()-1u-(drPreviousSwClusters()+slot);
 }
 
 uvec2 drTriangleKey(uint key) {

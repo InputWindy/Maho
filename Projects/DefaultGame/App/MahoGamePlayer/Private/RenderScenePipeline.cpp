@@ -213,35 +213,81 @@ bool MatchesIndirect(const GpuScene::FDirectResult& L,const GpuScene::FIndirectR
 }
 
 // Inspection only. The rasterizer validates uniqueness and partition
-// membership. Only the owner of both readbacks can check a packed face
-// against the *actual* length of each original GPAG task (including the
-// culled tasks in the full control). See RenderHybridRaster.md.
+// membership of the packed hardware face keys. Only the owner of both
+// readbacks can check a packed face against the *actual* length of each
+// original GPAG task (including the culled tasks in the full control).
+// Software lists hold one cluster task index rather than face keys, so
+// their faces are covered by the bin header conservation identity:
+// hardware faces + software faces + translucent faces == expected faces.
+// See RenderHybridRaster.md.
 bool MatchesRasterTasks(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult& D,bool Temporal)
 {
 	using namespace GpuScene;
-	std::vector<U32> Remaining(V.Valid);
-	for (std::size_t Phase=0; Phase<(Temporal?KDepthBinCount:1u); ++Phase)
+	const U32 Phases = Temporal?KDepthBinCount:1u;
+	std::vector<U32> Faces(V.Valid), Phase(V.Valid,KInvalid);
+	for (U32 Task=0; Task<V.Valid; ++Task)
 	{
-		const auto& B = D.Bins[Phase];
-		const auto Faces = [&](U32 Task){ return V.Tasks[Task*KVertexTaskWords+14]; };
-		if (Temporal && Phase<2)
+		Faces[Task] = V.Tasks[Task*KVertexTaskWords+14];
+		if (!Faces[Task] || Faces[Task]>128) return false;
+	}
+	if (Temporal)
+	{
+		for (const U32 Task : D.MainTasks)
 		{
-			for (const U32 Task : Phase==0 ? D.MainTasks : D.PostTasks)
-			{
-				if (Task>=V.Valid) return false;
-				Remaining[Task] = Faces(Task);
-			}
+			if (Task>=V.Valid || Phase[Task]!=KInvalid) return false;
+			Phase[Task] = 0;
+		}
+		for (const U32 Task : D.PostTasks)
+		{
+			if (Task>=V.Valid || Phase[Task]!=KInvalid) return false;
+			Phase[Task] = 1;
+		}
+	}
+	std::vector<U32> Remaining(V.Valid), Hardware(V.Valid), Software(V.Valid);
+	for (U32 I=0; I<Phases; ++I)
+	{
+		const auto& B = D.Bins[I];
+		const auto& H = B.Header;
+		std::fill(Remaining.begin(),Remaining.end(),0u);
+		std::fill(Hardware.begin(),Hardware.end(),0u);
+		std::fill(Software.begin(),Software.end(),0u);
+		U64 Expected{};
+		const auto Add = [&](U32 Task)
+		{
+			Remaining[Task] = Faces[Task];
+			Expected += Faces[Task];
+		};
+		if (Temporal && I<2)
+		{
+			for (const U32 Task : I==0 ? D.MainTasks : D.PostTasks) Add(Task);
 		}
 		else
-			for (U32 Task=0; Task<V.Valid; ++Task) Remaining[Task] = Faces(Task);
-		for (const auto* List : {&B.Hardware,&B.Software})
-			for (const U32 Key : *List)
-			{
-				const U32 Task = RasterTask(Key);
-				if (Task>=V.Valid || !Remaining[Task] || RasterFace(Key)>=Faces(Task)) return false;
-				--Remaining[Task];
-			}
-		if (std::ranges::any_of(Remaining,[](U32 N){ return N!=0; })) return false;
+		{
+			for (U32 Task=0; Task<V.Valid; ++Task) Add(Task);
+		}
+		if (U64(H[0])+H[1]+H[4]!=Expected || H[0]!=B.Hardware.size() ||
+			H[16]!=B.Software.size()) return false;
+		std::array<U32,5> Reasons{};
+		for (const U32 Key : B.Hardware)
+		{
+			const U32 Task = RasterTask(Key), Face = RasterFace(Key), Reason = RasterReason(Key);
+			if (Task>=V.Valid || !Remaining[Task] || Face>=Faces[Task] ||
+				(Temporal && I<2 && Phase[Task]!=I) || Software[Task] ||
+				!(Reason==1u || Reason==2u || Reason==4u)) return false;
+			--Remaining[Task];
+			Hardware[Task] = 1;
+			++Reasons[Reason];
+		}
+		if (Reasons[1]!=H[2] || Reasons[2]!=H[3] || Reasons[4]!=H[5]) return false;
+		U64 ClusteredFaces{};
+		for (const U32 Task : B.Software)
+		{
+			if (Task>=V.Valid || !Remaining[Task] || Hardware[Task] || Software[Task] ||
+				(Temporal && I<2 && Phase[Task]!=I)) return false;
+			Software[Task] = 1;
+			ClusteredFaces += Faces[Task];
+		}
+		if (H[1]>ClusteredFaces || H[1]<H[16] || ((H[1]==0)!=(H[16]==0))) return false;
 	}
 	return true;
 }
@@ -893,7 +939,12 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 		return false;
 	}
 	U64 Samples{}, Requests{}, Hits{}, SurfaceMisses{}, Misses{};
-	for (const auto& V : Out.Vertices) Samples += V.TextureSamples;
+	// A main-view inspection frame samples vertices read-only. Those
+	// samples do not enter the shared feedback stream, so they are not
+	// part of the request balance.
+	for (std::size_t I=0; I<Out.Vertices.size(); ++I)
+		if (!(Frame.Vertices[I].Inspect && Frame.Vertices[I].Recording))
+			Samples += Out.Vertices[I].TextureSamples;
 	for (std::size_t I=0; I<Out.Depths.size(); ++I)
 	{
 		const auto& D = Out.Depths[I];

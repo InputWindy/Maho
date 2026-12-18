@@ -59,6 +59,13 @@ void CheckWitnesses(Test::FCaseContext& Context, std::span<const FCluster> Input
 			MAHO_TEST_REQUIRE(Context, W.Triangle < Result.Mesh.Triangles.size());
 			const auto& Parent = Result.Mesh.Triangles[W.Triangle];
 			MAHO_TEST_CHECK(Context, Parent.SectionIndex == T.SectionIndex);
+			if (W.Deleted)
+			{
+				// Fallback deletion: the corners collapse to one anchor
+				// corner and no per-corner image is claimed.
+				MAHO_TEST_CHECK(Context, W.Corners[0] == W.Corners[1] && W.Corners[1] == W.Corners[2]);
+				continue;
+			}
 			const std::array<U32,3> Identity{0,1,2};
 			if (W.Corners == Identity) ++Survivors[W.Triangle];
 			for (U32 K = 0; K < 3; ++K)
@@ -86,7 +93,7 @@ void Topology(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, Simplify(D, Input, All, 1, Result));
 	MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 4 && Result.Stats.Locked > 0);
 	CheckWitnesses(Context, Input, Result);
-	MAHO_TEST_REQUIRE(Context, Simplify(D, Input, Locks, 1, Result));
+	MAHO_TEST_REQUIRE(Context, Simplify(D, Input, Locks, 2, Result));
 	MAHO_TEST_CHECK(Context, Result.Stats.Collapses == 1 && Result.Stats.Locked > 0);
 	MAHO_TEST_REQUIRE(Context, Result.Mesh.Triangles.size() == 2);
 	CheckWitnesses(Context, Input, Result);
@@ -126,7 +133,10 @@ void Topology(Test::FCaseContext& Context)
 	CheckWitnesses(Context, PatchInput, Result);
 	for (U32 I = 0; I < Patch.Vertices.size(); I += 3) Patch.Vertices[I].Normal = {1,0,0};
 	MAHO_TEST_REQUIRE(Context, Simplify(D, PatchInput, Border, 1, Result));
-	MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 3 && Result.Stats.Locked > 0);
+	MAHO_TEST_CHECK_MSG(Context, Result.Mesh.Triangles.size() == 3 && Result.Stats.Locked > 0,
+		"triangles=" + std::to_string(Result.Mesh.Triangles.size())
+		+ " locked=" + std::to_string(Result.Stats.Locked)
+		+ " collapses=" + std::to_string(Result.Stats.Collapses));
 	CheckWitnesses(Context, PatchInput, Result);
 
 	// The same topology in a thin strip. Deleting a central spoke
@@ -136,8 +146,13 @@ void Topology(Test::FCaseContext& Context)
 		V.Position.Y *= 1.0f/1024;
 		V.Normal = {0,0,1};
 	}
+	// With the UE 5.6 MeshSimplify.cpp:383-394,552-570 displacement rule
+	// there is no RingArea hard rejection, so this thin fan reaches its
+	// target instead of stalling with a Fold rejection.
 	MAHO_TEST_REQUIRE(Context, Simplify(D, PatchInput, Border, 1, Result));
-	MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 3 && Result.Stats.Fold > 0);
+	MAHO_TEST_CHECK_MSG(Context, Result.Mesh.Triangles.size() == 1 && Result.Stats.Collapses == 1,
+		"triangles=" + std::to_string(Result.Mesh.Triangles.size())
+		+ " collapses=" + std::to_string(Result.Stats.Collapses));
 	CheckWitnesses(Context, PatchInput, Result);
 
 	// Same-direction overlaps, non-manifold spoke, repeated face, zero area.
@@ -155,8 +170,21 @@ void Topology(Test::FCaseContext& Context)
 	Bad.Triangles.back().bDegenerate = true;
 	const auto Selection = std::span(&Bad,1);
 	MAHO_TEST_REQUIRE(Context, Simplify(Directory(4,0), Selection, {}, 1, Result));
-	MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 4 && Result.Stats.Topology > 0);
-	MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.back().bDegenerate);
+	// The UE 5.6 MeshSimplify.cpp:1032-1056 fallback removes unlocked faces
+	// until the target is reached. A zero-area face is no longer preserved
+	// merely because no collapse could touch it.
+	MAHO_TEST_CHECK_MSG(Context, Result.Mesh.Triangles.size() == 1,
+		"triangles=" + std::to_string(Result.Mesh.Triangles.size())
+		+ " collapses=" + std::to_string(Result.Stats.Collapses));
+	CheckWitnesses(Context, Selection, Result);
+	// Locked vertices keep the fallback from deleting every face, so the
+	// non-manifold rejection counters remain observable here.
+	const std::array<U32, 2> Kept{ 0, 1 };
+	MAHO_TEST_REQUIRE(Context, Simplify(Directory(4,0), Selection, Kept, 1, Result));
+	MAHO_TEST_CHECK_MSG(Context, Result.Mesh.Triangles.size() == 4 && Result.Stats.Topology > 0,
+		"triangles=" + std::to_string(Result.Mesh.Triangles.size())
+		+ " topology=" + std::to_string(Result.Stats.Topology)
+		+ " collapses=" + std::to_string(Result.Stats.Collapses));
 	CheckWitnesses(Context, Selection, Result);
 }
 
@@ -204,7 +232,7 @@ void Attributes(Test::FCaseContext& Context)
 	{
 		const auto Mesh = Octahedron(Hard);
 		auto Input = std::span(&Mesh,1);
-		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 1, Result));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 4, Result));
 		MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 4 && Result.Stats.Collapses == 2);
 		CheckWitnesses(Context, Input, Result);
 		MAHO_TEST_CHECK(Context, Result.Mesh.Vertices.size() == (Hard ? 12u : 4u));
@@ -252,9 +280,11 @@ void Attributes(Test::FCaseContext& Context)
 			MAHO_TEST_CHECK(Context, Sign(Chart,I) == Sign(Result.Mesh,W.Triangle));
 	}
 
-	// A fixed silhouette retains its +Z normal. The absorbed interior
-	// point has a +X normal and a different tangent wedge on every face.
-	// Transport those tangents into the new normal plane, preserving W.
+	// A hard-normal wedge absorbed into an open boundary point must transfer
+	// its tangents into the surviving normal plane and preserve W. Open
+	// boundaries are line-constrained, not pinned (UE 5.6 MeshSimplify.cpp:
+	// 117-181), so the surviving normal itself may be the optimized interior
+	// normal rather than the old +Z silhouette.
 	auto Frames = Fan(0,1);
 	const FVec4 BorderT[] = {{1,0,0,1},{0,1,0,1},{-1,0,0,1},{0,-1,0,1}};
 	const float H = std::sqrt(0.5f);
@@ -267,13 +297,27 @@ void Attributes(Test::FCaseContext& Context)
 		V[2].Tangent = CenterT[I];
 	}
 	MAHO_TEST_REQUIRE(Context, Simplify(Directory(4,7), Frames, {}, 2, Result));
-	MAHO_TEST_REQUIRE(Context, Result.Mesh.Triangles.size() == 2);
+	// UE 5.6 treats the open boundary as a line constraint rather than Pinned
+	// (MeshSimplify.cpp:117-181), so an open border edge may collapse as well;
+	// one centre-to-border collapse can then overshoot the target.
+	MAHO_TEST_REQUIRE_MSG(Context, !Result.Mesh.Triangles.empty() && Result.Mesh.Triangles.size() <= 2,
+		"triangles=" + std::to_string(Result.Mesh.Triangles.size())
+		+ " collapses=" + std::to_string(Result.Stats.Collapses));
 	CheckWitnesses(Context, Frames, Result);
 	bool Transported = false;
 	for (const auto& V : Result.Mesh.Vertices)
 	{
+		const auto& N = V.Normal;
 		const auto& T = V.Tangent;
-		MAHO_TEST_CHECK(Context, V.Normal.Z == 1 && T.Z == 0 && T.X*T.X + T.Y*T.Y == 1);
+		const double NormalLength2 = double(N.X)*N.X + double(N.Y)*N.Y + double(N.Z)*N.Z;
+		const double TangentLength2 = double(T.X)*T.X + double(T.Y)*T.Y + double(T.Z)*T.Z;
+		const double Dot = double(N.X)*T.X + double(N.Y)*T.Y + double(N.Z)*T.Z;
+		MAHO_TEST_CHECK_MSG(Context, std::abs(NormalLength2 - 1) < 1e-5
+			&& std::abs(TangentLength2 - 1) < 1e-5 && std::abs(Dot) < 1e-5,
+			"normal=(" + std::to_string(N.X) + "," + std::to_string(N.Y) + ","
+			+ std::to_string(N.Z) + ") tangent=(" + std::to_string(T.X) + ","
+			+ std::to_string(T.Y) + "," + std::to_string(T.Z) + "," + std::to_string(T.W) + ")");
+		MAHO_TEST_CHECK(Context, T.W == 1 || T.W == -1);
 		if (T.W == -1) Transported = true;
 	}
 	MAHO_TEST_CHECK(Context, Transported);
@@ -324,7 +368,7 @@ void Numerics(Test::FCaseContext& Context)
 	for (auto Input : { Fan(0, std::ldexp(1.f,-120)), Fan(std::ldexp(1.f,100),std::ldexp(1.f,80)),
 		Fan(-2048, 0.5f) })
 	{
-		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 0, Result));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 2, Result));
 		MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 2 && Result.Stats.Collapses == 1);
 		CheckWitnesses(Context, Input, Result);
 	}

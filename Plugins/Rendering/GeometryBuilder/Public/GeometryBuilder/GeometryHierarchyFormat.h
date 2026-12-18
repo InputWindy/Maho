@@ -17,7 +17,7 @@ namespace Maho::GeometryBuilder::Hierarchy
 	Settings.AppendU32(Dag::KMaxChildren);
 	FVirtualResourceId Id{ KProducerType, KVersion, {} };
 	if (!BinaryData::BuildDerivedKey({ "Maho.Geometry.Hierarchy", KVersion,
-		"SharedEdgeGrowth.AttributeQEM.ConvexWitness.v5", "LE.IEEE754.f32.f64",
+		"SharedEdgeGrowth.AttributeQEM.ConvexWitness.v6", "LE.IEEE754.f32.f64",
 		Leaves.BuildKey, Settings.Finalize256(), {} }, Id.BuildKey)) return false;
 	Out = Id;
 	return true;
@@ -84,6 +84,7 @@ inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, FBytes
 		{
 			AppendU32(B, W.Triangle);
 			for (auto C : W.Corners) AppendU32(B, C);
+			BinaryData::AppendByte(B, W.Deleted ? 1u : 0u);
 		}
 		for (auto P : G.Parents) Leaf::WriteCluster(H.Leaves, H.Clusters[P], B);
 	}
@@ -101,7 +102,8 @@ inline bool ReadGroup(FByteReader& R, const FDirectory& Layout, FHierarchy& H, U
 	U32 Children{}, Parents{}, Witnesses{};
 	if (!R.ReadU32(Parent.Level) || Parent.Level == 0 || Parent.Level > Index + 1
 		|| !R.ReadU32(Children) || !Children || Children > KMaxChildren
-		|| !R.ReadU32(Parents) || !Parents || Parents > Children || H.Nodes.size() + Parents > ClusterCount
+		|| !R.ReadU32(Parents) || !Parents || Parents > Children
+		|| (Children >= 2 && Parents >= Children) || H.Nodes.size() + Parents > ClusterCount
 		|| !R.ReadU32(Witnesses) || Witnesses > Children * Layout.Settings.MaxTriangles || Witnesses <= Parents
 		|| !R.ReadU32(Group.TargetTriangles) || !Group.TargetTriangles || Group.TargetTriangles >= Witnesses
 		|| !R.ReadU32(Group.LockedPositions) || Group.LockedPositions > Witnesses * 3
@@ -123,7 +125,20 @@ inline bool ReadGroup(FByteReader& R, const FDirectory& Layout, FHierarchy& H, U
 		H.Nodes[C].ConsumingGroup = Index;
 		Count += static_cast<U32>(H.Clusters[C].Triangles.size());
 	}
-	if (Count != Witnesses || Group.TargetTriangles != Count / 2) return false;
+	if (Count != Witnesses) return false;
+	// UE 5.6 ClusterDAG.cpp:290,798-801,906-926: the parent budget and the
+	// target triangle budget derive from the consumed triangle count. A
+	// tightening retry may only lower the stored target; it can never exceed
+	// the canonical budget or half the consumed faces.
+	const auto MaxTriangles = Layout.Settings.MaxTriangles;
+	const auto Margin = MaxTriangles > 2 ? MaxTriangles - 2 : (std::max)(1u, MaxTriangles);
+	U32 Budget = static_cast<U32>((static_cast<std::uint64_t>(Count) + 2ull * MaxTriangles - 1)
+		/ (2ull * MaxTriangles));
+	Budget = (std::min)(Budget, Children);
+	if (Children >= 2) Budget = (std::min)(Budget, Children - 1);
+	Budget = (std::max)(Budget, 1u);
+	const U32 MaxTarget = (std::max)(1u, (std::min)(Count / 2, Budget * Margin));
+	if (Group.TargetTriangles > MaxTarget) return false;
 	Group.Parents.resize(Parents);
 	U32 Id = static_cast<U32>(H.Nodes.size());
 	for (auto& P : Group.Parents) if (!R.ReadU32(P) || P != Id++) return false;
@@ -132,6 +147,9 @@ inline bool ReadGroup(FByteReader& R, const FDirectory& Layout, FHierarchy& H, U
 	{
 		if (!R.ReadU32(W.Triangle)) return false;
 		for (auto& K : W.Corners) if (!R.ReadU32(K) || K > 2) return false;
+		std::uint8_t Flags{};
+		if (!R.ReadByte(Flags) || Flags > 1) return false;
+		W.Deleted = Flags != 0;
 	}
 	for (U32 I = 0; I < Parents; ++I)
 	{

@@ -128,7 +128,7 @@ void Winners(Test::FCaseContext& Context)
 		S.TextureRequests==64 && !S.TextureMisses && F.Result.TextureSamples==12 &&
 		F.Pixels.TextureRequests==64 && F.Pixels.MaskRejected==32 && F.Feedback.Feedback.size()==1);
 	const auto& V = F.Feedback.Feedback.front();
-	MAHO_TEST_CHECK(Context,V.Requests==140 && V.Hits==140 && !V.Misses && V.Generation==Generation);
+	MAHO_TEST_CHECK(Context,V.Requests==128 && V.Hits==128 && !V.Misses && V.Generation==Generation);
 	for (U32 I=0; I<64; ++I)
 	{
 		const bool Front = I%8>=4;
@@ -255,7 +255,7 @@ void Perspective(Test::FCaseContext& Context)
 		MAHO_TEST_CHECK(Context,Row.Requests==Row.Hits && !Row.Misses);
 		Queries += Row.Requests;
 	}
-	MAHO_TEST_CHECK(Context,Queries==6+Count);
+	MAHO_TEST_CHECK(Context,Queries==Count);
 	F.Close(Context);
 }
 

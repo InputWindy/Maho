@@ -83,7 +83,7 @@ uint vfProcessFace(VfCluster c,uint product,uint face,out uint corner) {
             // resolve use the same sampler with continuous UV gradients.
             VtSample tex;
             if (!vtSample(ref.resourceIndex,ref.generation,vfMapping(),ref.layer,
-                          uv,false,vec2(0),vec2(0),0.0,1u,tex)) return 19u;
+                          uv,false,vec2(0),vec2(0),0.0,1u,(vfWork.Inspect&2u)==0u,tex)) return 19u;
             roles|=1u<<role;
             ++samples;
             if (role==GS_ALBEDO) {

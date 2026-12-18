@@ -36,7 +36,9 @@ inline constexpr U32 KViewBlockWords = KViewNodeWords*KViewBlockNodes;
 /// Per Record / RecordView including the transfer ring. Reset, producer,
 /// arguments, position, full fetch, capture. The view path replaces the
 /// single scan with reset, instance, two argument passes, tree, optional
-/// caster hierarchy and parts.
+/// caster hierarchy and parts. Main-view production frames replace the
+/// position and full fetch with the count-only Vertex.Count consumer; the
+/// no-camera and inspection paths keep the full bounds and witness records.
 inline constexpr FRDGPlan KVertexPlan{4,0,6};
 inline constexpr FRDGPlan KVertexViewPlan{7,0,12};
 

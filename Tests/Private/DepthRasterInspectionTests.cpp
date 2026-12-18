@@ -84,11 +84,12 @@ void InspectBins(FCaseContext& Context,const std::filesystem::path& Exe,const st
 				Bin.find(R"("draw":[3,0,0,0,0])")!=Bin.npos &&
 				Bin.find(Empty?R"("dispatch":[0,1,1])":R"("dispatch":[1,1,1])")!=Bin.npos);
 			if (Empty) continue;
-			MAHO_TEST_REQUIRE(Context,End>=0 && End+8<=Size);
-			std::uint32_t Faces[2]{};
-			std::memcpy(Faces,Data.data()+End,8);
-			MAHO_TEST_CHECK(Context,(Faces[0]==0 && Faces[1]==1) || (Faces[0]==1 && Faces[1]==0));
-			End += 8;
+			// Software entries are one cluster task index; hardware is empty.
+			MAHO_TEST_REQUIRE(Context,End>=0 && End+4<=Size);
+			std::uint32_t Task{};
+			std::memcpy(&Task,Data.data()+End,4);
+			MAHO_TEST_CHECK(Context,Task==0);
+			End += 4;
 		}
 		MAHO_TEST_CHECK(Context,Vis==End);
 	}
@@ -603,8 +604,8 @@ void PublishAndInspect(FCaseContext& Context,EInspectionType Type)
 			const auto View = Views.substr(0,Views.find("\"cameraId\":",1));
 			Views.remove_prefix(View.size());
 			const auto At = FindJsonValueOffset(View,"depth");
-			MAHO_TEST_REQUIRE_MSG(Context,At!=View.npos && Number(View,"view")==Id && Number(View,"textureSamples")==6,
-				std::string(View));
+			MAHO_TEST_REQUIRE_MSG(Context,At!=View.npos && Number(View,"view")==Id &&
+				Number(View,"textureSamples")==(Selected?6:0),std::string(View));
 			const auto Depth = View.substr(At);
 			const auto Count = Number(Depth,"accepted");
 			MAHO_TEST_CHECK(Context,Count>=3 && Number(Depth,"view")==Id && Number(Depth,"fault")==0 &&
@@ -613,7 +614,7 @@ void PublishAndInspect(FCaseContext& Context,EInspectionType Type)
 				Number(Depth,"textureRequests")==Count && Number(Depth,"sceneSnapshot")==Number(Row,"snapshot") &&
 				Number(Depth,"geometrySnapshot")==Number(Row,"geometrySnapshot") &&
 				Number(Depth,"textureSnapshot")==Number(Row,"textureSnapshot"));
-			Requests += 6+Count;
+			Requests += Count;
 			if (!Selected)
 			{
 				MAHO_TEST_CHECK(Context,Number(Depth,"readbackBytes")==148 && Number(Depth,"sampleCount")==0 &&
@@ -727,7 +728,7 @@ void PublishAndInspect(FCaseContext& Context,EInspectionType Type)
 				Number(Depth,"sequence")==Number(Reset?Row:Previous,Reset?"snapshot":"sequence") &&
 				Number(Depth,"width")==(Small?41:65) && Number(Depth,"height")==(Small?31:49) &&
 				Number(Depth,"clusters")==(Empty?0:1) && (Number(Depth,"accepted")==0)==Empty,std::string(Label));
-			Feedback += (Empty?0:6)+Number(Depth,"textureRequests");
+			Feedback += Number(Depth,"textureRequests");
 		}
 		MAHO_TEST_CHECK(Context,Number(Row,"requests")==Feedback && Number(Row,"hits")==Feedback);
 		// After arrival the second station converges and exports its own

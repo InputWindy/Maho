@@ -62,3 +62,27 @@ bool drClip(VfCluster c,uint vertex,out vec4 clip) {
     clip=drProject(vcTransform(c.scene),uintBitsToFloat(bits),projection);
     return !any(isnan(clip)) && !any(isinf(clip));
 }
+
+// Workgroup-shared variants. The software rasterizer resolves the cluster
+// transform and view once, then projects every unique vertex with the same
+// operation order as the single-invocation helpers above.
+vec4 drProject(VcTransform t,mat3 view,vec3 point,out DrProjection projection) {
+    precise vec3 displacement=drLinear(t.axes,point,projection.model);
+    precise vec3 relative=displacement+t.translation;
+    precise vec3 p=drLinear(view,relative,projection.camera);
+    projection.displacement=displacement;
+    projection.relative=relative;
+    projection.point=p;
+    precise vec2 xy=p.xy*vec2(vfWork.ScaleX,vfWork.ScaleY);
+    precise float scaled=p.z*vfWork.DepthA;
+    precise float z=vfWork.DepthB-scaled;
+    return vec4(xy,z,p.z);
+}
+
+bool drClip(VfCluster c,VcTransform t,mat3 view,uint vertex,out vec4 clip) {
+    uvec3 bits;
+    if (!geoPosition(c.mesh,vertex,bits)) return false;
+    DrProjection projection;
+    clip=drProject(t,view,uintBitsToFloat(bits),projection);
+    return !any(isnan(clip)) && !any(isinf(clip));
+}

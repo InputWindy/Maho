@@ -285,16 +285,20 @@ inline double Distance(FVec3 A, FVec3 B)
 	return Up(std::sqrt(Up(Up(Sqr(A.X,B.X) + Sqr(A.Y,B.Y)) + Sqr(A.Z,B.Z))));
 }
 
-// UE 5.6 ClusterDAG.cpp:750-811 targets half capacity. Incomplete
-// reductions must save at least half the planned work and reduce cluster
-// count. At equal cluster count, require the full triangle budget. Thus
-// every replacement consumes >= 4/3 times as many faces as it creates.
-// Summing over unique consumers bounds all stored faces by 4 * leaf faces,
-// including terminal frontiers with unsimplifiable islands.
+// UE 5.6 ClusterDAG.cpp:290,504,529,713-743,798-801. A replacement must
+// consume strictly more clusters than it produces whenever it has two or more
+// children, and must never add triangles. The simplifier reaches the UE
+// NumParents/TargetTriangles budget (via the target-reaching fallback), but a
+// group whose whole boundary is locked may legitimately stop above target:
+// face-preserving packing still shrinks the cut and is accepted here instead
+// of discarding the whole group (the old 3/4 rule was the stall gate). The
+// stored face total is bounded by leaf faces times the DAG depth because every
+// group satisfies Coarse <= Fine.
 inline bool FitsBudget(std::size_t Fine, std::size_t Coarse, std::size_t Children, std::size_t Parents)
 {
-	const auto Target = Fine / 2;
-	return Parents <= Children && Coarse <= (Parents < Children ? (Fine + Target) / 2 : Target);
+	if (!Parents || !Children || Parents > Children) return false;
+	if (Children >= 2 && Parents >= Children) return false;
+	return Coarse <= Fine;
 }
 
 // A valid edge-collapse history maps each input position to exactly one
@@ -418,10 +422,8 @@ inline bool Metrics(const FHierarchy& H, const FReductionGroup& G, const FIndice
 		for (const auto& V : C.Vertices) Frames.Check(V, H.Leaves.Sections[V.SectionIndex]);
 		for (const auto& T : C.Triangles) Output.push_back({ &C, &T });
 	}
-	if (!FitsBudget(G.Witnesses.size(), Output.size(), G.Children.size(), G.Parents.size())
-		|| !G.Stats.Collapses) return false;
+	if (!FitsBudget(G.Witnesses.size(), Output.size(), G.Children.size(), G.Parents.size())) return false;
 	const auto Removed = G.Witnesses.size() - Output.size();
-	if (G.Stats.Collapses > Removed || G.Stats.Collapses < (Removed + 1) / 2) return false;
 	// Every occurrence of a geometric point, across sections, corners and
 	// collapsed faces, must agree on its survivor. Locks are fixed points.
 	FContractions Contractions;
@@ -432,6 +434,7 @@ inline bool Metrics(const FHierarchy& H, const FReductionGroup& G, const FIndice
 	}
 	Local = 0;
 	std::size_t Index = 0;
+	std::size_t Deleted = 0;
 	double Prior = 0;
 	for (U32 I : G.Children)
 	{
@@ -446,6 +449,26 @@ inline bool Metrics(const FHierarchy& H, const FReductionGroup& G, const FIndice
 			if (W.Triangle >= Output.size()) return false;
 			auto& Target = Output[W.Triangle];
 			const auto& Face = *Target.Triangle;
+			if (W.Deleted)
+			{
+				// UE 5.6 MeshSimplify.cpp:1032-1056 fallback deletion. The
+				// witness anchors the gone face to one surviving corner of
+				// the same section. Deletion never touches a locked point, so
+				// SameBoundary() stays an exact zero-crack certificate.
+				if (W.Corners[0] > 2 || W.Corners[0] != W.Corners[1]
+					|| W.Corners[1] != W.Corners[2] || T.SectionIndex != Face.SectionIndex) return false;
+				const auto& B = Target.Cluster->Vertices[Face.Indices[W.Corners[0]]];
+				bool NextToLock = false;
+				for (U32 K = 0; K < 3; ++K)
+				{
+					const auto& A = C.Vertices[T.Indices[K]];
+					if (std::binary_search(Locks.begin(), Locks.end(), A.PositionId)) NextToLock = true;
+					Local = (std::max)(Local, Distance(A.Position, B.Position));
+				}
+				if (NextToLock) return false;
+				++Deleted;
+				continue;
+			}
 			if (T.SectionIndex != Face.SectionIndex || T.bDegenerate != Face.bDegenerate) return false;
 			const bool IdentityMap = W.Corners == std::array<U32, 3>{ 0, 1, 2 };
 			if (IdentityMap)
@@ -470,7 +493,14 @@ inline bool Metrics(const FHierarchy& H, const FReductionGroup& G, const FIndice
 				for (U32 K = 0; K < 3; ++K) Contractions.Edge(Points[K], Points[(K + 1) % 3]);
 		}
 	}
-	if (Index != G.Witnesses.size() || !Contractions.Verify(G.Stats.Collapses) || !Frames.Complete()) return false;
+	if (Index != G.Witnesses.size() || Deleted > Removed
+		|| !Contractions.Verify(G.Stats.Collapses) || !Frames.Complete()) return false;
+	// Every collapse removes one or two faces and contributes one union. A
+	// face-preserving packing group has no collapse unions and no deletions,
+	// but still strictly reduces the cut (FitsBudget requires Parents <
+	// Children); it is a real replacement and must not be discarded.
+	const auto Collapsed = Removed - Deleted;
+	if (G.Stats.Collapses > Collapsed || Collapsed > 2 * G.Stats.Collapses) return false;
 	for (const auto& Face : Output) if (!Face.Survives) return false;
 
 	const auto Mid = [](double A, double B) { return static_cast<float>((A+B) / 2.0); };

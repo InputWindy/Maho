@@ -4,9 +4,11 @@
 #include <GeometryBuilder/GeometrySimplify.h>
 #include <GeometryBuilder/GeometrySimplifyQuadric.h>
 
+#include <algorithm>
 #include <map>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Maho::GeometryBuilder::Hierarchy::Reduction
 {
@@ -57,6 +59,9 @@ struct FFace
 	FVertex V[3];
 	U32 Nodes[3];
 	bool Degenerate{}, Usable{}, Removed{};
+	// A fallback-deleted face (UE 5.6 MeshSimplify.cpp:1032-1056) never
+	// enters the topology: its vertices, spokes and positions are absent.
+	bool Deleted{};
 	double SignedUv{};
 	FMetric Metric;
 	U32 Row{};
@@ -105,22 +110,38 @@ class FReducer
 	std::vector<FRow> Ring;
 	std::vector<FWedge> Wedges, Moments;
 	FWedge Chart;
-	double RingArea{};
 	std::vector<FLine> Lines;
 	double Scale = 1;
+	std::size_t Skipped = 0;
 
 	U32 Node(U32 Corner) const { return Faces[Corner / 3].Nodes[Corner % 3]; }
 	const FVertex& Vertex(U32 Corner) const { return Faces[Corner / 3].V[Corner % 3]; }
 
-	bool Initialize(std::span<const FCluster> Children, std::span<const U32> Locks)
+	bool Initialize(std::span<const FCluster> Children, std::span<const U32> Locks,
+		std::span<const std::uint8_t> Skip)
 	{
+		Faces.clear();
+		Nodes.clear();
+		Weights.clear();
+		Positions.clear();
+		Queue = {};
+		RemovalOrder.clear();
+		Dirty.clear();
+		Ring.clear();
+		Wedges.clear();
+		Moments.clear();
+		Lines.clear();
+		Stats = {};
+		ActiveWedges = 0;
+		Scale = 1;
+		Skipped = 0;
 		std::size_t Total = 0;
 		for (const auto& C : Children)
 		{
 			if (C.Triangles.empty() || C.Triangles.size() > UINT32_MAX / 3 - Total) return false;
 			Total += C.Triangles.size();
 		}
-		if (!Total) return false;
+		if (!Total || Skip.size() != Total) return false;
 		Faces.resize(Total);
 		std::unordered_map<U32,U32> Local;
 		double Area = 0;
@@ -140,6 +161,24 @@ class FReducer
 					if (V.SectionIndex != T.SectionIndex || !Leaf::Finite(V.Position)
 						|| !Leaf::Finite(V.Normal) || !Leaf::Finite(V.Uv0)
 						|| !Leaf::Finite(V.Tangent) || !Leaf::Finite(V.Aux)) return false;
+					F.V[J] = V;
+				}
+				const FVec Normal2 = Normal(F.V[0].Position, F.V[1].Position, F.V[2].Position);
+				F.Degenerate = Normal2.Size2() == 0;
+				if (T.bDegenerate != F.Degenerate) return false;
+				if (Skip[Index])
+				{
+					// Fallback-deleted faces keep their source corners for anchor
+					// selection but contribute no nodes, spokes or position.
+					F.Removed = true;
+					F.Deleted = true;
+					++Skipped;
+					++Index;
+					continue;
+				}
+				for (U32 J = 0; J < 3; ++J)
+				{
+					const auto& V = F.V[J];
 					const auto [It, New] = Local.try_emplace(V.PositionId, static_cast<U32>(Nodes.size()));
 					const U32 N = It->second;
 					if (New)
@@ -152,15 +191,10 @@ class FReducer
 					else if (Key(Nodes[N].Position) != Key(V.Position)) return false;
 					F.Nodes[J] = N;
 					Nodes[N].Corners.push_back(Index*3 + J);
-					F.V[J] = V;
 				}
-				const auto* V = F.V;
-				const FVec Normal2 = Normal(V[0].Position, V[1].Position, V[2].Position);
-				F.Degenerate = Normal2.Size2() == 0;
-				if (T.bDegenerate != F.Degenerate) return false;
 				F.Metric.UnitNormal = Normal2;
 				Area += std::sqrt(Normal2.Size2()) * 0.5;
-				F.SignedUv = UvArea2(V[0].Uv0, V[1].Uv0, V[2].Uv0);
+				F.SignedUv = UvArea2(F.V[0].Uv0, F.V[1].Uv0, F.V[2].Uv0);
 				AreaUv[T.SectionIndex] += std::abs(F.SignedUv) * 0.5;
 				++Count[T.SectionIndex];
 				++Index;
@@ -173,7 +207,7 @@ class FReducer
 		}
 		// NaniteBuilder/Private/Cluster.cpp:463-482. Local binary64 allows
 		// lossless exponent scaling even for subnormal binary32 input.
-		if (Area > 0) Scale = std::ldexp(1.0, -2 - std::ilogb(std::sqrt(Area / Index)));
+		if (Area > 0) Scale = std::ldexp(1.0, -2 - std::ilogb(std::sqrt(Area / (Faces.size() - Skipped))));
 		Weights.resize(Dir.Sections.size());
 		for (U32 I = 0; I < Count.size(); ++I)
 		{
@@ -182,7 +216,8 @@ class FReducer
 			Weights[I].Set(Dir.Sections[I], AreaUv[I] / Count[I]);
 		}
 		for (auto& F : Faces)
-			F.Usable = F.Metric.Build(F.V, F.Metric.UnitNormal, Scale, Weights[F.V[0].SectionIndex]);
+			if (!F.Deleted)
+				F.Usable = F.Metric.Build(F.V, F.Metric.UnitNormal, Scale, Weights[F.V[0].SectionIndex]);
 		return true;
 	}
 
@@ -213,7 +248,6 @@ class FReducer
 			}
 		}
 		U32 Start = None, End = None;
-		bool Split = false;
 		for (auto& E : P.Spokes)
 		{
 			if (E.Open())
@@ -232,20 +266,14 @@ class FReducer
 				// along the seam. A mirror alone splits the frame wedge.
 				const auto U = Vertex(E.Out).Uv0, V = Vertex(E.In).Uv0;
 				if (U.X != V.X || U.Y != V.Y) P.SplitUv = true;
-				Split |= Mirror;
 			}
 		}
 		if ((Start == None) != (End == None)) return;
 		P.Open = Start != None;
-		if (P.Open)
-		{
-			// A silhouette corner of a UV chart cannot be swallowed by a
-			// boundary collapse. Collinear samples along it remain eligible.
-			const auto A = Vertex(Prev(End)).Uv0, B = First.Uv0, C = Vertex(Next(Start)).Uv0;
-			if (P.SplitUv || Split || UvArea2(A, B, C) != 0 || (double(A.X)-B.X)*(double(C.X)-B.X)
-				+ (double(A.Y)-B.Y)*(double(C.Y)-B.Y) > 0) P.Pinned = true;
-		}
-		else Start = P.Corners.front();
+		// UE 5.6 MeshSimplify.cpp:117-181: an open boundary is never pinned
+		// by its UV silhouette. Constrain() applies its edge line quadric and
+		// Candidate() keeps the open endpoint as the survivor.
+		if (!P.Open) Start = P.Corners.front();
 
 		U32 C = Start;
 		std::size_t Visited = 0;
@@ -449,7 +477,7 @@ class FReducer
 		Join(Nodes[B]);
 		if (Wedges.size() < Ring.size()) Wedges.resize(Ring.size());
 		U32 Count = 0;
-		Chart.Area = RingArea = 0;
+		Chart.Area = 0;
 		for (U32 I = 0; I < Ring.size(); ++I)
 		{
 			auto& Row = Ring[I];
@@ -496,7 +524,6 @@ class FReducer
 			}
 			if (Layout.UvFirst != None && !Nodes[A].Pinned && !Nodes[A].SplitUv && !Nodes[B].SplitUv)
 				Chart.Add(Q, M, Layout.UvFirst, Layout.Count, Offset);
-			RingArea += M.Area;
 		}
 		Lines.clear();
 		Constrain(Q, Nodes[A], None, {});
@@ -692,16 +719,10 @@ class FReducer
 		const auto Position = Fixed ? Nodes[A].Position : (Origin + Trial*(1/Scale)).Store();
 		if (!Leaf::Finite(Position)) return false;
 		const FVec X = (Load(Position) - Origin) * Scale;
-		// MeshSimplifier/Private/MeshSimplify.cpp:522-569 compares cost
-		// against affected area and can increase it for long edges.
-		// Here a witness maps actual corners. Budget each displacement
-		// by the side of an equal-area square of this ring, refusing the
-		// step instead of truncating the error of an elongated strip.
-		if ((std::max)(X.Size2(), (End - X).Size2()) > RingArea)
-		{
-			++Stats.Fold;
-			return false;
-		}
+		// UE 5.6 MeshSimplify.cpp:383-394,552-570 has no equal-area square
+		// displacement rejection. The neighbor AABB test in Candidate() and
+		// the per-triangle position normal check below replace the old
+		// RingArea gate that stalled thin leaves and strips.
 		if (!Recover(A, Position, X, End, Fixed))
 		{
 			++Stats.Attribute;
@@ -926,11 +947,11 @@ class FReducer
 					Schedule(N, E.Other);
 	}
 
-	void Export(FReduction& Out)
+	bool Export(FReduction& Out)
 	{
 		FReduction Result;
 		Result.Stats = Stats;
-		Result.Mesh.Triangles.reserve(Faces.size() - RemovalOrder.size());
+		Result.Mesh.Triangles.reserve(Faces.size() - RemovalOrder.size() - Skipped);
 		Result.Witnesses.resize(Faces.size());
 		std::vector<std::vector<U32>> ByPoint(Nodes.size());
 		for (U32 I = 0; I < Faces.size(); ++I)
@@ -967,22 +988,102 @@ class FReducer
 			Witness.Triangle = Target.Triangle;
 			for (U32 J = 0; J < 3; ++J) Witness.Corners[J] = Target.Corners[Link.Corners[J]];
 		}
+		if (Skipped)
+		{
+			// UE 5.6 MeshSimplify.cpp:1032-1056 removes faces once the queue
+			// cannot reach the target. A Maho witness still needs a surviving
+			// same-section anchor; take the nearest centroid deterministically.
+			struct FAnchor
+			{
+				U32 Section{};
+				U32 Face{};
+				double X{}, Y{}, Z{};
+			};
+			std::vector<FAnchor> Anchors;
+			Anchors.reserve(Result.Mesh.Triangles.size());
+			for (U32 T = 0; T < Result.Mesh.Triangles.size(); ++T)
+			{
+				const auto& Tri = Result.Mesh.Triangles[T];
+				FAnchor A;
+				A.Section = Tri.SectionIndex;
+				A.Face = T;
+				for (U32 J = 0; J < 3; ++J)
+				{
+					const auto& P = Result.Mesh.Vertices[Tri.Indices[J]].Position;
+					A.X += P.X / 3.0;
+					A.Y += P.Y / 3.0;
+					A.Z += P.Z / 3.0;
+				}
+				Anchors.push_back(A);
+			}
+			for (U32 I = 0; I < Faces.size(); ++I)
+			{
+				const auto& F = Faces[I];
+				if (!F.Deleted) continue;
+				double X = 0, Y = 0, Z = 0;
+				for (U32 J = 0; J < 3; ++J)
+				{
+					X += F.V[J].Position.X / 3.0;
+					Y += F.V[J].Position.Y / 3.0;
+					Z += F.V[J].Position.Z / 3.0;
+				}
+				U32 Best = None;
+				double BestDistance = 0;
+				for (const auto& A : Anchors)
+				{
+					if (A.Section != F.V[0].SectionIndex) continue;
+					const double DX = A.X - X, DY = A.Y - Y, DZ = A.Z - Z;
+					const double Distance = DX*DX + DY*DY + DZ*DZ;
+					if (Best == None || Distance < BestDistance)
+					{
+						Best = A.Face;
+						BestDistance = Distance;
+					}
+				}
+				if (Best == None) return false;
+				const auto& Target = Result.Mesh.Triangles[Best];
+				U32 Corner = 0;
+				double CornerDistance = 0;
+				for (U32 J = 0; J < 3; ++J)
+				{
+					const auto& P = Result.Mesh.Vertices[Target.Indices[J]].Position;
+					const double DX = double(P.X) - X, DY = double(P.Y) - Y, DZ = double(P.Z) - Z;
+					const double Distance = DX*DX + DY*DY + DZ*DZ;
+					if (J == 0 || Distance < CornerDistance)
+					{
+						Corner = J;
+						CornerDistance = Distance;
+					}
+				}
+				auto& Witness = Result.Witnesses[I];
+				Witness = {};
+				Witness.Triangle = Best;
+				Witness.Corners = { Corner, Corner, Corner };
+				Witness.Deleted = true;
+			}
+		}
 		Out = std::move(Result);
+		return true;
 	}
 
-public:
-	explicit FReducer(const GeometryBuilder::FDirectory& Directory) : Dir(Directory) {}
-
-	bool Run(std::span<const FCluster> Children, std::span<const U32> Locked, U32 Target, FReduction& Out)
+	struct FInputFace
 	{
-		if (!Initialize(Children, Locked)) return false;
-		if (Target < Faces.size())
+		U32 Section{};
+		std::array<U32, 3> Positions{};
+		double Area{};
+	};
+
+	bool RunOnce(std::span<const FCluster> Children, std::span<const U32> Locked,
+		U32 Target, std::span<const std::uint8_t> Skip, FReduction& Out)
+	{
+		if (!Initialize(Children, Locked, Skip)) return false;
+		if (Target < Faces.size() - Skipped)
 		{
 			for (U32 I = 0; I < Nodes.size(); ++I) Refresh(I);
 			for (U32 I = 0; I < Nodes.size(); ++I)
 				for (const auto& E : Nodes[I].Spokes)
 					if (I < E.Other) Schedule(I, E.Other);
-			while (Faces.size() - RemovalOrder.size() > Target && !Queue.empty())
+			while (Faces.size() - RemovalOrder.size() - Skipped > Target && !Queue.empty())
 			{
 				const auto Pair = Queue.top();
 				Queue.pop();
@@ -991,8 +1092,82 @@ public:
 				if (Candidate(Pair.A, Pair.B, Error)) Commit(Pair.A, Pair.B);
 			}
 		}
-		Export(Out);
-		return true;
+		return Export(Out);
+	}
+
+public:
+	explicit FReducer(const GeometryBuilder::FDirectory& Directory) : Dir(Directory) {}
+
+	bool Run(std::span<const FCluster> Children, std::span<const U32> Locked, U32 Target, FReduction& Out)
+	{
+		if (!Target) Target = 1;
+		std::size_t Total = 0;
+		for (const auto& C : Children)
+		{
+			if (C.Triangles.empty() || C.Triangles.size() > UINT32_MAX / 3 - Total) return false;
+			Total += C.Triangles.size();
+		}
+		if (!Total) return false;
+		std::vector<FInputFace> Info(Total);
+		std::size_t Index = 0;
+		for (const auto& Cluster : Children)
+			for (const auto& T : Cluster.Triangles)
+			{
+				if (T.SectionIndex >= Dir.Sections.size()) return false;
+				auto& Face = Info[Index++];
+				Face.Section = T.SectionIndex;
+				FVec3 P[3];
+				for (U32 J = 0; J < 3; ++J)
+				{
+					if (T.Indices[J] >= Cluster.Vertices.size()) return false;
+					const auto& V = Cluster.Vertices[T.Indices[J]];
+					if (V.SectionIndex != T.SectionIndex) return false;
+					Face.Positions[J] = V.PositionId;
+					P[J] = V.Position;
+				}
+				Face.Area = 0.5 * std::sqrt(Normal(P[0], P[1], P[2]).Size2());
+			}
+		const std::unordered_set<U32> LockedSet(Locked.begin(), Locked.end());
+		std::vector<std::uint8_t> Skip(Total, 0);
+		FReduction Trial;
+		for (;;)
+		{
+			if (!RunOnce(Children, Locked, Target, Skip, Trial)) return false;
+			if (Trial.Mesh.Triangles.size() <= Target) { Out = std::move(Trial); return true; }
+			std::vector<std::uint8_t> Survivor(Total, 0);
+			std::unordered_map<U32, U32> Sections;
+			for (std::size_t I = 0; I < Total; ++I)
+			{
+				const auto& W = Trial.Witnesses[I];
+				if (Skip[I] || W.Deleted || W.Corners != std::array<U32, 3>{ 0, 1, 2 }) continue;
+				Survivor[I] = 1;
+				++Sections[Info[I].Section];
+			}
+			std::vector<U32> Candidates;
+			for (std::size_t I = 0; I < Total; ++I)
+			{
+				if (!Survivor[I] || Sections[Info[I].Section] <= 1) continue;
+				if (LockedSet.contains(Info[I].Positions[0]) || LockedSet.contains(Info[I].Positions[1])
+					|| LockedSet.contains(Info[I].Positions[2])) continue;
+				Candidates.push_back(static_cast<U32>(I));
+			}
+			std::sort(Candidates.begin(), Candidates.end(), [&](U32 A, U32 B)
+			{
+				return std::tie(Info[A].Area, A) < std::tie(Info[B].Area, B);
+			});
+			const auto Need = Trial.Mesh.Triangles.size() - Target;
+			std::size_t Selected = 0;
+			for (U32 I : Candidates)
+			{
+				if (Selected >= Need) break;
+				auto& Count = Sections[Info[I].Section];
+				if (Count <= 1) continue;
+				--Count;
+				Skip[I] = 1;
+				++Selected;
+			}
+			if (!Selected) { Out = std::move(Trial); return true; }
+		}
 	}
 };
 } // namespace Maho::GeometryBuilder::Hierarchy::Reduction

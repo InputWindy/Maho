@@ -17,33 +17,106 @@ struct FJob
 	bool Success = false;
 };
 
-// UE 5.6 ClusterDAG.cpp:306-490 supplies the shared-edge priority and
-// 8..32 range. Use the A4 spatial index and connected-region growth instead
-// of adding an external graph partitioner. Spatial links never create edges.
+// UE 5.6 ClusterDAG.cpp:306-490 and GraphPartitioner.h:82-226. Shared
+// edges pay NumSharedEdges * (siblings ? 1 : 16) + 4, where siblings were
+// produced by the same previous-generation group. Sibling discount breaks
+// old group boundaries so their locks can be dissolved in the next pass.
+// Distinct islands also receive up to five Morton spatial locality links of
+// weight 1. Locality never enters the geometric adjacency used elsewhere.
 inline bool MakeGroups(const FHierarchy& H, const FIndices& Cut, const FAdjacency& Adj,
-	bool Retry, std::vector<FJob>& Jobs)
+	U32 Variant, std::vector<FJob>& Jobs)
 {
+	const U32 N = static_cast<U32>(Cut.size());
+	if (!N) return false;
 	FVec3 Min = H.Clusters[Cut.front()].Bounds.Center, Max = Min;
 	for (U32 I : Cut) Leaf::Include(Min, Max, H.Clusters[I].Bounds.Center);
 	const auto Extent = Wide(Max) - Wide(Min);
 	const double Size = (std::max)({ Extent.X, Extent.Y, Extent.Z });
 	const auto Axis = [Size](double X) { return Size ? static_cast<U32>(X / Size * 1023.0) : 0u; };
-	std::vector<Leaf::FFace> Points(Cut.size());
-	for (U32 I = 0; I < Cut.size(); ++I)
+	const bool Reverse = (Variant & 1u) != 0;
+	std::vector<Leaf::FFace> Points(N);
+	for (U32 I = 0; I < N; ++I)
 	{
 		const auto V = Wide(H.Clusters[Cut[I]].Bounds.Center);
-		const auto D = Retry ? Wide(Max) - V : V - Wide(Min);
+		const auto D = Reverse ? Wide(Max) - V : V - Wide(Min);
 		Points[I].Center = D;
 		if (!BinaryData::EncodeMorton3D(Axis(D.X), Axis(D.Y), Axis(D.Z), Points[I].Morton)) return false;
 	}
 	Leaf::FSeedIndex Seeds(Points);
-	FIndices Weights(Cut.size());
+
+	// Connected islands from the geometric adjacency only.
+	std::vector<U32> Component(N);
+	std::iota(Component.begin(), Component.end(), 0u);
+	const auto Find = [&](U32 X)
+	{
+		while (Component[X] != X)
+		{
+			Component[X] = Component[Component[X]];
+			X = Component[X];
+		}
+		return X;
+	};
+	for (U32 I = 0; I < N; ++I)
+		for (U32 J : Adj[I])
+		{
+			if (J >= N) continue;
+			const U32 A = Find(I), B = Find(J);
+			if (A != B) Component[B] = A;
+		}
+
+	// Three-dimensional Morton neighbourhood links between distinct islands.
+	// The 16-step scan and five-nearest cap follow GraphPartitioner.h:158-223.
+	std::vector<FIndices> Local(N);
+	{
+		std::vector<U32> Order(N);
+		std::iota(Order.begin(), Order.end(), 0u);
+		std::sort(Order.begin(), Order.end(), [&](U32 A, U32 B)
+		{
+			return std::tie(Points[A].Morton, A) < std::tie(Points[B].Morton, B);
+		});
+		struct FCandidate { double Distance; U32 Morton; U32 Index; };
+		for (U32 Position = 0; Position < N; ++Position)
+		{
+			const U32 I = Order[Position];
+			std::vector<FCandidate> Nearest;
+			const auto Consider = [&](U32 Other)
+			{
+				const U32 J = Order[Other];
+				if (Find(I) == Find(J)) return;
+				const auto A = Points[I].Center, B = Points[J].Center;
+				const double DX = A.X - B.X, DY = A.Y - B.Y, DZ = A.Z - B.Z;
+				Nearest.push_back({ DX*DX + DY*DY + DZ*DZ, Points[J].Morton, J });
+			};
+			for (U32 Step = 1; Step <= 16; ++Step)
+			{
+				if (Position >= Step) Consider(Position - Step);
+				if (Position + Step < N) Consider(Position + Step);
+			}
+			std::sort(Nearest.begin(), Nearest.end(), [](const FCandidate& A, const FCandidate& B)
+			{
+				return std::tie(A.Distance, A.Morton, A.Index) < std::tie(B.Distance, B.Morton, B.Index);
+			});
+			if (Nearest.size() > 5) Nearest.resize(5);
+			for (const auto& Candidate : Nearest)
+			{
+				auto& To = Local[I];
+				if (std::find(To.begin(), To.end(), Candidate.Index) == To.end())
+					To.push_back(Candidate.Index);
+				auto& Back = Local[Candidate.Index];
+				if (std::find(Back.begin(), Back.end(), I) == Back.end())
+					Back.push_back(I);
+			}
+		}
+	}
+
+	FIndices Weights(N, 0);
 	FIndices Frontier;
-	U32 Remaining = static_cast<U32>(Cut.size());
-	// A stalled pass retries from the opposite spatial extreme with a
-	// different balanced group count to release previously locked seams.
+	U32 Remaining = N;
+	// A stalled pass tries the opposite spatial extreme and progressively
+	// more balanced batches to release previously locked seams.
 	U32 Batches = (Remaining + KMaxChildren - 1) / KMaxChildren;
-	if (Retry && Batches > 1) ++Batches;
+	Batches += Variant / 2;
+	Batches = (std::clamp)(Batches, 1u, (std::max)(1u, Remaining / 2));
 	while (Remaining)
 	{
 		const U32 Capacity = (Remaining + Batches - 1) / Batches;
@@ -81,11 +154,27 @@ inline bool MakeGroups(const FHierarchy& H, const FIndices& Cut, const FAdjacenc
 			Sum.Y += C.Y;
 			Sum.Z += C.Z;
 			Weights[Choice] = KNone;
+			const U32 Sibling = H.Nodes[Cut[Choice]].GeneratingGroup;
 			for (U32 Neighbor : Adj[Choice])
 			{
+				if (Neighbor >= N || Weights[Neighbor] == KNone) continue;
+				if (!Weights[Neighbor])
+				{
+					Weights[Neighbor] = 4;
+					Frontier.push_back(Neighbor);
+				}
+				const bool SameGroup = H.Nodes[Cut[Neighbor]].GeneratingGroup == Sibling;
+				Weights[Neighbor] += SameGroup ? 1u : 16u;
+			}
+			for (U32 Neighbor : Local[Choice])
+			{
 				if (Weights[Neighbor] == KNone) continue;
-				if (!Weights[Neighbor]) Frontier.push_back(Neighbor);
-				++Weights[Neighbor];
+				if (!Weights[Neighbor])
+				{
+					Weights[Neighbor] = 1;
+					Frontier.push_back(Neighbor);
+				}
+				else ++Weights[Neighbor];
 			}
 		}
 		for (U32 T : Frontier) if (Weights[T] != KNone) Weights[T] = 0;
@@ -93,22 +182,25 @@ inline bool MakeGroups(const FHierarchy& H, const FIndices& Cut, const FAdjacenc
 	return true;
 }
 
-// A4's locality test can leave a sparse island in its own cluster. Aim
-// for two children per parent, respecting the capacity AND occupied area.
-// BVHCluster.h:72-147 uses squared extent as a projected-work proxy.
-// Preserve the original density: given K parent slots, a merge can use
-// at most N/K child footprints. Never fill a remote hole to meet a quota.
+// UE 5.6 ClusterDAG.cpp:290,710-748,798-801,906-926. The parent budget is
+// NumParents = ceil(Total / (2 * MaxTriangles)), strictly below the child
+// count for two or more children. AABB growth is only a sorting preference
+// (BVHCluster.h:72-147 proxy), never a rejection: when Remaining exceeds the
+// budget the nearest capacity-legal slot is still merged so a fragmented
+// group can converge. A slot that cannot reach the budget is left for
+// Reduce()'s tighter-target retry.
 inline void PackIslands(const FDirectory& D, std::span<const FCluster> Children, FJob& Job)
 {
 	auto& Clusters = Job.Output;
-	const auto Budget = (Children.size() + 1) / 2;
-	if (Clusters.size() <= Budget) return;
-	double MaxExtent2 = 0;
-	for (const auto& C : Children)
-		MaxExtent2 = (std::max)(MaxExtent2, (Wide(C.Bounds.Max) - Wide(C.Bounds.Min)).LengthSquared());
-	const double Limit = MaxExtent2 * static_cast<double>(Children.size()) / static_cast<double>(Budget);
-	std::size_t Remaining = Clusters.size();
 	const auto& S = D.Settings;
+	std::size_t TotalTriangles = 0;
+	for (const auto& C : Children) TotalTriangles += C.Triangles.size();
+	const auto Two = 2ull * S.MaxTriangles;
+	std::size_t Budget = (TotalTriangles + Two - 1) / Two;
+	Budget = (std::clamp)(Budget, std::size_t{1}, Children.size());
+	if (Children.size() >= 2) Budget = (std::min)(Budget, Children.size() - 1);
+	if (Clusters.size() <= Budget) return;
+	std::size_t Remaining = Clusters.size();
 	std::vector<FCluster> Packed;
 	std::vector<FIndices> Slots;
 	for (auto& C : Clusters)
@@ -134,7 +226,6 @@ inline void PackIslands(const FDirectory& D, std::span<const FCluster> Children,
 			Leaf::Include(Lo, Hi, C.Bounds.Min);
 			Leaf::Include(Lo, Hi, C.Bounds.Max);
 			const double Extent2 = (Wide(Hi) - Wide(Lo)).LengthSquared();
-			if (Extent2 > Limit) continue;
 			const double Growth = Extent2 - (Wide(P.Bounds.Max) - Wide(P.Bounds.Min)).LengthSquared();
 			if (Nearest == KNone || Growth < Best)
 			{
@@ -267,19 +358,43 @@ inline bool Reduce(const FHierarchy& H, const FOwnership& Owners, FJob& Job)
 	if (Total <= 1) return true;
 	const auto Locks = Owners.Locks(H, G.Children);
 	G.LockedPositions = static_cast<U32>(Locks.size());
-	// Triangle budget and actual cluster budget are independent. A hard
-	// seam may need three attribute vertices per surviving triangle.
-	G.TargetTriangles = Total / 2;
-	FReduction Result;
-	if (!Simplify(H.Leaves, Children, Locks, G.TargetTriangles, Result)
-		|| Result.Witnesses.size() != Total || Result.Mesh.Triangles.empty()
-		|| Result.Mesh.Triangles.size() > Total) return false;
-	G.Stats = Result.Stats;
-	if (Result.Mesh.Triangles.size() == Total) return !G.Stats.Collapses;
-	if (!FitsBudget(Total, Result.Mesh.Triangles.size(), Children.size(), 1)) return true;
-	G.Witnesses = std::move(Result.Witnesses);
-	if (!PartitionParents(H.Leaves, Children, Result.Mesh, Job)) return false;
-	if (!FitsBudget(Total, Result.Mesh.Triangles.size(), Children.size(), Job.Output.size())) Job.Output.clear();
+	// UE 5.6 ClusterDAG.cpp:290,504,529,798-801. Parent and triangle budgets
+	// come from the consumed triangle count, not the child count.
+	const U32 MaxTriangles = H.Leaves.Settings.MaxTriangles;
+	const U32 Margin = MaxTriangles > 2 ? MaxTriangles - 2 : (std::max)(1u, MaxTriangles);
+	U32 NumParents = static_cast<U32>((static_cast<std::uint64_t>(Total)
+		+ 2ull * MaxTriangles - 1) / (2ull * MaxTriangles));
+	NumParents = (std::clamp)(NumParents, 1u, static_cast<U32>(Children.size()));
+	if (Children.size() >= 2) NumParents = (std::min)(NumParents, static_cast<U32>(Children.size()) - 1);
+	U32 PerParent = Margin;
+	U32 Target = (std::min)(Total / 2, NumParents * PerParent);
+	if (!Target) Target = 1;
+	U32 Coarse = 0;
+	// UE 5.6 ClusterDAG.cpp:906-926: when the split still exceeds the parent
+	// budget, discard the simplification, tighten the target and retry from
+	// the original children.
+	for (U32 Attempt = 0; ; ++Attempt)
+	{
+		FReduction Result;
+		if (!Simplify(H.Leaves, Children, Locks, Target, Result)
+			|| Result.Witnesses.size() != Total || Result.Mesh.Triangles.empty()
+			|| Result.Mesh.Triangles.size() > Total) return false;
+		Coarse = static_cast<U32>(Result.Mesh.Triangles.size());
+		G.Stats = Result.Stats;
+		G.TargetTriangles = Target;
+		G.Witnesses = std::move(Result.Witnesses);
+		Job.Output.clear();
+		if (!PartitionParents(H.Leaves, Children, Result.Mesh, Job)) return false;
+		if (Job.Output.size() <= NumParents || Target <= 1) break;
+		const U32 Floor = (std::max)(1u, MaxTriangles / 2);
+		if (PerParent > Floor) PerParent = (std::max)(Floor, PerParent - 2);
+		else PerParent = (std::max)(1u, PerParent / 2);
+		U32 NewTarget = (std::min)(Total / 2, NumParents * PerParent);
+		if (NewTarget >= Target) NewTarget = (std::max)(1u, Target / 2);
+		Target = NewTarget;
+		if (Attempt >= 64) break;
+	}
+	if (!FitsBudget(Total, Coarse, Children.size(), Job.Output.size())) Job.Output.clear();
 	return true;
 }
 
@@ -332,11 +447,11 @@ inline bool Generate(FHierarchy& H)
 	if (!Topology(H, Cut, KNone, &Adj)) return false;
 
 	U32 Level = 1;
-	bool Retry = false;
+	U32 Variant = 0;
 	while (Cut.size() > 1)
 	{
 		std::vector<FJob> Jobs;
-		if (!MakeGroups(H, Cut, Adj, Retry, Jobs)) return false;
+		if (!MakeGroups(H, Cut, Adj, Variant, Jobs)) return false;
 		FOwnership Owners;
 		for (U32 J = 0; J < Jobs.size(); ++J)
 			for (U32 I : Jobs[J].Group.Children) Owners.Add(H.Clusters[I], J);
@@ -374,17 +489,22 @@ inline bool Generate(FHierarchy& H)
 		}
 		if (First == H.Clusters.size())
 		{
-			if (Retry || Cut.size() <= KMaxChildren) break;
-			Retry = true;
+			// A pass without any accepted replacement retries with the
+			// opposite Morton extreme and more balanced group counts. The UE
+			// loop always installs parents; Maho's hard cross-group locks can
+			// still reject one grouping, so a bounded deterministic sequence
+			// of regroupings is the last resort before leaving roots.
+			if (Variant >= 7) break;
+			++Variant;
 			continue;
 		}
-		// Every accepted group strictly decreases face count. Stalled
-		// clusters retain their identities and may rejoin different neighbors.
+		// Every accepted group strictly decreases the cut. Stalled clusters
+		// retain their identities and may rejoin different neighbors.
 		std::erase_if(Cut, [&](auto I) { return H.Nodes[I].ConsumingGroup != KNone; });
 		for (U32 I = First; I < H.Clusters.size(); ++I) Cut.push_back(I);
 		if (!Topology(H, Cut, First, &Adj)) return false;
 		++Level;
-		Retry = false;
+		Variant = 0;
 	}
 	H.Roots = std::move(Cut);
 	return true;
