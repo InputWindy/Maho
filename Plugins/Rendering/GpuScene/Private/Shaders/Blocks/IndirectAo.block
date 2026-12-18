@@ -1,0 +1,3 @@
+block IndirectAo buffer readonly binding 16 cppprefix IndirectAo;
+
+uint Words[] as ilAo;

@@ -1,6 +1,7 @@
 /// Sky and visible direct light share a single immutable view publication.
 /// See docs/ue_distill/{RenderSkyIrradiance,RenderSubmission}.md.
 #include "IndirectPasses.h"
+#include "ScreenSpaceOcclusionPublication.h"
 
 namespace Maho::GpuScene
 {
@@ -167,6 +168,15 @@ public:
 		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
 		const FDirectFrame& Visible,const FSkySource& Sky,bool Inspect,FIndirectFrame& Out,std::string& Error) override
 	{
+		return RecordWithOcclusion(G,Slot,Camera,Source,Table,Grid,Receiver,Visible,Sky,nullptr,
+			Inspect,Out,Error);
+	}
+
+	bool RecordWithOcclusion(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FDirectFrame& Visible,const FSkySource& Sky,const FScreenSpaceOcclusionFrame* Occlusion,
+		bool Inspect,FIndirectFrame& Out,std::string& Error) override
+	{
 		Out = {};
 		Error.clear();
 		FIndirectPending P;
@@ -185,6 +195,21 @@ public:
 			!Direct::MatchesDirect(G,Slot,Camera,Source,Table,Grid,Receiver,Visible))
 			return Reject("Indirect lighting requires matching surface and shadow publications");
 
+		bool UseOcclusion = false;
+		if (Occlusion && Occlusion->Desc.AnyEnabled())
+		{
+			if (!Detail::Occlusion::MatchesOcclusion(G,Slot,Camera,Source,&Table,&Grid,Receiver,*Occlusion) ||
+				Occlusion->View!=Visible.View || Occlusion->Width!=Visible.Width ||
+				Occlusion->Height!=Visible.Height ||
+				Occlusion->SceneSnapshot!=Visible.SceneSnapshot ||
+				Occlusion->GeometrySnapshot!=Visible.GeometrySnapshot ||
+				Occlusion->TextureSnapshot!=Visible.TextureSnapshot)
+				return Reject("Indirect occlusion publication does not match the lighting inputs");
+			if (Occlusion->Desc.ContactShadows.Enabled && !Visible.ShadowTerms.IsValid())
+				return Reject("Contact shadows require the directional and local shadow terms");
+			UseOcclusion = true;
+		}
+
 		F.SceneSnapshot = Visible.SceneSnapshot;
 		F.GeometrySnapshot = Visible.GeometrySnapshot;
 		F.TextureSnapshot = Visible.TextureSnapshot;
@@ -195,7 +220,8 @@ public:
 		F.Sky = Sky;
 		F.Inspect = Inspect;
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Indirect readback ring full");
-		if (!Passes.Add(G,Receiver,Visible,F) || !Capture(G,P))
+		if (!(UseOcclusion ? Passes.AddWithOcclusion(G,Receiver,Visible,*Occlusion,F)
+			: Passes.Add(G,Receiver,Visible,F)) || !Capture(G,P))
 			return Reject("Indirect graph or readback recording failed");
 		F.Recording = std::make_shared<const FIndirectRecording>(FIndirectRecording{Visible.Recording,F});
 		Pending[F.Readback.Index] = P;

@@ -29,6 +29,33 @@ FPostProcessParams MakeTaaParams(EAntiAliasingType TemporalType)
 	return Params;
 }
 
+// Validate the screen-space occlusion contract before any evaluator or
+// publication exists. Every raw parameter is checked, enabled or not, so an
+// invalid value can never be carried into a later enable.
+bool ValidOcclusion(const GpuScene::FScreenSpaceOcclusionDesc& D)
+{
+	const auto& G = D.Gtao;
+	if (G.NumDirections<1 || G.NumDirections>16 || G.NumSteps<1 || G.NumSteps>32 ||
+		G.FilterRadius<1 || G.FilterRadius>2 || !std::isfinite(G.WorldRadius) ||
+		!(G.WorldRadius>0.0f) || !std::isfinite(G.Thickness) || G.Thickness<0.0f ||
+		!(G.Thickness<1.0f) || !std::isfinite(G.Power) || !(G.Power>0.0f) ||
+		!std::isfinite(G.Intensity) || G.Intensity<0.0f || G.Intensity>2.0f ||
+		!std::isfinite(G.FadeDistance) || !(G.FadeDistance>0.0f) ||
+		!std::isfinite(G.FadeRadius) || !(G.FadeRadius>0.0f) ||
+		!std::isfinite(G.BentNormalWeight) || G.BentNormalWeight<0.0f ||
+		G.BentNormalWeight>1.0f || !std::isfinite(G.MaxPixelRadius) ||
+		G.MaxPixelRadius<4.0f || G.MaxPixelRadius>512.0f) return false;
+	const auto& C = D.ContactShadows;
+	if (C.NumSteps<1 || C.NumSteps>32 || !std::isfinite(C.RayLength) ||
+		!(C.RayLength>0.0f) || !std::isfinite(C.CompareToleranceScale) ||
+		!(C.CompareToleranceScale>0.0f) || !std::isfinite(C.SurfaceBias) ||
+		C.SurfaceBias<0.0f || !std::isfinite(C.Intensity) || C.Intensity<0.0f ||
+		C.Intensity>1.0f || !std::isfinite(C.FadeDistance) || !(C.FadeDistance>0.0f) ||
+		!std::isfinite(C.NormalGrazingFade) || C.NormalGrazingFade<0.0f ||
+		C.NormalGrazingFade>0.5f) return false;
+	return true;
+}
+
 bool Configure(FScenePageBudget& Budget, std::uint64_t Pins, std::uint32_t& DeviceBatch)
 {
 	if (!Pins || Pins > UINT32_MAX) return false;
@@ -476,6 +503,11 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
 		(Budget.TemporalAA && Budget.TemporalAAType!=EAntiAliasingType::Taa &&
 			Budget.TemporalAAType!=EAntiAliasingType::Tsr) ||
+		!ValidOcclusion(Budget.ScreenSpaceOcclusion) ||
+		(Budget.ScreenSpaceOcclusion.Gtao.Enabled && (!Budget.MaxPixels || !Budget.SurfaceResolve)) ||
+		(Budget.ScreenSpaceOcclusion.ContactShadows.Enabled &&
+			(!Budget.MaxPixels || !Budget.SurfaceResolve || !Budget.LightSlots ||
+			 !Budget.DirectLighting || !Budget.ShadowVisibility)) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
 	{
@@ -559,6 +591,15 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 				return false;
 			}
 		}
+		if (Budget.ScreenSpaceOcclusion.AnyEnabled())
+		{
+			auto& Occlusion = OcclusionEvaluators.emplace_back(Service->CreateScreenSpaceOcclusion());
+			if (!Occlusion || !Occlusion->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error))
+			{
+				if (Error.empty()) Error = "Screen-space occlusion initialization failed";
+				return false;
+			}
+		}
 	}
 	if (Budget.TemporalAA)
 	{
@@ -629,6 +670,8 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	RestorePostParameters = false;
 	PreviousPostParameters = {};
 	TaaPrevious.clear();
+	for (auto& Occlusion : OcclusionEvaluators) if (Occlusion && !Occlusion->Close()) Lanes = false;
+	OcclusionEvaluators.clear();
 	for (auto& Indirect : IndirectEvaluators) if (Indirect && !Indirect->Close()) Lanes = false;
 	IndirectEvaluators.clear();
 	DeploymentSky = SubmittedSky = {};
@@ -746,6 +789,12 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 					if (Request.SurfaceConsumers && !Request.SurfaceConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
 						T,Camera,V,Depth,Views.LightSlots ? &Frame.Lights : nullptr,
 						Views.LightSlots ? &Frame.LightGrids[I] : nullptr,S,Failure)) return false;
+					if (Views.ScreenSpaceOcclusion.AnyEnabled() &&
+						!OcclusionEvaluators[I]->Record(Builder,Slot,Camera,Depth,
+							Views.LightSlots ? &Frame.Lights : nullptr,
+							Views.LightSlots ? &Frame.LightGrids[I] : nullptr,S,
+							Views.ScreenSpaceOcclusion,Request.InspectViews,
+							Frame.ScreenSpaceOcclusions[I],Failure)) return false;
 					if (Views.DirectLighting)
 					{
 						auto& Direct = Frame.DirectLights[I];
@@ -757,8 +806,12 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 						if (Views.IndirectLighting)
 						{
 							auto& Indirect = Frame.IndirectLights[I];
-							if (!IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
-									Frame.Sky,Request.InspectViews,Indirect,Failure) ||
+							const bool Summed = Views.ScreenSpaceOcclusion.AnyEnabled()
+								? IndirectEvaluators[I]->RecordWithOcclusion(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+									Direct,Frame.Sky,&Frame.ScreenSpaceOcclusions[I],Request.InspectViews,Indirect,Failure)
+								: IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
+									Frame.Sky,Request.InspectViews,Indirect,Failure);
+							if (!Summed ||
 								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
 									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)) ||
 								(Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I)))
@@ -987,6 +1040,8 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 				++Out.Sky.Revision;
 			}
 		}
+		if (Views.ScreenSpaceOcclusion.AnyEnabled())
+			Out.ScreenSpaceOcclusions.resize(Out.ViewIds.size());
 		if (Views.TemporalAA) Out.TaaViews.resize(Out.ViewIds.size());
 		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
 			Request.SurfaceConsumers || Request.DirectConsumers || Request.IndirectConsumers || Request.Consumers;
@@ -1012,6 +1067,9 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
+		(Views.ScreenSpaceOcclusion.AnyEnabled() &&
+			!AccumulateScenePlan(Out.Planned,GpuScene::ScreenSpaceOcclusionPlan(Views.ScreenSpaceOcclusion),
+				Out.ScreenSpaceOcclusions.size())) ||
 		(Views.TemporalAA && (!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
 			!AccumulateScenePlan(Out.Planned,GpuScene::MotionVectorPlan(),Out.IndirectLights.size()) ||
 			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,4,1},Out.IndirectLights.size()))) ||
@@ -1097,6 +1155,7 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 		Frame.Surfaces.size()!=(Views.SurfaceResolve?Frame.ViewIds.size():0) ||
 		Frame.DirectLights.size()!=(Views.DirectLighting?Frame.ViewIds.size():0) ||
 		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
+		Frame.ScreenSpaceOcclusions.size()!=(Views.ScreenSpaceOcclusion.AnyEnabled()?Frame.ViewIds.size():0) ||
 		(Views.TemporalAA && Frame.TaaViews.size()!=Frame.ViewIds.size()) ||
 		Frame.RasterLanes.size()!=Frame.Depths.size() ||
 		(Views.MaxViews && Frame.Vertices.empty()))
@@ -1106,6 +1165,9 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 	}
 	for (std::size_t I=0; I<Frame.Vertices.size(); ++I)
 		if (!Factories[I]->Ready(Frame.Vertices[I]) ||
+			(Views.ScreenSpaceOcclusion.AnyEnabled() &&
+				(!OcclusionEvaluators[I]->Ready(Frame.ScreenSpaceOcclusions[I]) ||
+				 !OcclusionEvaluators[I]->Matches(Frame.ScreenSpaceOcclusions[I],Frame.Receipt))) ||
 			(Views.IndirectLighting && (Frame.IndirectLights[I].Sky!=Frame.Sky ||
 				!IndirectEvaluators[I]->Ready(Frame.IndirectLights[I]) ||
 				!IndirectEvaluators[I]->Matches(Frame.IndirectLights[I],Frame.Receipt))) ||
@@ -1151,6 +1213,10 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 	Feedback.IndirectLights.resize(Frame.IndirectLights.size());
 	for (std::size_t I=0; I<Frame.IndirectLights.size(); ++I)
 		Check(IndirectEvaluators[I]->Consume(Frame.IndirectLights[I],Feedback.IndirectLights[I],Reason));
+	Feedback.ScreenSpaceOcclusions.resize(Frame.ScreenSpaceOcclusions.size());
+	for (std::size_t I=0; I<Frame.ScreenSpaceOcclusions.size(); ++I)
+		Check(OcclusionEvaluators[I]->Consume(Frame.ScreenSpaceOcclusions[I],
+			Feedback.ScreenSpaceOcclusions[I],Reason));
 	Out = std::move(Feedback);
 	// No history changes during readback. Seal every lane against this
 	// receipt before advancing streaming. Reject the entire set on failure.
@@ -1252,6 +1318,25 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 			{
 				Error = "Indirect light source or composite disagrees with shadowed receivers";
 				return false;
+			}
+			if (Views.ScreenSpaceOcclusion.AnyEnabled())
+			{
+				const auto& O = Out.ScreenSpaceOcclusions[I];
+				const auto& B = Frame.ScreenSpaceOcclusions[I];
+				if (B.Desc!=Views.ScreenSpaceOcclusion || B.View!=D.View || B.Width!=D.Width ||
+					B.Height!=D.Height || B.SceneSnapshot!=D.SceneSnapshot ||
+					B.GeometrySnapshot!=D.GeometrySnapshot || B.TextureSnapshot!=D.TextureSnapshot ||
+					B.Inspect!=Frame.Depths[I].Inspect ||
+					O.Version!=GpuScene::KScreenSpaceOcclusionVersion || O.Fault || O.View!=D.View ||
+					O.Width!=D.Width || O.Height!=D.Height || O.SceneSnapshot!=D.SceneSnapshot ||
+					O.GeometrySnapshot!=D.GeometrySnapshot || O.TextureSnapshot!=D.TextureSnapshot ||
+					O.Covered!=S.Covered || O.WithNormal!=S.WithNormal ||
+					O.Revision!=(Views.ScreenSpaceOcclusion.ContactShadows.Enabled?
+						Out.LightGrids[I].Revision : 0))
+				{
+					Error = "Screen-space occlusion disagrees with the view publications";
+					return false;
+				}
 			}
 			Samples += S.TextureRequests;
 			SurfaceMisses += S.TextureMisses;

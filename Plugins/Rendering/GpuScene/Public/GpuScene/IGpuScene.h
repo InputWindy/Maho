@@ -189,11 +189,12 @@ class IDirectLighting;
 class IIndirectLighting;
 class IFrameExport;
 class IMotionVectorExport;
+class IScreenSpaceOcclusion;
 
-class IGpuSceneV15
+class IGpuSceneV16
 {
 public:
-	virtual ~IGpuSceneV15() = default;
+	virtual ~IGpuSceneV16() = default;
 	[[nodiscard]] virtual std::unique_ptr<IScene> CreateScene() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IVertexFactory> CreateVertexFactory() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IDepthRaster> CreateDepthRaster() = 0;
@@ -208,6 +209,9 @@ public:
 	/// Appended after every existing factory method so old callers and the
 	/// plugin ABI keep their positions. See GpuScene/IMotionVectorExport.h.
 	[[nodiscard]] virtual std::unique_ptr<IMotionVectorExport> CreateMotionVectorExport() = 0;
+	/// Appended after every existing factory method. See
+	/// GpuScene/IScreenSpaceOcclusion.h.
+	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceOcclusion> CreateScreenSpaceOcclusion() = 0;
 };
-using IGpuScene = IGpuSceneV15;
+using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene

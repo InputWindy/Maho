@@ -1,0 +1,3 @@
+block IndirectContact buffer readonly binding 18 cppprefix IndirectContact;
+
+uint Words[] as ilContact;

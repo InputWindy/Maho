@@ -4,6 +4,7 @@
 #pragma once
 
 #include "IndirectPublication.h"
+#include <GpuScene/IScreenSpaceOcclusion.h>
 
 namespace Maho::GpuScene::Detail::Indirect
 {
@@ -19,6 +20,10 @@ using namespace Vertex;
 #include "IndirectShadowReport.generated.h"
 #include "IndirectResult.generated.h"
 #include "IndirectPixels.generated.h"
+#include "IndirectOcclusionWork.generated.h"
+#include "IndirectAo.generated.h"
+#include "IndirectShadowTerms.generated.h"
+#include "IndirectContact.generated.h"
 
 struct FIndirectWork
 {
@@ -49,28 +54,79 @@ static_assert(KIndirectWorkBlockBytes==sizeof(FIndirectWork) && KIndirectWorkBlo
 	KIndirectWorkOffset_LowerGreen==offsetof(FIndirectWork,LowerGreen) &&
 	KIndirectWorkOffset_LowerBlue==offsetof(FIndirectWork,LowerBlue) &&
 	KIndirectWorkOffset_Intensity==offsetof(FIndirectWork,Intensity));
+
+/// The occlusion-aware push block extends the original prefix with the two
+/// enable bits and the bent normal weight. No existing IndirectWork field
+/// moves.
+struct FIndirectOcclusionWork
+{
+	FIndirectWork Prefix;
+	U32 AoEnabled{}, ContactEnabled{}, BentNormalWeightBits{}, Reserved{};
+};
+
+static_assert(KIndirectOcclusionWorkBlockBytes==sizeof(FIndirectOcclusionWork) &&
+	KIndirectOcclusionWorkBlockBytes==100 &&
+	offsetof(FIndirectOcclusionWork,Prefix)==0 &&
+	KIndirectOcclusionWorkOffset_SceneLo==offsetof(FIndirectWork,SceneLo) &&
+	KIndirectOcclusionWorkOffset_GeometryLo==offsetof(FIndirectWork,GeometryLo) &&
+	KIndirectOcclusionWorkOffset_TextureLo==offsetof(FIndirectWork,TextureLo) &&
+	KIndirectOcclusionWorkOffset_RevisionLo==offsetof(FIndirectWork,RevisionLo) &&
+	KIndirectOcclusionWorkOffset_View==offsetof(FIndirectWork,View) &&
+	KIndirectOcclusionWorkOffset_Width==offsetof(FIndirectWork,Width) &&
+	KIndirectOcclusionWorkOffset_Height==offsetof(FIndirectWork,Height) &&
+	KIndirectOcclusionWorkOffset_SkyLo==offsetof(FIndirectWork,SkyLo) &&
+	KIndirectOcclusionWorkOffset_Present==offsetof(FIndirectWork,Present) &&
+	KIndirectOcclusionWorkOffset_Red==offsetof(FIndirectWork,Red) &&
+	KIndirectOcclusionWorkOffset_Intensity==offsetof(FIndirectWork,Intensity) &&
+	KIndirectOcclusionWorkOffset_AoEnabled==offsetof(FIndirectOcclusionWork,AoEnabled) &&
+	KIndirectOcclusionWorkOffset_ContactEnabled==offsetof(FIndirectOcclusionWork,ContactEnabled) &&
+	KIndirectOcclusionWorkOffset_BentNormalWeightBits==offsetof(FIndirectOcclusionWork,BentNormalWeightBits) &&
+	KIndirectOcclusionWorkOffset_Reserved==offsetof(FIndirectOcclusionWork,Reserved));
+
 static_assert(KIndirectSurfaceBinding==KStorageBufferBindingBase &&
 	KIndirectSurfaceReportBinding==KStorageBufferBindingBase+1 && KIndirectReportBinding==KStorageBufferBindingBase+2 &&
 	KIndirectIrradianceBinding==KStorageBufferBindingBase+3 && KIndirectReadBinding==KStorageBufferBindingBase &&
 	KIndirectShadowBinding==KStorageBufferBindingBase+1 && KIndirectShadowReportBinding==KStorageBufferBindingBase+2 &&
 	KIndirectResultBinding==KStorageBufferBindingBase+3 && KIndirectPixelsBinding==KStorageBufferBindingBase+4);
+static_assert(KIndirectAoBinding==KStorageBufferBindingBase+4 &&
+	KIndirectShadowTermsBinding==KStorageBufferBindingBase+5 &&
+	KIndirectContactBinding==KStorageBufferBindingBase+6);
 static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWords==8 &&
 	KDirectVersion==1 && KDirectHeaderWords==32 && KDirectPixelWords==4 &&
 	KIndirectVersion==1 && KIndirectHeaderWords==32 && KIndirectPixelWords==4);
 
 struct FIndirectPasses
 {
-	FRHIComputePipelineHandle Evaluate, Compose;
+	FRHIComputePipelineHandle Evaluate, Compose, EvaluateOcclusion, ComposeOcclusion;
 
 	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,std::string& Error)
 	{
 		const FComputePrograms Build{Render,Library,KIndirectWorkBlockBytes,Error};
-		return Build("GpuScene.Indirect.Evaluate",4,false,Evaluate) &&
-			Build("GpuScene.Indirect.Compose",5,false,Compose);
+		if (!Build("GpuScene.Indirect.Evaluate",4,false,Evaluate) ||
+			!Build("GpuScene.Indirect.Compose",5,false,Compose)) return false;
+		const FComputePrograms BuildOcclusion{Render,Library,KIndirectOcclusionWorkBlockBytes,Error};
+		return BuildOcclusion("GpuScene.Indirect.EvaluateOcclusion",5,false,EvaluateOcclusion) &&
+			BuildOcclusion("GpuScene.Indirect.ComposeOcclusion",7,false,ComposeOcclusion);
 	}
 
-	bool Add(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,FIndirectFrame& F) const
+	bool Add(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
+		FIndirectFrame& F) const
 	{
+		return AddInternal(G,Receiver,Visible,F,nullptr);
+	}
+
+	bool AddWithOcclusion(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
+		const FScreenSpaceOcclusionFrame& Occlusion,FIndirectFrame& F) const
+	{
+		return AddInternal(G,Receiver,Visible,F,&Occlusion);
+	}
+
+private:
+	bool AddInternal(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
+		FIndirectFrame& F,const FScreenSpaceOcclusionFrame* Occlusion) const
+	{
+		const bool UseAo = Occlusion && Occlusion->Desc.Gtao.Enabled;
+		const bool UseContact = Occlusion && Occlusion->Desc.ContactShadows.Enabled;
 		const U32 Pixels = F.Width*F.Height;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;
 		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
@@ -93,12 +149,33 @@ struct FIndirectPasses
 			Lo(F.TextureSnapshot),Hi(F.TextureSnapshot),Lo(F.Revision),Hi(F.Revision),
 			F.View,F.Width,F.Height,Lo(F.Sky.Revision),Hi(F.Sky.Revision),F.Sky.Present?1u:0u,
 			P[0],P[1],P[2],P[3],P[4],P[5],P[6]};
+		const FIndirectOcclusionWork OcclusionWork{Work,UseAo?1u:0u,UseContact?1u:0u,
+			Bits(Occlusion?Occlusion->Desc.Gtao.BentNormalWeight:0.0f),0u};
 		const U32 Groups = (Pixels+63u)/64u;
-		const FKernel Sky{Evaluate,{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance},
-			4,(1u<<2)|(1u<<3),{},{},Groups};
+		if (UseAo)
+		{
+			const FKernel Sky{EvaluateOcclusion,
+				{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance,Occlusion->AoPixels},
+				5,(1u<<2)|(1u<<3),{},{},Groups};
+			if (!Sky.Add(G,"Indirect.Evaluate",OcclusionWork)) return false;
+		}
+		else
+		{
+			const FKernel Sky{Evaluate,{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance},
+				4,(1u<<2)|(1u<<3),{},{},Groups};
+			if (!Sky.Add(G,"Indirect.Evaluate",Work)) return false;
+		}
+		if (UseContact)
+		{
+			const FKernel Sum{ComposeOcclusion,
+				{F.Irradiance,Visible.ShadowPixels,Visible.ShadowReport,F.Report,F.Pixels,
+				 Visible.ShadowTerms,Occlusion->ContactPixels},
+				7,(1u<<3)|(1u<<4),{},{},Groups};
+			return Sum.Add(G,"Indirect.Compose",OcclusionWork);
+		}
 		const FKernel Sum{Compose,{F.Irradiance,Visible.ShadowPixels,Visible.ShadowReport,F.Report,F.Pixels},
 			5,(1u<<3)|(1u<<4),{},{},Groups};
-		return Sky.Add(G,"Indirect.Evaluate",Work) && Sum.Add(G,"Indirect.Compose",Work);
+		return Sum.Add(G,"Indirect.Compose",Work);
 	}
 };
 } // namespace Maho::GpuScene::Detail::Indirect

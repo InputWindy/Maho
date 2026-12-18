@@ -1,0 +1,3 @@
+block OcclusionContactOut buffer writeonly binding 16 cppprefix OcclusionContactOut;
+
+uint Words[] as occContactOut;

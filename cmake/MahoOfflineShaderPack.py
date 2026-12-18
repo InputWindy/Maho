@@ -630,6 +630,46 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     )
     programs.append(("GpuScene.MotionVector.Export", STAGE_COMPUTE, "#version 450\n" + motion_vector))
 
+    # GTAO and screen-space contact shadows share the reverse-Z camera and
+    # report publication. Each pass adds only its own depth, surface and output
+    # bindings. The bent normal and AO are finally consumed by the two
+    # occlusion-aware indirect variants below.
+    occlusion_common = scene_part("ScreenSpaceOcclusionCommon", "GtaoWork", "OcclusionReport",
+                                  "OcclusionDepth")
+    gtao_integrate = occlusion_common + scene_part("GtaoIntegrate", "OcclusionPyramid",
+                                                   "OcclusionSurface", "OcclusionAoOut")
+    programs.append(("GpuScene.Occlusion.GtaoIntegrate", STAGE_COMPUTE,
+                     "#version 450\n" + gtao_integrate))
+    gtao_denoise = occlusion_common + scene_part("GtaoDenoise", "OcclusionDenoiseSurface",
+                                                 "OcclusionDenoiseIn", "OcclusionAoOut")
+    programs.append(("GpuScene.Occlusion.GtaoDenoise", STAGE_COMPUTE,
+                     "#version 450\n" + gtao_denoise))
+    contact_common = scene_part("ScreenSpaceOcclusionCommon", "ContactShadowWork",
+                                "OcclusionReport", "OcclusionDepth")
+    contact_shadow = contact_common + scene_part("ContactShadow", "LightTable", "OcclusionSurface",
+                                                 "OcclusionContactOut", "OcclusionLightGrid")
+    programs.append(("GpuScene.Occlusion.ContactShadow", STAGE_COMPUTE,
+                     "#version 450\n" + contact_shadow))
+
+    # Occlusion-aware indirect illumination keeps the original source and only
+    # enables the extra normal/AO and contact hooks. Omitting the defines
+    # compiles the original programs byte-for-byte.
+    evaluate_occlusion = ("#define IL_WITH_AO\n"
+                          + scene_part("IndirectCommon", "IndirectOcclusionWork", "IndirectReport")
+                          + scene_block("IndirectAo") + "\n"
+                          + scene_part("IndirectEvaluate", "IndirectSurface", "IndirectSurfaceReport",
+                                       "IndirectIrradiance"))
+    programs.append(("GpuScene.Indirect.EvaluateOcclusion", STAGE_COMPUTE,
+                     "#version 450\n" + evaluate_occlusion))
+    compose_occlusion = ("#define IL_WITH_CONTACT\n"
+                         + scene_part("IndirectCommon", "IndirectOcclusionWork", "IndirectResult")
+                         + scene_block("IndirectShadowTerms") + "\n"
+                         + scene_block("IndirectContact") + "\n"
+                         + scene_part("IndirectCompose", "IndirectRead", "IndirectShadow",
+                                      "IndirectShadowReport", "IndirectPixels"))
+    programs.append(("GpuScene.Indirect.ComposeOcclusion", STAGE_COMPUTE,
+                     "#version 450\n" + compose_occlusion))
+
     # ── 4. Atmosphere (10 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")

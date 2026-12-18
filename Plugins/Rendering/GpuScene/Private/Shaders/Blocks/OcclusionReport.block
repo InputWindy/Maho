@@ -1,0 +1,3 @@
+block OcclusionReport buffer binding 15 cppprefix OcclusionReport;
+
+uint Words[] as occReport;

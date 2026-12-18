@@ -1,0 +1,3 @@
+block OcclusionSurface buffer readonly binding 14 cppprefix OcclusionSurface;
+
+uint Words[] as occSurface;

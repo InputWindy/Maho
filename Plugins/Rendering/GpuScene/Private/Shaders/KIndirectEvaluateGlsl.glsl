@@ -18,6 +18,9 @@ bool ilSource() {
         ilSurfaceReport[14]!=ilSize()-ilSurfaceReport[13] ||
         ilSurfaceReport[19]>ilSurfaceReport[13]) return false;
     for (uint i=0u;i<10u;++i) if (ilSurfaceReport[i]!=words[i]) return false;
+#ifdef IL_WITH_AO
+    if (ilWork.AoEnabled==0u || uint(ilAo.length())<4u*ilSize()) return false;
+#endif
     if ((ilWork.SkyLo|ilWork.SkyHi)==0u || ilWork.Present>1u) return false;
     if (ilWork.Present==0u)
         for (uint i=16u;i<23u;++i) if (words[i]!=0u) return false;
@@ -52,16 +55,51 @@ vec3 ilEvaluate(uint pixel,out uint flags) {
     }
     if (ilWork.Present==0u) return vec3(0.0);
 
+#ifdef IL_WITH_AO
+    vec3 shadingNormal=n;
+    precise float ao=1.0;
+    if (ilWork.AoEnabled!=0u) {
+        uint aoBase=4u*pixel;
+        vec3 bent=uintBitsToFloat(uvec3(ilAo[aoBase],ilAo[aoBase+1u],ilAo[aoBase+2u]));
+        ao=uintBitsToFloat(ilAo[aoBase+3u]);
+        if (!(ao>=0.0 && ao<=1.0)) {
+            ilFault(64u);
+            ao=1.0;
+        }
+        if (any(isnan(bent)) || any(isinf(bent))) {
+            ilFault(64u);
+            bent=vec3(0.0);
+        }
+        float weight=clamp(uintBitsToFloat(ilWork.BentNormalWeightBits),0.0,1.0);
+        float blen=length(bent);
+        vec3 nDir=n/len;
+        if (weight>0.0 && blen>1e-6 && !isinf(blen) && !isnan(blen)) {
+            vec3 bn=bent/blen;
+            vec3 mixed=nDir+(bn-nDir)*weight;
+            precise float mlen=length(mixed);
+            if (mlen>1e-6 && !isinf(mlen) && !isnan(mlen))
+                shadingNormal=(mixed/mlen)*len;
+        }
+    }
+    #define IL_EVAL_NORMAL shadingNormal
+#else
+    #define IL_EVAL_NORMAL n
+#endif
+
     // Evaluate (1-|Ny|)/2 as (Nx^2+Nz^2)/(2*(1+|Ny|)) for N=n/len.
     // Keep the weak-side radiance inside both products so even a tiny
     // transverse component can receive energy from a bright hemisphere.
-    precise vec2 t=abs(n.xz)/len;
-    precise float divisor=2.0*(1.0+abs(n.y)/len);
+    precise vec2 t=abs(IL_EVAL_NORMAL.xz)/len;
+    precise float divisor=2.0*(1.0+abs(IL_EVAL_NORMAL.y)/len);
     precise float weight=dot(t,t)/divisor;
-    vec3 nearSide=n.y>=0.0?ilUpper:ilLower;
-    vec3 farSide=n.y>=0.0?ilLower:ilUpper;
+    vec3 nearSide=IL_EVAL_NORMAL.y>=0.0?ilUpper:ilLower;
+    vec3 farSide=IL_EVAL_NORMAL.y>=0.0?ilLower:ilUpper;
     precise vec3 weak=((farSide*t.x)*t.x+(farSide*t.y)*t.y)/divisor;
     precise vec3 irradiance=3.141592653589793*(nearSide*(1.0-weight)+weak);
+#ifdef IL_WITH_AO
+    irradiance*=ao;
+#endif
+#undef IL_EVAL_NORMAL
     if (!ilEnergy(irradiance)) {
         ilFault(4u);
         return vec3(0.0);

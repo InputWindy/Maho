@@ -5,6 +5,7 @@ maho_add_plugin(
 		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
 		Public/GpuScene/IVirtualShadowMap.h Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
 		Public/GpuScene/IFrameExport.h Public/GpuScene/IMotionVectorExport.h
+		Public/GpuScene/IScreenSpaceOcclusion.h
 	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
 		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
 		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
@@ -13,6 +14,8 @@ maho_add_plugin(
 		Private/VirtualShadowMap.h Private/DirectLighting.cpp Private/DirectPasses.h Private/DirectPublication.h
 		Private/IndirectLighting.cpp Private/IndirectPasses.h Private/IndirectPublication.h
 		Private/FrameExport.cpp Private/MotionVectorExport.cpp
+		Private/ScreenSpaceOcclusionPublication.h Private/ScreenSpaceOcclusionPasses.h
+		Private/ScreenSpaceOcclusion.cpp
 	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
 	PRIVATE_DEPS ShaderProgram.Interfaces
 )
@@ -110,4 +113,19 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/MotionVectorParams.block
 	Private/Shaders/Blocks/MotionVectorScene.block
 	Private/Shaders/Blocks/MotionVectorTasks.block
-	Private/Shaders/Blocks/MotionVectorDepth.block)
+	Private/Shaders/Blocks/MotionVectorDepth.block
+	Private/Shaders/Blocks/GtaoWork.block
+	Private/Shaders/Blocks/ContactShadowWork.block
+	Private/Shaders/Blocks/OcclusionDepth.block
+	Private/Shaders/Blocks/OcclusionPyramid.block
+	Private/Shaders/Blocks/OcclusionSurface.block
+	Private/Shaders/Blocks/OcclusionReport.block
+	Private/Shaders/Blocks/OcclusionAoOut.block
+	Private/Shaders/Blocks/OcclusionDenoiseSurface.block
+	Private/Shaders/Blocks/OcclusionDenoiseIn.block
+	Private/Shaders/Blocks/OcclusionContactOut.block
+	Private/Shaders/Blocks/OcclusionLightGrid.block
+	Private/Shaders/Blocks/IndirectOcclusionWork.block
+	Private/Shaders/Blocks/IndirectAo.block
+	Private/Shaders/Blocks/IndirectShadowTerms.block
+	Private/Shaders/Blocks/IndirectContact.block)
