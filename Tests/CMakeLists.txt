@@ -551,3 +551,5 @@ set_tests_properties("Guard.AssertionFailureIsReported" PROPERTIES
 	# through, which is a different bug and must not be hidden behind a matching self-test line.
 	FAIL_REGULAR_EXPRESSION "\\[       OK \\]"
 )
+
+maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)

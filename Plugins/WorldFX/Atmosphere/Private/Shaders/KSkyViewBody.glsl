@@ -9,10 +9,12 @@ layout(binding = 4) uniform sampler2D uTransmittanceLut;
 layout(binding = 5) uniform sampler2D uMultiScatteringLut;
 layout(binding = 20, rgba16f) uniform image2D uSkyViewLut;
 
-vec3 AtmosphereSampleSunTransmittance(float RadiusKm, float CosZenith)
+vec3 AtmosphereSampleSunTransmittance(float RadiusKm, float CosZenith, float PlanetRadiusKm,
+  float TopRadiusKm)
 {
-  float Altitude = RadiusKm - uLut.uGeometry.x;
-  return texture(uTransmittanceLut, AtmosphereTransmittanceUv(Altitude, CosZenith)).rgb;
+  float Altitude = RadiusKm - PlanetRadiusKm;
+  return texture(uTransmittanceLut,
+    AtmosphereTransmittanceUvEx(Altitude, CosZenith, PlanetRadiusKm, TopRadiusKm)).rgb;
 }
 
 void main()
@@ -26,12 +28,39 @@ void main()
 
   vec2  Uv = (vec2(Texel) + 0.5) / vec2(Size);
   vec3  Direction = AtmosphereSkyViewDirection(Uv);
-  float Radius    = uLut.uGeometry.x + uLut.uGeometry.z; // camera altitude
+  float PlanetRadius = max(uLut.uGeometry.x, 1.0);
+  float TopRadius    = max(uLut.uGeometry.y, PlanetRadius + 1.0e-3);
+  float Radius   = PlanetRadius + max(uLut.uGeometry.z, 0.0); // camera altitude
   vec3  SunDirection = normalize(uLut.uSunDirection.xyz);
   float CosSun = clamp(dot(Direction, SunDirection), -1.0, 1.0);
 
+  // High-altitude guard (`SkyAtmosphere.usf:183-202`): a camera above the top sphere is moved to the
+  // ray's entry point. A ray that never enters the atmosphere carries no sky radiance.
+  if (Radius > TopRadius)
+  {
+    float OldCos = clamp(Direction.y, -1.0, 1.0);
+    float NewCos = OldCos;
+    if (!AtmosphereMoveToTopAtmosphereEx(Radius, NewCos, TopRadius))
+    {
+      imageStore(uSkyViewLut, Texel, vec4(0.0, 0.0, 0.0, 1.0));
+      return;
+    }
+    float OldHorizontal = sqrt(max(1.0 - OldCos * OldCos, 0.0));
+    float NewHorizontal = sqrt(max(1.0 - NewCos * NewCos, 0.0));
+    if (OldHorizontal > 1.0e-6)
+    {
+      float Scale = NewHorizontal / OldHorizontal;
+      Direction = vec3(Direction.x * Scale, NewCos, Direction.z * Scale);
+    }
+    else
+    {
+      Direction = vec3(NewHorizontal, NewCos, 0.0);
+    }
+  }
+  Radius = clamp(Radius, PlanetRadius + 0.0005, TopRadius);
+
   bool  bHitGround = false;
-  float Length = AtmosphereRayLength(Radius, Direction.y, bHitGround);
+  float Length = AtmosphereRayLengthEx(Radius, Direction.y, PlanetRadius, TopRadius, bHitGround);
   if (!(Length > 0.0))
   {
     imageStore(uSkyViewLut, Texel, vec4(0.0, 0.0, 0.0, 1.0));
@@ -48,39 +77,53 @@ void main()
     vec3  Position = vec3(Direction.x * T, Radius + Direction.y * T, Direction.z * T);
     float Squared  = max(dot(Position, Position), 0.0);
     float SampleRadius = sqrt(Squared);
-    float Height = SampleRadius - uLut.uGeometry.x;
+    float Height = SampleRadius - PlanetRadius;
 
-    vec3 SigmaR = AtmosphereRayleighDensity(Height, uLut.uRayleighScattering.rgb);
-    vec3 SigmaM = AtmosphereMieDensity(Height, uLut.uMie.y);
+    vec3 SigmaR = AtmosphereRayleighDensityEx(Height, uLut.uRayleighScattering.rgb,
+      uLut.uRayleighScattering.w);
+    // Mie EXTINCTION attenuates; Mie SCATTERING scatters. The single-scattering albedo
+    // `uLut.uMie.x / uLut.uMie.y` is what `KMultiScatteringBody` and UE 5.6 use
+    // (`SkyAtmosphereCommon.ush:349`), so a Mie coefficient pair with absorption really darkens the sky.
+    vec3 SigmaMExt = AtmosphereMieDensityEx(Height, uLut.uMie.y, uLut.uMie.w);
+    vec3 SigmaMScat = AtmosphereMieDensityEx(Height, uLut.uMie.x, uLut.uMie.w);
     vec3 SigmaO = AtmosphereOzoneDensity(Height, uLut.uOzoneAbsorption.rgb);
-    vec3 SigmaT = SigmaR + SigmaM + SigmaO;
-    vec3 SigmaS = SigmaR + SigmaM;
+    vec3 SigmaT = SigmaR + SigmaMExt + SigmaO;
+    vec3 SigmaS = SigmaR + SigmaMScat;
 
     float MuSun = dot(Position, SunDirection) / max(SampleRadius, 1.0e-6);
-    vec3  SunT  = AtmosphereSampleSunTransmittance(SampleRadius, MuSun);
+    vec3  SunT  = AtmosphereSampleSunTransmittance(SampleRadius, MuSun, PlanetRadius, TopRadius);
 
     // Rayleigh + Mie single scattering with their own phase functions, plus the isotropic multiple
     // scattering the second LUT carries (that term is what fills the horizon in). The second LUT is
     // parameterised by the SUN's zenith cosine at the sample, not by the view direction.
     vec3 Phase = SigmaR * AtmosphereRayleighPhase(CosSun)
-      + SigmaM * AtmosphereHenyeyGreenstein(CosSun, uLut.uMie.z);
-    vec3 Multi = texture(uMultiScatteringLut, AtmosphereMultiScatteringUv(Height, MuSun)).rgb;
+      + SigmaMScat * AtmosphereHenyeyGreenstein(CosSun, uLut.uMie.z);
+    vec3 Multi = texture(uMultiScatteringLut,
+      AtmosphereMultiScatteringUvEx(Height, MuSun, PlanetRadius, TopRadius)).rgb;
 
-    Accumulated += ViewTransmittance * (Phase * SunT + Multi * SigmaS) * Step;
-    ViewTransmittance *= exp(-SigmaT * Step);
+    // Energy-conserving segment integral (UE `SkyAtmosphere.usf:753-760`):
+    //   Sint = (S - S * SampleT) / max(SigmaT, 1e-9)
+    // At a pure line integral a Riemann sum of `S * step` already conserves energy over a homogeneous
+    // slab, but the scattering source varies across the step (the sun transmittance and the density do);
+    // the exact segment integral is what keeps thin air from over-brightening as the step grows.
+    vec3 Source = Phase * SunT + Multi * SigmaS;
+    vec3 SampleT = exp(-SigmaT * Step);
+    vec3 SinT = (Source - Source * SampleT) / max(SigmaT, vec3(1.0e-9));
+    Accumulated += ViewTransmittance * SinT;
+    ViewTransmittance *= SampleT;
   }
 
   // ── THE GROUND HEMISPHERE: a ray that ends on the planet does not end at zero ────────────────────
   //
   // The LUT's V axis maps the WHOLE sphere, so its lower half IS the planet: `AtmosphereSkyViewDirection`
-  // hands back a downward direction for every texel below v == 0.5, `AtmosphereRayLength` stops the march
-  // at the ground and reports `bHitGround`. Without the term below, that half stores nothing but the
-  // AERIAL PERSPECTIVE of the last few hundred metres of air -- 1e-4 .. 1e-3 of the sun's illuminance,
-  // i.e. EXACTLY ZERO once an authored exposure window (DuskMarket locks minEv100 == maxEv100 == 7.15)
-  // maps it into 8 bits. A camera that sees past the end of the level's geometry -- a block floating over
-  // the void, the band between a finite ground plane and the true horizon -- then renders a hard pure
-  // black hole under a bright sky, and no project-side field can express it: the sky LUT had no value
-  // there at all.
+  // hands back a downward direction for every texel below v == 0.5, `AtmosphereRayLengthEx` stops the
+  // march at the ground and reports `bHitGround`. Without the term below, that half stores nothing but
+  // the AERIAL PERSPECTIVE of the last few hundred metres of air -- 1e-4 .. 1e-3 of the sun's
+  // illuminance, i.e. EXACTLY ZERO once an authored exposure window (DuskMarket locks minEv100 ==
+  // maxEv100 == 7.15) maps it into 8 bits. A camera that sees past the end of the level's geometry -- a
+  // block floating over the void, the band between a finite ground plane and the true horizon -- then
+  // renders a hard pure black hole under a bright sky, and no project-side field can express it: the
+  // sky LUT had no value there at all.
   //
   // The term is UE's GROUND BOUNCE, `Engine/Shaders/Private/SkyAtmosphere.usf:766-777`:
   //
@@ -108,7 +151,7 @@ void main()
     float HitRadius   = max(length(HitPosition), 1.0e-6);
     vec3  HitUp       = HitPosition / HitRadius;
     float HitCosSun   = dot(HitUp, SunDirection);
-    vec3  HitSunT     = AtmosphereSampleSunTransmittance(HitRadius, HitCosSun);
+    vec3  HitSunT     = AtmosphereSampleSunTransmittance(HitRadius, HitCosSun, PlanetRadius, TopRadius);
     Accumulated += HitSunT * ViewTransmittance * max(HitCosSun, 0.0) * uLut.uGeometry.w / KATM_PI;
   }
 
@@ -135,6 +178,11 @@ void main()
   // constant and, once auto exposure had normalised the lit geometry around it, showed 3-24/255 of pure
   // black sky. It is a UNIT defect, not a sky-colour one: the sky is a linear function of the sun.
   Accumulated *= uLut.uSunIlluminance.rgb;
+
+  if (any(isnan(Accumulated)) || any(isinf(Accumulated)))
+  {
+    Accumulated = vec3(0.0);
+  }
 
   // The sun DISC is deliberately absent: a 1-texel disc in a 192x108 atlas aliases into a firefly farm,
   // and the disc belongs to the host's sun/sprite stage anyway. The halo (the part that matters) is the

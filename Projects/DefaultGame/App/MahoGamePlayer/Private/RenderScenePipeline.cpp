@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <memory>
 #include <set>
 
 namespace Maho
@@ -450,6 +451,7 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 {
 	Error.clear();
 	auto* Service = GetService<GpuScene::IGpuScene>();
+	const bool bAtmosphere = Budget.SkyAtmosphere || Budget.VolumetricFog;
 	if (!Registered || LastEpoch || Current || !Factories.empty() || !Service || !Budget.MaxViews ||
 		(Budget.MaskSamples && (!Budget.MaxPixels || !Budget.AllowInspection)) ||
 		((Budget.Occlusion || Budget.LightSlots || Budget.RasterType!=GpuScene::ERasterType::Hardware) && !Budget.MaxPixels) ||
@@ -473,6 +475,8 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(Budget.TemporalAA && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
 		(Budget.TemporalAA && (!std::isfinite(Budget.ExposureScale) || Budget.ExposureScale<0.0f ||
 			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
+		(bAtmosphere && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
+		(Budget.VolumetricFog && !Budget.FroxelFog.bEnable) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
 	{
@@ -557,7 +561,46 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			}
 		}
 	}
-	if (Budget.TemporalAA)
+	if (bAtmosphere)
+	{
+		Atmosphere = GetAtmosphere();
+		if (!Atmosphere)
+		{
+			Error = "Atmosphere service missing";
+			return false;
+		}
+		if (!Atmosphere->IsInitialized())
+		{
+			FAtmosphereConfig Config;
+			Config.Params = Budget.AtmosphereParams;
+			Config.Fog = Budget.HeightFog;
+			Config.Froxel = Budget.FroxelFog;
+			if (!Atmosphere->Initialize(Config))
+			{
+				Atmosphere = nullptr;
+				Error = "Atmosphere initialization failed";
+				return false;
+			}
+			OwnsAtmosphere = true;
+		}
+		else
+		{
+			const FAtmosphereConfig Live = Atmosphere->GetConfig();
+			if ((Budget.SkyAtmosphere && !Live.AerialPerspective.bEnable) ||
+				(Budget.VolumetricFog && !Live.Froxel.bEnable))
+			{
+				Atmosphere = nullptr;
+				Error = "Atmosphere service lacks the requested sky or fog volume";
+				return false;
+			}
+			PreviousAtmosphereParams = Atmosphere->GetParams();
+			PreviousHeightFog = Atmosphere->GetHeightFogParams();
+			RestoreAtmosphereParameters = true;
+		}
+		Atmosphere->SetParams(Budget.AtmosphereParams);
+		Atmosphere->SetHeightFogParams(Budget.HeightFog);
+	}
+	if (Budget.TemporalAA || bAtmosphere)
 	{
 		GpuScene::FFrameExportDesc Export;
 		Export.ExposureScale = Budget.ExposureScale;
@@ -567,6 +610,9 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			if (Error.empty()) Error = "Frame export initialization failed";
 			return false;
 		}
+	}
+	if (Budget.TemporalAA)
+	{
 		PostProcess = GetPostProcess();
 		if (!PostProcess)
 		{
@@ -602,6 +648,25 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	GeometryStream.Shutdown();
 	TextureStream.Shutdown();
 	bool Lanes = true;
+	// The atmosphere service owns LUTs, Froxel volumes and their history. Only
+	// a service this pipeline initialized may be shut down; a pre-existing one
+	// gets the parameters it was running with restored.
+	if (Atmosphere)
+	{
+		if (OwnsAtmosphere) Atmosphere->Shutdown();
+		else if (RestoreAtmosphereParameters)
+		{
+			Atmosphere->SetParams(PreviousAtmosphereParams);
+			Atmosphere->SetHeightFogParams(PreviousHeightFog);
+		}
+	}
+	Atmosphere = nullptr;
+	OwnsAtmosphere = false;
+	RestoreAtmosphereParameters = false;
+	PreviousAtmosphereParams = {};
+	PreviousHeightFog = {};
+	AtmospherePrevious.clear();
+	AtmosphereHistoryValid = false;
 	// The frame export owns a compute pipeline and the post-process service
 	// owns its history/pyramid textures. Both must close BEFORE the renderer
 	// measures live resources, and only a service this pipeline initialized
@@ -749,8 +814,15 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 							if (!IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
 									Frame.Sky,Request.InspectViews,Indirect,Failure) ||
 								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
-									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)) ||
-								(Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I)))
+									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)))
+								return false;
+							if (Views.SkyAtmosphere || Views.VolumetricFog)
+							{
+								if (!RecordAtmosphere(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I))
+									return false;
+							}
+							else if (Views.TemporalAA &&
+								!RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I,{},{}))
 								return false;
 						}
 					}
@@ -769,7 +841,7 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 
 bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const GpuScene::FView& Camera,
 	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request,
-	FSceneSubmission& Frame, std::size_t ViewIndex)
+	FSceneSubmission& Frame, std::size_t ViewIndex, FRDGTextureHandle ExportedColor, FRDGTextureHandle ExportedDepth)
 {
 	if (!FrameExport || !PostProcess)
 	{
@@ -785,26 +857,34 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	// recorded: a rejected graph rolls this transaction back instead of
 	// leaking the frame into the next history lookup.
 	PostProcess->TrackFrame(Graph,Slot);
-	FRHITextureDesc ColorDesc;
-	ColorDesc.Width = Camera.Width;
-	ColorDesc.Height = Camera.Height;
-	ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
-	ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
-	ColorDesc.DebugName = "Scene.Taa.HdrColor";
-	FRHITextureDesc DepthDesc;
-	DepthDesc.Width = Camera.Width;
-	DepthDesc.Height = Camera.Height;
-	DepthDesc.Format = ERHIFormat::R32_SFloat;
-	DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
-	DepthDesc.DebugName = "Scene.Taa.Depth";
 	FRHITextureDesc LdrDesc;
 	LdrDesc.Width = Camera.Width;
 	LdrDesc.Height = Camera.Height;
 	LdrDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
 	LdrDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
 	LdrDesc.DebugName = "Scene.Taa.Ldr";
-	const auto HdrColor = Graph.CreateTransientTexture(ColorDesc);
-	const auto DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+	FRDGTextureHandle HdrColor = ExportedColor;
+	FRDGTextureHandle DepthTexture = ExportedDepth;
+	// A caller that already ran the shared FrameExport (the atmosphere path)
+	// hands both targets in; TAA then owns only its LDR resolve target.
+	const bool bExported = HdrColor.IsValid() && DepthTexture.IsValid();
+	if (!bExported)
+	{
+		FRHITextureDesc ColorDesc;
+		ColorDesc.Width = Camera.Width;
+		ColorDesc.Height = Camera.Height;
+		ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+		ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+		ColorDesc.DebugName = "Scene.Taa.HdrColor";
+		FRHITextureDesc DepthDesc;
+		DepthDesc.Width = Camera.Width;
+		DepthDesc.Height = Camera.Height;
+		DepthDesc.Format = ERHIFormat::R32_SFloat;
+		DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+		DepthDesc.DebugName = "Scene.Taa.Depth";
+		HdrColor = Graph.CreateTransientTexture(ColorDesc);
+		DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+	}
 	const auto LdrColor = Graph.CreateTransientTexture(LdrDesc);
 	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !LdrColor.IsValid())
 	{
@@ -813,7 +893,8 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	}
 	// The export reads the exact Depth / Indirect publications of this
 	// camera and scales the linear irradiance to a binary16-safe range.
-	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
+	if (!bExported && !FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,
+		Views.ExposureScale,Failure))
 		return false;
 	FMat4 Rotation, Projection;
 	if (!Camera.Matrices(Rotation,Projection))
@@ -887,6 +968,218 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	return true;
 }
 
+bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot,
+	const GpuScene::FView& Camera, const GpuScene::FDepthFrame& Depth,
+	const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request, FSceneSubmission& Frame,
+	std::size_t ViewIndex)
+{
+	if (!Atmosphere || !Atmosphere->IsInitialized() || !FrameExport)
+	{
+		Failure = "Atmosphere resources are not initialized";
+		return false;
+	}
+	if (ViewIndex>=Frame.AtmosphereViews.size())
+	{
+		Failure = "Atmosphere view publication is not prepared";
+		return false;
+	}
+	// Snapshot the module's LUT/Froxel/history state in this graph
+	// transaction. A rejected frame rolls the snapshot back instead of
+	// leaking into the next history lookup.
+	Atmosphere->TrackFrame(Graph,Slot);
+	FRHITextureDesc ColorDesc;
+	ColorDesc.Width = Camera.Width;
+	ColorDesc.Height = Camera.Height;
+	ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+	ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "Scene.Atmosphere.HdrColor";
+	FRHITextureDesc DepthDesc;
+	DepthDesc.Width = Camera.Width;
+	DepthDesc.Height = Camera.Height;
+	DepthDesc.Format = ERHIFormat::R32_SFloat;
+	DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	DepthDesc.DebugName = "Scene.Atmosphere.Depth";
+	FRHITextureDesc FogDesc;
+	FogDesc.Width = Camera.Width;
+	FogDesc.Height = Camera.Height;
+	FogDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+	FogDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled
+		| ERHITextureUsage::TransferSrc;
+	FogDesc.DebugName = "Scene.Atmosphere.FoggedHdr";
+	const auto HdrColor = Graph.CreateTransientTexture(ColorDesc);
+	const auto DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+	const auto FoggedHdr = Graph.CreateTransientTexture(FogDesc);
+	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !FoggedHdr.IsValid())
+	{
+		Failure = "Atmosphere transient texture budget exhausted";
+		return false;
+	}
+	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
+		return false;
+
+	FMat4 Rotation, Projection;
+	if (!Camera.Matrices(Rotation,Projection))
+	{
+		Failure = "Atmosphere camera is degenerate";
+		return false;
+	}
+	const FMat4 ViewProj = Projection*FMat4::LookAt(Camera.Position,Camera.Target,FVec3{0.0f,1.0f,0.0f});
+	FAtmosphereFrameDesc Desc{};
+	Desc.ViewProj = ViewProj;
+	Desc.CameraPosition = Camera.Position;
+	// `FView::Matrices` returns the translation-free LookAt rotation, whose
+	// rows are `[right; up; back]`.
+	Desc.CameraRight = FVec3{ Rotation.At(0,0), Rotation.At(1,0), Rotation.At(2,0) };
+	Desc.CameraUp = FVec3{ Rotation.At(0,1), Rotation.At(1,1), Rotation.At(2,1) };
+	Desc.CameraForward = FVec3{ -Rotation.At(0,2), -Rotation.At(1,2), -Rotation.At(2,2) };
+	const float Aspect = static_cast<float>(Camera.Width)/static_cast<float>(Camera.Height);
+	const float TanHalfY = std::tan((std::max)(Camera.FovYRadians,1.0e-3f)*0.5f);
+	Desc.TanHalfFovY = TanHalfY;
+	Desc.TanHalfFovX = TanHalfY*Aspect;
+	Desc.NearZ = Camera.NearZ;
+	Desc.FarZ = Camera.FarZ;
+	Desc.ViewportWidth = Camera.Width;
+	Desc.ViewportHeight = Camera.Height;
+	const FVec3 Sun = (Views.AtmosphereParams.SunDirection.LengthSq() > 1.0e-8f)
+		? Views.AtmosphereParams.SunDirection.Normalized() : FVec3{ 0.0f, 1.0f, 0.0f };
+	Desc.SunDirection = Sun;
+	Desc.SunIlluminance = Views.AtmosphereParams.SunIlluminance;
+	Desc.Fog = Views.HeightFog;
+	Desc.Fog.SunDirection = Sun;
+	Desc.MieAnisotropyG = Views.AtmosphereParams.MieAnisotropyG;
+	const auto Previous = AtmospherePrevious.find(Camera.View);
+	const bool Stored = Previous!=AtmospherePrevious.end() && Previous->second.bValid;
+	const bool Cut = std::ranges::find(Request.CameraCuts,Camera.View)!=Request.CameraCuts.end();
+	const bool Reset = Request.ResetVolumetricFogHistory || Cut || !Stored ||
+		Previous->second.Width!=Camera.Width || Previous->second.Height!=Camera.Height
+		|| !AtmosphereHistoryValid;
+	Desc.PrevViewProj = Stored ? Previous->second.ViewProj : ViewProj;
+	Desc.FrameIndex = Stored ? Previous->second.FrameIndex+1u : 0u;
+	// The Froxel history is one volume per module, so it can only be
+	// reprojected safely when this frame carries a single camera. Multi-view
+	// submissions take the current frame (no cross-view contamination).
+	Desc.bEnableTemporalReprojection = Views.VolumetricFog && Views.VolumetricFogTemporal
+		&& Frame.ViewIds.size()==1u;
+	Desc.bResetVolumetricFogHistory = Reset;
+
+	// The frame's local lights: the volume carries at most 64. Convert the
+	// active GpuScene light table (nearest-first as published) into the
+	// atmosphere descriptor; directional and environment rows are not local
+	// sources. The shared vector keeps the span alive until the pass runs.
+	const auto LocalLights = std::make_shared<std::vector<FAtmosphereLocalLightDesc>>();
+	const std::span<const GpuScene::FLight> ActiveLights = Request.Lights
+		? *Request.Lights : LightCatalog.Defaults();
+	LocalLights->reserve((std::min)(ActiveLights.size(),
+		static_cast<std::size_t>(KAtmosphereMaxLocalLights)));
+	for (const GpuScene::FLight& Light : ActiveLights)
+	{
+		if (LocalLights->size() >= static_cast<std::size_t>(KAtmosphereMaxLocalLights)) break;
+		if (Light.LightType!=1u && Light.LightType!=2u) continue;
+		FAtmosphereLocalLightDesc Converted{};
+		Converted.Position = Light.Position;
+		Converted.Radius = (std::max)(Light.Radius,0.01f);
+		// The authored intensity is in its UE unit; the atmosphere's local
+		// light carries radiance. `AtmosphereLumensToPointRadiance` is the
+		// engine's one calibration for those four punctual units (a punctual
+		// `Lux` is the importer's `Unitless` fallback, exactly as the direct
+		// light path does). `VolumetricScatteringIntensity` is this light's own
+		// share of the Froxel medium.
+		const EAtmosphereLightUnitType Unit = (Light.IntensityUnit <= 3u)
+			? static_cast<EAtmosphereLightUnitType>(Light.IntensityUnit)
+			: EAtmosphereLightUnitType::Unitless;
+		Converted.Color = Light.Color;
+		Converted.Intensity = AtmosphereLumensToPointRadiance(Light.Intensity, Unit)
+			* (std::max)(Light.VolumetricScatteringIntensity, 0.0f);
+		Converted.bSpotLight = Light.LightType==2u;
+		if (Converted.bSpotLight)
+		{
+			const FVec3 Direction = Light.Direction.Normalized();
+			Converted.Direction = (Direction.LengthSq() > 1.0e-8f) ? Direction : FVec3{ 0.0f, -1.0f, 0.0f };
+			Converted.OuterConeAngleRad = (std::max)(Light.OuterConeDegrees,0.0f)*(KPi/180.0f);
+			Converted.InnerConeAngleRad = (std::min)((std::max)(Light.InnerConeDegrees,0.0f)*(KPi/180.0f),
+				Converted.OuterConeAngleRad);
+		}
+		Converted.ProjectionWeight = 1.0f;
+		LocalLights->push_back(Converted);
+	}
+	Desc.LocalLights = std::span<const FAtmosphereLocalLightDesc>(LocalLights->data(),LocalLights->size());
+
+	auto& Publication = Frame.AtmosphereViews[ViewIndex];
+	Publication.ViewProj = ViewProj;
+	Publication.Width = Camera.Width;
+	Publication.Height = Camera.Height;
+	Publication.FrameIndex = Desc.FrameIndex;
+	Publication.bValid = true;
+
+	const bool bSky = Views.SkyAtmosphere;
+	const bool bFog = Views.VolumetricFog;
+	const FAtmosphereCaptureFn Capture = Request.AtmosphereCapture;
+	const std::uint32_t Width = Camera.Width, Height = Camera.Height, View = Camera.View;
+	IRHI* const Device = &Rhi;
+	IAtmosphereService* const Service = Atmosphere;
+	if (!Graph.AddPass("Atmosphere.Compose",[=](IRDGPassBuilder& B)->FRDGExecuteFn
+		{
+			(void)LocalLights; // hold the light table alive across the graph's setup/execute split
+			B.ReadTexture(HdrColor,ERHITextureState::ShaderRead);
+			B.ReadTexture(DepthTexture,ERHITextureState::ShaderRead);
+			B.WriteTexture(FoggedHdr,ERHITextureState::ColorAttachment);
+			return [=](const FRDGPassContext& C)
+			{
+				(void)LocalLights;
+				// The ApplyFog shader always carries the SkyViewLut binding; even a fog-only frame
+				// must leave that image in ShaderRead or Vulkan validation reports the draw. The LUT
+				// bake is the plugin's own transition authority, so it runs whenever either switch is on.
+				if (bSky || bFog)
+				{
+					if (!Service->UpdatePrecomputedLuts(*Device,C.CommandList))
+					{
+						C.CommandList.FailRecording();
+						return;
+					}
+				}
+				if (bSky && !Service->RenderAerialPerspectiveVolume(Desc,*Device,C.CommandList))
+				{
+					C.CommandList.FailRecording();
+					return;
+				}
+				if (bFog && !Service->RenderFroxelVolume(Desc,*Device,C.CommandList))
+				{
+					C.CommandList.FailRecording();
+					return;
+				}
+				FAtmosphereFogPassDesc FogDesc{};
+				FogDesc.Frame = Desc;
+				FogDesc.SceneColor = C.GetRHITexture(HdrColor);
+				FogDesc.DepthTexture = C.GetRHITexture(DepthTexture);
+				FogDesc.ColorTarget = C.GetRHITexture(FoggedHdr);
+				FogDesc.ColorFormat = ERHIFormat::R16G16B16A16_SFloat;
+				FogDesc.bCompositeSkyOnFarDepth = bSky;
+				FogDesc.bApplyAerialPerspective = bSky;
+				if (!Service->RecordApplyFog(*Device,C.CommandList,FogDesc))
+				{
+					C.CommandList.FailRecording();
+					return;
+				}
+				if (Capture)
+				{
+					const FRHITextureHandle Color = C.GetRHITexture(FoggedHdr);
+					const FRHITextureHandle DepthHandle = C.GetRHITexture(DepthTexture);
+					const FAtmosphereCapture Observation{View,Width,Height,Color,DepthHandle};
+					if (!Color.IsValid() || !Capture(C.CommandList,Observation))
+						C.CommandList.FailRecording();
+				}
+			};
+		}).IsValid())
+	{
+		Failure = "Atmosphere pass recording failed";
+		return false;
+	}
+	if (Views.TemporalAA
+		&& !RecordTaa(Graph,Slot,Camera,Depth,Indirect,Request,Frame,ViewIndex,FoggedHdr,DepthTexture))
+		return false;
+	return true;
+}
+
 void FRenderScenePipeline::SetupPasses(IRDGBuilder& Graph, const FFrameAdvance& Adv)
 {
 	Recorded = Current && Current->Frame == Adv.Frame && Input && Record(Graph,Adv.Slot,*Input,*Current);
@@ -955,6 +1248,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			}
 		}
 		if (Views.TemporalAA) Out.TaaViews.resize(Out.ViewIds.size());
+		if (Views.SkyAtmosphere || Views.VolumetricFog) Out.AtmosphereViews.resize(Out.ViewIds.size());
 		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
 			Request.SurfaceConsumers || Request.DirectConsumers || Request.IndirectConsumers || Request.Consumers;
 		Out.Batch = Flow.Next();
@@ -971,6 +1265,13 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 	// that deduplicate during scene publication need no actual scatter.
 	const bool Bootstrap = !LastEpoch;
 	const bool Scatter = Out.Delta.Batch.Rebuild || !Out.Delta.Batch.Changes.empty();
+	const bool AtmospherePasses = Views.SkyAtmosphere || Views.VolumetricFog;
+	// One shared FrameExport writes the HDR colour + depth (two targets, one
+	// pass); the atmosphere consumes them into one extra target and pass, and
+	// TAA adds only its LDR target and pass. The TAA-only frame keeps the
+	// pre-existing {Textures=3, Passes=1} budget exactly.
+	const std::uint64_t ExportTextures = 2u + (AtmospherePasses ? 1u : 0u) + (Views.TemporalAA ? 1u : 0u);
+	const std::uint64_t ExportPasses = (AtmospherePasses ? 1u : 0u) + (Views.TemporalAA ? 1u : 0u);
 	Out.Planned = GeometryGpu::ResidencyPlan(Bootstrap);
 	if ((TextureDevice && !AccumulateScenePlan(Out.Planned,TextureGpu::ResidencyPlan(Bootstrap))) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::ScenePlan(Bootstrap,Scatter,Request.Inspect)) ||
@@ -979,8 +1280,10 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
-		(Views.TemporalAA && (!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
-			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,3,1},Out.IndirectLights.size()))) ||
+		((AtmospherePasses || Views.TemporalAA) &&
+			(!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
+			 !AccumulateScenePlan(Out.Planned,FRDGPlan{0,ExportTextures,ExportPasses},
+				Out.IndirectLights.size()))) ||
 		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))
 		return Fail("Scene graph declaration count overflow");
 	if (Views.MaxPixels)
@@ -1035,6 +1338,13 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 	if (Views.TemporalAA)
 		for (std::size_t I=0; I<Out.ViewIds.size(); ++I)
 			TaaPrevious[Out.ViewIds[I]] = Out.TaaViews[I];
+	if (Views.SkyAtmosphere || Views.VolumetricFog)
+	{
+		for (std::size_t I=0; I<Out.ViewIds.size(); ++I)
+			AtmospherePrevious[Out.ViewIds[I]] = Out.AtmosphereViews[I];
+		AtmosphereHistoryValid = Views.VolumetricFog && Views.VolumetricFogTemporal
+			&& Out.ViewIds.size()==1u;
+	}
 	if (Views.Occlusion)
 	{
 		PreviousViews.clear();
@@ -1064,6 +1374,7 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 		Frame.DirectLights.size()!=(Views.DirectLighting?Frame.ViewIds.size():0) ||
 		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
 		(Views.TemporalAA && Frame.TaaViews.size()!=Frame.ViewIds.size()) ||
+		((Views.SkyAtmosphere || Views.VolumetricFog) && Frame.AtmosphereViews.size()!=Frame.ViewIds.size()) ||
 		Frame.RasterLanes.size()!=Frame.Depths.size() ||
 		(Views.MaxViews && Frame.Vertices.empty()))
 	{

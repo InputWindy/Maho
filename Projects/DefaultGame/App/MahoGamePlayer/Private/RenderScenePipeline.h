@@ -3,6 +3,7 @@
 /// and docs/ue_distill/{RenderGraphCapacity,RenderViewStreaming}.md.
 #pragma once
 
+#include <Atmosphere/IAtmosphere.h>
 #include <GeometryGpu/GeometryStream.h>
 #include <GpuScene/IDirectLighting.h>
 #include <GpuScene/IFrameExport.h>
@@ -155,6 +156,16 @@ struct FTaaViewState
 	bool bValid{};
 };
 
+/// One view's last ACCEPTED atmosphere publication (camera projection plus the
+/// frame phase). Like the TAA state it advances only after the receipt is
+/// accepted, so a rejected graph cannot poison the next frame's history.
+struct FAtmosphereViewState
+{
+	FMat4 ViewProj = FMat4::Identity();
+	std::uint32_t Width{}, Height{}, FrameIndex{};
+	bool bValid{};
+};
+
 /// Diagnostic-only observation of one resolved frame. The linear HDR handle
 /// is PostProcess::GetTaaColorTexture() and Ldr is the tone-mapped target.
 /// Calling it from the TAA pass records transfers inside the current
@@ -167,6 +178,17 @@ struct FTaaCapture
 };
 
 using FTaaCaptureFn = std::function<bool(IRHICommandList&, const FTaaCapture&)>;
+
+/// Diagnostic-only observation of one atmosphere/fog frame: the linear HDR
+/// colour after the sky + fog composite and the exported R32 depth. Production
+/// frames leave the callback empty.
+struct FAtmosphereCapture
+{
+	std::uint32_t View{}, Width{}, Height{};
+	FRHITextureHandle Color{}, Depth{};
+};
+
+using FAtmosphereCaptureFn = std::function<bool(IRHICommandList&, const FAtmosphereCapture&)>;
 
 struct FSceneRequest
 {
@@ -203,6 +225,11 @@ struct FSceneRequest
 	/// Optional observation of the resolved linear HDR / LDR targets. Empty
 	/// on production frames; a host that captures records its own transfer.
 	FTaaCaptureFn TaaCapture;
+	/// Adopts this frame verbatim into the volumetric-fog history (a cut, a
+	/// diagnostic restart, a dimension change).
+	bool ResetVolumetricFogHistory = false;
+	/// Optional observation of the post-atmosphere/fog HDR colour and depth.
+	FAtmosphereCaptureFn AtmosphereCapture;
 };
 
 struct FSceneSubmission
@@ -231,6 +258,9 @@ struct FSceneSubmission
 	// Temporal-AA publications of this submission's cameras in camera order,
 	// committed to the cross-frame table only when the receipt is accepted.
 	std::vector<FTaaViewState> TaaViews;
+	// Atmosphere/fog publications of this submission's cameras, committed to
+	// the cross-frame table only when the receipt is accepted.
+	std::vector<FAtmosphereViewState> AtmosphereViews;
 };
 
 struct FSceneFeedback
@@ -279,6 +309,20 @@ struct FSceneViewBudget
 	float ExposureScale = 1.0f;
 	/// Halton(2, 3) phases the caller's jitter advances through (`1..16`).
 	std::uint32_t TaaJitterPhases = KPostProcessDefaultJitterPhases;
+	/// Physical sky background + camera aerial perspective. Off by default so
+	/// an existing frame is byte-for-byte identical (no service lookup, no
+	/// transient target, no extra RDG pass).
+	bool SkyAtmosphere = false;
+	/// 3D Froxel volumetric fog. Off by default for the same reason.
+	bool VolumetricFog = false;
+	/// The physical sky parameters used when `SkyAtmosphere` is enabled.
+	FAtmosphereParams AtmosphereParams{};
+	/// The analytic height-fog parameters used by the Froxel/apply pass.
+	FHeightFogParams HeightFog{};
+	/// The Froxel grid configuration (used when `VolumetricFog` is enabled).
+	FFroxelFogConfig FroxelFog{};
+	/// Temporal reprojection inside the Froxel volume (single-view frames).
+	bool VolumetricFogTemporal = true;
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -324,6 +368,9 @@ private:
 	void SetupPasses(IRDGBuilder&, const FFrameAdvance&) override;
 	bool Record(IRDGBuilder&, std::size_t Slot, const FSceneRequest&, FSceneSubmission&);
 	bool RecordTaa(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
+		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex,
+		FRDGTextureHandle ExportedColor, FRDGTextureHandle ExportedDepth);
+	bool RecordAtmosphere(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
 		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex);
 	void RouteDepths(FSceneSubmission&) const;
 	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);
@@ -357,6 +404,13 @@ private:
 	bool OwnsPostProcess{};
 	bool RestorePostParameters{};
 	FPostProcessParams PreviousPostParameters{};
+	IAtmosphereService* Atmosphere = nullptr;
+	bool OwnsAtmosphere{};
+	bool RestoreAtmosphereParameters{};
+	FAtmosphereParams PreviousAtmosphereParams{};
+	FHeightFogParams PreviousHeightFog{};
+	std::map<U32,FAtmosphereViewState> AtmospherePrevious; // Last accepted sky/fog projection per view.
+	bool AtmosphereHistoryValid{}; // The module's single Froxel history reflects the last accepted frame.
 	FViewDecision ObserveDecision;
 	FSceneViewBudget Views;
 	U64 TextureEpoch{};

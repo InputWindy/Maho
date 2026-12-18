@@ -12,7 +12,8 @@ layout(binding = 20, rgba16f) uniform image2D uMultiScatteringLut;
 vec3 AtmosphereSampleSunTransmittance(float RadiusKm, float CosZenith)
 {
   float Altitude = RadiusKm - uLut.uGeometry.x;
-  return texture(uTransmittanceLut, AtmosphereTransmittanceUv(Altitude, CosZenith)).rgb;
+  return texture(uTransmittanceLut,
+    AtmosphereTransmittanceUvEx(Altitude, CosZenith, uLut.uGeometry.x, uLut.uGeometry.y)).rgb;
 }
 
 // The first-order in-scatter along one ray, and the fraction of the light the medium re-scatters.
@@ -34,7 +35,8 @@ vec3 AtmosphereMarchSingleScattering(float RadiusKm, vec3 Direction, vec3 SunDir
 {
   OutMultiScatAs1 = vec3(0.0);
   bool  bHitGround = false;
-  float Length = AtmosphereRayLength(RadiusKm, Direction.y, bHitGround);
+  float Length = AtmosphereRayLengthEx(RadiusKm, Direction.y, uLut.uGeometry.x, uLut.uGeometry.y,
+    bHitGround);
   if (!(Length > 0.0))
   {
     return vec3(0.0);
@@ -53,8 +55,9 @@ vec3 AtmosphereMarchSingleScattering(float RadiusKm, vec3 Direction, vec3 SunDir
     float Squared  = max(dot(Position, Position), 0.0);
     float Radius   = sqrt(Squared);
     float Height   = Radius - uLut.uGeometry.x;
-    vec3  SigmaR = AtmosphereRayleighDensity(Height, uLut.uRayleighScattering.rgb);
-    vec3  SigmaM = AtmosphereMieDensity(Height, uLut.uMie.y);
+    vec3  SigmaR = AtmosphereRayleighDensityEx(Height, uLut.uRayleighScattering.rgb,
+      uLut.uRayleighScattering.w);
+    vec3  SigmaM = AtmosphereMieDensityEx(Height, uLut.uMie.y, uLut.uMie.w);
     vec3  SigmaO = AtmosphereOzoneDensity(Height, uLut.uOzoneAbsorption.rgb);
     vec3  SigmaT = SigmaR + SigmaM + SigmaO;
     // Scattering only (Mie extinction carries absorption: the single-scattering albedo is sigma_s/sigma_t).
@@ -102,8 +105,11 @@ void main()
   }
 
   vec2  Uv     = (vec2(Texel) + 0.5) / vec2(Size);
-  float Radius = uLut.uGeometry.x + Uv.x * (uLut.uGeometry.y - uLut.uGeometry.x);
-  float Mu     = Uv.y * 2.0 - 1.0;
+  float PlanetRadius = max(uLut.uGeometry.x, 1.0);
+  float TopRadius    = max(uLut.uGeometry.y, PlanetRadius + 1.0e-3);
+  float Radius = clamp(PlanetRadius + Uv.x * (TopRadius - PlanetRadius), PlanetRadius + 0.0005,
+    TopRadius);
+  float Mu     = clamp(Uv.y * 2.0 - 1.0, -1.0, 1.0);
   // The LUT is parameterised by the sun's LOCAL zenith cosine, so the sun sits in the local (x, y) plane.
   vec3  LocalSun = vec3(sqrt(max(1.0 - Mu * Mu, 0.0)), Mu, 0.0);
   int   Steps = int(uLut.uMultiScattering.z);
@@ -130,6 +136,9 @@ void main()
   // `InScatteredLuminance` (`SkyAtmosphere.usf:1243`) and `MultiScatAs1` (`:1240`), the series' ratio.
   vec3 InScatteredLuminance = InScatteredSum * InvDirections;
   vec3 MultiScatAs1         = MultiScatAs1Sum * InvDirections;
+  // UE `SkyAtmosphere.usf:732-735`: `MultiScatAs1` can exceed 1 at a horizon-saturating ray, which makes
+  // the geometric series diverge; the 5-term sum needs this upper bound to stay finite.
+  MultiScatAs1 = min(max(MultiScatAs1, vec3(0.0)), vec3(0.99));
 
   // ── THE GEOMETRIC SERIES, unrolled to five terms: 1 + r + r^2 + r^3 + r^4 ──────────────────────────
   //
@@ -147,6 +156,10 @@ void main()
   // world's sky had to be crushed by auto exposure to stay on screen.
   vec3 R2  = MultiScatAs1 * MultiScatAs1;
   vec3 Psi = InScatteredLuminance * (1.0 + MultiScatAs1 + R2 + MultiScatAs1 * R2 + R2 * R2);
+  if (any(isnan(Psi)) || any(isinf(Psi)))
+  {
+    Psi = vec3(0.0);
+  }
 
-  imageStore(uMultiScatteringLut, Texel, vec4(Psi, 1.0));
+  imageStore(uMultiScatteringLut, Texel, vec4(max(Psi, vec3(0.0)), 1.0));
 }

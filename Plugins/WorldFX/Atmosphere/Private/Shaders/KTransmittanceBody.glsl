@@ -17,12 +17,23 @@ void main()
   }
 
   vec2  Uv       = (vec2(Texel) + 0.5) / vec2(Size);
-  float Altitude = AtmosphereTransmittanceAltitudeKm(Uv.x);
+  float PlanetRadius = max(uLut.uGeometry.x, 1.0);
+  float TopRadius    = max(uLut.uGeometry.y, PlanetRadius + 1.0e-3);
+  float Altitude = AtmosphereTransmittanceAltitudeKmEx(Uv.x, PlanetRadius, TopRadius);
   float CosZenith = AtmosphereTransmittanceCosZenith(Uv.y);
-  float Radius   = uLut.uGeometry.x + Altitude;
+  float Radius   = max(PlanetRadius + max(Altitude, 0.0), PlanetRadius + 0.0005);
+
+  // High-altitude guard: the LUT's altitude axis reaches the top sphere, and a caller may place the
+  // camera / a horizon ray above it. Move the origin to the atmosphere's top along the view ray; a ray
+  // that never enters the atmosphere transmits everything.
+  if (!AtmosphereMoveToTopAtmosphereEx(Radius, CosZenith, TopRadius))
+  {
+    imageStore(uTransmittanceLut, Texel, vec4(1.0));
+    return;
+  }
 
   bool  bHitGround = false;
-  float Length     = AtmosphereRayLength(Radius, CosZenith, bHitGround);
+  float Length     = AtmosphereRayLengthEx(Radius, CosZenith, PlanetRadius, TopRadius, bHitGround);
   if (!(Length > 0.0))
   {
     imageStore(uTransmittanceLut, Texel, vec4(1.0));
@@ -36,12 +47,18 @@ void main()
   {
     float T = (float(Index) + 0.5) * Step;
     float Squared = max(T * T + 2.0 * T * Radius * CosZenith + Radius * Radius, 0.0);
-    float Height  = sqrt(Squared) - uLut.uGeometry.x;
-    vec3  Sigma = AtmosphereRayleighDensity(Height, uLut.uRayleighScattering.rgb)
-      + AtmosphereMieDensity(Height, uLut.uMie.y)
+    float Height  = sqrt(Squared) - PlanetRadius;
+    vec3  Sigma = AtmosphereRayleighDensityEx(Height, uLut.uRayleighScattering.rgb,
+        uLut.uRayleighScattering.w)
+      + AtmosphereMieDensityEx(Height, uLut.uMie.y, uLut.uMie.w)
       + AtmosphereOzoneDensity(Height, uLut.uOzoneAbsorption.rgb);
-    Optical += Sigma * Step;
+    Optical += max(Sigma, vec3(0.0)) * Step;
   }
 
-  imageStore(uTransmittanceLut, Texel, vec4(exp(-Optical), 1.0));
+  vec3 Transmittance = exp(-max(Optical, vec3(0.0)));
+  if (any(isnan(Transmittance)) || any(isinf(Transmittance)))
+  {
+    Transmittance = vec3(1.0);
+  }
+  imageStore(uTransmittanceLut, Texel, vec4(clamp(Transmittance, vec3(0.0), vec3(1.0)), 1.0));
 }

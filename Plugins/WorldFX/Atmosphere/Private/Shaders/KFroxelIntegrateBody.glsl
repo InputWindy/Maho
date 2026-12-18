@@ -32,9 +32,25 @@ void main()
 
     vec4  Sample = texelFetch(uFroxelScatter, ivec3(Column, Z), 0);
     float Sigma  = max(Sample.a, 0.0);
-    vec3  Step   = Sample.rgb * ((1.0 - exp(-Sigma * Slab)) / max(Sigma, 1.0e-6));
-    Accumulated += Transmittance * Step;
-    Transmittance *= exp(-Sigma * Slab);
+    if (isnan(Sigma) || isinf(Sigma))
+    {
+      Sigma = 0.0;
+    }
+    // The exact analytical limit as Sigma -> 0: `(1 - exp(-Sigma * Slab)) / Sigma -> Slab`, so an
+    // ultra-thin fog (or a disabled volume's neutral texel) skips the 0/0 and integrates `S * Slab`.
+    float StepT = exp(-Sigma * Slab);
+    vec3  Step  = (Sigma > 1.0e-6) ? (max(Sample.rgb, vec3(0.0)) * ((1.0 - StepT) / Sigma))
+                                   : (max(Sample.rgb, vec3(0.0)) * Slab);
+    if (any(isnan(Step)) || any(isinf(Step)))
+    {
+      Step = vec3(0.0);
+    }
+    Accumulated = max(Accumulated + Transmittance * Step, vec3(0.0));
+    Transmittance = clamp(Transmittance * StepT, 0.0, 1.0);
+    if (any(isnan(Accumulated)) || any(isinf(Accumulated)))
+    {
+      Accumulated = vec3(0.0);
+    }
 
     imageStore(uFroxelIntegrated, ivec3(Column, Z), vec4(Accumulated, Transmittance));
   }

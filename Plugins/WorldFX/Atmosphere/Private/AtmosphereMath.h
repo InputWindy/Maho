@@ -102,7 +102,7 @@ inline constexpr float KPi = 3.14159265358979323846f;
 /// function instead of an arbitrary glow curve, and it is what the sandbox asserts by quadrature.
 [[nodiscard]] inline float HenyeyGreenstein(float CosTheta, float G) noexcept
 {
-	const float Anisotropy = (std::max)(-0.999f, (std::min)(G, 0.999f));
+	const float Anisotropy = (std::max)(-0.99f, (std::min)(G, 0.99f));
 	const float G2         = Anisotropy * Anisotropy;
 	const float Cos        = (std::max)(-1.0f, (std::min)(CosTheta, 1.0f));
 	const float Denom      = (std::max)(1.0f + G2 - 2.0f * Anisotropy * Cos, 1.0e-6f);
@@ -217,6 +217,52 @@ inline constexpr float KPi = 3.14159265358979323846f;
 	return (std::max)((std::min)((Slice + 0.5f) / Count, 1.0f - (0.5f / Count)), 0.5f / Count);
 }
 
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// Wave 1D -- the Camera Aerial Perspective volume's distance mapping (the CPU mirror of
+// `AtmosphereAerialPerspectiveW` / `AtmosphereAerialPerspectiveWeight` in KAtmosphereLutGlsl.glsl).
+//
+// UE 5.6 `SkyAtmosphereCommon.ush:65-108`: the volume addresses distance with the SQUARE ROOT of the
+// normalised depth (`NonLinW = sqrt(tDepth / TotalDepth)`), and fades the first two slices in with
+// `saturate(NonLinSlice^2 * 2)` plus a 1 cm `saturate(tDepth * 1e5)` fade-out. Everything is a function
+// of the RAY DISTANCE in metres, so it is independent of the projection / depth convention.
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief The `W` texture coordinate of the AP volume for a camera distance (`m`).
+[[nodiscard]] inline float AerialPerspectiveW(float DistanceMeters, float StartDepthKm,
+	float SliceLengthKm, float DepthResolution) noexcept
+{
+	return AtmosphereAerialPerspectiveW(DistanceMeters, StartDepthKm, SliceLengthKm, DepthResolution);
+}
+
+/// @brief The near-fade weight the AP sample is scaled by (UE `SkyAtmosphereCommon.ush:64-66`).
+[[nodiscard]] inline float AerialPerspectiveWeight(float DistanceMeters, float StartDepthKm,
+	float SliceLengthKm, float DepthResolution) noexcept
+{
+	return AtmosphereAerialPerspectiveWeight(DistanceMeters, StartDepthKm, SliceLengthKm, DepthResolution);
+}
+
+/// @brief The full CPU mapping result for one camera distance (`m`).
+[[nodiscard]] inline FAerialPerspectiveMapping ComputeAerialPerspectiveMapping(float DistanceMeters,
+	const FAerialPerspectiveConfig& Config) noexcept
+{
+	FAerialPerspectiveMapping Mapping{};
+	const float Resolution   = (std::max)(static_cast<float>(Config.GridDepth), 1.0f);
+	const float SliceLength  = (std::max)(Config.DepthSliceLengthKm, 0.001f);
+	const float StartDepth   = (std::max)(Config.StartDepthKm, 0.0f);
+	const float TotalDepthKm = SliceLength * Resolution;
+	const float TDepthKm     = (std::max)(DistanceMeters * 0.001f - StartDepth, 0.0f);
+	const float LinearW      = (std::max)((std::min)(TDepthKm / (std::max)(TotalDepthKm, 1.0e-4f), 1.0f), 0.0f);
+	const float NonLinearW   = std::sqrt(LinearW);
+	Mapping.TDepthKm       = TDepthKm;
+	Mapping.TotalDepthKm   = TotalDepthKm;
+	Mapping.LinearW        = LinearW;
+	Mapping.NonLinearW     = NonLinearW;
+	Mapping.NonLinearSlice = NonLinearW * Resolution;
+	Mapping.Weight         = AerialPerspectiveWeight(DistanceMeters, Config.StartDepthKm,
+		Config.DepthSliceLengthKm, Resolution);
+	return Mapping;
+}
 
 /// @brief The three LUT mappings, mirrored from `KAtmosphereLutGlsl` so a CPU test can address a LUT.
 [[nodiscard]] inline void TransmittanceUv(float AltitudeKm, float CosZenith, float& OutU,

@@ -587,7 +587,7 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     frame_export = scene_part("FrameExport", "FrameExportDepth", "FrameExportPixels", "FrameExportWork")
     programs.append(("GpuScene.Frame.Export", STAGE_COMPUTE, "#version 450\n" + frame_export))
 
-    # ── 4. Atmosphere (10 programs) ──
+    # ── 4. Atmosphere (11 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")
     at_vol = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereVolume.generated.h")
@@ -617,6 +617,19 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     at_lut_prog("Atmosphere.Transmittance", "Plugins/WorldFX/Atmosphere/Private/Shaders/KTransmittanceBody.glsl")
     at_lut_prog("Atmosphere.MultiScattering", "Plugins/WorldFX/Atmosphere/Private/Shaders/KMultiScatteringBody.glsl")
     at_lut_prog("Atmosphere.SkyView", "Plugins/WorldFX/Atmosphere/Private/Shaders/KSkyViewBody.glsl")
+
+    # The Camera Aerial Perspective volume declares the frame block (consumer prefix, slot 0) AND the
+    # LUT block (its own body marker, slot 1), exactly like the Froxel volume kernels declare the frame
+    # block plus `AtmosphereVolumeBlock`.
+    at_ap_body = splice_blocks(
+        glsl("Plugins/WorldFX/Atmosphere/Private/Shaders/KAerialPerspectiveBody.glsl"),
+        [(at_lut, "1")],
+    )
+    programs.append((
+        "Atmosphere.AerialPerspective",
+        STAGE_COMPUTE,
+        "#version 450\n" + at_consumer_prefix + at_ap_body,
+    ))
 
     def at_vol_prog(pid: str, body_rel: str):
         body = splice_blocks(glsl(body_rel), [(at_vol, "1")])

@@ -335,6 +335,13 @@ inline constexpr std::uint32_t KAtmosphereFrameUniformBinding = 0;
 ///        owns -- slot 1, immediately after the frozen frame block.
 inline constexpr std::uint32_t KAtmosphereVolumeUniformBinding = 1;
 
+/// @brief The `set 0` uniform slot the `Atmosphere.AerialPerspective` kernel declares its
+///        `AtmosphereLutBlock` at -- slot 1, after the frame block the consumer prefix declares at 0.
+///
+/// The LUT block's fields are FROZEN (112 B); the two AP parameters ride in its unused `.w` channels
+/// (`OzoneAbsorption.w` = start depth, `MultiScattering.w` = depth slice length), so no ABI changed.
+inline constexpr std::uint32_t KAtmosphereAerialLutBinding = 1;
+
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 // 0) THE PHYSICAL UNIT CALIBRATION (the ONE authority every importer / project shares)
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
@@ -686,6 +693,14 @@ inline constexpr std::uint32_t KAtmosphereFroxelDepth  = 64;
 /// @brief How many directions the `MultiScatteringLUT` integrates per texel (Fibonacci sphere).
 inline constexpr std::uint32_t KAtmosphereMultiScatteringDirections = 64;
 
+/// @brief The Camera Aerial Perspective volume's defaults (UE 5.6 `SkyAtmosphereRendering.cpp:120-139,
+///        298-305`: `32 x 32 x 16`, start depth `0.1 km`, slice length `6 km` -> `96 km` of air).
+inline constexpr std::uint32_t KAtmosphereAerialPerspectiveWidth  = 32;
+inline constexpr std::uint32_t KAtmosphereAerialPerspectiveHeight = 32;
+inline constexpr std::uint32_t KAtmosphereAerialPerspectiveDepth  = 16;
+inline constexpr float KAtmosphereAerialPerspectiveStartDepthKm        = 0.1f;
+inline constexpr float KAtmosphereAerialPerspectiveDepthSliceLengthKm  = 6.0f;
+
 /// @brief Everything the physical sky needs, in physical units.
 ///
 /// The defaults are the plan's: an Earth-like planet at noon. `SunDirection` points TOWARDS the sun (a
@@ -875,6 +890,13 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 	{
 		return Params.MieExtinction * std::exp(-(std::max)(HeightKm, 0.0f) / MieScaleHeight);
 	};
+	// The SCATTERING coefficient, which differs from the extinction one by the single-scattering albedo:
+	// Mie extinction includes absorption, so the phase-weighted source must use MieScattering while the
+	// transmittance uses MieExtinction (`SkyAtmosphereCommon.ush:348-352`).
+	const auto MieScatteringDensity = [&Params, MieScaleHeight](float HeightKm)
+	{
+		return Params.MieScattering * std::exp(-(std::max)(HeightKm, 0.0f) / MieScaleHeight);
+	};
 	const auto OzoneDensity = [&Params](float HeightKm)
 	{
 		const float Tent =
@@ -925,7 +947,7 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 	// The two phase functions, evaluated ONCE per direction (they depend on the sun angle, not on the step).
 	const float CosSun        = (std::max)((std::min)(Direction.Dot(SunDirection), 1.0f), -1.0f);
 	const float RayleighPhase = 3.0f / (16.0f * KSkyPi) * (1.0f + CosSun * CosSun);
-	const float MieG          = Params.MieAnisotropyG;
+	const float MieG          = (std::max)(-0.99f, (std::min)(Params.MieAnisotropyG, 0.99f));
 	const float MieG2         = MieG * MieG;
 	const float MieDenominator = (std::max)(1.0f + MieG2 - 2.0f * MieG * CosSun, 1.0e-6f);
 	const float MiePhase      = (1.0f - MieG2) / (4.0f * KSkyPi * MieDenominator * std::sqrt(MieDenominator));
@@ -945,6 +967,7 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 
 		const FVec3 SigmaR = RayleighDensity(HeightKm);
 		const float SigmaM = MieDensity(HeightKm);
+		const float SigmaMScat = MieScatteringDensity(HeightKm);
 		const FVec3 SigmaO = OzoneDensity(HeightKm);
 		const FVec3 SigmaT{ SigmaR.X + SigmaM + SigmaO.X, SigmaR.Y + SigmaM + SigmaO.Y,
 			SigmaR.Z + SigmaM + SigmaO.Z };
@@ -954,11 +977,12 @@ static_assert(AtmosphereGroundAlbedoLuminance(FVec3{ 0.18f, 0.22f, 0.28f })
 			/ (std::max)(SampleRadius, 1.0e-6f);
 		const FVec3 SunT = SunTransmittance(SampleRadius, MuSun);
 
-		// `SigmaR * RayleighPhase + SigmaM * HenyeyGreenstein`, i.e. the kernel's `Phase`, times the sun's
-		// transmittance and the step. Still a pure TRANSFER -- the illuminance is applied once, below.
-		const FVec3 Phase{ (SigmaR.X * RayleighPhase) + (SigmaM * MiePhase),
-			(SigmaR.Y * RayleighPhase) + (SigmaM * MiePhase),
-			(SigmaR.Z * RayleighPhase) + (SigmaM * MiePhase) };
+		// `SigmaR * RayleighPhase + SigmaMScat * HenyeyGreenstein`, i.e. the kernel's `Phase`, times the
+		// sun's transmittance and the step. Still a pure TRANSFER -- the illuminance is applied once,
+		// below.
+		const FVec3 Phase{ (SigmaR.X * RayleighPhase) + (SigmaMScat * MiePhase),
+			(SigmaR.Y * RayleighPhase) + (SigmaMScat * MiePhase),
+			(SigmaR.Z * RayleighPhase) + (SigmaMScat * MiePhase) };
 		Accumulated += Mul(Mul(ViewTransmittance, Phase), SunT) * Step;
 		ViewTransmittance =
 			Mul(ViewTransmittance, FVec3{ std::exp(-SigmaT.X * Step), std::exp(-SigmaT.Y * Step),
@@ -1232,6 +1256,48 @@ static_assert(alignof(FCsmCascadeData) == alignof(float),
 // 5) The GPU-side service configuration
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
+/// @brief The Camera Aerial Perspective 3D volume (UE 5.6 Hillaire 2020).
+///
+/// A per-view `GridWidth x GridHeight x GridDepth` `R16G16B16A16_SFloat` volume that stores
+/// `(in-scattered radiance, grey transmittance)` for every direction of the view frustum, addressing
+/// distance with the square-slice mapping of `SkyAtmosphereCommon.ush:42-121`. It is the physical
+/// aerial perspective of the AIR, composited over opaque surfaces by `Atmosphere.ApplyFog`.
+struct FAerialPerspectiveConfig
+{
+	/// @brief Volume width in texels (`clamped 4..64`).
+	std::uint32_t GridWidth = KAtmosphereAerialPerspectiveWidth;
+	/// @brief Volume height in texels (`clamped 4..64`).
+	std::uint32_t GridHeight = KAtmosphereAerialPerspectiveHeight;
+	/// @brief Depth slices (`clamped 4..64`); also the `DepthResolution` of the mapping.
+	std::uint32_t GridDepth = KAtmosphereAerialPerspectiveDepth;
+	/// @brief The distance the volume starts at (`km`, UE default `0.1` = 100 m).
+	float StartDepthKm = KAtmosphereAerialPerspectiveStartDepthKm;
+	/// @brief The distance each depth slice spans (`km`); `6 * 16 = 96 km` of air.
+	float DepthSliceLengthKm = KAtmosphereAerialPerspectiveDepthSliceLengthKm;
+	/// @brief `false` = no AP volume is allocated; `ApplyFog` skips AP (and binds its neutral fallback).
+	bool bEnable = true;
+};
+
+/// @brief The CPU mirror of the AP volume's distance mapping for one camera distance.
+///
+/// The GPU's `AtmosphereSampleAerialPerspective` evaluates exactly these numbers; a test can grade the
+/// square-slice mapping, the near fade-out and the `(rgb, a)` weight without a device.
+struct FAerialPerspectiveMapping
+{
+	/// @brief `max(0, DistanceKm - StartDepthKm)` (`km`), the depth the volume covers.
+	float TDepthKm = 0.0f;
+	/// @brief `DepthSliceLengthKm * GridDepth` (`km`), the volume's total covered depth.
+	float TotalDepthKm = 0.0f;
+	/// @brief `TDepthKm / TotalDepthKm`, clamped to `[0, 1]`.
+	float LinearW = 0.0f;
+	/// @brief `sqrt(LinearW)`: the `W` coordinate the 3D texture is sampled at.
+	float NonLinearW = 0.0f;
+	/// @brief `NonLinearW * GridDepth`: the sample's slice coordinate (`0 .. GridDepth`).
+	float NonLinearSlice = 0.0f;
+	/// @brief The near-fade weight the sample's radiance is scaled by / transmittance is faded with.
+	float Weight = 0.0f;
+};
+
 /// @brief Everything `IAtmosphereService::Initialize` needs.
 struct FAtmosphereConfig
 {
@@ -1265,6 +1331,9 @@ struct FAtmosphereConfig
 	const char* SkyDepthTargetName = nullptr;
 	const char* FogSourceTargetName = nullptr;
 	const char* FogColorTargetName = nullptr;
+
+	/// @brief The Camera Aerial Perspective volume (appended: default-constructed = enabled).
+	FAerialPerspectiveConfig AerialPerspective{};
 };
 
 /// @brief One frame's camera / sun / fog / cascade state, shared by the sky, fog and Froxel passes.
@@ -1375,6 +1444,16 @@ struct FAtmosphereFogPassDesc
 	FRHITextureHandle ColorTarget{};
 	/// @brief `ColorTarget`'s format (selects / creates the matching pipeline).
 	ERHIFormat ColorFormat = ERHIFormat::R8G8B8A8_UNorm;
+
+	/// @brief Appended flags; both default to the pre-existing behavior.
+	///
+	/// `bCompositeSkyOnFarDepth`: when the host's colour pass exports an `R32_SFloat` depth (the
+	/// GPU-driven `FrameExport` path) there is no `D32_SFloat` attachment for `Atmosphere.SkyPass`, so
+	/// far-depth pixels (`RawDepth == 0`) are filled here from the `SkyViewLut` instead of being copied
+	/// through. `false` keeps the legacy behavior (a sky pixel returns `SceneColor`).
+	bool bCompositeSkyOnFarDepth = false;
+	/// @brief Applies the Camera Aerial Perspective volume when a valid one was rendered for this view.
+	bool bApplyAerialPerspective = true;
 };
 
 /// @brief The GPU uniform block `KAtmosphereGlsl` declares at `set 0, binding 0`.
@@ -1463,7 +1542,10 @@ struct FAtmosphereLutUniforms
 	FVec4 RayleighScattering{ 0.0f, 0.0f, 0.0f, KAtmosphereRayleighScaleHeightKm };
 	/// @brief `x` = Mie scattering, `y` = Mie extinction, `z` = anisotropy `g`, `w` = scale height.
 	FVec4 Mie{ 0.0f, 0.0f, 0.0f, KAtmosphereMieScaleHeightKm };
-	/// @brief `rgb` = ozone absorption.
+	/// @brief `rgb` = ozone absorption, `w` = Camera Aerial Perspective start depth (`km`).
+	///
+	/// `.w` used to be unused and is the AP start depth (`SkyAtmosphereRendering.cpp:298-305`), read by
+	/// `KAerialPerspectiveBody.glsl`; no frozen size/offset moved.
 	FVec4 OzoneAbsorption{ 0.0f, 0.0f, 0.0f, 0.0f };
 	/// @brief `xyz` = unit direction towards the sun, `w` = sun angular radius (`rad`).
 	FVec4 SunDirection{ 0.0f, 1.0f, 0.0f, 0.00935f };
@@ -1478,7 +1560,10 @@ struct FAtmosphereLutUniforms
 	/// @brief `rgb` = HDR sun illuminance.
 	FVec4 SunIlluminance{ 0.0f, 0.0f, 0.0f, 0.0f };
 	/// @brief `x` = reserved, `y` = the number of Fibonacci directions, `z` = the march step count,
-	///        `w` = reserved.
+	///        `w` = Camera Aerial Perspective depth slice length (`km`), read by `KAerialPerspectiveBody`.
+	///
+	/// `.w` used to be unused and is now the AP slice length (`SkyAtmosphereRendering.cpp:125-128`);
+	/// the frozen 112-byte block is untouched.
 	FVec4 MultiScattering{ 1.0f, 64.0f, 32.0f, 0.0f };
 };
 
@@ -1599,6 +1684,9 @@ struct FAtmosphereStats
 	std::uint64_t FroxelSpatialFilters   = 0; ///< how many 3x3x1 filter dispatches ran
 	std::uint64_t FroxelHistoryResets    = 0; ///< how many times the history was adopted verbatim
 	std::uint64_t LocalLightInjections   = 0; ///< how many local lights were uploaded to the SSBO
+
+	/// @brief Appended: how many Camera Aerial Perspective volume dispatches ran.
+	std::uint64_t AerialPerspectiveUpdates = 0;
 };
 
 /// @brief The Reverse-Z contract of `Atmosphere.SkyPass`, reported so a test can assert it instead of
@@ -1823,6 +1911,26 @@ public:
 
 	/// @brief `true` when the LAST recorded volume adopted the current frame instead of blending history.
 	[[nodiscard]] virtual bool WasFroxelHistoryReset() const noexcept = 0;
+
+	// 鈹€ Wave 1D (appended): the Camera Aerial Perspective volume 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+	//
+	// Appended AFTER `WasFroxelHistoryReset()` on purpose: `IAtmosphereService` is a vtable ABI every
+	// pre-built consumer dispatches through, so a new virtual may only ever be added at the very END.
+
+	/// @brief Renders the per-view Camera Aerial Perspective 3D volume (`Atmosphere.AerialPerspective`).
+	///
+	/// Requires `TransmittanceLUT` / `MultiScatteringLUT` to be current (`UpdatePrecomputedLuts` first)
+	/// and `Config.AerialPerspective.bEnable`. The LUTs are left in `ShaderRead`; the caller owns the
+	/// submit and the layout bookkeeping the module already tracks.
+	[[nodiscard]] virtual bool RenderAerialPerspectiveVolume(const FAtmosphereFrameDesc& Frame,
+		IRHI& RHI, IRHICommandList& List) = 0;
+
+	/// @brief The Camera Aerial Perspective 3D volume (`R16G16B16A16_SFloat`), or an invalid handle.
+	[[nodiscard]] virtual FRHITextureHandle GetAerialPerspectiveLut() const noexcept = 0;
+
+	/// @brief The CPU mirror of the AP volume's distance mapping (UE `SkyAtmosphereCommon.ush:65-108`).
+	[[nodiscard]] virtual FAerialPerspectiveMapping ComputeAerialPerspectiveMappingCpu(
+		float DistanceMeters, const FAerialPerspectiveConfig& Config) const = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the atmosphere service (`nullptr` when not installed).
@@ -1861,6 +1969,37 @@ public:
 		Fraction *= 0.5f;
 	}
 	return Result - 0.5f;
+}
+
+
+// ── Wave 1D: the CPU mirror of the Camera Aerial Perspective distance mapping ─────────────────────
+//
+// UE 5.6 `SkyAtmosphereCommon.ush:65-108`: the volume addresses distance with the SQUARE ROOT of the
+// normalised depth and fades the first two slices in with `saturate(NonLinSlice^2 * 2)` plus a 1 cm
+// `saturate(tDepth * 1e5)` fade-out. The GLSL twins are `AtmosphereAerialPerspectiveW` /
+// `AtmosphereAerialPerspectiveWeight` in `KAtmosphereLutGlsl.glsl`.
+[[nodiscard]] inline float AtmosphereAerialPerspectiveW(float DistanceMeters, float StartDepthKm,
+	float SliceLengthKm, float DepthResolution) noexcept
+{
+	const float Resolution   = (std::max)(DepthResolution, 1.0f);
+	const float TotalDepthKm = (std::max)(SliceLengthKm, 0.001f) * Resolution;
+	const float TDepthKm     = (std::max)(DistanceMeters * 0.001f - (std::max)(StartDepthKm, 0.0f), 0.0f);
+	return std::sqrt((std::max)((std::min)(TDepthKm / (std::max)(TotalDepthKm, 1.0e-4f), 1.0f), 0.0f));
+}
+
+[[nodiscard]] inline float AtmosphereAerialPerspectiveWeight(float DistanceMeters, float StartDepthKm,
+	float SliceLengthKm, float DepthResolution) noexcept
+{
+	const float Resolution   = (std::max)(DepthResolution, 1.0f);
+	const float TotalDepthKm = (std::max)(SliceLengthKm, 0.001f) * Resolution;
+	const float TDepthKm     = (std::max)(DistanceMeters * 0.001f - (std::max)(StartDepthKm, 0.0f), 0.0f);
+	const float LinearW      = (std::max)((std::min)(TDepthKm / (std::max)(TotalDepthKm, 1.0e-4f), 1.0f), 0.0f);
+	const float NonLinW      = std::sqrt(LinearW);
+	const float NonLinSlice  = NonLinW * Resolution;
+	const float NearWeight   = (NonLinSlice < 0.70710678f)
+		? (std::max)((std::min)(NonLinSlice * NonLinSlice * 2.0f, 1.0f), 0.0f)
+		: 1.0f;
+	return NearWeight * (std::max)((std::min)(TDepthKm * 1.0e5f, 1.0f), 0.0f);
 }
 
 
@@ -1931,6 +2070,9 @@ inline constexpr std::string_view KAtmosphereLutBindingToken = "0";
 /// @brief The `GD_UBO_BINDING` token of the Wave 2B.2 volume block (`set 0, binding 1`).
 inline constexpr std::string_view KAtmosphereVolumeBindingToken = "1";
 
+/// @brief The `GD_UBO_BINDING` token of the LUT block as the AP kernel declares it (`set 0, binding 1`).
+inline constexpr std::string_view KAtmosphereAerialLutBindingToken = "1";
+
 static_assert(KAtmosphereFrameUniformBinding == 0u && KAtmosphereFrameBindingToken == "0",
 	"the frame block's declaration token must BE the slot `BindUniformBuffer` binds (0): the shader and "
 	"the bind call read one number, spelled once as the `GD_UBO_BINDING` token");
@@ -1939,6 +2081,9 @@ static_assert(KAtmosphereLutUniformBinding == 0u && KAtmosphereLutBindingToken =
 static_assert(KAtmosphereVolumeUniformBinding == 1u && KAtmosphereVolumeBindingToken == "1",
 	"the volume block's token must BE the slot `BindUniformBuffer` binds for it (1), immediately after the "
 	"frozen frame block at 0");
+static_assert(KAtmosphereAerialLutBinding == 1u && KAtmosphereAerialLutBindingToken == "1",
+	"the AP kernel's LUT block token must BE the slot `BindUniformBuffer` binds for it (1), immediately "
+	"after the frozen frame block at 0");
 
 /// @brief The blocks `KAtmosphereGlsl` declares, in marker order (its ONE `std140` frame block).
 inline constexpr std::array<std::string_view, 1u> KAtmosphereFrameSnippetBlocks = { {
