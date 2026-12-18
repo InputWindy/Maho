@@ -6,6 +6,7 @@
 #include <GeometryGpu/GeometryStream.h>
 #include <GpuScene/IDirectLighting.h>
 #include <GpuScene/IFrameExport.h>
+#include <GpuScene/IMotionVectorExport.h>
 #include <GpuScene/IIndirectLighting.h>
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/ISurfaceResolve.h>
@@ -279,6 +280,13 @@ struct FSceneViewBudget
 	float ExposureScale = 1.0f;
 	/// Halton(2, 3) phases the caller's jitter advances through (`1..16`).
 	std::uint32_t TaaJitterPhases = KPostProcessDefaultJitterPhases;
+	/// Which temporal resolve the host asks PostProcess to run (APPENDED after
+	/// every existing member so positional aggregate initializers keep their
+	/// field order). `Taa` is the historical default; `Tsr` resolves the
+	/// full-resolution scene colour through the super-resolution kernel (with no
+	/// low-resolution internal image it is the identity reconstruction at a 100%
+	/// render scale).
+	EAntiAliasingType TemporalAAType = EAntiAliasingType::Taa;
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -353,6 +361,7 @@ private:
 	std::map<U32,FDepthBinding> PreviousViews; // Last successful submit, independent of completion.
 	std::map<U32,FTaaViewState> TaaPrevious; // Last accepted temporal projection per view.
 	std::unique_ptr<GpuScene::IFrameExport> FrameExport;
+	std::unique_ptr<GpuScene::IMotionVectorExport> MotionVectorExport;
 	IPostProcessService* PostProcess = nullptr;
 	bool OwnsPostProcess{};
 	bool RestorePostParameters{};

@@ -14,14 +14,15 @@ namespace
 // No-AA/TAA comparison grades -- that comparison uses the resolved linear HDR
 // (`GetTaaColorTexture`) with the same shared exposure and tone curve -- so
 // the tone mapper only has to be a valid, deterministic one.
-FPostProcessParams MakeTaaParams()
+FPostProcessParams MakeTaaParams(EAntiAliasingType TemporalType)
 {
 	FPostProcessParams Params;
 	Params.bEnableBloom = false;
 	Params.bEnableFxaa = false;
 	Params.bAutoExposure = false;
-	Params.AntiAliasingType = EAntiAliasingType::Taa;
+	Params.AntiAliasingType = TemporalType;
 	Params.Taa.bEnabled = true;
+	Params.Tsr.bEnabled = true;
 	Params.ToneMapper = EToneMapperType::ReinhardExtended;
 	Params.ManualEV100 = 0.0f;
 	Params.ExposureCompensation = 1.0f;
@@ -473,6 +474,8 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(Budget.TemporalAA && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
 		(Budget.TemporalAA && (!std::isfinite(Budget.ExposureScale) || Budget.ExposureScale<0.0f ||
 			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
+		(Budget.TemporalAA && Budget.TemporalAAType!=EAntiAliasingType::Taa &&
+			Budget.TemporalAAType!=EAntiAliasingType::Tsr) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
 	{
@@ -567,13 +570,19 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			if (Error.empty()) Error = "Frame export initialization failed";
 			return false;
 		}
+		MotionVectorExport = Service->CreateMotionVectorExport();
+		if (!MotionVectorExport || !MotionVectorExport->Initialize(Error))
+		{
+			if (Error.empty()) Error = "Motion vector export initialization failed";
+			return false;
+		}
 		PostProcess = GetPostProcess();
 		if (!PostProcess)
 		{
 			Error = "Temporal AA post-process service missing";
 			return false;
 		}
-		const FPostProcessParams Params = MakeTaaParams();
+		const FPostProcessParams Params = MakeTaaParams(Budget.TemporalAAType);
 		if (!PostProcess->IsInitialized())
 		{
 			FPostProcessConfig Config;
@@ -606,6 +615,8 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	// owns its history/pyramid textures. Both must close BEFORE the renderer
 	// measures live resources, and only a service this pipeline initialized
 	// may be shut down; a pre-existing one gets its parameters restored.
+	if (MotionVectorExport && !MotionVectorExport->Close()) Lanes = false;
+	MotionVectorExport.reset();
 	if (FrameExport && !FrameExport->Close()) Lanes = false;
 	FrameExport.reset();
 	if (PostProcess)
@@ -771,12 +782,12 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request,
 	FSceneSubmission& Frame, std::size_t ViewIndex)
 {
-	if (!FrameExport || !PostProcess)
+	if (!FrameExport || !MotionVectorExport || !PostProcess)
 	{
 		Failure = "Temporal AA resources are not initialized";
 		return false;
 	}
-	if (ViewIndex>=Frame.TaaViews.size())
+	if (ViewIndex>=Frame.TaaViews.size() || ViewIndex>=Frame.Vertices.size())
 	{
 		Failure = "Temporal AA view publication is not prepared";
 		return false;
@@ -803,18 +814,22 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	LdrDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
 	LdrDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
 	LdrDesc.DebugName = "Scene.Taa.Ldr";
+	FRHITextureDesc VelocityDesc;
+	VelocityDesc.Width = Camera.Width;
+	VelocityDesc.Height = Camera.Height;
+	VelocityDesc.Format = ERHIFormat::R16G16_SFloat;
+	VelocityDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	VelocityDesc.DebugName = "Scene.Taa.Velocity";
 	const auto HdrColor = Graph.CreateTransientTexture(ColorDesc);
 	const auto DepthTexture = Graph.CreateTransientTexture(DepthDesc);
 	const auto LdrColor = Graph.CreateTransientTexture(LdrDesc);
-	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !LdrColor.IsValid())
+	const auto VelocityTexture = Graph.CreateTransientTexture(VelocityDesc);
+	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !LdrColor.IsValid() ||
+		!VelocityTexture.IsValid())
 	{
 		Failure = "Temporal AA transient texture budget exhausted";
 		return false;
 	}
-	// The export reads the exact Depth / Indirect publications of this
-	// camera and scales the linear irradiance to a binary16-safe range.
-	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
-		return false;
 	FMat4 Rotation, Projection;
 	if (!Camera.Matrices(Rotation,Projection))
 	{
@@ -842,6 +857,22 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	TaaPublication.Width = Camera.Width;
 	TaaPublication.Height = Camera.Height;
 	TaaPublication.bValid = true;
+	// The export reads the exact Depth / Indirect publications of this
+	// camera and scales the linear irradiance to a binary16-safe range.
+	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
+		return false;
+	// Per-pixel screen velocity for the resolve in this same graph. The
+	// visibility buffer and the scene table publish the winning instance of
+	// every pixel, so covered pixels carry their exact world-space motion and
+	// the far plane carries the camera's. A cut frame publishes zero.
+	GpuScene::FMotionVectorCamera MotionCamera;
+	MotionCamera.CurrInvViewProj = CurrInvViewProj;
+	MotionCamera.PrevViewProj = PrevViewProj;
+	MotionCamera.JitterPixels = Camera.JitterPixels;
+	MotionCamera.bCameraCut = Reset;
+	if (!MotionVectorExport->Record(Graph,Camera,Frame.Scene,Frame.Vertices[ViewIndex],Depth,
+			MotionCamera,VelocityTexture,Failure))
+		return false;
 	const FTaaCaptureFn Capture = Request.TaaCapture;
 	const std::uint32_t Width = Camera.Width, Height = Camera.Height, View = Camera.View;
 	IRHI* const Device = &Rhi;
@@ -850,12 +881,14 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 		{
 			B.ReadTexture(HdrColor,ERHITextureState::ShaderRead);
 			B.ReadTexture(DepthTexture,ERHITextureState::ShaderRead);
+			B.ReadTexture(VelocityTexture,ERHITextureState::ShaderRead);
 			B.WriteTexture(LdrColor,ERHITextureState::ColorAttachment);
 			return [=](const FRDGPassContext& C)
 			{
 				FPostProcessFrameDesc Desc{};
 				Desc.SceneColor = C.GetRHITexture(HdrColor);
 				Desc.DepthTexture = C.GetRHITexture(DepthTexture);
+				Desc.VelocityTexture = C.GetRHITexture(VelocityTexture);
 				Desc.LdrColor = C.GetRHITexture(LdrColor);
 				Desc.LdrFormat = ERHIFormat::R8G8B8A8_UNorm;
 				Desc.Width = Width;
@@ -980,7 +1013,8 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
 		(Views.TemporalAA && (!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
-			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,3,1},Out.IndirectLights.size()))) ||
+			!AccumulateScenePlan(Out.Planned,GpuScene::MotionVectorPlan(),Out.IndirectLights.size()) ||
+			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,4,1},Out.IndirectLights.size()))) ||
 		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))
 		return Fail("Scene graph declaration count overflow");
 	if (Views.MaxPixels)

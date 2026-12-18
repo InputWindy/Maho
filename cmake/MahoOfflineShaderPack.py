@@ -611,6 +611,25 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     frame_export = scene_part("FrameExport", "FrameExportDepth", "FrameExportPixels", "FrameExportWork")
     programs.append(("GpuScene.Frame.Export", STAGE_COMPUTE, "#version 450\n" + frame_export))
 
+    # Per-pixel screen velocity for temporal AA/TSR. The scene table (slot 0 of
+    # the storage-buffer group), the vertex task queue (slot 1) and the
+    # visibility depth publication (slot 2) are the same read-only records the
+    # downstream resolve/reconstruct stages consume; the uniform block at
+    # binding 0 carries the two unjittered view-projection matrices and the
+    # snapshot/jitter row. `VisibilityRead` resolves the winning task, so the
+    # depth block must be spliced before it (the block defines `drSource`).
+    motion_vector = (
+        scene_part("SceneAddress", "MotionVectorScene")
+        + scene_part("SceneRead")
+        + scene_part("VertexLayout")
+        + scene_part("VertexTask", "MotionVectorTasks")
+        + scene_part("Visibility")
+        + scene_block("MotionVectorDepth") + "\n"
+        + scene_part("VisibilityRead")
+        + scene_part("MotionVector", "MotionVectorParams")
+    )
+    programs.append(("GpuScene.MotionVector.Export", STAGE_COMPUTE, "#version 450\n" + motion_vector))
+
     # ── 4. Atmosphere (10 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")

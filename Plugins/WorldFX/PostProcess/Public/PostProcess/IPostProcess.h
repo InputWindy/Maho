@@ -827,6 +827,37 @@ struct FTaaReprojection
 	return 1.0f / (1.0f + (std::max)(PostProcessTaaKarisLuma(Color), 0.0f));
 }
 
+/// @brief The CPU reference of the GLSL `TaaClipAabb` (UE 5.6 `TemporalAA.usf:644-682`).
+///
+/// Walks the segment `History -> Current` and stops where it FIRST enters `[BoxMin, BoxMax]`, so the
+/// clipped history keeps the hue of the blend direction instead of being pulled to a box corner by a
+/// per-channel clamp. A near-zero direction component is replaced by `1e-5` WITH its sign: the GPU
+/// kernel cannot divide by zero and the `saturate` must not see inf/NaN.
+[[nodiscard]] inline FVec3 PostProcessTaaClipAabb(const FVec3& BoxMin, const FVec3& BoxMax,
+	const FVec3& History, const FVec3& Current) noexcept
+{
+	const FVec3 Direction = Current - History;
+	const auto  Guard = [](float Value) -> float
+	{
+		return std::fabs(Value) < 1.0e-5f ? ((Value < 0.0f) ? -1.0e-5f : 1.0e-5f) : Value;
+	};
+	const float DirX = Guard(Direction.X);
+	const float DirY = Guard(Direction.Y);
+	const float DirZ = Guard(Direction.Z);
+	const auto  Enter = [](float Min, float Max, float Origin, float DirectionComponent) -> float
+	{
+		const float TMin = (Min - Origin) / DirectionComponent;
+		const float TMax = (Max - Origin) / DirectionComponent;
+		return (std::min)(TMin, TMax);
+	};
+	const float EnterX = Enter(BoxMin.X, BoxMax.X, History.X, DirX);
+	const float EnterY = Enter(BoxMin.Y, BoxMax.Y, History.Y, DirY);
+	const float EnterZ = Enter(BoxMin.Z, BoxMax.Z, History.Z, DirZ);
+	const float ClipBlend = (std::max)((std::max)(EnterX, EnterY), EnterZ);
+	const float Blend = std::clamp(ClipBlend, 0.0f, 1.0f);
+	return History + (Current - History) * Blend;
+}
+
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 // 2c) TSR: the advanced temporal super-resolution controls (W3.1)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
