@@ -120,21 +120,36 @@ float AtmosphereCsmShadow(sampler2D ShadowAtlas, vec3 WorldPos, vec3 Normal, flo
 
 // ── Height fog / aerial perspective ───────────────────────────────────────────────────────────
 
-// Composites the analytic fog over an already-lit surface colour.
-vec3 AtmosphereApplyHeightFog(vec3 SceneColor, vec3 WorldPos)
+// Composites the analytic fog over an already-lit surface colour, integrating between `SegmentStart`
+// and `WorldPos`. `StartDistance` is the no-fog bubble measured from `SegmentStart`.
+vec3 AtmosphereApplyHeightFogRange(vec3 SceneColor, vec3 SegmentStart, vec3 WorldPos, float StartDistance)
 {
-  vec3 Eye = uAtmosphere.uAtmosphereCameraPosition.xyz;
-  float Transmittance = AtmosphereHeightFogTransmittance(Eye, WorldPos, uAtmosphere.uAtmosphereHeightFog,
-    uAtmosphere.uAtmosphereHeightFogColor.w);
-  vec3 Delta = WorldPos - Eye;
+  float Transmittance = AtmosphereHeightFogTransmittance(SegmentStart, WorldPos,
+    uAtmosphere.uAtmosphereHeightFog, StartDistance);
+  vec3 Delta = WorldPos - SegmentStart;
   float Length2 = dot(Delta, Delta);
-  vec3 Ray = (Length2 > 1.0e-12) ? (Delta * inversesqrt(Length2)) : uAtmosphere.uAtmosphereCameraForward.xyz;
+  vec3 Ray = (Length2 > 1.0e-12) ? (Delta * inversesqrt(Length2))
+                                 : normalize(uAtmosphere.uAtmosphereCameraForward.xyz);
   float CosTheta = max(dot(Ray, AtmosphereSunVector()), 0.0);
   float Directional = pow(CosTheta, max(uAtmosphere.uAtmosphereDirectionalColor.w, 1.0));
   float Occlusion = 1.0 - Transmittance;
   vec3 Inscattering = uAtmosphere.uAtmosphereHeightFogColor.rgb * Occlusion
     + uAtmosphere.uAtmosphereDirectionalColor.rgb * Directional * Occlusion;
   return SceneColor * Transmittance + Inscattering;
+}
+
+// Composites the analytic fog over an already-lit surface colour.
+vec3 AtmosphereApplyHeightFog(vec3 SceneColor, vec3 WorldPos)
+{
+  vec3 Eye = uAtmosphere.uAtmosphereCameraPosition.xyz;
+  return AtmosphereApplyHeightFogRange(SceneColor, Eye, WorldPos, uAtmosphere.uAtmosphereHeightFogColor.w);
+}
+
+// The TAIL of a ray: [SegmentStart, WorldPos] with no start-distance bubble (the caller has already
+// clipped the segment to begin at `max(VolumeFar, StartDistance)`).
+vec3 AtmosphereApplyHeightFogSegment(vec3 SceneColor, vec3 SegmentStart, vec3 WorldPos)
+{
+  return AtmosphereApplyHeightFogRange(SceneColor, SegmentStart, WorldPos, 0.0);
 }
 
 // ── Froxel volume sampling ────────────────────────────────────────────────────────────────────
@@ -148,7 +163,11 @@ vec4 AtmosphereSampleFroxelIntegrated(sampler3D FroxelIntegrated, vec3 WorldPos)
   }
   vec3 Eye = uAtmosphere.uAtmosphereCameraPosition.xyz;
   vec3 Delta = WorldPos - Eye;
-  float ViewDepth = dot(Delta, normalize(uAtmosphere.uAtmosphereCameraForward.xyz));
+  // RAY DISTANCE, not forward depth: the scatter kernel builds its voxels at
+  // `Eye + Direction * ZCenter` (`KFroxelScatterBody.glsl`), and `AtmosphereCompositeFog` gates the
+  // volume on `length(WorldPos - Eye)`. Sampling by forward depth would address a shorter slice for
+  // every off-axis pixel (the error grows as 1/cos of the pixel's angle).
+  float ViewDepth = length(Delta);
   float NearZ = uAtmosphere.uAtmosphereFroxelParams.x;
   float FarZ  = uAtmosphere.uAtmosphereFroxelParams.y;
   if (!(ViewDepth > NearZ))
@@ -189,14 +208,29 @@ vec3 AtmosphereCompositeFog(vec3 SceneColor, vec3 WorldPos, vec4 Froxel, float R
 
   const bool  bVolume   = uAtmosphere.uAtmosphereFroxelParams.w > 0.0;
   const float VolumeFar = uAtmosphere.uAtmosphereFroxelParams.y;
+  const vec3  Eye       = uAtmosphere.uAtmosphereCameraPosition.xyz;
   const vec3  Volumetric = SceneColor * clamp(Froxel.a, 0.0, 1.0) + max(Froxel.rgb, vec3(0.0));
+  const vec3  Delta     = WorldPos - Eye;
+  const float Distance  = length(Delta);
+
+  if (!bVolume)
+  {
+    return AtmosphereApplyHeightFog(SceneColor, WorldPos);
+  }
 
   // The volume owns the pixels it covers -- one medium, one integration.
-  if (bVolume && length(WorldPos - uAtmosphere.uAtmosphereCameraPosition.xyz) <= VolumeFar)
+  if (Distance <= VolumeFar)
   {
     return Volumetric;
   }
 
-  // Past the volume (or without one): the analytic aerial perspective, and never a second copy of it.
-  return AtmosphereApplyHeightFog(bVolume && VolumeFar > 0.0 ? Volumetric : SceneColor, WorldPos);
+  // Past the volume: the Froxel column ALREADY integrated [Eye, VolumeFar] (its start distance and
+  // density are the same medium), so the analytic height fog owns only the TAIL [VolumeFar, WorldPos].
+  // Integrating [Eye, WorldPos] here used to count one column of air twice and produced a visible jump
+  // at the volume's far plane.
+  const vec3  Ray   = (Distance > 1.0e-6) ? (Delta / Distance) : uAtmosphere.uAtmosphereCameraForward.xyz;
+  const float FogStart = max(uAtmosphere.uAtmosphereHeightFogColor.w, 0.0);
+  const float Begin = min(max(VolumeFar, FogStart), Distance);
+  const vec3  TailStart = Eye + Ray * Begin;
+  return AtmosphereApplyHeightFogSegment(Volumetric, TailStart, WorldPos);
 }

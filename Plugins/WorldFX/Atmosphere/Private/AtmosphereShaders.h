@@ -1,7 +1,8 @@
 /// @file
-/// @brief The GLSL bodies of the TEN atmosphere stages: the three LUT bakers, the Froxel scatter /
-///        temporal / spatial / integrate chain, the `Atmosphere.SkyPass` fullscreen pair and the
-///        `Atmosphere.ApplyFog` fragment -- plus the TEN `FShaderProgramDesc`s that assemble them.
+/// @brief The GLSL bodies of the ELEVEN atmosphere stages: the three LUT bakers, the Camera Aerial
+///        Perspective volume, the Froxel scatter / temporal / spatial / integrate chain, the
+///        `Atmosphere.SkyPass` fullscreen pair and the `Atmosphere.ApplyFog` fragment -- plus the
+///        ELEVEN `FShaderProgramDesc`s that assemble them.
 ///
 /// Every source is assembled from the PUBLIC snippets in `Atmosphere/IAtmosphere.h` (`KAtmosphereLutGlsl`
 /// + `KAtmosphereGlsl` + `KAtmosphereLocalLightGlsl`), so the mapping / phase / fog functions a consumer
@@ -101,6 +102,19 @@ namespace Maho::AtmosphereShaders
 /// Lambertian bounce (`KAtmosphereSkyViewGroundBounceToken`, UE `SkyAtmosphere.usf:766-777`). The two
 /// `static_assert`s below pin that term and its position relative to the illuminance multiply.
 #include "Shaders/KSkyViewBody.glsl.h"
+
+/// @brief `CameraAerialPerspectiveVolume` (32x32x16): the per-view physical AIR between the camera and
+///        every opaque / sky pixel (UE 5.6 Hillaire 2020, `SkyAtmosphere.usf:1465-1640`).
+///
+/// Square-slice depth, `Ground = false`, Mie SCATTERING (not extinction) and the energy-conserving
+/// segment integral; stores `(radiance, average transmittance)`. It declares the `AtmosphereLutBlock`
+/// at binding 1 (the frozen frame block is at 0) and reads the transmittance / multi-scattering LUTs.
+#include "Shaders/KAerialPerspectiveBody.glsl.h"
+
+static_assert(AtmosphereDetail::AtmosphereCountBlockMarkers(KAerialPerspectiveBody) == 1u,
+	"`KAerialPerspectiveBody.glsl` keeps exactly one marker: its `AtmosphereLutBlock as uLut` at binding 1");
+static_assert(CountVersionDirectives(KAerialPerspectiveBody) == 0u,
+	"`KAerialPerspectiveBody.glsl` is a body: `KAerialPerspectiveProgramDesc` owns its `#version`");
 
 static_assert(std::string_view(KSkyViewBody).find(KAtmosphereSkyRadianceSunIlluminanceToken)
 		!= std::string_view::npos,
@@ -339,6 +353,26 @@ inline constexpr FShaderProgramDesc KSkyViewProgramDesc = {
 static_assert(CheckShaderProgramDesc(KSkyViewProgramDesc).IsLegal(),
 	"`Atmosphere.SkyView` must satisfy the assembly contract at BUILD time");
 
+/// @brief The parts of `Atmosphere.AerialPerspective` (9): the consumer prefix + the body's three.
+///
+/// The consumer prefix declares the frozen frame block at slot 0; the body's marker becomes a
+/// `BlockDeclaration` for the `AtmosphereLutBlock` at slot 1 (the AP kernel's `KAtmosphereAerialLutBinding`).
+inline constexpr auto KAerialPerspectiveProgramParts = AtmosphereDetail::AtmosphereJoinParts(
+	AtmosphereDetail::KAtmosphereConsumerPrefixParts,
+	AtmosphereDetail::AtmosphereMarkedParts(KAerialPerspectiveBody, KLutBlockTexts,
+		AtmosphereDetail::KAtmosphereAerialLutBindingToken));
+
+/// @brief THE description of the Camera Aerial Perspective volume bake (`Atmosphere.AerialPerspective`).
+inline constexpr FShaderProgramDesc KAerialPerspectiveProgramDesc = {
+	"Atmosphere.AerialPerspective",
+	EShaderStageType::Compute,
+	KAerialPerspectiveProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KAerialPerspectiveProgramDesc).IsLegal(),
+	"`Atmosphere.AerialPerspective` must satisfy the assembly contract at BUILD time: one `Preamble`, "
+	"the frame block at slot 0 and the LUT block at slot 1");
+
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 // 2) The Wave 2B.2 Froxel chain — TWO declarations (frame 0, volume 1) in ONE source
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -494,6 +528,8 @@ static_assert(AtmosphereCountBlockParts(KTransmittanceProgramParts) == 1u
 		&& AtmosphereCountBlockParts(KMultiScatteringProgramParts) == 1u
 		&& AtmosphereCountBlockParts(KSkyViewProgramParts) == 1u,
 	"each of the three LUT bakers declares exactly ONE block (the LUT-bake block at slot 0)");
+static_assert(AtmosphereCountBlockParts(KAerialPerspectiveProgramParts) == 2u,
+	"`Atmosphere.AerialPerspective` declares TWO blocks (the frame block at 0 and the LUT block at 1)");
 static_assert(AtmosphereCountBlockParts(KFroxelScatterProgramParts) == 2u
 		&& AtmosphereCountBlockParts(KFroxelTemporalProgramParts) == 2u
 		&& AtmosphereCountBlockParts(KFroxelSpatialProgramParts) == 2u,
@@ -529,6 +565,12 @@ static_assert(AtmosphereCountBlockParts(KSkyPassVertexProgramParts) == 0u,
 [[nodiscard]] inline std::string BuildSkyViewSource()
 {
 	return AssembleShaderProgram(KSkyViewProgramDesc);
+}
+
+/// @brief Wave 1D: the Camera Aerial Perspective volume (square-slice raymarch).
+[[nodiscard]] inline std::string BuildAerialPerspectiveSource()
+{
+	return AssembleShaderProgram(KAerialPerspectiveProgramDesc);
 }
 
 [[nodiscard]] inline std::string BuildFroxelScatterSource()
@@ -629,6 +671,19 @@ static_assert(AtmosphereCountBlockParts(KSkyPassVertexProgramParts) == 0u,
 [[nodiscard]] inline std::string BuildSkyViewSourceLegacy()
 {
 	return BuildLutKernelSourceLegacy(KSkyViewBody);
+}
+
+/// @brief **DIAGNOSTIC-ONLY** -- the oracle of `Atmosphere.AerialPerspective`.
+///
+/// The pre-desc assembly was `BuildAtmosphereGlslLegacy(Body)` (frame block at slot 0) followed by the
+/// second marker splice for the LUT block at slot 1 -- the same two-splice shape as the Froxel volume
+/// kernels, only with the LUT block (not the volume block) as the second declaration.
+[[nodiscard]] inline std::string BuildAerialPerspectiveSourceLegacy()
+{
+	std::string Source = BuildAtmosphereGlslLegacy(KAerialPerspectiveBody);
+	AtmosphereDetail::SubstituteBlockMarker(Source, KAtmosphereAerialLutBinding,
+		AtmosphereDetail::KAtmosLutBlockGlsl);
+	return Source;
 }
 
 /// @brief **DIAGNOSTIC-ONLY** -- the oracle of `Atmosphere.FroxelScatter` (`B3.A4`).

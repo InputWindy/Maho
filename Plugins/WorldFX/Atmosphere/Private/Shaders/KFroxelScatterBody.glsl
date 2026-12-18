@@ -95,5 +95,19 @@ void main()
       Light.DirectionCosOuter, Light.ConeParams, World, Direction, LocalG);
   }
 
+  // A voxel stores `sigma_s * L` and `sigma_t`; both are non-negative densities by construction, and
+  // clamping here keeps a mis-authored light colour / an extreme CSM tap from writing a negative or
+  // non-finite extinction into the integrate pass, where it would poison the whole column.
+  Sigma = max(Sigma, 0.0);
+  Inscatter = max(Inscatter, vec3(0.0));
+  if (isnan(Sigma) || isinf(Sigma))
+  {
+    Sigma = 0.0;
+  }
+  if (any(isnan(Inscatter)) || any(isinf(Inscatter)))
+  {
+    Inscatter = vec3(0.0);
+  }
+
   imageStore(uFroxelScatter, Voxel, vec4(Inscatter * Sigma, Sigma));
 }

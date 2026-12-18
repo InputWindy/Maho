@@ -17,22 +17,36 @@ const float KATM_PI                        = 3.141592653589793;
 const float KATM_ISOTROPIC_PHASE           = 1.0 / (4.0 * KATM_PI);
 
 // ── The three LUT coordinate mappings (the CPU mirror lives in AtmosphereMath.h) ──────────────────
+//
+// The `...Ex` overloads take the planet / top radii from `uLut.uGeometry.xy` so an authored
+// `FAtmosphereParams::PlanetRadiusKm` / `AtmosphereRadiusKm` really reaches the GPU. The legacy
+// signatures forward the KATM_* defaults and stay valid for every pre-existing consumer.
 
 // (altitude, cosZenith) -> [0,1]^2. The altitude axis is sqrt-compressed so the ground boundary layer
 // (where the optical depth actually doubles) gets half the texels; the zenith axis is sqrt-compressed so
 // the horizon lands at v == 0.5 with the density of samples a sunset needs.
-vec2 AtmosphereTransmittanceUv(float AltitudeKm, float CosZenith)
+vec2 AtmosphereTransmittanceUvEx(float AltitudeKm, float CosZenith, float PlanetRadiusKm, float TopRadiusKm)
 {
-  float Span = max(KATM_TOP_RADIUS_KM - KATM_PLANET_RADIUS_KM, 1.0e-3);
+  float Span = max(TopRadiusKm - PlanetRadiusKm, 1.0e-3);
   float H = clamp(AltitudeKm / Span, 0.0, 1.0);
   float C = clamp(CosZenith, -1.0, 1.0);
   return vec2(sqrt(H), 0.5 + 0.5 * sign(C) * sqrt(abs(C)));
 }
 
-float AtmosphereTransmittanceAltitudeKm(float U)
+vec2 AtmosphereTransmittanceUv(float AltitudeKm, float CosZenith)
+{
+  return AtmosphereTransmittanceUvEx(AltitudeKm, CosZenith, KATM_PLANET_RADIUS_KM, KATM_TOP_RADIUS_KM);
+}
+
+float AtmosphereTransmittanceAltitudeKmEx(float U, float PlanetRadiusKm, float TopRadiusKm)
 {
   float H = clamp(U, 0.0, 1.0);
-  return H * H * (KATM_TOP_RADIUS_KM - KATM_PLANET_RADIUS_KM);
+  return H * H * max(TopRadiusKm - PlanetRadiusKm, 1.0e-3);
+}
+
+float AtmosphereTransmittanceAltitudeKm(float U)
+{
+  return AtmosphereTransmittanceAltitudeKmEx(U, KATM_PLANET_RADIUS_KM, KATM_TOP_RADIUS_KM);
 }
 
 float AtmosphereTransmittanceCosZenith(float V)
@@ -41,10 +55,15 @@ float AtmosphereTransmittanceCosZenith(float V)
   return sign(S) * S * S;
 }
 
+vec2 AtmosphereMultiScatteringUvEx(float AltitudeKm, float CosZenith, float PlanetRadiusKm, float TopRadiusKm)
+{
+  float Span = max(TopRadiusKm - PlanetRadiusKm, 1.0e-3);
+  return vec2(clamp(AltitudeKm / Span, 0.0, 1.0), clamp(CosZenith, -1.0, 1.0) * 0.5 + 0.5);
+}
+
 vec2 AtmosphereMultiScatteringUv(float AltitudeKm, float CosZenith)
 {
-  float Span = max(KATM_TOP_RADIUS_KM - KATM_PLANET_RADIUS_KM, 1.0e-3);
-  return vec2(clamp(AltitudeKm / Span, 0.0, 1.0), clamp(CosZenith, -1.0, 1.0) * 0.5 + 0.5);
+  return AtmosphereMultiScatteringUvEx(AltitudeKm, CosZenith, KATM_PLANET_RADIUS_KM, KATM_TOP_RADIUS_KM);
 }
 
 // A view direction -> the sky-view LUT uv. The LUT lives in the camera's local frame with +Y as the
@@ -68,10 +87,14 @@ vec3 AtmosphereSkyViewDirection(vec2 Uv)
 // ── Phase functions ─────────────────────────────────────────────────────────────────────────────
 
 // Normalised Henyey-Greenstein: integral over the sphere is exactly 1 for every g in (-1, 1).
+// `g` is clamped to `[-0.99, 0.99]` so `1 - g^2` can never vanish and the forward lobe cannot blow up
+// (`SkyAtmosphereComponent.h:121-122` limits the Mie anisotropy to `[0, 0.999]`; the volumetric-fog
+// component clamps to `[-0.99, 0.99]`, `SceneCore.cpp:463`).
 float AtmosphereHenyeyGreenstein(float CosTheta, float G)
 {
-  float G2 = G * G;
-  float D  = max(1.0 + G2 - 2.0 * G * clamp(CosTheta, -1.0, 1.0), 1.0e-6);
+  float A = clamp(G, -0.99, 0.99);
+  float G2 = A * A;
+  float D  = max(1.0 + G2 - 2.0 * A * clamp(CosTheta, -1.0, 1.0), 1.0e-6);
   return (1.0 - G2) / (4.0 * KATM_PI * pow(D, 1.5));
 }
 
@@ -84,14 +107,24 @@ float AtmosphereRayleighPhase(float CosTheta)
 
 // ── Atmospheric media densities (1/km) ──────────────────────────────────────────────────────────
 
+vec3 AtmosphereRayleighDensityEx(float AltitudeKm, vec3 RayleighScattering, float ScaleHeightKm)
+{
+  return RayleighScattering * exp(-max(AltitudeKm, 0.0) / max(ScaleHeightKm, 0.05));
+}
+
 vec3 AtmosphereRayleighDensity(float AltitudeKm, vec3 RayleighScattering)
 {
-  return RayleighScattering * exp(-max(AltitudeKm, 0.0) / KATM_RAYLEIGH_SCALE_HEIGHT_KM);
+  return AtmosphereRayleighDensityEx(AltitudeKm, RayleighScattering, KATM_RAYLEIGH_SCALE_HEIGHT_KM);
+}
+
+vec3 AtmosphereMieDensityEx(float AltitudeKm, float MieCoeff, float ScaleHeightKm)
+{
+  return vec3(MieCoeff * exp(-max(AltitudeKm, 0.0) / max(ScaleHeightKm, 0.05)));
 }
 
 vec3 AtmosphereMieDensity(float AltitudeKm, float MieExtinction)
 {
-  return vec3(MieExtinction * exp(-max(AltitudeKm, 0.0) / KATM_MIE_SCALE_HEIGHT_KM));
+  return AtmosphereMieDensityEx(AltitudeKm, MieExtinction, KATM_MIE_SCALE_HEIGHT_KM);
 }
 
 // The ozone layer is a TENT, not an exponential: it is a finite band (10..40 km) and that band is what
@@ -106,10 +139,13 @@ vec3 AtmosphereOzoneDensity(float AltitudeKm, vec3 OzoneAbsorption)
 
 // Distance (km) from a point at `RadiusKm` on the +Y axis along a direction with this cos-zenith, up to
 // the ground hit (when the ray points down and the planet blocks it) or the top of the atmosphere.
-float AtmosphereRayLength(float RadiusKm, float CosZenith, out bool bHitGround)
+float AtmosphereRayLengthEx(float RadiusKm, float CosZenith, float PlanetRadiusKm, float TopRadiusKm,
+  out bool bHitGround)
 {
+  float PlanetRadius = max(PlanetRadiusKm, 1.0);
+  float TopRadius = max(TopRadiusKm, PlanetRadius + 1.0e-3);
   float B = RadiusKm * CosZenith;
-  float C = RadiusKm * RadiusKm - KATM_TOP_RADIUS_KM * KATM_TOP_RADIUS_KM;
+  float C = RadiusKm * RadiusKm - TopRadius * TopRadius;
   float Disc = B * B - C;
   bHitGround = false;
   if (Disc < 0.0)
@@ -117,7 +153,7 @@ float AtmosphereRayLength(float RadiusKm, float CosZenith, out bool bHitGround)
     return 0.0;
   }
   float ToTop = -B + sqrt(Disc);
-  float GroundC = RadiusKm * RadiusKm - KATM_PLANET_RADIUS_KM * KATM_PLANET_RADIUS_KM;
+  float GroundC = RadiusKm * RadiusKm - PlanetRadius * PlanetRadius;
   float DiscG = B * B - GroundC;
   if (B < 0.0 && DiscG >= 0.0)
   {
@@ -129,6 +165,115 @@ float AtmosphereRayLength(float RadiusKm, float CosZenith, out bool bHitGround)
     }
   }
   return max(ToTop, 0.0);
+}
+
+float AtmosphereRayLength(float RadiusKm, float CosZenith, out bool bHitGround)
+{
+  return AtmosphereRayLengthEx(RadiusKm, CosZenith, KATM_PLANET_RADIUS_KM, KATM_TOP_RADIUS_KM, bHitGround);
+}
+
+// UE `SkyAtmosphere.usf:183-202` `MoveToTopAtmosphere`: a ray origin ABOVE the top sphere is moved to the
+// ray's entry point on the top sphere, then 1 m inside it (`PLANET_RADIUS_OFFSET = 0.001` km,
+// `SkyAtmosphere.usf:177`). Returns `false` when the ray never enters the atmosphere. This is the
+// high-altitude guard every LUT kernel needs: a camera above the atmosphere must not produce NaN/Inf.
+bool AtmosphereMoveToTopAtmosphere(inout float RadiusKm, float CosZenith, float TopRadiusKm)
+{
+  if (!(RadiusKm > TopRadiusKm))
+  {
+    return true;
+  }
+  float B = RadiusKm * CosZenith;
+  float C = RadiusKm * RadiusKm - TopRadiusKm * TopRadiusKm;
+  float Disc = B * B - C;
+  if (Disc < 0.0)
+  {
+    return false;
+  }
+  float ToTop = -B - sqrt(Disc);
+  if (!(ToTop > 0.0))
+  {
+    return false;
+  }
+  RadiusKm = max(TopRadiusKm - 0.001, 0.0);
+  return true;
+}
+
+// The same move with the ray's zenith cosine REBUILT at the new origin: the ray direction is unchanged
+// but the local "up" is not, so the `(radius, cosZenith)` parameterisation is only consistent if both
+// move together: `cosZenith' = (R * cos + t) / R'`.
+bool AtmosphereMoveToTopAtmosphereEx(inout float RadiusKm, inout float CosZenith, float TopRadiusKm)
+{
+  if (!(RadiusKm > TopRadiusKm))
+  {
+    return true;
+  }
+  float OldRadius = RadiusKm;
+  float OldCos = clamp(CosZenith, -1.0, 1.0);
+  if (!AtmosphereMoveToTopAtmosphere(RadiusKm, OldCos, TopRadiusKm))
+  {
+    return false;
+  }
+  float B = OldRadius * OldCos;
+  float Disc = B * B - (OldRadius * OldRadius - TopRadiusKm * TopRadiusKm);
+  float ToTop = -B - sqrt(max(Disc, 0.0));
+  float NewCos = (OldRadius * OldCos + ToTop) / max(RadiusKm, 1.0e-3);
+  CosZenith = clamp(NewCos, -1.0, 1.0);
+  return true;
+}
+
+// ── Camera Aerial Perspective volume (UE 5.6 Hillaire 2020) ─────────────────────────────────────
+//
+// `SkyAtmosphereCommon.ush:42-121`: the volume is addressed by `(screenUv, W)` where W is the SQUARE
+// ROOT of the normalised depth. The mapping is defined on the RAY DISTANCE (metres in, km inside), so
+// it is independent of the projection matrix and of the depth convention.
+//
+//   tDepth      = max(0, distance - start)
+//   LinearW     = tDepth / (DepthSliceLengthKm * DepthResolution)
+//   NonLinW     = sqrt(LinearW)
+//   Weight      = (NonLinSlice < sqrt(1/2)) ? saturate(NonLinSlice^2 * 2) : 1
+//                 times saturate(tDepth * 1e5)   // 1 cm fade-out near the camera
+//
+// `NonLinSlice = NonLinW * DepthResolution` is the sample's SLICE coordinate. The near fade exists
+// because the first slice is `StartDepth` away and its first texel would otherwise pop in.
+
+const float KATM_AERIAL_PERSPECTIVE_SQRT_HALF = 0.7071067811865475;
+const float KATM_AERIAL_PERSPECTIVE_NEAR_FADE_OUT_RANGE_INV_DEPTH_KM = 1.0e5; // 1 / 0.00001 km = 1 cm
+
+float AtmosphereAerialPerspectiveW(float DistanceMeters, float StartDepthKm, float SliceLengthKm,
+  float DepthResolution)
+{
+  float Resolution = max(DepthResolution, 1.0);
+  float TotalDepthKm = max(SliceLengthKm, 0.001) * Resolution;
+  float TDepthKm = max(DistanceMeters * 0.001 - max(StartDepthKm, 0.0), 0.0);
+  return sqrt(clamp(TDepthKm / max(TotalDepthKm, 1.0e-4), 0.0, 1.0));
+}
+
+float AtmosphereAerialPerspectiveWeight(float DistanceMeters, float StartDepthKm, float SliceLengthKm,
+  float DepthResolution)
+{
+  float Resolution = max(DepthResolution, 1.0);
+  float TotalDepthKm = max(SliceLengthKm, 0.001) * Resolution;
+  float TDepthKm = max(DistanceMeters * 0.001 - max(StartDepthKm, 0.0), 0.0);
+  float LinearW = clamp(TDepthKm / max(TotalDepthKm, 1.0e-4), 0.0, 1.0);
+  float NonLinW = sqrt(LinearW);
+  float NonLinSlice = NonLinW * Resolution;
+  float Weight = (NonLinSlice < KATM_AERIAL_PERSPECTIVE_SQRT_HALF)
+    ? clamp(NonLinSlice * NonLinSlice * 2.0, 0.0, 1.0) : 1.0;
+  return Weight * clamp(TDepthKm * KATM_AERIAL_PERSPECTIVE_NEAR_FADE_OUT_RANGE_INV_DEPTH_KM, 0.0, 1.0);
+}
+
+// `AP.rgb` is the in-scattered luminance; `AP.a` is the transmittance. The near weight fades the sample
+// in: `rgb *= Weight`, `a = 1 - Weight * (1 - a)` (UE `SkyAtmosphereCommon.ush:108-111`).
+vec4 AtmosphereSampleAerialPerspective(sampler3D ApLut, vec2 ScreenUv, float DistanceMeters,
+  float StartDepthKm, float SliceLengthKm, float DepthResolution)
+{
+  float W = AtmosphereAerialPerspectiveW(DistanceMeters, StartDepthKm, SliceLengthKm, DepthResolution);
+  float Weight = AtmosphereAerialPerspectiveWeight(DistanceMeters, StartDepthKm, SliceLengthKm,
+    DepthResolution);
+  vec4 AP = texture(ApLut, vec3(clamp(ScreenUv, vec2(0.0), vec2(1.0)), clamp(W, 0.0, 1.0)));
+  AP.rgb = max(AP.rgb, vec3(0.0)) * Weight;
+  AP.a = 1.0 - Weight * (1.0 - clamp(AP.a, 0.0, 1.0));
+  return AP;
 }
 
 // ── Analytic exponential height fog (world units: METERS) ──────────────────────────────────────

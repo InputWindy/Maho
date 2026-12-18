@@ -59,7 +59,8 @@ namespace
 // an id that drifts is refused at acquisition -- with a diagnostic naming the stage -- instead of silently
 // fetching a different kernel.
 //
-// Ten ids, ten stages: three LUT bakers, four Froxel passes, the fullscreen sky pair and the fog composite.
+// Eleven ids, eleven stages: three LUT bakers, the Camera Aerial Perspective volume bake, four Froxel
+// passes, the fullscreen sky pair and the fog composite.
 // `AcquireProgramForDevice` derives the SPIR-V target from the installed device, so this one table serves
 // both the Vulkan 1.1 (Mobile) and the Vulkan 1.2 (Desktop / HighEnd) section of the library.
 
@@ -101,6 +102,10 @@ constexpr Maho::FProgramId KSkyPassFragmentProgram =
 /// @brief `Atmosphere.ApplyFog.Fragment`: the Reverse-Z depth read + the fog composite.
 constexpr Maho::FProgramId KApplyFogFragmentProgram =
 	Maho::FProgramId::FromLiteral("Atmosphere.ApplyFog.Fragment");
+
+/// @brief `Atmosphere.AerialPerspective`: the per-view Camera Aerial Perspective 3D volume bake.
+constexpr Maho::FProgramId KAerialPerspectiveProgram =
+	Maho::FProgramId::FromLiteral("Atmosphere.AerialPerspective");
 
 /// @brief How many `CpuToGpu` uniform slots each parameter ring owns.
 ///
@@ -210,6 +215,10 @@ struct FAtmosphereSubmission
 	bool bFroxelIntegratedShaderRead = false;
 	bool bFroxelFilteredShaderRead  = false;
 	bool bFroxelHistoryShaderRead[2] = { false, false };
+	/// @brief Wave 1D: the AP volume's layout state and whether a valid volume exists for the last view.
+	bool bAerialPerspectiveShaderRead = false;
+	bool bAerialPerspectiveReady = false;
+	Maho::FMat4 AerialPerspectiveViewProj{};
 	/// @brief The view-projection of the last volume this module rendered (the reprojection fallback).
 	Maho::FMat4 LastViewProj{};
 	bool        bHaveLastViewProj = false;
@@ -283,6 +292,10 @@ public:
 		const Maho::FAtmosphereSkyPassDesc& Desc) override;
 	[[nodiscard]] bool RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& List,
 		const Maho::FAtmosphereFogPassDesc& Desc) override;
+	[[nodiscard]] bool RenderAerialPerspectiveVolume(const Maho::FAtmosphereFrameDesc& Frame,
+		Maho::IRHI& Rhi, Maho::IRHICommandList& List) override;
+	[[nodiscard]] Maho::FAerialPerspectiveMapping ComputeAerialPerspectiveMappingCpu(
+		float DistanceMeters, const Maho::FAerialPerspectiveConfig& ApConfig) const override;
 	[[nodiscard]] bool BuildGpuFrame(const Maho::FAtmosphereFrameDesc& Desc,
 		Maho::FAtmosphereGpuFrame& OutFrame) const override;
 
@@ -321,6 +334,10 @@ public:
 	[[nodiscard]] Maho::FRHITextureHandle GetShadowFallback() const noexcept override
 	{
 		return ShadowFallback;
+	}
+	[[nodiscard]] Maho::FRHITextureHandle GetAerialPerspectiveLut() const noexcept override
+	{
+		return AerialPerspectiveLut;
 	}
 	[[nodiscard]] Maho::FAtmosphereStats GetStats() const noexcept override
 	{
@@ -394,6 +411,8 @@ public:
 		Maho::FRHIBufferHandle VolumeBlock, Maho::FRHITextureHandle SampledSource);
 	void RecordFroxelIntegrateDispatch(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
 		Maho::FRHITextureHandle SampledScatter);
+	void RecordAerialPerspectiveDispatch(Maho::IRHICommandList& List, Maho::FRHIBufferHandle FrameBlock,
+		Maho::FRHIBufferHandle LutBlock);
 
 	/// @brief The feature's `Setup` contribution (`Atmosphere.Precompute` + `Atmosphere.SkyPass`).
 	void SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv);
@@ -418,6 +437,9 @@ private:
 	/// @brief The descriptor of one Froxel volume.
 	[[nodiscard]] Maho::FRHITextureDesc MakeFroxelDesc(const char* DebugName) const noexcept;
 
+	/// @brief The descriptor of the Camera Aerial Perspective volume (`R16G16B16A16_SFloat`, 3D).
+	[[nodiscard]] Maho::FRHITextureDesc MakeAerialPerspectiveDesc(const char* DebugName) const noexcept;
+
 	/// @brief The descriptor of the CSM shadow atlas a frame may supply (`2x2` tiles, `R8_UNorm`).
 	[[nodiscard]] Maho::FRHITextureDesc MakeShadowAtlasDesc() const noexcept;
 
@@ -438,7 +460,16 @@ private:
 		bool bSkyShader, const char* DebugName);
 
 	/// @brief Uploads `Frame`'s uniform block and returns the buffer it lives in.
-	[[nodiscard]] Maho::FRHIBufferHandle UploadFrameBlock(const Maho::FAtmosphereFrameDesc& Frame);
+	///
+	/// `bCompositeSkyOnFarDepth` / `bApplyAerialPerspective` are the `FAtmosphereFogPassDesc` flags; the
+	/// defaults are the public `BuildGpuFrame` contract (no sky composite, AP applied when ready).
+	[[nodiscard]] Maho::FRHIBufferHandle UploadFrameBlock(const Maho::FAtmosphereFrameDesc& Frame,
+		bool bCompositeSkyOnFarDepth = false, bool bApplyAerialPerspective = true);
+
+	/// @brief The exact `BuildGpuFrame` frame block for a fog pass (the two appended pass flags packed in).
+	[[nodiscard]] bool BuildGpuFrameForPass(const Maho::FAtmosphereFrameDesc& Desc,
+		bool bCompositeSkyOnFarDepth, bool bApplyAerialPerspective,
+		Maho::FAtmosphereGpuFrame& OutFrame) const;
 
 	// ── Wave 2B.2 helpers ─────────────────────────────────────────────────────────────────────
 
@@ -466,6 +497,16 @@ private:
 	/// @brief The `1x1` white shadow fallback (so the scatter pipeline always has a real descriptor).
 	[[nodiscard]] bool EnsureShadowFallback(Maho::IRHI& Rhi);
 
+	/// @brief The `1x1x1` neutral (`0,0,0,1`) 3D fallback bound when the Froxel / AP volume is disabled.
+	///
+	/// Both ApplyFog 3D descriptors must always be bound (an unwritten descriptor the shader statically
+	/// reads is a Validation error, not a "no fog" path); the neutral texel composites as
+	/// `rgb = 0, a = 1`, i.e. exactly the identity.
+	[[nodiscard]] bool EnsureVolumeFallback(Maho::IRHI& Rhi);
+
+	/// @brief `true` when the AP volume was rendered for THIS view-projection and `bEnable` is set.
+	[[nodiscard]] bool IsAerialPerspectiveReadyFor(const Maho::FMat4& ViewProj) const noexcept;
+
 	/// @brief Records the sky pass for the frame-graph path (assumes the caller owns the scope).
 	void RecordSkyDraw(Maho::IRHICommandList& List, Maho::FRHIPipelineHandle Pipeline,
 		Maho::FRHIBufferHandle Block, std::uint32_t Width, std::uint32_t Height);
@@ -490,6 +531,10 @@ private:
 	Maho::FRHITextureHandle FroxelScatter{};
 	Maho::FRHITextureHandle FroxelIntegrated{};
 	Maho::FRHITextureHandle ShadowFallback{};
+	/// @brief Wave 1D: the per-view Camera Aerial Perspective 3D volume.
+	Maho::FRHITextureHandle AerialPerspectiveLut{};
+	/// @brief Wave 1D: the `1x1x1` neutral 3D fallback (`rgb = 0, a = 1`) for disabled volumes.
+	Maho::FRHITextureHandle VolumeFallback{};
 
 	// ── Wave 2B.2 volumes: the filtered scatter and the two ping-pong history halves ──────────
 	Maho::FRHITextureHandle FroxelFiltered{};
@@ -513,6 +558,7 @@ private:
 	Maho::FRHIComputePipelineHandle FroxelTemporalPipeline{};
 	Maho::FRHIComputePipelineHandle FroxelSpatialPipeline{};
 	Maho::FRHIComputePipelineHandle FroxelIntegratePipeline{};
+	Maho::FRHIComputePipelineHandle AerialPerspectivePipeline{};
 
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> SkyVariants{};
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> FogVariants{};
@@ -713,6 +759,12 @@ float FAtmosphereModule::ComputeFroxelSliceDistanceCpu(const Maho::FFroxelFogCon
 	return Maho::AtmosphereDetail::FroxelSliceDistance(InConfig, Slice);
 }
 
+Maho::FAerialPerspectiveMapping FAtmosphereModule::ComputeAerialPerspectiveMappingCpu(
+	float DistanceMeters, const Maho::FAerialPerspectiveConfig& ApConfig) const
+{
+	return Maho::AtmosphereDetail::ComputeAerialPerspectiveMapping(DistanceMeters, ApConfig);
+}
+
 bool FAtmosphereModule::ComputeCsmCascades(const Maho::FMat4& CameraView, float FovYRadians,
 	float Aspect, float NearZ, float FarZ, Maho::FVec3 SunDirection, const Maho::FCsmConfig& InConfig,
 	std::span<Maho::FCsmCascadeData> OutCascades) const
@@ -751,6 +803,13 @@ void FAtmosphereModule::NormalizeConfig(const Maho::FAtmosphereConfig& InConfig)
 	Config.Csm.MaxShadowDistance = (std::max)(1.0f, (std::min)(InConfig.Csm.MaxShadowDistance, 100000.0f));
 	Config.Csm.FadeFraction = (std::max)(0.0f, (std::min)(InConfig.Csm.FadeFraction, 0.5f));
 
+	Config.AerialPerspective.GridWidth  = (std::max)(4u, (std::min)(InConfig.AerialPerspective.GridWidth, 64u));
+	Config.AerialPerspective.GridHeight = (std::max)(4u, (std::min)(InConfig.AerialPerspective.GridHeight, 64u));
+	Config.AerialPerspective.GridDepth  = (std::max)(4u, (std::min)(InConfig.AerialPerspective.GridDepth, 64u));
+	Config.AerialPerspective.StartDepthKm = (std::max)(InConfig.AerialPerspective.StartDepthKm, 0.0f);
+	Config.AerialPerspective.DepthSliceLengthKm =
+		(std::max)(InConfig.AerialPerspective.DepthSliceLengthKm, 0.001f);
+
 	Params = InConfig.Params;
 	Fog    = InConfig.Fog;
 }
@@ -764,7 +823,7 @@ Maho::FRHITextureDesc FAtmosphereModule::MakeLutDesc(std::uint32_t Width, std::u
 	Desc.MipLevels = 1;
 	Desc.Format    = Maho::ERHIFormat::R16G16B16A16_SFloat;
 	Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::Storage
-		| Maho::ERHITextureUsage::TransferDst;
+		| Maho::ERHITextureUsage::TransferDst | Maho::ERHITextureUsage::TransferSrc;
 	Desc.Dimension = Maho::ERHITextureDimension::Texture2D;
 	Desc.DebugName = DebugName;
 	return Desc;
@@ -778,6 +837,18 @@ Maho::FRHITextureDesc FAtmosphereModule::MakeFroxelDesc(const char* DebugName) c
 	// `TransferSrc` is appended for the readback path: a test (or a GPU profiler) pulls one 3D sub-block
 	// back through `CopyTextureToBuffer`, and a texture without the usage bit is refused by the RHI.
 	Desc.Usage = Desc.Usage | Maho::ERHITextureUsage::TransferSrc;
+	return Desc;
+}
+
+Maho::FRHITextureDesc FAtmosphereModule::MakeAerialPerspectiveDesc(const char* DebugName) const noexcept
+{
+	Maho::FRHITextureDesc Desc = MakeLutDesc(Config.AerialPerspective.GridWidth,
+		Config.AerialPerspective.GridHeight, DebugName);
+	Desc.Depth     = Config.AerialPerspective.GridDepth;
+	Desc.Dimension = Maho::ERHITextureDimension::Texture3D;
+	// `MakeLutDesc` already carries `TransferSrc` (the readback path) and `TransferDst` (the CSM/init
+	// upload path); the 3D volume is written by a compute image store, so `Storage` + `Sampled` are the
+	// two that matter here: `TransferSrc` stays for the tests / profilers.
 	return Desc;
 }
 
@@ -827,6 +898,16 @@ bool FAtmosphereModule::EnsureGpuResources()
 		if (!SkyViewLut.IsValid())
 		{
 			MAHO_LOG_ERROR("Atmosphere", "the sky-view LUT creation failed");
+			return false;
+		}
+	}
+	if (Config.AerialPerspective.bEnable && !AerialPerspectiveLut.IsValid())
+	{
+		AerialPerspectiveLut = RHI->CreateTexture(
+			MakeAerialPerspectiveDesc("Atmosphere.AerialPerspectiveLUT"));
+		if (!AerialPerspectiveLut.IsValid())
+		{
+			MAHO_LOG_ERROR("Atmosphere", "the Camera Aerial Perspective volume creation failed");
 			return false;
 		}
 	}
@@ -1018,6 +1099,17 @@ bool FAtmosphereModule::EnsureGpuResources()
 			return false;
 		}
 	}
+	if (Config.AerialPerspective.bEnable && !AerialPerspectivePipeline.IsValid())
+	{
+		// 2 sampled LUTs (transmittance + multi-scattering) + 1 storage image (the AP volume) +
+		// 2 uniforms (the frozen frame block at 0, the LUT block at 1).
+		AerialPerspectivePipeline = Compile(KAerialPerspectiveProgram, "Atmosphere.AerialPerspectiveLUT",
+			2u, 1u, 2u, 0u);
+		if (!AerialPerspectivePipeline.IsValid())
+		{
+			return false;
+		}
+	}
 	if (Config.Froxel.bEnable)
 	{
 		if (!FroxelScatterPipeline.IsValid())
@@ -1061,6 +1153,11 @@ bool FAtmosphereModule::EnsureGpuResources()
 		}
 	}
 
+	if (!EnsureVolumeFallback(*RHI))
+	{
+		return false;
+	}
+
 	if (Config.Froxel.bEnable && !EnsureShadowFallback(*RHI))
 	{
 		return false;
@@ -1100,6 +1197,43 @@ bool FAtmosphereModule::EnsureShadowFallback(Maho::IRHI& Rhi)
 	return true;
 }
 
+bool FAtmosphereModule::EnsureVolumeFallback(Maho::IRHI& Rhi)
+{
+	if (VolumeFallback.IsValid())
+	{
+		return true;
+	}
+	Maho::FRHITextureDesc Desc{};
+	Desc.Width     = 1;
+	Desc.Height    = 1;
+	Desc.Depth     = 1;
+	Desc.MipLevels = 1;
+	Desc.Format    = Maho::ERHIFormat::R16G16B16A16_SFloat;
+	Desc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
+	Desc.Dimension = Maho::ERHITextureDimension::Texture3D;
+	Desc.DebugName = "Atmosphere.VolumeFallback";
+	VolumeFallback = Rhi.CreateTexture(Desc);
+	if (!VolumeFallback.IsValid())
+	{
+		MAHO_LOG_ERROR("Atmosphere", "the 1x1x1 neutral volume fallback creation failed");
+		return false;
+	}
+	// ONE blocking upload, at Initialize only: the neutral texel `(0, 0, 0, 1)` composites as
+	// `SceneColor * 1 + 0` (the identity), so a disabled Froxel / AP volume costs nothing and the
+	// descriptors the ApplyFog pipeline binds are never null or stale-layout.
+	const std::array<std::byte, 8> Neutral{
+		std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x00 },
+		std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x3C } };
+	if (!Rhi.UploadTexture(VolumeFallback,
+			std::span<const std::byte>(Neutral.data(), Neutral.size()), {},
+			Maho::ERHITextureState::ShaderRead))
+	{
+		MAHO_LOG_ERROR("Atmosphere", "the 1x1x1 neutral volume fallback upload failed");
+		return false;
+	}
+	return true;
+}
+
 bool FAtmosphereModule::Initialize(const Maho::FAtmosphereConfig& InConfig)
 {
 	if (bInitialized)
@@ -1132,6 +1266,9 @@ bool FAtmosphereModule::Initialize(const Maho::FAtmosphereConfig& InConfig)
 	bFroxelFilteredShaderRead  = false;
 	bFroxelHistoryShaderRead[0] = false;
 	bFroxelHistoryShaderRead[1] = false;
+	bAerialPerspectiveShaderRead = false;
+	bAerialPerspectiveReady = false;
+	AerialPerspectiveViewProj = Maho::FMat4{};
 	FroxelHistoryIndex = 0;
 	bFroxelHistoryValid = false;
 	bLastHistoryReset = false;
@@ -1229,6 +1366,16 @@ void FAtmosphereModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 		Rhi.DestroyTexture(ShadowFallback);
 	}
 	ShadowFallback = {};
+	if (AerialPerspectiveLut.IsValid())
+	{
+		Rhi.DestroyTexture(AerialPerspectiveLut);
+	}
+	AerialPerspectiveLut = {};
+	if (VolumeFallback.IsValid())
+	{
+		Rhi.DestroyTexture(VolumeFallback);
+	}
+	VolumeFallback = {};
 
 	for (Maho::FRHIBufferHandle& Block : LutBlocks)
 	{
@@ -1277,6 +1424,7 @@ void FAtmosphereModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 	FroxelTemporalPipeline   = {};
 	FroxelSpatialPipeline    = {};
 	FroxelIntegratePipeline  = {};
+	AerialPerspectivePipeline = {};
 	for (FFullscreenPipeline& Variant : SkyVariants)
 	{
 		Variant = FFullscreenPipeline{};
@@ -1300,6 +1448,9 @@ void FAtmosphereModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 	bFroxelFilteredShaderRead   = false;
 	bFroxelHistoryShaderRead[0] = false;
 	bFroxelHistoryShaderRead[1] = false;
+	bAerialPerspectiveShaderRead = false;
+	bAerialPerspectiveReady = false;
+	AerialPerspectiveViewProj = Maho::FMat4{};
 	FroxelHistoryIndex = 0;
 	bFroxelHistoryValid = false;
 	bLastHistoryReset = false;
@@ -1329,7 +1480,8 @@ void FAtmosphereModule::FillLutUniforms(Maho::FAtmosphereLutUniforms& OutUniform
 		(std::max)(Params.MieExtinction, (std::max)(Params.MieScattering, 0.0f)),
 		(std::max)(-0.99f, (std::min)(Params.MieAnisotropyG, 0.99f)),
 		(std::max)(Params.MieScaleHeightKm, 0.05f) };
-	OutUniforms.OzoneAbsorption = Maho::FVec4{ Params.OzoneAbsorption, 0.0f };
+	OutUniforms.OzoneAbsorption = Maho::FVec4{ Params.OzoneAbsorption,
+		(std::max)(Config.AerialPerspective.StartDepthKm, 0.0f) };
 	OutUniforms.SunDirection    = Maho::FVec4{ Sun, (std::max)(Params.SunAngularRadiusRad, 0.0f) };
 	// `w` is the ground albedo the multi-scattering kernel bounces, reduced to Rec.709 luminance because the
 	// channel is one scalar (see `AtmosphereGroundAlbedoLuminance`). It used to be a written-in `0.2` while
@@ -1341,7 +1493,8 @@ void FAtmosphereModule::FillLutUniforms(Maho::FAtmosphereLutUniforms& OutUniform
 	OutUniforms.SunIlluminance   = Maho::FVec4{ Params.SunIlluminance, 1.0f };
 	OutUniforms.MultiScattering  = Maho::FVec4{
 		static_cast<float>(Maho::KAtmosphereMultiScatteringDirections),
-		static_cast<float>(Maho::KAtmosphereMultiScatteringDirections), 32.0f, 0.0f };
+		static_cast<float>(Maho::KAtmosphereMultiScatteringDirections), 32.0f,
+		(std::max)(Config.AerialPerspective.DepthSliceLengthKm, 0.001f) };
 }
 
 Maho::FRHIBufferHandle FAtmosphereModule::AcquireLutBlock()
@@ -1400,7 +1553,8 @@ Maho::FRHIBufferHandle FAtmosphereModule::AcquireFrameBlock()
 	return Block;
 }
 
-Maho::FRHIBufferHandle FAtmosphereModule::UploadFrameBlock(const Maho::FAtmosphereFrameDesc& FrameDesc)
+Maho::FRHIBufferHandle FAtmosphereModule::UploadFrameBlock(const Maho::FAtmosphereFrameDesc& FrameDesc,
+	bool bCompositeSkyOnFarDepth, bool bApplyAerialPerspective)
 {
 	if (FrameBlocks.empty() || RHI == nullptr)
 	{
@@ -1417,7 +1571,7 @@ Maho::FRHIBufferHandle FAtmosphereModule::UploadFrameBlock(const Maho::FAtmosphe
 		return {};
 	}
 	Maho::FAtmosphereGpuFrame Frame{};
-	if (!BuildGpuFrame(FrameDesc, Frame))
+	if (!BuildGpuFrameForPass(FrameDesc, bCompositeSkyOnFarDepth, bApplyAerialPerspective, Frame))
 	{
 		return {};
 	}
@@ -1558,7 +1712,31 @@ Maho::FRHIBufferHandle FAtmosphereModule::AcquireLocalLightBuffer(
 	return Buffer;
 }
 
+bool FAtmosphereModule::IsAerialPerspectiveReadyFor(const Maho::FMat4& ViewProj) const noexcept
+{
+	if (!bAerialPerspectiveReady || !Config.AerialPerspective.bEnable || !AerialPerspectiveLut.IsValid()
+		|| !bAerialPerspectiveShaderRead)
+	{
+		return false;
+	}
+	for (int Index = 0; Index < 16; ++Index)
+	{
+		if (ViewProj.M[Index] != AerialPerspectiveViewProj.M[Index])
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 bool FAtmosphereModule::BuildGpuFrame(const Maho::FAtmosphereFrameDesc& Desc,
+	Maho::FAtmosphereGpuFrame& OutFrame) const
+{
+	return BuildGpuFrameForPass(Desc, false, true, OutFrame);
+}
+
+bool FAtmosphereModule::BuildGpuFrameForPass(const Maho::FAtmosphereFrameDesc& Desc,
+	bool bCompositeSkyOnFarDepth, bool bApplyAerialPerspective,
 	Maho::FAtmosphereGpuFrame& OutFrame) const
 {
 	Maho::FVec3 Sun = Desc.SunDirection.Normalized();
@@ -1573,13 +1751,20 @@ bool FAtmosphereModule::BuildGpuFrame(const Maho::FAtmosphereFrameDesc& Desc,
 
 	Maho::FHeightFogParams FogParams = Desc.Fog;
 	FogParams.SunDirection = Sun;
+	const bool bAerialPerspectiveActive = bApplyAerialPerspective
+		&& IsAerialPerspectiveReadyFor(Desc.ViewProj);
 
 	OutFrame = Maho::FAtmosphereGpuFrame{};
 	OutFrame.ViewProj       = Desc.ViewProj;
-	OutFrame.CameraPosition = Maho::FVec4{ Desc.CameraPosition, 1.0f };
+	// `.w` carries the fog pass's sky-composite switch (0 = legacy "sky pixels keep SceneColor");
+	// no shader ever read `CameraPosition.w` before (they all use `.xyz`).
+	OutFrame.CameraPosition = Maho::FVec4{ Desc.CameraPosition, bCompositeSkyOnFarDepth ? 1.0f : 0.0f };
 	OutFrame.CameraRight    = Maho::FVec4{ Desc.CameraRight, (std::max)(Desc.TanHalfFovX, 1.0e-4f) };
 	OutFrame.CameraUp       = Maho::FVec4{ Desc.CameraUp, (std::max)(Desc.TanHalfFovY, 1.0e-4f) };
-	OutFrame.CameraForward  = Maho::FVec4{ Desc.CameraForward, 0.0f };
+	// `.w` carries the Camera Aerial Perspective start depth (km); `.w` used to be 0.0 and no shader
+	// read it except as part of `AtmosphereViewRay` (which uses `.xyz`).
+	OutFrame.CameraForward  = Maho::FVec4{ Desc.CameraForward,
+		(std::max)(Config.AerialPerspective.StartDepthKm, 0.0f) };
 	OutFrame.SunDirection   = Maho::FVec4{ Sun, (std::max)(Params.SunAngularRadiusRad, 0.0f) };
 	OutFrame.SunIlluminance = Maho::FVec4{ Desc.SunIlluminance, 1.0f };
 	OutFrame.HeightFog      = Maho::FVec4{ (std::max)(FogParams.BaseDensity, 0.0f),
@@ -1589,14 +1774,21 @@ bool FAtmosphereModule::BuildGpuFrame(const Maho::FAtmosphereFrameDesc& Desc,
 		(std::max)(FogParams.StartDistance, 0.0f) };
 	OutFrame.DirectionalColor = Maho::FVec4{ FogParams.DirectionalInscatteringColor,
 		(std::max)(FogParams.DirectionalInscatteringExponent, 1.0f) };
+	// The Froxel volume is *usable* only once a render wrote it: `FroxelParams.w` tells the fog pass
+	// whether to take the volume path, and a texture that was never written must not be sampled.
+	const bool bFroxelActive = Config.Froxel.bEnable && FroxelIntegrated.IsValid()
+		&& bFroxelIntegratedShaderRead;
 	OutFrame.FroxelParams = Maho::FVec4{ Config.Froxel.NearMeters, Config.Froxel.FarMeters,
-		(std::max)(-0.99f, (std::min)(Desc.MieAnisotropyG, 0.99f)),
-		(Config.Froxel.bEnable && FroxelIntegrated.IsValid()) ? 1.0f : 0.0f };
+		(std::max)(-0.99f, (std::min)(Desc.MieAnisotropyG, 0.99f)), bFroxelActive ? 1.0f : 0.0f };
+	// `.w` carries the Camera Aerial Perspective depth resolution (0 = do not sample the AP volume).
 	OutFrame.FroxelGrid = Maho::FVec4{ static_cast<float>(Config.Froxel.GridWidth),
-		static_cast<float>(Config.Froxel.GridHeight), static_cast<float>(Config.Froxel.GridDepth), 0.0f };
+		static_cast<float>(Config.Froxel.GridHeight), static_cast<float>(Config.Froxel.GridDepth),
+		bAerialPerspectiveActive ? static_cast<float>(Config.AerialPerspective.GridDepth) : 0.0f };
 	OutFrame.CsmParams   = Maho::FVec4{ static_cast<float>(Desc.CascadeCount), 2.0f,
 		static_cast<float>(Config.Csm.ShadowMapResolution), Config.Csm.FadeFraction };
-	OutFrame.DepthParams = Maho::FVec4{ NearZ, FarZ, NearZ / FarZ, 0.0f };
+	// `.w` carries the Camera Aerial Perspective depth slice length (km); `.w` used to be 0.0.
+	OutFrame.DepthParams = Maho::FVec4{ NearZ, FarZ, NearZ / FarZ,
+		(std::max)(Config.AerialPerspective.DepthSliceLengthKm, 0.001f) };
 	OutFrame.Viewport    = Maho::FVec4{ static_cast<float>(Width), static_cast<float>(Height),
 		1.0f / static_cast<float>(Width), 1.0f / static_cast<float>(Height) };
 
@@ -1743,6 +1935,27 @@ void FAtmosphereModule::RecordFroxelIntegrateDispatch(Maho::IRHICommandList& Lis
 	List.Dispatch(GroupsX, GroupsY, 1);
 }
 
+void FAtmosphereModule::RecordAerialPerspectiveDispatch(Maho::IRHICommandList& List,
+	Maho::FRHIBufferHandle FrameBlock, Maho::FRHIBufferHandle LutBlock)
+{
+	if (!AerialPerspectivePipeline.IsValid() || !FrameBlock.IsValid() || !LutBlock.IsValid()
+		|| !AerialPerspectiveLut.IsValid() || !TransmittanceLut.IsValid()
+		|| !MultiScatteringLut.IsValid())
+	{
+		return;
+	}
+	List.BindComputePipeline(AerialPerspectivePipeline);
+	List.BindUniformBuffer(Maho::KAtmosphereFrameUniformBinding, FrameBlock);
+	List.BindUniformBuffer(Maho::KAtmosphereAerialLutBinding, LutBlock);
+	List.BindSampledTexture(0, TransmittanceLut, Maho::ERHISamplerType::LinearClamp);
+	List.BindSampledTexture(1, MultiScatteringLut, Maho::ERHISamplerType::LinearClamp);
+	List.BindStorageTexture(0, AerialPerspectiveLut);
+	const std::uint32_t GroupsX = (Config.AerialPerspective.GridWidth + 3u) / 4u;
+	const std::uint32_t GroupsY = (Config.AerialPerspective.GridHeight + 3u) / 4u;
+	const std::uint32_t GroupsZ = (Config.AerialPerspective.GridDepth + 3u) / 4u;
+	List.Dispatch(GroupsX, GroupsY, GroupsZ);
+}
+
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 // The explicit (caller-owned) recording paths
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1795,6 +2008,46 @@ bool FAtmosphereModule::UpdatePrecomputedLuts(Maho::IRHI& Rhi, Maho::IRHICommand
 	++Stats.SkyViewUpdates;
 
 	bLutDirty = false;
+	return true;
+}
+
+bool FAtmosphereModule::RenderAerialPerspectiveVolume(const Maho::FAtmosphereFrameDesc& FrameDesc,
+	Maho::IRHI& Rhi, Maho::IRHICommandList& List)
+{
+	(void)Rhi;
+	if (!bInitialized || !Config.AerialPerspective.bEnable || !AerialPerspectiveLut.IsValid()
+		|| !AerialPerspectivePipeline.IsValid() || !TransmittanceLut.IsValid()
+		|| !MultiScatteringLut.IsValid())
+	{
+		return false;
+	}
+	// The bake samples both LUTs: they must already be in `ShaderRead` (`UpdatePrecomputedLuts` first).
+	if (!bTransmittanceShaderRead || !bMultiScatteringShaderRead)
+	{
+		return false;
+	}
+	const Maho::FRHIBufferHandle FrameBlock = UploadFrameBlock(FrameDesc);
+	if (!FrameBlock.IsValid())
+	{
+		return false;
+	}
+	const Maho::FRHIBufferHandle LutBlock = AcquireLutBlock();
+	if (!LutBlock.IsValid())
+	{
+		return false;
+	}
+
+	const Maho::ERHITextureState OldState = bAerialPerspectiveShaderRead
+		? Maho::ERHITextureState::ShaderRead
+		: Maho::ERHITextureState::Undefined;
+	List.TransitionTexture(AerialPerspectiveLut, OldState, Maho::ERHITextureState::StorageWrite);
+	RecordAerialPerspectiveDispatch(List, FrameBlock, LutBlock);
+	List.TransitionTexture(AerialPerspectiveLut, Maho::ERHITextureState::StorageWrite,
+		Maho::ERHITextureState::ShaderRead);
+	bAerialPerspectiveShaderRead = true;
+	bAerialPerspectiveReady = true;
+	AerialPerspectiveViewProj = FrameDesc.ViewProj;
+	++Stats.AerialPerspectiveUpdates;
 	return true;
 }
 
@@ -1980,7 +2233,9 @@ Maho::FRHIPipelineHandle FAtmosphereModule::EnsureFullscreenPipeline(
 	Desc.DepthFormat     = bHasDepth ? DepthFormat : Maho::ERHIFormat::Unknown;
 	Desc.PushConstantBytes      = 0;
 	Desc.UniformBindingCount    = 1;
-	Desc.SampledTextureBindingCount = bSkyShader ? 1u : 3u;
+	// SkyPass: 1 sampler (SkyViewLut). ApplyFog: 5 samplers (SceneColor, Depth, FroxelIntegrated or its
+	// fallback, AerialPerspectiveLut or its fallback, SkyViewLut).
+	Desc.SampledTextureBindingCount = bSkyShader ? 1u : 5u;
 	Desc.bDepthTest      = bHasDepth;
 	Desc.bDepthWrite     = false;
 	// The Reverse-Z contract: near == 1.0, far == 0.0, so a fragment is kept when it is NEARER OR EQUAL.
@@ -2068,7 +2323,7 @@ bool FAtmosphereModule::RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& L
 	const Maho::FAtmosphereFogPassDesc& Desc)
 {
 	if (!bInitialized || !Desc.SceneColor.IsValid() || !Desc.DepthTexture.IsValid()
-		|| !Desc.ColorTarget.IsValid() || !FroxelIntegrated.IsValid()
+		|| !Desc.ColorTarget.IsValid() || !SkyViewLut.IsValid() || !VolumeFallback.IsValid()
 		|| Desc.SceneColor == Desc.ColorTarget)
 	{
 		return false;
@@ -2080,11 +2335,23 @@ bool FAtmosphereModule::RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& L
 	{
 		return false;
 	}
-	const Maho::FRHIBufferHandle Block = UploadFrameBlock(Desc.Frame);
+	const Maho::FRHIBufferHandle Block = UploadFrameBlock(Desc.Frame, Desc.bCompositeSkyOnFarDepth,
+		Desc.bApplyAerialPerspective);
 	if (!Block.IsValid())
 	{
 		return false;
 	}
+	// Both 3D samplers are ALWAYS bound: a disabled / not-yet-baked volume binds the 1x1x1 neutral
+	// fallback (`rgb = 0, a = 1`), which composites as the identity. An unwritten descriptor the shader
+	// statically reads would be a Validation error, not a "no fog" path.
+	const Maho::FRHITextureHandle FroxelTexture =
+		(Config.Froxel.bEnable && FroxelIntegrated.IsValid() && bFroxelIntegratedShaderRead)
+		? FroxelIntegrated
+		: VolumeFallback;
+	const Maho::FRHITextureHandle AerialPerspectiveTexture =
+		(Config.AerialPerspective.bEnable && AerialPerspectiveLut.IsValid() && bAerialPerspectiveShaderRead)
+		? AerialPerspectiveLut
+		: VolumeFallback;
 	std::uint32_t Width  = Desc.Frame.ViewportWidth;
 	std::uint32_t Height = Desc.Frame.ViewportHeight;
 	if (Width == 0u || Height == 0u)
@@ -2108,7 +2375,9 @@ bool FAtmosphereModule::RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& L
 	List.BindUniformBuffer(Maho::KAtmosphereFrameUniformBinding, Block);
 	List.BindSampledTexture(0, Desc.SceneColor, Maho::ERHISamplerType::LinearClamp);
 	List.BindSampledTexture(1, Desc.DepthTexture, Maho::ERHISamplerType::NearestClamp);
-	List.BindSampledTexture(2, FroxelIntegrated, Maho::ERHISamplerType::LinearClamp);
+	List.BindSampledTexture(2, FroxelTexture, Maho::ERHISamplerType::LinearClamp);
+	List.BindSampledTexture(3, AerialPerspectiveTexture, Maho::ERHISamplerType::LinearClamp);
+	List.BindSampledTexture(4, SkyViewLut, Maho::ERHISamplerType::LinearClamp);
 	List.SetViewport(0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height));
 	List.SetScissor(0, 0, Width, Height);
 	List.Draw(3);
@@ -2499,7 +2768,7 @@ void FAtmosphereModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FFr
 
 void FAtmosphereModule::SetupFogPass(Maho::IRDGBuilder& RDG, const Maho::FFrameAdvance& Adv)
 {
-	if (!bInitialized || !bFrameValid || !FroxelIntegrated.IsValid())
+	if (!bInitialized || !bFrameValid || !SkyViewLut.IsValid() || !VolumeFallback.IsValid())
 	{
 		return;
 	}
@@ -2526,7 +2795,8 @@ void FAtmosphereModule::SetupFogPass(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 	const Maho::FRHIExtent2D Extent = RDG.GetTextureExtent(ColorGraph);
 	Desc.Frame.ViewportWidth  = Extent.Width;
 	Desc.Frame.ViewportHeight = Extent.Height;
-	const Maho::FRHIBufferHandle Block = UploadFrameBlock(Desc.Frame);
+	const Maho::FRHIBufferHandle Block = UploadFrameBlock(Desc.Frame, Desc.bCompositeSkyOnFarDepth,
+		Desc.bApplyAerialPerspective);
 	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
 		std::span<FFullscreenPipeline>(FogVariants), Desc.ColorFormat, Maho::ERHIFormat::Unknown, false,
 		"Atmosphere.ApplyFog");
@@ -2535,16 +2805,23 @@ void FAtmosphereModule::SetupFogPass(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 		return;
 	}
 
-	const Maho::FRHITextureHandle Integrated = FroxelIntegrated;
+	const Maho::FRHITextureHandle Integrated =
+		(Config.Froxel.bEnable && FroxelIntegrated.IsValid() && bFroxelIntegratedShaderRead)
+		? FroxelIntegrated
+		: VolumeFallback;
+	const Maho::FRHITextureHandle AerialPerspective =
+		(Config.AerialPerspective.bEnable && AerialPerspectiveLut.IsValid() && bAerialPerspectiveShaderRead)
+		? AerialPerspectiveLut
+		: VolumeFallback;
 	(void)RDG.AddPass("Atmosphere.ApplyFog",
-		[SourceGraph, ColorGraph, DepthGraph, Block, Pipeline, Extent, Integrated, this](
-			Maho::IRDGPassBuilder& Pass) -> Maho::FRDGExecuteFn
+		[SourceGraph, ColorGraph, DepthGraph, Block, Pipeline, Extent, Integrated, AerialPerspective,
+			this](Maho::IRDGPassBuilder& Pass) -> Maho::FRDGExecuteFn
 		{
 			Pass.ReadTexture(SourceGraph, Maho::ERHITextureState::ShaderRead);
 			Pass.ReadTexture(DepthGraph, Maho::ERHITextureState::ShaderRead);
 			Pass.WriteTexture(ColorGraph, Maho::ERHITextureState::ColorAttachment);
 			return [SourceGraph, DepthGraph, ColorGraph, Block, Pipeline, Extent, Integrated,
-					   this](const Maho::FRDGPassContext& Context)
+					   AerialPerspective, this](const Maho::FRDGPassContext& Context)
 			{
 				const Maho::FRHITextureHandle Source = Context.GetRHITexture(SourceGraph);
 				const Maho::FRHITextureHandle Depth  = Context.GetRHITexture(DepthGraph);
@@ -2568,6 +2845,10 @@ void FAtmosphereModule::SetupFogPass(Maho::IRDGBuilder& RDG, const Maho::FFrameA
 					Maho::ERHISamplerType::LinearClamp);
 				Context.CommandList.BindSampledTexture(1, Depth, Maho::ERHISamplerType::NearestClamp);
 				Context.CommandList.BindSampledTexture(2, Integrated,
+					Maho::ERHISamplerType::LinearClamp);
+				Context.CommandList.BindSampledTexture(3, AerialPerspective,
+					Maho::ERHISamplerType::LinearClamp);
+				Context.CommandList.BindSampledTexture(4, SkyViewLut,
 					Maho::ERHISamplerType::LinearClamp);
 				Context.CommandList.SetViewport(0.0f, 0.0f, static_cast<float>(Extent.Width),
 					static_cast<float>(Extent.Height));

@@ -46,7 +46,7 @@
 # header-only `.Interfaces` targets here is a forward reference the configure order already satisfies.
 
 # ── GLSL source separation (docs/MAHO_SHADER_SOURCE_SEPARATION_PLAN.md, contract 1.1) ────────────
-# The 13 shaders of this plugin are pure `.glsl` files under `Private/Shaders/` and
+# The 14 shaders of this plugin are pure `.glsl` files under `Private/Shaders/` and
 # `Public/Atmosphere/Shaders/`. The FILE STEM IS THE C++ VARIABLE NAME (`KTransmittanceBody.glsl` ->
 # `inline constexpr const char* KTransmittanceBody`), and `maho_embed_shaders(TARGET Atmosphere)` below
 # generates `Shaders/<VarName>.glsl.h` into the build tree at build time. The C++ side is unchanged
@@ -99,6 +99,7 @@ maho_add_plugin(
 		# Shader sources: pure GLSL, embedded at build time into `Shaders/<VarName>.glsl.h` (see the
 		# `maho_embed_shaders` call below). Listed for IDE grouping only.
 		Private/Shaders/KApplyFogFragmentBody.glsl
+		Private/Shaders/KAerialPerspectiveBody.glsl
 		Private/Shaders/KFroxelIntegrateBody.glsl
 		Private/Shaders/KFroxelScatterBody.glsl
 		Private/Shaders/KFroxelSpatialBody.glsl

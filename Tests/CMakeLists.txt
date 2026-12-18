@@ -565,3 +565,6 @@ set_tests_properties("Guard.AssertionFailureIsReported" PROPERTIES
 # ── Wave 1B: per-pixel motion vectors and the dynamic TAA / TSR resolve ─────────────────────────────
 maho_add_contract_test("GpuScene.MotionVectorCameraAndMovingObject" Private/MotionVectorTsrTests.cpp)
 maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Private/MotionVectorTsrTests.cpp)
+
+# ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
+maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
