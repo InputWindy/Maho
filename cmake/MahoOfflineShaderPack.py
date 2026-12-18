@@ -440,16 +440,55 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     receiver = scene_part("DepthReceiver")
     surface_source = (vertex_task + scene_part("SurfaceCommon", "SurfaceSource")
                       + scene_part("VisibilityRead"))
+    surface_sample = scene_part("SurfaceSample")
+    surface_flags = scene_part("SurfaceFlags")
+    surface_production = scene_part("SurfaceProduction")
     surface_resolve = (depth_work + vertex_factory + vertex_attributes + surface_source + view_transform
-                       + scene_part("DepthCommon") + surface_gradient + receiver
+                       + scene_part("DepthCommon") + surface_gradient + receiver + surface_sample + surface_flags
                        + scene_part("SurfaceResolve", "SurfaceScratch"))
-    surface_consumer = depth_work + scene_read + surface_source
+    surface_consumer = depth_work + scene_read + surface_source + surface_flags
     surface_samples = scene_part("SurfaceConsume", "SurfaceRead", "SurfaceReport", "SurfacePixels")
+
+    # Production: one full-screen compact writes only covered pixel indices
+    # into the compact record buffer and emits its own indirect arguments.
+    surface_compact = (depth_work + surface_source + surface_production
+                       + scene_part("SurfaceCompact", "SurfaceArgs", "Surface2Report",
+                                    "Surface2Pixels", "SurfaceRecordCompact"))
+    # Geometry decodes the compact list once and writes the compact records.
+    surface_geometry = (depth_work + vertex_factory + vertex_attributes + surface_source + view_transform
+                        + scene_part("DepthCommon") + surface_gradient + surface_sample + surface_flags
+                        + surface_production
+                        + scene_part("SurfaceGeometry", "SurfaceRecord"))
+    # Texture consumption reads only the compact records; empty roles never
+    # enter the loop. The no-texture variant keeps the same role-mask ABI.
+    texture_address_plain = glsl(
+        "Plugins/Rendering/TextureGpu/Private/Shaders/KTextureAddressGlsl.glsl"
+    ).partition("\n")[2]
+    texture_address_plain = texture_address_plain.replace(MARKER + "\n", "").replace(MARKER, "")
+    texture_sample_plain = glsl(
+        "Plugins/Rendering/TextureGpu/Private/Shaders/KTextureSampleGlsl.glsl"
+    ).partition("\n")[2].replace(MARKER + "\n", "").replace(MARKER, "")
+    surface_shade = (depth_work + scene_read
+                     + scene_part("SurfaceShadeBlocks", "Surface2Report", "Surface2Pixels",
+                                  "SurfaceRecordCompact", "SurfaceSourceAlt")
+                     + surface_production + scene_part("SurfaceShadeMain"))
+    surface_shade_textures = (depth_work + scene_read
+                              + scene_part("SurfaceShadeTexturesBlocks", "Surface2Report", "Surface2Pixels",
+                                           "SurfaceTextureTable", "SurfaceTextureFeedback",
+                                           "SurfaceSource", "SurfaceRecord")
+                              + surface_production + texture_address_plain + texture_sample_plain
+                              + "#define VF_WITH_TEXTURES\n" + scene_part("SurfaceShadeMain"))
     for name, body in (
         ("Resolve", surface_resolve),
         ("ResolveShadow", "#define SR_SHADOW\n" + scene_block("SurfaceDifferentials") + "\n" + surface_resolve),
         ("Consume", surface_consumer + surface_samples),
         ("ConsumeTextures", surface_consumer + "#define VF_WITH_TEXTURES\n" + texture_sample + surface_samples),
+        ("Compact", surface_compact),
+        ("CompactShadow", "#define SR_SHADOW\n" + scene_block("SurfaceShadowCompact") + "\n" + surface_compact),
+        ("Geometry", surface_geometry),
+        ("GeometryShadow", "#define SR_SHADOW\n" + scene_block("SurfaceShadowGeometry") + "\n" + surface_geometry),
+        ("Shade", surface_shade),
+        ("ShadeTextures", surface_shade_textures),
     ):
         programs.append((f"GpuScene.Surface.{name}", STAGE_COMPUTE, "#version 450\n" + body))
 
@@ -504,6 +543,8 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     vsm_work = ("#define vfWork lgWork\n" + scene_part("VertexDomain", "LightWork")
                 + vertex_part("Work"))
     vsm_meta = vsm_work + scene_part("VsmCommon", "VsmMeta")
+    vsm_page = (vsm_work + scene_part("VsmCommon", "VsmMeta") + scene_block("VsmPageMeta")
+                + "\n" + scene_part("VsmPageMeta"))
     vsm_receiver = ("#define VSM_RECEIVER\n" + vsm_work + scene_part("ShadowLayout", "VsmShadow")
                     + scene_part("VsmCommon", "VsmMeta"))
     vsm_projection = vsm_receiver + scene_block("VsmDepth") + "\n"
@@ -514,11 +555,16 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     vsm_raster = ("#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
                   + vsm_caster + depth_grid + scene_block("VsmPool") + "\n")
     for name, body in (
-        ("Setup", vsm_projection + scene_part("VsmSetup")),
+        ("Setup", vsm_projection + scene_block("VsmCache") + "\n"
+         + scene_part("VsmPageMeta") + scene_part("VsmSetup")),
         ("Mark", vsm_receiver + scene_part("VsmMark")),
-        ("Allocate", vsm_meta + scene_part("VsmAllocate")),
+        ("PageUpdate", vsm_page + scene_part("VsmPageUpdate")),
+        ("Count", vsm_page + scene_part("VsmCount")),
+        ("PageList", vsm_page + scene_part("VsmPageList")),
+        ("Allocate", vsm_page + scene_part("VsmAllocate")),
         ("Propagate", vsm_meta + scene_part("VsmPropagate")),
-        ("Clear", vsm_meta + scene_block("VsmClear") + "\n" + scene_part("VsmClear")),
+        ("Clear", vsm_meta + scene_block("VsmPageMeta") + "\n" + scene_part("VsmPageMeta")
+         + scene_block("VsmClear") + "\n" + scene_part("VsmClear")),
         ("Cull", vsm_cull),
         ("Seal", vsm_meta + scene_block("VsmArgs") + "\n" + scene_part("VsmSeal")),
         ("Raster", vsm_raster + scene_part("VsmRaster")),

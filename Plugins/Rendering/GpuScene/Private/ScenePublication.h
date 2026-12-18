@@ -271,7 +271,7 @@ struct FOwner
 /// into the live map after submission, without allocating in the callback.
 struct FDraft
 {
-	U64 Session{}, Sections{};
+	U64 Session{}, Sections{}, ContentRevision{};
 	U32 HighWater{}, Reclaimed{}, Visible{}, Casters{};
 	std::map<U32,U32> Added;
 	std::vector<std::pair<U32,FOwner>> Updates;
@@ -280,7 +280,9 @@ struct FDraft
 struct FPublication
 {
 	FLayout Layout;
-	U64 Session{}, Snapshot{}, Sections{};
+	// Advances only when a publication actually writes, creates, removes
+	// or resets instance rows. Snapshot is the per-frame display number.
+	U64 Session{}, Snapshot{}, ContentRevision{}, Sections{};
 	U32 HighWater{}, Visible{}, Casters{};
 	std::vector<FOwner> Owners;
 	std::map<U32,U32> ByEntity;
@@ -321,7 +323,9 @@ struct FPublication
 		Out.Snapshot = Snapshot+1;
 		Out.Capacity = Num(Owners);
 		const bool SameWorld = Session==Batch.Session;
-
+		// Content revision counts real row-content changes only. A full
+		// rebuild that rewrites identical rows keeps it strictly stable.
+		bool ContentChanged = Snapshot==0 || !SameWorld;
 		// The window is already coalesced. A destroy of an entity not in the
 		// scene is harmless. Never apply it to a more recent generation.
 		std::set<U64> Seen;
@@ -354,6 +358,7 @@ struct FPublication
 		for (const auto Slot : Removed)
 		{
 			const auto& Old = Owners[Slot];
+			ContentChanged = true;
 			D.Sections -= Layout.Sets[Old.Row.BindingSet].Sections;
 			D.Visible -= Old.Row.Visible?1u:0u;
 			if (Old.Row.Visible && Old.Row.CastShadow) --D.Casters;
@@ -387,6 +392,8 @@ struct FPublication
 				return Fail(Error,"Scene instance belongs to another live entity");
 			if (!New && (Prev.EntityGeneration!=C.EntityGeneration || Prev.Instance!=C.Instance))
 				return Fail(Error,"Scene identity replacement requires removing the previous entity");
+			if (New) ContentChanged = true;
+			else if (!Same(Prev,C)) ContentChanged = true;
 			if (!New && !C.ResetHistory && !Batch.Rebuild && Same(Prev,C)) continue;
 			if (New && Old.Generation==UINT64_MAX) return Fail(Error,"Scene slot generation exhausted");
 
@@ -419,6 +426,11 @@ struct FPublication
 		Out.Visible = D.Visible;
 		Out.HighWater = D.HighWater;
 		Out.Retiring = Waiting+Num(Removed);
+		// Only a real row write, initial publication or session reset
+		// changes content. A no-op batch keeps the revision strictly stable.
+		const bool Changed = ContentChanged;
+		D.ContentRevision = ContentRevision+U64(Changed);
+		Out.ContentRevision = D.ContentRevision;
 		Out.InstanceBytes = W.size()*sizeof(U32);
 		Out.UploadedBytes = Out.InstanceBytes+(Snapshot?0:Layout.Initial.size()*sizeof(U32));
 		return true;
@@ -430,6 +442,7 @@ struct FPublication
 		if (!Snapshot) FWords{}.swap(Layout.Initial);
 		Session = D.Session;
 		++Snapshot;
+		ContentRevision = D.ContentRevision;
 		Sections = D.Sections;
 		Visible = D.Visible;
 		Casters = D.Casters;

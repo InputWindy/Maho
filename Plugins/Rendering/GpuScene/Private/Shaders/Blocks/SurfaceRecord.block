@@ -1,0 +1,18 @@
+# Production surface record block. The fixed 64 B header is one GPU cache
+# line, so `Records[]` starts on a cache-line boundary and each 16-word
+# (64 B) `SrRecord` is exactly one GPU cache line.
+#
+# `srHeader[0]` is the compact count and the atomic allocation counter. The
+# header size is pinned by KSurfaceRecordHeaderWords / the static_asserts in
+# SurfacePasses.h, and `SrRecord` matches KSurfaceRecordWords.
+struct SrRecord
+{
+    uvec4 Header;         # pixel, flags, materialAddress, roleMask | (status << 16)
+    uvec4 Position;       # camera-relative xyz, normal.x
+    uvec4 NormalUv;       # normal.yz, uv.xy
+    uvec4 UvDerivatives;  # uvDx.xy, uvDy.xy
+};
+block SurfaceRecord buffer binding 18 cppprefix SurfaceRecord;
+
+uint Header[16] as srHeader;
+SrRecord Records[] as srRecords;

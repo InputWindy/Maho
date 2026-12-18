@@ -1,0 +1,3 @@
+block SurfaceTextureTable buffer readonly binding 15 cppprefix SurfaceTextureTable;
+
+uint Words[] as vtTable;

@@ -1,6 +1,6 @@
-# V0 / V1 方向光虚拟阴影
+# V0 / V1 / V2 方向光虚拟阴影
 
-依据本树 docs/ue_distill/RenderVsm{Clipmap,Pages,Raster,Cache,Projection}.md、RenderVsmSmrt_UE56_DISTILL.md 和 RenderShadow{Reception,Casters,Coverage,Rays}.md。本轮以固定切面的确定性硬影建立可测对照，并加入 UE 5.6 接收端 Normal Bias 与原生方向光 SMRT（Shadow Map Ray Tracing）路线。保留旧求交契约和检查用例，显式选择新后端，VSM 不调用求交，不使用相机候选缩减投射集合。单视图单投影方向光，每个方向光槽独立辨认，空请求合法，超出支持的投影集合须报错。V2 扩展灯与视图共享，V3 做持久缓存，本轮每次图录制重建有效页。
+依据本树 docs/ue_distill/RenderVsm{Clipmap,Pages,Raster,Cache,Projection}.md、RenderVsmSmrt_UE56_DISTILL.md、RenderVsmStaticCache_UE56_DISTILL.md 和 RenderShadow{Reception,Casters,Coverage,Rays}.md。本轮以固定切面的确定性硬影建立可测对照，并加入 UE 5.6 接收端 Normal Bias 与原生方向光 SMRT（Shadow Map Ray Tracing）路线。保留旧求交契约和检查用例，显式选择新后端，VSM 不调用求交，不使用相机候选缩减投射集合。单视图单投影方向光，每个方向光槽独立辨认，空请求合法，超出支持的投影集合须报错。V2 扩展灯与视图共享，V3 做持久静态页缓存：物理深度池与物理页元数据跨帧保留，页表每帧重建；整页滚动复用、LRU 淘汰、真实内容修订失效，且只有未缓存页进入 Clear、Cull 与 Raster。`FVsmBudget::StaticCache` 默认开启，`--vsm-cache=on|off` 可显式切换以做等价对照。
 
 ## 生产和消费
 
@@ -25,21 +25,41 @@ Normal Bias 按 UE 5.6 `VirtualShadowMapProjectionCommon.ush:139-145` 的米制�
 
 ## 图与字布局
 
-每遍使用原 LightWork 推送常量及 Vertex 的二维派发索引。三份额外瞬态缓冲分别为 vMeta、vDepth 和 vArgs。元数据前缀和页表由 RDG 填零，物理深度按实际分配页清零，空深度为 0。绑定序号从 0 计，除间接读取外均为 SSBO。
+每遍使用原 LightWork 推送常量及 Vertex 的二维派发索引。`Vsm.Meta` 与 `Vsm.Arguments` 是图内瞬态缓冲；`Vsm.Depth` 与 `Vsm.PageMeta` 属于 `FDirectLighting` 持有的持久缓存缓冲，通过 RDG `ImportExternalBuffer` 以最后一次成功提交留下的状态进入本图。页表、层记录和报告每帧由 `Vsm.Reset` 重建；物理深度与页元数据跨帧存活。
 
 | Vsm 阶段 | 绑定 | 工作组数 |
 | --- | --- | --- |
-| Setup | 0 vMeta, 1 shBuffer, 2 vDepth | 1 |
+| Setup | 0 vMeta, 1 shBuffer, 2 vDepth, 3 vPageMeta | 1 |
 | Mark | 0 vMeta, 1 shBuffer | ceil(像素数 / 64) |
-| Allocate | 0 vMeta | 32 × 16384 / 64 |
-| Propagate | 0 vMeta | 同 Allocate |
-| Clear | 0 vMeta, 1 vDepth | 物理容量，每组核实际有效数 |
+| PageUpdate | 0 vMeta, 1 vPageMeta | ceil(物理容量 / 64) |
+| Count | 0 vMeta, 1 vPageMeta | 32 × 16384 / 64 |
+| PageList | 0 vMeta, 1 vPageMeta | 1 |
+| Allocate | 0 vMeta, 1 vPageMeta | 同 Count |
+| Propagate | 0 vMeta | 同 Count |
+| Clear | 0 vMeta, 1 vPageMeta, 2 vDepth | 物理容量，每组核 dirty 数 |
 | Cull | 0–3 场景和几何, 4 vQueue, 5 vMeta | max(1, Scene.HighWater) |
 | Seal | 0 vMeta, 1 vArgs | 1 |
 | Raster 或 RasterTextures | 0–3 场景和几何, 4 vDepth, 5 vMeta, 6–7 纹理表与反馈，另带 Atlas | 由 vArgs 间接派发，每任务一组 |
 | Project | 0 vMeta, 1 shBuffer, 2 vDepth | 同 Mark |
 
-vMeta 前 64 字为报告。0 版本 1，1 故障，2 物理容量，3 簇任务容量，4 灯槽加一（无则零），5 有效层位集，6 去重请求页，7 已分配页，8 投射实例，9 任务，10 投射簇面数，11 深度写入片元，12 遮罩，13 拒绝，14 VT 采样，15 VT 请求层数，16 粗级采样，17 未服务，18–23 光栅保留，33 首级指数，34 投影分辨率偏置，36 额外分辨率偏置，37 NormalBias 浮点位模式，38 `EVsmFilterType`，39 `SmrtRayCount`，40 `SmrtSamplesPerRay`，41 `SmrtRayLengthScale` 浮点位模式，42 `SmrtExtrapolateMaxSlope` 浮点位模式，43 `SmrtTexelDitherScale` 浮点位模式，44 `SmrtSourceAngleDegrees` 浮点位模式，45–63 保留为零。所有计数可检溢出。其后 32 × 16 字层记录，接 32 × 16384 字页表，随后每簇 5 字任务（槽、双字代次、簇、层掩码），从实际缓冲长度推导任务容量，按视图完整切面簇上界分配。vDepth 每物理页 128 × 128 个 uint。灯轴向光为正，深度使用相机相对米制灯轴坐标的单调有序浮点编码，统一各级 Z 基准，避免远面截断。无效地址不写入。仅本级映射可写，回退须有实际粗页与重投影，未服务样本使发布失败。相机近平面、视口与投影决定首级，超出可表示范围须拒绝或明确报告。深度比较采用几何平面偏移，点采样的需求与采样位置同源。页边不改覆盖，宽整数边方程及左上规则，镜像只修一次，遮罩按灯视角梯度在深度竞争前判定。
+vMeta 前 64 字为报告。0 版本 2，1 故障，2 物理容量，3 簇任务容量，4 灯槽加一（无则零），5 本帧有未缓存页的层位集，6 去重请求页，7 映射页（命中 + 保留 + 新分配），8 投射实例，9 任务，10 投射簇面数，11 深度写入片元，12 遮罩，13 拒绝，14 VT 采样，15 VT 请求层数，16 粗级采样，17 未服务，18–23 光栅保留，24–32 灯轴 u/v/w，33 首级指数，34 投影分辨率偏置，36 额外分辨率偏置，37 NormalBias 浮点位模式，38 `EVsmFilterType`，39 `SmrtRayCount`，40 `SmrtSamplesPerRay`，41 `SmrtRayLengthScale` 浮点位模式，42 `SmrtExtrapolateMaxSlope` 浮点位模式，43 `SmrtTexelDitherScale` 浮点位模式，44 `SmrtSourceAngleDegrees` 浮点位模式。45 缓存标志（bit0 静态缓存开启，bit1 本帧全失效；锚点非有限或超精度保护阈值时由 Setup 置位），46 本帧新请求页（普通路径只计主请求；过载路径计祖先与精确类），47 缓存命中页，48 失效页（滚动/整池/LRU），49 保留但本帧未请求的页，50–51 帧序号低/高字，52 本帧新分配且需重光栅的页，53 保留为零，54 新祖先请求，55 新精确请求，56 `depthDeltaW = currentEyeW - cacheOriginW` 的浮点位模式（整池失效帧与静止帧为规范正零），57–63 保留为零。所有计数可检溢出。其后 32 × 16 字层记录（+12/+13 当前 grid 浮点位模式，+14/+15 本帧整页偏移；+14=0x80000000 表示该级失效），接 32 × 16384 字页表，随后每簇 5 字任务（槽、双字代次、簇、层掩码），从实际缓冲长度推导任务容量，按视图完整切面簇上界分配。vDepth 每物理页 128 × 128 个 uint。
+
+vPageMeta 前 256 字为头：0–31 保留（4 为持久缓存深度基准锚点 `cacheOriginW`，即上次真正全失效时的相机灯轴 W 坐标位模式；正常漫游帧不重写它），32 + 4×level 为每级 grid/scale 锚点，160 + 2×level 为新祖先/新精确请求计数，224 为淘汰列表游标，225 为候选数；随后每物理页 4 字（flags、owner level、owner page、LastRequestedFrame），再后为按 (LastRequestedFrame, page) 升序的 2 × nextpow2(Pages) 字候选列表。flags bit0 valid、bit1 dirty、bit2 pinned。无效地址不写入。仅本级映射可写，回退须有实际粗页与重投影，未服务样本使发布失败。深度使用相机相对米制灯轴坐标的单调有序浮点编码，并按固定基准 `cacheOriginW` 缓存：Raster 写入 `depth + depthDeltaW`，Project 在 Point 与 SMRT 路径解码后减 `depthDeltaW` 还原到当前相机帧。沿灯轴 W 的平移在 `|currentEyeW - cacheOriginW| <= 4096 m` 内不使整池失效；锚点非有限、当前 eye 非有限或超阈值时由 Setup 置整池失效标志并重置锚点（对应 UE 的逐级深度中心保护）。相机近平面、视口与投影决定首级，超出可表示范围须拒绝或明确报告。深度比较采用几何平面偏移，点采样的需求与采样位置同源。页边不改覆盖，宽整数边方程及左上规则，镜像只修一次，遮罩按灯视角梯度在深度竞争前判定。
+
+## 静态页缓存
+
+契约与失效：
+
+1. **内容修订**：Scene/Geometry/Texture 的 `ContentRevision` 只在真实内容写入时递增，`Snapshot` 仍是每帧显示号。Scene 在首次发布、会话变化、行增删或行内容实际改变（含变换、可见性、阴影标志、绑定集）时递增；Geometry 在 GPAG 页安装/驱逐时递增；Texture 在 TEX8 页安装/卸载时递增；每个 residency 会话持有互不相交的修订区间，重启不会与前任别名。无操作批次、仅采样帧与仅移动相机的帧不推进修订。
+2. **缓存键**：FDirectLighting 的 CPU 缓存键包含 Scene Session、Scene/Geometry/Texture ContentRevision、Light Revision、视口宽高、FOV/Near/Far 位模式和 VSM 预算。键变化、缓存未建立、设备代次变化或上一提交未确认时，下一帧带 bit1 全失效。
+3. **整页滚动与深度基准**：Setup 将每级上一帧 grid/scale 与当前值比较；scale 变化或整页偏移 ≥ 128 页（|grid 差| ≥ 4）时该级失效，否则把有符号页偏移交给 PageUpdate。PageUpdate 将已缓存物理页重定位到新 owner 地址，越界或失效级的页清 owner 并回收；仍被请求的页计入命中，未被请求但有效的页保留并进入下一帧候选。整页滚动不要求清空整级。灯轴 W 方向由 `cacheOriginW` 与 `depthDeltaW` 解耦：正常漫游只在 Raster/Project 间换算同一偏移，只有锚点非有限或 |currentEyeW − cacheOriginW| > 4096 m 才触发整池失效并重置锚点。
+4. **命中跳过重光栅**：页表 bit26 标记本帧需要重建的 DIRTY 页。Clear 只清 dirty 物理页；Cull 的页重叠测试只看 dirty 页，且 `Header[52]==0` 时在计数投射实例后直接退出；Raster 逐页检查 dirty；Seal 在脏页为 0 时写 0 组间接命令。稳态全部请求命中时命中/保留页仍留在页表中供 Project 采样，`H[46]==H[52]==0`，不产生光栅工作。
+5. **物理页回收**：容量满时，PageList 将未 pinned 的已缓存页和无效页按 `LastRequestedFrame` 升序排序（无效页 age 为 0 优先），Allocate 只对新请求按 V1 的祖先优先、精确其次、粗级优先规则取页；取到 valid 候选时清其旧页表映射、减 retained 计数并记一次淘汰，保证不会分配失败或溢出。命中页在 PageUpdate 中更新 LastRequestedFrame。
+6. **提交确认**：只有 RHI 接受（Receipt.Epoch 非零）的提交才把本帧缓存键、PageMeta 锚点和外部缓冲状态推进为有效历史；被拒绝的帧未执行也不推进，Consume 校验失败或设备重置会把历史标为无效并在下一帧全失效。
+7. **每 lane 池**：当前 FDirectLighting 每个视图一条 lane，各自持有 Depth/PageMeta 持久池（预算 `Pages`×64 KiB + 元数据）；共享跨视图池需要提升到 GpuScene 服务层，保持后续整体演进边界。
+
+模式开关与检查：`FVsmBudget::StaticCache=false` 时每帧对 PageMeta 全失效并关闭缓存命中，保持与 V1 每帧全重绘逐像素等价，用于 A/B。检查模式读出 Meta、完整物理池 Depth 与 PageMeta；生产模式只异步读 64 字报告。
+
 
 ## 独立验收
 

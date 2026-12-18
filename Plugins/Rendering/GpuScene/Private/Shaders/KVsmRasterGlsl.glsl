@@ -94,6 +94,7 @@ float vsInterpolate(ivec2 point[3],vec3 z,ivec2 p,i64vec3 w) {
 }
 
 void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level) {
+    const float depthDelta=vsDepthDeltaW();
     vec3 q[3];
     for (uint k=0u;k<3u;++k) {
         q[k]=vsProject(level,relative[k]);
@@ -144,9 +145,9 @@ void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level)
     VsCounts count=VsCounts(0u,0u,0u,0u,0u);
     for (int py=low.y/128;py<=(end.y-1)/128;++py)
         for (int px=low.x/128;px<=(end.x-1)/128;++px) {
-            uint page=vsPage(level,uvec2(px,py));
+            uint page=vsDirtyPage(level,uvec2(px,py));
             if (page==0u) continue;
-            if (page>vMeta[7] || page>uint(vDepth.length())/16384u) { vsFault(VS_ADDRESS_ERROR); return; }
+            if (page>vMeta[2] || page>uint(vDepth.length())/16384u) { vsFault(VS_ADDRESS_ERROR); return; }
             ivec2 base=ivec2(px,py)*128;
             ivec2 first=max(low,base),last=min(end,base+128);
             ivec2 origin=first*DR_SUBPIXEL+DR_HALF;
@@ -158,8 +159,11 @@ void vsDraw(VfCluster c,VfFace face,GsRaster raster,vec3 relative[3],uint level)
                     if (raster.blendModeType==VF_MASKED && !vsCovered(raster,mask,w,area,count)) continue;
                     float depth=vsInterpolate(point,z,ivec2(x,y)*DR_SUBPIXEL+DR_HALF,w);
                     if (isnan(depth) || isinf(depth)) { vsFault(VS_RANGE_ERROR); return; }
+                    // Physical texels hold depth relative to cacheOriginW.
+                    const float cachedDepth=depth+depthDelta;
+                    if (isnan(cachedDepth) || isinf(cachedDepth)) { vsFault(VS_RANGE_ERROR); return; }
                     uint target=(page-1u)*16384u+uint(y-base.y)*128u+uint(x-base.x);
-                    atomicMax(vDepth[target],vsDepth(depth));
+                    atomicMax(vDepth[target],vsDepth(cachedDepth));
                     ++count.writes;
                 }
             }

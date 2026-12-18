@@ -1,0 +1,3 @@
+block VsmCache buffer binding 15 cppprefix VsmCache;
+
+uint Words[] as vPageMeta;

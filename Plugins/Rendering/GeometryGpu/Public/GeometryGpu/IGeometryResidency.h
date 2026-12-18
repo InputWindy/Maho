@@ -57,7 +57,7 @@ struct FGeometryResult
 /// tickets retain exactly this snapshot's feedback until Consume or Close.
 struct FGeometryFrame
 {
-	U64 Snapshot{}, UploadedBytes{}, ReadbackBytes{};
+	U64 Snapshot{}, ContentRevision{}, UploadedBytes{}, ReadbackBytes{};
 	FRDGBufferHandle Directory, Table, Pool, Links, State;
 	PageStreaming::FTransferTicket Upload, Readback;
 };

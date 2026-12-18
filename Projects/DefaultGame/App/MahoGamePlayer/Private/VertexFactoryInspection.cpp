@@ -141,6 +141,15 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 			if ((Motion.CycleSky && !IndirectLighting) || (IndirectLighting && !ShadowVisibility)) return false;
 			if (ShadowVisibility && !DirectLighting) return false;
 			if (ShadowVisibility && !Limit("vsm-pages",Vsm.Pages)) return false;
+			if (Line.Has("vsm-cache"))
+			{
+				if (!Vsm.Pages) return false;
+				++Extras;
+				const auto Cache = Line.Get("vsm-cache");
+				if (Cache=="off" || Cache=="0") Vsm.StaticCache = false;
+				else if (Cache=="on" || Cache=="1") Vsm.StaticCache = true;
+				else return false;
+			}
 			if (Line.Has("vsm-bias"))
 			{
 				if (!Vsm.Pages) return false;
@@ -1331,11 +1340,11 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			VF::KShadowPixelWords,VF::KDirectTermWords,VF::KDirectPixelWords);
 	if (Ready && O.Vsm.Pages)
 		Report.Registry << std::format(
-			R"("vsm":{{"version":{},"pages":{},"clusters":{},"resolutionLodBias":{},"normalBias":{},"filterType":{},"pageSize":{},"levels":{},)"
+			R"("vsm":{{"version":{},"staticCache":{},"pages":{},"clusters":{},"resolutionLodBias":{},"normalBias":{},"filterType":{},"pageSize":{},"levels":{},)"
 			R"("levelWords":{},"tableBase":{},"tableEnd":{},"metaBytes":{},"depthBytes":{},"captureBytes":{},)"
 			R"("smrtRayCount":{},"smrtSamplesPerRay":{},"smrtRayLengthScale":{},"smrtExtrapolateMaxSlope":{},)"
 			R"("smrtTexelDitherScale":{},"smrtSourceAngleDegrees":{}}},)",
-			VF::KVsmVersion,O.Vsm.Pages,O.Vsm.Clusters,O.Vsm.ResolutionLodBias,O.Vsm.NormalBias,
+			VF::KVsmVersion,O.Vsm.StaticCache,O.Vsm.Pages,O.Vsm.Clusters,O.Vsm.ResolutionLodBias,O.Vsm.NormalBias,
 			static_cast<U32>(O.Vsm.FilterType),VF::KVsmPageSize,VF::KVsmLevels,
 			VF::KVsmLevelWords,VF::KVsmTableBase,VF::KVsmTableEnd,
 			4*O.Vsm.MetaWords(),4*O.Vsm.DepthWords(),O.Vsm.CaptureBytes(true),

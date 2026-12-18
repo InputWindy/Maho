@@ -15,6 +15,7 @@ struct FSurfacePending
 	FSurfaceFrame Frame;
 	FRHIFrameReceipt Receipt;
 	U64 PixelOffset{};
+	U64 DifferentialOffset{};
 };
 
 bool DecodeHeader(const FSurfaceFrame& F,FSurfaceResult& R,std::string& Error)
@@ -69,7 +70,7 @@ class FSurfaceResolve final : public ISurfaceResolve
 	IRHI* Rhi{};
 	U64 Device{};
 	U32 Limit{}, SampleLimit{};
-	bool Inspection{}, Recording{};
+	bool Inspection{}, CaptureOutput{}, Recording{};
 	FSurfacePasses Passes;
 	FPageTransferRing Ring;
 	std::vector<FSurfacePending> Pending;
@@ -80,7 +81,8 @@ class FSurfaceResolve final : public ISurfaceResolve
 	}
 
 public:
-	bool Initialize(U32 MaxPixels,bool AllowInspection,U32 MaxSamples,std::string& Error) override
+	bool Initialize(U32 MaxPixels,bool AllowInspection,U32 MaxSamples,std::string& Error,
+		bool AllowOutputCapture) override
 	{
 		Error.clear();
 		if (Rhi || !MaxPixels || MaxPixels>KMaxWords/KSurfacePixelWords ||
@@ -98,16 +100,21 @@ public:
 		const U32 Frames = Lo(Hardware->GetFramesInFlight());
 		Pending.resize(Frames);
 		// Even an inspection-enabled resolver only copies the header on
-		// ordinary frames. The ring must fit the largest allowed inspection.
+		// ordinary frames. The ring must fit the largest allowed inspection
+		// or diagnostic output capture.
 		const U32 Samples = (std::min)(MaxSamples,MaxPixels);
-		const U64 Bytes = ReportBytes(Samples)+(AllowInspection?PixelBytes(MaxPixels):0);
-		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,2,Bytes}))
+		U64 Bytes = ReportBytes(Samples);
+		if (AllowInspection || AllowOutputCapture) Bytes += PixelBytes(MaxPixels);
+		if (AllowOutputCapture) Bytes += PixelBytes(MaxPixels);
+		if (!Ring.Initialize(*Hardware,ETransfer::Readback,
+			{Frames,AllowOutputCapture?3u:2u,Bytes}))
 			return Fail(Error,"Surface readback allocation failed");
 		Rhi = Hardware;
 		Device = Generation;
 		Limit = MaxPixels;
 		SampleLimit = Samples;
 		Inspection = AllowInspection;
+		CaptureOutput = AllowOutputCapture;
 		return true;
 	}
 
@@ -118,6 +125,7 @@ public:
 		Passes = {};
 		Limit = 0;
 		Rhi = nullptr;
+		CaptureOutput = false;
 		return true;
 	}
 
@@ -128,10 +136,16 @@ private:
 		U64 Offset{};
 		F.ReadbackBytes = ReportBytes(F.SampleCount);
 		if (!Ring.Capture(F.Readback,G,{F.Report},F.ReadbackBytes,Offset)) return false;
-		if (F.Inspect)
+		if (F.Inspect || F.CaptureOutputs)
 		{
 			const U64 Bytes = PixelBytes(F.Width*F.Height);
 			if (!Ring.Capture(F.Readback,G,{F.Pixels},Bytes,P.PixelOffset)) return false;
+			F.ReadbackBytes += Bytes;
+		}
+		if (F.CaptureOutputs && F.Differentials.IsValid())
+		{
+			const U64 Bytes = PixelBytes(F.Width*F.Height);
+			if (!Ring.Capture(F.Readback,G,{F.Differentials},Bytes,P.DifferentialOffset)) return false;
 			F.ReadbackBytes += Bytes;
 		}
 		return Ring.Record(F.Readback,G);
@@ -139,7 +153,7 @@ private:
 
 public:
 	bool Record(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
-		bool Inspect,FSurfaceFrame& Out,std::string& Error,U32 FirstPixel) override
+		bool Inspect,FSurfaceFrame& Out,std::string& Error,U32 FirstPixel,bool CaptureOutputs) override
 	{
 		Out = {};
 		Error.clear();
@@ -152,6 +166,7 @@ public:
 			return Fail(Error,Reason);
 		};
 		if (!Current() || Recording || Slot>=Pending.size() || (Inspect && !Inspection) ||
+			(CaptureOutputs && !CaptureOutput) ||
 			!Camera.Width || !Camera.Height || U64(Camera.Width)*Camera.Height>Limit)
 			return Reject("Invalid surface device, slot, inspection mode or extent");
 		if (!Depth::MatchesDepth(G,Slot,Camera,Source))
@@ -163,12 +178,15 @@ public:
 		F.Width = Source.Width;
 		F.Height = Source.Height;
 		F.Inspect = Inspect;
+		F.CaptureOutputs = CaptureOutputs;
 		F.FirstPixel = Inspect?FirstPixel:0;
 		const U32 Pixels = F.Width*F.Height;
 		if (Inspect && FirstPixel<Pixels) F.SampleCount = (std::min)(Pixels-FirstPixel,SampleLimit);
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Surface readback ring full");
-		if (!Passes.Add(G,Source,F) || !Capture(G,P))
-			return Reject("Surface graph or readback recording failed");
+		if (!Passes.Add(G,Source,F))
+			return Reject("Surface graph recording failed");
+		if (!Capture(G,P))
+			return Reject("Surface readback recording failed");
 		F.Recording = std::make_shared<const FSurfaceRecording>(FSurfaceRecording{Source.Recording,F});
 		Pending[F.Readback.Index] = P;
 		Out = F;
@@ -206,10 +224,19 @@ private:
 		};
 		if (!Read(R.Header,0)) return Fail(Error,"Surface header readback failed");
 		if (!DecodeHeader(F,R,Error)) return false;
+		if (F.Inspect || F.CaptureOutputs)
+		{
+			R.Pixels.resize(U64(F.Width)*F.Height*KSurfacePixelWords);
+			if (!Read(R.Pixels,P.PixelOffset)) return Fail(Error,"Surface pixel readback failed");
+		}
+		if (F.CaptureOutputs && F.Differentials.IsValid())
+		{
+			R.Differentials.resize(U64(F.Width)*F.Height*KSurfaceDifferentialWords);
+			if (!Read(R.Differentials,P.DifferentialOffset)) return Fail(Error,"Surface differential readback failed");
+		}
 		if (!F.Inspect) return true;
-		R.Pixels.resize(U64(F.Width)*F.Height*KSurfacePixelWords);
 		R.Samples.resize(U64(F.SampleCount)*KSurfaceSampleWords);
-		if (!Read(R.Pixels,P.PixelOffset) || (!R.Samples.empty() && !Read(R.Samples,ReportBytes(0))))
+		if (!R.Samples.empty() && !Read(R.Samples,ReportBytes(0)))
 			return Fail(Error,"Surface inspection readback failed");
 		return true;
 	}
@@ -228,6 +255,7 @@ public:
 		{
 			R.Pixels.clear();
 			R.Samples.clear();
+			R.Differentials.clear();
 		}
 		Out = std::move(R);
 		return Ok;

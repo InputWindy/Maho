@@ -58,7 +58,7 @@ bool vsResolveTap(uint level,vec3 projected,vec3 point,vec2 centre,
     offset=(entry>>20u)&63u;
     if ((entry&VS_VALID)==0u || offset>=VS_LEVELS-level) return false;
     physical=entry&VS_INDEX;
-    if (physical>=vMeta[7] || physical>=uint(vDepth.length())/VS_AREA) return false;
+    if (physical>=vMeta[2] || physical>=uint(vDepth.length())/VS_AREA) return false;
     tapLevel=level;
     tapProjected=projected;
     if (offset!=0u) {
@@ -94,7 +94,8 @@ bool vsSample(uint pixel,out bool blocked) {
     uint key=vDepth[physical*VS_AREA+local.y*VS_PAGE+local.x];
     blocked=false;
     if (key==0u) return true;
-    float occluder=vsDecode(key),bias;
+    float occluder=vsDecode(key)-vsDepthDeltaW();
+    float bias;
     if (isnan(occluder) || isinf(occluder) ||
         !vsBias(pixel,tapLevel,vec2(texel)+0.5-tapProjected.xy,bias)) return false;
     blocked=occluder-bias>tapProjected.z;
@@ -176,7 +177,7 @@ struct VsSmrtSample {
     float referenceDepth;
 };
 
-VsSmrtSample vsSmrtFindSample(uint level,vec3 rayStart,vec3 rayStep,float t) {
+VsSmrtSample vsSmrtFindSample(uint level,vec3 rayStart,vec3 rayStep,float t,float depthDelta) {
     VsSmrtSample result;
     result.bValid=false;
     result.sampleDepth=0.0;
@@ -204,7 +205,9 @@ VsSmrtSample vsSmrtFindSample(uint level,vec3 rayStart,vec3 rayStep,float t) {
     uvec2 local=texel-first;
     uint key=vDepth[physical*VS_AREA+local.y*VS_PAGE+local.x];
     if (key==0u) return result;
-    float depth=vsDecode(key);
+    // Cached texels are relative to cacheOriginW; restore this frame's
+    // camera-relative light-axis depth before the ray history sees it.
+    float depth=vsDecode(key)-depthDelta;
     if (isnan(depth) || isinf(depth)) return result;
     result.sampleDepth=depth;
     result.bValid=true;
@@ -214,7 +217,7 @@ VsSmrtSample vsSmrtFindSample(uint level,vec3 rayStart,vec3 rayStep,float t) {
 // VirtualShadowMapSMRTTemplate.ush:26-137. Samples walk from the light-side
 // end of the ray back to the receiver. SampleTime is Pow2(x) = x*x.
 void vsSmrtRayCast(uint level,vec3 rayStart,vec3 rayStep,uint numSteps,float stepOffset,
-    float extrapolateSlope,out bool bHit) {
+    float extrapolateSlope,float depthDelta,out bool bHit) {
     bHit=false;
     bool hasHistory=false;
     float depthHistory=0.0;
@@ -225,7 +228,7 @@ void vsSmrtRayCast(uint level,vec3 rayStart,vec3 rayStep,uint numSteps,float ste
     float timeBias=1.0+(1.0-stepOffset)*timeScale;
     for (int s=0;s<=int(numSteps);++s) {
         float sampleTime=(s==int(numSteps))?0.0:(timeScale*float(s)+timeBias)*(timeScale*float(s)+timeBias);
-        VsSmrtSample tap=vsSmrtFindSample(level,rayStart,rayStep,sampleTime);
+        VsSmrtSample tap=vsSmrtFindSample(level,rayStart,rayStep,sampleTime,depthDelta);
         if (!tap.bValid) continue;
         float referenceDepth=tap.referenceDepth;
         float sampleDepth=tap.sampleDepth;
@@ -281,6 +284,7 @@ bool vsSmrt(uint pixel,out float visibility) {
     }
     float scale=vsScale(level);
     if (!(scale>0.0)) return false;
+    const float depthDelta=vsDepthDeltaW();
     vec3 L=vsAxis(2u);
     // UE uses the G-Buffer shading normal, not a dx cross dy triangle normal.
     vec3 normal=vsVector(base+12u);
@@ -341,7 +345,7 @@ bool vsSmrt(uint pixel,out float visibility) {
         if (!vsFinite(rayStartProjected) || !vsFinite(rayStepProjected)) return false;
         bool hit;
         vsSmrtRayCast(level,rayStartProjected,rayStepProjected,samplesPerRay,stepOffset,
-            extrapolateSlope,hit);
+            extrapolateSlope,depthDelta,hit);
         if (!hit) ++missCount;
     }
     visibility=float(missCount)/float(rayCount);

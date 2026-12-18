@@ -146,6 +146,9 @@ namespace Detail::Depth { struct FDepthRecording; }
 struct FDepthFrame
 {
 	U64 SceneSnapshot{}, GeometrySnapshot{}, TextureSnapshot{}, ReadbackBytes{};
+	// Real content revisions: advance only when the producer publishes
+	// actual instance, page or texture content work, never every frame.
+	U64 SceneContentRevision{}, GeometryContentRevision{}, TextureContentRevision{};
 	U32 View{}, Width{}, Height{};
 	bool Inspect{};
 	ERasterType RasterType{};
@@ -173,7 +176,19 @@ struct FDepthFrame
 	// The referenced graph resources are usable only during construction.
 	std::shared_ptr<const Detail::Depth::FDepthRecording> Recording;
 
-	[[nodiscard]] bool operator==(const FDepthFrame&) const noexcept = default;
+	/// Content revisions are invalidation hints for consumers, not part of
+	/// the immutable depth publication identity (snapshot + recording).
+	[[nodiscard]] bool operator==(const FDepthFrame& O) const noexcept
+	{
+		return SceneSnapshot==O.SceneSnapshot && GeometrySnapshot==O.GeometrySnapshot &&
+			TextureSnapshot==O.TextureSnapshot && ReadbackBytes==O.ReadbackBytes &&
+			View==O.View && Width==O.Width && Height==O.Height && Inspect==O.Inspect &&
+			RasterType==O.RasterType && Depth==O.Depth && Pyramid==O.Pyramid &&
+			Arguments==O.Arguments && Readback==O.Readback && Sequence==O.Sequence &&
+			HistoryEpoch==O.HistoryEpoch && HistorySnapshot==O.HistorySnapshot &&
+			TaskOffset==O.TaskOffset && HistorySlot==O.HistorySlot && OutputSlot==O.OutputSlot &&
+			Capacity==O.Capacity && Recording==O.Recording;
+	}
 };
 
 struct FDepthResult

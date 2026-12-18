@@ -1,0 +1,3 @@
+block Surface2Pixels buffer binding 14 cppprefix Surface2Pixels;
+
+uvec4 Words[] as srPixels4;

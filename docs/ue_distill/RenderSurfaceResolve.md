@@ -1,6 +1,6 @@
 # 从可见性记录重建材质输入
 
-本机只读核对 UE 5.6.1 CL 44394996。UE 的 S 指 `Engine/Shaders/Private/`，N 指其下 `Nanite/`，R 指 `Engine/Source/Runtime/Renderer/Private/Nanite/`。Maho 插件路径相对 `Plugins/Rendering/`，P 指 `Projects/DefaultGame/Plugins/ProjectImporter/Public/ProjectImporter/`。行号对应基线 `37c8a71` 与 A10 开发树。本文追踪普通三角形从[软硬光栅](RenderVisibilityRaster.md)获胜到材质函数入口的过程，未验收 Maho 像素重建或材质求值。UE 的置换、体素、替身、特殊变形路径各有额外数据约束，不应对普通 GPAG 面套用。
+只读核对 UE 5.6 源码与着色器。UE 的 S 指 `Engine/Shaders/Private/`，N 指其下 `Nanite/`，R 指 `Engine/Source/Runtime/Renderer/Private/Nanite/`。Maho 插件路径相对 `Plugins/Rendering/`，P 指 `Projects/DefaultGame/Plugins/ProjectImporter/Public/ProjectImporter/`。行号对应基线 `37c8a71`。本文追踪普通三角形从[软硬光栅](RenderVisibilityRaster.md)获胜到材质函数入口的过程，未验收 Maho 像素重建或材质求值。UE 的置换、体素、替身、特殊变形路径各有额外数据约束，不应对普通 GPAG 面套用。
 
 ## 由哪张面、哪个实例、哪套绑定产生这个像素
 
@@ -82,3 +82,25 @@ S/VirtualTextureCommon.ush:132–152、259–286、520–536 先在连续 UV 域
 - 用双精度反投影像素射线与原三角平面求交，可参考 S/Barycentrics.ush:72–86 的 Möller–Trumbore 形式。用该平面上的对称小步长差分并减半步长检查导数收敛，即使邻点跨出三角也延拓同一平面。独立核对三权重和为一、每组导数和为零、位置投影、UV、法线长度、切线正交性和手性。对极端 w、裁剪、镜像、非均匀缩放、退化 UV、接缝、子视口、历史中断及相机运动分别报告误差。
 - 将实际像素的连续 UV 和导数交给独立 TEX8 参考，核对所求级、命中级、物理纹素、过滤及反馈。覆盖跨页、跨级、负坐标、奇数尺寸、仅尾回退和真实页到达。遮罩前后的门限、透出的后层身份与最终绑定分别核验。比较软件、硬件、混合路径的像素及输入差异。
 - 在绑定变化、页槽同号复用、提交拒绝和多帧在途时检查旧快照完整性、错误统计与最终释放。记录生产派发和诊断导出的独立开销、常规上传与读回量、阻塞次数、验证和活句柄。48 立方体基准、取数探针和纹理样点单独通过均不足以证明获胜像素已进入此路径。
+
+## Maho 生产路径（Compact → Geometry → Shade）与诊断路径
+
+Maho 的 Surface 生产路径按上述 UE 分类思想实现，但保留自身的 8-binding RHI 约束：每次 dispatch 最多绑定 8 个 storage buffer（binding 12..19）。Inspect 路径继续使用完整的 128-word witness、FNV signature、全量 `srVerify` 和 `Surface.Samples`；生产路径（`Inspect == false`）不再分配或读取 `Surface.Scratch`。
+
+生产路径每帧只有 4 个计算/传输 pass（外加读回捕获）：
+
+| pass | 绑定数 | 作用 |
+| --- | ---: | --- |
+| `Surface.Reset` | 0 | FillBuffer 清零 128B report、16B 间接参数和 64B 紧凑记录头（一个字是原子计数，其余为对齐保留）。 |
+| `Surface.Compact` | 6/7 | 全屏读取 winner；有覆盖像素原子分配紧凑索引并写入记录头像素号，背景像素直接写 `Surface.Pixels` / `Surface.Differentials` 的零哨兵。组内用 shared 聚合计数和间接参数，消除 80% 背景的几何/纹理 dispatch。 |
+| `Surface.Geometry` | 7/8 | 按间接参数只对覆盖像素解码 winner、task、cluster、face、section、raster、三顶点与解析梯度；写 16-word 紧凑生产记录（64 B/覆盖像素，恰好一个 GPU cache line，而不是 512 B）。顶点只按需解码实际消费的列：位置 3..5、法线 6..8、UV0 13..14，以及仅在可用法线和非 MISSING/DERIVATIVES 时才读的切线 4 列；Aux0..Aux3 的 16 列与 4 次 `vfAux`、`vfTransform` 的 world/previous、31 列 `VfVertex` 见证都不在生产线构造。 |
+| `Surface.Shade` | 5/7 | 按同一间接参数只消费紧凑记录，采样存在的纹理角色（role mask）并写最终 8-word `Surface.Pixels`；不读 128-word 行、不做 FNV、不做全量 `srVerify`。发布校验在每个 workgroup 的 lane 0 做一次（shared 广播），逐像素路径不再重读 depth header 或 `srWinner(pixel)`。 |
+
+紧凑记录布局：固定头 64 B（16 words，`KSurfaceRecordHeaderWords = 16`，`srHeader[0]` 是覆盖计数兼 Compact 的原子分配计数器），随后每条 record 64 B（16 words，`KSurfaceRecordWords = 16`，`uvec4` 四次向量读写）：Header = pixel、flags、material address、role mask 低 8 位 | (status << 16)；Position = 相机相对位置 xyz、normal.x；NormalUv = normal.yz、uv.xy；UvDerivatives = uvDx.xy、uvDy.xy。固定头本身占一个 64 B cache line，因此每条 record 都精确对齐并恰好占一个 cache line。
+
+为什么生产路径仍是两个 Indirect dispatch：Geometry 必须同时绑定 scene table、geometry directory/table/pool、vertex tasks、depth source、record 与（阴影时）differentials，共 8 个；Shade 必须同时绑定 scene table、record、report、pixels、texture table、feedback 与 depth source，共 7 个。8-binding 约束下两者不能合并；合并会迫使 128-word 通用记录或纹理/几何描述符混绑，二者都已由侦察与蒸馏排除。Geometry 与 Shade 使用同一个动态间接参数（x/y 按 65535 组上限拆分，支持超过 65536 个 64-thread group 的分辨率），不再出现 `KSurfaceBatchPixels` 的串行切片。
+
+- 未覆盖像素：Compact 在当帧直接写 8-word 零像素与 8-word 零差分，保持最终 ABI 与原实现一致；无需额外全屏清零。
+- `Surface.Pixels` 的 word 7：Inspect 保留原 128-word witness FNV signature；生产路径写 0，因为现有 Direct/Indirect/Shadow 消费者都不读取该 word。这是生产与 Inspect 唯一有意不同的字，测试按 consumer 语义比较前 7 个 word 与差分缓冲。
+- 诊断扩展：`Initialize(..., AllowOutputCapture)` 与 `Record(..., CaptureOutputs)` 允许测试在不启用 128-word witness 的情况下读回生产 `Surface.Pixels` / `Surface.Differentials`；生产管线不启用该选项，常规生产帧仍只读回 128 B report。
+- 纹理角色：Geometry 从材质记录读取 8 个存在位生成 role mask；Shade 用 `findLSB` 只遍历实际存在的角色，未声明角色不会产生 4-word 纹理引用读取或采样。

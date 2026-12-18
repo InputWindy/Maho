@@ -990,7 +990,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 				Views.Occlusion,Request.InspectViews,Views.RasterType,Views.Clusters)))
 				return Fail("Depth graph declaration count overflow");
 			if (Views.SurfaceResolve && !AccumulateScenePlan(Out.Planned,
-				GpuScene::SurfacePlan(Camera.Width,Camera.Height,Views.ShadowVisibility)))
+				GpuScene::SurfacePlan(Camera.Width,Camera.Height,Views.ShadowVisibility,Request.InspectViews)))
 				return Fail("Surface graph declaration count overflow");
 		}
 	if (!GeometryStream.Prepare(Generation,Out.CompletedBefore,Limits.Geometry.Batch,Error))

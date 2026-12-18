@@ -41,8 +41,8 @@ inline constexpr U32 KShadowPixelWords = 15; // followed by requested bitsets an
 /// a second report and two outputs, plus trace, apply and accumulate.
 [[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false,FVsmBudget Vsm={})
 {
-	// Three buffers and ten passes (reset plus nine kernels) replace Trace.
-	if (ShadowVisibility && Vsm.Pages) return {11,0,16};
+	// Reset, prepare and consume plus the persistent VSM cache passes.
+	if (ShadowVisibility && Vsm.Pages) return {12,0,19};
 	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
 }
 
@@ -51,6 +51,7 @@ namespace Detail::Direct { struct FDirectRecording; }
 struct FDirectFrame
 {
 	U64 SceneSnapshot{}, GeometrySnapshot{}, TextureSnapshot{}, Revision{}, ReadbackBytes{};
+	U64 SceneContentRevision{}, GeometryContentRevision{}, TextureContentRevision{};
 	U32 View{}, Width{}, Height{}, HighWater{}, Live{}, TileCapacity{};
 	bool Inspect{};
 	// Borrow only within this graph. All pixels participate even when
@@ -69,6 +70,7 @@ struct FDirectFrame
 struct FDirectResult
 {
 	U64 SceneSnapshot{}, GeometrySnapshot{}, TextureSnapshot{}, Revision{};
+	U64 SceneContentRevision{}, GeometryContentRevision{}, TextureContentRevision{};
 	U32 Version{}, View{}, Width{}, Height{}, HighWater{}, Live{}, TileCapacity{}, Fault{};
 	U32 Covered{}, WithNormal{}, BackFacing{}, Mirrored{}, Outside{}, Overflow{}, Unresolved{}, Coincident{};
 	U32 Lit{}, Consumed{};

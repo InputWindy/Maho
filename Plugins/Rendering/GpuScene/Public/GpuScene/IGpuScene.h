@@ -103,7 +103,7 @@ namespace Detail { struct FRecording; }
 
 struct FSceneFrame
 {
-	U64 Snapshot{}, Session{}, UploadedBytes{}, InstanceBytes{}, ReadbackBytes{};
+	U64 Snapshot{}, Session{}, ContentRevision{}, UploadedBytes{}, InstanceBytes{}, ReadbackBytes{};
 	U32 Capacity{}, HighWater{}, Live{}, Visible{}, Retiring{}, Reused{};
 	FRDGBufferHandle Table; // readonly binding 12, pass Snapshot to history accessors
 	std::vector<FWrite> Writes;

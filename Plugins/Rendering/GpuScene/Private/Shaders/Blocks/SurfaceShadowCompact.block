@@ -1,0 +1,3 @@
+block SurfaceShadowCompact buffer binding 18 cppprefix SurfaceShadowCompact;
+
+uvec4 Words[] as srDifferentials4;

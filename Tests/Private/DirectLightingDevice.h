@@ -27,7 +27,8 @@ inline GH::FHierarchy Sheet()
 	return Mesh;
 }
 
-enum class EAlter { None, Depth, Light, Grid, Surface, Camera, Differentials, Direct, Receiver, EyePosition };
+enum class EAlter { None, Depth, Light, Grid, Surface, Camera, Differentials, Direct, Receiver, EyePosition,
+	SceneContent, GeometryContent, TextureContent };
 
 struct FInputs
 {
@@ -90,6 +91,9 @@ struct FDevice final : FFixture
 				!Grid->Record(G,Slot,Work.Lights,View,D,Inspect,Work.Grid,Error) ||
 				!Resolver->Record(G,Slot,View,D,Inspect,Work.Surface,Error)) return false;
 			if (Alter==EAlter::Depth) ++D.SceneSnapshot;
+			if (Alter==EAlter::SceneContent) ++D.SceneContentRevision;
+			if (Alter==EAlter::GeometryContent) ++D.GeometryContentRevision;
+			if (Alter==EAlter::TextureContent) ++D.TextureContentRevision;
 			if (Alter==EAlter::Light) ++Work.Lights.Revision;
 			if (Alter==EAlter::Grid) Work.Grid.Grid = Work.Grid.Pixels;
 			if (Alter==EAlter::Surface) Work.Surface.Pixels = Work.Surface.Report;

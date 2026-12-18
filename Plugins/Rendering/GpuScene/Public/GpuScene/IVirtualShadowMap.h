@@ -5,8 +5,10 @@
 
 namespace Maho::GpuScene
 {
-inline constexpr U32 KVsmVersion = 1;
+inline constexpr U32 KVsmVersion = 2;
 inline constexpr U32 KVsmHeaderWords = 64;
+// Header word holding float bits of depthDeltaW = currentEyeW - cacheOriginW.
+inline constexpr U32 KVsmHeaderDepthDeltaW = 56;
 inline constexpr U32 KVsmLevels = 32;
 inline constexpr U32 KVsmLevelWords = 16;
 inline constexpr U32 KVsmPageSize = 128;
@@ -15,6 +17,35 @@ inline constexpr U32 KVsmPageWords = KVsmPageSize*KVsmPageSize;
 inline constexpr U32 KVsmTableBase = KVsmHeaderWords+KVsmLevels*KVsmLevelWords;
 inline constexpr U32 KVsmTableEnd = KVsmTableBase+KVsmLevels*KVsmPagesPerAxis*KVsmPagesPerAxis;
 inline constexpr U32 KVsmTaskWords = 5;
+
+/// Persistent physical page metadata (UE FPhysicalPageMetaData). Four words
+/// per page: flags, owner level, owner page (x | y<<8), LastRequestedFrame.
+/// The header holds committed level anchors, transient per-level request
+/// counters and the eviction-candidate list control words.
+inline constexpr U32 KVsmPageMetaHeaderWords = 256;
+inline constexpr U32 KVsmPageMetaPageWords = 4;
+inline constexpr U32 KVsmPageMetaValid = 1;
+inline constexpr U32 KVsmPageMetaDirty = 2;
+inline constexpr U32 KVsmPageMetaPinned = 4;
+inline constexpr U32 KVsmPageAnchorBase = 32;
+inline constexpr U32 KVsmPageAnchorWords = 4;
+inline constexpr U32 KVsmPageCountBase = 160;
+inline constexpr U32 KVsmPageListCursor = 224;
+inline constexpr U32 KVsmPageListCount = 225;
+inline constexpr U32 KVsmPageListCandidates = 226;
+
+[[nodiscard]] inline constexpr U32 VsmNextPowerOfTwo(U32 Value)
+{
+	U32 Power = 1;
+	while (Power<Value) Power <<= 1;
+	return Power;
+}
+
+/// Words of the persistent PageMeta buffer for one physical page budget.
+[[nodiscard]] inline constexpr U64 KVsmPageMetaWords(U32 Pages)
+{
+	return KVsmPageMetaHeaderWords+U64(KVsmPageMetaPageWords)*Pages+2ull*VsmNextPowerOfTwo(Pages);
+}
 
 enum class EVsmFilterType : U32
 {
@@ -38,12 +69,15 @@ struct FVsmBudget
 	float SmrtExtrapolateMaxSlope = 5.0f; // ExtrapolateMaxSlopeDirectional in centimetres per t, finite and >= 0
 	float SmrtTexelDitherScale = 2.0f; // TexelDitherScaleDirectional, finite and >= 0
 	float SmrtSourceAngleDegrees = 0.5357f; // full sun angle, [0,60]; SourceRadius = sin(half angle)
+	/// Persistent static page cache (directional only). Disabling it is the
+	/// exact per-frame redraw baseline used for equivalence tests/diagnostics.
+	bool StaticCache = true;
 
 	[[nodiscard]] constexpr U64 MetaWords() const { return KVsmTableEnd+U64(KVsmTaskWords)*Clusters; }
 	[[nodiscard]] constexpr U64 DepthWords() const { return U64(KVsmPageWords)*Pages; }
 	[[nodiscard]] constexpr U64 CaptureBytes(bool Inspect) const
 	{
-		return Pages ? 4*(Inspect ? KVsmTableEnd+DepthWords() : KVsmHeaderWords) : 0;
+		return Pages ? 4*(Inspect ? KVsmTableEnd+DepthWords()+KVsmPageMetaWords(Pages) : KVsmHeaderWords) : 0;
 	}
 	[[nodiscard]] bool operator==(const FVsmBudget&) const noexcept = default;
 };
@@ -54,18 +88,31 @@ struct FVsmBudget
 struct FVsmFrame
 {
 	FVsmBudget Budget;
-	FRDGBufferHandle Meta, Depth, Arguments;
+	FRDGBufferHandle Meta, Depth, Arguments, PageMeta;
+	/// Monotonic per-record frame serial used as the page age. Rejected
+	/// frames advance it but never commit cache history.
+	U64 CacheSerial{};
+	/// True when the host invalidated the persistent cache for this frame.
+	bool InvalidateCache{};
 	[[nodiscard]] bool operator==(const FVsmFrame&) const noexcept = default;
 };
 
 struct FVsmReport
 {
 	// Version, fault, physical and cluster capacities, light slot + 1,
-	// active levels, requested/allocated pages, casters, tasks, faces,
+	// active levels, requested/mapped pages, casters, tasks, faces,
 	// writes, masks/rejections, VT samples/requests, coarse/unserved.
+	// 45 cache flags (bit0 enabled, bit1 full invalidate; Setup also sets
+	// bit1 when the depth anchor guard overflows), 46 new requests,
+	// 47 cache hits, 48 invalidated pages, 49 retained cached pages,
+	// 50..51 frame serial low/high, 52 newly allocated (dirty) pages,
+	// 54 new ancestor requests, 55 new exact requests, 56 float bits of
+	// depthDeltaW = currentEyeW - cacheOriginW (canonical +0 on a fully
+	// invalidated frame), 53 and 57..63 are zero.
 	std::array<U32,KVsmHeaderWords> Header{};
 	// Inspection only. Meta includes the header through the last table
-	// entry. Only initialized physical pages [0, Header[7]) are returned.
-	std::vector<U32> Meta, Depth;
+	// entry. Physical pages are the complete persistent pool. PageMeta is
+	// header, physical page metadata and the eviction list.
+	std::vector<U32> Meta, Depth, PageMeta;
 };
 } // namespace Maho::GpuScene

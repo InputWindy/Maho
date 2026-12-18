@@ -350,6 +350,9 @@ public:
 		F.SceneSnapshot = Scene.Snapshot;
 		F.GeometrySnapshot = Geometry.Snapshot;
 		F.TextureSnapshot = Texture.Snapshot;
+		F.SceneContentRevision = Scene.ContentRevision;
+		F.GeometryContentRevision = Geometry.ContentRevision;
+		F.TextureContentRevision = Texture.ContentRevision;
 		F.View = Camera.View;
 		F.Width = Camera.Width;
 		F.Height = Camera.Height;

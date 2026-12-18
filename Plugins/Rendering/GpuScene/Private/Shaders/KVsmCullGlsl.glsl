@@ -63,7 +63,7 @@ uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels) {
         if (any(greaterThan(first,last))) continue;
         for (uint y=uint(first.y);y<=uint(last.y);++y) {
             for (uint x=uint(first.x);x<=uint(last.x);++x) {
-                if (vsPage(l,uvec2(x,y))==0u) continue;
+                if (vsDirtyPage(l,uvec2(x,y))==0u) continue;
                 mask|=1u<<l;
                 break;
             }
@@ -134,6 +134,9 @@ void main() {
     }
     if (lane==0u) vsCount(8u,1u);
     if (vMeta[5]==0u) return;
+    // Cached pages are not rasterized. Nothing to cull when the frame
+    // allocated no uncached physical page.
+    if (vMeta[52u]==0u) return;
     GeometryResource ref=GeometryResource(i.geometry,i.geometryGeneration,vfInstallation());
     uint d,maps;
     if (!geoResource(ref,d,maps) || gDirectory[d+17u]!=i.sections) { vsFault(VS_GPAG_ERROR); return; }

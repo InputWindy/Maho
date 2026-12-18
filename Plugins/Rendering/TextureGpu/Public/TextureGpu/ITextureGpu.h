@@ -66,7 +66,7 @@ struct FTextureResult
 
 struct FTextureFrame
 {
-	U64 Snapshot{}, UploadedBytes{}, ReadbackBytes{};
+	U64 Snapshot{}, ContentRevision{}, UploadedBytes{}, ReadbackBytes{};
 	U32 View{};
 	FRDGBufferHandle Table, Feedback;
 	FRDGTextureHandle Pool;

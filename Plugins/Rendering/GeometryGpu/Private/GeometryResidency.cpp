@@ -6,6 +6,7 @@
 #include <Shader/IShaderProgramLibrary.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <format>
 #include <set>
@@ -29,6 +30,10 @@ using namespace PageStreaming;
 using FWords = std::vector<U32>;
 using EState = ERHIBufferState;
 using EUsage = ERHIBufferUsage;
+
+/// Every registration session owns a disjoint revision range so a rebuilt
+/// residency can never alias the content revision of its predecessor.
+std::atomic<U64> GeometrySessionRevision{1ull<<32};
 
 enum EBuffer : U32
 {
@@ -266,7 +271,7 @@ struct FDeviceBuffer
 class FResidency final : public IGeometryResidency
 {
 	IRHI* Rhi{};
-	U64 Device{}, Snapshot{}, LastEpoch{};
+	U64 Device{}, Snapshot{}, ContentRevision{}, LastEpoch{};
 	U32 MaxChanges{}, SampleLimit{}, SampleBase{}, PageLimit{};
 	bool Initialized{}, Recording{};
 	FLayout Layout;
@@ -379,6 +384,7 @@ public:
 		}
 		Buffers = {};
 		LastEpoch = Snapshot = 0;
+		ContentRevision = GeometrySessionRevision.fetch_add(1ull<<32);
 		Initialized = false;
 		Rhi = nullptr;
 		Layout = {};
@@ -592,6 +598,9 @@ private:
 		if (!Receipt.Epoch) return;
 		LastEpoch = Receipt.Epoch;
 		++Snapshot;
+		// Page installation and eviction are the only geometry content
+		// changes. Feedback-only frames keep this revision strictly stable.
+		if (Snapshot==1 || !Changes.empty()) ++ContentRevision;
 		if (Snapshot==1) Layout.ReleaseStaging();
 		for (const auto& Change : Changes)
 		{
@@ -636,6 +645,7 @@ public:
 		}
 		auto& Frame = Batch.Frame;
 		Frame.Snapshot = Snapshot+1;
+		Frame.ContentRevision = ContentRevision+U64(Snapshot==0 || !Changes.empty());
 		Frame.Directory = H[Directory];
 		Frame.Table = H[Table];
 		Frame.Pool = H[Pool];

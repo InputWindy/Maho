@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace
@@ -21,14 +23,17 @@ FLight Sun()
 	return L;
 }
 
-FVsmBudget PointBudget(U32 Pages=32,U32 Clusters=3)
+FVsmBudget PointBudget(U32 Pages=32,U32 Clusters=3,bool Cache=false)
 {
-	return {Pages,Clusters,0.0f,0.0f,EVsmFilterType::Point};
+	FVsmBudget B{Pages,Clusters,0.0f,0.0f,EVsmFilterType::Point};
+	B.StaticCache = Cache;
+	return B;
 }
 
 FVsmBudget SmrtBudget(float SourceAngle=0.5357f,float NormalBias=0.0f,
 	U32 Pages=32,U32 Clusters=3,U32 Rays=7,U32 Samples=8,
-	float RayLengthScale=1.5f,float ExtrapolateMaxSlope=5.0f,float TexelDitherScale=2.0f)
+	float RayLengthScale=1.5f,float ExtrapolateMaxSlope=5.0f,float TexelDitherScale=2.0f,
+	bool Cache=false)
 {
 	FVsmBudget B{};
 	B.Pages = Pages;
@@ -42,6 +47,7 @@ FVsmBudget SmrtBudget(float SourceAngle=0.5357f,float NormalBias=0.0f,
 	B.SmrtExtrapolateMaxSlope = ExtrapolateMaxSlope;
 	B.SmrtTexelDitherScale = TexelDitherScale;
 	B.SmrtSourceAngleDegrees = SourceAngle;
+	B.StaticCache = Cache;
 	return B;
 }
 
@@ -93,7 +99,7 @@ bool CheckPages(const FVsmReport& V)
 	// must write each covered texel once even along the shared edge.
 	const auto& H = V.Header;
 	if (H[0]!=KVsmVersion || H[1] || !H[5] || H[6]!=H[7] || H[7]<4 || H[8]!=2 || H[9]!=2 ||
-		H[10]!=4 || H[16] || H[17] || V.Meta.size()!=KVsmTableEnd || V.Depth.size()!=H[7]*KVsmPageWords)
+		H[10]!=4 || H[16] || H[17] || V.Meta.size()!=KVsmTableEnd || V.Depth.size()!=H[2]*KVsmPageWords)
 		return false;
 	constexpr U32 Side = KVsmPageSize, Dim = KVsmPagesPerAxis;
 	U32 Pages{}, Writes{}, Levels{};
@@ -102,7 +108,7 @@ bool CheckPages(const FVsmReport& V)
 		const auto Entry = V.Meta[I];
 		if ((Entry&0xc0000000u)!=0xc0000000u) continue;
 		const auto Page = Entry&0xfffffu;
-		if (Page>=H[7]) return false;
+		if (Page>=H[2]) return false;
 		const U32 Ordinal = I-KVsmTableBase, Level = Ordinal/(Dim*Dim);
 		const U32 X = Ordinal%Dim*Side, Y = Ordinal/Dim%Dim*Side;
 		const auto* L = V.Meta.data()+KVsmHeaderWords+Level*KVsmLevelWords;
@@ -121,6 +127,568 @@ bool CheckPages(const FVsmReport& V)
 		}
 	}
 	return Pages==H[7] && Levels==H[5] && Writes==H[11];
+}
+
+bool UseBudget(FDevice& F,FVsmBudget Budget)
+{
+	return F.Direct && F.Direct->Close() && F.Direct->Initialize(Area,true,F.Error,MaxLights,Budget);
+}
+
+U32 VsmMapped(const FVsmReport& V,U32 Level,U32 X,U32 Y)
+{
+	const U32 Entry=V.Meta[KVsmTableBase+Level*KVsmPagesPerAxis*KVsmPagesPerAxis+
+		Y*KVsmPagesPerAxis+X];
+	return (Entry&0xc0000000u)==0xc0000000u ? (Entry&0xfffffu) : KInvalid;
+}
+
+FVec3 VsmAxisW(const FVsmReport& V)
+{
+	const U32* W=V.Meta.data()+30u;
+	return {std::bit_cast<float>(W[0]),std::bit_cast<float>(W[1]),std::bit_cast<float>(W[2])};
+}
+
+float VsmEyeW(const FVsmReport& V,const FView& View)
+{
+	const FVec3 W=VsmAxisW(V);
+	return View.Position.X*W.X+View.Position.Y*W.Y+View.Position.Z*W.Z;
+}
+
+float VsmEyeDelta(const FVsmReport& V,const FView& From,const FView& To)
+{
+	const FVec3 W=VsmAxisW(V);
+	return (To.Position.X-From.Position.X)*W.X+(To.Position.Y-From.Position.Y)*W.Y+
+		(To.Position.Z-From.Position.Z)*W.Z;
+}
+
+bool CacheSteady(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	if (!F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto First = F.Value;
+	const auto FirstDepth = F.Depth;
+	MAHO_TEST_CHECK(Context,First.Vsm.Header[46]>0 && First.Vsm.Header[47]==0 &&
+		First.Vsm.Header[52]>0 && First.Vsm.Header[52]==First.Vsm.Header[46]);
+	if (!F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Second = F.Value;
+	MAHO_TEST_CHECK(Context,Second.Vsm.Header[47]>0 && Second.Vsm.Header[52]==0);
+	MAHO_TEST_CHECK(Context,Second.Vsm.Header[7]==Second.Vsm.Header[47]+Second.Vsm.Header[49]);
+	MAHO_TEST_CHECK(Context,Second.ShadowPixels==First.ShadowPixels &&
+		Second.Pixels==First.Pixels);
+	MAHO_TEST_CHECK(Context,F.Depth.SceneContentRevision==FirstDepth.SceneContentRevision &&
+		F.Depth.GeometryContentRevision==FirstDepth.GeometryContentRevision &&
+		F.Depth.TextureContentRevision==FirstDepth.TextureContentRevision);
+	// The exact per-frame redraw must produce the same visibility.
+	if (!UseBudget(F,PointBudget(64,3,false)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	if (!F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Second.ShadowPixels &&
+		F.Value.Pixels==Second.Pixels);
+	return true;
+}
+
+bool CacheScroll(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	// A receiver plane much larger than the one clipmap anchor radius keeps
+	// the same depth distribution after the camera translates sideways.
+	auto Large = Setup();
+	Large.Changes[0].Scale = {4096,4096,1};
+	if (!F.Run(Large))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Base = F.Value;
+	const auto BaseVsm = F.Value.Vsm;
+	U32 Level = KVsmLevels;
+	for (U32 L=0; L<KVsmLevels && Level==KVsmLevels; ++L)
+		for (U32 Y=0; Y<KVsmPagesPerAxis && Level==KVsmLevels; ++Y)
+			for (U32 X=0; X<KVsmPagesPerAxis; ++X)
+				if (VsmMapped(BaseVsm,L,X,Y)!=KInvalid) { Level=L; break; }
+	MAHO_TEST_CHECK_MSG(Context,Level<KVsmLevels,"no cached clipmap level");
+	if (Level>=KVsmLevels) return false;
+	const int First = int(BaseVsm.Header[33]);
+	const double Radius = std::ldexp(1.0,First+int(Level)+1);
+	// The light V axis is +X. One whole anchor shift is 32 pages.
+	auto MovedView = Eye;
+	MovedView.Position.X += static_cast<float>(Radius);
+	MovedView.Target.X += static_cast<float>(Radius);
+	if (!F.Run(FBatch{Session,false,{}},MovedView))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto& MovedHeader = F.Value.Vsm.Header;
+	const auto MovedVsm = F.Value.Vsm;
+	MAHO_TEST_CHECK(Context,MovedHeader[1]==0 && MovedHeader[7]<=64);
+	const auto Position = [](const FVsmReport& V)
+	{
+		std::vector<U32> P(V.Header[2],KInvalid);
+		for (U32 L=0; L<KVsmLevels; ++L)
+			for (U32 Y=0; Y<KVsmPagesPerAxis; ++Y)
+				for (U32 X=0; X<KVsmPagesPerAxis; ++X)
+				{
+					const U32 Physical = VsmMapped(V,L,X,Y);
+					if (Physical!=KInvalid) P[Physical] = (L<<16)|(Y<<8)|X;
+				}
+		return P;
+	};
+	const auto Before = Position(BaseVsm), After = Position(MovedVsm);
+	U32 Relocated{}, Retained{};
+	for (U32 P=0; P<Before.size() && P<After.size(); ++P)
+		if (Before[P]!=KInvalid && After[P]!=KInvalid && (Before[P]>>16)==(After[P]>>16))
+		{
+			if (Before[P]!=After[P]) ++Relocated;
+			else ++Retained;
+		}
+	// Whole pages keep their physical owners while the visible window is
+	// translated; the exposed band is the only work that must be redrawn.
+	MAHO_TEST_CHECK(Context,Relocated>0 && (Retained>0 || MovedHeader[49]>0));
+	MAHO_TEST_CHECK(Context,MovedHeader[47]>0 || MovedHeader[49]>0);
+	const auto Out = F.Value;
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(FBatch{Session,false,{}},MovedView))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Out.ShadowPixels &&
+		F.Value.Pixels==Out.Pixels);
+	return true;
+}
+
+bool CacheInvalidations(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	// 1) Light direction changes its Light Revision.
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	F.Sources[0].Direction = {-3,0,-1};
+	if (!F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto LightOut = F.Value;
+	MAHO_TEST_CHECK(Context,LightOut.Vsm.Header[47]==0 && LightOut.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==LightOut.ShadowPixels &&
+		F.Value.Pixels==LightOut.Pixels);
+	// 2) A real scene row write advances SceneContentRevision.
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const U64 BeforeScene = F.Value.SceneContentRevision;
+	auto Moved = Setup();
+	Moved.Rebuild = false;
+	Moved.Changes[1].Position.X += 0.25f;
+	if (!F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto SceneOut = F.Value;
+	MAHO_TEST_CHECK(Context,SceneOut.SceneContentRevision!=BeforeScene &&
+		SceneOut.Vsm.Header[47]==0 && SceneOut.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==SceneOut.ShadowPixels &&
+		F.Value.Pixels==SceneOut.Pixels);
+	// 3) A geometry page change advances GeometryContentRevision.
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const U64 BeforeGeometry = F.Value.GeometryContentRevision;
+	F.Alter = EAlter::GeometryContent;
+	if (!F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto GeometryOut = F.Value;
+	F.Alter = EAlter::None;
+	MAHO_TEST_CHECK(Context,GeometryOut.GeometryContentRevision!=BeforeGeometry &&
+		GeometryOut.Vsm.Header[47]==0 && GeometryOut.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	F.Alter = EAlter::GeometryContent;
+	const bool GeometryRun = F.Run(Moved);
+	F.Alter = EAlter::None;
+	if (!GeometryRun)
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==GeometryOut.ShadowPixels &&
+		F.Value.Pixels==GeometryOut.Pixels);
+	// 4) Projection change invalidates without a scene or light edit.
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	auto Narrow = Eye;
+	Narrow.FovYRadians *= 1.1f;
+	if (!F.Run(Moved,Narrow))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto ProjectionOut = F.Value;
+	MAHO_TEST_CHECK(Context,ProjectionOut.Vsm.Header[47]==0 &&
+		ProjectionOut.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(Moved,Narrow))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==ProjectionOut.ShadowPixels &&
+		F.Value.Pixels==ProjectionOut.Pixels);
+	return true;
+}
+
+bool CacheRejection(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,!F.Submit(FBatch{Session,false,{}},Eye,EMode::Reject) && F.Recorded);
+	if (!F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Out = F.Value;
+	// The rejected graph never executed and must not seed cache history.
+	MAHO_TEST_CHECK(Context,Out.Vsm.Header[47]==0 && Out.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Out.ShadowPixels &&
+		F.Value.Pixels==Out.Pixels);
+	return true;
+}
+
+bool CacheEviction(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	auto Large = Setup();
+	Large.Changes[0].Scale = {4096,4096,1};
+	if (!F.Run(Large))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const U32 Need = F.Value.Vsm.Header[6];
+	MAHO_TEST_CHECK(Context,Need>0 && Need<=64);
+	if (!Need || Need>64) return false;
+	// Fill the pool exactly with the primary request set.
+	if (!UseBudget(F,PointBudget(Need,3,true)) || !F.Run(Large))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto& Full = F.Value.Vsm.Header;
+	MAHO_TEST_CHECK(Context,Full[1]==0 && Full[7]==Need && Full[52]==Need);
+	if (!F.Run(FBatch{Session,false,{}}))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto& Repeat = F.Value.Vsm.Header;
+	MAHO_TEST_CHECK(Context,Repeat[7]<=Need && Repeat[52]==0 && Repeat[47]==Need);
+	const U32 Serial = Repeat[50];
+	bool Aged{};
+	for (U32 P=0; P<Need; ++P)
+	{
+		const U32* M = F.Value.Vsm.PageMeta.data()+KVsmPageMetaHeaderWords+
+			KVsmPageMetaPageWords*P;
+		if ((M[0]&KVsmPageMetaValid) && M[3]==Serial) Aged = true;
+	}
+	MAHO_TEST_CHECK(Context,Aged);
+	// Translate the huge receiver plane by half an anchor. Its grid does not
+	// snap, so the exposed pages require new owners while the old full pool
+	// still holds only retained (least recently requested) pages to recycle.
+	U32 Level = KVsmLevels;
+	for (U32 L=0; L<KVsmLevels && Level==KVsmLevels; ++L)
+		for (U32 Y=0; Y<KVsmPagesPerAxis && Level==KVsmLevels; ++Y)
+			for (U32 X=0; X<KVsmPagesPerAxis; ++X)
+				if (VsmMapped(F.Value.Vsm,L,X,Y)!=KInvalid) { Level=L; break; }
+	MAHO_TEST_CHECK_MSG(Context,Level<KVsmLevels,"no cached clipmap level");
+	if (Level>=KVsmLevels) return false;
+	const double Radius = std::ldexp(1.0,int(Repeat[33])+int(Level)+1);
+	auto View = Eye;
+	View.Position.X += static_cast<float>(Radius*0.5);
+	View.Target.X += static_cast<float>(Radius*0.5);
+	if (!F.Run(FBatch{Session,false,{}},View))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto& Moved = F.Value.Vsm.Header;
+	MAHO_TEST_CHECK(Context,Moved[1]==0 && Moved[7]<=Need && Moved[52]<=Moved[46]);
+	MAHO_TEST_CHECK(Context,Moved[48]>0 && Moved[52]>0);
+	const auto Out = F.Value;
+	if (!UseBudget(F,PointBudget(Need,3,false)) || !F.Run(FBatch{Session,false,{}},View))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.Pixels==Out.Pixels);
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Out.ShadowPixels);
+	return true;
+}
+
+bool CacheRoam(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	// A receiver much larger than the clipmap anchor radius keeps the same
+	// world-anchored pages visible while the eye walks diagonally, so the
+	// moved frame must reuse them instead of invalidating on the W change.
+	auto Large = Setup();
+	Large.Changes[0].Scale = {4096,4096,1};
+	if (!F.Run(Large))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Base = F.Value;
+	const U32 Origin = Base.Vsm.PageMeta[4];
+	MAHO_TEST_CHECK(Context,Base.Vsm.Header[45]&2u);
+	MAHO_TEST_CHECK(Context,Base.Vsm.Header[KVsmHeaderDepthDeltaW]==0u);
+	MAHO_TEST_CHECK(Context,Origin==std::bit_cast<U32>(VsmEyeW(Base.Vsm,Eye)));
+	// A stationary frame keeps both the anchor and the canonical +0 offset.
+	if (!F.Run())
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.Vsm.Header[KVsmHeaderDepthDeltaW]==0u);
+	MAHO_TEST_CHECK(Context,F.Value.Vsm.PageMeta[4]==Origin);
+	// V, -U and W all move: the old W check would have rebuilt the pool.
+	auto Moved = Eye;
+	const FVec3 Walk{0.75f,0.5f,0.75f};
+	Moved.Position += Walk;
+	Moved.Target += Walk;
+	if (!F.Run(FBatch{Session,false,{}},Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Cached = F.Value;
+	const auto& H = Cached.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(H[45]&2u)==0u);
+	MAHO_TEST_CHECK(Context,H[47]>0u);
+	MAHO_TEST_CHECK(Context,Cached.Vsm.PageMeta[4]==Origin);
+	MAHO_TEST_CHECK(Context,H[KVsmHeaderDepthDeltaW]==
+		std::bit_cast<U32>(VsmEyeDelta(Cached.Vsm,Eye,Moved)));
+	// The cached frame must match an exact per-frame redraw of the same view.
+	if (!UseBudget(F,PointBudget(64,3,false)) ||
+		!F.Run(FBatch{Session,false,{}},Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Cached.ShadowPixels &&
+		F.Value.Pixels==Cached.Pixels);
+	return true;
+}
+
+bool CacheOriginGuard(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(64,3,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	// The guard test moves kilometres along W, so the receiver must stay
+	// inside the camera far plane for every frame in this sequence.
+	auto Roam = Eye;
+	Roam.FarZ = 10000.0f;
+	auto Large = Setup();
+	Large.Changes[0].Scale = {4096,4096,1};
+	if (!F.Run(Large,Roam))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Base = F.Value;
+	const U32 BaseOrigin = Base.Vsm.PageMeta[4];
+	auto Far = Roam;
+	const FVec3 Jump{0.0f,0.0f,4097.0f};
+	Far.Position += Jump;
+	Far.Target += Jump;
+	if (!F.Run(FBatch{Session,false,{}},Far))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto FarOut = F.Value;
+	const auto& FarHeader = FarOut.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(FarHeader[45]&2u)!=0u);
+	MAHO_TEST_CHECK(Context,FarHeader[47]==0u);
+	MAHO_TEST_CHECK(Context,FarHeader[52]>0u);
+	MAHO_TEST_CHECK(Context,FarHeader[KVsmHeaderDepthDeltaW]==0u);
+	MAHO_TEST_CHECK(Context,FarOut.Vsm.PageMeta[4]==
+		std::bit_cast<U32>(VsmEyeW(FarOut.Vsm,Far)));
+	MAHO_TEST_CHECK(Context,FarOut.Vsm.PageMeta[4]!=BaseOrigin);
+	// The guard must not change the image: compare to the per-frame redraw.
+	if (!UseBudget(F,PointBudget(64,3,false)) || !F.Run(Large,Far))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==FarOut.ShadowPixels &&
+		F.Value.Pixels==FarOut.Pixels);
+	// Re-establish the cache at the new anchor, then make a small W move.
+	if (!UseBudget(F,PointBudget(64,3,true)) || !F.Run(Large,Far))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Restored = F.Value;
+	const U32 RestoredOrigin = Restored.Vsm.PageMeta[4];
+	MAHO_TEST_CHECK(Context,(Restored.Vsm.Header[45]&2u)!=0u);
+	MAHO_TEST_CHECK(Context,Restored.Vsm.Header[KVsmHeaderDepthDeltaW]==0u);
+	MAHO_TEST_CHECK(Context,RestoredOrigin==
+		std::bit_cast<U32>(VsmEyeW(Restored.Vsm,Far)));
+	auto NearView = Far;
+	const FVec3 Step{0.0f,0.0f,0.75f};
+	NearView.Position += Step;
+	NearView.Target += Step;
+	if (!F.Run(FBatch{Session,false,{}},NearView))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto NearOut = F.Value;
+	const auto& NearHeader = NearOut.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(NearHeader[45]&2u)==0u);
+	MAHO_TEST_CHECK(Context,NearHeader[47]>0u);
+	MAHO_TEST_CHECK(Context,NearOut.Vsm.PageMeta[4]==RestoredOrigin);
+	MAHO_TEST_CHECK(Context,NearHeader[KVsmHeaderDepthDeltaW]==
+		std::bit_cast<U32>(VsmEyeDelta(NearOut.Vsm,Far,NearView)));
+	if (!UseBudget(F,PointBudget(64,3,false)) ||
+		!F.Run(FBatch{Session,false,{}},NearView))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==NearOut.ShadowPixels &&
+		F.Value.Pixels==NearOut.Pixels);
+	return true;
+}
+
+bool CacheRoamSmrt(Test::FCaseContext& Context,FDevice& F)
+{
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,SmrtBudget(0.5357f,0.0f,64,3,7,8,1.5f,5.0f,2.0f,true)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	auto Large = Setup();
+	Large.Changes[0].Scale = {4096,4096,1};
+	if (!F.Run(Large))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Base = F.Value;
+	const U32 Origin = Base.Vsm.PageMeta[4];
+	MAHO_TEST_CHECK(Context,Base.Vsm.Header[KVsmHeaderDepthDeltaW]==0u);
+	auto Moved = Eye;
+	const FVec3 Walk{0.75f,0.5f,0.75f};
+	Moved.Position += Walk;
+	Moved.Target += Walk;
+	if (!F.Run(FBatch{Session,false,{}},Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	const auto Cached = F.Value;
+	const auto& H = Cached.Vsm.Header;
+	MAHO_TEST_CHECK(Context,(H[45]&1u)!=0u && (H[45]&2u)==0u);
+	MAHO_TEST_CHECK(Context,H[47]>0u);
+	MAHO_TEST_CHECK(Context,Cached.Vsm.PageMeta[4]==Origin);
+	MAHO_TEST_CHECK(Context,H[KVsmHeaderDepthDeltaW]==
+		std::bit_cast<U32>(VsmEyeDelta(Cached.Vsm,Eye,Moved)));
+	FVsmBudget Budget = SmrtBudget(0.5357f,0.0f,64,3,7,8,1.5f,5.0f,2.0f,true);
+	Budget.StaticCache = false;
+	if (!UseBudget(F,Budget) || !F.Run(FBatch{Session,false,{}},Moved))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		return false;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==Cached.ShadowPixels &&
+		F.Value.Pixels==Cached.Pixels);
+	return true;
 }
 
 void Pages(Test::FCaseContext& Context)
@@ -149,6 +717,13 @@ void Pages(Test::FCaseContext& Context)
 		for (U32 K=4*I; K<4*I+3; ++K)
 			MAHO_TEST_CHECK(Context,E.Irradiance[K] && std::bit_cast<float>(E.Pixels[K])==
 				std::bit_cast<float>(D.ShadowPixels[K])+std::bit_cast<float>(E.Irradiance[K]));
+	}
+	if (!(CacheSteady(Context,F) && CacheScroll(Context,F) && CacheInvalidations(Context,F) &&
+		CacheRejection(Context,F) && CacheEviction(Context,F) && CacheRoam(Context,F) &&
+		CacheRoamSmrt(Context,F) && CacheOriginGuard(Context,F)))
+	{
+		F.Close(Context);
+		return;
 	}
 	F.Close(Context);
 }
@@ -216,6 +791,45 @@ void Mask(Test::FCaseContext& Context)
 	Back.Position.Z = 2.5f;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Run({Session,false,{Back}},View),F.Error);
 	MAHO_TEST_CHECK(Context,D.ShadowHeader[17]==Area && D.Vsm.Header[13] && !D.ShadowReport[24]);
+	// A texture page arrival/eviction advances TextureContentRevision and
+	// must invalidate the cached pages that sampled the alpha mask.
+	F.Alter = EAlter::None;
+	F.Sources = {Sun()};
+	if (!UseBudget(F,PointBudget(32,3,true)) || !F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		F.Close(Context);
+		return;
+	}
+	const U64 BeforeTexture = F.Value.TextureContentRevision;
+	F.Alter = EAlter::TextureContent;
+	if (!F.Run(Setup()))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		F.Close(Context);
+		return;
+	}
+	const auto TextureOut = F.Value;
+	F.Alter = EAlter::None;
+	MAHO_TEST_CHECK(Context,TextureOut.TextureContentRevision!=BeforeTexture &&
+		TextureOut.Vsm.Header[47]==0 && TextureOut.Vsm.Header[52]>0);
+	if (!UseBudget(F,PointBudget(32,3,false)))
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		F.Close(Context);
+		return;
+	}
+	F.Alter = EAlter::TextureContent;
+	const bool TextureRun = F.Run(Setup());
+	F.Alter = EAlter::None;
+	if (!TextureRun)
+	{
+		MAHO_TEST_CHECK_MSG(Context,false,F.Error);
+		F.Close(Context);
+		return;
+	}
+	MAHO_TEST_CHECK(Context,F.Value.ShadowPixels==TextureOut.ShadowPixels &&
+		F.Value.Pixels==TextureOut.Pixels);
 	F.Close(Context);
 }
 
@@ -234,7 +848,8 @@ void Submission(Test::FCaseContext& Context)
 	F.Sources.clear();
 	MAHO_TEST_REQUIRE_MSG(Context,F.Run(),F.Error);
 	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Rejected) && !F.Direct->Matches(Old.Direct,F.Receipt) &&
-		!D.Vsm.Header[4] && !D.Vsm.Header[7] && !D.Vsm.Header[9] && D.Vsm.Depth.empty());
+		!D.Vsm.Header[4] && !D.Vsm.Header[7] && !D.Vsm.Header[9] &&
+		D.Vsm.Depth.size()==U64(D.Vsm.Header[2])*KVsmPageWords);
 	auto Bad = Old.Direct;
 	Bad.Vsm.Depth = Bad.Vsm.Meta;
 	MAHO_TEST_CHECK(Context,!F.Direct->Ready(Bad) && !F.Direct->Matches(Bad,Receipt) &&
@@ -410,7 +1025,8 @@ void SmrtParameters(Test::FCaseContext& Context)
 		std::bit_cast<float>(D.Vsm.Meta[42])==5.0f &&
 		std::bit_cast<float>(D.Vsm.Meta[43])==2.0f &&
 		std::bit_cast<float>(D.Vsm.Meta[44])==0.5357f);
-	MAHO_TEST_CHECK(Context,std::all_of(D.Vsm.Meta.begin()+45,D.Vsm.Meta.begin()+KVsmHeaderWords,
+	MAHO_TEST_CHECK(Context,D.Vsm.Meta[53]==0u &&
+		std::all_of(D.Vsm.Meta.begin()+56,D.Vsm.Meta.begin()+KVsmHeaderWords,
 		[](U32 V){ return V==0u; }));
 	MAHO_TEST_REQUIRE(Context,F.Direct->Close());
 	const auto Denied = [&](auto Mutate)

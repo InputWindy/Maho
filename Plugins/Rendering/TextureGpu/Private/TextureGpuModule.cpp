@@ -5,6 +5,7 @@
 #include <Shader/IShaderProgramLibrary.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -35,6 +36,9 @@ using FWords = std::vector<U32>;
 using EState = ERHIBufferState;
 using EImage = ERHITextureState;
 using EUsage = ERHIBufferUsage;
+/// Every residency session owns a disjoint revision range. A restarted
+/// stream can never alias the content revision of its predecessor.
+std::atomic<U64> TextureSessionRevision{1ull<<32};
 enum EBuffer : U32 { Table, Feedback, Input, Args, BufferCount };
 enum EKernel : U32 { Map, Probe, Count, Compact, KernelCount };
 constexpr std::array<std::string_view,KernelCount> KPrograms = {
@@ -209,7 +213,7 @@ bool Fail(std::string& Error,std::string Reason)
 class FSession final : public ITextureResidency
 {
 	IRHI* Rhi{};
-	U64 Device{}, Snapshot{}, LastEpoch{};
+	U64 Device{}, Snapshot{}, ContentRevision{}, LastEpoch{};
 	bool Initialized{}, Recording{};
 	U32 MaxChanges{}, MaxProbes{}, PageLimit{}, SampleOffset{};
 	FLayout Layout;
@@ -315,6 +319,7 @@ public:
 		Owners.clear();
 		Pending.clear();
 		Snapshot = LastEpoch = 0;
+		ContentRevision = TextureSessionRevision.fetch_add(1ull<<32);
 		Initialized = false;
 		Rhi = nullptr;
 		return true;
@@ -481,8 +486,12 @@ private:
 		Recording = false;
 		if (!Receipt.Epoch) return;
 		LastEpoch = Receipt.Epoch;
+		const bool First = !Snapshot;
 		if (!Snapshot) FWords{}.swap(Layout.Initial);
 		++Snapshot;
+		// Page publication and eviction change texture content. Frames
+		// that only sample keep the revision strictly stable.
+		if (First || !Updates.empty()) ++ContentRevision;
 		for (const auto& U : Updates)
 		{
 			const auto& New = U.Owner;
@@ -530,6 +539,7 @@ public:
 		if (!H.Atlas.IsValid()) return Reject("Texture atlas import failed");
 
 		Frame.Snapshot = Snapshot+1;
+		Frame.ContentRevision = ContentRevision+U64(Snapshot==0 || !Changes.empty());
 		Frame.View = View;
 		Frame.Table = H.B[Table];
 		Frame.Feedback = H.B[Feedback];

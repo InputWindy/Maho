@@ -17,6 +17,11 @@ const uint VS_RESIDENT=VS_VALID|VS_WRITE;
 const uint VS_INDEX=(1u<<20u)-1u;
 const uint VS_REQUEST=1u<<29u;
 const uint VS_ANCESTOR=1u<<28u;
+// Page flag: this mapping is rebuilt (cleared and rasterized) this frame.
+// Cached mappings keep WRITE so projection can sample them but carry no DIRTY.
+const uint VS_DIRTY=1u<<26u;
+// Persistent physical page metadata lives after the transient meta regions.
+const uint VS_PM_HEADER=256u;
 
 uint vsThread() { return vfWorkIndex()*gl_WorkGroupSize.x+gl_LocalInvocationID.x; }
 uint vsLevel(uint level) { return 64u+level*16u; }
@@ -53,6 +58,23 @@ uint vsPage(uint level,uvec2 page) {
     uint entry=vMeta[vsAddress(level,page)];
     return (entry&VS_RESIDENT)==VS_RESIDENT?(entry&VS_INDEX)+1u:0u;
 }
+// Only pages rebuilt this frame may receive clear, cull or raster work.
+bool vsDirtyMapping(uint entry) {
+    return (entry&(VS_RESIDENT|VS_DIRTY))==(VS_RESIDENT|VS_DIRTY);
+}
+uint vsDirtyPage(uint level,uvec2 page) {
+    uint entry=vMeta[vsAddress(level,page)];
+    return vsDirtyMapping(entry)?(entry&VS_INDEX)+1u:0u;
+}
+// V1 admission: coarse ancestor requests are only used when the primary
+// request set does not fit the physical pool.
+bool vsOverload() { return vMeta[6u]>vMeta[2u]; }
+
+// Vsm.Meta[56] carries float bits of depthDeltaW = currentEyeW - cacheOriginW.
+// Raster adds it to the stored light-axis depth and Project subtracts it after
+// decoding, so cached texels stay anchored to the persistent cacheOriginW.
+const uint VS_DEPTH_DELTA=56u;
+float vsDepthDeltaW() { return uintBitsToFloat(vMeta[VS_DEPTH_DELTA]); }
 
 // Orthographic reverse depth in metres, positive toward the emitter.
 // FloatFlip (Radix Sort Revisited, Michael Herf): map finite binary32

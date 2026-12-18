@@ -4,6 +4,8 @@
 
 #include <GpuScene/ISurfaceResolve.h>
 
+#include <algorithm>
+
 namespace
 {
 using namespace Maho;
@@ -18,24 +20,24 @@ struct FSurfaceDevice final : FFixture
 	FSurfaceFrame Work;
 	FSurfaceResult Surface;
 	U32 First{};
-	bool AlterDepth{}, AlterCamera{};
+	bool AlterDepth{}, AlterCamera{}, CapturePixels{};
 
-	bool Enable(U32 Limit=64)
+	bool Enable(U32 Limit=64,bool Capture=false)
 	{
 		Resolver = GetService<IGpuScene>()->CreateSurfaceResolve();
-		if (!Resolver || !Resolver->Initialize(MaxPixels,true,Limit,Error)) return false;
+		if (!Resolver || !Resolver->Initialize(MaxPixels,true,Limit,Error,Capture)) return false;
 		AfterDepth = [this](IRDGBuilder& G,std::size_t Slot,FView View,FDepthFrame Ticket,bool Inspect)
 		{
 			if (AlterDepth) ++Ticket.SceneSnapshot;
 			if (AlterCamera) ++View.Width;
-			return Resolver->Record(G,Slot,View,Ticket,Inspect,Work,Error,First);
+			return Resolver->Record(G,Slot,View,Ticket,Inspect,Work,Error,First,CapturePixels);
 		};
 		return true;
 	}
 
 	U64 Send(const FBatch& Batch,FView V=Camera,EMode Mode=EMode::Inspect)
 	{
-		ConsumerPlan = SurfacePlan(V.Width,V.Height);
+		ConsumerPlan = SurfacePlan(V.Width,V.Height,ShadowCasters,Mode!=EMode::Production);
 		Work = {};
 		return Submit(Batch,V,Mode);
 	}
@@ -110,6 +112,67 @@ bool Complete(const FSurfaceDevice& F)
 	return Seen==S.Covered;
 }
 
+bool SameSurfaceStats(const FSurfaceResult& A,const FSurfaceResult& B)
+{
+	return A.Version==B.Version && A.View==B.View && A.Width==B.Width && A.Height==B.Height &&
+		A.Covered==B.Covered && A.Background==B.Background && A.Masked==B.Masked &&
+		A.BackFacing==B.BackFacing && A.Mirrored==B.Mirrored && A.WithUv==B.WithUv &&
+		A.WithNormal==B.WithNormal && A.WithTangent==B.WithTangent &&
+		A.TextureSamples==B.TextureSamples && A.TextureRequests==B.TextureRequests &&
+		A.TextureMisses==B.TextureMisses && A.RoleSamples==B.RoleSamples;
+}
+
+bool SameSurfacePixels(const FSurfaceResult& A,const FSurfaceResult& B)
+{
+	if (A.Pixels.size()!=B.Pixels.size()) return false;
+	const U64 Num = U64(A.Width)*A.Height;
+	for (U64 I=0; I<Num; ++I)
+		for (U32 J=0; J<7; ++J)
+			if (A.Pixels[8*I+J]!=B.Pixels[8*I+J]) return false;
+	return true;
+}
+
+bool SameFeedback(std::vector<TextureGpu::FFeedback> A,std::vector<TextureGpu::FFeedback> B)
+{
+	const auto Less = [](const TextureGpu::FFeedback& X,const TextureGpu::FFeedback& Y)
+	{
+		if (X.Resource!=Y.Resource) return X.Resource<Y.Resource;
+		if (X.Page!=Y.Page) return X.Page<Y.Page;
+		if (X.Generation!=Y.Generation) return X.Generation<Y.Generation;
+		if (X.Slot!=Y.Slot) return X.Slot<Y.Slot;
+		return X.SlotGeneration<Y.SlotGeneration;
+	};
+	const auto Same = [](const TextureGpu::FFeedback& X,const TextureGpu::FFeedback& Y)
+	{
+		return X.Resource==Y.Resource && X.Page==Y.Page && X.Slot==Y.Slot &&
+			X.Generation==Y.Generation && X.SlotGeneration==Y.SlotGeneration &&
+			X.Requests==Y.Requests && X.Misses==Y.Misses && X.Hits==Y.Hits;
+	};
+	std::sort(A.begin(),A.end(),Less);
+	std::sort(B.begin(),B.end(),Less);
+	return A.size()==B.size() && std::equal(A.begin(),A.end(),B.begin(),Same);
+}
+
+void CheckProductionParity(Test::FCaseContext& Context,FSurfaceDevice& F,const FBatch& Batch,FView V,bool Shadow)
+{
+	F.CapturePixels = true;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve(Batch,V),F.Error);
+	const FSurfaceResult Reference = F.Surface;
+	const auto ReferenceFeedback = F.Feedback.Feedback;
+	MAHO_TEST_REQUIRE(Context,Complete(F) && Shadow==!Reference.Differentials.empty());
+	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,false,{}},V,EMode::Production),F.Error);
+	const auto& S = F.Surface;
+	MAHO_TEST_REQUIRE(Context,S.Pixels.size()==Reference.Pixels.size() &&
+		S.Differentials.size()==Reference.Differentials.size());
+	MAHO_TEST_CHECK(Context,S.Samples.empty());
+	MAHO_TEST_CHECK(Context,SameSurfaceStats(S,Reference) && SameSurfacePixels(S,Reference) &&
+		S.Differentials==Reference.Differentials && SameFeedback(F.Feedback.Feedback,ReferenceFeedback));
+	bool ZeroSignature = true;
+	for (U32 I=0; I<S.Width*S.Height; ++I) ZeroSignature &= S.Pixels[8*I+7]==0u;
+	MAHO_TEST_CHECK(Context,ZeroSignature);
+	F.CapturePixels = false;
+}
+
 void Winners(Test::FCaseContext& Context)
 {
 	auto C = Catalog(true);
@@ -119,7 +182,8 @@ void Winners(Test::FCaseContext& Context)
 	FSurfaceDevice F;
 	F.Sequence = 7;
 	F.RasterType = ERasterType::Hybrid;
-	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,true,2,64,Quad(),&C) && F.Enable(),F.Error);
+	F.ShadowCasters = true;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,true,2,64,Quad(),&C) && F.Enable(64,true),F.Error);
 	const auto& S = F.Surface;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,true,{Plane(0,Leaf,2),Plane(1,Opaque,4)}}),F.Error);
 	MAHO_TEST_REQUIRE(Context,Complete(F) && TemporalProducts(F.Pixels) && S.Covered==64 && S.Masked==32 &&
@@ -146,6 +210,7 @@ void Winners(Test::FCaseContext& Context)
 		S.RoleSamples[3]==64 && !S.Samples[3] && At(S.Samples.data(),88)==-5.f);
 	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,true,{}}),F.Error);
 	MAHO_TEST_CHECK(Context,Complete(F) && S.Background==64 && !S.TextureRequests && F.Feedback.Feedback.empty());
+	CheckProductionParity(Context,F,{Session,true,{Plane(0,Leaf,2),Plane(1,Opaque,4)}},Camera,true);
 	F.Close(Context);
 }
 
@@ -294,8 +359,10 @@ void Batches(Test::FCaseContext& Context)
 	auto V = Camera;
 	V.Width = V.Height = 257;
 	F.MaxPixels = V.Width*V.Height;
-	MAHO_TEST_CHECK(Context,SurfacePlan(256,256).Passes==4 && SurfacePlan(V.Width,V.Height).Passes==6);
-	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,false,1) && F.Enable(13),F.Error);
+	MAHO_TEST_CHECK(Context,SurfacePlan(256,256,false,true).Passes==4 &&
+		SurfacePlan(V.Width,V.Height,false,true).Passes==6 &&
+		SurfacePlan(256,256,false,false).Passes==5 && SurfacePlan(V.Width,V.Height,false,false).Passes==5);
+	MAHO_TEST_REQUIRE_MSG(Context,F.Start(Context,false,1) && F.Enable(13,true),F.Error);
 	F.First = 65532;
 	const auto& S = F.Surface;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,true,{Plane(0,Opaque,2)}},V),F.Error);
@@ -307,6 +374,17 @@ void Batches(Test::FCaseContext& Context)
 	F.First = UINT32_MAX;
 	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,true,{Plane(0,Opaque,2)}},V),F.Error);
 	MAHO_TEST_CHECK(Context,Complete(F) && S.Covered==F.MaxPixels && S.FirstPixel==UINT32_MAX && !S.SampleCount);
+	F.First = 0;
+	CheckProductionParity(Context,F,{Session,false,{}},V,false);
+	MAHO_TEST_CHECK(Context,F.Surface.Covered==F.MaxPixels && !F.Surface.Background &&
+		F.Work.ReadbackBytes==128ull+4ull*F.MaxPixels*KSurfacePixelWords);
+	F.CapturePixels = true;
+	MAHO_TEST_REQUIRE_MSG(Context,F.Resolve({Session,true,{}},V,EMode::Production),F.Error);
+	MAHO_TEST_CHECK(Context,!F.Surface.Covered);
+	MAHO_TEST_CHECK(Context,F.Surface.Background==F.MaxPixels);
+	MAHO_TEST_CHECK(Context,F.Surface.Pixels.size()==U64(F.MaxPixels)*KSurfacePixelWords &&
+		std::all_of(F.Surface.Pixels.begin(),F.Surface.Pixels.end(),[](U32 W){ return W==0u; }));
+	F.CapturePixels = false;
 	F.Close(Context);
 }
 

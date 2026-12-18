@@ -16,7 +16,18 @@ struct FDirectPending
 	FRHIFrameReceipt Receipt;
 	U64 TermOffset{}, PixelOffset{}, ShadowOffset{}, ReportOffset{}, VisibleTermOffset{}, VisiblePixelOffset{};
 	U32 Casters{}, SceneSlots{};
-	U64 MetaOffset{}, DepthOffset{};
+	U64 MetaOffset{}, DepthOffset{}, PageMetaOffset{};
+};
+
+/// Identity of the page content a directional VSM cache entry may reuse.
+/// Every member is a real content or projection input; nothing is derived
+/// from the per-frame Snapshot numbers.
+struct FVsmCacheKey
+{
+	U64 Scene{}, SceneContent{}, GeometryContent{}, TextureContent{}, LightRevision{};
+	U32 Width{}, Height{}, FovBits{}, NearBits{}, FarBits{};
+	FVsmBudget Budget{};
+	[[nodiscard]] bool operator==(const FVsmCacheKey&) const noexcept = default;
 };
 
 bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
@@ -29,8 +40,7 @@ bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
 	R.SceneSnapshot = Pair(H[4],H[5]);
 	R.GeometrySnapshot = Pair(H[6],H[7]);
 	R.TextureSnapshot = Pair(H[8],H[9]);
-	R.Revision = Pair(H[10],H[11]);
-	R.HighWater = H[12];
+	R.Revision = Pair(H[10],H[11]);	R.HighWater = H[12];
 	R.Live = H[13];
 	R.TileCapacity = H[14];
 	R.Fault = H[15];
@@ -47,6 +57,9 @@ bool DecodeHeader(const FDirectFrame& F,FDirectResult& R,std::string& Error)
 	R.DirectionalTests = Pair(H[26],H[27]);
 	R.LocalTests = Pair(H[28],H[29]);
 	R.Contributions = Pair(H[30],H[31]);
+	R.SceneContentRevision = F.SceneContentRevision;
+	R.GeometryContentRevision = F.GeometryContentRevision;
+	R.TextureContentRevision = F.TextureContentRevision;
 
 	if (R.Fault) return Fail(Error,std::format("Direct lighting fault {} in view {}",R.Fault,F.View));
 	if (R.Version!=KDirectVersion || R.View!=F.View || R.Width!=F.Width || R.Height!=F.Height ||
@@ -105,13 +118,16 @@ bool CheckPixels(const FDirectResult& R)
 		Unresolved==R.Unresolved && Coincident==R.Coincident && Lit==R.Lit && Contributions==R.Contributions;
 }
 
-// Reconstruct the inverse map for every physical page. Aliases are legal
-// only when a strictly coarser level owns the same projection footprint.
+// Reconstruct the inverse map for every mapped physical page. Aliases are
+// legal only when a strictly coarser level owns the same projection
+// footprint. Persistent page metadata must agree with the rebuilt table.
 bool CheckVsmTable(const FVsmReport& R)
 {
 	const auto& H = R.Header;
 	if (!std::equal(H.begin(),H.end(),R.Meta.begin())) return false;
-	std::vector<U32> Owners(H[7],KInvalid);
+	const U32 Capacity = H[2];
+	std::vector<U32> Owners(Capacity,KInvalid);
+	U32 Mapped{};
 	constexpr U32 Pages = KVsmPagesPerAxis*KVsmPagesPerAxis;
 	for (U32 I=KVsmTableBase; I<KVsmTableEnd; ++I)
 	{
@@ -120,12 +136,14 @@ bool CheckVsmTable(const FVsmReport& R)
 		const U32 Page = Entry&0xfffffu;
 		const U32 Offset = (Entry>>20)&63u;
 		const U32 Level = (I-KVsmTableBase)/Pages;
-		if ((Entry&0xbc000000u)!=0x80000000u || Page>=Owners.size() || Offset>=KVsmLevels-Level ||
-			(((Entry>>30)&1u)!=0)!=(Offset==0)) return false;
+		if ((Entry&0xb8000000u)!=0x80000000u || Page>=Capacity || Offset>=KVsmLevels-Level ||
+			(((Entry>>30)&1u)!=0)!=(Offset==0) ||
+			((Entry&(1u<<26u))!=0u && (Entry&0x40000000u)==0u)) return false;
 		if (!Offset)
 		{
 			if (Owners[Page]!=KInvalid) return false;
 			Owners[Page] = I;
+			++Mapped;
 			continue;
 		}
 		// Signed page translations are independent of float sampling.
@@ -139,9 +157,50 @@ bool CheckVsmTable(const FVsmReport& R)
 			if (X<0 || Y<0 || X>=KVsmPagesPerAxis || Y>=KVsmPagesPerAxis) return false;
 		}
 		const U32 Coarse = KVsmTableBase+(Level+Offset)*Pages+U32(Y)*KVsmPagesPerAxis+U32(X);
-		if (R.Meta[Coarse]!=(0xc0000000u|Page)) return false;
+		if ((R.Meta[Coarse]&~(1u<<26u))!=(0xc0000000u|Page)) return false;
 	}
-	return std::ranges::find(Owners,KInvalid)==Owners.end();
+	if (Mapped!=H[7]) return false;
+	// Persistent physical page metadata. Every valid page owns exactly one
+	// mapped virtual page in the rebuilt table, and its dirty flag matches.
+	if (R.PageMeta.size()!=KVsmPageMetaWords(Capacity)) return false;
+	U32 Valid{};
+	for (U32 P=0; P<Capacity; ++P)
+	{
+		const U32* M = R.PageMeta.data()+KVsmPageMetaHeaderWords+KVsmPageMetaPageWords*P;
+		if (!(M[0]&KVsmPageMetaValid))
+		{
+			if (Owners[P]!=KInvalid) return false;
+			continue;
+		}
+		++Valid;
+		const U32 Level = M[1], Page = M[2];
+		const U32 X = Page&0xffu, Y = Page>>8u;
+		if (Level>=KVsmLevels || X>=KVsmPagesPerAxis || Y>=KVsmPagesPerAxis) return false;
+		const U32 Address = KVsmTableBase+Level*Pages+Y*KVsmPagesPerAxis+X;
+		if (Owners[P]!=Address) return false;
+		if (((R.Meta[Address]&(1u<<26u))!=0u)!=((M[0]&KVsmPageMetaDirty)!=0u)) return false;
+	}
+	if (Valid!=H[7]) return false;
+	const U32 Cursor = R.PageMeta[KVsmPageListCursor], Count = R.PageMeta[KVsmPageListCount];
+	if (!H[46])
+	{
+		if (Cursor || Count) return false;
+	}
+	else
+	{
+		if (Count!=Capacity-H[47] || Cursor!=H[52]) return false;
+		const U32 Base = KVsmPageMetaHeaderWords+KVsmPageMetaPageWords*Capacity;
+		U32 PreviousAge{}, PreviousPage{};
+		for (U32 I=0; I<Count; ++I)
+		{
+			const U32 Age = R.PageMeta[Base+2u*I], Page = R.PageMeta[Base+2u*I+1u];
+			if (Page>=Capacity) return false;
+			if (I && (Age<PreviousAge || (Age==PreviousAge && Page<=PreviousPage))) return false;
+			PreviousAge = Age;
+			PreviousPage = Page;
+		}
+	}
+	return true;
 }
 
 bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& Error)
@@ -153,13 +212,23 @@ bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& 
 		"VSM fault {} in view {} ({} pages requested, {} mapped, {} unserved, {} tasks)",
 		V[1],R.View,V[6],V[7],V[17],V[9]));
 	if (V[0]!=KVsmVersion || V[2]!=B.Pages || V[3]!=B.Clusters || V[4]>R.HighWater ||
-		V[7]>V[6] || V[7]>B.Pages || V[8]!=P.Casters || V[9]>B.Clusters ||
-		V[10]>128ull*V[9] || V[13]>V[12] || V[16]>H[16] || Float(V[36])!=B.ResolutionLodBias ||
+		V[8]!=P.Casters || V[9]>B.Clusters || V[10]>128ull*V[9] || V[13]>V[12] ||
+		V[16]>H[16] || Float(V[36])!=B.ResolutionLodBias ||
 		Float(V[37])!=B.NormalBias || V[38]!=static_cast<U32>(B.FilterType) ||
 		V[39]!=B.SmrtRayCount || V[40]!=B.SmrtSamplesPerRay ||
 		Float(V[41])!=B.SmrtRayLengthScale || Float(V[42])!=B.SmrtExtrapolateMaxSlope ||
 		Float(V[43])!=B.SmrtTexelDitherScale || Float(V[44])!=B.SmrtSourceAngleDegrees ||
-		!std::all_of(V.begin()+45,V.begin()+KVsmHeaderWords,[](U32 X){ return X==0; }) ||
+		(V[45]&~3u) || V[53] || V[KVsmHeaderDepthDeltaW]==0x80000000u ||
+		((V[45]&3u)!=1u && V[KVsmHeaderDepthDeltaW]) ||
+		!std::isfinite(Float(V[KVsmHeaderDepthDeltaW])) ||
+		V[7]>V[2] || V[48]>V[2] || V[52]>V[46] ||
+		V[46]>V[6]+V[35] || V[47]>V[6]+V[35] || V[54]+V[55]!=V[46] ||
+		V[7]!=V[47]+V[49]+V[52] || (V[5]==0)!=(V[52]==0) ||
+		bool(V[45]&1u)!=B.StaticCache ||
+		(!(V[45]&1u) && (V[47] || V[49] || V[7]!=V[52])) ||
+		Pair(V[50],V[51])!=P.Frame.Vsm.CacheSerial ||
+		!std::all_of(V.begin()+KVsmHeaderDepthDeltaW+1,V.begin()+KVsmHeaderWords,
+			[](U32 X){ return X==0; }) ||
 		(!V[4] && (V[6] || H[16])) || (!V[7] && (V[9] || H[16])) ||
 		!std::equal(V.begin()+12,V.begin()+16,H.begin()+18) ||
 		!std::all_of(H.begin()+24,H.end(),[](U32 X){ return X==0; }))
@@ -308,6 +377,10 @@ class FDirectLighting final : public IDirectLighting
 	FDirectPasses Passes;
 	FPageTransferRing Ring;
 	std::vector<FDirectPending> Pending;
+	FVirtualShadowMapCache Cache;
+	FVsmCacheKey LastVsmKey;
+	bool VsmHistory{};
+	U64 VsmSerial{};
 
 	bool Current() const
 	{
@@ -345,28 +418,40 @@ public:
 			 Budget.DepthWords()>KMaxWords || !Hardware->GetCapabilities().bShaderBufferInt64Atomics)))
 			return Fail(Error,"Invalid VSM page or cluster budget, projection or 64-bit arithmetic support");
 		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Budget.Pages!=0,Error)) return false;
+		if (Budget.Pages && !Cache.Initialize(*Hardware,Budget))
+			return Fail(Error,"VSM page cache allocation failed");
 
 		const U32 Frames = Lo(Hardware->GetFramesInFlight());
 		Pending.resize(Frames);
 		const U64 Bytes = FeedbackBytes(MaxPixels,ShadowLightSlots,AllowInspection)+Budget.CaptureBytes(AllowInspection);
-		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,Budget.Pages?9u:ShadowLightSlots?7u:3u,Bytes}))
+		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,Budget.Pages?10u:ShadowLightSlots?7u:3u,Bytes}))
+		{
+			Cache.Release(Hardware);
 			return Fail(Error,"Direct readback allocation failed");
+		}
 		Rhi = Hardware;
 		Device = Generation;
 		Limit = MaxPixels;
 		ShadowSlots = ShadowLightSlots;
 		Vsm = Budget;
 		Inspection = AllowInspection;
+		VsmHistory = false;
+		VsmSerial = 0;
+		LastVsmKey = {};
 		return true;
 	}
 
 	bool Close() override
 	{
 		if (Recording || !Ring.Close()) return false;
+		Cache.Release(Current()?Rhi:nullptr);
 		Pending.clear();
 		Passes = {};
 		Limit = ShadowSlots = 0;
 		Vsm = {};
+		VsmHistory = false;
+		VsmSerial = 0;
+		LastVsmKey = {};
 		Rhi = nullptr;
 		return true;
 	}
@@ -403,7 +488,9 @@ private:
 		{
 			const U64 Bytes = 4ull*(F.Inspect?KVsmTableEnd:KVsmHeaderWords);
 			if (!Ring.Capture(F.Readback,G,{F.Vsm.Meta},Bytes,P.MetaOffset) ||
-				(F.Inspect && !Ring.Capture(F.Readback,G,{F.Vsm.Depth},4*Vsm.DepthWords(),P.DepthOffset))) return false;
+				(F.Inspect && (!Ring.Capture(F.Readback,G,{F.Vsm.Depth},4*Vsm.DepthWords(),P.DepthOffset) ||
+					!Ring.Capture(F.Readback,G,{F.Vsm.PageMeta},4*KVsmPageMetaWords(Vsm.Pages),P.PageMetaOffset))))
+				return false;
 			F.ReadbackBytes += Vsm.CaptureBytes(F.Inspect);
 		}
 		return Ring.Record(F.Readback,G);
@@ -447,6 +534,9 @@ public:
 		F.SceneSnapshot = Source.SceneSnapshot;
 		F.GeometrySnapshot = Source.GeometrySnapshot;
 		F.TextureSnapshot = Source.TextureSnapshot;
+		F.SceneContentRevision = Source.SceneContentRevision;
+		F.GeometryContentRevision = Source.GeometryContentRevision;
+		F.TextureContentRevision = Source.TextureContentRevision;
 		F.View = Source.View;
 		F.Width = Source.Width;
 		F.Height = Source.Height;
@@ -456,18 +546,53 @@ public:
 		F.Revision = Grid.Revision;
 		F.TileCapacity = Grid.TileCapacity;
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Direct readback ring full");
-		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F) || !Capture(G,P))
+		FVsmCacheKey Key;
+		if (Vsm.Pages)
+		{
+			Key.Scene = Source.Recording->Inputs->Scene->Session;
+			Key.SceneContent = Source.SceneContentRevision;
+			Key.GeometryContent = Source.GeometryContentRevision;
+			Key.TextureContent = Source.TextureContentRevision;
+			Key.LightRevision = Table.Revision;
+			Key.Width = Camera.Width;
+			Key.Height = Camera.Height;
+			Key.FovBits = std::bit_cast<U32>(Camera.FovYRadians);
+			Key.NearBits = std::bit_cast<U32>(Camera.NearZ);
+			Key.FarBits = std::bit_cast<U32>(Camera.FarZ);
+			Key.Budget = Vsm;
+			// Only a content or projection change invalidates. The per-frame
+			// snapshots and the camera position are deliberately absent.
+			F.Vsm.InvalidateCache = !Vsm.StaticCache || !VsmHistory || !(Key==LastVsmKey);
+			F.Vsm.CacheSerial = ++VsmSerial;
+		}
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache) || !Capture(G,P))
 			return Reject("Direct graph or readback recording failed");
 		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
 			Grid.Recording,Receiver.Recording,F});
 		Pending[F.Readback.Index] = P;
 		Out = F;
 		Recording = true;
-		G.OnFrameSubmitted([this,Index=F.Readback.Index](const FRHIFrameReceipt& Receipt)
+		const bool VsmEnabled = Vsm.Pages!=0;
+		G.OnFrameSubmitted([this,Index=F.Readback.Index,Key,VsmEnabled,Inspect](const FRHIFrameReceipt& Receipt)
 		{
 			Recording = false;
-			if (Receipt.Epoch) Pending[Index].Receipt = Receipt;
-			else Pending[Index] = {};
+			if (Receipt.Epoch)
+			{
+				Pending[Index].Receipt = Receipt;
+				if (VsmEnabled)
+				{
+					// Only an accepted submission advances cache history.
+					// A rejected graph never executed and never touched the pool.
+					LastVsmKey = Key;
+					VsmHistory = true;
+					Cache.Submitted(Inspect);
+				}
+			}
+			else
+			{
+				Pending[Index] = {};
+				if (VsmEnabled) VsmHistory = false;
+			}
 		});
 		return true;
 	}
@@ -523,10 +648,11 @@ private:
 		if (F.Vsm.Budget.Pages)
 		{
 			R.Vsm.Meta.resize(KVsmTableEnd);
-			R.Vsm.Depth.resize(U64(R.Vsm.Header[7])*KVsmPageWords);
-			if (!Read(R.Vsm.Meta,P.MetaOffset) || !CheckVsmTable(R.Vsm) ||
-				(!R.Vsm.Depth.empty() && !Read(R.Vsm.Depth,P.DepthOffset)))
-				return Fail(Error,"VSM inspection table or depth invalid");
+			R.Vsm.Depth.resize(U64(R.Vsm.Header[2])*KVsmPageWords);
+			R.Vsm.PageMeta.resize(KVsmPageMetaWords(R.Vsm.Header[2]));
+			if (!Read(R.Vsm.Meta,P.MetaOffset) || !Read(R.Vsm.Depth,P.DepthOffset) ||
+				!Read(R.Vsm.PageMeta,P.PageMetaOffset) || !CheckVsmTable(R.Vsm))
+				return Fail(Error,"VSM inspection table, metadata or depth invalid");
 		}
 		R.Shadow.resize(ShadowWords(F.Width*F.Height,F.HighWater,true));
 		if (!Read(R.Shadow,P.ShadowOffset) ||
@@ -542,7 +668,11 @@ public:
 	bool Consume(const FDirectFrame& F,FDirectResult& Out,std::string& Error) override
 	{
 		Error.clear();
-		if (!Ready(F)) return Fail(Error,"Direct feedback stale or pending");
+		if (!Ready(F))
+		{
+			if (F.Vsm.Budget.Pages) VsmHistory = false;
+			return Fail(Error,"Direct feedback stale or pending");
+		}
 		FDirectResult R;
 		auto& P = Pending[F.Readback.Index];
 		const bool Ok = Decode(P,R,Error);
@@ -550,11 +680,15 @@ public:
 		P = {};
 		if (!Ok)
 		{
+			// A failed validation must never let the next frame trust the
+			// cache history this frame committed on the GPU.
+			if (F.Vsm.Budget.Pages) VsmHistory = false;
 			R.Pixels.clear();
 			R.Terms.clear();
 			R.Shadow.clear();
 			R.Vsm.Meta.clear();
 			R.Vsm.Depth.clear();
+			R.Vsm.PageMeta.clear();
 			R.ShadowTerms.clear();
 			R.ShadowPixels.clear();
 		}

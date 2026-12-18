@@ -60,6 +60,16 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/SurfaceRead.block
 	Private/Shaders/Blocks/SurfaceReport.block
 	Private/Shaders/Blocks/SurfacePixels.block
+	Private/Shaders/Blocks/SurfaceArgs.block
+	Private/Shaders/Blocks/Surface2Report.block
+	Private/Shaders/Blocks/Surface2Pixels.block
+	Private/Shaders/Blocks/SurfaceRecordCompact.block
+	Private/Shaders/Blocks/SurfaceSourceAlt.block
+	Private/Shaders/Blocks/SurfaceShadowCompact.block
+	Private/Shaders/Blocks/SurfaceShadowGeometry.block
+	Private/Shaders/Blocks/SurfaceTextureTable.block
+	Private/Shaders/Blocks/SurfaceTextureFeedback.block
+	Private/Shaders/Blocks/SurfaceRecord.block
 	Private/Shaders/Blocks/DirectSurface.block
 	Private/Shaders/Blocks/DirectGrid.block
 	Private/Shaders/Blocks/DirectSurfaceReport.block
@@ -80,6 +90,8 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/VsmClear.block
 	Private/Shaders/Blocks/VsmPool.block
 	Private/Shaders/Blocks/VsmArgs.block
+	Private/Shaders/Blocks/VsmPageMeta.block
+	Private/Shaders/Blocks/VsmCache.block
 	Private/Shaders/Blocks/IndirectWork.block
 	Private/Shaders/Blocks/IndirectSurface.block
 	Private/Shaders/Blocks/IndirectSurfaceReport.block
