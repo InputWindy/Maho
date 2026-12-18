@@ -384,6 +384,36 @@ inline constexpr float KAgxMaxLog2 = 8.0f;
 		(std::max)(T - YCoCg.Y, 0.0f) };
 }
 
+/// @brief The YCoCg luma of the reversible Karis compression (`TaaKarisLuma` in `KTaaMathGlsl`).
+[[nodiscard]] inline float TaaKarisLuma(const FVec3& Color) noexcept
+{
+	return PostProcessTaaKarisLuma(Color);
+}
+
+/// @brief `TaaTonemapKaris`: the reversible `C / (1 + max(Y, 0))` compression.
+///
+/// The TAA kernel converts the 3x3 current neighbourhood, the current texel and the history tap into
+/// this domain BEFORE the YCoCg variance statistics and the history blend, and decodes the result with
+/// `TaaUntonemapKaris`. The CPU mirror is exposed so a test can grade the exact reversibility the GPU
+/// path relies on (a constant colour must survive the round trip bit-for-bit, and a bright outlier must
+/// be bounded rather than allowed to dominate the average).
+[[nodiscard]] inline FVec3 TaaTonemapKaris(const FVec3& LinearRgb) noexcept
+{
+	return PostProcessTaaTonemapKaris(LinearRgb);
+}
+
+/// @brief `TaaUntonemapKaris`: the exact inverse of `TaaTonemapKaris`.
+[[nodiscard]] inline FVec3 TaaUntonemapKaris(const FVec3& Mapped) noexcept
+{
+	return PostProcessTaaUntonemapKaris(Mapped);
+}
+
+/// @brief The Karis per-sample brightness weight `1 / (1 + max(Y, 0))` (`TaaHdrWeight`).
+[[nodiscard]] inline float TaaHdrWeight(const FVec3& Color) noexcept
+{
+	return PostProcessTaaHdrWeight(Color);
+}
+
 /// @brief The 3x3 YCoCg variance clip (Salvi 2011 / UE `ClipHistoryToCurrentFrame`).
 ///
 /// The box is the INTERSECTION of the neighbourhood's own min/max AABB and

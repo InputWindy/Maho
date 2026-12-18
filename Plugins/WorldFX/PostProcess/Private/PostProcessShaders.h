@@ -91,16 +91,25 @@ namespace Maho::PostProcessShaders
 //   1. REPROJECTION. A pixel must be compared with the history of the SAME SURFACE POINT, not the same
 //      screen position. The depth buffer + `CurrInvViewProj` + `PrevViewProj` give exactly that for a
 //      static scene (the alternative -- a velocity buffer -- is consumed when the frame provides one,
-//      because a skinned / dynamic object's motion is NOT derivable from depth alone). The jitter is
-//      removed from the reconstruction and re-applied to the previous frame's position, which is why a
-//      camera pan does not produce a half-pixel-long velocity error.
-//   2. VARIANCE CLIPPING in YCoCg. The history is clamped into the 3x3 current neighbourhood's
-//      `mean +/- Gamma * sigma` box intersected with its min/max AABB. This is what makes a moving
-//      object's trailing edge stop being a ghost: a history sample that no longer exists anywhere in the
-//      neighbourhood cannot survive the clamp.
+//      because a skinned / dynamic object's motion is NOT derivable from depth alone). `CurrInvViewProj`
+//      and `PrevViewProj` are the UNJITTERED matrices (`ClipToPrevClip` in UE 5.6): the current pixel is
+//      un-jittered for the world reconstruction, the previous projection is NOT re-jittered, and the
+//      history lookup is `HistoryUv = Uv + (PrevUnjitteredUv - CurrUnjitteredUv)` on the FIXED output
+//      pixel grid. A static camera therefore degenerates to `HistoryUv == Uv` exactly -- the historical
+//      `+ PrevJitterPixels` term was a half-pixel drift. A 3x3 Reverse-Z maximum DILATES the closest
+//      depth and its motion onto a 1px foreground/background outline (`Depth == 0` is the sky, not "no
+//      history"); an all-background neighbourhood re-projects the far plane instead of clearing history.
+//   2. VARIANCE CLIPPING in YCoCg, in the REVERSIBLE KARIS compressed domain (`C / (1 + max(Y, 0))`,
+//      exactly inverted after the blend). The history is clamped into the 3x3 current neighbourhood's
+//      `mean +/- Gamma * sigma` box intersected with its min/max AABB, and the compressed domain stops
+//      a 1000-nit sample from dominating the temporal average. That is what makes a moving object's
+//      trailing edge stop being a ghost: a history sample that is no longer in the neighbourhood cannot
+//      survive the clamp.
 //   3. DISOCCLUSION REJECTION. When the reprojected position's depth disagrees with this pixel's depth by
 //      more than `DisocclusionDepthThreshold`, the history belongs to a surface that is no longer
-//      visible (a newly revealed region), so the history weight collapses to `HistoryWeightMin`.
+//      visible (a newly revealed region), so the history weight collapses to `HistoryWeightMin`. Two
+//      VALID foreground depths are required: a foreground/background contour is a sub-pixel edge and is
+//      left to the variance clip rather than dropping the history.
 //   4. SPEED-WEIGHTED HISTORY. The faster the pixel moves, the less it remembers (the UE
 //      `WeightClampingPixelSpeed` curve), so a fast pan does not leave a long trail.
 //   5. The 5-tap Catmull-Rom history tap. A plain bilinear fetch of a reprojected history loses high
@@ -115,9 +124,11 @@ namespace Maho::PostProcessShaders
 /// supplied one) and the PREVIOUS history image, and writes the resolved image into the OTHER history
 /// image -- so the two images are swapped every frame and no image is ever sampled and written at once.
 ///
-/// The reset path (`uTaaMisc.y > 0.5`) writes the current frame straight through WITHOUT reading the
-/// history: that is what makes the first frame, a resolution change and a scene cut produce a correct
-/// image instead of a blend with uninitialised memory.
+/// The reset path (`uTaaMisc.y > 0.5`) is the ONLY path that writes the current frame straight through
+/// without reading the history: that is what makes the first frame, a resolution change and a scene cut
+/// produce a correct image instead of a blend with uninitialised memory. A `Depth == 0` background pixel
+/// is NOT a reset: it takes part in the temporal resolve through the depth dilation / far-plane
+/// re-projection above, which is what lets a 1px outline anti-alias over time.
 #include "Shaders/KTaaComputeBody.glsl.h"
 
 // ── The geometric kernels: the 13-tap downsample and the 9-tap tent upsample ─────────────────────

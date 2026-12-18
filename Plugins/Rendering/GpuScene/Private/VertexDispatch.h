@@ -81,7 +81,8 @@ inline bool MatchView(IRDGBuilder& G,std::size_t Slot,const FSceneFrame& S,
 	return V.View==Camera.View && C.View==Camera.View && C.TextureView==Camera.TextureView &&
 		Same(C.Position,Camera.Position) && Same(C.Target,Camera.Target) && C.FovYRadians==Camera.FovYRadians &&
 		C.NearZ==Camera.NearZ && C.FarZ==Camera.FarZ && C.Width==Camera.Width && C.Height==Camera.Height &&
-		C.PixelError==Camera.PixelError;
+		C.PixelError==Camera.PixelError &&
+		C.JitterPixels.X==Camera.JitterPixels.X && C.JitterPixels.Y==Camera.JitterPixels.Y;
 }
 
 inline std::array<U32,3> DispatchSize(U32 Groups)

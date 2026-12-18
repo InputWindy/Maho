@@ -9,6 +9,25 @@ namespace Maho
 {
 namespace
 {
+// The host's temporal-AA configuration: TAA in front of the chain, no bloom,
+// no FXAA, locked exposure. The chain's LDR target is not what the fair
+// No-AA/TAA comparison grades -- that comparison uses the resolved linear HDR
+// (`GetTaaColorTexture`) with the same shared exposure and tone curve -- so
+// the tone mapper only has to be a valid, deterministic one.
+FPostProcessParams MakeTaaParams()
+{
+	FPostProcessParams Params;
+	Params.bEnableBloom = false;
+	Params.bEnableFxaa = false;
+	Params.bAutoExposure = false;
+	Params.AntiAliasingType = EAntiAliasingType::Taa;
+	Params.Taa.bEnabled = true;
+	Params.ToneMapper = EToneMapperType::ReinhardExtended;
+	Params.ManualEV100 = 0.0f;
+	Params.ExposureCompensation = 1.0f;
+	return Params;
+}
+
 bool Configure(FScenePageBudget& Budget, std::uint64_t Pins, std::uint32_t& DeviceBatch)
 {
 	if (!Pins || Pins > UINT32_MAX) return false;
@@ -451,6 +470,9 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		!std::isfinite(Budget.Vsm.SmrtSourceAngleDegrees) || Budget.Vsm.SmrtSourceAngleDegrees<0 ||
 		Budget.Vsm.SmrtSourceAngleDegrees>60 ||
 		(Budget.IndirectLighting && !Budget.ShadowVisibility) ||
+		(Budget.TemporalAA && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
+		(Budget.TemporalAA && (!std::isfinite(Budget.ExposureScale) || Budget.ExposureScale<0.0f ||
+			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
 	{
@@ -535,6 +557,41 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			}
 		}
 	}
+	if (Budget.TemporalAA)
+	{
+		GpuScene::FFrameExportDesc Export;
+		Export.ExposureScale = Budget.ExposureScale;
+		FrameExport = Service->CreateFrameExport();
+		if (!FrameExport || !FrameExport->Initialize(Export,Error))
+		{
+			if (Error.empty()) Error = "Frame export initialization failed";
+			return false;
+		}
+		PostProcess = GetPostProcess();
+		if (!PostProcess)
+		{
+			Error = "Temporal AA post-process service missing";
+			return false;
+		}
+		const FPostProcessParams Params = MakeTaaParams();
+		if (!PostProcess->IsInitialized())
+		{
+			FPostProcessConfig Config;
+			Config.Params = Params;
+			if (!PostProcess->Initialize(Config))
+			{
+				Error = "Temporal AA post-process initialization failed";
+				return false;
+			}
+			OwnsPostProcess = true;
+		}
+		else
+		{
+			PreviousPostParameters = PostProcess->GetParams();
+			RestorePostParameters = true;
+		}
+		PostProcess->SetParams(Params);
+	}
 	Views = Budget;
 	ObserveDecision = std::move(Observe);
 	return true;
@@ -545,6 +602,22 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	GeometryStream.Shutdown();
 	TextureStream.Shutdown();
 	bool Lanes = true;
+	// The frame export owns a compute pipeline and the post-process service
+	// owns its history/pyramid textures. Both must close BEFORE the renderer
+	// measures live resources, and only a service this pipeline initialized
+	// may be shut down; a pre-existing one gets its parameters restored.
+	if (FrameExport && !FrameExport->Close()) Lanes = false;
+	FrameExport.reset();
+	if (PostProcess)
+	{
+		if (OwnsPostProcess) PostProcess->Shutdown();
+		else if (RestorePostParameters) PostProcess->SetParams(PreviousPostParameters);
+	}
+	PostProcess = nullptr;
+	OwnsPostProcess = false;
+	RestorePostParameters = false;
+	PreviousPostParameters = {};
+	TaaPrevious.clear();
 	for (auto& Indirect : IndirectEvaluators) if (Indirect && !Indirect->Close()) Lanes = false;
 	IndirectEvaluators.clear();
 	DeploymentSky = SubmittedSky = {};
@@ -676,7 +749,9 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 							if (!IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
 									Frame.Sky,Request.InspectViews,Indirect,Failure) ||
 								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
-									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure))) return false;
+									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)) ||
+								(Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I)))
+								return false;
 						}
 					}
 				}
@@ -690,6 +765,126 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 	const auto TextureView = Views.MaxViews ? Frame.ViewIds.front() : Request.View;
 	return TextureDevice->Record(Graph,Slot,TextureStream.Changes(),{},false,
 		Frame.Texture,Failure,TextureView,Passes);
+}
+
+bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const GpuScene::FView& Camera,
+	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request,
+	FSceneSubmission& Frame, std::size_t ViewIndex)
+{
+	if (!FrameExport || !PostProcess)
+	{
+		Failure = "Temporal AA resources are not initialized";
+		return false;
+	}
+	if (ViewIndex>=Frame.TaaViews.size())
+	{
+		Failure = "Temporal AA view publication is not prepared";
+		return false;
+	}
+	// Snapshot the post-process module's temporal state BEFORE the pass is
+	// recorded: a rejected graph rolls this transaction back instead of
+	// leaking the frame into the next history lookup.
+	PostProcess->TrackFrame(Graph,Slot);
+	FRHITextureDesc ColorDesc;
+	ColorDesc.Width = Camera.Width;
+	ColorDesc.Height = Camera.Height;
+	ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+	ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "Scene.Taa.HdrColor";
+	FRHITextureDesc DepthDesc;
+	DepthDesc.Width = Camera.Width;
+	DepthDesc.Height = Camera.Height;
+	DepthDesc.Format = ERHIFormat::R32_SFloat;
+	DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	DepthDesc.DebugName = "Scene.Taa.Depth";
+	FRHITextureDesc LdrDesc;
+	LdrDesc.Width = Camera.Width;
+	LdrDesc.Height = Camera.Height;
+	LdrDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+	LdrDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+	LdrDesc.DebugName = "Scene.Taa.Ldr";
+	const auto HdrColor = Graph.CreateTransientTexture(ColorDesc);
+	const auto DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+	const auto LdrColor = Graph.CreateTransientTexture(LdrDesc);
+	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !LdrColor.IsValid())
+	{
+		Failure = "Temporal AA transient texture budget exhausted";
+		return false;
+	}
+	// The export reads the exact Depth / Indirect publications of this
+	// camera and scales the linear irradiance to a binary16-safe range.
+	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
+		return false;
+	FMat4 Rotation, Projection;
+	if (!Camera.Matrices(Rotation,Projection))
+	{
+		Failure = "Temporal AA camera is degenerate";
+		return false;
+	}
+	// The raster path consumes the camera's Position + Rotation; the history
+	// reprojection consumes the UNJITTERED Projection * View (FView::Matrices
+	// keeps Rotation translation-free, so LookAt(Position, Target) adds it).
+	const FMat4 ViewProj = Projection*FMat4::LookAt(Camera.Position,Camera.Target,FVec3{0.0f,1.0f,0.0f});
+	FMat4 CurrInvViewProj;
+	CurrInvViewProj = PostProcessInvertMatrix(ViewProj);
+	const auto Previous = TaaPrevious.find(Camera.View);
+	const bool Stored = Previous!=TaaPrevious.end() && Previous->second.bValid;
+	const bool Cut = std::ranges::find(Request.CameraCuts,Camera.View)!=Request.CameraCuts.end();
+	const bool Reset = Request.ResetTaaHistory || Cut || !Stored ||
+		Previous->second.Width!=Camera.Width || Previous->second.Height!=Camera.Height;
+	const FMat4 PrevViewProj = Stored ? Previous->second.ViewProj : ViewProj;
+	const FVec2 PrevJitter = Stored ? Previous->second.JitterPixels : Camera.JitterPixels;
+	// Publish this frame's pair only through the submission; Submit commits it
+	// after the receipt is accepted, so a rejected frame cannot advance it.
+	auto& TaaPublication = Frame.TaaViews[ViewIndex];
+	TaaPublication.ViewProj = ViewProj;
+	TaaPublication.JitterPixels = Camera.JitterPixels;
+	TaaPublication.Width = Camera.Width;
+	TaaPublication.Height = Camera.Height;
+	TaaPublication.bValid = true;
+	const FTaaCaptureFn Capture = Request.TaaCapture;
+	const std::uint32_t Width = Camera.Width, Height = Camera.Height, View = Camera.View;
+	IRHI* const Device = &Rhi;
+	IPostProcessService* const Service = PostProcess;
+	if (!Graph.AddPass("PostProcess.Taa",[=](IRDGPassBuilder& B)->FRDGExecuteFn
+		{
+			B.ReadTexture(HdrColor,ERHITextureState::ShaderRead);
+			B.ReadTexture(DepthTexture,ERHITextureState::ShaderRead);
+			B.WriteTexture(LdrColor,ERHITextureState::ColorAttachment);
+			return [=](const FRDGPassContext& C)
+			{
+				FPostProcessFrameDesc Desc{};
+				Desc.SceneColor = C.GetRHITexture(HdrColor);
+				Desc.DepthTexture = C.GetRHITexture(DepthTexture);
+				Desc.LdrColor = C.GetRHITexture(LdrColor);
+				Desc.LdrFormat = ERHIFormat::R8G8B8A8_UNorm;
+				Desc.Width = Width;
+				Desc.Height = Height;
+				Desc.CurrInvViewProj = CurrInvViewProj;
+				Desc.PrevViewProj = PrevViewProj;
+				Desc.JitterPixels = Camera.JitterPixels;
+				Desc.PrevJitterPixels = PrevJitter;
+				Desc.bResetTaaHistory = Reset;
+				Desc.HistoryViewId = View;
+				if (!Service->RecordPostProcess(*Device,C.CommandList,Desc))
+				{
+					C.CommandList.FailRecording();
+					return;
+				}
+				if (Capture)
+				{
+					const FRHITextureHandle TaaColor = Service->GetTaaColorTexture();
+					const FTaaCapture Observation{View,Width,Height,TaaColor,C.GetRHITexture(LdrColor)};
+					if (!TaaColor.IsValid() || !Capture(C.CommandList,Observation))
+						C.CommandList.FailRecording();
+				}
+			};
+		}).IsValid())
+	{
+		Failure = "Temporal AA post-process pass recording failed";
+		return false;
+	}
+	return true;
 }
 
 void FRenderScenePipeline::SetupPasses(IRDGBuilder& Graph, const FFrameAdvance& Adv)
@@ -759,6 +954,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 				++Out.Sky.Revision;
 			}
 		}
+		if (Views.TemporalAA) Out.TaaViews.resize(Out.ViewIds.size());
 		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
 			Request.SurfaceConsumers || Request.DirectConsumers || Request.IndirectConsumers || Request.Consumers;
 		Out.Batch = Flow.Next();
@@ -783,6 +979,8 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
+		(Views.TemporalAA && (!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
+			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,3,1},Out.IndirectLights.size()))) ||
 		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))
 		return Fail("Scene graph declaration count overflow");
 	if (Views.MaxPixels)
@@ -834,6 +1032,9 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 	if (Out.Receipt.DeviceGeneration!=Generation || Out.Receipt.Slot!=Adv.Slot)
 		return Fail("Unexpected scene submission");
 	if (Views.IndirectLighting) SubmittedSky = Out.Sky;
+	if (Views.TemporalAA)
+		for (std::size_t I=0; I<Out.ViewIds.size(); ++I)
+			TaaPrevious[Out.ViewIds[I]] = Out.TaaViews[I];
 	if (Views.Occlusion)
 	{
 		PreviousViews.clear();
@@ -862,6 +1063,7 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 		Frame.Surfaces.size()!=(Views.SurfaceResolve?Frame.ViewIds.size():0) ||
 		Frame.DirectLights.size()!=(Views.DirectLighting?Frame.ViewIds.size():0) ||
 		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
+		(Views.TemporalAA && Frame.TaaViews.size()!=Frame.ViewIds.size()) ||
 		Frame.RasterLanes.size()!=Frame.Depths.size() ||
 		(Views.MaxViews && Frame.Vertices.empty()))
 	{

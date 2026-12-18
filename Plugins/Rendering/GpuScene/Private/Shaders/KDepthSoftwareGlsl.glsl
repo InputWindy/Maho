@@ -51,7 +51,7 @@ void main() {
                     drFault(error,uvec2(taskIndex,0u),0u);
                     GroupOpenBad=1u;
                 } else {
-                    uint pixels=vfWork.Width*vfWork.Height;
+                    uint pixels=drWidth()*drHeight();
                     uint rank=drTarget[drTaskTable(pixels,vfWork.Capacity)+taskIndex];
                     GroupCluster=c;
                     GroupTransform=vcTransform(c.scene);
@@ -74,10 +74,10 @@ void main() {
     uvec3 order=GroupOrder;
     uint rank=GroupRank;
     bool rankValid=GroupRankValid!=0u;
-    uint pixels=vfWork.Width*vfWork.Height;
+    uint pixels=drWidth()*drHeight();
 
     // Stage 1: unpack and project each unique vertex exactly once.
-    vec2 scale=vec2(vfWork.Width,vfWork.Height)*float(DR_SUBPIXEL)*0.5;
+    vec2 scale=vec2(drWidth(),drHeight())*float(DR_SUBPIXEL)*0.5;
     for (uint v=lane;v<c.mesh.vertices;v+=gl_WorkGroupSize.x) {
         vec4 h;
         if (!drClip(c,transform,view,v,h)) { atomicOr(GroupFault,1u); continue; }
@@ -124,7 +124,7 @@ void main() {
         ivec2 begin=(lo+DR_HALF-1)/DR_SUBPIXEL;
         ivec2 end=(hi+DR_HALF-1)/DR_SUBPIXEL;
         begin=max(begin,ivec2(0));
-        end=min(end,ivec2(vfWork.Width,vfWork.Height));
+        end=min(end,ivec2(drWidth(),drHeight()));
         if (any(greaterThanEqual(begin,end))) continue;
         bool backface=!front && !raster.twoSided;
         bool masked=raster.blendModeType==VF_MASKED;
@@ -146,7 +146,7 @@ void main() {
                             } else {
                                 uint bits=floatBitsToUint(deviceZ)&0x7fffffffu;
                                 uint rejected=drAfterTables(pixels,vfWork.Capacity)+
-                                    uint(y)*vfWork.Width+uint(x);
+                                    uint(y)*drWidth()+uint(x);
                                 atomicMax(drTarget[rejected],bits+1u);
                                 ++fragments;
                                 ++backRejected;
@@ -170,7 +170,7 @@ void main() {
                                 drFault(34u,uvec2(taskIndex,face),rank);
                             } else {
                                 ++accepted;
-                                uint pixel=uint(y)*vfWork.Width+uint(x);
+                                uint pixel=uint(y)*drWidth()+uint(x);
                                 uint bits=floatBitsToUint(deviceZ)&0x7fffffffu;
                                 uint id=drPayload(rank,face,front);
                                 atomicMax(drWinners[DR_HEADER/2u+pixel],

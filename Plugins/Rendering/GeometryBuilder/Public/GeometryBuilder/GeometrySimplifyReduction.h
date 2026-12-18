@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <map>
 #include <queue>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -101,6 +102,8 @@ class FReducer
 {
 	const GeometryBuilder::FDirectory& Dir;
 	FRejectionStats Stats;
+	FPreserveAreaStats PreserveStats;
+	FSimplifyOptions Options{};
 	std::vector<FFace> Faces;
 	std::vector<FNode> Nodes;
 	std::vector<FWeights> Weights;
@@ -111,6 +114,7 @@ class FReducer
 	std::vector<FWedge> Wedges, Moments;
 	FWedge Chart;
 	std::vector<FLine> Lines;
+	std::vector<double> SectionArea, SectionAreaDelta;
 	double Scale = 1;
 	std::size_t Skipped = 0;
 
@@ -132,6 +136,9 @@ class FReducer
 		Moments.clear();
 		Lines.clear();
 		Stats = {};
+		PreserveStats = {};
+		SectionArea.assign(Dir.Sections.size(), 0.0);
+		SectionAreaDelta.assign(Dir.Sections.size(), 0.0);
 		ActiveWedges = 0;
 		Scale = 1;
 		Skipped = 0;
@@ -166,6 +173,7 @@ class FReducer
 				const FVec Normal2 = Normal(F.V[0].Position, F.V[1].Position, F.V[2].Position);
 				F.Degenerate = Normal2.Size2() == 0;
 				if (T.bDegenerate != F.Degenerate) return false;
+				const double FaceArea = std::sqrt(Normal2.Size2()) * 0.5;
 				if (Skip[Index])
 				{
 					// Fallback-deleted faces keep their source corners for anchor
@@ -176,6 +184,7 @@ class FReducer
 					++Index;
 					continue;
 				}
+				SectionArea[T.SectionIndex] += FaceArea;
 				for (U32 J = 0; J < 3; ++J)
 				{
 					const auto& V = F.V[J];
@@ -193,7 +202,7 @@ class FReducer
 					Nodes[N].Corners.push_back(Index*3 + J);
 				}
 				F.Metric.UnitNormal = Normal2;
-				Area += std::sqrt(Normal2.Size2()) * 0.5;
+				Area += FaceArea;
 				F.SignedUv = UvArea2(F.V[0].Uv0, F.V[1].Uv0, F.V[2].Uv0);
 				AreaUv[T.SectionIndex] += std::abs(F.SignedUv) * 0.5;
 				++Count[T.SectionIndex];
@@ -902,6 +911,16 @@ class FReducer
 	void Commit(U32 A, U32 B)
 	{
 		++Stats.Collapses;
+		// UE 5.6 MeshSimplify.cpp:659-678. Only committed contractions enter
+		// the section area ledger; fallback deletions never do.
+		for (const auto& Row : Ring)
+		{
+			const auto& F = Faces[Row.Face];
+			if (F.Deleted) continue;
+			const double OldArea = 0.5 * std::sqrt(Normal(F.V[0].Position, F.V[1].Position, F.V[2].Position).Size2());
+			SectionArea[F.V[0].SectionIndex] -= OldArea;
+			SectionAreaDelta[F.V[0].SectionIndex] -= OldArea;
+		}
 		auto& P = Nodes[A];
 		auto& Q = Nodes[B];
 		Positions.erase(Key(P.Position));
@@ -939,6 +958,14 @@ class FReducer
 				F.Usable = F.Metric.Build(V, N, Scale, Weights[V[0].SectionIndex]);
 			}
 		}
+		for (const auto& Row : Ring)
+		{
+			const auto& F = Faces[Row.Face];
+			if (F.Deleted || F.Removed) continue;
+			const double NewArea = 0.5 * std::sqrt(Normal(F.V[0].Position, F.V[1].Position, F.V[2].Position).Size2());
+			SectionArea[F.V[0].SectionIndex] += NewArea;
+			SectionAreaDelta[F.V[0].SectionIndex] += NewArea;
+		}
 		std::sort(Dirty.begin(), Dirty.end());
 		for (U32 N : Dirty) Refresh(N);
 		for (U32 N : Dirty)
@@ -951,6 +978,7 @@ class FReducer
 	{
 		FReduction Result;
 		Result.Stats = Stats;
+		Result.PreserveArea = PreserveStats;
 		Result.Mesh.Triangles.reserve(Faces.size() - RemovalOrder.size() - Skipped);
 		Result.Witnesses.resize(Faces.size());
 		std::vector<std::vector<U32>> ByPoint(Nodes.size());
@@ -1066,6 +1094,219 @@ class FReducer
 		return true;
 	}
 
+	// UE 5.6 MeshSimplify.cpp:1187-1320. A deterministic post-pass that
+	// dilates the open boundary of the section with the largest net area
+	// loss. Every trial is validated before any position is published; a
+	// failure rolls the whole pass back. Nodes locked across groups never
+	// move, preserving the exact SameBoundary certificate.
+	void PreserveSurfaceArea()
+	{
+		PreserveStats = {};
+		U32 DilateSection = None;
+		double DilateSurfaceArea = 0;
+		for (U32 I = 0; I < SectionAreaDelta.size(); ++I)
+			if (SectionAreaDelta[I] < DilateSurfaceArea)
+			{
+				DilateSurfaceArea = SectionAreaDelta[I];
+				DilateSection = I;
+			}
+		if (DilateSection == None) return;
+		PreserveStats.AppliedSection = DilateSection;
+		PreserveStats.AreaDelta = DilateSurfaceArea;
+
+		using FDirectedEdge = std::tuple<float, float, float, float, float, float>;
+		std::set<FDirectedEdge> Edges;
+		for (const auto& F : Faces)
+		{
+			if (F.Removed || F.Degenerate) continue;
+			for (U32 J = 0; J < 3; ++J)
+			{
+				const FVec3 A = F.V[J].Position;
+				const FVec3 B = F.V[(J + 1) % 3].Position;
+				Edges.emplace(A.X, A.Y, A.Z, B.X, B.Y, B.Z);
+			}
+		}
+
+		double ThisArea = 0, Perimeter = 0;
+		std::vector<FVec> EdgeNormals(Nodes.size(), FVec{ 0, 0, 0 });
+		std::vector<double> EdgeWeights(Nodes.size(), 0.0);
+		for (const auto& F : Faces)
+		{
+			if (F.Removed || F.Degenerate) continue;
+			const FVec FaceNormal = Normal(F.V[0].Position, F.V[1].Position, F.V[2].Position);
+			if (F.V[0].SectionIndex == DilateSection)
+				ThisArea += 0.5 * std::sqrt(FaceNormal.Size2());
+			if (F.V[0].SectionIndex != DilateSection) continue;
+			for (U32 J = 0; J < 3; ++J)
+			{
+				const U32 K = (J + 1) % 3;
+				const FVec A = Load(F.V[J].Position);
+				const FVec B = Load(F.V[K].Position);
+				const FVec Edge = B - A;
+				const double EdgeLength = std::sqrt(Edge.Size2());
+				if (!std::isfinite(EdgeLength) || !(EdgeLength > 0)) continue;
+				// Only a reversed geometric edge in any live nondegenerate
+				// face closes the boundary. Position matching ignores section
+				// and attributes, so UV and material seams are not perimeter.
+				const FVec3 A3 = F.V[J].Position, B3 = F.V[K].Position;
+				if (Edges.contains(FDirectedEdge{ B3.X, B3.Y, B3.Z, A3.X, A3.Y, A3.Z })) continue;
+				const FVec EdgeNormal = Edge.Cross(FaceNormal);
+				const double Len2 = EdgeNormal.Size2();
+				if (!std::isfinite(Len2) || !(Len2 > 0)) continue;
+				const FVec UnitEdgeNormal = EdgeNormal * (1.0 / std::sqrt(Len2));
+				Perimeter += EdgeLength;
+				for (U32 Endpoint : { F.Nodes[J], F.Nodes[K] })
+				{
+					if (Nodes[Endpoint].Locked) continue;
+					EdgeNormals[Endpoint] = EdgeNormals[Endpoint] + UnitEdgeNormal * EdgeLength;
+					EdgeWeights[Endpoint] += EdgeLength;
+				}
+			}
+		}
+		PreserveStats.RemainingArea = ThisArea;
+		PreserveStats.Perimeter = Perimeter;
+		if (!std::isfinite(DilateSurfaceArea) || !std::isfinite(ThisArea) || !std::isfinite(Perimeter)
+			|| !(ThisArea > 0) || !(Perimeter > 1e-12))
+		{
+			PreserveStats.bRejected = true;
+			return;
+		}
+		// UE 5.6 MeshSimplify.cpp:1294-1296.
+		if (-DilateSurfaceArea > 4.0 * ThisArea)
+		{
+			PreserveStats.bRejected = true;
+			return;
+		}
+		const double DilateDistance = -DilateSurfaceArea / Perimeter;
+		PreserveStats.DilateDistance = DilateDistance;
+		if (!std::isfinite(DilateDistance))
+		{
+			PreserveStats.bRejected = true;
+			return;
+		}
+
+		std::vector<FVec3> Final(Nodes.size());
+		std::vector<bool> Moved(Nodes.size(), false);
+		for (U32 N = 0; N < Nodes.size(); ++N)
+		{
+			Final[N] = Nodes[N].Position;
+			if (Nodes[N].Corners.empty() || Nodes[N].Locked) continue;
+			if (!(EdgeWeights[N] > 1e-6)) continue;
+			const FVec Avg = EdgeNormals[N] * (1.0 / EdgeWeights[N]);
+			const double Len2 = Avg.Size2();
+			if (!(Len2 > 0.1)) continue;
+			const FVec Candidate = Load(Nodes[N].Position) + Avg * (DilateDistance / Len2);
+			if (!std::isfinite(Candidate.X) || !std::isfinite(Candidate.Y) || !std::isfinite(Candidate.Z))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			const FVec3 Stored = Candidate.Store();
+			if (!Leaf::Finite(Stored))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			Final[N] = Stored;
+			Moved[N] = true;
+		}
+		U32 MovedCount = 0;
+		for (const bool Flag : Moved) if (Flag) ++MovedCount;
+		if (!MovedCount) return;
+
+		// Every moved position must stay distinct from every surviving node,
+		// including nodes this pass does not move. Also guard against moving a
+		// node onto a pre-existing collapsed/initial position key in this group
+		// (which would collide with FPositions during hierarchy Install).
+		std::map<std::tuple<float, float, float>, U32> FinalKeys;
+		for (U32 N = 0; N < Nodes.size(); ++N)
+		{
+			if (Nodes[N].Corners.empty()) continue;
+			if (!FinalKeys.emplace(Key(Final[N]), N).second)
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+		}
+		for (U32 N = 0; N < Nodes.size(); ++N)
+		{
+			if (!Moved[N]) continue;
+			const auto MovedKey = Key(Final[N]);
+			for (U32 Other = 0; Other < Nodes.size(); ++Other)
+			{
+				if (Other == N) continue;
+				if (Nodes[Other].Corners.empty() && Key(Nodes[Other].Position) == MovedKey)
+				{
+					PreserveStats.bRejected = true;
+					return;
+				}
+			}
+		}
+
+		struct FPendingMetric
+		{
+			U32 Face;
+			FMetric Metric;
+		};
+		std::vector<FPendingMetric> Pending;
+		for (U32 I = 0; I < Faces.size(); ++I)
+		{
+			const auto& F = Faces[I];
+			if (F.Removed || F.Degenerate) continue;
+			bool bAffected = false;
+			for (U32 J = 0; J < 3; ++J) bAffected = bAffected || Moved[F.Nodes[J]];
+			if (!bAffected) continue;
+			const FVec NewN = Normal(Final[F.Nodes[0]], Final[F.Nodes[1]], Final[F.Nodes[2]]);
+			if (!(NewN.Size2() > 0))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			const FVec OldUnitNormal = F.Metric.UnitNormal;
+			if (!(NewN.Dot(OldUnitNormal) > 0))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			const FVec Sum = Load(F.V[0].Normal) + Load(F.V[1].Normal) + Load(F.V[2].Normal);
+			if (OldUnitNormal.Dot(Sum) > 0 && !(NewN.Dot(Sum) > 0))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			FMetric Metric = F.Metric;
+			FVertex V[3] = { F.V[0], F.V[1], F.V[2] };
+			for (U32 J = 0; J < 3; ++J) V[J].Position = Final[F.Nodes[J]];
+			if (!Metric.Build(V, NewN, Scale, Weights[V[0].SectionIndex]))
+			{
+				PreserveStats.bRejected = true;
+				return;
+			}
+			Pending.push_back({ I, Metric });
+		}
+
+		for (U32 N = 0; N < Nodes.size(); ++N)
+			if (Moved[N]) Positions.erase(Key(Nodes[N].Position));
+		for (U32 N = 0; N < Nodes.size(); ++N)
+			if (Moved[N])
+			{
+				Nodes[N].Position = Final[N];
+				Positions[Key(Final[N])] = N;
+			}
+		for (auto& F : Faces)
+		{
+			if (F.Removed) continue;
+			for (U32 J = 0; J < 3; ++J) F.V[J].Position = Final[F.Nodes[J]];
+		}
+		for (const auto& P : Pending)
+		{
+			Faces[P.Face].Metric = P.Metric;
+			Faces[P.Face].Usable = true;
+		}
+		PreserveStats.MovedNodes = MovedCount;
+		PreserveStats.bApplied = true;
+	}
+
 	struct FInputFace
 	{
 		U32 Section{};
@@ -1092,14 +1333,17 @@ class FReducer
 				if (Candidate(Pair.A, Pair.B, Error)) Commit(Pair.A, Pair.B);
 			}
 		}
+		if (Options.bPreserveArea) PreserveSurfaceArea();
 		return Export(Out);
 	}
 
 public:
 	explicit FReducer(const GeometryBuilder::FDirectory& Directory) : Dir(Directory) {}
 
-	bool Run(std::span<const FCluster> Children, std::span<const U32> Locked, U32 Target, FReduction& Out)
+	bool Run(std::span<const FCluster> Children, std::span<const U32> Locked, U32 Target,
+		const FSimplifyOptions& InOptions, FReduction& Out)
 	{
+		Options = InOptions;
 		if (!Target) Target = 1;
 		std::size_t Total = 0;
 		for (const auto& C : Children)
@@ -1177,6 +1421,13 @@ namespace Maho::GeometryBuilder::Hierarchy
 inline bool Simplify(const GeometryBuilder::FDirectory& Leaves, std::span<const FCluster> Children,
 	std::span<const std::uint32_t> LockedPositions, std::uint32_t TargetTriangles, FReduction& Out)
 {
-	return Reduction::FReducer(Leaves).Run(Children, LockedPositions, TargetTriangles, Out);
+	return Simplify(Leaves, Children, LockedPositions, TargetTriangles, FSimplifyOptions{}, Out);
+}
+
+inline bool Simplify(const GeometryBuilder::FDirectory& Leaves, std::span<const FCluster> Children,
+	std::span<const std::uint32_t> LockedPositions, std::uint32_t TargetTriangles,
+	const FSimplifyOptions& Options, FReduction& Out)
+{
+	return Reduction::FReducer(Leaves).Run(Children, LockedPositions, TargetTriangles, Options, Out);
 }
 } // namespace Maho::GeometryBuilder::Hierarchy

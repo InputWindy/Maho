@@ -182,6 +182,7 @@ class ILightGrid;
 class ISurfaceResolve;
 class IDirectLighting;
 class IIndirectLighting;
+class IFrameExport;
 
 class IGpuSceneV14
 {
@@ -195,6 +196,9 @@ public:
 	[[nodiscard]] virtual std::unique_ptr<ISurfaceResolve> CreateSurfaceResolve() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IDirectLighting> CreateDirectLighting() = 0;
 	[[nodiscard]] virtual std::unique_ptr<IIndirectLighting> CreateIndirectLighting() = 0;
+	/// Appended after every existing factory method so old callers and the
+	/// plugin ABI keep their positions. See GpuScene/IFrameExport.h.
+	[[nodiscard]] virtual std::unique_ptr<IFrameExport> CreateFrameExport() = 0;
 };
 using IGpuScene = IGpuSceneV14;
 } // namespace Maho::GpuScene

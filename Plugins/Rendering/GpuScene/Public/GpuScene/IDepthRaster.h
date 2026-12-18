@@ -19,8 +19,17 @@ struct FDepthWork
 	FVertexWork Base; // Depth only: Base.Count carries ERasterType
 	FVec3 Eye, Right, Up, Forward;
 	float ScaleX{}, ScaleY{}, DepthA{}, DepthB{};
-	U32 Width{}, Height{}, Samples{};
+	/// Width is the low half and Height the high half. Both are validated
+	/// against 65535 at Record so the packed block still carries the camera
+	/// jitter without exceeding the 128-byte push constant limit.
+	U32 Extent{}, Samples{};
 	U32 Phase{}, HistoryLo{}, HistoryHi{};
+	/// snorm16x2 sub-pixel camera jitter. The previous frame's work (and so
+	/// its jitter) is the history record; classification predictions keep it.
+	U32 PackedJitter{};
+
+	[[nodiscard]] constexpr U32 Width() const noexcept { return Extent&0xffffu; }
+	[[nodiscard]] constexpr U32 Height() const noexcept { return Extent>>16u; }
 };
 
 inline constexpr U32 KDepthPushBytes = sizeof(FDepthWork);

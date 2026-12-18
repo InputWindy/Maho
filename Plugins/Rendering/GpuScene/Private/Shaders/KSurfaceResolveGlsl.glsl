@@ -71,7 +71,7 @@ uint srGeometry(uint a,uint pixel,DrVisibility hit,VfCluster c,VfFace face,GsRas
         raw[i]=(v[i].validMask&VF_UV)!=0u?uintBitsToFloat(uvec2(v[i].words[13],v[i].words[14])):vec2(0);
         uv[i]=v[i].uv;
     }
-    uvec2 p=uvec2(pixel%vfWork.Width,pixel/vfWork.Width);
+    uvec2 p=uvec2(pixel%drWidth(),pixel/drWidth());
     SurfaceWeights w;
     if (!surfaceGradient(c.scene,local,vec2(p)+0.5,w)) return 20u;
     uint dominant=w.b.y>w.b.x?1u:0u;
@@ -91,8 +91,9 @@ uint srGeometry(uint a,uint pixel,DrVisibility hit,VfCluster c,VfFace face,GsRas
     vec3 e1=local[1]-local[0],e2=local[2]-local[0];
     vec3 dx=t.axes*(e1*w.dx.y+e2*w.dx.z);
     vec3 dy=t.axes*(e1*w.dy.y+e2*w.dy.z);
-    vec3 receiver=drReceiver(p,uvec2(vfWork.Width,vfWork.Height),hit.depth,
-                             vfWork.DepthA,vfWork.DepthB,vec2(vfWork.ScaleX,vfWork.ScaleY),transpose(vcView()));
+    vec3 receiver=drReceiver(p,uvec2(drWidth(),drHeight()),hit.depth,
+                             vfWork.DepthA,vfWork.DepthB,vec2(vfWork.ScaleX,vfWork.ScaleY),transpose(vcView()),
+                             unpackSnorm2x16(vfWork.PackedJitter));
     if (!vfFinite(world) || !vfFinite(relative) || !vfFinite(dx) || !vfFinite(dy) || !vfFinite(receiver)) return 21u;
     srStore(a+74u,world);
     srStore(a+77u,relative);

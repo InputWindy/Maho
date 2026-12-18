@@ -7,6 +7,7 @@
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/IDirectLighting.h>
 #include <GpuScene/IIndirectLighting.h>
+#include <GpuScene/IFrameExport.h>
 #include "SceneScatter.h"
 
 namespace Maho::GpuScene
@@ -422,6 +423,7 @@ std::unique_ptr<ILightGrid> MakeLightGrid();
 std::unique_ptr<ISurfaceResolve> MakeSurfaceResolve();
 std::unique_ptr<IDirectLighting> MakeDirectLighting();
 std::unique_ptr<IIndirectLighting> MakeIndirectLighting();
+std::unique_ptr<IFrameExport> MakeFrameExport();
 
 class FGpuSceneModule final : public IModule, public IGpuScene
 {
@@ -436,6 +438,7 @@ public:
 	std::unique_ptr<ISurfaceResolve> CreateSurfaceResolve() override { return MakeSurfaceResolve(); }
 	std::unique_ptr<IDirectLighting> CreateDirectLighting() override { return MakeDirectLighting(); }
 	std::unique_ptr<IIndirectLighting> CreateIndirectLighting() override { return MakeIndirectLighting(); }
+	std::unique_ptr<IFrameExport> CreateFrameExport() override { return MakeFrameExport(); }
 };
 } // namespace Maho::GpuScene
 

@@ -103,7 +103,7 @@ void drWitness(uint n,uint pixels,uvec2 p,uvec2 triangle,uint flags,uint z,uint 
 }
 
 void drCover(uvec2 triangle,GsSection section,bool front,vec2 center,float deviceZ) {
-    uvec2 size=uvec2(vfWork.Width,vfWork.Height);
+    uvec2 size=uvec2(drWidth(),drHeight());
     if (!(deviceZ>=0.0 && deviceZ<=1.0) || any(greaterThanEqual(uvec2(center),size))) {
         drFault(22u,triangle,~0u);
         return;

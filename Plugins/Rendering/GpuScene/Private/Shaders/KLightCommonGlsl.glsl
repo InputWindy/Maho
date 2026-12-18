@@ -21,6 +21,9 @@ const float LG_MIN_NORMAL=1.17549435e-38;
 uint lgGroup() { return gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x; }
 uint lgEntry(uint list,uint i) { return LG_HEADER+(list*lgWork.HighWater+i)*LG_ENTRY; }
 uvec2 lgSize() { return uvec2(lgWork.Width,lgWork.Height); }
+// Sub-pixel camera jitter travels as snorm16x2; zero is exactly zero.
+vec2 lgJitterPixels() { return unpackSnorm2x16(lgWork.PackedJitter); }
+vec2 lgJitterNdc() { return (2.0*lgJitterPixels())/vec2(lgSize()); }
 uvec2 lgTileCount() { return (lgSize()+LG_TILE-1u)/LG_TILE; }
 uint lgTile(uint i) { return lgEntry(3u,0u)+i*(LG_TILE_WORDS+lgWork.TileCapacity); }
 

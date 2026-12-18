@@ -18,7 +18,15 @@ bool vcBox(VcTransform t,vec3 lo,vec3 hi,out uint clip) {
     if (!vcFinite(bound)) return true;
     const float gamma=16.0/16777216.0;
     float normalMin=uintBitsToFloat(0x00800000u);
+    vec2 jitterNdc=vfWork.PackedJitterNdc!=0u?unpackHalf2x16(vfWork.PackedJitterNdc):vec2(0.0);
     vec2 sideError=gamma*(bound.xy*scale+bound.zz)+16.0*normalMin;
+    // The geometric projection adds p.z*jitterNdc after the view transform.
+    // Its magnitude bound is bound.z*abs(jitterNdc). The half2x16 encoding
+    // may round that NDC by 2^-11 relative and 2^-24 absolute, so the margin
+    // also covers the representation difference from the full-precision
+    // snorm pair used by the raster shaders.
+    if (vfWork.PackedJitterNdc!=0u)
+        sideError+=gamma*bound.z*abs(jitterNdc)+bound.z*(abs(jitterNdc)*(1.0/1024.0)+1.0/16777216.0);
     float depthError=gamma*bound.z+16.0*normalMin;
     vec4 side=vec4(-uintBitsToFloat(0x7f7fffffu));
     float minW=uintBitsToFloat(0x7f7fffffu),maxW=-minW;
@@ -26,6 +34,7 @@ bool vcBox(VcTransform t,vec3 lo,vec3 hi,out uint clip) {
         vec3 point=mix(lo,hi,notEqual(uvec3(k)&uvec3(1u,2u,4u),uvec3(0u)));
         vec3 p=view*(t.axes*point+t.translation);
         vec2 xy=p.xy*scale;
+        if (vfWork.PackedJitterNdc!=0u) xy=fma(vec2(p.z),jitterNdc,xy);
         if (!vcFinite(vec3(xy,p.z))) return true;
         side=max(side,p.zzzz+vec4(xy,-xy));
         minW=min(minW,p.z);

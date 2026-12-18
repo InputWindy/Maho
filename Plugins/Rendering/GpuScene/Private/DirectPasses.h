@@ -33,7 +33,7 @@ static_assert(KDirectSurfaceBinding==KStorageBufferBindingBase &&
 static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWords==8 &&
 	KLightGridVersion==1 && KLightGridHeaderWords==32 && KLightTileSize==16 && KLightTileWords==10 &&
 	KLightGridEntryWords==4 && KLightVersion==1 && KLightWords==36 && KDirectVersion==1 &&
-	KDirectHeaderWords==32 && KDirectTermWords==8 && KDirectPixelWords==4 && sizeof(Lights::FGridWork)==124);
+	KDirectHeaderWords==32 && KDirectTermWords==8 && KDirectPixelWords==4 && sizeof(Lights::FGridWork)==128);
 
 static_assert(KShadowDifferentialsBinding==KStorageBufferBindingBase+6 &&
 	KShadowOutputBinding==KStorageBufferBindingBase+7 && KShadowQueueBinding==KStorageBufferBindingBase+4 &&

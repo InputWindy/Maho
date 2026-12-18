@@ -397,7 +397,7 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     # Keep workgroup built-ins out of the two graphics stages.
     visibility = scene_part("Visibility")
     visibility_atomic = scene_part("VisibilityAtomic", "DepthVisibility")
-    depth_work = visibility + vertex_layout + scene_part("VertexDomain", "DepthWork")
+    depth_work = visibility + vertex_layout + scene_part("VertexDomain", "DepthWork") + scene_part("DepthExtent")
     depth_order = (visibility + vertex_layout + scene_read + vertex_part("Work")
                    + scene_part("VertexTask", "DepthOrderTasks")
                    + scene_part("DepthTarget", "DepthOrderTarget")
@@ -534,6 +534,12 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     ):
         body = scene_part("IndirectCommon", "IndirectWork", report) + scene_part(f"Indirect{name}", *buffers)
         programs.append((f"GpuScene.Indirect.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Depth/HDR frame export for temporal consumers. The two read-only
+    # publications are graph-local; the push block carries the extent and
+    # the exposure scale. The storage images are supplied by the caller.
+    frame_export = scene_part("FrameExport", "FrameExportDepth", "FrameExportPixels", "FrameExportWork")
+    programs.append(("GpuScene.Frame.Export", STAGE_COMPUTE, "#version 450\n" + frame_export))
 
     # ── 4. Atmosphere (10 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")

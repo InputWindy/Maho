@@ -21,9 +21,12 @@ struct FFixture
 	FVirtualResourceReader Fine, Dag;
 	GH::FHierarchy H;
 	FBytes Bytes;
+	GH::FBuildOptions Options{};
 
-	bool Open(const FStaticMeshAsset& Mesh, GB::FSettings Settings)
+	bool Open(const FStaticMeshAsset& Mesh, GB::FSettings Settings,
+		const GH::FBuildOptions& InOptions = {})
 	{
+		Options = InOptions;
 		std::error_code Error;
 		const auto Parent = std::filesystem::temp_directory_path(Error);
 		if (Error) return false;
@@ -38,9 +41,9 @@ struct FFixture
 		return GB::Identity(Input, FineId) && GB::Build(Input, FineBytes)
 			&& Cache.Publish(FineId, FineBytes) == EVirtualResourcePublication::Published
 			&& Cache.OpenVerified(FineId, Fine) && GB::Verify(Input, Fine)
-			&& GH::Identity(FineId, Id) && GH::Build(Fine, Bytes)
+			&& GH::Identity(FineId, Options, Id) && GH::Build(Fine, Bytes, Options)
 			&& Cache.Publish(Id, Bytes) == EVirtualResourcePublication::Published
-			&& Cache.OpenVerified(Id, Dag) && GH::Verify(Fine, Dag, H);
+			&& Cache.OpenVerified(Id, Dag) && GH::Verify(Fine, Dag, H, Options);
 	}
 
 	~FFixture()
@@ -63,6 +66,29 @@ FStaticMeshAsset Grid(U32 N)
 			const U32 I = (Y-1) * (N+1) + X-1;
 			G.Indices.insert(G.Indices.end(), { I, I+1, I+N+1, I+N+1, I+1, I+N+2 });
 		}
+	return G;
+}
+
+FStaticMeshAsset OpenFan(U32 N)
+{
+	FStaticMeshAsset G;
+	G.Positions.push_back({ 0, 0, 0 });
+	G.Normals.push_back({ 0, 0, 1 });
+	G.UV0.push_back({ 0.5f, 0.5f });
+	for (U32 I = 0; I < N; ++I)
+	{
+		const float X = static_cast<float>(std::cos(2.0 * 3.141592653589793 * I / N));
+		const float Y = static_cast<float>(std::sin(2.0 * 3.141592653589793 * I / N));
+		G.Positions.push_back({ X, Y, 0 });
+		G.Normals.push_back({ 0, 0, 1 });
+		G.UV0.push_back({ 0.5f + 0.5f * X, 0.5f + 0.5f * Y });
+	}
+	for (U32 I = 0; I < N; ++I)
+	{
+		G.Indices.push_back(0);
+		G.Indices.push_back(1 + I);
+		G.Indices.push_back(1 + (I + 1) % N);
+	}
 	return G;
 }
 
@@ -282,7 +308,119 @@ void Validation(Test::FCaseContext& Context)
 		++Parent.Triangles.front().Edges.front().Incidence;
 	}));
 }
+void PreserveArea(Test::FCaseContext& Context)
+{
+	const auto Mesh = OpenFan(32);
+	const GB::FSettings Settings{ 8, 16, 1 };
+	FFixture Off, On;
+	MAHO_TEST_REQUIRE(Context, Off.Open(Mesh, Settings));
+	MAHO_TEST_REQUIRE(Context, On.Open(Mesh, Settings, GH::FBuildOptions{ true }));
+	MAHO_TEST_REQUIRE(Context, !Off.H.Groups.empty() && !On.H.Groups.empty());
+	MAHO_TEST_CHECK(Context, !Off.H.Roots.empty() && !On.H.Roots.empty());
+
+	FVirtualResourceId Old, FalseId, TrueId;
+	MAHO_TEST_REQUIRE(Context, GH::Identity(Off.FineId, Old));
+	MAHO_TEST_REQUIRE(Context, GH::Identity(Off.FineId, GH::FBuildOptions{}, FalseId));
+	MAHO_TEST_REQUIRE(Context, GH::Identity(Off.FineId, GH::FBuildOptions{ true }, TrueId));
+	MAHO_TEST_CHECK(Context, FalseId == Old);
+	MAHO_TEST_CHECK(Context, TrueId != FalseId);
+	MAHO_TEST_CHECK(Context, TrueId == On.Id);
+	FBytes Again;
+	MAHO_TEST_CHECK(Context, GH::Build(On.Fine, Again, GH::FBuildOptions{ true }) && Again == On.Bytes);
+	GH::FHierarchy Decoded, Wrong;
+	MAHO_TEST_CHECK(Context, GH::Verify(On.Fine, On.Dag, GH::FBuildOptions{ true }, Decoded));
+	Wrong.Roots.push_back(UINT32_MAX);
+	MAHO_TEST_CHECK(Context, !GH::Verify(On.Fine, On.Dag, GH::FBuildOptions{ false }, Wrong)
+		&& Wrong.Roots == std::vector<U32>{ UINT32_MAX });
+	Wrong = {};
+	Wrong.Roots.push_back(UINT32_MAX);
+	MAHO_TEST_CHECK(Context, !GH::Verify(Off.Fine, Off.Dag, GH::FBuildOptions{ true }, Wrong)
+		&& Wrong.Roots == std::vector<U32>{ UINT32_MAX });
+
+	// The outward pass must have changed at least one stored position.
+	std::size_t Differences = 0;
+	const std::size_t CommonClusters = On.H.Clusters.size() < Off.H.Clusters.size()
+		? On.H.Clusters.size() : Off.H.Clusters.size();
+	for (std::size_t I = 0; I < CommonClusters; ++I)
+	{
+		const auto& A = On.H.Clusters[I];
+		const auto& B = Off.H.Clusters[I];
+		if (A.Vertices.size() != B.Vertices.size()) continue;
+		for (std::size_t J = 0; J < A.Vertices.size(); ++J)
+		{
+			const auto& X = A.Vertices[J].Position;
+			const auto& Y = B.Vertices[J].Position;
+			if (X.X != Y.X || X.Y != Y.Y || X.Z != Y.Z) ++Differences;
+		}
+	}
+	MAHO_TEST_CHECK_MSG(Context, Differences > 0,
+		"differences=" + std::to_string(Differences) + " clusters="
+		+ std::to_string(CommonClusters) + " groups=" + std::to_string(On.H.Groups.size()));
+
+	// SameBoundary/FPositions/Audit already ran inside Verify. Prove the
+	// conservative bound over every witness, including the moved positions.
+	double MaxDistance = 0;
+	for (const auto& G : On.H.Groups)
+	{
+		MAHO_TEST_REQUIRE(Context, !G.Parents.empty() && G.Parents.front() < On.H.Nodes.size());
+		const auto& Common = On.H.Nodes[G.Parents.front()];
+		double Prior = 0;
+		std::vector<std::array<FVec3, 3>> Targets;
+		for (U32 P : G.Parents)
+		{
+			MAHO_TEST_REQUIRE(Context, P < On.H.Clusters.size());
+			const auto& Cluster = On.H.Clusters[P];
+			for (const auto& Face : Cluster.Triangles)
+			{
+				auto& Target = Targets.emplace_back();
+				for (U32 K = 0; K < 3; ++K) Target[K] = Cluster.Vertices[Face.Indices[K]].Position;
+			}
+		}
+		for (U32 C : G.Children)
+		{
+			MAHO_TEST_REQUIRE(Context, C < On.H.Nodes.size());
+			Prior = (std::max)(Prior, On.H.Nodes[C].Error);
+		}
+		MAHO_TEST_CHECK(Context, Common.Error >= Prior + G.LocalError);
+		std::size_t Index = 0;
+		for (U32 C : G.Children)
+		{
+			const auto& Cluster = On.H.Clusters[C];
+			for (const auto& Face : Cluster.Triangles)
+			{
+				MAHO_TEST_REQUIRE(Context, Index < G.Witnesses.size());
+				const auto& W = G.Witnesses[Index++];
+				MAHO_TEST_REQUIRE(Context, W.Triangle < Targets.size());
+				if (W.Deleted)
+				{
+					MAHO_TEST_REQUIRE(Context, W.Corners[0] < 3);
+					for (U32 K = 0; K < 3; ++K)
+					{
+						const auto& A = Cluster.Vertices[Face.Indices[K]].Position;
+						const auto& B = Targets[W.Triangle][W.Corners[0]];
+						const double D = std::hypot(double(A.X)-B.X, double(A.Y)-B.Y, double(A.Z)-B.Z);
+						MAHO_TEST_CHECK(Context, D <= G.LocalError);
+						MaxDistance = (std::max)(MaxDistance, D);
+					}
+					continue;
+				}
+				for (U32 K = 0; K < 3; ++K)
+				{
+					MAHO_TEST_REQUIRE(Context, W.Corners[K] < 3);
+					const auto& A = Cluster.Vertices[Face.Indices[K]].Position;
+					const auto& B = Targets[W.Triangle][W.Corners[K]];
+					const double D = std::hypot(double(A.X)-B.X, double(A.Y)-B.Y, double(A.Z)-B.Z);
+					MAHO_TEST_CHECK(Context, D <= G.LocalError);
+					MaxDistance = (std::max)(MaxDistance, D);
+				}
+			}
+		}
+		MAHO_TEST_CHECK(Context, Index == G.Witnesses.size());
+	}
+	MAHO_TEST_CHECK(Context, MaxDistance > 0);
+}
 } // namespace
 
 MAHO_TEST_CASE("GeometryHierarchy.RoundTrip", RoundTrip)
 MAHO_TEST_CASE("GeometryHierarchy.Validation", Validation)
+MAHO_TEST_CASE("GeometryHierarchy.PreserveArea", PreserveArea)

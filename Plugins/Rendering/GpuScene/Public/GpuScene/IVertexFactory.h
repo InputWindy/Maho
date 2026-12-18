@@ -4,6 +4,10 @@
 
 #include <GpuScene/IGpuScene.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 namespace Maho::GpuScene
 {
 inline constexpr U32 KVertexVersion = 1;
@@ -50,6 +54,35 @@ struct FVertexWork
 	U32 Count{}, Capacity{}, View{}, Inspect{};
 };
 
+/// Sub-pixel camera jitter in viewport pixels, positive towards +X/+Y.
+/// The push constants carry it as snorm16x2 so the zero value is exactly
+/// zero. UE 5.6 SceneVisibility.cpp:5240-5243 and SceneView.h:592-610
+/// express the same offset as +2 * Pixels / ViewSize in NDC; it is added
+/// to the projection only, never to the output history pixel grid.
+[[nodiscard]] inline U32 PackJitterPixels(FVec2 Pixels) noexcept
+{
+	const auto Encode = [](float Value) -> U32
+	{
+		if (!std::isfinite(Value)) return 0u;
+		const float Clamped = std::clamp(Value,-1.0f,1.0f);
+		// GLSL unpackSnorm2x16 divides by 32767, so (0,0) -> 0u -> exactly 0.
+		const auto Signed = static_cast<std::int32_t>(std::round(Clamped*32767.0f));
+		return static_cast<U32>(Signed) & 0xffffu;
+	};
+	return Encode(Pixels.X) | (Encode(Pixels.Y)<<16);
+}
+
+/// Bit-exact CPU mirror of GLSL unpackSnorm2x16. Returns values in [-1, 1].
+[[nodiscard]] inline FVec2 UnpackJitterPixels(U32 Packed) noexcept
+{
+	const auto Decode = [](U32 Bits) -> float
+	{
+		const auto Signed = static_cast<std::int32_t>(static_cast<std::int16_t>(Bits & 0xffffu));
+		return std::clamp(float(Signed)/32767.0f,-1.0f,1.0f);
+	};
+	return {Decode(Packed),Decode(Packed>>16)};
+}
+
 /// Each camera has an independent View. TextureView identifies the shared
 /// feedback batch, which may include several cameras in the same graph.
 /// +Y up, finite perspective, FovYRadians in [0.01, KPi-0.01] as supported
@@ -62,6 +95,10 @@ struct FView
 	float FovYRadians{}, NearZ{}, FarZ{};
 	U32 Width{}, Height{};
 	float PixelError{};
+	/// Appended so every existing header keeps its field order. It is not
+	/// folded into Matrices: raster shaders apply it to the clip position,
+	/// while reconstruction and TAA keep the unjittered matrix domain.
+	FVec2 JitterPixels{};
 
 	/// Reuse the same camera-relative convention for raster and occlusion.
 	/// Subtract Position before applying Rotation. Reject LookAt degeneracy
@@ -70,7 +107,8 @@ struct FView
 	{
 		if (!Width || !Height || !(FovYRadians>=0.01f && FovYRadians<=KPi-0.01f) ||
 			!(NearZ>0 && std::isnormal(NearZ) && FarZ>NearZ && std::isfinite(FarZ)) ||
-			!(PixelError>=0 && std::isfinite(PixelError))) return false;
+			!(PixelError>=0 && std::isfinite(PixelError)) ||
+			!std::isfinite(JitterPixels.X) || !std::isfinite(JitterPixels.Y)) return false;
 		constexpr FVec3 Up{0,1,0};
 		const auto Delta = Target-Position;
 		if (!std::isfinite(Delta.LengthSq()) ||

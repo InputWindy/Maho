@@ -9,7 +9,7 @@ const uint DR_MAIN=1u;
 const uint DR_POST=2u;
 const uint DR_REFERENCE=3u;
 uint drList(uint list) {
-    uint pixels=vfWork.Width*vfWork.Height;
+    uint pixels=drWidth()*drHeight();
     return drAfterTables(pixels,vfWork.Capacity)+(vfWork.Inspect!=0u?2u*pixels:0u)+
            DR_SAMPLE*vfWork.Samples+list*vfWork.Capacity;
 }

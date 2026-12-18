@@ -1,0 +1,3 @@
+block FrameExportDepth buffer readonly binding 12 cppprefix FrameExportDepth;
+
+uint Words[] as feDepth;

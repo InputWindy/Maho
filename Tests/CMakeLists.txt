@@ -103,6 +103,7 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	Material.Interfaces
 	RenderKit.Interfaces
 	Atmosphere.Interfaces
+	PostProcess.Interfaces
 	Platform.Interfaces
 	Script.Interfaces
 	ScriptBindings.Interfaces
@@ -297,6 +298,7 @@ maho_add_contract_test("Importer.RenderAssetInputs"    Private/RenderAssetInputT
 maho_add_contract_test("TextureBuilder.Resident"       Private/TextureBuilderTests.cpp)
 maho_add_contract_test("TextureBuilder.Virtual"        Private/TextureBuilderTests.cpp)
 maho_add_contract_test("TextureBuilder.Validation"     Private/TextureBuilderTests.cpp)
+maho_add_contract_test("TextureBuilder.AlphaCoverageBoundaries" Private/TextureBuilderTests.cpp)
 maho_add_contract_test("GeometryBuilder.Topology"      Private/GeometryBuilderTests.cpp)
 maho_add_contract_test("GeometryBuilder.Capacity"      Private/GeometryBuilderTests.cpp)
 maho_add_contract_test("GeometryBuilder.Storage"       Private/GeometryBuilderTests.cpp)
@@ -305,10 +307,12 @@ maho_add_contract_test("GeometryCut.Error"              Private/GeometryCutTests
 maho_add_contract_test("GeometryCut.Exhaustive"         Private/GeometryCutTests.cpp)
 maho_add_contract_test("GeometryHierarchy.RoundTrip"    Private/GeometryHierarchyTests.cpp)
 maho_add_contract_test("GeometryHierarchy.Validation"   Private/GeometryHierarchyTests.cpp)
+maho_add_contract_test("GeometryHierarchy.PreserveArea" Private/GeometryHierarchyTests.cpp)
 maho_add_contract_test("GeometryHierarchy.Continuity"   Private/GeometryContinuityTests.cpp)
 maho_add_contract_test("GeometrySimplify.Topology"      Private/GeometrySimplifyTests.cpp)
 maho_add_contract_test("GeometrySimplify.Attributes"    Private/GeometrySimplifyTests.cpp)
 maho_add_contract_test("GeometrySimplify.Numerics"      Private/GeometrySimplifyTests.cpp)
+maho_add_contract_test("GeometrySimplify.PreserveArea"  Private/GeometrySimplifyTests.cpp)
 maho_add_contract_test("GeometryClusterCodec.Exact"     Private/GeometryClusterCodecTests.cpp)
 maho_add_contract_test("GeometryClusterCodec.Canonical" Private/GeometryClusterCodecTests.cpp)
 maho_add_contract_test("GeometryClusterCodec.Layout"    Private/GeometryClusterCodecTests.cpp)
@@ -473,6 +477,12 @@ maho_add_contract_test("GpuScene.Changes"                Private/GpuSceneWorldTe
 maho_add_contract_test("GpuScene.Catalog"                Private/GpuSceneWorldTests.cpp)
 maho_add_contract_test("GpuScene.Deployment"             Private/GpuSceneInspectionTests.cpp)
 maho_add_contract_test("GpuScene.NoTextures"             Private/GpuSceneInspectionTests.cpp)
+maho_add_contract_test("GpuScene.JitterPackAndViewContract" Private/GpuSceneJitterTests.cpp)
+maho_add_contract_test("GpuScene.JitterRasterAndReconstruct" Private/GpuSceneJitterTests.cpp)
+maho_add_contract_test("PostProcess.TaaStaticReprojectionZeroMotion" Private/PostProcessTaaTests.cpp)
+maho_add_contract_test("PostProcess.TaaMotionReprojectionAnalytic" Private/PostProcessTaaTests.cpp)
+maho_add_contract_test("PostProcess.TaaHaltonAndVarianceClip" Private/PostProcessTaaTests.cpp)
+maho_add_contract_test("PostProcess.TaaGpuEdgeConvergenceAndMultiView" Private/PostProcessTaaTests.cpp)
 maho_add_contract_test("Importer.RenderSceneIndex"       Private/RenderSceneIndexTests.cpp)
 maho_add_contract_test("Importer.RenderSceneIndexFields" Private/RenderSceneIndexTests.cpp)
 maho_add_contract_test("Importer.RenderSceneIndexReferences" Private/RenderSceneIndexTests.cpp)

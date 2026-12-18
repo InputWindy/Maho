@@ -31,8 +31,12 @@
 /// Temporal anti-aliasing (W1B.3) sits in FRONT of all of the above, on the HDR image:
 ///   - `PostProcessHaltonJitter` produces the deterministic Halton(2, 3) sub-pixel offset of the frame;
 ///   - the `Taa` resolve consumes the depth buffer (and optionally a velocity buffer), reconstructs the
-///     previous frame's screen position of every pixel, variance-clips the history in YCoCg and rejects
-///     it on a depth discontinuity -- which is what makes it an anti-aliased image instead of a smear.
+///     previous frame's screen position of every pixel on the FIXED output pixel grid (the history UV
+///     carries no jitter), variance-clips the history in YCoCg *in the reversible Karis compressed
+///     domain*, and rejects it on a depth discontinuity -- which is what makes it an anti-aliased image
+///     instead of a smear. A 3x3 nearest-depth dilation lets a 1px foreground/background outline borrow
+///     the foreground's motion instead of being skipped when its own depth is 0 (`Depth == 0` is the sky);
+///     the far-plane background is re-projected as well.
 ///
 /// Temporal SUPER resolution (W3.1) adds three things on top of that resolve:
 ///   - SHADING REJECTION: a pixel whose shading changed while its depth did not (a moving specular, a mip
@@ -673,21 +677,29 @@ inline constexpr std::uint32_t KPostProcessMaxJitterPhases = 16;
 
 /// @brief One pixel's static-scene reprojection: the history lookup and the screen velocity.
 ///
-/// This is the CPU mirror of the TAA kernel's depth reprojection, i.e. the exact math
-/// `PostProcessShaders::KTaaReprojectionGlsl` runs:
+/// This is the CPU mirror of the TAA kernel's depth reprojection:
 ///   1. take the pixel's UNJITTERED position `Uv - JitterPixels / Size` (the jitter is what the renderer
 ///      added to the projection, so the depth at `Uv` really belongs to that sub-pixel position);
 ///   2. rebuild the WORLD position with `CurrInvViewProj`;
-///   3. project it with `PrevViewProj` and re-apply the PREVIOUS frame's jitter;
-///   4. the difference between that position and `Uv` is the screen velocity, and the position itself
-///      is where the history must be sampled.
+///   3. project it with `PrevViewProj`, which is the previous frame's UNJITTERED view-projection;
+///   4. the difference between that position and the UNJITTERED current position is the frame's screen
+///      motion (`MotionUv == PrevUnjitteredUv - UnjitteredUv`), and the history is sampled at
+///      `HistoryUv = Uv + MotionUv`.
+///
+/// The history buffer lives on the FIXED output pixel grid (no jitter, UE 5.6
+/// `RenderNaniteTaaJitter_UE56_DISTILL.md` §1.4 / §6.3), so the previous frame's jitter is deliberately
+/// NOT added to `HistoryUv`: doing so would make a static camera sample at `Uv != HistoryUv` every frame.
+/// In a static camera `PrevViewProj == CurrViewProj`, so `MotionUv == (0, 0)` and `HistoryUv == Uv`
+/// exactly (up to floating-point roundoff). The `PrevJitterPixels` argument is retained for ABI / source
+/// compatibility but is no longer part of the history mapping.
 struct FTaaReprojection
 {
 	/// @brief `false` when the depth is degenerate -- the caller must then trust the current frame only.
 	bool bValid = false;
-	/// @brief Where the history is sampled, in UV (`Uv + VelocityUv`, already jitter-corrected).
+	/// @brief Where the history is sampled, in UV (`Uv + VelocityUv`, the fixed output pixel grid).
 	FVec2 HistoryUv{ 0.0f, 0.0f };
-	/// @brief `HistoryUv - Uv`: the frame-to-frame screen motion of this pixel, in UV units.
+	/// @brief `HistoryUv - Uv`: the frame-to-frame screen motion of this pixel, in UV units
+	///        (`PrevUnjitteredUv - UnjitteredUv`; exactly zero for a static camera).
 	FVec2 VelocityUv{ 0.0f, 0.0f };
 	/// @brief The world position the depth reconstructed (also the disocclusion probe's origin).
 	FVec3 WorldPosition{ 0.0f, 0.0f, 0.0f };
@@ -725,6 +737,10 @@ struct FTaaReprojection
 	{
 		return Result;
 	}
+	// The previous jitter is kept in the signature for ABI / source compatibility, but the history grid
+	// is fixed and unjittered, so it must NOT move `HistoryUv` (UE 5.6 `ClipToPrevClip` uses the NoAA
+	// matrices on both ends).
+	(void)PrevJitterPixels;
 	const float W = static_cast<float>(Width);
 	const float H = static_cast<float>(Height);
 
@@ -741,7 +757,7 @@ struct FTaaReprojection
 		return Result;
 	}
 
-	// 3) The same world point in the PREVIOUS frame's (jittered) screen space.
+	// 3) The same world point in the PREVIOUS frame's UNJITTERED screen space.
 	const FVec4 Clip = PrevViewProj * FVec4{ World.X, World.Y, World.Z, 1.0f };
 	if (!(std::fabs(Clip.W) > 1.0e-9f))
 	{
@@ -749,15 +765,66 @@ struct FTaaReprojection
 	}
 	const float Inverse = 1.0f / Clip.W;
 	const FVec2 Ndc{ Clip.X * Inverse, Clip.Y * Inverse };
-	const FVec2 PrevUv{ (Ndc.X * 0.5f) + 0.5f + (PrevJitterPixels.X / W),
-		(Ndc.Y * 0.5f) + 0.5f + (PrevJitterPixels.Y / H) };
+	const FVec2 PrevUnjittered{ (Ndc.X * 0.5f) + 0.5f, (Ndc.Y * 0.5f) + 0.5f };
 
+	// 4) `MotionUv` is the motion of the UNJITTERED surface point; the history stays on the fixed output
+	//    pixel grid, so it is `Uv + MotionUv` (== Uv exactly for a static camera, since then
+	//    `PrevUnjittered == Unjittered`). Adding `PrevJitterPixels` here was the historical half-pixel
+	//    drift bug: every frame the history was sampled off the pixel centre.
 	Result.bValid        = true;
 	Result.WorldPosition = World;
 	Result.ViewDepth     = ViewDepth;
-	Result.HistoryUv     = PrevUv;
-	Result.VelocityUv    = FVec2{ PrevUv.X - Uv.X, PrevUv.Y - Uv.Y };
+	Result.VelocityUv    = FVec2{ PrevUnjittered.X - Unjittered.X,
+		PrevUnjittered.Y - Unjittered.Y };
+	Result.HistoryUv     = FVec2{ Uv.X + Result.VelocityUv.X, Uv.Y + Result.VelocityUv.Y };
 	return Result;
+}
+
+// ── The reversible Karis HDR compression (TAA's history weighting, UE 5.6 `TemporalAA.usf`) ─────
+//
+// High-frequency HDR content (a glint on snow, a bright leaf edge) must not dominate the temporal
+// average: a single 1000-nit sample next to a 0.1 wall would otherwise overwrite 20 frames of history.
+// UE 5.6 handles this with the Karis luminance weight; the variant used here is the EXACTLY REVERSIBLE
+// compression `c / (1 + Y)` (`TemporalAA.usf:624-635, 2286-2292`, and `TSRColorSpace.ush:162-195` for
+// the reversible GCS spelling). Because the map is a bijection on non-negative colours, every variance
+// clip and history blend can be performed in the compressed domain and the result decoded back with no
+// loss for a constant colour:
+//
+//   Y        = 0.25 R + 0.5 G + 0.25 B   (the YCoCg luma `TaaYCoCgFromRgb(...).x`, so it is exactly
+//                                         the quantity the variance box already works in)
+//   mapped   = C / (1 + max(Y, 0))
+//   decoded  = mapped / max(1 - max(Y_mapped, 0), 1e-4)
+//
+// (`Y_mapped = Y / (1 + Y)` implies `1 - Y_mapped = 1 / (1 + Y)`, hence the exact inverse.) The GPU
+// kernel (`KTaaMathGlsl` / `KTaaComputeBody`) runs these same formulas; the inline copies below are what
+// a CPU-only test grades.
+
+/// @brief The YCoCg luma (`0.25 R + 0.5 G + 0.25 B`) used by the Karis compression.
+[[nodiscard]] inline float PostProcessTaaKarisLuma(const FVec3& Color) noexcept
+{
+	return (0.25f * Color.X) + (0.5f * Color.Y) + (0.25f * Color.Z);
+}
+
+/// @brief `TaaTonemapKaris`: the reversible Karis compression `C / (1 + max(Y, 0))`.
+[[nodiscard]] inline FVec3 PostProcessTaaTonemapKaris(const FVec3& LinearRgb) noexcept
+{
+	const float Y = (std::max)(PostProcessTaaKarisLuma(LinearRgb), 0.0f);
+	const float S = 1.0f / (1.0f + Y);
+	return FVec3{ LinearRgb.X * S, LinearRgb.Y * S, LinearRgb.Z * S };
+}
+
+/// @brief `TaaUntonemapKaris`: the exact inverse of `PostProcessTaaTonemapKaris`.
+[[nodiscard]] inline FVec3 PostProcessTaaUntonemapKaris(const FVec3& Mapped) noexcept
+{
+	const float Y = (std::max)(PostProcessTaaKarisLuma(Mapped), 0.0f);
+	const float S = 1.0f / (std::max)(1.0f - Y, 1.0e-4f);
+	return FVec3{ Mapped.X * S, Mapped.Y * S, Mapped.Z * S };
+}
+
+/// @brief The Karis per-sample luminance weight `1 / (1 + max(Y, 0))` (the reference's `HdrWeight`).
+[[nodiscard]] inline float PostProcessTaaHdrWeight(const FVec3& Color) noexcept
+{
+	return 1.0f / (1.0f + (std::max)(PostProcessTaaKarisLuma(Color), 0.0f));
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1683,6 +1750,15 @@ struct FPostProcessFrameDesc
 	/// is simply the host telling the module a different number than the texture carries.
 	std::uint32_t TsrInternalWidth  = 0;
 	std::uint32_t TsrInternalHeight = 0;
+
+	/// @brief Which temporal history slot this frame resolves into (APPENDED, default `0`).
+	///
+	/// A view's history is only meaningful against that view's own output pixels. A host that renders
+	/// more than one view into the same target extent (split screen, a preview thumbnail, a second
+	/// player) names each view here and the module gives every distinct id its own TAA / TSR ping-pong
+	/// history pair, extent, index and validity state. `0` is the historical single-view behaviour and
+	/// costs nothing extra until another id is actually used.
+	std::uint32_t HistoryViewId = 0;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

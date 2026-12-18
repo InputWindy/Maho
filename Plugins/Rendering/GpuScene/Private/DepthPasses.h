@@ -81,12 +81,12 @@ static_assert(KDepthWorkBlockBytes==sizeof(FDepthWork) && KDepthWorkBlockBytes==
 	KDepthWorkOffset_ScaleY==offsetof(FDepthWork,ScaleY) &&
 	KDepthWorkOffset_DepthA==offsetof(FDepthWork,DepthA) &&
 	KDepthWorkOffset_DepthB==offsetof(FDepthWork,DepthB) &&
-	KDepthWorkOffset_Width==offsetof(FDepthWork,Width) &&
-	KDepthWorkOffset_Height==offsetof(FDepthWork,Height) &&
+	KDepthWorkOffset_Extent==offsetof(FDepthWork,Extent) &&
 	KDepthWorkOffset_Samples==offsetof(FDepthWork,Samples) &&
 	KDepthWorkOffset_Phase==offsetof(FDepthWork,Phase) &&
 	KDepthWorkOffset_HistoryLo==offsetof(FDepthWork,HistoryLo) &&
-	KDepthWorkOffset_HistoryHi==offsetof(FDepthWork,HistoryHi));
+	KDepthWorkOffset_HistoryHi==offsetof(FDepthWork,HistoryHi) &&
+	KDepthWorkOffset_PackedJitter==offsetof(FDepthWork,PackedJitter));
 static_assert(KDepthReduceBlockBytes==sizeof(FReduce) &&
 	KDepthReduceOffset_Width==offsetof(FReduce,Width) && KDepthReduceOffset_Height==offsetof(FReduce,Height) &&
 	KDepthReduceOffset_InputOffset==offsetof(FReduce,InputOffset) &&
@@ -260,7 +260,7 @@ struct FDepthPasses
 		// HistoryLo names the previous snapshot only for Classify. In this
 		// draw-local copy it carries the device grid precision. Outside the
 		// fixed coordinate domain only native hardware depth is available.
-		Work.HistoryLo = Work.Width<=KBinAxisLimit && Work.Height<=KBinAxisLimit?SubPixelPrecisionBits:0u;
+		Work.HistoryLo = Work.Width()<=KBinAxisLimit && Work.Height()<=KBinAxisLimit?SubPixelPrecisionBits:0u;
 		const std::array Buffers{Scene.Table,Geo.Directory,Geo.Table,Geo.Pool,V.Tasks,Target,Tex.Table,Tex.Feedback};
 		const U32 Count = Tex.Snapshot?8u:6u;
 		const auto Pipeline = Tex.Snapshot?Textured:Solid;
@@ -283,9 +283,9 @@ struct FDepthPasses
 			return [=](const FRDGPassContext& C)
 			{
 				auto& L = C.CommandList;
-				L.BeginRendering({{Work.Width,Work.Height},{},nullptr});
-				L.SetViewport(0,0,float(Work.Width),float(Work.Height));
-				L.SetScissor(0,0,Work.Width,Work.Height);
+				L.BeginRendering({{Work.Width(),Work.Height()},{},nullptr});
+				L.SetViewport(0,0,float(Work.Width()),float(Work.Height()));
+				L.SetScissor(0,0,Work.Width(),Work.Height());
 				L.BindPipeline(Pipeline);
 				L.BindIndexBuffer(C.GetRHIBuffer(Indices));
 				L.PushConstants(Pipeline,0,sizeof(Work),&Work);

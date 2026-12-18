@@ -35,7 +35,7 @@ uint drClusterReason(VfCluster c) {
     VcTransform t=vcTransform(c.scene);
     vec3 lower=vcVector(c.record+8u);
     vec3 upper=vcVector(c.record+12u);
-    vec2 scale=vec2(vfWork.Width,vfWork.Height)*float(DR_SUBPIXEL)*0.5;
+    vec2 scale=vec2(drWidth(),drHeight())*float(DR_SUBPIXEL)*0.5;
     const float minimumW=uintBitsToFloat(0x0c800000u);
     const float maximumW=uintBitsToFloat(0x7e800000u);
     ivec2 clusterLo=ivec2(0x7fffffff);
@@ -62,8 +62,8 @@ uint drClusterReason(VfCluster c) {
     float maxEdge=uintBitsToFloat(gDirectory[c.record+11u]);
     if (maxEdge>0.0) {
         float length=maxEdge*drStretch(t);
-        float edgeX=(abs(vfWork.ScaleX)+1.0)*length*(0.5*float(vfWork.Width))/minW;
-        float edgeY=(abs(vfWork.ScaleY)+1.0)*length*(0.5*float(vfWork.Height))/minW;
+        float edgeX=(abs(vfWork.ScaleX)+1.0)*length*(0.5*float(drWidth()))/minW;
+        float edgeY=(abs(vfWork.ScaleY)+1.0)*length*(0.5*float(drHeight()))/minW;
         // Integer cluster span compared against exact subpixel thresholds,
         // combined with the strict projected-edge upper bound per axis.
         // A non-finite or rounded-up bound fails the <= test and stays on

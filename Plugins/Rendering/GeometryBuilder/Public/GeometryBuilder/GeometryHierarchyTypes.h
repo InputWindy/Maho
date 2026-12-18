@@ -10,6 +10,13 @@ namespace Maho::GeometryBuilder::Hierarchy
 inline constexpr std::uint32_t KProducerType = 0x45494847; // GHIE
 inline constexpr std::uint32_t KVersion = 1;
 
+/// Optional hierarchy build policy. The default reproduces the established
+/// GHIE bytes and BuildKey exactly.
+struct FBuildOptions
+{
+	bool bPreserveArea = false;
+};
+
 struct FNode
 {
 	std::uint32_t Level = 0; // Creation pass. A stalled child can skip passes.

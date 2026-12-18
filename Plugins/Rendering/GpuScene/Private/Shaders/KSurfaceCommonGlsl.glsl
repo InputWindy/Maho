@@ -11,9 +11,9 @@ const uint SR_PIXEL=8u;
 const uint SR_ERROR=0x80000000u;
 
 bool srPublication() {
-    uint pixels=vfWork.Width*vfWork.Height;
+    uint pixels=drWidth()*drHeight();
     return drSource[0]==DR_VERSION && drSource[1]==vfWork.View &&
-        drSource[2]==vfWork.Width && drSource[3]==vfWork.Height && drSource[13]==0u &&
+        drSource[2]==drWidth() && drSource[3]==drHeight() && drSource[13]==0u &&
         uvec2(drSource[4],drSource[5])==vfDisplay() &&
         uvec2(drSource[6],drSource[7])==vfInstallation() &&
         uvec2(drSource[8],drSource[9])==vfMapping() &&

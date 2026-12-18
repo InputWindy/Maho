@@ -333,6 +333,7 @@ public:
 		FMat4 R, Projection;
 		if (!Current() || Recording || Slot>=Pending.size() || (Inspect && !Inspection) ||
 			!Camera.Matrices(R,Projection) || Camera.Width>Caps.MaxRasterWidth || Camera.Height>Caps.MaxRasterHeight ||
+			Camera.Width>0xffffu || Camera.Height>0xffffu ||
 			U64(Camera.Width)*Camera.Height>Limit)
 			return Reject("Invalid raster camera, device, slot or extent");
 		// Keep the viewport fixed-point endpoints within the proved
@@ -362,7 +363,9 @@ public:
 			 Lo(Texture.Snapshot),Hi(Texture.Snapshot),static_cast<U32>(Mode),F.Capacity,F.View,Inspect?1u:0u},
 			Camera.Position,{R.At(0,0),R.At(1,0),R.At(2,0)},{R.At(0,1),R.At(1,1),R.At(2,1)},
 			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},Projection.At(0,0),Projection.At(1,1),
-			Projection.At(2,2),Projection.At(3,2),F.Width,F.Height,P.Samples};
+			Projection.At(2,2),Projection.At(3,2),
+			(F.Width&0xffffu)|(F.Height<<16u),P.Samples};
+		Work.PackedJitter = PackJitterPixels(Camera.JitterPixels);
 		if (Sequence)
 		{
 			Work.Phase = KMain;

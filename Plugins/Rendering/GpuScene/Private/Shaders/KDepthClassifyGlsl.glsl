@@ -46,6 +46,9 @@ bool drFootprint(VcTransform t,vec3 lo,vec3 hi,out uvec2 first,out uvec2 last,ou
     vec2 scale=abs(vec2(vfWork.ScaleX,vfWork.ScaleY));
     vec4 magnitude=vec4(bound.xy*scale,abs(vfWork.DepthB)+abs(vfWork.DepthA)*bound.z,bound.z);
     if (any(isnan(magnitude)) || any(isinf(magnitude))) return false;
+    // The clip x/y carries p.z*jitterNdc as well. Its magnitude bound is
+    // abs(jitterNdc)*bound.z; the zero encoding leaves the old terms intact.
+    if (vfWork.PackedJitter!=0u) magnitude.xy+=abs(drJitterNdc())*bound.z;
     // Two three-term dots, translation, projection and envelope arithmetic
     // fit the same 16-roundoff bound per path as view culling. Include an
     // absolute floor for flush-to-zero and propagate it through projection.
@@ -75,7 +78,7 @@ bool drFootprint(VcTransform t,vec3 lo,vec3 hi,out uvec2 first,out uvec2 last,ou
     if (!(nearest>0.0 && nearest<1.0)) return false;
     // A full pixel of outward rounding also covers subpixel snapping at
     // either endpoint. Clamp before integer conversion for offscreen boxes.
-    vec2 size=vec2(vfWork.Width,vfWork.Height);
+    vec2 size=vec2(drWidth(),drHeight());
     if (any(greaterThan(lower,vec2(1.0+gamma8))) || any(lessThan(upper,vec2(-1.0-gamma8))))
         return false;
     vec2 begin=(max(lower,vec2(-1.0))+1.0-gamma8)*(0.5*size);
@@ -99,7 +102,7 @@ void drQuery(uint index,VcTransform t,uint row,inout DrTest test) {
     if (any(greaterThan((last>>level)-(first>>level),uvec2(3u)))) ++level;
     first>>=level;
     last>>=level;
-    uvec2 size=(uvec2(vfWork.Width,vfWork.Height)+1u)/2u;
+    uvec2 size=(uvec2(drWidth(),drHeight())+1u)/2u;
     uint base=0u;
     for (uint l=0u;l<level;++l) {
         base+=size.x*size.y;

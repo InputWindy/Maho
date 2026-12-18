@@ -5,8 +5,14 @@
 #include "GeometryDemandOptions.h"
 #include "LightInspection.h"
 
+#include <PostProcess/IPostProcess.h>
+
 #include <cmath>
+#include <cstddef>
+#include <filesystem>
 #include <iostream>
+#include <span>
+#include <vector>
 
 namespace Maho::Inspection
 {
@@ -83,6 +89,14 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 	U32 SurfaceSamples{}, SurfaceFirst{};
 	U32 LightSlots{}, LightsPerTile{};
 	VF::FVsmBudget Vsm;
+	// Temporal AA: jittered production accumulation after convergence and an
+	// optional diagnostic readback of the last selected frame.
+	bool Taa{};
+	U32 TaaFrames = KPostProcessDefaultJitterPhases;
+	U32 TaaPhases = KPostProcessDefaultJitterPhases;
+	float TaaExposureScale = 1.0f;
+	std::string TaaDump;
+	std::string SceneDir;
 	FViewSweep Sweep;
 	FDepthMotion Motion;
 
@@ -93,6 +107,7 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 	bool Parse(int Argc,char** Argv,const FCommandLine& Line,FContentHash256& Revision)
 	{
 		int Extras = static_cast<int>(Line.Has("gpu-dump"));
+		SceneDir = Line.Get("scene-dir");
 		const auto Limit = [&](const char* Key, U32& Value)
 		{
 			if (!Line.Has(Key)) return true;
@@ -247,6 +262,39 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(Sweep.PixelError) || Sweep.PixelError<0)
 					return false;
 			}
+			const bool TaaDependent = Line.Has("taa-frames") || Line.Has("taa-phases") ||
+				Line.Has("taa-exposure-scale") || Line.Has("taa-dump");
+			if (!Flag("taa",Taa)) return false;
+			if (Line.Has("taa-frames"))
+			{
+				++Extras;
+				if (!GeometryOptions::Number(Line.Get("taa-frames"),TaaFrames) || !TaaFrames) return false;
+			}
+			if (Line.Has("taa-phases"))
+			{
+				++Extras;
+				if (!GeometryOptions::Number(Line.Get("taa-phases"),TaaPhases) || !TaaPhases ||
+					TaaPhases>KPostProcessMaxJitterPhases) return false;
+			}
+			if (Line.Has("taa-exposure-scale"))
+			{
+				++Extras;
+				const auto Text = Line.Get("taa-exposure-scale");
+				const auto* End = Text.data()+Text.size();
+				const auto [Ptr,Ec] = std::from_chars(Text.data(),End,TaaExposureScale);
+				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(TaaExposureScale) ||
+					TaaExposureScale<0.0f) return false;
+			}
+			if (Line.Has("taa-dump"))
+			{
+				++Extras;
+				TaaDump = Line.Get("taa-dump");
+				if (TaaDump.empty()) return false;
+			}
+			// The accumulation loop lives on the converged view-streaming
+			// path; the raster depth frame is what FrameExport publishes.
+			if ((TaaDependent && !Taa) ||
+				(Taa && (!IndirectLighting || !RasterDepth || !StreamViews))) return false;
 		}
 		const auto* Command = Sweep.Enabled ? "--inspect-view-culling" : "--inspect-vertex-factory";
 		if (!Limit("texture-pages",TexturePages) || !Limit("cluster-capacity",Capacity) ||
@@ -297,6 +345,30 @@ struct FReport : FSceneReport
 	U64 FeedbackEpoch{}, DumpBytes{};
 	U32 PeakViewHighWater{}, PeakViewAttempts{}, PeakViewClusters{};
 	U64 PeakViewBatchBytes{};
+	FRHIBufferHandle TaaReadBuffer;
+	U32 TaaCapturedView{}, TaaCapturedWidth{}, TaaCapturedHeight{};
+	bool TaaCaptured{};
+
+	bool WriteTaaDump(IRHI& Rhi)
+	{
+		if (!Options.Taa || Options.TaaDump.empty()) return true;
+		if (!TaaCaptured || !TaaReadBuffer.IsValid() || !TaaCapturedWidth || !TaaCapturedHeight)
+			return Fail("TAA dump was not captured by the selected frame");
+		if (TaaCapturedWidth!=Options.Sweep.Width || TaaCapturedHeight!=Options.Sweep.Height)
+			return Fail("TAA capture extent differs from the configured view");
+		std::vector<std::byte> Bytes(static_cast<std::size_t>(
+			U64(TaaCapturedWidth)*TaaCapturedHeight*8ull));
+		if (!Rhi.ReadbackBuffer(TaaReadBuffer,std::as_writable_bytes(std::span(Bytes))))
+			return Fail("TAA dump readback failed");
+		std::filesystem::path Path(Options.TaaDump);
+		std::FILE* File = nullptr;
+		if (!OpenSceneDump(std::filesystem::path(Options.SceneDir),Path,File))
+			return Fail("TaaDumpRequiresNewFileOutsideScene");
+		const bool Written = std::fwrite(Bytes.data(),1,Bytes.size(),File)==Bytes.size();
+		const bool Closed = std::fclose(File)==0;
+		if (!Written || !Closed) return Fail("TAA dump write failed");
+		return true;
+	}
 
 	void Decision(const FSceneSubmission& Frame,U64 Completed,const VF::FViewStreaming::FDecision& D)
 	{
@@ -908,8 +980,34 @@ private:
 			else if (FClock::now()-Progress>std::chrono::seconds(30)) return Report.Fail("View streaming stalled");
 		}
 		if (Moving) return true; // Do not drain on a moving camera.
+		// Temporal accumulation starts only after geometry and texture pages
+		// have converged, so the history never integrates a coarse cut.
+		if (O.Taa)
+		{
+			for (U32 Frame=0; Frame<O.TaaFrames; ++Frame)
+			{
+				if (!SetTaaJitter(First,Frame)) return false;
+				if (!Issue("taa",Production,false,0,{},First,false,Frame==0) || !Drain()) return false;
+			}
+			if (!SetTaaJitter(First,O.TaaFrames)) return false;
+		}
 		if (!Issue("selected",Inspection,false,0,{},First) || !Drain()) return false;
 		if (!Settled()) return Report.Fail("View streaming changed after convergence");
+		return true;
+	}
+
+	bool SetTaaJitter(std::size_t First,std::uint32_t Frame)
+	{
+		auto& Sweep = Report.Options.Sweep;
+		const auto Count = (std::min<std::size_t>)(Sweep.PerFrame,Sweep.Cameras.size()-First);
+		for (std::size_t I=0; I<Count; ++I)
+		{
+			auto& Camera = Sweep.Cameras[First+I];
+			Camera.View.JitterPixels = PostProcessHaltonJitter(Frame,Report.Options.TaaPhases,
+				Camera.View.Width,Camera.View.Height);
+			if (!Camera.View.Matrices(Camera.Rotation,Camera.Projection))
+				return Report.Fail("Invalid camera after temporal jitter");
+		}
 		return true;
 	}
 
@@ -1011,7 +1109,8 @@ private:
 	}
 
 	bool Issue(std::string_view Stage,EFetchType Type=EFetchType::Inspection,bool Reject=false,
-		U64 Generation=0,std::span<const FDemand> Requests={},std::size_t First=0,bool CameraCut=false)
+		U64 Generation=0,std::span<const FDemand> Requests={},std::size_t First=0,bool CameraCut=false,
+		bool ResetTaaHistory=false)
 	{
 		FAttempt Frame;
 		Frame.Stage = Stage;
@@ -1049,10 +1148,32 @@ private:
 				}
 				Request.Cameras = Cameras;
 				Request.CameraCuts = Cuts;
+				Request.ResetTaaHistory = ResetTaaHistory;
 				if (ActiveLights) Request.Lights = std::span<const VF::FLight>(*ActiveLights);
 				Request.Sky = ActiveSky;
 				Request.InspectViews = Type==EFetchType::Inspection;
 				if (Request.InspectViews) Request.SurfaceFirstPixel = Report.Options.SurfaceFirst;
+				// Capture only the final selected frame. Production frames
+				// record no transfer and never block on a readback.
+				if (Report.Options.Taa && !Report.Options.TaaDump.empty() &&
+					Type==EFetchType::Inspection && Stage=="selected")
+				{
+					const auto Buffer = Report.TaaReadBuffer;
+					Request.TaaCapture = [this,Buffer](IRHICommandList& List,const FTaaCapture& C)->bool
+					{
+						if (!Buffer.IsValid()) return false;
+						List.TransitionTexture(C.Color,ERHITextureState::ShaderRead,
+							ERHITextureState::TransferSrc);
+						List.CopyTextureToBuffer(C.Color,Buffer);
+						List.TransitionTexture(C.Color,ERHITextureState::TransferSrc,
+							ERHITextureState::ShaderRead);
+						Report.TaaCapturedView = C.View;
+						Report.TaaCapturedWidth = C.Width;
+						Report.TaaCapturedHeight = C.Height;
+						Report.TaaCaptured = true;
+						return true;
+					};
+				}
 				return Submit(Frame,Request,Reject);
 			}
 			Frame.Vertices.resize(Sweep.Enabled ? Frame.Cameras.size() : 1);
@@ -1189,7 +1310,7 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 	if (Ready && O.StreamViews)
 		Ready = Pipeline.EnableViews({O.Sweep.PerFrame,O.Capacity,O.Sweep.Limits,O.Trim,true,O.Pixels(),O.MaskSamples,
 			O.Occlusion,O.LightSlots,O.LightsPerTile,O.RasterType,O.SurfaceResolve,O.SurfaceSamples,O.DirectLighting,
-			O.ShadowVisibility,O.IndirectLighting,O.Vsm},
+			O.ShadowVisibility,O.IndirectLighting,O.Vsm,O.Taa,O.TaaExposureScale,O.TaaPhases},
 			Report.Error,
 			[&](const auto& Frame,U64 Completed,const auto& D){ Report.Decision(Frame,Completed,D); });
 	if (Ready && O.SurfaceResolve)
@@ -1231,8 +1352,24 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			Device->Initialize(O.Capacity,true,Report.Error));
 	}
 	FExercise Check(Rhi,Render,Pipeline,Report);
-	const bool OK = Ready && Check.Run();
+	if (Ready && O.Taa && !O.TaaDump.empty())
+	{
+		FRHIBufferDesc Desc;
+		Desc.SizeBytes = U64(O.Sweep.Width)*O.Sweep.Height*8ull;
+		Desc.Usage = ERHIBufferUsage::TransferDst;
+		Desc.Memory = ERHIMemoryUsage::GpuToCpu;
+		Desc.DebugName = "Inspection.TaaReadback";
+		Report.TaaReadBuffer = Rhi.CreateBuffer(Desc);
+		if (!Report.TaaReadBuffer.IsValid()) Ready = Report.Fail("TAA readback buffer creation failed");
+	}
+	bool OK = Ready && Check.Run();
 	if (!OK) Rhi.WaitIdle();
+	if (OK && O.Taa && !O.TaaDump.empty()) OK = Report.WriteTaaDump(Rhi);
+	if (Report.TaaReadBuffer.IsValid())
+	{
+		Rhi.DestroyBuffer(Report.TaaReadBuffer);
+		Report.TaaReadBuffer = {};
+	}
 	bool Closed = true;
 	for (const auto& Device : Report.Factories)
 		if (Device && !Device->Close()) Closed = false;
@@ -1264,6 +1401,12 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			O.Trim,O.SwitchAfter,O.FeedbackLimit,Flow.Idle(),F.Latest,F.Selected,F.Coalesced,F.Stale,
 			F.Rejected,F.Decisions,F.Batches,F.PeakCachedPages);
 	}
+	if (O.Taa)
+		Report.Details += std::format(
+			R"("taa":{{"frames":{},"phases":{},"exposureScale":{},"captureView":{},"captureWidth":{},)"
+			R"("captureHeight":{},"captured":{}}},)",
+			O.TaaFrames,O.TaaPhases,O.TaaExposureScale,Report.TaaCapturedView,Report.TaaCapturedWidth,
+			Report.TaaCapturedHeight,Report.TaaCaptured);
 	return (OK && Report.Frames && (O.StreamViews || (Report.Rejected==(O.StreamOnly ? 1u : 2u) &&
 		(O.StreamOnly || Report.TotalReused))) && !Pipeline.Geometry().IO().Failed &&
 		!Pipeline.Textures().IO().Failed && Report.Submissions.good() && Report.Timings.good() &&

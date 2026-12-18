@@ -11,26 +11,61 @@ namespace Maho::GpuScene::Detail::Vertex
 #include "ViewFeedback.generated.h"
 #include "ViewWork.generated.h"
 
+/// IEEE binary16 round-to-nearest-even, matching GLSL unpackHalf2x16.
+/// The view push block carries the jitter NDC as half2x16 because it has
+/// no viewport extent; the depth block keeps the full snorm pixel pair.
+inline U32 HalfBits(float Value) noexcept
+{
+	const U32 Bits = std::bit_cast<U32>(Value);
+	const U32 Sign = (Bits>>16)&0x8000u;
+	const U32 Exponent = (Bits>>23)&0xffu;
+	U32 Mantissa = Bits&0x7fffffu;
+	if (Exponent==0xffu) return Sign|0x7c00u|(Mantissa?0x200u:0u);
+	const int HalfExponent = static_cast<int>(Exponent)-127+15;
+	if (HalfExponent>=31) return Sign|0x7c00u;
+	if (HalfExponent<=0)
+	{
+		if (HalfExponent<-10) return Sign;
+		Mantissa |= 0x800000u;
+		const U32 Shift = static_cast<U32>(14-HalfExponent);
+		U32 Half = Mantissa>>Shift;
+		const U32 Remainder = Mantissa&((1u<<Shift)-1u);
+		const U32 Halfway = 1u<<(Shift-1u);
+		if (Remainder>Halfway || (Remainder==Halfway && (Half&1u))) ++Half;
+		return Sign|Half;
+	}
+	U32 Half = (static_cast<U32>(HalfExponent)<<10)|(Mantissa>>13);
+	const U32 Remainder = Mantissa&0x1fffu;
+	if (Remainder>0x1000u || (Remainder==0x1000u && (Half&1u))) ++Half;
+	return Sign|Half;
+}
+
+inline U32 PackHalf2x16(FVec2 Value) noexcept
+{
+	return HalfBits(Value.X)|(HalfBits(Value.Y)<<16);
+}
+
 struct FViewWork
 {
-	FWork Base;
+	U32 SceneLo{}, SceneHi{}, GeometryLo{}, GeometryHi{}, TextureLo{}, TextureHi{};
+	U32 Count{}, Capacity{}, View{}, PackedJitterNdc{};
 	FVec3 Eye, Right, Up, Forward;
 	float NearZ{}, FarZ{}, ScaleX{}, ScaleY{}, PixelScale{}, PixelError{};
 	U32 InstanceLimit{}, PartLimit{}, DemandLimit{}, Phase{};
 };
 
 static_assert(KViewScratchBinding==KStorageBufferBindingBase+7 && KViewFeedbackBinding==KStorageBufferBindingBase+2);
-static_assert(sizeof(FViewWork)==KViewWorkBlockBytes && KViewWorkBlockBytes<=128 && offsetof(FViewWork,Base)==0 &&
-	KViewWorkOffset_SceneLo==offsetof(FWork,SceneLo) &&
-	KViewWorkOffset_SceneHi==offsetof(FWork,SceneHi) &&
-	KViewWorkOffset_GeometryLo==offsetof(FWork,GeometryLo) &&
-	KViewWorkOffset_GeometryHi==offsetof(FWork,GeometryHi) &&
-	KViewWorkOffset_TextureLo==offsetof(FWork,TextureLo) &&
-	KViewWorkOffset_TextureHi==offsetof(FWork,TextureHi) &&
-	KViewWorkOffset_Count==offsetof(FWork,Count) &&
-	KViewWorkOffset_Capacity==offsetof(FWork,Capacity) &&
-	KViewWorkOffset_View==offsetof(FWork,View) &&
-	KViewWorkOffset_Inspect==offsetof(FWork,Inspect) &&
+static_assert(sizeof(FViewWork)==KViewWorkBlockBytes && KViewWorkBlockBytes<=128 &&
+	KViewWorkOffset_SceneLo==offsetof(FViewWork,SceneLo) &&
+	KViewWorkOffset_SceneHi==offsetof(FViewWork,SceneHi) &&
+	KViewWorkOffset_GeometryLo==offsetof(FViewWork,GeometryLo) &&
+	KViewWorkOffset_GeometryHi==offsetof(FViewWork,GeometryHi) &&
+	KViewWorkOffset_TextureLo==offsetof(FViewWork,TextureLo) &&
+	KViewWorkOffset_TextureHi==offsetof(FViewWork,TextureHi) &&
+	KViewWorkOffset_Count==offsetof(FViewWork,Count) &&
+	KViewWorkOffset_Capacity==offsetof(FViewWork,Capacity) &&
+	KViewWorkOffset_View==offsetof(FViewWork,View) &&
+	KViewWorkOffset_PackedJitterNdc==offsetof(FViewWork,PackedJitterNdc) &&
 	KViewWorkOffset_EyeX==offsetof(FViewWork,Eye)+offsetof(FVec3,X) &&
 	KViewWorkOffset_EyeY==offsetof(FViewWork,Eye)+offsetof(FVec3,Y) &&
 	KViewWorkOffset_EyeZ==offsetof(FViewWork,Eye)+offsetof(FVec3,Z) &&
@@ -83,11 +118,27 @@ struct FViewCulling
 		if (!Camera.Matrices(R,P)) return false;
 		// View space faces -Z. The frustum is symmetric in Y. Culling uses
 		// positive projection magnitudes and positive camera-forward depth.
-		FViewWork Work{Base,Camera.Position,
-			{R.At(0,0),R.At(1,0),R.At(2,0)}, {R.At(0,1),R.At(1,1),R.At(2,1)},
-			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},Camera.NearZ,Camera.FarZ,
-			P.At(0,0),-P.At(1,1),-P.At(1,1)*(0.5f*float(Camera.Height)),Camera.PixelError,
-			Budget.Instances,Budget.Parts,Budget.Demands,Budget.VirtualShadowMap?6u:Budget.ShadowCasters?2u:0u};
+		// The view block carries only the jitter NDC as half2x16; the depth
+		// path keeps the snorm16 pixel pair. The half rounding error is
+		// bounded by vcBox's explicit jitter representation margin.
+		const FVec2 Jitter = UnpackJitterPixels(PackJitterPixels(Camera.JitterPixels));
+		const FVec2 JitterNdc{2.0f*Jitter.X/float(Camera.Width),2.0f*Jitter.Y/float(Camera.Height)};
+		FViewWork Work{};
+		Work.SceneLo = Base.SceneLo; Work.SceneHi = Base.SceneHi;
+		Work.GeometryLo = Base.GeometryLo; Work.GeometryHi = Base.GeometryHi;
+		Work.TextureLo = Base.TextureLo; Work.TextureHi = Base.TextureHi;
+		Work.Count = Base.Count; Work.Capacity = Base.Capacity; Work.View = Base.View;
+		Work.PackedJitterNdc = PackHalf2x16(JitterNdc);
+		Work.Eye = Camera.Position;
+		Work.Right = {R.At(0,0),R.At(1,0),R.At(2,0)};
+		Work.Up = {R.At(0,1),R.At(1,1),R.At(2,1)};
+		Work.Forward = {-R.At(0,2),-R.At(1,2),-R.At(2,2)};
+		Work.NearZ = Camera.NearZ; Work.FarZ = Camera.FarZ;
+		Work.ScaleX = P.At(0,0); Work.ScaleY = -P.At(1,1);
+		Work.PixelScale = -P.At(1,1)*(0.5f*float(Camera.Height));
+		Work.PixelError = Camera.PixelError;
+		Work.InstanceLimit = Budget.Instances; Work.PartLimit = Budget.Parts; Work.DemandLimit = Budget.Demands;
+		Work.Phase = Budget.VirtualShadowMap?6u:Budget.ShadowCasters?2u:0u;
 
 		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;

@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -223,6 +224,42 @@ private:
 	FPostProcessModule& Owner;
 };
 
+/// @brief How many distinct `HistoryViewId`s may hold a temporal history pair at once.
+///
+/// Eight covers every realistic split-screen / preview layout without an unbounded allocation. The slots
+/// are keyed by `HistoryViewId`; the least-recently-used one is evicted when a ninth view appears, and
+/// every slot's textures are destroyed by `ReleaseSizeDependent` / `ReleaseGpuResources` (R14: 0 live
+/// handles at shutdown).
+constexpr std::uint32_t KHistoryViewSlots = 8u;
+
+/// @brief ONE view's TAA / TSR ping-pong history plus everything the next frame must know about it.
+///
+/// The history of a view is only meaningful against that view's own output pixels. A split-screen second
+/// view, a preview thumbnail or a second player therefore must never make one view's resolve sample the
+/// other's image. The module keys this whole record by `FPostProcessFrameDesc::HistoryViewId`; it holds
+/// the slot's own extent, ping-pong index, validity and per-image state so a resize or a lens change
+/// cannot silently reuse a buffer of the wrong size.
+struct FHistoryViewSlot
+{
+	bool                    bUsed       = false;
+	std::uint32_t           ViewId      = 0;
+	std::uint32_t           Width       = 0;
+	std::uint32_t           Height      = 0;
+	std::uint64_t           LastUseTick = 0;
+
+	Maho::FRHITextureHandle TaaHistory[2]{};
+	Maho::ERHITextureState  TaaHistoryState[2]{ Maho::ERHITextureState::Undefined,
+		 Maho::ERHITextureState::Undefined };
+	std::uint32_t           TaaHistoryIndex  = 0;
+	bool                    bTaaHistoryValid = false;
+
+	Maho::FRHITextureHandle TsrHistory[2]{};
+	Maho::ERHITextureState  TsrHistoryState[2]{ Maho::ERHITextureState::Undefined,
+		 Maho::ERHITextureState::Undefined };
+	std::uint32_t           TsrHistoryIndex  = 0;
+	bool                    bTsrHistoryValid = false;
+};
+
 // Value state only. Allocation, descriptors, and the owner of GPU objects
 // outlive any individual submission, including a rejected resize.
 struct FPostProcessSubmission
@@ -232,19 +269,42 @@ struct FPostProcessSubmission
 	bool                    bBloomDownRead[Maho::KBloomMipCount]{};
 	bool                    bBloomUpRead[KUpsampleMipCount]{};
 	Maho::ERHITextureState  IntermediateState = Maho::ERHITextureState::Undefined;
-	Maho::ERHITextureState  TaaHistoryState[2]{ Maho::ERHITextureState::Undefined,
-		 Maho::ERHITextureState::Undefined };
-	std::uint32_t           TaaHistoryIndex = 0;
-	bool                    bTaaHistoryValid = false;
-	Maho::ERHITextureState  TsrHistoryState[2]{ Maho::ERHITextureState::Undefined,
-		 Maho::ERHITextureState::Undefined };
-	std::uint32_t           TsrHistoryIndex  = 0;
-	bool                    bTsrHistoryValid = false;
+	// The per-`HistoryViewId` temporal history records. The texture HANDLES live here too because the
+	// `TrackFrame` transaction must roll the slot table back on a rejected submission; the RHI objects
+	// themselves are destroyed by `ReleaseSizeDependent` / `ReleaseGpuResources` and by the rollback's
+	// orphan sweep below, never by a plain struct copy.
+	std::array<FHistoryViewSlot, KHistoryViewSlots> HistorySlots{};
+	std::uint32_t ActiveHistorySlot = 0;
+	std::uint64_t HistoryUseCounter = 0;
+	/// @brief Bumped every time `ReleaseSizeDependent` discards the size-dependent history. A rejected
+	///        frame whose snapshot predates the bump must not restore handles that no longer exist.
+	std::uint64_t HistoryEpoch = 0;
 	Maho::ERHIBufferState  HistogramState = Maho::ERHIBufferState::Undefined;
 	Maho::ERHIBufferState  ExposureState  = Maho::ERHIBufferState::Undefined;
 	Maho::FPostProcessFrameDesc CurrentFrame{};
 	bool bFrameValid        = false;
 };
+
+/// @brief `true` when any of the slot table's TAA / TSR handles is `Handle`.
+[[nodiscard]] bool HistoryStateHasHandle(const FPostProcessSubmission& State,
+	Maho::FRHITextureHandle Handle) noexcept
+{
+	if (!Handle.IsValid())
+	{
+		return false;
+	}
+	for (const FHistoryViewSlot& Slot : State.HistorySlots)
+	{
+		for (std::uint32_t Index = 0; Index < 2u; ++Index)
+		{
+			if (Slot.TaaHistory[Index] == Handle || Slot.TsrHistory[Index] == Handle)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 /// @brief The anonymous `PostProcess` module: `IModule` lifecycle plus the whole service.
 class FPostProcessModule final
@@ -364,11 +424,20 @@ public:
 	// ── The TSR GPU observables (W1B.3) ───────────────────────────────────────────────────────
 	[[nodiscard]] Maho::FRHITextureHandle GetTaaColorTexture() const noexcept override
 	{
-		return TaaHistory[TaaHistoryIndex];
+		if (ActiveHistorySlot >= KHistoryViewSlots || !HistorySlots[ActiveHistorySlot].bUsed)
+		{
+			return {};
+		}
+		const FHistoryViewSlot& Slot = HistorySlots[ActiveHistorySlot];
+		return Slot.TaaHistory[Slot.TaaHistoryIndex];
 	}
 	[[nodiscard]] std::uint32_t GetTaaHistoryIndex() const noexcept override
 	{
-		return TaaHistoryIndex;
+		if (ActiveHistorySlot >= KHistoryViewSlots || !HistorySlots[ActiveHistorySlot].bUsed)
+		{
+			return 0u;
+		}
+		return HistorySlots[ActiveHistorySlot].TaaHistoryIndex;
 	}
 
 	// ── The W3.1 CPU reference half (TSR + the volume blender + the lens kernels) ─────────────
@@ -406,11 +475,20 @@ public:
 	// ── The TSR GPU observables (W3.1) ────────────────────────────────────────────────────────
 	[[nodiscard]] Maho::FRHITextureHandle GetTsrColorTexture() const noexcept override
 	{
-		return TsrHistory[TsrHistoryIndex];
+		if (ActiveHistorySlot >= KHistoryViewSlots || !HistorySlots[ActiveHistorySlot].bUsed)
+		{
+			return {};
+		}
+		const FHistoryViewSlot& Slot = HistorySlots[ActiveHistorySlot];
+		return Slot.TsrHistory[Slot.TsrHistoryIndex];
 	}
 	[[nodiscard]] std::uint32_t GetTsrHistoryIndex() const noexcept override
 	{
-		return TsrHistoryIndex;
+		if (ActiveHistorySlot >= KHistoryViewSlots || !HistorySlots[ActiveHistorySlot].bUsed)
+		{
+			return 0u;
+		}
+		return HistorySlots[ActiveHistorySlot].TsrHistoryIndex;
 	}
 	[[nodiscard]] std::uint32_t GetTsrInternalWidth() const noexcept override
 	{
@@ -479,12 +557,36 @@ private:
 	/// @brief Re-derives `TsrInternalWidth/Height` from `Params.Tsr.RenderScale` and the target extent.
 	void RefreshTsrInternalExtent() noexcept;
 
-	/// @brief Creates the TSR history ping-pong pair on demand (`Width` x `Height`, `R16G16B16A16_SFloat`).
+	/// @brief Finds the history slot already keyed by `ViewId`, or `nullptr`.
+	[[nodiscard]] FHistoryViewSlot* FindHistoryViewSlot(std::uint32_t ViewId) noexcept;
+	[[nodiscard]] const FHistoryViewSlot* FindHistoryViewSlot(std::uint32_t ViewId) const noexcept;
+	[[nodiscard]] std::uint32_t FindHistoryViewSlotIndex(std::uint32_t ViewId) const noexcept;
+
+	/// @brief Returns the slot for `ViewId`, creating its requested pair(s) and evicting the LRU slot if
+	///        the table is full. `nullptr` means no device / no extent / allocation failure.
 	///
-	/// Lazy on purpose: a project that never sets `AntiAliasingType = Tsr` must not pay two extra
-	/// full-resolution RGBA16 targets (133 MB at 4K). The frame that triggers the allocation also takes the
-	/// reset path, so the pair is written before it is ever sampled.
-	[[nodiscard]] bool EnsureTsrHistory();
+	/// A slot is created ONLY for the pair the frame actually needs (TAA or TSR), so a project that only
+	/// ever enables TAA pays for no TSR target and vice versa. The frame that triggers the allocation
+	/// also takes the reset path, so the pair is written before it is ever sampled.
+	[[nodiscard]] FHistoryViewSlot* EnsureHistoryViewSlot(std::uint32_t ViewId, bool bNeedTaa,
+		bool bNeedTsr) noexcept;
+
+	/// @brief Creates the two `R16G16B16A16_SFloat` history textures of one pair, all-or-nothing.
+	[[nodiscard]] bool CreateHistoryPair(const char* DebugName,
+		Maho::FRHITextureHandle (&OutPair)[2]) noexcept;
+
+	/// @brief Destroys a slot's textures and clears the whole record (extent included).
+	void DestroyHistorySlot(FHistoryViewSlot& Slot) noexcept;
+
+	/// @brief Destroys every slot's textures and clears the table.
+	void DestroyAllHistorySlots() noexcept;
+
+	/// @brief Restores the temporal history part of a rejected `TrackFrame` transaction.
+	///
+	/// Destroys handles the failed frame created, drops snapshotted slots whose handles were evicted (or
+	/// replaced by a resize) so the rollback can never resurrect a stale handle, and — when the frame
+	/// also recreated the size-dependent resources — clears the table instead of restoring dead handles.
+	void RejectHistoryFrame(FPostProcessSubmission& Saved) noexcept;
 
 	/// @brief Lazily creates the fullscreen graphics pipeline for `(ColorFormat, FragmentProgram)`.
 	///
@@ -505,14 +607,16 @@ private:
 	/// `{}` means "the chain keeps `Desc.SceneColor`", which is exactly what happens when the frame did
 	/// not ask for TAA (every pre-existing caller) or did not provide a depth buffer.
 	[[nodiscard]] Maho::FRHITextureHandle RecordTaa(Maho::IRHICommandList& List,
-		Maho::FRHIBufferHandle TaaBlock, const Maho::FPostProcessFrameDesc& Desc);
+		Maho::FRHIBufferHandle TaaBlock, const Maho::FPostProcessFrameDesc& Desc,
+		std::uint32_t HistorySlot);
 
 	/// @brief Records the TSR resolve (the low-res -> target reconstruction) into the TSR ping-pong pair.
 	///
 	/// `{}` means "the chain keeps `Desc.SceneColor`" -- a frame that asked for TSR without a depth buffer
 	/// degrades to no temporal pass instead of sampling an uninitialised history.
 	[[nodiscard]] Maho::FRHITextureHandle RecordTsr(Maho::IRHICommandList& List,
-		Maho::FRHIBufferHandle TsrBlock, const Maho::FPostProcessFrameDesc& Desc);
+		Maho::FRHIBufferHandle TsrBlock, const Maho::FPostProcessFrameDesc& Desc,
+		std::uint32_t HistorySlot);
 
 	/// @brief Records the 1 + 4 + 4 Bloom passes.
 	void RecordBloom(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
@@ -557,21 +661,15 @@ private:
 	Maho::FRHITextureHandle LdrIntermediate{};
 	Maho::FRHITextureHandle BlackFallback{};
 
-	// ── TAA (W1B.3) ───────────────────────────────────────────────────────────────────────────
+	// ── TAA / TSR (W1B.3 / W3.1) ───────────────────────────────────────────────────────────────
 	//
-	// TWO history images (a ping-pong pair) at the very same extent as the LDR output. The resolve reads
-	// one and writes the other, so no image is ever sampled and written by the same dispatch, and the
-	// image the chain consumes is always the one written THIS frame.
-	Maho::FRHITextureHandle TaaHistory[2]{};
+	// The history ping-pong pairs are owned by `HistorySlots`, one record per `HistoryViewId`. Each record
+	// carries its own two `R16G16B16A16_SFloat` images, extent, index, validity and per-image state; the
+	// resolve reads one image and writes the other, so no image is ever sampled and written by the same
+	// dispatch. The pipelines are size-independent and shared by every slot.
 	Maho::FRHIComputePipelineHandle TaaPipeline{};
-
-	// ── TSR (W3.1) ───────────────────────────────────────────────────────────────────────────
-	//
-	// The same ping-pong shape as the TAA pair, one dispatch, and the SAME extent as the LDR output: TSR
-	// reconstructs INTO the target extent even when the internal image it consumed was smaller.
-	Maho::FRHITextureHandle TsrHistory[2]{};
-	std::uint32_t           TsrInternalWidth = 0;
-	std::uint32_t           TsrInternalHeight = 0;
+	std::uint32_t                   TsrInternalWidth = 0;
+	std::uint32_t                   TsrInternalHeight = 0;
 	Maho::FRHIComputePipelineHandle TsrPipeline{};
 
 	Maho::FRHIBufferHandle HistogramBuffer{};
@@ -1044,59 +1142,269 @@ void FPostProcessModule::RefreshTsrInternalExtent() noexcept
 	Stats.TsrInternalHeight = TsrInternalHeight;
 }
 
-bool FPostProcessModule::EnsureTsrHistory()
+FHistoryViewSlot* FPostProcessModule::FindHistoryViewSlot(std::uint32_t ViewId) noexcept
+{
+	for (FHistoryViewSlot& Slot : HistorySlots)
+	{
+		if (Slot.bUsed && Slot.ViewId == ViewId)
+		{
+			return &Slot;
+		}
+	}
+	return nullptr;
+}
+
+const FHistoryViewSlot* FPostProcessModule::FindHistoryViewSlot(std::uint32_t ViewId) const noexcept
+{
+	for (const FHistoryViewSlot& Slot : HistorySlots)
+	{
+		if (Slot.bUsed && Slot.ViewId == ViewId)
+		{
+			return &Slot;
+		}
+	}
+	return nullptr;
+}
+
+std::uint32_t FPostProcessModule::FindHistoryViewSlotIndex(std::uint32_t ViewId) const noexcept
+{
+	for (std::uint32_t Index = 0; Index < KHistoryViewSlots; ++Index)
+	{
+		if (HistorySlots[Index].bUsed && HistorySlots[Index].ViewId == ViewId)
+		{
+			return Index;
+		}
+	}
+	return KHistoryViewSlots;
+}
+
+bool FPostProcessModule::CreateHistoryPair(const char* DebugName,
+	Maho::FRHITextureHandle (&OutPair)[2]) noexcept
 {
 	if (RHI == nullptr || Width == 0u || Height == 0u)
 	{
 		return false;
 	}
-	if (TsrHistory[0].IsValid() && TsrHistory[1].IsValid())
-	{
-		return true;
-	}
-
 	for (std::uint32_t Index = 0; Index < 2u; ++Index)
 	{
-		// The same `R16G16B16A16_SFloat` shape the Bloom pyramid and the TAA pair use -- spelled out here
-		// instead of through `MakeBloomDesc`, which is defined further down (this function is declared above
-		// `ReleaseSizeDependent` so the lazy path sits next to the extent it is derived from).
+		// The same `R16G16B16A16_SFloat` shape the Bloom pyramid and the TAA pair use. `TransferSrc` is
+		// what lets a test (or a capture) read the resolve back; `Storage` is the resolve target and
+		// `Sampled` is how the NEXT frame reads it.
 		Maho::FRHITextureDesc History{};
 		History.Width     = (std::max)(Width, 1u);
 		History.Height    = (std::max)(Height, 1u);
 		History.MipLevels = 1;
 		History.Format    = Maho::ERHIFormat::R16G16B16A16_SFloat;
-		// `TransferSrc` is what lets a test (or a capture) read the resolve back; `Storage` is the resolve
-		// target and `Sampled` is how the NEXT frame samples it.
 		History.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::Storage
 			| Maho::ERHITextureUsage::TransferSrc;
 		History.Dimension = Maho::ERHITextureDimension::Texture2D;
-		History.DebugName = "PostProcess.TsrHistory";
-		TsrHistory[Index] = RHI->CreateTexture(History);
-		if (!TsrHistory[Index].IsValid())
+		History.DebugName = DebugName;
+		OutPair[Index] = RHI->CreateTexture(History);
+		if (!OutPair[Index].IsValid())
 		{
-			MAHO_LOG_ERROR("PostProcess", "the TSR history texture {} creation failed", Index);
-			// All-or-nothing: a half-created pair would leave a dangling `TsrHistoryIndex`.
+			MAHO_LOG_ERROR("PostProcess", "the {} history texture {} creation failed", DebugName, Index);
+			// All-or-nothing: a half-created pair would leave a dangling index.
 			for (std::uint32_t Created = 0; Created < 2u; ++Created)
 			{
-				if (TsrHistory[Created].IsValid())
+				if (OutPair[Created].IsValid())
 				{
-					RHI->DestroyTexture(TsrHistory[Created]);
+					RHI->DestroyTexture(OutPair[Created]);
 				}
-				TsrHistory[Created]      = {};
-				TsrHistoryState[Created] = Maho::ERHITextureState::Undefined;
+				OutPair[Created] = {};
 			}
-			TsrHistoryIndex  = 0;
-			bTsrHistoryValid = false;
 			return false;
 		}
-		TsrHistoryState[Index] = Maho::ERHITextureState::Undefined;
 	}
-	TsrHistoryIndex  = 0;
-	bTsrHistoryValid = false;
-	MAHO_LOG_INFO("PostProcess",
-		"the TSR history pair was created at {}x{} (reconstructing a {}x{} internal image)",
-		Width, Height, TsrInternalWidth, TsrInternalHeight);
 	return true;
+}
+
+void FPostProcessModule::DestroyHistorySlot(FHistoryViewSlot& Slot) noexcept
+{
+	if (RHI != nullptr)
+	{
+		for (std::uint32_t Index = 0; Index < 2u; ++Index)
+		{
+			if (Slot.TaaHistory[Index].IsValid())
+			{
+				RHI->DestroyTexture(Slot.TaaHistory[Index]);
+			}
+			if (Slot.TsrHistory[Index].IsValid())
+			{
+				RHI->DestroyTexture(Slot.TsrHistory[Index]);
+			}
+		}
+	}
+	Slot = {};
+}
+
+void FPostProcessModule::DestroyAllHistorySlots() noexcept
+{
+	for (FHistoryViewSlot& Slot : HistorySlots)
+	{
+		DestroyHistorySlot(Slot);
+	}
+	ActiveHistorySlot = 0;
+}
+
+FHistoryViewSlot* FPostProcessModule::EnsureHistoryViewSlot(std::uint32_t ViewId, bool bNeedTaa,
+	bool bNeedTsr) noexcept
+{
+	if (RHI == nullptr || Width == 0u || Height == 0u)
+	{
+		return nullptr;
+	}
+
+	FHistoryViewSlot* Slot = FindHistoryViewSlot(ViewId);
+	if (Slot != nullptr && (Slot->Width != Width || Slot->Height != Height))
+	{
+		DestroyHistorySlot(*Slot);
+		Slot = nullptr;
+	}
+	if (Slot == nullptr)
+	{
+		for (FHistoryViewSlot& Candidate : HistorySlots)
+		{
+			if (!Candidate.bUsed)
+			{
+				Slot = &Candidate;
+				break;
+			}
+		}
+		if (Slot == nullptr)
+		{
+			// Table full: evict the least-recently-used view. Its textures are destroyed here; a
+			// `TrackFrame` rollback sees the snapshot's handles are gone and drops that slot too rather
+			// than resurrecting a destroyed handle.
+			std::uint64_t Oldest = std::numeric_limits<std::uint64_t>::max();
+			for (FHistoryViewSlot& Candidate : HistorySlots)
+			{
+				if (Candidate.LastUseTick < Oldest)
+				{
+					Oldest = Candidate.LastUseTick;
+					Slot = &Candidate;
+				}
+			}
+			if (Slot != nullptr)
+			{
+				DestroyHistorySlot(*Slot);
+			}
+		}
+		if (Slot == nullptr)
+		{
+			return nullptr;
+		}
+		Slot->bUsed     = true;
+		Slot->ViewId    = ViewId;
+		Slot->Width     = Width;
+		Slot->Height    = Height;
+	}
+
+	Slot->LastUseTick = ++HistoryUseCounter;
+
+	if (bNeedTaa && !(Slot->TaaHistory[0].IsValid() && Slot->TaaHistory[1].IsValid()))
+	{
+		for (std::uint32_t Index = 0; Index < 2u; ++Index)
+		{
+			if (Slot->TaaHistory[Index].IsValid())
+			{
+				RHI->DestroyTexture(Slot->TaaHistory[Index]);
+			}
+			Slot->TaaHistory[Index]      = {};
+			Slot->TaaHistoryState[Index] = Maho::ERHITextureState::Undefined;
+		}
+		if (!CreateHistoryPair("PostProcess.TaaHistory", Slot->TaaHistory))
+		{
+			Slot->TaaHistoryIndex  = 0;
+			Slot->bTaaHistoryValid = false;
+			return nullptr;
+		}
+		Slot->TaaHistoryIndex  = 0;
+		Slot->bTaaHistoryValid = false;
+	}
+	if (bNeedTsr && !(Slot->TsrHistory[0].IsValid() && Slot->TsrHistory[1].IsValid()))
+	{
+		for (std::uint32_t Index = 0; Index < 2u; ++Index)
+		{
+			if (Slot->TsrHistory[Index].IsValid())
+			{
+				RHI->DestroyTexture(Slot->TsrHistory[Index]);
+			}
+			Slot->TsrHistory[Index]      = {};
+			Slot->TsrHistoryState[Index] = Maho::ERHITextureState::Undefined;
+		}
+		if (!CreateHistoryPair("PostProcess.TsrHistory", Slot->TsrHistory))
+		{
+			Slot->TsrHistoryIndex  = 0;
+			Slot->bTsrHistoryValid = false;
+			return nullptr;
+		}
+		Slot->TsrHistoryIndex  = 0;
+		Slot->bTsrHistoryValid = false;
+	}
+	return Slot;
+}
+
+void FPostProcessModule::RejectHistoryFrame(FPostProcessSubmission& Saved) noexcept
+{
+	if (HistoryEpoch != Saved.HistoryEpoch)
+	{
+		// The size-dependent resources were recreated during the failed frame, so the snapshot's handles
+		// are already dead. Discard the failed frame's allocation as well and restore an EMPTY table.
+		DestroyAllHistorySlots();
+		Saved.HistorySlots       = {};
+		Saved.ActiveHistorySlot  = 0;
+		Saved.HistoryUseCounter  = HistoryUseCounter;
+		Saved.HistoryEpoch       = HistoryEpoch;
+		return;
+	}
+
+	FPostProcessSubmission& Current = static_cast<FPostProcessSubmission&>(*this);
+	// 1) Destroy every history texture the failed frame created (absent from the snapshot).
+	for (const FHistoryViewSlot& Slot : Current.HistorySlots)
+	{
+		const Maho::FRHITextureHandle Handles[4] = { Slot.TaaHistory[0], Slot.TaaHistory[1],
+			Slot.TsrHistory[0], Slot.TsrHistory[1] };
+		for (const Maho::FRHITextureHandle Handle : Handles)
+		{
+			if (Handle.IsValid() && !HistoryStateHasHandle(Saved, Handle) && RHI != nullptr)
+			{
+				RHI->DestroyTexture(Handle);
+			}
+		}
+	}
+
+	// 2) A snapshotted slot whose textures were evicted by the failed frame cannot be restored; drop it
+	//    (and any of its handles that survived) instead of resurrecting a stale handle.
+	for (FHistoryViewSlot& Slot : Saved.HistorySlots)
+	{
+		if (!Slot.bUsed)
+		{
+			continue;
+		}
+		const Maho::FRHITextureHandle Handles[4] = { Slot.TaaHistory[0], Slot.TaaHistory[1],
+			Slot.TsrHistory[0], Slot.TsrHistory[1] };
+		bool bMissing = false;
+		for (const Maho::FRHITextureHandle Handle : Handles)
+		{
+			if (Handle.IsValid() && !HistoryStateHasHandle(Current, Handle))
+			{
+				bMissing = true;
+				break;
+			}
+		}
+		if (!bMissing)
+		{
+			continue;
+		}
+		for (const Maho::FRHITextureHandle Handle : Handles)
+		{
+			if (Handle.IsValid() && HistoryStateHasHandle(Current, Handle) && RHI != nullptr)
+			{
+				RHI->DestroyTexture(Handle);
+			}
+		}
+		Slot = {};
+	}
 }
 
 bool FPostProcessModule::EnsureStaticResources()
@@ -1357,33 +1665,12 @@ Maho::FRHITextureDesc MakeBloomDesc(std::uint32_t InWidth, std::uint32_t InHeigh
 
 void FPostProcessModule::ReleaseSizeDependent(Maho::IRHI& Rhi)
 {
-	// The TAA history pair is size-dependent as well: a resize invalidates every texel of it, so it is
-	// destroyed here and re-created (and re-initialised by the reset path) on the next frame.
-	for (std::uint32_t Index = 0; Index < 2u; ++Index)
-	{
-		if (TaaHistory[Index].IsValid())
-		{
-			Rhi.DestroyTexture(TaaHistory[Index]);
-		}
-		TaaHistory[Index]      = {};
-		TaaHistoryState[Index] = Maho::ERHITextureState::Undefined;
-	}
-	TaaHistoryIndex  = 0;
-	bTaaHistoryValid = false;
-
-	// The TSR pair (W3.1) is size-dependent in exactly the same way: a resize invalidates every texel of
-	// it, so it dies here and is re-created -- and re-initialised by the reset path -- on the next frame.
-	for (std::uint32_t Index = 0; Index < 2u; ++Index)
-	{
-		if (TsrHistory[Index].IsValid())
-		{
-			Rhi.DestroyTexture(TsrHistory[Index]);
-		}
-		TsrHistory[Index]      = {};
-		TsrHistoryState[Index] = Maho::ERHITextureState::Undefined;
-	}
-	TsrHistoryIndex  = 0;
-	bTsrHistoryValid = false;
+	// The temporal history pairs are size-dependent as well: a resize invalidates every texel of EVERY
+	// view's history, so all slots are destroyed here and re-created (and re-initialised by the reset
+	// path) on the next frame. The epoch bump lets a `TrackFrame` rollback tell that a snapshot's handles
+	// predate this wipe and must not be restored.
+	DestroyAllHistorySlots();
+	++HistoryEpoch;
 	TsrInternalWidth  = 0;
 	TsrInternalHeight = 0;
 
@@ -1495,47 +1782,28 @@ bool FPostProcessModule::EnsureGpuResources(std::uint32_t InWidth, std::uint32_t
 		return false;
 	}
 
-	// ── The TAA history ping-pong pair (`R16G16B16A16_SFloat`, the SAME format as the HDR scene) ─────
+	// ── The default view's TAA history pair (`R16G16B16A16_SFloat`, the SAME format as the HDR scene) ─
 	//
 	// Created eagerly (not lazily on the first TAA frame) so `ShouldRunTaa` never has to guess whether the
 	// pass CAN run: two window-sized RGBA16 images are a rounding error next to the Bloom pyramid this
 	// function already allocates, and a lazy path would silently disable TAA on its very first frame --
-	// the one frame that has to initialise the history.
-	for (std::uint32_t Index = 0; Index < 2u; ++Index)
+	// the one frame that has to initialise the history. Every other `HistoryViewId` (and every TSR pair,
+	// including view 0's) is allocated on first use by `EnsureHistoryViewSlot`, so a single-view project
+	// pays exactly what it paid before the per-view isolation existed.
+	if (EnsureHistoryViewSlot(0u, true, false) == nullptr)
 	{
-		Maho::FRHITextureDesc History = MakeBloomDesc(Width, Height, "PostProcess.TaaHistory");
-		// `TransferSrc` is what lets a test (or a capture) read the history back; `Storage` is the resolve
-		// target and `Sampled` is how the NEXT frame reads it.
-		History.Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::Storage
-			| Maho::ERHITextureUsage::TransferSrc;
-		TaaHistory[Index] = RHI->CreateTexture(History);
-		if (!TaaHistory[Index].IsValid())
-		{
-			MAHO_LOG_ERROR("PostProcess", "the TAA history texture {} creation failed", Index);
-			ReleaseSizeDependent(*RHI);
-			return false;
-		}
-		TaaHistoryState[Index] = Maho::ERHITextureState::Undefined;
+		MAHO_LOG_ERROR("PostProcess", "the default TAA history pair creation failed");
+		ReleaseSizeDependent(*RHI);
+		return false;
 	}
-	TaaHistoryIndex  = 0;
-	bTaaHistoryValid = false;
-
-	// ── The TSR ping-pong pair (W3.1) is created LAZILY, by `EnsureTsrHistory` ────────────────────────
-	//
-	// Deliberately NOT here: two more full-resolution `R16G16B16A16_SFloat` targets are 133 MB at 4K, and a
-	// project that never sets `AntiAliasingType = Tsr` must not pay them. The first frame that actually asks
-	// for the mode allocates the pair (and that very frame takes the reset path, so the uninitialised
-	// contents are discarded rather than sampled), which is the same trade-off the TAA pair makes with its
-	// own first frame -- only here the allocation itself is deferred as well.
 
 	Stats.BloomMipCount = Maho::KBloomMipCount;
 	Stats.HistogramBins = Maho::KPostProcessHistogramBins;
 	MAHO_LOG_INFO("PostProcess",
-		"GPU resources fitted to {}x{} (Bloom {}x{} .. {}x{}, TAA history {}x{} x2, TSR history deferred "
-		"until the first Tsr frame at a {}x{} internal scale)",
+		"GPU resources fitted to {}x{} (Bloom {}x{} .. {}x{}, temporal history keyed by HistoryViewId "
+		"with up to {} view slots, TSR internal {}x{})",
 		Width, Height, BloomWidth[0], BloomHeight[0], BloomWidth[Maho::KBloomMipCount - 1u],
-		BloomHeight[Maho::KBloomMipCount - 1u], TaaHistory[0].IsValid() ? Width : 0u,
-		TaaHistory[0].IsValid() ? Height : 0u, TsrInternalWidth, TsrInternalHeight);
+		BloomHeight[Maho::KBloomMipCount - 1u], KHistoryViewSlots, TsrInternalWidth, TsrInternalHeight);
 	return true;
 }
 
@@ -1821,8 +2089,17 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 		return FFrameParamBlocks{};
 	}
 
+	// The reset flag the SHADER sees must be the union the resolve actually acts on: the caller's flags
+	// OR the module's own "this view's history has never been written" state (the very first frame after
+	// `Initialize`, a resize, or the first frame of a new `HistoryViewId`). Without the second term the
+	// first TAA frame would take the accumulate path over a history whose contents were discarded by the
+	// `Undefined -> ShaderRead` transition -- the historical TAA reset leak (TSR already folded it in).
+	const FHistoryViewSlot* HistorySlot = FindHistoryViewSlot(Desc.HistoryViewId);
+	const bool bTaaHistoryValid = HistorySlot != nullptr && HistorySlot->bTaaHistoryValid;
+	const bool bTsrHistoryValid = HistorySlot != nullptr && HistorySlot->bTsrHistoryValid;
+
 	Maho::FTaaGpuParams TaaBlock{};
-	FillTaaGpuParams(Desc, bTaaReset, TaaBlock);
+	FillTaaGpuParams(Desc, bTaaReset || !bTaaHistoryValid, TaaBlock);
 	if (!RHI->UploadBuffer(Blocks.Taa,
 			std::as_bytes(std::span<const Maho::FTaaGpuParams>(&TaaBlock, 1))))
 	{
@@ -1831,10 +2108,7 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 	}
 
 	Maho::FTsrGpuParams TsrBlock{};
-	// The reset flag the SHADER sees must be the union `RecordTsr` acts on: the caller's flags OR the
-	// module's own "the pair has never been written" state (the very first frame after `Initialize` or a
-	// resize). Without the second term that frame would take the accumulate path over a history whose
-	// contents were discarded by the `Undefined -> ShaderRead` transition.
+	// The same union for TSR, keyed by this frame's `HistoryViewId`.
 	FillTsrGpuParams(Desc, bTaaReset || !bTsrHistoryValid, TsrBlock);
 	if (!RHI->UploadBuffer(Blocks.Tsr,
 			std::as_bytes(std::span<const Maho::FTsrGpuParams>(&TsrBlock, 1))))
@@ -2118,18 +2392,25 @@ void FPostProcessModule::RecordFxaa(Maho::IRHICommandList& List, Maho::FRHIBuffe
 }
 
 Maho::FRHITextureHandle FPostProcessModule::RecordTaa(Maho::IRHICommandList& List,
-	Maho::FRHIBufferHandle TaaBlock, const Maho::FPostProcessFrameDesc& Desc)
+	Maho::FRHIBufferHandle TaaBlock, const Maho::FPostProcessFrameDesc& Desc,
+	std::uint32_t HistorySlot)
 {
-	// The reset decision is made ONCE, here, and it is the union of every reason the history cannot be
-	// trusted: the caller's own reset flag (the params block OR the frame's), the module's "the history
-	// has never been written" flag (a fresh init / a resize, both of which destroy the pair), and the
-	// caller's `Desc.bResetTaaHistory`.
-	const bool bReset = Params.Taa.bResetHistory || Desc.bResetTaaHistory || !bTaaHistoryValid;
+	if (HistorySlot >= KHistoryViewSlots || !HistorySlots[HistorySlot].bUsed)
+	{
+		return {};
+	}
+	FHistoryViewSlot& Slot = HistorySlots[HistorySlot];
 
-	const std::uint32_t ReadIndex  = TaaHistoryIndex;
-	const std::uint32_t WriteIndex = (TaaHistoryIndex + 1u) & 1u;
-	const Maho::FRHITextureHandle ReadTexture  = TaaHistory[ReadIndex];
-	const Maho::FRHITextureHandle WriteTexture = TaaHistory[WriteIndex];
+	// The reset decision is made ONCE, here, and it is the union of every reason THIS VIEW's history
+	// cannot be trusted: the caller's own reset flag (the params block OR the frame's), and the slot's
+	// "the history has never been written" flag (a fresh init / a resize / the first frame of a new
+	// `HistoryViewId`, all of which create or clear the pair).
+	const bool bReset = Params.Taa.bResetHistory || Desc.bResetTaaHistory || !Slot.bTaaHistoryValid;
+
+	const std::uint32_t ReadIndex  = Slot.TaaHistoryIndex;
+	const std::uint32_t WriteIndex = (Slot.TaaHistoryIndex + 1u) & 1u;
+	const Maho::FRHITextureHandle ReadTexture  = Slot.TaaHistory[ReadIndex];
+	const Maho::FRHITextureHandle WriteTexture = Slot.TaaHistory[WriteIndex];
 	if (!ReadTexture.IsValid() || !WriteTexture.IsValid() || !TaaBlock.IsValid())
 	{
 		return {};
@@ -2149,9 +2430,10 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTaa(Maho::IRHICommandList& Lis
 	// and the kernel's branch is transparent to the validator, so an `Undefined` layout would be an error
 	// even though the texel is never sampled. Coming from `Undefined` discards the contents, which is
 	// exactly right for a reset.
-	List.TransitionTexture(ReadTexture, TaaHistoryState[ReadIndex], Maho::ERHITextureState::ShaderRead);
-	TaaHistoryState[ReadIndex] = Maho::ERHITextureState::ShaderRead;
-	List.TransitionTexture(WriteTexture, TaaHistoryState[WriteIndex],
+	List.TransitionTexture(ReadTexture, Slot.TaaHistoryState[ReadIndex],
+		Maho::ERHITextureState::ShaderRead);
+	Slot.TaaHistoryState[ReadIndex] = Maho::ERHITextureState::ShaderRead;
+	List.TransitionTexture(WriteTexture, Slot.TaaHistoryState[WriteIndex],
 		Maho::ERHITextureState::StorageWrite);
 
 	List.BindComputePipeline(TaaPipeline);
@@ -2167,11 +2449,12 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTaa(Maho::IRHICommandList& Lis
 	List.Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1u);
 	List.TransitionTexture(WriteTexture, Maho::ERHITextureState::StorageWrite,
 		Maho::ERHITextureState::ShaderRead);
-	TaaHistoryState[WriteIndex] = Maho::ERHITextureState::ShaderRead;
+	Slot.TaaHistoryState[WriteIndex] = Maho::ERHITextureState::ShaderRead;
 
 	// The image the chain consumes this frame is the one just written; the pair swaps.
-	TaaHistoryIndex  = WriteIndex;
-	bTaaHistoryValid = true;
+	Slot.TaaHistoryIndex  = WriteIndex;
+	Slot.bTaaHistoryValid = true;
+	ActiveHistorySlot     = HistorySlot;
 	++Stats.TaaPasses;
 	if (bReset)
 	{
@@ -2181,18 +2464,24 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTaa(Maho::IRHICommandList& Lis
 }
 
 Maho::FRHITextureHandle FPostProcessModule::RecordTsr(Maho::IRHICommandList& List,
-	Maho::FRHIBufferHandle TsrBlock, const Maho::FPostProcessFrameDesc& Desc)
+	Maho::FRHIBufferHandle TsrBlock, const Maho::FPostProcessFrameDesc& Desc,
+	std::uint32_t HistorySlot)
 {
-	// The reset decision mirrors `RecordTaa`'s exactly: the caller's own flags (the params block OR the
-	// frame's) folded together with the module's "the history has never been written" state (a fresh init /
-	// a resize, both of which destroy the pair). A shared flag is the right thing here -- a camera cut must
-	// drop BOTH temporal histories, and there is only ever one of them running per frame.
-	const bool bReset = Params.Taa.bResetHistory || Desc.bResetTaaHistory || !bTsrHistoryValid;
+	if (HistorySlot >= KHistoryViewSlots || !HistorySlots[HistorySlot].bUsed)
+	{
+		return {};
+	}
+	FHistoryViewSlot& Slot = HistorySlots[HistorySlot];
 
-	const std::uint32_t           ReadIndex    = TsrHistoryIndex;
-	const std::uint32_t           WriteIndex   = (TsrHistoryIndex + 1u) & 1u;
-	const Maho::FRHITextureHandle ReadTexture  = TsrHistory[ReadIndex];
-	const Maho::FRHITextureHandle WriteTexture = TsrHistory[WriteIndex];
+	// The reset decision mirrors `RecordTaa`'s exactly, but against THIS VIEW's TSR slot: the caller's own
+	// flags (the params block OR the frame's) folded together with the slot's "the history has never been
+	// written" state (a fresh init / a resize / the first frame of a new `HistoryViewId`).
+	const bool bReset = Params.Taa.bResetHistory || Desc.bResetTaaHistory || !Slot.bTsrHistoryValid;
+
+	const std::uint32_t           ReadIndex    = Slot.TsrHistoryIndex;
+	const std::uint32_t           WriteIndex   = (Slot.TsrHistoryIndex + 1u) & 1u;
+	const Maho::FRHITextureHandle ReadTexture  = Slot.TsrHistory[ReadIndex];
+	const Maho::FRHITextureHandle WriteTexture = Slot.TsrHistory[WriteIndex];
 	if (!ReadTexture.IsValid() || !WriteTexture.IsValid() || !TsrBlock.IsValid()
 		|| !TsrPipeline.IsValid())
 	{
@@ -2216,9 +2505,10 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTsr(Maho::IRHICommandList& Lis
 	// the kernel's branch is transparent to the validator, so an `Undefined` layout would be an error even
 	// though the texel is never sampled. Coming from `Undefined` discards the contents, which is exactly
 	// right for a reset.
-	List.TransitionTexture(ReadTexture, TsrHistoryState[ReadIndex], Maho::ERHITextureState::ShaderRead);
-	TsrHistoryState[ReadIndex] = Maho::ERHITextureState::ShaderRead;
-	List.TransitionTexture(WriteTexture, TsrHistoryState[WriteIndex],
+	List.TransitionTexture(ReadTexture, Slot.TsrHistoryState[ReadIndex],
+		Maho::ERHITextureState::ShaderRead);
+	Slot.TsrHistoryState[ReadIndex] = Maho::ERHITextureState::ShaderRead;
+	List.TransitionTexture(WriteTexture, Slot.TsrHistoryState[WriteIndex],
 		Maho::ERHITextureState::StorageWrite);
 
 	List.BindComputePipeline(TsrPipeline);
@@ -2234,11 +2524,12 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTsr(Maho::IRHICommandList& Lis
 	List.Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1u);
 	List.TransitionTexture(WriteTexture, Maho::ERHITextureState::StorageWrite,
 		Maho::ERHITextureState::ShaderRead);
-	TsrHistoryState[WriteIndex] = Maho::ERHITextureState::ShaderRead;
+	Slot.TsrHistoryState[WriteIndex] = Maho::ERHITextureState::ShaderRead;
 
 	// The image the chain consumes this frame is the one just written; the pair swaps.
-	TsrHistoryIndex  = WriteIndex;
-	bTsrHistoryValid = true;
+	Slot.TsrHistoryIndex  = WriteIndex;
+	Slot.bTsrHistoryValid = true;
+	ActiveHistorySlot     = HistorySlot;
 	++Stats.TsrPasses;
 	if (bHasInternal)
 	{
@@ -2262,16 +2553,19 @@ bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, Maho::FRHIBuff
 	// `Scene` is therefore whatever the resolve produced, or the caller's own HDR image when neither ran
 	// (the pre-W1B.3 behaviour, byte for byte: no extra allocation, no extra dispatch).
 	Maho::FRHITextureHandle Scene = Desc.SceneColor;
+	const std::uint32_t HistorySlot = FindHistoryViewSlotIndex(Desc.HistoryViewId);
 	if (ShouldRunTsr(Desc))
 	{
-		if (const Maho::FRHITextureHandle Resolved = RecordTsr(List, TsrBlock, Desc); Resolved.IsValid())
+		if (const Maho::FRHITextureHandle Resolved = RecordTsr(List, TsrBlock, Desc, HistorySlot);
+			Resolved.IsValid())
 		{
 			Scene = Resolved;
 		}
 	}
 	else if (ShouldRunTaa(Desc))
 	{
-		if (const Maho::FRHITextureHandle Resolved = RecordTaa(List, TaaBlock, Desc); Resolved.IsValid())
+		if (const Maho::FRHITextureHandle Resolved = RecordTaa(List, TaaBlock, Desc, HistorySlot);
+			Resolved.IsValid())
 		{
 			Scene = Resolved;
 		}
@@ -2333,17 +2627,18 @@ bool FPostProcessModule::RecordPostProcess(Maho::IRHI& Rhi, Maho::IRHICommandLis
 	// `SetParams` may have moved `Tsr.RenderScale` since the last resize, so the internal extent the host
 	// is told about is re-derived here, once per frame, before any TSR block is filled from it.
 	RefreshTsrInternalExtent();
-	// The TSR history pair is allocated on the FIRST frame that actually asks for the mode (see
-	// `EnsureTsrHistory`): a project that never enables TSR pays nothing for it. A failed allocation is not
-	// fatal -- `RecordTsr` then answers "no resolve" and the chain keeps the caller's scene colour.
-	if (Params.AntiAliasingType == Maho::EAntiAliasingType::Tsr && Params.Tsr.bEnabled)
+	// Each view's temporal history is allocated on the FIRST frame that actually asks for that mode:
+	// a project that never enables TSR pays nothing for it, and a second `HistoryViewId` pays nothing
+	// until its own first frame (which takes the reset path). A failed allocation is not fatal --
+	// `RecordTaa` / `RecordTsr` then answer "no resolve" and the chain keeps the caller's scene colour.
+	const bool bWantTaa = ShouldRunTaa(Desc);
+	const bool bWantTsr = ShouldRunTsr(Desc);
+	if (bWantTaa || bWantTsr)
 	{
-		(void)EnsureTsrHistory();
+		(void)EnsureHistoryViewSlot(Desc.HistoryViewId, bWantTaa, bWantTsr);
 	}
-	// `bResetExposure` is the caller asking for a snap (a scene cut / a camera teleport), so it is ORed
-	// with the module's own "the buffer has never been written" flag. The TAA reset has the same pair of
-	// sources (`Params.Taa.bResetHistory` OR the frame's own flag) plus the module's "uninitialised
-	// history" state, which `RecordTaa` folds in because it owns the ping-pong pair.
+	// `bResetExposure` is the caller asking for a snap (a scene cut / a camera teleport), so it is ORed	// with the module's own "the buffer has never been written" flag. The TAA / TSR reset flags fold in
+	// the per-view "this slot's history has never been written" state inside `AcquireParamBlocks`.
 	const FFrameParamBlocks Blocks = AcquireParamBlocks(Desc,
 		bExposureNeedsInit || Desc.bResetExposure, Params.Taa.bResetHistory || Desc.bResetTaaHistory);
 	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
@@ -2363,7 +2658,7 @@ bool FPostProcessModule::RecordPostProcess(Maho::IRHI& Rhi, Maho::IRHICommandLis
 void FPostProcessModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
 {
 	if (bTrackingFrame) return;
-	Graph.OnFrameSubmitted([this, Saved = static_cast<FPostProcessSubmission&>(*this), PriorImage = TaaHistory[0]]
+	Graph.OnFrameSubmitted([this, Saved = static_cast<FPostProcessSubmission&>(*this)]
 		(const Maho::FRHIFrameReceipt& Receipt) mutable
 	{
 		bTrackingFrame = false;
@@ -2371,20 +2666,20 @@ void FPostProcessModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
 		{
 			// A resized pyramid cannot regain its old images. Independent
 			// histogram and exposure buffers still have their previous states.
-			if (TaaHistory[0] != PriorImage)
+			if (HistoryEpoch != Saved.HistoryEpoch)
 			{
 				Saved.bFrameValid = false;
 				Saved.CurrentFrame = {};
 				for (auto& Read : Saved.bBloomDownRead) Read = false;
 				for (auto& Read : Saved.bBloomUpRead) Read = false;
 				Saved.IntermediateState = Maho::ERHITextureState::Undefined;
-				for (auto& State : Saved.TaaHistoryState) State = Maho::ERHITextureState::Undefined;
-				for (auto& State : Saved.TsrHistoryState) State = Maho::ERHITextureState::Undefined;
-				Saved.TaaHistoryIndex = Saved.TsrHistoryIndex = 0;
-				Saved.bTaaHistoryValid = Saved.bTsrHistoryValid = false;
 				Saved.Stats.TsrInternalWidth = TsrInternalWidth;
 				Saved.Stats.TsrInternalHeight = TsrInternalHeight;
 			}
+			// Roll the per-`HistoryViewId` slot table back too: textures the failed frame created are
+			// destroyed, a snapshotted slot whose handles were evicted / resized is dropped instead of
+			// being resurrected as a stale handle.
+			RejectHistoryFrame(Saved);
 			static_cast<FPostProcessSubmission&>(*this) = Saved;
 		}
 	});
@@ -2427,9 +2722,11 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 	// The graph path must publish the same internal extent the explicit path does (`SetParams` may have moved
 	// `Tsr.RenderScale` since the last resize), and allocate the TSR pair the pass is about to need.
 	RefreshTsrInternalExtent();
-	if (Params.AntiAliasingType == Maho::EAntiAliasingType::Tsr && Params.Tsr.bEnabled)
+	const bool bWantTaa = ShouldRunTaa(Desc);
+	const bool bWantTsr = ShouldRunTsr(Desc);
+	if (bWantTaa || bWantTsr)
 	{
-		(void)EnsureTsrHistory();
+		(void)EnsureHistoryViewSlot(Desc.HistoryViewId, bWantTaa, bWantTsr);
 	}
 	// The same two blocks the explicit path uploads. The TAA inputs (`DepthTexture`, the matrices, the
 	// jitter) come from whatever the host published through `SetFrameDesc`, because the frame graph knows

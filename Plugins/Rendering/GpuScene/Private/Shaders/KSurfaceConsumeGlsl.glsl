@@ -181,7 +181,7 @@ void main() {
     if (index<vfWork.Count) {
         uint pixel=vfWork.Phase+index;
         if (pixel==0u) {
-            srStore(0u,uvec4(SR_VERSION,vfWork.View,vfWork.Width,vfWork.Height));
+            srStore(0u,uvec4(SR_VERSION,vfWork.View,drWidth(),drHeight()));
             srStore(4u,uvec4(vfDisplay(),vfInstallation()));
             srReport[8]=vfWork.TextureLo;
             srReport[9]=vfWork.TextureHi;

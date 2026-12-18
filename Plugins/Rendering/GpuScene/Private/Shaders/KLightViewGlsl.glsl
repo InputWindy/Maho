@@ -18,6 +18,9 @@ bool lgIntersectsView(uint row) {
     if (p.z+r+e<nearZ || p.z-r-e>farZ) return false;
     vec2 scale=abs(vec2(lgWork.ScaleX,lgWork.ScaleY));
     vec2 limit=p.zz+(r+e)*sqrt(vec2(1.0)+scale*scale);
+    // The raster side planes include p.z*jitterNdc. Retain a light whose
+    // jittered projection could still touch the view; zero jitter skips.
+    if (lgWork.PackedJitter!=0u) limit+=abs(p.zz)*abs(lgJitterNdc());
     return !any(greaterThan(abs(p.xy)*scale,limit));
 }
 

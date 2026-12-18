@@ -32,7 +32,9 @@ vec3 surfaceLinearError(mat3 m,vec3 v,DrTerms terms,vec3 value) {
 
 SurfacePair surfaceProject(VcTransform t,vec3 translationError,vec3 local) {
     DrProjection p;
-    vec3 clip=drProject(t,local,p).xyw;
+    // The residual compensates the unjittered raster projection; the
+    // sub-pixel offset moves the sample point instead (surfaceGradient).
+    vec3 clip=drProjectNoJitter(t,local,p).xyw;
     precise vec3 relativeError=surfaceLinearError(t.axes,local,p.model,p.displacement)
                               +translationError+surfaceSumError(p.displacement,t.translation,p.relative);
     mat3 view=vcView();
@@ -100,8 +102,12 @@ bool surfaceGradient(GsInstance instance,vec3 local[3],vec2 center,out SurfaceWe
     // Clear both extent divisors before the quotient. The centered
     // coordinates (2*pixel+1-extent) are exact integers and d/dpixel
     // contributes a factor of two, including on odd and one-pixel axes.
-    vec2 extent=vec2(vfWork.Width,vfWork.Height);
-    precise vec2 q=center*2.0-extent;
+    // The sample's unjittered NDC uses the pixel center minus the jitter,
+    // exactly as the raster vertex adds +jitterNdc*w to its clip position.
+    vec2 extent=vec2(drWidth(),drHeight());
+    precise vec2 q;
+    if (vfWork.PackedJitter!=0u) q=(center-unpackSnorm2x16(vfWork.PackedJitter))*2.0-extent;
+    else q=center*2.0-extent;
     x=surfaceSubtract(surfaceProduct(x,SurfacePair(extent.xxx,vec3(0.0))),
                       surfaceProduct(z,SurfacePair(q.xxx,vec3(0.0))));
     y=surfaceSubtract(surfaceProduct(y,SurfacePair(extent.yyy,vec3(0.0))),

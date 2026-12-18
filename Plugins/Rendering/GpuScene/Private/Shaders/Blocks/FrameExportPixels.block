@@ -1,0 +1,3 @@
+block FrameExportPixels buffer readonly binding 13 cppprefix FrameExportPixels;
+
+uint Words[] as fePixels;

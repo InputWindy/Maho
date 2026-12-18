@@ -3,6 +3,11 @@
 
 #include <GeometryBuilder/GeometrySimplify.h>
 
+#include <cmath>
+#include <cstring>
+#include <set>
+#include <tuple>
+
 namespace
 {
 using namespace Maho;
@@ -397,8 +402,483 @@ void Numerics(Test::FCaseContext& Context)
 	MAHO_TEST_REQUIRE(Context, Q.Optimize<4>(Point));
 	MAHO_TEST_CHECK(Context, Point.X == 0.25 && Point.Y == 5 && Point.Z == 3);
 }
+double OpenPerimeter(const FCluster& Mesh, U32 Section)
+{
+	using FEdge = std::tuple<float, float, float, float, float, float>;
+	std::set<FEdge> Edges;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate) continue;
+		for (U32 J = 0; J < 3; ++J)
+		{
+			const FVec3 A = Mesh.Vertices[T.Indices[J]].Position;
+			const FVec3 B = Mesh.Vertices[T.Indices[(J + 1) % 3]].Position;
+			Edges.emplace(A.X, A.Y, A.Z, B.X, B.Y, B.Z);
+		}
+	}
+	double Perimeter = 0;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate || T.SectionIndex != Section) continue;
+		for (U32 J = 0; J < 3; ++J)
+		{
+			const FVec3 A = Mesh.Vertices[T.Indices[J]].Position;
+			const FVec3 B = Mesh.Vertices[T.Indices[(J + 1) % 3]].Position;
+			if (Edges.contains(FEdge{ B.X, B.Y, B.Z, A.X, A.Y, A.Z })) continue;
+			const double X = double(B.X)-A.X, Y = double(B.Y)-A.Y, Z = double(B.Z)-A.Z;
+			Perimeter += std::sqrt(X*X + Y*Y + Z*Z);
+		}
+	}
+	return Perimeter;
+}
+
+U32 CrossSectionEdges(const FCluster& Mesh, U32 Section)
+{
+	using FEdge = std::tuple<float, float, float, float, float, float>;
+	std::set<FEdge> Edges;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate || T.SectionIndex == Section) continue;
+		for (U32 J = 0; J < 3; ++J)
+		{
+			const FVec3 A = Mesh.Vertices[T.Indices[J]].Position;
+			const FVec3 B = Mesh.Vertices[T.Indices[(J + 1) % 3]].Position;
+			Edges.emplace(A.X, A.Y, A.Z, B.X, B.Y, B.Z);
+		}
+	}
+	U32 Count = 0;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate || T.SectionIndex != Section) continue;
+		for (U32 J = 0; J < 3; ++J)
+		{
+			const FVec3 A = Mesh.Vertices[T.Indices[J]].Position;
+			const FVec3 B = Mesh.Vertices[T.Indices[(J + 1) % 3]].Position;
+			if (Edges.contains(FEdge{ B.X, B.Y, B.Z, A.X, A.Y, A.Z })) ++Count;
+		}
+	}
+	return Count;
+}
+
+double MeshArea(const FCluster& Mesh)
+{
+	double Area = 0;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate) continue;
+		const FVec3 A = Mesh.Vertices[T.Indices[0]].Position;
+		const FVec3 B = Mesh.Vertices[T.Indices[1]].Position;
+		const FVec3 C = Mesh.Vertices[T.Indices[2]].Position;
+		const double X = double(B.X)-A.X, Y = double(B.Y)-A.Y, Z = double(B.Z)-A.Z;
+		const double P = double(C.X)-A.X, Q = double(C.Y)-A.Y, S = double(C.Z)-A.Z;
+		const double NX = Y*S-Z*Q, NY = Z*P-X*S, NZ = X*Q-Y*P;
+		Area += 0.5 * std::sqrt(NX*NX + NY*NY + NZ*NZ);
+	}
+	return Area;
+}
+
+bool SamePoint(const FVec3& A, const FVec3& B)
+{
+	return A.X == B.X && A.Y == B.Y && A.Z == B.Z;
+}
+
+bool SameShading(const FVertex& A, const FVertex& B)
+{
+	return A.SectionIndex == B.SectionIndex
+		&& !std::memcmp(&A.Normal, &B.Normal, sizeof(A.Normal))
+		&& !std::memcmp(&A.Tangent, &B.Tangent, sizeof(A.Tangent))
+		&& !std::memcmp(&A.Uv0, &B.Uv0, sizeof(A.Uv0))
+		&& !std::memcmp(A.Aux.data(), B.Aux.data(), sizeof(A.Aux));
+}
+
+bool SameGeometry(const FReduction& A, const FReduction& B)
+{
+	if (A.Mesh.Vertices.size() != B.Mesh.Vertices.size()
+		|| A.Mesh.Triangles.size() != B.Mesh.Triangles.size()
+		|| A.Witnesses.size() != B.Witnesses.size()) return false;
+	for (std::size_t I = 0; I < A.Mesh.Vertices.size(); ++I)
+	{
+		const auto& X = A.Mesh.Vertices[I];
+		const auto& Y = B.Mesh.Vertices[I];
+		if (X.SourceVertex != Y.SourceVertex || X.PositionId != Y.PositionId
+			|| !SamePoint(X.Position, Y.Position) || !SameShading(X, Y)) return false;
+	}
+	for (std::size_t I = 0; I < A.Mesh.Triangles.size(); ++I)
+	{
+		const auto& X = A.Mesh.Triangles[I];
+		const auto& Y = B.Mesh.Triangles[I];
+		if (X.SectionIndex != Y.SectionIndex || X.SourceTriangle != Y.SourceTriangle
+			|| X.Indices != Y.Indices || X.bDegenerate != Y.bDegenerate) return false;
+	}
+	for (std::size_t I = 0; I < A.Witnesses.size(); ++I)
+	{
+		const auto& X = A.Witnesses[I];
+		const auto& Y = B.Witnesses[I];
+		if (X.Triangle != Y.Triangle || X.Corners != Y.Corners || X.Deleted != Y.Deleted) return false;
+	}
+	return true;
+}
+
+bool AllFinite(const FCluster& Mesh)
+{
+	for (const auto& V : Mesh.Vertices)
+		if (!std::isfinite(V.Position.X) || !std::isfinite(V.Position.Y)
+			|| !std::isfinite(V.Position.Z)) return false;
+	return true;
+}
+
+bool HasDuplicatePositions(const FCluster& Mesh)
+{
+	std::set<std::tuple<float, float, float>> Seen;
+	for (const auto& V : Mesh.Vertices)
+		if (!Seen.emplace(V.Position.X, V.Position.Y, V.Position.Z).second) return true;
+	return false;
+}
+
+U32 AttributeSeamEdges(const FCluster& Mesh)
+{
+	U32 Count = 0;
+	for (const auto& T : Mesh.Triangles)
+	{
+		if (T.bDegenerate) continue;
+		for (U32 J = 0; J < 3; ++J)
+		{
+			const FVertex& A = Mesh.Vertices[T.Indices[J]];
+			const FVertex& B = Mesh.Vertices[T.Indices[(J + 1) % 3]];
+			bool bHasReverse = false, bDifferent = false;
+			for (const auto& U : Mesh.Triangles)
+			{
+				if (U.bDegenerate) continue;
+				for (U32 K = 0; K < 3; ++K)
+				{
+					const FVertex& C = Mesh.Vertices[U.Indices[K]];
+					const FVertex& D = Mesh.Vertices[U.Indices[(K + 1) % 3]];
+					if (!SamePoint(C.Position, B.Position) || !SamePoint(D.Position, A.Position)) continue;
+					bHasReverse = true;
+					if (!SameShading(B, C) || !SameShading(A, D)) bDifferent = true;
+				}
+			}
+			if (bHasReverse && bDifferent) ++Count;
+		}
+	}
+	return Count;
+}
+
+void PreserveArea(Test::FCaseContext& Context)
+{
+	const FSimplifyOptions Preserve{ true };
+	const auto MakeFan = [](U32 N)
+	{
+		FCluster C;
+		std::vector<FVertex> V(N + 1);
+		for (U32 I = 0; I < N; ++I)
+		{
+			const float X = static_cast<float>(std::cos(2.0 * 3.141592653589793 * I / N));
+			const float Y = static_cast<float>(std::sin(2.0 * 3.141592653589793 * I / N));
+			V[I].PositionId = I;
+			V[I].Position = { X, Y, 0 };
+			V[I].Normal = { 0, 0, 1 };
+			V[I].Uv0 = { X, Y };
+		}
+		V[N].PositionId = N;
+		V[N].Normal = { 0, 0, 1 };
+		for (U32 I = 0; I < N; ++I) Append(C, V[I], V[(I + 1) % N], V[N]);
+		return C;
+	};
+	const auto MakeBlade = []()
+	{
+		FCluster C;
+		FVertex V[4];
+		for (U32 I = 0; I < 4; ++I)
+		{
+			V[I].PositionId = I;
+			V[I].Normal = { 0, 0, -1 };
+		}
+		V[0].Position = { 0, 0, 0 };
+		V[1].Position = { 0, 100, 0 };
+		V[2].Position = { 1, 0, 0 };
+		V[3].Position = { 0.5f, -0.5f, 0 };
+		for (U32 I = 0; I < 4; ++I) V[I].Uv0 = { V[I].Position.X, V[I].Position.Y };
+		Append(C, V[0], V[1], V[2]);
+		Append(C, V[0], V[2], V[3]);
+		return C;
+	};
+	const auto MakeCube = []()
+	{
+		FCluster C;
+		FVertex V[8];
+		for (U32 I = 0; I < 8; ++I)
+		{
+			V[I].PositionId = I;
+			V[I].Position = { (I & 1) ? 1.f : -1.f, (I & 2) ? 1.f : -1.f, (I & 4) ? 1.f : -1.f };
+			V[I].Normal = { V[I].Position.X, V[I].Position.Y, V[I].Position.Z };
+			V[I].Uv0 = { V[I].Position.X, V[I].Position.Y };
+		}
+		const U32 Q[][4] = { {0,2,3,1}, {4,5,7,6}, {0,1,5,4}, {2,6,7,3}, {0,4,6,2}, {1,3,7,5} };
+		for (const auto& F : Q)
+		{
+			Append(C, V[F[0]], V[F[1]], V[F[2]]);
+			Append(C, V[F[0]], V[F[2]], V[F[3]]);
+		}
+		return C;
+	};
+	const auto MakeSpike = []()
+	{
+		FCluster C;
+		FVertex V[4];
+		const FVec3 P[4] = { {-0.01f,-0.01f,0}, {0.01f,-0.01f,0}, {0,-0.01f,0.01f}, {0,100,0} };
+		for (U32 I = 0; I < 4; ++I)
+		{
+			V[I].PositionId = I;
+			V[I].Position = P[I];
+			V[I].Normal = { 0, 1, 0 };
+			V[I].Uv0 = { P[I].X, P[I].Z };
+		}
+		Append(C, V[0], V[3], V[1]);
+		Append(C, V[1], V[3], V[2]);
+		Append(C, V[2], V[3], V[0]);
+		return C;
+	};
+	const auto MakeSplitFan = []()
+	{
+		FCluster C;
+		FVertex V[7];
+		for (U32 I = 0; I < 6; ++I)
+		{
+			const float X = static_cast<float>(std::cos(2.0 * 3.141592653589793 * I / 6));
+			const float Y = static_cast<float>(std::sin(2.0 * 3.141592653589793 * I / 6));
+			V[I].PositionId = I;
+			V[I].Position = { X, Y, 0 };
+			V[I].Normal = { 0, 0, 1 };
+			V[I].Uv0 = { X, Y };
+		}
+		V[6].PositionId = 6;
+		V[6].Normal = { 0, 0, 1 };
+		for (U32 I = 0; I < 6; ++I) Append(C, V[I], V[(I + 1) % 6], V[6]);
+		for (U32 I = 0; I < C.Triangles.size(); ++I)
+		{
+			const U32 S = I < 4 ? 0u : 1u;
+			C.Triangles[I].SectionIndex = S;
+			for (U32 J : C.Triangles[I].Indices) C.Vertices[J].SectionIndex = S;
+		}
+		return C;
+	};
+
+	// (1) Default off is the established collapse result; on expands a
+	// leaf-like open surface and matches an independent perimeter audit.
+	{
+		const FDirectory D = Directory(6, 5);
+		auto Mesh = MakeFan(6);
+		const auto Input = std::span(&Mesh, 1);
+		FReduction Off, OffExplicit, On, OnAgain;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 2, Off));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 2, FSimplifyOptions{}, OffExplicit));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 2, Preserve, On));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, {}, 2, Preserve, OnAgain));
+		MAHO_TEST_CHECK(Context, SameGeometry(Off, OffExplicit));
+		MAHO_TEST_CHECK(Context, !Off.PreserveArea.bApplied && !Off.PreserveArea.bRejected
+			&& Off.PreserveArea.AppliedSection == UINT32_MAX && Off.PreserveArea.MovedNodes == 0);
+		MAHO_TEST_CHECK(Context, On.PreserveArea.bApplied && !On.PreserveArea.bRejected
+			&& On.PreserveArea.AppliedSection == 0 && On.PreserveArea.MovedNodes > 0
+			&& On.PreserveArea.AreaDelta < 0 && On.PreserveArea.RemainingArea > 0
+			&& On.PreserveArea.Perimeter > 0);
+		MAHO_TEST_CHECK(Context, MeshArea(On.Mesh) > MeshArea(Off.Mesh));
+		MAHO_TEST_CHECK(Context, OpenPerimeter(On.Mesh, 0) > OpenPerimeter(Off.Mesh, 0));
+		MAHO_TEST_CHECK(Context, std::abs(On.PreserveArea.Perimeter - OpenPerimeter(Off.Mesh, 0))
+			<= 1e-9 * (std::max)(1.0, On.PreserveArea.Perimeter));
+		MAHO_TEST_CHECK(Context, SameGeometry(On, OnAgain));
+		MAHO_TEST_CHECK(Context, On.PreserveArea.MovedNodes == OnAgain.PreserveArea.MovedNodes
+			&& On.PreserveArea.AreaDelta == OnAgain.PreserveArea.AreaDelta
+			&& On.PreserveArea.RemainingArea == OnAgain.PreserveArea.RemainingArea
+			&& On.PreserveArea.Perimeter == OnAgain.PreserveArea.Perimeter
+			&& On.PreserveArea.DilateDistance == OnAgain.PreserveArea.DilateDistance);
+		MAHO_TEST_CHECK(Context, !SameGeometry(On, Off));
+
+		// (2) Locked positions stay fixed while the pass still moves others.
+		const std::array<U32, 2> Locks{ 0, 1 };
+		FReduction LockedOff, LockedOn;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, Locks, 2, LockedOff));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, Input, Locks, 2, Preserve, LockedOn));
+		MAHO_TEST_CHECK(Context, LockedOn.PreserveArea.bApplied && LockedOn.PreserveArea.MovedNodes > 0
+			&& MeshArea(LockedOn.Mesh) > MeshArea(LockedOff.Mesh));
+		const auto SourcePosition = [&](U32 Id)
+		{
+			for (const auto& V : Mesh.Vertices) if (V.PositionId == Id) return V.Position;
+			return FVec3{};
+		};
+		bool Found0 = false, Found1 = false;
+		for (const auto& V : LockedOn.Mesh.Vertices)
+		{
+			if (V.PositionId == 0)
+			{
+				Found0 = true;
+				MAHO_TEST_CHECK(Context, SamePoint(V.Position, SourcePosition(0)));
+			}
+			if (V.PositionId == 1)
+			{
+				Found1 = true;
+				MAHO_TEST_CHECK(Context, SamePoint(V.Position, SourcePosition(1)));
+			}
+		}
+		MAHO_TEST_CHECK(Context, Found0 && Found1);
+	}
+
+	// (3) Closed cube: zero perimeter is rejected safely. Per-face UV seams
+	// (attribute seams) and cross-section shared edges are not perimeter.
+	{
+		const FDirectory D = Directory(12, 5);
+		auto Cube = MakeCube();
+		FReduction Off, On;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Cube, 1), {}, 8, Off));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Cube, 1), {}, 8, Preserve, On));
+		MAHO_TEST_CHECK(Context, On.PreserveArea.bRejected && !On.PreserveArea.bApplied
+			&& On.PreserveArea.MovedNodes == 0 && On.PreserveArea.Perimeter == 0
+			&& On.PreserveArea.AreaDelta < 0 && On.PreserveArea.RemainingArea > 0);
+		MAHO_TEST_CHECK(Context, OpenPerimeter(Off.Mesh, 0) == 0);
+		MAHO_TEST_CHECK(Context, SameGeometry(Off, On));
+		MAHO_TEST_CHECK(Context, AllFinite(On.Mesh));
+
+		auto Seamed = MakeCube();
+		for (U32 I = 0; I < Seamed.Vertices.size(); ++I)
+			Seamed.Vertices[I].Uv0 = { Seamed.Vertices[I].Uv0.X + 0.01f * (I / 3),
+				Seamed.Vertices[I].Uv0.Y - 0.01f * (I / 3) };
+		MAHO_TEST_CHECK(Context, AttributeSeamEdges(Seamed) > 0);
+		FReduction SeamOff, SeamOn;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Seamed, 1), {}, 8, SeamOff));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Seamed, 1), {}, 8, Preserve, SeamOn));
+		MAHO_TEST_CHECK(Context, SeamOn.PreserveArea.bRejected && !SeamOn.PreserveArea.bApplied
+			&& SeamOn.PreserveArea.Perimeter == 0 && SeamOn.PreserveArea.RemainingArea > 0);
+		MAHO_TEST_CHECK(Context, OpenPerimeter(SeamOff.Mesh, 0) == 0);
+		MAHO_TEST_CHECK(Context, SameGeometry(SeamOff, SeamOn));
+		MAHO_TEST_CHECK(Context, AllFinite(SeamOn.Mesh));
+	}
+
+	// (4) A cross-section seam shared by two sections is an interior edge.
+	{
+		const FDirectory D = []()
+		{
+			FDirectory Out = Directory(6, 5);
+			Out.Sections.push_back(Out.Sections[0]);
+			Out.Sections[1].MaterialSlotIndex = 1;
+			return Out;
+		}();
+		auto Fan = MakeSplitFan();
+		FReduction Off, On;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Fan, 1), {}, 2, Off));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Fan, 1), {}, 2, Preserve, On));
+		MAHO_TEST_CHECK(Context, On.PreserveArea.bApplied && On.PreserveArea.AppliedSection == 0
+			&& On.PreserveArea.MovedNodes > 0);
+		MAHO_TEST_CHECK(Context, CrossSectionEdges(Off.Mesh, 0) > 0);
+		MAHO_TEST_CHECK(Context, std::abs(On.PreserveArea.Perimeter - OpenPerimeter(Off.Mesh, 0))
+			<= 1e-9 * (std::max)(1.0, On.PreserveArea.Perimeter));
+	}
+
+	// (5) Extreme loss beyond four times the remaining area is rejected.
+	{
+		const FDirectory D = Directory(3, 5);
+		auto Mesh = MakeSpike();
+		FReduction Off, On;
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Mesh, 1), {}, 1, Off));
+		MAHO_TEST_REQUIRE(Context, Simplify(D, std::span(&Mesh, 1), {}, 1, Preserve, On));
+		MAHO_TEST_CHECK(Context, On.PreserveArea.bRejected && !On.PreserveArea.bApplied
+			&& On.PreserveArea.MovedNodes == 0);
+		MAHO_TEST_CHECK(Context, On.PreserveArea.RemainingArea > 0
+			&& -On.PreserveArea.AreaDelta > 4.0 * On.PreserveArea.RemainingArea);
+		MAHO_TEST_CHECK(Context, SameGeometry(Off, On));
+		MAHO_TEST_CHECK(Context, AllFinite(On.Mesh));
+	}
+
+	// (6) Fallback Skip deletions never enter the section area ledger.
+	{
+		FCluster Mesh;
+		FVertex V[6];
+		const FVec3 P[6] = { {0,0,0}, {1,0,0}, {0,1,0}, {10,0,0}, {10,1,0}, {10,0,1} };
+		for (U32 I = 0; I < 6; ++I)
+		{
+			V[I].PositionId = I;
+			V[I].Position = P[I];
+			V[I].Normal = { 0, 0, 1 };
+			V[I].Uv0 = { P[I].X, P[I].Y };
+		}
+		Append(Mesh, V[0], V[1], V[2]);
+		Append(Mesh, V[3], V[4], V[5]);
+		FReduction Result;
+		MAHO_TEST_REQUIRE(Context, Simplify(Directory(2, 5), std::span(&Mesh, 1), {}, 1, Preserve, Result));
+		MAHO_TEST_CHECK(Context, Result.Mesh.Triangles.size() == 1);
+		MAHO_TEST_CHECK(Context, Result.PreserveArea.AppliedSection == UINT32_MAX
+			&& !Result.PreserveArea.bApplied && !Result.PreserveArea.bRejected
+			&& Result.PreserveArea.AreaDelta == 0 && Result.PreserveArea.RemainingArea == 0
+			&& Result.PreserveArea.Perimeter == 0 && Result.PreserveArea.MovedNodes == 0);
+	}
+
+	// (7) A candidate landing on an existing group position rolls back all
+	// displacements; moving that unrelated locked vertex away applies.
+	{
+		FCluster Blade = MakeBlade();
+		const FDirectory BladeDir = Directory(2, 5);
+		const std::array<U32, 1> BladeLocks{ 3 };
+		FReduction Probe;
+		MAHO_TEST_REQUIRE(Context, Simplify(BladeDir, std::span(&Blade, 1), BladeLocks, 1, Preserve, Probe));
+		MAHO_TEST_REQUIRE(Context, Probe.PreserveArea.bApplied && Probe.PreserveArea.MovedNodes > 0);
+		const auto SourcePosition = [&](U32 Id)
+		{
+			for (const auto& V : Blade.Vertices) if (V.PositionId == Id) return V.Position;
+			return FVec3{};
+		};
+		FVec3 Candidate{};
+		bool Found = false;
+		for (const auto& V : Probe.Mesh.Vertices)
+		{
+			if (V.PositionId > 3) continue;
+			if (!SamePoint(V.Position, SourcePosition(V.PositionId)))
+			{
+				Candidate = V.Position;
+				Found = true;
+				break;
+			}
+		}
+		MAHO_TEST_REQUIRE(Context, Found);
+
+		FCluster Collision = Blade;
+		FVertex B[3];
+		for (U32 I = 0; I < 3; ++I)
+		{
+			B[I].SectionIndex = 1;
+			B[I].PositionId = 100 + I;
+			B[I].Normal = { 0, 0, 1 };
+			B[I].Uv0 = { static_cast<float>(I), 0 };
+			B[I].Position = { Candidate.X + static_cast<float>(I), Candidate.Y, Candidate.Z };
+		}
+		Append(Collision, B[0], B[1], B[2]);
+		Collision.Triangles.back().bDegenerate = true;
+		FDirectory CollisionDir = Directory(2, 5);
+		CollisionDir.Sections.push_back(CollisionDir.Sections[0]);
+		CollisionDir.Sections[1].MaterialSlotIndex = 1;
+		CollisionDir.Sections[1].VertexCount = 3;
+		CollisionDir.Sections[1].TriangleCount = 1;
+		const std::array<U32, 4> CollisionLocks{ 3, 100, 101, 102 };
+		FReduction CollisionOff, CollisionOn;
+		MAHO_TEST_REQUIRE(Context, Simplify(CollisionDir, std::span(&Collision, 1), CollisionLocks, 1, CollisionOff));
+		MAHO_TEST_REQUIRE(Context, Simplify(CollisionDir, std::span(&Collision, 1), CollisionLocks, 1, Preserve, CollisionOn));
+		MAHO_TEST_CHECK(Context, CollisionOn.PreserveArea.bRejected && !CollisionOn.PreserveArea.bApplied
+			&& CollisionOn.PreserveArea.MovedNodes == 0);
+		MAHO_TEST_CHECK(Context, SameGeometry(CollisionOff, CollisionOn));
+		MAHO_TEST_CHECK(Context, !HasDuplicatePositions(CollisionOn.Mesh));
+		MAHO_TEST_CHECK(Context, AllFinite(CollisionOn.Mesh));
+
+		FCluster Control = Collision;
+		for (auto& V : Control.Vertices)
+			if (V.SectionIndex == 1)
+				V.Position = { V.Position.X + 1.f, V.Position.Y + 2.f, V.Position.Z + 3.f };
+		FReduction ControlOn;
+		MAHO_TEST_REQUIRE(Context, Simplify(CollisionDir, std::span(&Control, 1), CollisionLocks, 1, Preserve, ControlOn));
+		MAHO_TEST_CHECK(Context, ControlOn.PreserveArea.bApplied && !ControlOn.PreserveArea.bRejected);
+	}
+}
+
 } // namespace
 
 MAHO_TEST_CASE("GeometrySimplify.Topology", Topology)
 MAHO_TEST_CASE("GeometrySimplify.Attributes", Attributes)
 MAHO_TEST_CASE("GeometrySimplify.Numerics", Numerics)
+MAHO_TEST_CASE("GeometrySimplify.PreserveArea", PreserveArea)

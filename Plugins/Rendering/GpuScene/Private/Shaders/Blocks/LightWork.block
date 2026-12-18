@@ -31,3 +31,4 @@ float ScaleX;
 float ScaleY;
 float DepthA;
 float DepthB;
+uint PackedJitter;

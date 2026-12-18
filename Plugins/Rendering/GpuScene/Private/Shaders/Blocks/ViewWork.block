@@ -9,7 +9,7 @@ uint TextureHi;
 uint Count;
 uint Capacity;
 uint View;
-uint Inspect;
+uint PackedJitterNdc;
 float EyeX;
 float EyeY;
 float EyeZ;

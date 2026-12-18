@@ -7,7 +7,8 @@
 
 namespace Maho::GeometryBuilder::Hierarchy
 {
-[[nodiscard]] inline bool Identity(const FVirtualResourceId& Leaves, FVirtualResourceId& Out)
+[[nodiscard]] inline bool Identity(const FVirtualResourceId& Leaves, const FBuildOptions& Options,
+	FVirtualResourceId& Out)
 {
 	if (!Leaves.IsValid() || Leaves.ProducerType != GeometryBuilder::KProducerType
 		|| Leaves.ProducerVersion != GeometryBuilder::KVersion) return false;
@@ -15,12 +16,21 @@ namespace Maho::GeometryBuilder::Hierarchy
 	Settings.AppendU32(Leaves.ProducerType);
 	Settings.AppendU32(Leaves.ProducerVersion);
 	Settings.AppendU32(Dag::KMaxChildren);
+	// The disabled path keeps the pre-existing byte stream exactly. The
+	// enabled path appends an explicit marker so GHIE identities and cache
+	// keys can never alias each other.
+	if (Options.bPreserveArea) Settings.AppendU32(1u);
 	FVirtualResourceId Id{ KProducerType, KVersion, {} };
 	if (!BinaryData::BuildDerivedKey({ "Maho.Geometry.Hierarchy", KVersion,
 		"SharedEdgeGrowth.AttributeQEM.ConvexWitness.v6", "LE.IEEE754.f32.f64",
 		Leaves.BuildKey, Settings.Finalize256(), {} }, Id.BuildKey)) return false;
 	Out = Id;
 	return true;
+}
+
+[[nodiscard]] inline bool Identity(const FVirtualResourceId& Leaves, FVirtualResourceId& Out)
+{
+	return Identity(Leaves, FBuildOptions{}, Out);
 }
 
 namespace Dag
@@ -42,10 +52,11 @@ inline bool ReadStats(FByteReader& R, FRejectionStats& S)
 	return true;
 }
 
-inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, FBytes& Out)
+inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, const FBuildOptions& Options,
+	FBytes& Out)
 {
 	FVirtualResourceBuild Resource;
-	if (!Identity(Source, Resource.Identity)) return false;
+	if (!Identity(Source, Options, Resource.Identity)) return false;
 	FBytes Metadata;
 	AppendU32(Metadata, Source.ProducerType);
 	AppendU32(Metadata, Source.ProducerVersion);
@@ -91,6 +102,17 @@ inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, FBytes
 	for (std::size_t I = 0; I < Payloads.size(); ++I)
 		Resource.Pages.push_back({ I + 1, I + 1, Payloads[I].size(), Payloads[I], {} });
 	return BuildVirtualResource(Resource, Out);
+}
+
+inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, FBytes& Out)
+{
+	return Encode(H, Source, FBuildOptions{}, Out);
+}
+
+inline bool Encode(const FHierarchy& H, const FVirtualResourceId& Source, FBytes& Out,
+	const FBuildOptions& Options)
+{
+	return Encode(H, Source, Options, Out);
 }
 
 inline bool ReadGroup(FByteReader& R, const FDirectory& Layout, FHierarchy& H, U32 ClusterCount)
@@ -164,12 +186,14 @@ inline bool ReadGroup(FByteReader& R, const FDirectory& Layout, FHierarchy& H, U
 	return R.Remaining() == 0;
 }
 
-inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceReader& Reader, FHierarchy& H)
+inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceReader& Reader,
+	const FBuildOptions& Options, FHierarchy& H)
 {
 	const auto* Source = Leaves.GetDirectory();
 	const auto* D = Reader.GetDirectory();
 	FVirtualResourceId Expected;
-	if (!Source || !D || !Identity(Source->Identity, Expected) || D->Identity != Expected) return false;
+	if (!Source || !D || !Identity(Source->Identity, Options, Expected) || D->Identity != Expected)
+		return false;
 	FByteReader R(D->Metadata);
 	FVirtualResourceId Id;
 	if (!R.ReadU32(Id.ProducerType) || !R.ReadU32(Id.ProducerVersion)) return false;
@@ -207,17 +231,40 @@ inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceR
 	}
 	return H.Nodes.size() == Count && Audit(H);
 }
+
+inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceReader& Reader, FHierarchy& H)
+{
+	return Decode(Leaves, Reader, FBuildOptions{}, H);
+}
+
+inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceReader& Reader,
+	FHierarchy& H, const FBuildOptions& Options)
+{
+	return Decode(Leaves, Reader, Options, H);
+}
 } // namespace Dag
 
 /// Decode and verify without the original project, device or simplifier.
 /// On failure no partial graph or geometry is published to the caller.
 [[nodiscard]] inline bool Verify(const FVirtualResourceReader& Leaves,
-	const FVirtualResourceReader& Reader, FHierarchy& Out)
+	const FVirtualResourceReader& Reader, const FBuildOptions& Options, FHierarchy& Out)
 {
 	FHierarchy H;
-	if (!Dag::Decode(Leaves, Reader, H)) return false;
+	if (!Dag::Decode(Leaves, Reader, Options, H)) return false;
 	Out = std::move(H);
 	return true;
+}
+
+[[nodiscard]] inline bool Verify(const FVirtualResourceReader& Leaves,
+	const FVirtualResourceReader& Reader, FHierarchy& Out)
+{
+	return Verify(Leaves, Reader, FBuildOptions{}, Out);
+}
+
+[[nodiscard]] inline bool Verify(const FVirtualResourceReader& Leaves,
+	const FVirtualResourceReader& Reader, FHierarchy& Out, const FBuildOptions& Options)
+{
+	return Verify(Leaves, Reader, Options, Out);
 }
 
 } // namespace Maho::GeometryBuilder::Hierarchy

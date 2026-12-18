@@ -36,8 +36,10 @@ void main()
   vec3 Current = PostProcessTsrReconstruct(uTsrInternalColor, Uv, LowSize, uTsr.uTsrUpscale.x);
 
   // ── 2) The reset path: publish the reconstruction verbatim (the first frame / a cut / a resize) ──
+  // ONLY the reset bypasses the temporal accumulate, exactly as TAA now does: `Depth == 0` (the far
+  // plane) is a legitimate background sample, not a reason to drop the history.
   float Depth = texture(uTsrDepth, Uv).r;
-  if (uTsr.uTsrReprojection.w > 0.5 || !(Depth > 0.0))
+  if (uTsr.uTsrReprojection.w > 0.5)
   {
     imageStore(uTsrDestination, Texel, vec4(Current, 1.0));
     return;
@@ -70,29 +72,68 @@ void main()
   vec3 BoxMax = min(Maximum, Mean + (Gamma * Deviation));
   float LocalContrast = PostProcessTsrLocalContrast(Minimum.x, Maximum.x);
 
-  // ── 4) THE REPROJECTION FIELD ────────────────────────────────────────────────────────────────
+  // ── 4) DEPTH DILATION + THE REPROJECTION FIELD ────────────────────────────────────────────────
+  // The 3x3 Reverse-Z maximum is the closest depth; a 1px foreground edge therefore lends its motion to
+  // the background pixel beside it (UE 5.6 TSR `TSRDilateVelocity.usf:177-226`). When the whole
+  // neighbourhood is background, re-project the far plane through the homogeneous far point instead of
+  // clearing the history.
+  float ClosestDepth = Depth;
+  ivec2 ClosestTexel = Texel;
+  for (int OffsetY = -1; OffsetY <= 1; ++OffsetY)
+  {
+    for (int OffsetX = -1; OffsetX <= 1; ++OffsetX)
+    {
+      ivec2 SampleTexel = clamp(Texel + ivec2(OffsetX, OffsetY), ivec2(0), Size - 1);
+      float SampleDepth = texture(uTsrDepth, (vec2(SampleTexel) + 0.5) / SizeF).r;
+      if (SampleDepth > ClosestDepth)
+      {
+        ClosestDepth = SampleDepth;
+        ClosestTexel = SampleTexel;
+      }
+    }
+  }
+
   vec2 Jitter = uTsr.uTsrJitter.xy / SizeF;
-  vec2 PrevJitter = uTsr.uTsrJitter.zw / SizeF;
-  vec3 World = TaaUnproject(uTsr.uTsrCurrInvViewProj, Uv - Jitter, Depth);
+  vec2 MotionUv = vec2(0.0);
+  if (ClosestDepth > 0.0)
+  {
+    vec2 ClosestUv = (vec2(ClosestTexel) + 0.5) / SizeF;
+    vec3 World = TaaUnproject(uTsr.uTsrCurrInvViewProj, ClosestUv - Jitter, ClosestDepth);
+    vec2 PrevUnjittered = TaaProject(uTsr.uTsrPrevViewProj, World);
+    MotionUv = PrevUnjittered - (ClosestUv - Jitter);
+  }
+  else
+  {
+    vec2 Unjittered = Uv - Jitter;
+    vec4 FarPoint = uTsr.uTsrCurrInvViewProj * vec4(Unjittered * 2.0 - 1.0, 0.0, 1.0);
+    vec4 PrevClip = uTsr.uTsrPrevViewProj * FarPoint;
+    vec2 PrevUnjittered = Unjittered;
+    if (abs(PrevClip.w) > 1.0e-8)
+    {
+      PrevUnjittered = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+    }
+    MotionUv = PrevUnjittered - Unjittered;
+  }
+
   vec2 VelocityUv = vec2(0.0);
   vec2 HistoryUv;
   if (uTsr.uTsrMisc.y > 0.5)
   {
     // A velocity buffer is authoritative for anything the depth cannot describe (skinned geometry), and
-    // its contract is `PrevUv - CurrUv` in UNJITTERED UV, so the jitter correction is applied here.
+    // its contract is `PrevUv - CurrUv` in UNJITTERED UV. The history grid is fixed: no jitter correction.
     VelocityUv = texture(uTsrVelocity, Uv).rg;
     if (uTsr.uTsrReprojection.z > 0.5)
     {
       VelocityUv = PostProcessTsrSmoothVelocity(Texel, uTsrVelocity, SizeF, VelocityUv,
         uTsr.uTsrReprojection.y, uTsr.uTsrReprojection.x);
     }
-    HistoryUv = Uv + VelocityUv + (PrevJitter - Jitter);
+    HistoryUv = Uv + VelocityUv;
   }
   else
   {
-    // A static pixel: re-project the world position into the previous frame's (jittered) screen space.
-    HistoryUv = TaaProject(uTsr.uTsrPrevViewProj, World) + PrevJitter;
-    VelocityUv = HistoryUv - Uv;
+    // The static branch carries the DILATED motion: `HistoryUv = Uv + MotionUv`.
+    VelocityUv = MotionUv;
+    HistoryUv = Uv + VelocityUv;
   }
 
   // Off-screen history is not history (`clamp` would smear the border texel across the whole frame).
@@ -103,11 +144,12 @@ void main()
   }
 
   // ── 5) The disocclusion test: the relative view-depth difference, exactly as TAA computes it ────
+  // Two valid foreground depths are required; a foreground/background contour is left to the YCoCg clip.
   float ViewDepth = TaaViewDepth(uTsr.uTsrCurrInvViewProj, Uv - Jitter, Depth);
   vec2 DepthUv = clamp(HistoryUv, vec2(0.0), vec2(1.0));
   float ReprojectedDepth = texture(uTsrDepth, DepthUv).r;
   bool bDisoccluded = false;
-  if (ReprojectedDepth > 0.0 && ViewDepth > 0.0)
+  if (Depth > 0.0 && ReprojectedDepth > 0.0 && ViewDepth > 0.0)
   {
     float ReprojectedViewDepth = TaaViewDepth(uTsr.uTsrCurrInvViewProj, DepthUv - Jitter,
       ReprojectedDepth);

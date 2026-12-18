@@ -345,7 +345,8 @@ inline bool PartitionParents(const FDirectory& D, std::span<const FCluster> Chil
 	return true;
 }
 
-inline bool Reduce(const FHierarchy& H, const FOwnership& Owners, FJob& Job)
+inline bool Reduce(const FHierarchy& H, const FOwnership& Owners, FJob& Job,
+	const FBuildOptions& Options = {})
 {
 	auto& G = Job.Group;
 	std::vector<FCluster> Children;
@@ -376,7 +377,9 @@ inline bool Reduce(const FHierarchy& H, const FOwnership& Owners, FJob& Job)
 	for (U32 Attempt = 0; ; ++Attempt)
 	{
 		FReduction Result;
-		if (!Simplify(H.Leaves, Children, Locks, Target, Result)
+		FSimplifyOptions SimplifyOptions;
+		SimplifyOptions.bPreserveArea = Options.bPreserveArea;
+		if (!Simplify(H.Leaves, Children, Locks, Target, SimplifyOptions, Result)
 			|| Result.Witnesses.size() != Total || Result.Mesh.Triangles.empty()
 			|| Result.Mesh.Triangles.size() > Total) return false;
 		Coarse = static_cast<U32>(Result.Mesh.Triangles.size());
@@ -398,7 +401,8 @@ inline bool Reduce(const FHierarchy& H, const FOwnership& Owners, FJob& Job)
 	return true;
 }
 
-inline bool Dispatch(const FHierarchy& H, const FOwnership& Owners, std::vector<FJob>& Jobs)
+inline bool Dispatch(const FHierarchy& H, const FOwnership& Owners, std::vector<FJob>& Jobs,
+	const FBuildOptions& Options = {})
 {
 	// UE 5.6 ClusterDAG.cpp:494-562. Only independent reductions execute
 	// concurrently. Each worker writes to its own result slot, and the
@@ -413,7 +417,7 @@ inline bool Dispatch(const FHierarchy& H, const FOwnership& Owners, std::vector<
 			const auto I = Cursor.fetch_add(1, std::memory_order_relaxed);
 			if (I >= Jobs.size()) return;
 			auto& J = Jobs[I];
-			J.Success = Reduce(H, Owners, J);
+			J.Success = Reduce(H, Owners, J, Options);
 		}
 	};
 	{
@@ -437,7 +441,7 @@ inline void RecordStall(FHierarchy& H, const FRejectionStats& S)
 	T.Numerical += S.Numerical;
 }
 
-inline bool Generate(FHierarchy& H)
+inline bool Generate(FHierarchy& H, const FBuildOptions& Options = {})
 {
 	FPositions Positions;
 	if (!Positions.Initialize(H)) return false;
@@ -455,7 +459,7 @@ inline bool Generate(FHierarchy& H)
 		FOwnership Owners;
 		for (U32 J = 0; J < Jobs.size(); ++J)
 			for (U32 I : Jobs[J].Group.Children) Owners.Add(H.Clusters[I], J);
-		if (!Dispatch(H, Owners, Jobs)) return false;
+		if (!Dispatch(H, Owners, Jobs, Options)) return false;
 		const auto First = static_cast<U32>(H.Clusters.size());
 		for (auto& Job : Jobs)
 		{
@@ -466,12 +470,30 @@ inline bool Generate(FHierarchy& H)
 				RecordStall(H, G.Stats);
 				continue;
 			}
-			if (!Positions.Install(Job.Output, H, G.Children, true))
+			bool Installed = Positions.Install(Job.Output, H, G.Children, true);
+			if (!Installed)
 			{
 				if (Positions.Next == KNone) return false;
-				++G.Stats.Topology;
-				RecordStall(H, G.Stats);
-				continue;
+				// The outward pass can move a parent position onto a point
+				// owned by another group. Fall back to the established
+				// no-preserve reduction so the group does not stall.
+				if (Options.bPreserveArea)
+				{
+					if (!Reduce(H, Owners, Job, FBuildOptions{})) return false;
+					if (Job.Output.empty() || Job.Output.size() > G.Children.size())
+					{
+						RecordStall(H, G.Stats);
+						continue;
+					}
+					Installed = Positions.Install(Job.Output, H, G.Children, true);
+					if (!Installed && Positions.Next == KNone) return false;
+				}
+				if (!Installed)
+				{
+					++G.Stats.Topology;
+					RecordStall(H, G.Stats);
+					continue;
+				}
 			}
 			for (auto& Parent : Job.Output)
 			{

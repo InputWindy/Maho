@@ -7,6 +7,27 @@
 namespace Maho::GeometryBuilder::Hierarchy
 {
 
+/// Optional deterministic post-processing (UE 5.6 MeshSimplify.cpp:1187-1320).
+/// Disabled by default so the established contraction result is unchanged.
+struct FSimplifyOptions
+{
+	bool bPreserveArea = false;
+};
+
+/// Build-time diagnostics for the optional area-preservation pass. These
+/// fields are memory-only and never enter the GHIE wire format.
+struct FPreserveAreaStats
+{
+	std::uint32_t AppliedSection = UINT32_MAX;
+	double AreaDelta = 0;
+	double RemainingArea = 0;
+	double Perimeter = 0;
+	double DilateDistance = 0;
+	std::uint32_t MovedNodes = 0;
+	bool bApplied = false;
+	bool bRejected = false;
+};
+
 /// Count rejection events during candidate evaluation, including reevaluations.
 /// Collapses counts actual contractions, each eliminating one or two faces.
 /// Fold includes winding/normal inversions and excessive corner displacement.
@@ -35,6 +56,7 @@ struct FReduction
 	FCluster Mesh;
 	std::vector<FWitness> Witnesses;
 	FRejectionStats Stats;
+	FPreserveAreaStats PreserveArea;
 };
 
 } // namespace Maho::GeometryBuilder::Hierarchy

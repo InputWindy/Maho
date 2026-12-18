@@ -5,10 +5,12 @@
 
 #include <GeometryGpu/GeometryStream.h>
 #include <GpuScene/IDirectLighting.h>
+#include <GpuScene/IFrameExport.h>
 #include <GpuScene/IIndirectLighting.h>
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/ViewStreaming.h>
+#include <PostProcess/IPostProcess.h>
 #include <Render/IRender.h>
 #include <TextureGpu/TextureStream.h>
 #include <ProjectImporter/RenderGpuSceneWorld.h>
@@ -142,6 +144,30 @@ using FSceneTransfers = std::function<void(std::span<const GeometryGpu::FPageCha
 	return true;
 }
 
+/// One view's last ACCEPTED temporal-AA publication. It advances only after
+/// a receipt is accepted, so a rejected graph or a failed submission keeps
+/// the previous projection / jitter pair exactly as the history saw it.
+struct FTaaViewState
+{
+	FMat4 ViewProj = FMat4::Identity();
+	FVec2 JitterPixels{};
+	std::uint32_t Width{}, Height{};
+	bool bValid{};
+};
+
+/// Diagnostic-only observation of one resolved frame. The linear HDR handle
+/// is PostProcess::GetTaaColorTexture() and Ldr is the tone-mapped target.
+/// Calling it from the TAA pass records transfers inside the current
+/// command list; production frames leave the callback empty.
+struct FTaaCapture
+{
+	std::uint32_t View{}, Width{}, Height{};
+	FRHITextureHandle Color{};
+	FRHITextureHandle Ldr{};
+};
+
+using FTaaCaptureFn = std::function<bool(IRHICommandList&, const FTaaCapture&)>;
+
 struct FSceneRequest
 {
 	// Only for the installation reference. EnableViews makes the device
@@ -170,6 +196,13 @@ struct FSceneRequest
 	/// source. Only the pipeline assigns revisions, so pass Revision=0.
 	std::optional<GpuScene::FSkySource> Sky;
 	FIndirectPasses IndirectConsumers;
+	/// Drops every view's temporal history for exactly this frame (a cut or
+	/// a diagnostic restart). Resolution changes and the first frame reset
+	/// automatically from the per-view publication state.
+	bool ResetTaaHistory = false;
+	/// Optional observation of the resolved linear HDR / LDR targets. Empty
+	/// on production frames; a host that captures records its own transfer.
+	FTaaCaptureFn TaaCapture;
 };
 
 struct FSceneSubmission
@@ -195,6 +228,9 @@ struct FSceneSubmission
 	// Immutable receipt routing, indexed in this submission's camera order.
 	std::vector<std::uint32_t> RasterLanes;
 	bool AdditionalConsumers{};
+	// Temporal-AA publications of this submission's cameras in camera order,
+	// committed to the cross-frame table only when the receipt is accepted.
+	std::vector<FTaaViewState> TaaViews;
 };
 
 struct FSceneFeedback
@@ -235,6 +271,14 @@ struct FSceneViewBudget
 	bool ShadowVisibility{}; // requires DirectLighting and extends traversal to off-camera casters
 	bool IndirectLighting{}; // composes with the shadowed direct output
 	GpuScene::FVsmBudget Vsm; // optional, tied to the full view cut
+	/// Temporal anti-aliasing. Off leaves every pre-existing frame byte for
+	/// byte identical (no export, no post-process pass, no allocation).
+	bool TemporalAA{};
+	/// Linear radiance multiplier handed to IFrameExport, so a physical scene
+	/// whose radiance is near 10^4 stays inside binary16's 65504 ceiling.
+	float ExposureScale = 1.0f;
+	/// Halton(2, 3) phases the caller's jitter advances through (`1..16`).
+	std::uint32_t TaaJitterPhases = KPostProcessDefaultJitterPhases;
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -279,6 +323,8 @@ private:
 	void ReleaseResources(IRHI&) override;
 	void SetupPasses(IRDGBuilder&, const FFrameAdvance&) override;
 	bool Record(IRDGBuilder&, std::size_t Slot, const FSceneRequest&, FSceneSubmission&);
+	bool RecordTaa(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
+		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex);
 	void RouteDepths(FSceneSubmission&) const;
 	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);
 
@@ -305,6 +351,12 @@ private:
 		U64 Session{}, Sequence{};
 	};
 	std::map<U32,FDepthBinding> PreviousViews; // Last successful submit, independent of completion.
+	std::map<U32,FTaaViewState> TaaPrevious; // Last accepted temporal projection per view.
+	std::unique_ptr<GpuScene::IFrameExport> FrameExport;
+	IPostProcessService* PostProcess = nullptr;
+	bool OwnsPostProcess{};
+	bool RestorePostParameters{};
+	FPostProcessParams PreviousPostParameters{};
 	FViewDecision ObserveDecision;
 	FSceneViewBudget Views;
 	U64 TextureEpoch{};

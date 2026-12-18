@@ -44,7 +44,11 @@ bool dlInGrid(uint a,vec3 point) {
     vec3 hi=uintBitsToFloat(uvec3(lgGrid[a+7u],lgGrid[a+8u],lgGrid[a+9u]));
     if (any(lessThan(point,lo)) || any(greaterThan(point,hi))) return false;
     vec3 view=transpose(lgBasis())*point;
-    return lgFinite(view) && view.z>=lgWork.DepthB/(1.0+lgWork.DepthA) &&
-           view.z<=lgWork.DepthB/lgWork.DepthA &&
-           all(lessThanEqual(abs(view.xy*vec2(lgWork.ScaleX,lgWork.ScaleY)),view.zz));
+    if (!lgFinite(view) || view.z<lgWork.DepthB/(1.0+lgWork.DepthA) ||
+        view.z>lgWork.DepthB/lgWork.DepthA) return false;
+    // The grid encloses reconstructions from the jittered raster. Test the
+    // same clip quadrant: xy*scale + z*jitterNdc, exactly like drProject.
+    vec2 clip=view.xy*vec2(lgWork.ScaleX,lgWork.ScaleY);
+    if (lgWork.PackedJitter!=0u) clip=fma(vec2(view.z),lgJitterNdc(),clip);
+    return all(lessThanEqual(abs(clip),view.zz));
 }

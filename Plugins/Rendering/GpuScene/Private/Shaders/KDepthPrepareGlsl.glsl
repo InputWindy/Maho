@@ -39,8 +39,8 @@ void main() {
     }
     drTarget[0]=DR_VERSION;
     drTarget[1]=vfWork.View;
-    drTarget[2]=vfWork.Width;
-    drTarget[3]=vfWork.Height;
+    drTarget[2]=drWidth();
+    drTarget[3]=drHeight();
     drTarget[4]=vfWork.SceneLo;
     drTarget[5]=vfWork.SceneHi;
     drTarget[6]=vfWork.GeometryLo;

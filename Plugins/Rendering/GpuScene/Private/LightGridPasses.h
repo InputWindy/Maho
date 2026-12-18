@@ -42,7 +42,8 @@ static_assert(KLightWorkBlockBytes==sizeof(FGridWork) && KLightWorkBlockBytes<=1
 	KLightWorkOffset_ForwardY==offsetof(FGridWork,Forward)+offsetof(FVec3,Y) &&
 	KLightWorkOffset_ForwardZ==offsetof(FGridWork,Forward)+offsetof(FVec3,Z) &&
 	KLightWorkOffset_ScaleX==offsetof(FGridWork,ScaleX) && KLightWorkOffset_ScaleY==offsetof(FGridWork,ScaleY) &&
-	KLightWorkOffset_DepthA==offsetof(FGridWork,DepthA) && KLightWorkOffset_DepthB==offsetof(FGridWork,DepthB));
+	KLightWorkOffset_DepthA==offsetof(FGridWork,DepthA) && KLightWorkOffset_DepthB==offsetof(FGridWork,DepthB) &&
+	KLightWorkOffset_PackedJitter==offsetof(FGridWork,PackedJitter));
 
 static_assert(KLightWords==36 && KLightVersion==1 && KDepthHeaderWords==32 && KDepthVersion==2 &&
 	KVisibilityWords==2 && KVertexHeaderWords==16 && KVertexTaskWords==16 &&
@@ -69,7 +70,8 @@ struct FGridPasses
 			Lo(F.TextureSnapshot),Hi(F.TextureSnapshot),Lo(F.Revision),Hi(F.Revision),
 			F.View,F.Width,F.Height,F.HighWater,F.Live,F.TileCapacity,F.Inspect?1u:0u,
 			Camera.Position,{R.At(0,0),R.At(1,0),R.At(2,0)},{R.At(0,1),R.At(1,1),R.At(2,1)},
-			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},P.At(0,0),P.At(1,1),P.At(2,2),P.At(3,2)};
+			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},P.At(0,0),P.At(1,1),P.At(2,2),P.At(3,2),
+			PackJitterPixels(Camera.JitterPixels)};
 		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;
 		F.Grid = G.CreateTransientBuffer({4*N.Grid,Usage|EUsage::TransferDst,Memory,"Light.Grid"});

@@ -14,6 +14,7 @@ struct FGridWork
 	U32 View{}, Width{}, Height{}, HighWater{}, Live{}, TileCapacity{}, Inspect{};
 	FVec3 Eye, Right, Up, Forward;
 	float ScaleX{}, ScaleY{}, DepthA{}, DepthB{};
+	U32 PackedJitter{};
 };
 
 constexpr U32 Tiles(U32 Extent) { return Extent?1u+(Extent-1u)/KLightTileSize:0u; }

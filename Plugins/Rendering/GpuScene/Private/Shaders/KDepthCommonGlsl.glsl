@@ -42,7 +42,16 @@ vec3 drLinear(mat3 m,vec3 v,out DrTerms terms) {
 
 // Same camera-relative transform as ViewCulling. ScaleY includes Vulkan's
 // Y inversion. DepthA and DepthB are FMat4::Perspective coefficients.
-vec4 drProject(VcTransform t,vec3 point,out DrProjection projection) {
+// Sub-pixel camera jitter is added to the clip x/y as p.z*jitterNdc, which
+// is exactly +2*JitterPixels/ViewSize in NDC. The zero encoding skips the
+// instruction so an unjittered frame stays bit-identical. The surface
+// residual path asks for the unjittered projection explicitly and moves
+// its sample point instead: (center-Jitter)*2-extent.
+vec2 drJitterNdc() {
+    return (2.0*unpackSnorm2x16(vfWork.PackedJitter))/vec2(drWidth(),drHeight());
+}
+
+vec4 drProjectBase(VcTransform t,vec3 point,out DrProjection projection,bool applyJitter) {
     precise vec3 displacement=drLinear(t.axes,point,projection.model);
     precise vec3 relative=displacement+t.translation;
     precise vec3 p=drLinear(vcView(),relative,projection.camera);
@@ -50,9 +59,17 @@ vec4 drProject(VcTransform t,vec3 point,out DrProjection projection) {
     projection.relative=relative;
     projection.point=p;
     precise vec2 xy=p.xy*vec2(vfWork.ScaleX,vfWork.ScaleY);
+    if (applyJitter && vfWork.PackedJitter!=0u) xy=fma(vec2(p.z),drJitterNdc(),xy);
     precise float scaled=p.z*vfWork.DepthA;
     precise float z=vfWork.DepthB-scaled;
     return vec4(xy,z,p.z);
+}
+
+vec4 drProject(VcTransform t,vec3 point,out DrProjection projection) {
+    return drProjectBase(t,point,projection,true);
+}
+vec4 drProjectNoJitter(VcTransform t,vec3 point,out DrProjection projection) {
+    return drProjectBase(t,point,projection,false);
 }
 
 bool drClip(VfCluster c,uint vertex,out vec4 clip) {
@@ -66,7 +83,7 @@ bool drClip(VfCluster c,uint vertex,out vec4 clip) {
 // Workgroup-shared variants. The software rasterizer resolves the cluster
 // transform and view once, then projects every unique vertex with the same
 // operation order as the single-invocation helpers above.
-vec4 drProject(VcTransform t,mat3 view,vec3 point,out DrProjection projection) {
+vec4 drProjectBase(VcTransform t,mat3 view,vec3 point,out DrProjection projection,bool applyJitter) {
     precise vec3 displacement=drLinear(t.axes,point,projection.model);
     precise vec3 relative=displacement+t.translation;
     precise vec3 p=drLinear(view,relative,projection.camera);
@@ -74,9 +91,14 @@ vec4 drProject(VcTransform t,mat3 view,vec3 point,out DrProjection projection) {
     projection.relative=relative;
     projection.point=p;
     precise vec2 xy=p.xy*vec2(vfWork.ScaleX,vfWork.ScaleY);
+    if (applyJitter && vfWork.PackedJitter!=0u) xy=fma(vec2(p.z),drJitterNdc(),xy);
     precise float scaled=p.z*vfWork.DepthA;
     precise float z=vfWork.DepthB-scaled;
     return vec4(xy,z,p.z);
+}
+
+vec4 drProject(VcTransform t,mat3 view,vec3 point,out DrProjection projection) {
+    return drProjectBase(t,view,point,projection,true);
 }
 
 bool drClip(VfCluster c,VcTransform t,mat3 view,uint vertex,out vec4 clip) {

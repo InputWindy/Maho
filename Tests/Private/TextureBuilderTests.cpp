@@ -3,7 +3,13 @@
 
 #include <TextureBuilder/TextureBuilder.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <initializer_list>
+#include <limits>
 #include <memory>
+#include <utility>
 
 namespace
 {
@@ -311,8 +317,257 @@ void CheckValidation(Test::FCaseContext& Context)
 	MAHO_TEST_CHECK(Context, !A.Mip(1, 2, BytesAgain) && BytesAgain == Before);
 	MAHO_TEST_CHECK(Context, A.Mip(0, 0, BytesAgain) && BytesAgain == Source);
 }
+unsigned PassingCode(float Threshold)
+{
+	if (!(Threshold > 0)) return 0;
+	unsigned Pass = 1;
+	while (static_cast<float>(Pass) / 255.f < Threshold) ++Pass;
+	return Pass;
+}
+
+std::size_t CountAtLeast(const FBytes& Pixels, unsigned Code)
+{
+	std::size_t Count = 0;
+	for (std::size_t I = 3; I < Pixels.size(); I += 4)
+		if (std::to_integer<unsigned>(Pixels[I]) >= Code) ++Count;
+	return Count;
+}
+
+std::size_t ClosestCoverage(const FBytes& Base, unsigned Pass, std::size_t Total, std::size_t Passing)
+{
+	std::array<std::size_t, 256> Histogram{};
+	for (std::size_t I = 3; I < Base.size(); I += 4)
+		++Histogram[std::to_integer<unsigned>(Base[I])];
+	const std::size_t Pixels = Base.size() / 4;
+	const double Target = static_cast<double>(Passing) * static_cast<double>(Pixels);
+	double BestError = (std::numeric_limits<double>::max)();
+	double BestChange = BestError;
+	std::size_t BestCovered = 0, Covered = 0;
+	for (unsigned First = 256; First > 0; --First)
+	{
+		if (First < 256) Covered += Histogram[First];
+		const bool bLower = First > Pass;
+		const unsigned Numerator = First == Pass ? 1u : 2 * Pass - 1;
+		const unsigned Denominator = First == Pass ? 1u : 2 * (bLower ? First - 1 : First);
+		const double Error = std::abs(static_cast<double>(Covered) * static_cast<double>(Total) - Target);
+		const double Change = std::abs(static_cast<double>(Numerator) / Denominator - 1);
+		if (Error < BestError || (Error == BestError && Change < BestChange))
+		{
+			BestError = Error;
+			BestChange = Change;
+			BestCovered = Covered;
+		}
+	}
+	return BestCovered;
+}
+
+void CheckCoverageMips(Test::FCaseContext& Context, const FInput& Input,
+	std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> Sizes)
+{
+	FInput OffInput = Input;
+	for (auto& Layer : OffInput.Layers) Layer.AlphaThreshold = 0;
+	FArtifact On, Off;
+	MAHO_TEST_REQUIRE(Context, On.Open(Input));
+	MAHO_TEST_REQUIRE(Context, Off.Open(OffInput));
+	MAHO_TEST_REQUIRE(Context, On.Dir.Mips.size() == Sizes.size());
+	std::size_t Index = 0;
+	for (const auto& Size : Sizes)
+	{
+		MAHO_TEST_CHECK(Context, On.Dir.Mips[Index].Width == Size.first
+			&& On.Dir.Mips[Index].Height == Size.second);
+		++Index;
+	}
+	for (std::size_t L = 0; L < Input.Layers.size(); ++L)
+	{
+		const float Threshold = Input.Layers[L].AlphaThreshold;
+		if (!(Threshold > 0)) continue;
+		const unsigned Pass = PassingCode(Threshold);
+		FBytes Mip0;
+		MAHO_TEST_REQUIRE(Context, On.Mip(static_cast<std::uint32_t>(L), 0, Mip0));
+		MAHO_TEST_CHECK(Context, Mip0.size() == Input.Layers[L].Rgba8.size()
+			&& std::equal(Mip0.begin(), Mip0.end(), Input.Layers[L].Rgba8.begin()));
+		const std::size_t Total = Mip0.size() / 4;
+		const std::size_t Passing = CountAtLeast(Mip0, Pass);
+		for (std::uint32_t Mip = 0; Mip < On.Dir.Mips.size(); ++Mip)
+		{
+			FBytes Pixels;
+			MAHO_TEST_REQUIRE(Context, On.Mip(static_cast<std::uint32_t>(L), Mip, Pixels));
+			MAHO_TEST_CHECK(Context, Pixels.size()
+				== 4ull * On.Dir.Mips[Mip].Width * On.Dir.Mips[Mip].Height);
+			if (!Mip)
+			{
+				MAHO_TEST_CHECK(Context, CountAtLeast(Pixels, Pass) == Passing);
+				continue;
+			}
+			FBytes Base;
+			MAHO_TEST_REQUIRE(Context, Off.Mip(static_cast<std::uint32_t>(L), Mip, Base));
+			MAHO_TEST_CHECK(Context, CountAtLeast(Pixels, Pass)
+				== ClosestCoverage(Base, Pass, Total, Passing));
+		}
+	}
+}
+
+void CheckAlphaCoverageBoundaries(Test::FCaseContext& Context)
+{
+	const auto Pattern = []()
+	{
+		FBytes Pixels(16 * 4);
+		const unsigned Alpha[16] = { 255,255,255,255, 105,105,65,65,
+			128,255,128,255, 99,78,65,64 };
+		for (unsigned I = 0; I < 16; ++I)
+		{
+			Pixels[4*I+0] = std::byte{10};
+			Pixels[4*I+1] = std::byte{20};
+			Pixels[4*I+2] = std::byte{30};
+			Pixels[4*I+3] = static_cast<std::byte>(Alpha[I]);
+		}
+		return Pixels;
+	}();
+	FInput Boundary{ 4, 4, EStorageType::Resident };
+	Boundary.Layers = { { ESemanticType::Data, 0.5f, Pattern } };
+	{
+		FArtifact On, Off;
+		MAHO_TEST_REQUIRE(Context, On.Open(Boundary));
+		FInput OffInput = Boundary;
+		OffInput.Layers[0].AlphaThreshold = 0;
+		MAHO_TEST_REQUIRE(Context, Off.Open(OffInput));
+		MAHO_TEST_REQUIRE(Context, On.Dir.Mips.size() == 3);
+		FBytes Mip0, OnChild, OffChild;
+		MAHO_TEST_REQUIRE(Context, On.Mip(0, 0, Mip0));
+		MAHO_TEST_CHECK(Context, Mip0 == Pattern);
+		MAHO_TEST_CHECK(Context, PassingCode(0.5f) == 128);
+		// Exactly the 128 and 255 pixels pass: the comparison is >=.
+		MAHO_TEST_CHECK(Context, CountAtLeast(Mip0, 128) == 8);
+		MAHO_TEST_REQUIRE(Context, On.Mip(0, 1, OnChild));
+		MAHO_TEST_REQUIRE(Context, Off.Mip(0, 1, OffChild));
+		MAHO_TEST_CHECK(Context, OnChild != OffChild);
+		MAHO_TEST_CHECK(Context, CountAtLeast(OnChild, 128) == 2);
+		MAHO_TEST_CHECK(Context, CountAtLeast(OnChild, 128)
+			== ClosestCoverage(OffChild, 128, 16, 8));
+	}
+	CheckCoverageMips(Context, Boundary, { {4, 4}, {2, 2}, {1, 1} });
+
+	// Threshold zero disables scaling. These are the plain box averages of
+	// the pattern above, including the next level's working-pixel average.
+	{
+		FInput Disabled{ 4, 4, EStorageType::Resident };
+		Disabled.Layers = { { ESemanticType::Data, 0, Pattern } };
+		FArtifact A;
+		MAHO_TEST_REQUIRE(Context, A.Open(Disabled));
+		FBytes Mip1, Mip2;
+		MAHO_TEST_REQUIRE(Context, A.Mip(0, 1, Mip1));
+		MAHO_TEST_REQUIRE(Context, A.Mip(0, 2, Mip2));
+		MAHO_TEST_CHECK(Context, Mip1 == Bytes({ 10,20,30,180, 10,20,30,160,
+			10,20,30,140, 10,20,30,128 }));
+		MAHO_TEST_CHECK(Context, Mip2 == Bytes({ 10,20,30,152 }));
+	}
+
+	// All-transparent and all-opaque images keep their constant alpha and
+	// coverage target zero or one across every mip.
+	for (unsigned Alpha : { 0u, 255u })
+	{
+		FBytes Pixels(16 * 4);
+		for (unsigned I = 0; I < 16; ++I)
+		{
+			Pixels[4*I+0] = std::byte{5};
+			Pixels[4*I+1] = std::byte{6};
+			Pixels[4*I+2] = std::byte{7};
+			Pixels[4*I+3] = static_cast<std::byte>(Alpha);
+		}
+		for (float Threshold : { 0.5f, 1.0f })
+		{
+			FInput Input{ 4, 4, EStorageType::Resident };
+			Input.Layers = { { ESemanticType::Data, Threshold, Pixels } };
+			FArtifact A;
+			MAHO_TEST_REQUIRE(Context, A.Open(Input));
+			const unsigned Pass = PassingCode(Threshold);
+			for (std::uint32_t Mip = 0; Mip < A.Dir.Mips.size(); ++Mip)
+			{
+				FBytes Out;
+				MAHO_TEST_REQUIRE(Context, A.Mip(0, Mip, Out));
+				MAHO_TEST_CHECK(Context, Out.size()
+					== 4ull * A.Dir.Mips[Mip].Width * A.Dir.Mips[Mip].Height);
+				for (std::size_t I = 0; I < Out.size(); I += 4)
+					MAHO_TEST_CHECK(Context, std::to_integer<unsigned>(Out[I+3]) == Alpha
+						&& std::to_integer<unsigned>(Out[I]) == 5
+						&& std::to_integer<unsigned>(Out[I+1]) == 6
+						&& std::to_integer<unsigned>(Out[I+2]) == 7);
+				MAHO_TEST_CHECK(Context, CountAtLeast(Out, Pass)
+					== (Alpha >= Pass ? Out.size() / 4 : 0u));
+			}
+		}
+	}
+
+	// A single texel has no reduced level and must not be altered.
+	for (unsigned Alpha : { 0u, 128u, 255u })
+	{
+		const auto Pixels = Bytes({ 10,20,30,Alpha });
+		FInput Input{ 1, 1, EStorageType::Resident };
+		Input.Layers = { { ESemanticType::Data, 0.5f, Pixels } };
+		FArtifact A;
+		MAHO_TEST_REQUIRE(Context, A.Open(Input));
+		MAHO_TEST_CHECK(Context, A.Dir.Mips.size() == 1);
+		FBytes Out;
+		MAHO_TEST_REQUIRE(Context, A.Mip(0, 0, Out));
+		MAHO_TEST_CHECK(Context, Out == Pixels);
+		MAHO_TEST_CHECK(Context, CountAtLeast(Out, 128) == (Alpha >= 128 ? 1u : 0u));
+	}
+
+	// Odd extents still use the exact area box filter and achieve the
+	// nearest reachable Mip0 target at every packed level.
+	const auto CheckOdd = [&](std::uint32_t Width, std::uint32_t Height,
+		EStorageType Storage, std::uint32_t Tile, std::uint32_t Border)
+	{
+		FBytes Pixels(static_cast<std::size_t>(Width) * Height * 4);
+		for (std::uint32_t Y = 0; Y < Height; ++Y)
+			for (std::uint32_t X = 0; X < Width; ++X)
+			{
+				const auto I = (static_cast<std::size_t>(Y) * Width + X) * 4;
+				Pixels[I+0] = static_cast<std::byte>((X * 31 + Y * 17) & 255);
+				Pixels[I+1] = static_cast<std::byte>((X * 13 + Y * 47) & 255);
+				Pixels[I+2] = static_cast<std::byte>((X * 7 + Y * 29) & 255);
+				Pixels[I+3] = static_cast<std::byte>((X * 53 + Y * 97 + 41) & 255);
+			}
+		FInput Input{ Width, Height, Storage, Tile, Border };
+		Input.Layers = { { ESemanticType::Data, 0.5f, Pixels } };
+		if (Width == 5) CheckCoverageMips(Context, Input, { {5, 3}, {2, 1}, {1, 1} });
+		else CheckCoverageMips(Context, Input, { {7, 5}, {3, 2}, {1, 1} });
+	};
+	CheckOdd(5, 3, EStorageType::Virtual, 2, 1);
+	CheckOdd(7, 5, EStorageType::Resident, 128, 4);
+
+	// Constant alpha never triggers a spurious scale: the byte is preserved
+	// at every level for both below- and above-threshold constants.
+	for (unsigned Alpha : { 0u, 64u, 128u, 200u, 255u })
+		for (float Threshold : { 0.25f, 0.5f, 1.0f })
+		{
+			FBytes Pixels(16 * 4);
+			for (unsigned I = 0; I < 16; ++I)
+			{
+				Pixels[4*I+0] = std::byte{3};
+				Pixels[4*I+1] = std::byte{4};
+				Pixels[4*I+2] = std::byte{5};
+				Pixels[4*I+3] = static_cast<std::byte>(Alpha);
+			}
+			FInput Input{ 4, 4, EStorageType::Resident };
+			Input.Layers = { { ESemanticType::Data, Threshold, Pixels } };
+			FArtifact A;
+			MAHO_TEST_REQUIRE(Context, A.Open(Input));
+			const unsigned Pass = PassingCode(Threshold);
+			for (std::uint32_t Mip = 0; Mip < A.Dir.Mips.size(); ++Mip)
+			{
+				FBytes Out;
+				MAHO_TEST_REQUIRE(Context, A.Mip(0, Mip, Out));
+				for (std::size_t I = 0; I < Out.size(); I += 4)
+					MAHO_TEST_CHECK(Context, std::to_integer<unsigned>(Out[I+3]) == Alpha);
+				MAHO_TEST_CHECK(Context, CountAtLeast(Out, Pass)
+					== (Alpha >= Pass ? Out.size() / 4 : 0u));
+			}
+		}
+}
 } // namespace
 
 MAHO_TEST_CASE("TextureBuilder.Resident", CheckResident)
 MAHO_TEST_CASE("TextureBuilder.Virtual", CheckVirtual)
 MAHO_TEST_CASE("TextureBuilder.Validation", CheckValidation)
+MAHO_TEST_CASE("TextureBuilder.AlphaCoverageBoundaries", CheckAlphaCoverageBoundaries)

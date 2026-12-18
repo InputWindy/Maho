@@ -15,6 +15,35 @@ vec3 TaaRgbFromYCoCg(vec3 Color)
   return max(vec3(T + Color.y, Color.x + Color.z, T - Color.y), vec3(0.0));
 }
 
+// ── The reversible Karis HDR compression (UE 5.6 TemporalAA.usf:624-635, 2286-2292) ─────────────
+//
+// `TaaKarisLuma` is the YCoCg luma (`YCoCg.x`), so the compression uses the same quantity the variance
+// clip already works in. `TaaTonemapKaris(C) = C / (1 + max(Y, 0))` has the exact inverse
+// `TaaUntonemapKaris(M) = M / max(1 - max(Y_mapped, 0), 1e-4)`, because
+// `Y_mapped = Y / (1 + Y)  =>  1 - Y_mapped = 1 / (1 + Y)`. Running the history clip and the blend in
+// this domain bounds a bright sample without changing any constant colour on the way back.
+float TaaKarisLuma(vec3 Color)
+{
+  return 0.25 * Color.r + 0.5 * Color.g + 0.25 * Color.b;
+}
+
+vec3 TaaTonemapKaris(vec3 LinearRgb)
+{
+  return LinearRgb / (1.0 + max(TaaKarisLuma(LinearRgb), 0.0));
+}
+
+vec3 TaaUntonemapKaris(vec3 Mapped)
+{
+  return Mapped / max(1.0 - max(TaaKarisLuma(Mapped), 0.0), 1.0e-4);
+}
+
+// The Karis per-sample brightness weight (the reference's `HdrWeight`): a 1000-nit pixel contributes no
+// more than a 1-nit one, so a sub-pixel specular cannot dominate the temporal average.
+float TaaHdrWeight(vec3 Color)
+{
+  return 1.0 / (1.0 + max(TaaKarisLuma(Color), 0.0));
+}
+
 // The FIVE-tap Catmull-Rom history tap (the FidelityFX / UE shape). Four taps along each axis collapse
 // into five bilinear fetches whose positions carry the `W2 / (W1 + W2)` split, and the weights sum to
 // exactly 1 per axis -- so a static reprojection is the identity and a 0.5-texel shift is a proper

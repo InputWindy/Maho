@@ -1,0 +1,5 @@
+block FrameExportPush as feWork pushconstant cppprefix FrameExportWork;
+
+uint Width;
+uint Height;
+float ExposureScale;

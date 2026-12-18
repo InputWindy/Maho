@@ -395,7 +395,7 @@ int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::
 	FEngineRuntime Runtime;
 	if (!Initialize(Runtime,Argc,Argv,ProgramDirectory,{"Paths","Config","Log","VFS","Platform","Name",
 		"Asset","StandardAssets","ECS","GameWorld","SceneMirror","ShaderProgram","RHI","Render",
-		"GeometryGpu","TextureGpu","GpuScene"}) ||
+		"GeometryGpu","TextureGpu","GpuScene","PostProcess"}) ||
 		!GetVFS() || !GetVFS()->MountPhysical("/",Line.Get("scene-dir"),0,true).IsValid())
 		return Fail("GpuSceneRuntimeFailed");
 	auto* Rhi = GetRHI();
@@ -422,8 +422,29 @@ int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::
 		return Fail("DumpRequiresNewFileOutsideScene");
 	const bool Initialized = Rhi->InitializeForPlatform(Tasks->FramesInFlight(),Pool->GetParallelSlotCount()) &&
 		Rhi->IsHeadless() && Render->Initialize(*Pool,Tasks->FramesInFlight());
+	// Service startup performs one-time resource uploads. Initialise the TAA
+	// post-process service before the measured frame window when the command
+	// line opts into temporal AA, so those startup transfers are not charged
+	// to the frame budget; the host owns this lifetime and shuts it down after
+	// the inspection returns. Non-TAA inspections never initialise it.
+	const bool TaaRequested = Line.Has("taa");
+	bool TaaPostProcessStarted{};
+	if (Initialized && TaaRequested)
+	{
+		auto* Post = GetPostProcess();
+		if (!Post) return Fail("PostProcessServiceMissing");
+		if (!Post->IsInitialized())
+		{
+			if (!Post->Initialize(FPostProcessConfig{})) return Fail("PostProcessInitFailed");
+			TaaPostProcessStarted = true;
+		}
+	}
 	bool OK = Report.Measure(*Rhi,*Render,Initialized,
-		[&]{ return Inspect(*Rhi,*Render,*Tasks,Report,Scene); });
+		[&]{
+			const bool Result = Inspect(*Rhi,*Render,*Tasks,Report,Scene);
+			if (TaaPostProcessStarted) GetPostProcess()->Shutdown();
+			return Result;
+		});
 	if (Report.Dump && std::fclose(Report.Dump)) OK = Report.Fail("SceneDumpCloseFailed");
 	const auto& R = Report;
 	const auto Fields = std::format(
