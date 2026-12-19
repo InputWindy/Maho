@@ -34,6 +34,8 @@ add_executable(MahoGamePlayer
 	Private/TextureResidencyInspection.cpp
 	Private/RenderScenePipeline.h
 	Private/RenderScenePipeline.cpp
+	Private/QualityPreset.h
+	Private/QualityPreset.cpp
 	Private/SceneInspection.h
 	Private/GeometryDemandOptions.h
 	Private/ViewCullingInspection.h

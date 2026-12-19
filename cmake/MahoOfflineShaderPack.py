@@ -953,6 +953,10 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     pp_taa = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/TaaBlock.generated.h")
     pp_tsr = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/TsrBlock.generated.h")
     pp_lens = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/LensBlock.generated.h")
+    # WAVE 2C: the three new generated blocks.
+    pp_bloom_adv = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/BloomAdvancedBlock.generated.h")
+    pp_exp_adv = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/ExposureAdvancedBlock.generated.h")
+    pp_color_grading = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/ColorGradingBlock.generated.h")
 
     pp_frame_glsl = splice_blocks(
         glsl("Plugins/WorldFX/PostProcess/Public/PostProcess/Shaders/KPostProcessGlsl.glsl"),
@@ -1019,7 +1023,7 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         STAGE_FRAGMENT,
         "#version 450\n" + pp_consumer_prefix + splice_blocks(
             glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KToneMapFragmentBody.glsl"),
-            [(pp_expr, None)],
+            [(pp_bloom_adv, None), (pp_expr, None)],
         ),
     ))
     programs.append((
@@ -1087,6 +1091,55 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         "#version 450\n" + splice_blocks(
             tl_part("Plugins/Rendering/GpuScene/Private/Shaders/KTranslucentFragGlsl.glsl"),
             [(tl_frame, None), (tl_item, None), (tl_work, None)]),
+    ))
+    # ── WAVE 2C: the physically-based Bloom, the UE 5.6 exposure and the ACES 32^3 LUT ──
+    programs.append((
+        "PostProcess.BloomPrefilterPhysical",
+        STAGE_COMPUTE,
+        "#version 450\n" + pp_consumer_prefix + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KBloomPrefilterPhysicalBody.glsl"),
+            [(pp_bloom_adv, None), (pp_expr, None)],
+        ),
+    ))
+    programs.append((
+        "PostProcess.BloomUpsamplePhysical",
+        STAGE_COMPUTE,
+        "#version 450\n" + pp_consumer_prefix + pp_up9 + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KBloomUpsamplePhysicalBody.glsl"),
+            [(pp_bloom_adv, None)],
+        ),
+    ))
+    programs.append((
+        "PostProcess.HistogramUe",
+        STAGE_COMPUTE,
+        "#version 450\n" + pp_consumer_prefix + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KHistogramUeBody.glsl"),
+            [(pp_exp_adv, None), (pp_hist, None)],
+        ),
+    ))
+    programs.append((
+        "PostProcess.ExposureAdaptUe",
+        STAGE_COMPUTE,
+        "#version 450\n" + pp_consumer_prefix + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KExposureAdaptUeBody.glsl"),
+            [(pp_exp_adv, None), (pp_hist, None), (pp_exp, None)],
+        ),
+    ))
+    programs.append((
+        "PostProcess.CombineLut",
+        STAGE_COMPUTE,
+        "#version 450\n" + pp_math + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KCombineLutBody.glsl"),
+            [(pp_color_grading, "0")],
+        ),
+    ))
+    programs.append((
+        "PostProcess.ToneMapLut.Fragment",
+        STAGE_FRAGMENT,
+        "#version 450\n" + pp_consumer_prefix + splice_blocks(
+            glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KToneMapLutFragmentBody.glsl"),
+            [(pp_bloom_adv, None), (pp_expr, None)],
+        ),
     ))
 
     return programs

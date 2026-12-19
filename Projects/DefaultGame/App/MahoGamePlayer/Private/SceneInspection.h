@@ -3,6 +3,7 @@
 #pragma once
 
 #include "InspectionHost.h"
+#include "QualityPreset.h"
 #include "RenderScenePipeline.h"
 #include "ResidencyInspection.h"
 #include "SceneSubmissionStream.h"
@@ -388,14 +389,35 @@ inline void Describe(const FLoadedRenderScene& Scene, U64 Generation, FSceneRepo
 	Out << ',';
 }
 
+/// Startup batch of the shared inspection host. The Atmosphere DLL is only loaded for the AAA
+/// quality preset: its service is the only consumer that needs it, and every non-AAA inspection
+/// path keeps the exact module list it had before the preset ladder existed.
+[[nodiscard]] inline bool InitializeInspectionHost(FEngineRuntime& Runtime, int Argc, char** Argv,
+	const std::filesystem::path& ProgramDirectory, bool bAtmosphere)
+{
+	if (bAtmosphere)
+	{
+		return Initialize(Runtime,Argc,Argv,ProgramDirectory,{"Paths","Config","Log","VFS","Platform","Name",
+			"Asset","StandardAssets","ECS","GameWorld","SceneMirror","ShaderProgram","RHI","Render",
+			"GeometryGpu","TextureGpu","GpuScene","PostProcess","Atmosphere"});
+	}
+	return Initialize(Runtime,Argc,Argv,ProgramDirectory,{"Paths","Config","Log","VFS","Platform","Name",
+		"Asset","StandardAssets","ECS","GameWorld","SceneMirror","ShaderProgram","RHI","Render",
+		"GeometryGpu","TextureGpu","GpuScene","PostProcess"});
+}
+
 template<class TReport,class TInspect>
 int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::filesystem::path& ProgramDirectory,
 	const FContentHash256& Revision,TReport& Report,TInspect Inspect)
 {
+	// `--quality-preset=aaa` arms the complete cinematic chain: physical sky / Froxel fog and
+	// low-resolution TSR. Only that request loads the Atmosphere DLL and pre-initialises the two
+	// services, keeping every other inspection path on its exact pre-preset startup batch.
+	EQualityPresetType Preset = EQualityPresetType::Default;
+	const bool AaaRequested = Line.Has("quality-preset") &&
+		ParseQualityPreset(Line.Get("quality-preset"),Preset) && Preset==EQualityPresetType::Aaa;
 	FEngineRuntime Runtime;
-	if (!Initialize(Runtime,Argc,Argv,ProgramDirectory,{"Paths","Config","Log","VFS","Platform","Name",
-		"Asset","StandardAssets","ECS","GameWorld","SceneMirror","ShaderProgram","RHI","Render",
-		"GeometryGpu","TextureGpu","GpuScene","PostProcess"}) ||
+	if (!InitializeInspectionHost(Runtime,Argc,Argv,ProgramDirectory,AaaRequested) ||
 		!GetVFS() || !GetVFS()->MountPhysical("/",Line.Get("scene-dir"),0,true).IsValid())
 		return Fail("GpuSceneRuntimeFailed");
 	auto* Rhi = GetRHI();
@@ -422,20 +444,41 @@ int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::
 		return Fail("DumpRequiresNewFileOutsideScene");
 	const bool Initialized = Rhi->InitializeForPlatform(Tasks->FramesInFlight(),Pool->GetParallelSlotCount()) &&
 		Rhi->IsHeadless() && Render->Initialize(*Pool,Tasks->FramesInFlight());
-	// Service startup performs one-time resource uploads. Initialise the TAA
-	// post-process service before the measured frame window when the command
-	// line opts into temporal AA, so those startup transfers are not charged
-	// to the frame budget; the host owns this lifetime and shuts it down after
-	// the inspection returns. Non-TAA inspections never initialise it.
-	const bool TaaRequested = Line.Has("taa");
+	// Service startup performs one-time resource uploads. Initialise the TAA post-process service
+	// before the measured frame window when the command line opts into temporal AA, so those
+	// startup transfers are not charged to the frame budget; the host owns this lifetime and shuts
+	// it down after the inspection returns. Non-TAA inspections never initialise it. The AAA preset
+	// always renders through TSR and the Atmosphere compose pass, so it pre-initialises both: the
+	// Atmosphere LUT / Froxel resources are likewise created before the measured window and released
+	// afterwards, and the pipeline then reuses the live service instead of owning it.
+	const bool TaaRequested = Line.Has("taa") || AaaRequested;
 	bool TaaPostProcessStarted{};
+	bool AtmosphereStarted{};
+	if (Initialized && AaaRequested)
+	{
+		auto* Atmosphere = GetAtmosphere();
+		if (!Atmosphere) return Fail("AtmosphereServiceMissing");
+		if (!Atmosphere->IsInitialized())
+		{
+			if (!Atmosphere->Initialize(FAtmosphereConfig{})) return Fail("AtmosphereInitFailed");
+			AtmosphereStarted = true;
+		}
+	}
 	if (Initialized && TaaRequested)
 	{
 		auto* Post = GetPostProcess();
-		if (!Post) return Fail("PostProcessServiceMissing");
+		if (!Post)
+		{
+			if (AtmosphereStarted) GetAtmosphere()->Shutdown();
+			return Fail("PostProcessServiceMissing");
+		}
 		if (!Post->IsInitialized())
 		{
-			if (!Post->Initialize(FPostProcessConfig{})) return Fail("PostProcessInitFailed");
+			if (!Post->Initialize(FPostProcessConfig{}))
+			{
+				if (AtmosphereStarted) GetAtmosphere()->Shutdown();
+				return Fail("PostProcessInitFailed");
+			}
 			TaaPostProcessStarted = true;
 		}
 	}
@@ -443,6 +486,7 @@ int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::
 		[&]{
 			const bool Result = Inspect(*Rhi,*Render,*Tasks,Report,Scene);
 			if (TaaPostProcessStarted) GetPostProcess()->Shutdown();
+			if (AtmosphereStarted) GetAtmosphere()->Shutdown();
 			return Result;
 		});
 	if (Report.Dump && std::fclose(Report.Dump)) OK = Report.Fail("SceneDumpCloseFailed");

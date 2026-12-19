@@ -130,3 +130,79 @@ vec2 PostProcessTsrSmoothVelocity(ivec2 Texel, sampler2D Velocity, vec2 Size, ve
   }
   return FieldSum / max(float(FieldCount), 1.0);
 }
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// WAVE 2C: the UE 5.6 low-resolution input reconstruction kernel
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// `TSRKernels.ush:436-455`: the spatial weight is `saturate((0.9 * x2 - 1.9) * x2 + 1 + MinimalContribution)`
+// where `x2 = saturate(UpscaleFactor^2 * |d|^2)` and `d` is the distance between the sample and the
+// continuous input position, in INPUT pixels. The 5-sample layout and the `HdrWeight4` tone weight are
+// `TSRUpdateHistory.usf:1109-1246`. The 100% path does NOT call these functions: it keeps the pre-2C
+// Catmull-Rom identity, so the existing 100% TSR contracts stay byte-identical.
+
+float PostProcessTsrSampleWeight(float UpscaleFactor, vec2 PixelDelta, float MinimalContribution)
+{
+  float U2 = UpscaleFactor * UpscaleFactor;
+  float X2 = clamp(U2 * dot(PixelDelta, PixelDelta), 0.0, 1.0);
+  return clamp((0.9 * X2 - 1.9) * X2 + (1.0 + MinimalContribution), 0.0, 1.0);
+}
+
+float PostProcessTsrHdrWeight4(vec3 Color)
+{
+  float Luma4 = 2.0 * Color.g + Color.r + Color.b;
+  return max(0.0001, 1.0 / (Luma4 + 4.0));
+}
+
+// `TSRUpdateHistory.usf:1109-1246` input filter. `InputPPCo` is the continuous input pixel position
+// (`Uv * LowSize + JitterPixels`), `LowSize` the input extent, `UpscaleFactor` the output/input ratio.
+vec3 PostProcessTsrLowResFilter(sampler2D LowRes, vec2 InputPPCo, vec2 LowSize,
+  float UpscaleFactor, out vec3 OutMin, out vec3 OutMax)
+{
+  vec2 SafeSize = max(LowSize, vec2(1.0));
+  ivec2 Hi = ivec2(SafeSize) - 1;
+  vec2 InputPKK = floor(InputPPCo) + 0.5;
+  vec2 dKO = InputPPCo - InputPKK;
+  vec2 KOSign = vec2((dKO.x < 0.0) ? -1.0 : 1.0, (dKO.y < 0.0) ? -1.0 : 1.0);
+  vec2 SquareShape = vec2((abs(dKO.x) - 0.25 < 0.0) ? -1.0 : 1.0,
+    (abs(dKO.y) - 0.25 < 0.0) ? -1.0 : 1.0);
+
+  vec2 SampleOffset[5];
+  SampleOffset[0] = vec2(0.0);
+  SampleOffset[1] = vec2(KOSign.x, 0.0);
+  SampleOffset[2] = vec2(0.0, KOSign.y);
+  SampleOffset[3] = vec2(SquareShape.x * KOSign.x, clamp(SquareShape.x, 0.0, 1.0) * KOSign.y);
+  SampleOffset[4] = vec2(clamp(SquareShape.y, 0.0, 1.0) * KOSign.x, SquareShape.y * KOSign.y);
+
+  bool bDuplicated4 = (SquareShape.x + SquareShape.y) == 2.0;
+
+  vec3 CenterColor = max(texelFetch(LowRes, clamp(ivec2(floor(InputPKK)), ivec2(0), Hi), 0).rgb,
+    vec3(0.0));
+  OutMin = CenterColor;
+  OutMax = CenterColor;
+
+  vec3 Filtered = vec3(0.0);
+  float WeightSum = 0.0;
+  for (int Sample = 0; Sample < 5; ++Sample)
+  {
+    vec2 SamplePosition = clamp(InputPKK + SampleOffset[Sample], vec2(0.5), SafeSize - 0.5);
+    ivec2 SampleTexel = clamp(ivec2(floor(SamplePosition)), ivec2(0), Hi);
+    vec3 SampleColor = max(texelFetch(LowRes, SampleTexel, 0).rgb, vec3(0.0));
+    float SpatialWeight = PostProcessTsrSampleWeight(UpscaleFactor,
+      SampleOffset[Sample] - dKO, 0.005);
+    if (Sample == 4 && bDuplicated4)
+    {
+      SpatialWeight = 0.0;
+    }
+    float ToneWeight = PostProcessTsrHdrWeight4(SampleColor);
+    Filtered += SampleColor * (SpatialWeight * ToneWeight);
+    WeightSum += SpatialWeight * ToneWeight;
+    if (Sample != 0)
+    {
+      OutMin = min(OutMin, SampleColor);
+      OutMax = max(OutMax, SampleColor);
+    }
+  }
+  Filtered /= max(WeightSum, 1.0e-6);
+  return min(Filtered, vec3(16376.0));
+}

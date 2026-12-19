@@ -44,6 +44,18 @@ namespace Maho::PostProcessShaders
 /// every Bloom texture carry its own layout instead of a whole-image `GENERAL`).
 #include "Shaders/KBloomUpsampleBody.glsl.h"
 
+// WAVE 2C: the physically-based Bloom path (UE 5.6 Karis + exposure-domain threshold, convex upsample).
+#include "Shaders/KBloomPrefilterPhysicalBody.glsl.h"
+#include "Shaders/KBloomUpsamplePhysicalBody.glsl.h"
+
+// WAVE 2C: the UE 5.6 two-bucket histogram and the exact eye adaptation.
+#include "Shaders/KHistogramUeBody.glsl.h"
+#include "Shaders/KExposureAdaptUeBody.glsl.h"
+
+// WAVE 2C: the ACES 32^3 LUT bake and the LUT-sampling tone map.
+#include "Shaders/KCombineLutBody.glsl.h"
+#include "Shaders/KToneMapLutFragmentBody.glsl.h"
+
 /// @brief `PostProcess.LumHistogram`: the 64-bin `log2` luminance histogram, shared-memory reduced.
 ///
 /// One workgroup covers a 16x16 pixel tile: every invocation bins ONE pixel into a `shared uint[64]`
@@ -224,10 +236,14 @@ inline constexpr std::array<PostProcessDetail::FUboBlock, 3> KExposureAdaptBlock
 	{ PostProcessDetail::KExposureBufferBlockGlsl },
 }};
 
-/// @brief The tone mapping source: the frame block, then the `readonly` exposure row at slot 12.
-/// **DIAGNOSTIC-ONLY** (oracle input).
-inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KToneMapBlocks = {{
+/// @brief The tone mapping source: the frame block, the physical-Bloom controls and the `readonly`
+///        exposure row at slot 12. **DIAGNOSTIC-ONLY** (oracle input).
+///
+/// WAVE 2C appended the `BloomAdvancedBlock` marker before the exposure row in
+/// `KToneMapFragmentBody`, so this list (in source order) gained an entry in the MIDDLE.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 3> KToneMapBlocks = {{
 	{ PostProcessDetail::KPostProcessBlockGlsl },
+	{ PostProcessDetail::KBloomAdvancedBlockGlsl },
 	{ PostProcessDetail::KExposureReadBufferBlockGlsl },
 }};
 
@@ -272,14 +288,53 @@ inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KExposureAdaptBodyB
 	{ PostProcessDetail::KExposureBufferBlockGlsl },
 }};
 
-/// @brief The block `KToneMapFragmentBody` declares (`readonly` exposure row, slot 12) -- PRODUCTION.
-inline constexpr std::array<PostProcessDetail::FUboBlock, 1> KToneMapBodyBlocks = {{
+/// @brief The blocks `KToneMapFragmentBody` declares (physical-Bloom controls, then the `readonly`
+///        exposure row at slot 12) -- PRODUCTION manifest.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KToneMapBodyBlocks = {{
+	{ PostProcessDetail::KBloomAdvancedBlockGlsl },
 	{ PostProcessDetail::KExposureReadBufferBlockGlsl },
 }};
 
 /// @brief The block `KLensComputeBody` declares (`LensBlock`, slot 1) -- PRODUCTION manifest.
 inline constexpr std::array<PostProcessDetail::FUboBlock, 1> KLensBodyBlocks = {{
 	{ PostProcessDetail::KLensBlockGlsl },
+}};
+
+// ── WAVE 2C production manifests: the six new programs' body markers, in source order ──────────
+
+/// @brief `KBloomPrefilterPhysicalBody`: BloomAdvancedBlock, then the readonly exposure row.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KBloomPrefilterPhysicalBodyBlocks = {{
+	{ PostProcessDetail::KBloomAdvancedBlockGlsl },
+	{ PostProcessDetail::KExposureReadBufferBlockGlsl },
+}};
+
+/// @brief `KBloomUpsamplePhysicalBody`: BloomAdvancedBlock (scatter + radius controls).
+inline constexpr std::array<PostProcessDetail::FUboBlock, 1> KBloomUpsamplePhysicalBodyBlocks = {{
+	{ PostProcessDetail::KBloomAdvancedBlockGlsl },
+}};
+
+/// @brief `KHistogramUeBody`: ExposureAdvancedBlock, then the histogram SSBO.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KHistogramUeBodyBlocks = {{
+	{ PostProcessDetail::KExposureAdvancedBlockGlsl },
+	{ PostProcessDetail::KHistogramBufferBlockGlsl },
+}};
+
+/// @brief `KExposureAdaptUeBody`: ExposureAdvancedBlock, histogram, then the read-write exposure row.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 3> KExposureAdaptUeBodyBlocks = {{
+	{ PostProcessDetail::KExposureAdvancedBlockGlsl },
+	{ PostProcessDetail::KHistogramBufferBlockGlsl },
+	{ PostProcessDetail::KExposureBufferBlockGlsl },
+}};
+
+/// @brief `KCombineLutBody`: ColorGradingBlock (slot 0; no `uPost` in this pipeline).
+inline constexpr std::array<PostProcessDetail::FUboBlock, 1> KCombineLutBodyBlocks = {{
+	{ PostProcessDetail::KColorGradingBlockGlsl },
+}};
+
+/// @brief `KToneMapLutFragmentBody`: BloomAdvancedBlock, then the readonly exposure row.
+inline constexpr std::array<PostProcessDetail::FUboBlock, 2> KToneMapLutBodyBlocks = {{
+	{ PostProcessDetail::KBloomAdvancedBlockGlsl },
+	{ PostProcessDetail::KExposureReadBufferBlockGlsl },
 }};
 
 // The two families agree, entry for entry: the production list IS the tail of the whole-source list (the
@@ -299,16 +354,18 @@ static_assert(KExposureAdaptBlocks[0].Glsl == KPostProcessGlslBlocks[0].Glsl
 	"`KExposureAdaptBody` declares TWO blocks in source order (histogram, then the read-write exposure "
 	"row): the production manifest is that pair, and the frame block belongs to its head");
 static_assert(KToneMapBlocks[0].Glsl == KPostProcessGlslBlocks[0].Glsl
-		&& KToneMapBlocks[1].Glsl == KToneMapBodyBlocks[0].Glsl,
-	"`KToneMapFragmentBody` declares the READONLY exposure row at slot 12 -- not the adapt pass's read-write "
-	"row at slot 13, which is why it has its own `.block`");
+		&& KToneMapBlocks[1].Glsl == KToneMapBodyBlocks[0].Glsl
+		&& KToneMapBlocks[2].Glsl == KToneMapBodyBlocks[1].Glsl,
+	"`KToneMapFragmentBody` declares the physical-Bloom controls and then the READONLY exposure row at "
+	"slot 12 -- not the adapt pass's read-write row at slot 13, which is why it has its own `.block`");
 static_assert(KLensBlocks[0].Glsl == KPostProcessGlslBlocks[0].Glsl
 		&& KLensBlocks[1].Glsl == KLensBodyBlocks[0].Glsl,
 	"`KLensComputeBody` declares `LensBlock` at slot 1, next to the frame block at slot 0 that "
 	"`KPostProcessGlsl` owns: the lens composition is the ONE source with two uniform slots");
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
-// B) The eleven programs: ONE `FShaderProgramDesc` each, and the ONLY assembler that turns them to bytes
+// B) The seventeen programs (the eleven pre-WAVE-2C docs refer to, plus the six WAVE 2C programs):
+//    ONE `FShaderProgramDesc` each, and the ONLY assembler that turns them to bytes
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
 //
 // WHAT CHANGED (a data change, not a refactor)
@@ -771,6 +828,140 @@ static_assert(CheckShaderProgramDesc(KLensProgramDesc).IsLegal(),
 		std::span<const PostProcessDetail::FUboBlock>(KLensBlocks));
 }
 
+// ── 12) `PostProcess.BloomPrefilterPhysical` (WAVE 2C) ────────────────────────────────────────────
+
+inline constexpr auto KBloomPrefilterPhysicalProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	KPostProcessSnippetParts,
+	PostProcessDetail::MarkedParts(KBloomPrefilterPhysicalBody, KBloomPrefilterPhysicalBodyBlocks));
+
+inline constexpr FShaderProgramDesc KBloomPrefilterPhysicalProgramDesc = {
+	"PostProcess.BloomPrefilterPhysical",
+	EShaderStageType::Compute,
+	KBloomPrefilterPhysicalProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KBloomPrefilterPhysicalProgramDesc).IsLegal(),
+	"`PostProcess.BloomPrefilterPhysical` must satisfy the assembly contract at BUILD time");
+
+[[nodiscard]] inline std::string BuildBloomPrefilterPhysicalSource()
+{
+	return AssembleShaderProgram(KBloomPrefilterPhysicalProgramDesc);
+}
+
+// ── 13) `PostProcess.BloomUpsamplePhysical` (WAVE 2C) ─────────────────────────────────────────────
+
+inline constexpr auto KBloomUpsamplePhysicalProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	KPostProcessSnippetParts,
+	PostProcessDetail::SourceParts(KUpsampleTentGlsl),
+	PostProcessDetail::MarkedParts(KBloomUpsamplePhysicalBody, KBloomUpsamplePhysicalBodyBlocks));
+
+inline constexpr FShaderProgramDesc KBloomUpsamplePhysicalProgramDesc = {
+	"PostProcess.BloomUpsamplePhysical",
+	EShaderStageType::Compute,
+	KBloomUpsamplePhysicalProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KBloomUpsamplePhysicalProgramDesc).IsLegal(),
+	"`PostProcess.BloomUpsamplePhysical` must satisfy the assembly contract at BUILD time");
+
+[[nodiscard]] inline std::string BuildBloomUpsamplePhysicalSource()
+{
+	return AssembleShaderProgram(KBloomUpsamplePhysicalProgramDesc);
+}
+
+// ── 14) `PostProcess.HistogramUe` (WAVE 2C) ───────────────────────────────────────────────────────
+
+inline constexpr auto KHistogramUeProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	KPostProcessSnippetParts,
+	PostProcessDetail::MarkedParts(KHistogramUeBody, KHistogramUeBodyBlocks));
+
+inline constexpr FShaderProgramDesc KHistogramUeProgramDesc = {
+	"PostProcess.HistogramUe",
+	EShaderStageType::Compute,
+	KHistogramUeProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KHistogramUeProgramDesc).IsLegal(),
+	"`PostProcess.HistogramUe` must satisfy the assembly contract at BUILD time");
+
+[[nodiscard]] inline std::string BuildHistogramUeSource()
+{
+	return AssembleShaderProgram(KHistogramUeProgramDesc);
+}
+
+// ── 15) `PostProcess.ExposureAdaptUe` (WAVE 2C) ───────────────────────────────────────────────────
+
+inline constexpr auto KExposureAdaptUeProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	KPostProcessSnippetParts,
+	PostProcessDetail::MarkedParts(KExposureAdaptUeBody, KExposureAdaptUeBodyBlocks));
+
+inline constexpr FShaderProgramDesc KExposureAdaptUeProgramDesc = {
+	"PostProcess.ExposureAdaptUe",
+	EShaderStageType::Compute,
+	KExposureAdaptUeProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KExposureAdaptUeProgramDesc).IsLegal(),
+	"`PostProcess.ExposureAdaptUe` must satisfy the assembly contract at BUILD time");
+
+[[nodiscard]] inline std::string BuildExposureAdaptUeSource()
+{
+	return AssembleShaderProgram(KExposureAdaptUeProgramDesc);
+}
+
+// ── 16) `PostProcess.CombineLut` (WAVE 2C) ────────────────────────────────────────────────────────
+
+inline constexpr auto KCombineLutProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	PostProcessDetail::MarkedParts(KCombineLutBody, KCombineLutBodyBlocks));
+
+inline constexpr FShaderProgramDesc KCombineLutProgramDesc = {
+	"PostProcess.CombineLut",
+	EShaderStageType::Compute,
+	KCombineLutProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KCombineLutProgramDesc).IsLegal(),
+	"`PostProcess.CombineLut` must satisfy the assembly contract at BUILD time: the color-grading block "
+	"at binding 0, no `uPost`");
+
+[[nodiscard]] inline std::string BuildCombineLutSource()
+{
+	return AssembleShaderProgram(KCombineLutProgramDesc);
+}
+
+// ── 17) `PostProcess.ToneMapLut.Fragment` (WAVE 2C) ───────────────────────────────────────────────
+
+inline constexpr auto KToneMapLutProgramParts = PostProcessDetail::JoinParts(
+	PostProcessDetail::PreambleParts(),
+	PostProcessDetail::SourceParts(KPostProcessMathGlsl),
+	KPostProcessSnippetParts,
+	PostProcessDetail::MarkedParts(KToneMapLutFragmentBody, KToneMapLutBodyBlocks));
+
+inline constexpr FShaderProgramDesc KToneMapLutProgramDesc = {
+	"PostProcess.ToneMapLut.Fragment",
+	EShaderStageType::Fragment,
+	KToneMapLutProgramParts,
+};
+
+static_assert(CheckShaderProgramDesc(KToneMapLutProgramDesc).IsLegal(),
+	"`PostProcess.ToneMapLut.Fragment` must satisfy the assembly contract at BUILD time: the frame "
+	"snippet, the physical-Bloom controls, the readonly exposure row and the 3D LUT sampler");
+
+[[nodiscard]] inline std::string BuildToneMapLutFragmentSource()
+{
+	return AssembleShaderProgram(KToneMapLutProgramDesc);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
 // C) The compile-time proofs: every marker run and every `#version` count is a BUILD-time fact
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -784,10 +975,16 @@ static_assert(PostProcessDetail::CountUboBlockMarkers(KPostProcessGlsl) == 1u
 		&& PostProcessDetail::CountUboBlockMarkers(KBloomUpsampleBody) == 1u
 		&& PostProcessDetail::CountUboBlockMarkers(KHistogramBody) == 1u
 		&& PostProcessDetail::CountUboBlockMarkers(KExposureAdaptBody) == 2u
-		&& PostProcessDetail::CountUboBlockMarkers(KToneMapFragmentBody) == 1u
+		&& PostProcessDetail::CountUboBlockMarkers(KToneMapFragmentBody) == 2u
 		&& PostProcessDetail::CountUboBlockMarkers(KTaaComputeBody) == 1u
 		&& PostProcessDetail::CountUboBlockMarkers(KTsrComputeBody) == 1u
-		&& PostProcessDetail::CountUboBlockMarkers(KLensComputeBody) == 1u,
+		&& PostProcessDetail::CountUboBlockMarkers(KLensComputeBody) == 1u
+		&& PostProcessDetail::CountUboBlockMarkers(KBloomPrefilterPhysicalBody) == 2u
+		&& PostProcessDetail::CountUboBlockMarkers(KBloomUpsamplePhysicalBody) == 1u
+		&& PostProcessDetail::CountUboBlockMarkers(KHistogramUeBody) == 2u
+		&& PostProcessDetail::CountUboBlockMarkers(KExposureAdaptUeBody) == 3u
+		&& PostProcessDetail::CountUboBlockMarkers(KCombineLutBody) == 1u
+		&& PostProcessDetail::CountUboBlockMarkers(KToneMapLutFragmentBody) == 2u,
 	"every post-process kernel keeps EXACTLY one '//@MAHO_UBO_BLOCK@' marker per parameter block it "
 	"declares (the adapt pass declares TWO: the histogram and the exposure state), and that line is the "
 	"ONLY recorded position of a generated declaration");
@@ -815,7 +1012,15 @@ static_assert(PostProcessDetail::CountUboBlockMarkers(KBloomUpsampleBody) == KBl
 		&& PostProcessDetail::CountUboBlockMarkers(KToneMapFragmentBody) == KToneMapBodyBlocks.size()
 		&& PostProcessDetail::CountUboBlockMarkers(KTaaComputeBody) == KTaaBlocks.size()
 		&& PostProcessDetail::CountUboBlockMarkers(KTsrComputeBody) == KTsrBlocks.size()
-		&& PostProcessDetail::CountUboBlockMarkers(KLensComputeBody) == KLensBodyBlocks.size(),
+		&& PostProcessDetail::CountUboBlockMarkers(KLensComputeBody) == KLensBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KBloomPrefilterPhysicalBody)
+			== KBloomPrefilterPhysicalBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KBloomUpsamplePhysicalBody)
+			== KBloomUpsamplePhysicalBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KHistogramUeBody) == KHistogramUeBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KExposureAdaptUeBody) == KExposureAdaptUeBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KCombineLutBody) == KCombineLutBodyBlocks.size()
+		&& PostProcessDetail::CountUboBlockMarkers(KToneMapLutFragmentBody) == KToneMapLutBodyBlocks.size(),
 	"every PRODUCTION manifest has exactly one entry per marker of the source it describes");
 
 // The `#version` proofs. The ONE directive of every program is its `Preamble` part
@@ -841,7 +1046,13 @@ static_assert(CountVersionDirectives(KBloomPrefilterBody) == 0u
 		&& CountVersionDirectives(KFxaaFragmentBody) == 0u
 		&& CountVersionDirectives(KTaaComputeBody) == 0u
 		&& CountVersionDirectives(KTsrComputeBody) == 0u
-		&& CountVersionDirectives(KLensComputeBody) == 0u,
+		&& CountVersionDirectives(KLensComputeBody) == 0u
+		&& CountVersionDirectives(KBloomPrefilterPhysicalBody) == 0u
+		&& CountVersionDirectives(KBloomUpsamplePhysicalBody) == 0u
+		&& CountVersionDirectives(KHistogramUeBody) == 0u
+		&& CountVersionDirectives(KExposureAdaptUeBody) == 0u
+		&& CountVersionDirectives(KCombineLutBody) == 0u
+		&& CountVersionDirectives(KToneMapLutFragmentBody) == 0u,
 	"every kernel body is a FRAGMENT: its program's `Preamble` part owns the ONE `#version`, and a body "
 	"that re-emitted one is the `MultipleVersionDirectives` defect");
 static_assert(CountVersionDirectives(KPostProcessVersionLine) == 1u

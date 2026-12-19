@@ -55,6 +55,7 @@
 #include "GpuSceneInspection.h"
 #include "VertexFactoryInspection.h"
 #include "VirtualPageInspection.h"
+#include "QualityPreset.h"
 #include "SimulationMetrics.h"
 #include "SimulationTrace.h"
 #include <Core/Task/WorkerPool.h>
@@ -98,6 +99,7 @@
 #include <fstream>
 #include <format>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -835,6 +837,12 @@ struct FRunOptions
 	bool bSimulate      = false;
 	bool bHeadless      = false;
 	bool bHdrPipeline   = true;
+	// WAVE 2C: the optional AAA quality preset. `Default` (the only state a baseline run ever sees)
+	// leaves every parameter untouched.
+	Maho::EQualityPresetType QualityPreset = Maho::EQualityPresetType::Default;
+	bool  bQualityPresetGiven = false;
+	bool  bRenderScaleGiven   = false;
+	float RenderScale         = 1.0f;
 	bool bNoScripts     = false;
 	bool bRequireScript = false;
 	bool bShadowCopy    = false;
@@ -1312,6 +1320,8 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	static constexpr FValueOption KValueOptions[] = {
 		{ "content-dir", "--content-dir" },
 		{ "pak", "--pak" },
+		{ "quality-preset", "--quality-preset" },
+		{ "render-scale", "--render-scale" },
 		{ "capture", "--capture" },
 		{ "runtime-report", "--runtime-report" },
 		{ "world-record", "--world-record" },
@@ -1468,6 +1478,34 @@ bool FPlayer::BuildOptions(const Maho::FCommandLine& CommandLine)
 	}
 	Options.bHeadless      = Options.bSimulate || CommandLine.GetBool("headless", false);
 	Options.bHdrPipeline   = CommandLine.GetBool("hdr", true);
+	// WAVE 2C: the optional AAA quality preset + its explicit render-scale override. Absent means the
+	// historical baseline: `Default` changes nothing and the report gains no new fields.
+	Options.QualityPreset = Maho::EQualityPresetType::Default;
+	if (CommandLine.Has("quality-preset"))
+	{
+		if (!Maho::ParseQualityPreset(CommandLine.Get("quality-preset"), Options.QualityPreset))
+		{
+			Fail("CliInvalidValue: --quality-preset must be default or aaa");
+			return false;
+		}
+		Options.bQualityPresetGiven = true;
+	}
+	if (CommandLine.Has("render-scale"))
+	{
+		double Scale = 0.0;
+		if (!ParseDoubleToken(CommandLine.Get("render-scale"), Scale) || !std::isfinite(Scale)
+			|| Scale < Maho::KPostProcessTsrMinRenderScale
+			|| Scale > Maho::KPostProcessTsrMaxRenderScale)
+		{
+			Fail("CliInvalidValue: --render-scale must be a finite number in 0.5..1.0");
+			return false;
+		}
+		Options.RenderScale = static_cast<float>(Scale);
+		Options.bRenderScaleGiven = true;
+	}
+	Options.RenderScale = Options.bRenderScaleGiven
+		? Maho::ResolveTsrRenderScale(Options.QualityPreset, std::optional<float>(Options.RenderScale))
+		: Maho::ResolveTsrRenderScale(Options.QualityPreset, std::nullopt);
 	Options.bNoScripts     = CommandLine.GetBool("no-scripts", false);
 	Options.bShadowCopy    = CommandLine.GetBool("shadow-copy", false);
 	Options.bRequireScript = CommandLine.GetBool("require-script", false)
@@ -2171,6 +2209,21 @@ bool FPlayer::CreateRenderStack()
 
 	Services.Kit->SetHdrPipelineEnabled(Options.bHdrPipeline);
 	Report.bHdrEnabled = Services.Kit->IsHdrPipelineEnabled();
+	// WAVE 2C: the presentation path publishes the AAA block LAST, after RenderKit's own `SetTaaEnabled`
+	// (which runs inside `Kit->Initialize` and would otherwise force TAA over the preset's TSR). RenderKit
+	// does not own the chain on this path (the host initialized it first), so its per-frame environment
+	// sync is a strict no-op and cannot overwrite these parameters.
+	if (Options.QualityPreset == Maho::EQualityPresetType::Aaa)
+	{
+		if (Services.Post == nullptr || !Services.Post->IsInitialized())
+		{
+			Fail("PostProcessInitFailed: --quality-preset=aaa requires the PostProcess chain");
+			return false;
+		}
+		Maho::FPostProcessParams Params = Services.Post->GetParams();
+		Maho::ApplyQualityPresetToPostProcess(Options.QualityPreset, Options.RenderScale, Params);
+		Services.Post->SetParams(Params);
+	}
 	return true;
 }
 
@@ -3627,6 +3680,11 @@ bool FPlayer::WriteReport()
 	Json += "  \"startupMs\": " + FormatFixed(Report.StartupMs, 3) + ",\n";
 	Json += "  \"avgFrameMs\": " + FormatFixed(Report.AvgFrameMs, 3) + ",\n";
 	Json += "  \"hdrEnabled\": " + std::string(Report.bHdrEnabled ? "true" : "false") + ",\n";
+	if (Options.bQualityPresetGiven)
+	{
+		Json += "  \"qualityPreset\": " + JsonQuoted(Maho::QualityPresetName(Options.QualityPreset)) + ",\n";
+		Json += "  \"renderScale\": " + FormatFixed(Options.RenderScale, 6) + ",\n";
+	}
 	Json += "  \"fixedDt\": " + FormatFixed(Report.FixedDeltaSeconds, 6) + ",\n";
 	Json += "  \"windowWidth\": " + std::to_string(Report.WindowWidth) + ",\n";
 	Json += "  \"windowHeight\": " + std::to_string(Report.WindowHeight) + ",\n";

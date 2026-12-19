@@ -22,7 +22,7 @@
 ///     cleared here and released there.
 #include <Render/FrameUpload.h>
 #include "PostProcessMath.h"
-// Kept included although no builder is called any more: this header owns the eleven `FShaderProgramDesc`s and
+// Kept included although no builder is called any more: this header owns the seventeen `FShaderProgramDesc`s and
 // the BUILD-time gates that pin the shader BYTES the offline packer bakes (marker counts, the single
 // `#version` per program, the block-count and block-identity of every stage). Dropping the include would
 // silence every one of those `static_assert`s without anyone noticing; the stages themselves are acquired as
@@ -116,13 +116,22 @@ constexpr Maho::FProgramId KTsrProgram = Maho::FProgramId::FromLiteral("PostProc
 /// instead of a miss at run time.
 constexpr Maho::FProgramId KLensProgram = Maho::FProgramId::FromLiteral("PostProcess.Lens");
 
-/// @brief The plugin's COMPLETE program manifest: the ELEVEN ids the offline packer bakes for it.
-///
-/// Ten are acquired by the pipelines below; `PostProcess.Lens` is published for the consumer pass described
-/// above. Every acquisition is checked against this table at BUILD time (`IsInProgramManifest` below), so a
-/// constant that is not part of the manifest -- i.e. an id the packer does not bake -- cannot reach a
-/// pipeline.
-constexpr std::array<Maho::FProgramId, 11> KPostProcessProgramManifest = { {
+// ── WAVE 2C program ids ─────────────────────────────────────────────────────────────────────────
+constexpr Maho::FProgramId KBloomPrefilterPhysicalProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.BloomPrefilterPhysical");
+constexpr Maho::FProgramId KBloomUpsamplePhysicalProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.BloomUpsamplePhysical");
+constexpr Maho::FProgramId KHistogramUeProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.HistogramUe");
+constexpr Maho::FProgramId KExposureAdaptUeProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.ExposureAdaptUe");
+constexpr Maho::FProgramId KCombineLutProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.CombineLut");
+constexpr Maho::FProgramId KToneMapLutFragmentProgram =
+	Maho::FProgramId::FromLiteral("PostProcess.ToneMapLut.Fragment");
+
+/// @brief The plugin's COMPLETE program manifest: the SEVENTEEN ids the offline packer bakes for it.
+constexpr std::array<Maho::FProgramId, 17> KPostProcessProgramManifest = { {
 	KBloomPrefilterProgram,
 	KBloomDownsampleProgram,
 	KBloomUpsampleProgram,
@@ -134,9 +143,15 @@ constexpr std::array<Maho::FProgramId, 11> KPostProcessProgramManifest = { {
 	KTaaProgram,
 	KTsrProgram,
 	KLensProgram,
+	KBloomPrefilterPhysicalProgram,
+	KBloomUpsamplePhysicalProgram,
+	KHistogramUeProgram,
+	KExposureAdaptUeProgram,
+	KCombineLutProgram,
+	KToneMapLutFragmentProgram,
 } };
 
-/// @brief `true` when `Id` is one of the eleven modules the packer bakes for this plugin.
+/// @brief `true` when `Id` is one of the seventeen modules the packer bakes for this plugin.
 [[nodiscard]] constexpr bool IsInProgramManifest(const Maho::FProgramId& Id) noexcept
 {
 	for (const Maho::FProgramId& Entry : KPostProcessProgramManifest)
@@ -156,9 +171,12 @@ static_assert(IsInProgramManifest(KBloomPrefilterProgram)
 		&& IsInProgramManifest(KHistogramProgram) && IsInProgramManifest(KExposureAdaptProgram)
 		&& IsInProgramManifest(KFullscreenVertexProgram) && IsInProgramManifest(KToneMapFragmentProgram)
 		&& IsInProgramManifest(KFxaaFragmentProgram) && IsInProgramManifest(KTaaProgram)
-		&& IsInProgramManifest(KTsrProgram),
-	"every program this module acquires MUST be one of the eleven ids `cmake/MahoOfflineShaderPack.py` "
-	"bakes for `PostProcess` -- otherwise the pipeline can never be built");
+		&& IsInProgramManifest(KTsrProgram) && IsInProgramManifest(KBloomPrefilterPhysicalProgram)
+		&& IsInProgramManifest(KBloomUpsamplePhysicalProgram) && IsInProgramManifest(KHistogramUeProgram)
+		&& IsInProgramManifest(KExposureAdaptUeProgram) && IsInProgramManifest(KCombineLutProgram)
+		&& IsInProgramManifest(KToneMapLutFragmentProgram),
+	"every program this module acquires MUST be one of the ids `cmake/MahoOfflineShaderPack.py` bakes for "
+	"`PostProcess` -- otherwise the pipeline can never be built");
 
 /// @brief The byte size of one parameter block, rounded to a comfortable UBO alignment.
 ///
@@ -181,6 +199,10 @@ static_assert(KPostProcessParamBytes >= Maho::PostProcessDetail::KTaaBlockBytes,
 	"the parameter ring stride must hold the TAA resolve's own block (`KTaaBlockBytes`, 176 B)");
 static_assert(KPostProcessParamBytes >= Maho::PostProcessDetail::KTsrBlockBytes,
 	"the parameter ring stride must hold the TSR resolve's own block (`KTsrBlockBytes`, 224 B)");
+static_assert(KPostProcessParamBytes >= Maho::PostProcessDetail::KBloomAdvancedBlockBytes
+		&& KPostProcessParamBytes >= Maho::PostProcessDetail::KExposureAdvancedBlockBytes
+		&& KPostProcessParamBytes >= Maho::PostProcessDetail::KColorGradingBlockBytes,
+	"the same 256 B ring holds the WAVE 2C blocks (32 / 32 / 144 B)");
 
 /// @brief How many distinct LDR output formats the lazy graphics pipelines cache.
 constexpr std::size_t KPipelineVariants = 4;
@@ -260,6 +282,71 @@ struct FHistoryViewSlot
 	bool                    bTsrHistoryValid = false;
 };
 
+/// @brief The exact subset of `FPostProcessParams` the ACES LUT bake reads (the dirty-cache key).
+///
+/// A 64-bit hash would risk a collision; this is the actual value record, so "the LUT matches these
+/// parameters" is exact. Every field the CombineLUT shader consumes is here; if a future bake input is
+/// added, it must be added HERE too or the texture will go stale.
+struct FColorGradingKey
+{
+	float WhiteTemp = 6500.0f;
+	float WhiteTint = 0.0f;
+	float BlueCorrection = 0.6f;
+	float ExpandGamut = 1.0f;
+	float ToneCurveAmount = 1.0f;
+	float FilmSlope = 0.88f;
+	float FilmToe = 0.55f;
+	float FilmShoulder = 0.26f;
+	float FilmBlackClip = 0.0f;
+	float FilmWhiteClip = 0.04f;
+	Maho::FVec4 Saturation{ 1.0f, 1.0f, 1.0f, 1.0f };
+	Maho::FVec4 Contrast{ 1.0f, 1.0f, 1.0f, 1.0f };
+	Maho::FVec4 Gamma{ 1.0f, 1.0f, 1.0f, 1.0f };
+	Maho::FVec4 Gain{ 1.0f, 1.0f, 1.0f, 1.0f };
+	Maho::FVec4 Offset{ 0.0f, 0.0f, 0.0f, 0.0f };
+};
+
+/// @brief `true` when two `FVec4`s are bit-equal component by component.
+[[nodiscard]] bool Vec4Equal(const Maho::FVec4& A, const Maho::FVec4& B) noexcept
+{
+	return A.X == B.X && A.Y == B.Y && A.Z == B.Z && A.W == B.W;
+}
+
+/// @brief `true` when the LUT-relevant parameters differ (exact comparison: a float change rebakes).
+[[nodiscard]] bool ColorGradingKeyEquals(const FColorGradingKey& A, const FColorGradingKey& B) noexcept
+{
+	return A.WhiteTemp == B.WhiteTemp && A.WhiteTint == B.WhiteTint
+		&& A.BlueCorrection == B.BlueCorrection && A.ExpandGamut == B.ExpandGamut
+		&& A.ToneCurveAmount == B.ToneCurveAmount && A.FilmSlope == B.FilmSlope
+		&& A.FilmToe == B.FilmToe && A.FilmShoulder == B.FilmShoulder
+		&& A.FilmBlackClip == B.FilmBlackClip && A.FilmWhiteClip == B.FilmWhiteClip
+		&& Vec4Equal(A.Saturation, B.Saturation) && Vec4Equal(A.Contrast, B.Contrast)
+		&& Vec4Equal(A.Gamma, B.Gamma) && Vec4Equal(A.Gain, B.Gain)
+		&& Vec4Equal(A.Offset, B.Offset);
+}
+
+/// @brief The key the current `FPostProcessParams` implies.
+[[nodiscard]] FColorGradingKey MakeColorGradingKey(const Maho::FPostProcessParams& Params) noexcept
+{
+	FColorGradingKey Key;
+	Key.WhiteTemp = Params.WhiteBalanceKelvin;
+	Key.WhiteTint = Params.WhiteBalanceTint;
+	Key.BlueCorrection = Params.BlueCorrection;
+	Key.ExpandGamut = Params.ExpandGamut;
+	Key.ToneCurveAmount = Params.ToneCurveAmount;
+	Key.FilmSlope = Params.FilmSlope;
+	Key.FilmToe = Params.FilmToe;
+	Key.FilmShoulder = Params.FilmShoulder;
+	Key.FilmBlackClip = Params.FilmBlackClip;
+	Key.FilmWhiteClip = Params.FilmWhiteClip;
+	Key.Saturation = Params.ColorGrading.Saturation;
+	Key.Contrast = Params.ColorGrading.Contrast;
+	Key.Gamma = Params.ColorGrading.Gamma;
+	Key.Gain = Params.ColorGrading.Gain;
+	Key.Offset = Params.ColorGrading.Offset;
+	return Key;
+}
+
 // Value state only. Allocation, descriptors, and the owner of GPU objects
 // outlive any individual submission, including a rejected resize.
 struct FPostProcessSubmission
@@ -281,6 +368,12 @@ struct FPostProcessSubmission
 	std::uint64_t HistoryEpoch = 0;
 	Maho::ERHIBufferState  HistogramState = Maho::ERHIBufferState::Undefined;
 	Maho::ERHIBufferState  ExposureState  = Maho::ERHIBufferState::Undefined;
+	// The ACES 32^3 LUT bake state. It lives in the snapshot so a rejected `TrackFrame` rolls the
+	// "this texture matches these parameters" claim back with the GPU work it claims to describe.
+	bool                   bColorGradingLutDirty = true;
+	bool                   bColorGradingLutValid = false;
+	Maho::ERHITextureState ColorGradingLutState = Maho::ERHITextureState::Undefined;
+	FColorGradingKey       ColorGradingLutKey{};
 	Maho::FPostProcessFrameDesc CurrentFrame{};
 	bool bFrameValid        = false;
 };
@@ -358,10 +451,7 @@ public:
 	void               Shutdown() override;
 	[[nodiscard]] bool IsInitialized() const noexcept override;
 
-	void SetParams(const Maho::FPostProcessParams& InParams) override
-	{
-		Params = InParams;
-	}
+	void SetParams(const Maho::FPostProcessParams& InParams) override;
 	[[nodiscard]] Maho::FPostProcessParams GetParams() const noexcept override
 	{
 		return Params;
@@ -530,12 +620,24 @@ private:
 	void FillTsrGpuParams(const Maho::FPostProcessFrameDesc& Desc, bool bReset,
 		Maho::FTsrGpuParams& Out) const noexcept;
 
+	/// @brief Fills the WAVE 2C physical-Bloom controls.
+	void FillBloomAdvancedParams(Maho::FBloomAdvancedGpuParams& Out) const noexcept;
+	/// @brief Fills the WAVE 2C histogram / eye-adaptation controls.
+	void FillExposureAdvancedParams(bool bForceTarget,
+		Maho::FExposureAdvancedGpuParams& Out) const noexcept;
+	/// @brief Fills the WAVE 2C ACES LUT bake inputs.
+	void FillColorGradingParams(Maho::FColorGradingGpuParams& Out) const noexcept;
+
 	/// @brief The pair of parameter blocks one frame consumes (the post-process block and the TAA one).
 	struct FFrameParamBlocks
 	{
 		Maho::FRHIBufferHandle Main{};
 		Maho::FRHIBufferHandle Taa{};
 		Maho::FRHIBufferHandle Tsr{};
+		// WAVE 2C: the three appended blocks (`binding 1` controls and the LUT bake inputs).
+		Maho::FRHIBufferHandle BloomAdvanced{};
+		Maho::FRHIBufferHandle ExposureAdvanced{};
+		Maho::FRHIBufferHandle ColorGrading{};
 	};
 
 	/// @brief Uploads both parameter blocks into the ring and returns the slot they landed in.
@@ -595,11 +697,11 @@ private:
 	/// GLSL text spliced at run time.
 	[[nodiscard]] Maho::FRHIPipelineHandle EnsureFullscreenPipeline(std::span<FFullscreenPipeline> Cache,
 		Maho::ERHIFormat ColorFormat, const Maho::FProgramId& FragmentProgram,
-		std::uint32_t SampledCount, std::uint32_t StorageBufferCount, const char* DebugName);
+		std::uint32_t UniformBindingCount, std::uint32_t SampledCount, std::uint32_t StorageBufferCount,
+		const char* DebugName);
 
 	/// @brief Records the whole chain; requires `EnsureGpuResources` to have succeeded.
-	bool RecordChain(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-		Maho::FRHIBufferHandle TaaBlock, Maho::FRHIBufferHandle TsrBlock,
+	bool RecordChain(Maho::IRHICommandList& List, const FFrameParamBlocks& Blocks,
 		const Maho::FPostProcessFrameDesc& Desc);
 
 	/// @brief Records the TAA resolve and returns the HDR image the rest of the chain must consume.
@@ -620,14 +722,20 @@ private:
 
 	/// @brief Records the 1 + 4 + 4 Bloom passes.
 	void RecordBloom(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-		Maho::FRHITextureHandle Scene);
+		Maho::FRHIBufferHandle BloomAdvancedBlock, Maho::FRHITextureHandle Scene);
 	/// @brief Records the histogram + the adaptation (the exposure buffer ends up `ShaderRead`).
 	void RecordExposure(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-		Maho::FRHITextureHandle Scene);
+		Maho::FRHIBufferHandle ExposureAdvancedBlock, Maho::FRHITextureHandle Scene);
 	/// @brief Records the tone-map draw into `Target`.
 	void RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-		Maho::FRHITextureHandle Scene, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat,
-		Maho::FRHITextureHandle Bloom);
+		Maho::FRHIBufferHandle BloomAdvancedBlock, Maho::FRHITextureHandle Scene,
+		Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat, Maho::FRHITextureHandle Bloom);
+	/// @brief Records the WAVE 2C ACES LUT tone-map draw into `Target` (samples the baked 3D LUT).
+	void RecordToneMapLut(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
+		Maho::FRHIBufferHandle BloomAdvancedBlock, Maho::FRHITextureHandle Scene,
+		Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat, Maho::FRHITextureHandle Bloom);
+	/// @brief Records the CombineLUT compute dispatch into the persistent 3D LUT.
+	void RecordCombineLut(Maho::IRHICommandList& List, Maho::FRHIBufferHandle ColorGradingBlock);
 	/// @brief Records the FXAA draw from `Source` into `Target`.
 	void RecordFxaa(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
 		Maho::FRHITextureHandle Source, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat);
@@ -660,6 +768,8 @@ private:
 
 	Maho::FRHITextureHandle LdrIntermediate{};
 	Maho::FRHITextureHandle BlackFallback{};
+	/// @brief The WAVE 2C persistent 32x32x32 RGBA16F color-grading LUT (baked on parameter change).
+	Maho::FRHITextureHandle ColorGradingLut{};
 
 	// ── TAA / TSR (W1B.3 / W3.1) ───────────────────────────────────────────────────────────────
 	//
@@ -681,14 +791,25 @@ private:
 	std::vector<Maho::FRHIBufferHandle> TaaParamBlocks;
 	/// @brief The TSR parameter ring: same slot count / stride, its own `binding 0` in its own pipeline.
 	std::vector<Maho::FRHIBufferHandle> TsrParamBlocks;
+	/// @brief The WAVE 2C rings (same slot count / stride): the three appended uniform blocks.
+	std::vector<Maho::FRHIBufferHandle> BloomAdvancedParamBlocks;
+	std::vector<Maho::FRHIBufferHandle> ExposureAdvancedParamBlocks;
+	std::vector<Maho::FRHIBufferHandle> ColorGradingParamBlocks;
 
 	Maho::FRHIComputePipelineHandle PrefilterPipeline{};
 	Maho::FRHIComputePipelineHandle DownsamplePipeline{};
 	Maho::FRHIComputePipelineHandle UpsamplePipeline{};
 	Maho::FRHIComputePipelineHandle HistogramPipeline{};
 	Maho::FRHIComputePipelineHandle AdaptPipeline{};
+	// WAVE 2C compute pipelines.
+	Maho::FRHIComputePipelineHandle PrefilterPhysicalPipeline{};
+	Maho::FRHIComputePipelineHandle UpsamplePhysicalPipeline{};
+	Maho::FRHIComputePipelineHandle HistogramUePipeline{};
+	Maho::FRHIComputePipelineHandle AdaptUePipeline{};
+	Maho::FRHIComputePipelineHandle CombineLutPipeline{};
 
 	std::array<FFullscreenPipeline, KPipelineVariants> ToneMapVariants{};
+	std::array<FFullscreenPipeline, KPipelineVariants> ToneMapLutVariants{};
 	std::array<FFullscreenPipeline, KPipelineVariants> FxaaVariants{};
 
 
@@ -735,6 +856,9 @@ FPostProcessModule::FPostProcessModule()
 	ParamBlocks.reserve(KPostProcessParamSlots);
 	TaaParamBlocks.reserve(KPostProcessParamSlots);
 	TsrParamBlocks.reserve(KPostProcessParamSlots);
+	BloomAdvancedParamBlocks.reserve(KPostProcessParamSlots);
+	ExposureAdvancedParamBlocks.reserve(KPostProcessParamSlots);
+	ColorGradingParamBlocks.reserve(KPostProcessParamSlots);
 }
 
 FPostProcessModule::~FPostProcessModule() = default;
@@ -822,6 +946,18 @@ void FPostProcessModule::Shutdown()
 bool FPostProcessModule::IsInitialized() const noexcept
 {
 	return bInitialized;
+}
+
+void FPostProcessModule::SetParams(const Maho::FPostProcessParams& InParams)
+{
+	// WAVE 2C: the LUT bake is cached until one of its INPUTS changes. Compare the exact key (not a
+	// hash) so a colour-grading tweak in a volume or a white-balance change must rebake, while a host
+	// that calls `SetParams` every frame with the same values pays nothing.
+	if (!ColorGradingKeyEquals(MakeColorGradingKey(Params), MakeColorGradingKey(InParams)))
+	{
+		bColorGradingLutDirty = true;
+	}
+	Params = InParams;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1027,7 +1163,37 @@ void FPostProcessModule::NormalizeConfig(const Maho::FPostProcessConfig& InConfi
 	Config.Params.FxaaEdgeThresholdMin = (std::max)(0.0f, Config.Params.FxaaEdgeThresholdMin);
 	NormalizeTaaParams(Config.Params);
 	NormalizeWave3Params(Config.Params);
+	// WAVE 2C: the physical-Bloom / UE exposure / ACES LUT inputs. These are the documented bounds of
+	// each new control, not look shaping: a scatter outside [0,1] could extrapolate the convex mix, a
+	// negative gamma would make the LUT's `pow` a NaN farm, and an out-of-range white temperature has
+	// no physical chromaticity in the reference formulas.
+	Config.Params.BloomScatter = (std::max)(0.0f, (std::min)(Config.Params.BloomScatter, 1.0f));
+	Config.Params.EyeAdaptationStartDistance = (std::max)(0.0f,
+		(std::min)(Config.Params.EyeAdaptationStartDistance, 100.0f));
+	Config.Params.BlackHistogramBucketInfluence = (std::max)(0.0f,
+		(std::min)(Config.Params.BlackHistogramBucketInfluence, 1.0f));
+	Config.Params.BlueCorrection = (std::max)(0.0f, (std::min)(Config.Params.BlueCorrection, 1.0f));
+	Config.Params.ExpandGamut = (std::max)(0.0f, (std::min)(Config.Params.ExpandGamut, 1.0f));
+	Config.Params.ToneCurveAmount = (std::max)(0.0f, (std::min)(Config.Params.ToneCurveAmount, 1.0f));
+	Config.Params.WhiteBalanceKelvin = (std::max)(1000.0f,
+		(std::min)(Config.Params.WhiteBalanceKelvin, 40000.0f));
+	Config.Params.WhiteBalanceTint = (std::max)(-1.0f, (std::min)(Config.Params.WhiteBalanceTint, 1.0f));
+	{
+		const auto ClampVec = [](Maho::FVec4& V, float Min, float Max) noexcept
+		{
+			V.X = (std::max)(Min, (std::min)(V.X, Max));
+			V.Y = (std::max)(Min, (std::min)(V.Y, Max));
+			V.Z = (std::max)(Min, (std::min)(V.Z, Max));
+			V.W = (std::max)(Min, (std::min)(V.W, Max));
+		};
+		ClampVec(Config.Params.ColorGrading.Saturation, 0.0f, 4.0f);
+		ClampVec(Config.Params.ColorGrading.Contrast, 0.0f, 4.0f);
+		ClampVec(Config.Params.ColorGrading.Gamma, 1.0e-2f, 8.0f);
+		ClampVec(Config.Params.ColorGrading.Gain, 0.0f, 8.0f);
+		ClampVec(Config.Params.ColorGrading.Offset, -1.0f, 1.0f);
+	}
 	Params = Config.Params;
+	bColorGradingLutDirty = true;
 }
 
 void FPostProcessModule::NormalizeWave3Params(Maho::FPostProcessParams& InOut) const noexcept
@@ -1125,19 +1291,13 @@ bool FPostProcessModule::ShouldRunTsr(const Maho::FPostProcessFrameDesc& Desc) c
 
 void FPostProcessModule::RefreshTsrInternalExtent() noexcept
 {
-	const float Scale = (std::max)(Maho::KPostProcessTsrMinRenderScale,
-		(std::min)(Params.Tsr.RenderScale, Maho::KPostProcessTsrMaxRenderScale));
-	const auto  Round = [Scale](std::uint32_t Extent) noexcept
-	{
-		if (Extent == 0u)
-		{
-			return 0u;
-		}
-		const float Scaled = static_cast<float>(Extent) * Scale;
-		return (std::max)(1u, static_cast<std::uint32_t>(Scaled + 0.5f));
-	};
-	TsrInternalWidth  = Round(Width);
-	TsrInternalHeight = Round(Height);
+	// WAVE 2C: UE 5.6 `ApplyResolutionFraction` is a CEIL, so the low-resolution input covers every
+	// full-resolution pixel on odd extents (641x361 at 67% -> 430x242). The previous `+0.5` round could
+	// drop the last row/column. 100% still equals the output exactly.
+	const Maho::FPostProcessExtent Extent = Maho::PostProcessTsrInternalExtent(Width, Height,
+		Params.Tsr.RenderScale);
+	TsrInternalWidth  = Extent.Width;
+	TsrInternalHeight = Extent.Height;
 	Stats.TsrInternalWidth  = TsrInternalWidth;
 	Stats.TsrInternalHeight = TsrInternalHeight;
 }
@@ -1479,6 +1639,17 @@ bool FPostProcessModule::EnsureStaticResources()
 			MAHO_LOG_ERROR("PostProcess", "the exposure buffer creation failed");
 			return false;
 		}
+		// WAVE 2C: the physical-Bloom prefilter reads the exposure BEFORE the histogram/adaptation pass
+		// of the same frame has written it. Seed the row with the reference's initial value (exposure 1,
+		// average log 0) so the first frame's threshold is well-defined instead of uninitialised memory.
+		const Maho::FPostProcessExposureState InitialExposure{};
+		if (!RHI->UploadBuffer(ExposureBuffer, std::as_bytes(
+				std::span<const Maho::FPostProcessExposureState>(&InitialExposure, 1))))
+		{
+			MAHO_LOG_ERROR("PostProcess", "the exposure buffer could not be initialised");
+			return false;
+		}
+		ExposureState = Maho::ERHIBufferState::ShaderRead;
 	}
 
 	// ── The parameter ring ────────────────────────────────────────────────────────────────────────
@@ -1538,6 +1709,59 @@ bool FPostProcessModule::EnsureStaticResources()
 		}
 	}
 
+	// ── The WAVE 2C parameter rings (three appended blocks, same stride / slot count) ────────────
+	const auto CreateRing = [this](std::vector<Maho::FRHIBufferHandle>& Pool, const char* DebugName) -> bool
+	{
+		if (!Pool.empty())
+		{
+			return true;
+		}
+		for (std::size_t Slot = 0; Slot < KPostProcessParamSlots; ++Slot)
+		{
+			Maho::FRHIBufferDesc Desc{};
+			Desc.SizeBytes = KPostProcessParamBytes;
+			Desc.Usage     = Maho::ERHIBufferUsage::Uniform | Maho::ERHIBufferUsage::TransferDst;
+			Desc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
+			Desc.DebugName = DebugName;
+			Pool.push_back(RHI->CreateBuffer(Desc));
+			if (!Pool.back().IsValid())
+			{
+				MAHO_LOG_ERROR("PostProcess", "parameter slot {} creation failed ({})", Slot, DebugName);
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!CreateRing(BloomAdvancedParamBlocks, "PostProcess.BloomAdvancedParamBlock")
+		|| !CreateRing(ExposureAdvancedParamBlocks, "PostProcess.ExposureAdvancedParamBlock")
+		|| !CreateRing(ColorGradingParamBlocks, "PostProcess.ColorGradingParamBlock"))
+	{
+		return false;
+	}
+
+	// ── The WAVE 2C persistent 32^3 color-grading LUT (3D RGBA16F, sampled + storage) ──────────────
+	if (!ColorGradingLut.IsValid())
+	{
+		Maho::FRHITextureDesc Lut{};
+		Lut.Width     = 32;
+		Lut.Height    = 32;
+		Lut.Depth     = 32;
+		Lut.MipLevels = 1;
+		Lut.Format    = Maho::ERHIFormat::R16G16B16A16_SFloat;
+		Lut.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::Storage;
+		Lut.Dimension = Maho::ERHITextureDimension::Texture3D;
+		Lut.DebugName = "PostProcess.ColorGradingLut";
+		ColorGradingLut = RHI->CreateTexture(Lut);
+		if (!ColorGradingLut.IsValid())
+		{
+			MAHO_LOG_ERROR("PostProcess", "the 32x32x32 color-grading LUT creation failed");
+			return false;
+		}
+		ColorGradingLutState   = Maho::ERHITextureState::Undefined;
+		bColorGradingLutValid  = false;
+		bColorGradingLutDirty  = true;
+	}
+
 	// ── The compute kernels (precompiled programs from `ShaderLibrary.bin`, acquired BY ID) ──────────
 	Maho::IShaderProgramLibrary* ShaderLib = Maho::GetShaderProgramLibrary();
 	if (ShaderLib == nullptr)
@@ -1548,8 +1772,9 @@ bool FPostProcessModule::EnsureStaticResources()
 		return false;
 	}
 	const auto Compile = [this, ShaderLib](const Maho::FProgramId& ProgramId, const char* DebugName,
-								std::uint32_t SampledCount, std::uint32_t StorageBufferCount,
-								std::uint32_t StorageImageCount, std::uint32_t PushConstantBytes)
+								std::uint32_t UniformBindingCount, std::uint32_t SampledCount,
+								std::uint32_t StorageBufferCount, std::uint32_t StorageImageCount,
+								std::uint32_t PushConstantBytes)
 		-> Maho::FRHIComputePipelineHandle
 	{
 		std::vector<std::uint32_t> Spirv;
@@ -1566,10 +1791,11 @@ bool FPostProcessModule::EnsureStaticResources()
 		Maho::FRHIComputePipelineDesc Desc{};
 		Desc.ComputeSpirv               = Spirv;
 		Desc.PushConstantBytes          = PushConstantBytes;
-		// Every kernel of this plugin declares exactly ONE `set 0` uniform slot (`binding 0`), whichever
-		// of the four generated blocks it declares: `KPostProcessUniformBindingCount` is that `+ 1`, and
-		// `IPostProcess.h` asserts all four counts are the same number.
-		Desc.UniformBindingCount        = Maho::KPostProcessUniformBindingCount;
+		// The eleven pre-WAVE-2C kernels declare ONE `set 0` uniform slot (`binding 0`), whichever of the
+		// four generated blocks it declares; the WAVE 2C pipelines that read `uPost` plus an appended
+		// block declare TWO (`KPostProcessAdvancedUniformBindingCount`), which is a parameter of this
+		// lambda so the compile call states it explicitly.
+		Desc.UniformBindingCount        = UniformBindingCount;
 		Desc.SampledTextureBindingCount = SampledCount;
 		Desc.StorageBufferBindingCount  = StorageBufferCount;
 		Desc.StorageImageBindingCount   = StorageImageCount;
@@ -1584,7 +1810,8 @@ bool FPostProcessModule::EnsureStaticResources()
 
 	if (!PrefilterPipeline.IsValid())
 	{
-		PrefilterPipeline = Compile(KBloomPrefilterProgram, "PostProcess.BloomPrefilter", 1u, 0u, 1u, 0u);
+		PrefilterPipeline = Compile(KBloomPrefilterProgram, "PostProcess.BloomPrefilter",
+			Maho::KPostProcessUniformBindingCount, 1u, 0u, 1u, 0u);
 		if (!PrefilterPipeline.IsValid())
 		{
 			return false;
@@ -1592,8 +1819,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!DownsamplePipeline.IsValid())
 	{
-		DownsamplePipeline = Compile(KBloomDownsampleProgram, "PostProcess.BloomDownsample", 1u, 0u, 1u,
-			0u);
+		DownsamplePipeline = Compile(KBloomDownsampleProgram, "PostProcess.BloomDownsample",
+			Maho::KPostProcessUniformBindingCount, 1u, 0u, 1u, 0u);
 		if (!DownsamplePipeline.IsValid())
 		{
 			return false;
@@ -1601,7 +1828,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!UpsamplePipeline.IsValid())
 	{
-		UpsamplePipeline = Compile(KBloomUpsampleProgram, "PostProcess.BloomUpsample", 2u, 0u, 1u,
+		UpsamplePipeline = Compile(KBloomUpsampleProgram, "PostProcess.BloomUpsample",
+			Maho::KPostProcessUniformBindingCount, 2u, 0u, 1u,
 			Maho::KUpsamplePushConstantBytes);
 		if (!UpsamplePipeline.IsValid())
 		{
@@ -1610,7 +1838,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!HistogramPipeline.IsValid())
 	{
-		HistogramPipeline = Compile(KHistogramProgram, "PostProcess.LumHistogram", 1u,
+		HistogramPipeline = Compile(KHistogramProgram, "PostProcess.LumHistogram",
+			Maho::KPostProcessUniformBindingCount, 1u,
 			Maho::KPostProcessHistogramStorageBufferCount, 0u, 0u);
 		if (!HistogramPipeline.IsValid())
 		{
@@ -1619,7 +1848,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	}
 	if (!AdaptPipeline.IsValid())
 	{
-		AdaptPipeline = Compile(KExposureAdaptProgram, "PostProcess.ExposureAdapt", 0u,
+		AdaptPipeline = Compile(KExposureAdaptProgram, "PostProcess.ExposureAdapt",
+			Maho::KPostProcessUniformBindingCount, 0u,
 			Maho::KPostProcessAdaptStorageBufferCount, 0u, 0u);
 		if (!AdaptPipeline.IsValid())
 		{
@@ -1630,7 +1860,8 @@ bool FPostProcessModule::EnsureStaticResources()
 	// other half of the ping-pong pair, at `binding = 20` -- the storage-IMAGE group, never `16..19`).
 	if (!TaaPipeline.IsValid())
 	{
-		TaaPipeline = Compile(KTaaProgram, "PostProcess.Taa", 4u, 0u, 1u, 0u);
+		TaaPipeline = Compile(KTaaProgram, "PostProcess.Taa", Maho::KPostProcessUniformBindingCount,
+			4u, 0u, 1u, 0u);
 		if (!TaaPipeline.IsValid())
 		{
 			return false;
@@ -1640,8 +1871,60 @@ bool FPostProcessModule::EnsureStaticResources()
 	// low-res internal colour / depth / velocity / history) and ONE storage image at `binding = 20`.
 	if (!TsrPipeline.IsValid())
 	{
-		TsrPipeline = Compile(KTsrProgram, "PostProcess.Tsr", 4u, 0u, 1u, 0u);
+		TsrPipeline = Compile(KTsrProgram, "PostProcess.Tsr", Maho::KPostProcessUniformBindingCount,
+			4u, 0u, 1u, 0u);
 		if (!TsrPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	// WAVE 2C compute pipelines: the physical Bloom (uPost + uBloomAdv, one readonly exposure SSBO),
+	// the UE histogram / adaptation (uPost + uExpAdv) and the LUT bake (ColorGradingBlock only).
+	if (!PrefilterPhysicalPipeline.IsValid())
+	{
+		PrefilterPhysicalPipeline = Compile(KBloomPrefilterPhysicalProgram,
+			"PostProcess.BloomPrefilterPhysical", Maho::KPostProcessAdvancedUniformBindingCount, 1u, 1u,
+			1u, 0u);
+		if (!PrefilterPhysicalPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!UpsamplePhysicalPipeline.IsValid())
+	{
+		UpsamplePhysicalPipeline = Compile(KBloomUpsamplePhysicalProgram,
+			"PostProcess.BloomUpsamplePhysical", Maho::KPostProcessAdvancedUniformBindingCount, 2u, 0u,
+			1u, 0u);
+		if (!UpsamplePhysicalPipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!HistogramUePipeline.IsValid())
+	{
+		HistogramUePipeline = Compile(KHistogramUeProgram, "PostProcess.HistogramUe",
+			Maho::KPostProcessAdvancedUniformBindingCount, 1u,
+			Maho::KPostProcessHistogramStorageBufferCount, 0u, 0u);
+		if (!HistogramUePipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!AdaptUePipeline.IsValid())
+	{
+		AdaptUePipeline = Compile(KExposureAdaptUeProgram, "PostProcess.ExposureAdaptUe",
+			Maho::KPostProcessAdvancedUniformBindingCount, 0u,
+			Maho::KPostProcessAdaptStorageBufferCount, 0u, 0u);
+		if (!AdaptUePipeline.IsValid())
+		{
+			return false;
+		}
+	}
+	if (!CombineLutPipeline.IsValid())
+	{
+		CombineLutPipeline = Compile(KCombineLutProgram, "PostProcess.CombineLut",
+			Maho::KPostProcessUniformBindingCount, 0u, 0u, 1u, 0u);
+		if (!CombineLutPipeline.IsValid())
 		{
 			return false;
 		}
@@ -1673,6 +1956,10 @@ void FPostProcessModule::ReleaseSizeDependent(Maho::IRHI& Rhi)
 	++HistoryEpoch;
 	TsrInternalWidth  = 0;
 	TsrInternalHeight = 0;
+	// WAVE 2C: a resize invalidates the LUT bake cache. The 32^3 texture itself is fixed-size and is
+	// kept, but the next LUT-path frame rebakes it once (the contract the task set for Resize).
+	bColorGradingLutDirty = true;
+	bColorGradingLutValid = false;
 
 	for (std::uint32_t Mip = 0; Mip < Maho::KBloomMipCount; ++Mip)
 	{
@@ -1826,6 +2113,9 @@ bool FPostProcessModule::Initialize(const Maho::FPostProcessConfig& InConfig)
 	NormalizeConfig(InConfig);
 	bExposureNeedsInit = true;
 	bFrameValid        = false;
+	bColorGradingLutDirty = true;
+	bColorGradingLutValid = false;
+	ColorGradingLutState  = Maho::ERHITextureState::Undefined;
 	Stats              = Maho::FPostProcessStats{};
 	ParamCursor        = 0;
 	HistogramState     = Maho::ERHIBufferState::Undefined;
@@ -1890,6 +2180,27 @@ void FPostProcessModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 		}
 	}
 	TsrParamBlocks.clear();
+	for (std::vector<Maho::FRHIBufferHandle>* Ring : { &BloomAdvancedParamBlocks,
+			 &ExposureAdvancedParamBlocks, &ColorGradingParamBlocks })
+	{
+		for (Maho::FRHIBufferHandle& Block : *Ring)
+		{
+			if (Block.IsValid())
+			{
+				Rhi.DestroyBuffer(Block);
+			}
+			Block = {};
+		}
+		Ring->clear();
+	}
+	if (ColorGradingLut.IsValid())
+	{
+		Rhi.DestroyTexture(ColorGradingLut);
+	}
+	ColorGradingLut = {};
+	ColorGradingLutState = Maho::ERHITextureState::Undefined;
+	bColorGradingLutValid = false;
+	bColorGradingLutDirty = true;
 	if (HistogramBuffer.IsValid())
 	{
 		Rhi.DestroyBuffer(HistogramBuffer);
@@ -1909,9 +2220,18 @@ void FPostProcessModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 	UpsamplePipeline   = {};
 	HistogramPipeline  = {};
 	AdaptPipeline      = {};
+	PrefilterPhysicalPipeline  = {};
+	UpsamplePhysicalPipeline   = {};
+	HistogramUePipeline        = {};
+	AdaptUePipeline            = {};
+	CombineLutPipeline         = {};
 	TaaPipeline        = {};
 	TsrPipeline        = {};
 	for (FFullscreenPipeline& Variant : ToneMapVariants)
+	{
+		Variant = FFullscreenPipeline{};
+	}
+	for (FFullscreenPipeline& Variant : ToneMapLutVariants)
 	{
 		Variant = FFullscreenPipeline{};
 	}
@@ -2051,11 +2371,63 @@ void FPostProcessModule::FillTsrGpuParams(const Maho::FPostProcessFrameDesc& Des
 		Params.Tsr.bEnableShadingRejection ? 1.0f : 0.0f, 0.0f };
 }
 
+void FPostProcessModule::FillBloomAdvancedParams(Maho::FBloomAdvancedGpuParams& Out) const noexcept
+{
+	// `z` = physical Bloom armed. The master `bEnableBloom` still gates the passes, so a frame with
+	// Bloom switched off must not take the energy-conserving split either -- otherwise the tone map
+	// would darken the scene by `(1 - f)` with a black Bloom texture.
+	Out.Control = Maho::FVec4{ (std::max)(0.0f, (std::min)(Params.BloomScatter, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.BloomIntensity, 1.0f)),
+		(Params.bEnablePhysicalBloom && Params.bEnableBloom) ? 1.0f : 0.0f,
+		Params.bBloomExposureThreshold ? 1.0f : 0.0f };
+	Out.Reserved = Maho::FVec4{ 0.0f, 0.0f, 0.0f, 0.0f };
+}
+
+void FPostProcessModule::FillExposureAdvancedParams(bool bForceTarget,
+	Maho::FExposureAdvancedGpuParams& Out) const noexcept
+{
+	const float StartDistance = (std::max)(0.0f, (std::min)(Params.EyeAdaptationStartDistance, 100.0f));
+	const float SpeedUp = (std::max)(0.0f, Params.AdaptSpeedUp);
+	const float SpeedDown = (std::max)(0.0f, Params.AdaptSpeedDown);
+	Out.Adapt = Maho::FVec4{ Maho::PostProcessDetail::UeEyeAdaptationM(SpeedUp, StartDistance),
+		Maho::PostProcessDetail::UeEyeAdaptationM(SpeedDown, StartDistance), StartDistance,
+		(std::max)(0.0f, (std::min)(Params.BlackHistogramBucketInfluence, 1.0f)) };
+	Out.Misc = Maho::FVec4{ bForceTarget ? 1.0f : 0.0f,
+		Params.bUseUeEyeAdaptation ? 1.0f : 0.0f, 0.0f, 0.0f };
+}
+
+void FPostProcessModule::FillColorGradingParams(Maho::FColorGradingGpuParams& Out) const noexcept
+{
+	const auto ClampVec = [](const Maho::FVec4& V, float Min, float Max) noexcept
+	{
+		return Maho::FVec4{ (std::max)(Min, (std::min)(V.X, Max)), (std::max)(Min, (std::min)(V.Y, Max)),
+			(std::max)(Min, (std::min)(V.Z, Max)), (std::max)(Min, (std::min)(V.W, Max)) };
+	};
+	Out.WhiteBalance = Maho::FVec4{ (std::max)(1000.0f, (std::min)(Params.WhiteBalanceKelvin, 40000.0f)),
+		(std::max)(-1.0f, (std::min)(Params.WhiteBalanceTint, 1.0f)), 1.0f, 0.0f };
+	Out.Saturation = ClampVec(Params.ColorGrading.Saturation, 0.0f, 4.0f);
+	Out.Contrast   = ClampVec(Params.ColorGrading.Contrast, 0.0f, 4.0f);
+	Out.Gamma      = ClampVec(Params.ColorGrading.Gamma, 1.0e-2f, 8.0f);
+	Out.Gain       = ClampVec(Params.ColorGrading.Gain, 0.0f, 8.0f);
+	Out.Offset     = ClampVec(Params.ColorGrading.Offset, -1.0f, 1.0f);
+	Out.Film = Maho::FVec4{ (std::max)(Params.FilmSlope, 1.0e-3f),
+		(std::max)(0.0f, (std::min)(Params.FilmToe, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.FilmShoulder, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.FilmBlackClip, 1.0f)) };
+	Out.FilmExtra = Maho::FVec4{ (std::max)(0.0f, (std::min)(Params.FilmWhiteClip, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.BlueCorrection, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.ExpandGamut, 1.0f)),
+		(std::max)(0.0f, (std::min)(Params.ToneCurveAmount, 1.0f)) };
+	Out.Misc = Maho::FVec4{ 32.0f, 0.0f, 0.0f, 0.0f };
+}
+
 FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 	const Maho::FPostProcessFrameDesc& Desc, bool bInitializeExposure, bool bTaaReset)
 {
 	FFrameParamBlocks Blocks;
-	if (ParamBlocks.empty() || TaaParamBlocks.empty() || TsrParamBlocks.empty() || RHI == nullptr)
+	if (ParamBlocks.empty() || TaaParamBlocks.empty() || TsrParamBlocks.empty()
+		|| BloomAdvancedParamBlocks.empty() || ExposureAdvancedParamBlocks.empty()
+		|| ColorGradingParamBlocks.empty() || RHI == nullptr)
 	{
 		return Blocks;
 	}
@@ -2070,8 +2442,14 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 	Blocks.Main = Acquire(ParamBlocks, "PostProcess.ParamBlock");
 	Blocks.Taa  = Acquire(TaaParamBlocks, "PostProcess.TaaParamBlock");
 	Blocks.Tsr  = Acquire(TsrParamBlocks, "PostProcess.TsrParamBlock");
+	Blocks.BloomAdvanced = Acquire(BloomAdvancedParamBlocks, "PostProcess.BloomAdvancedParamBlock");
+	Blocks.ExposureAdvanced = Acquire(ExposureAdvancedParamBlocks,
+		"PostProcess.ExposureAdvancedParamBlock");
+	Blocks.ColorGrading = Acquire(ColorGradingParamBlocks, "PostProcess.ColorGradingParamBlock");
 	++ParamCursor;
-	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
+	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid()
+		|| !Blocks.BloomAdvanced.IsValid() || !Blocks.ExposureAdvanced.IsValid()
+		|| !Blocks.ColorGrading.IsValid())
 	{
 		return FFrameParamBlocks{};
 	}
@@ -2116,6 +2494,38 @@ FPostProcessModule::FFrameParamBlocks FPostProcessModule::AcquireParamBlocks(
 		MAHO_LOG_ERROR("PostProcess", "the TSR parameter block upload failed");
 		return FFrameParamBlocks{};
 	}
+
+	Maho::FBloomAdvancedGpuParams BloomAdvancedBlock{};
+	FillBloomAdvancedParams(BloomAdvancedBlock);
+	if (!RHI->UploadBuffer(Blocks.BloomAdvanced,
+			std::as_bytes(std::span<const Maho::FBloomAdvancedGpuParams>(&BloomAdvancedBlock, 1))))
+	{
+		MAHO_LOG_ERROR("PostProcess", "the BloomAdvanced parameter block upload failed");
+		return FFrameParamBlocks{};
+	}
+
+	// `ForceTarget` is the exact union the reference uses (`PostProcessEyeAdaptation.cpp:511-517`):
+	// first frame / cut / manual / an inverted EV window / a negative adaptation speed. The module's
+	// `bInitializeExposure` already ORs the host's `bResetExposure` and the never-written state.
+	const bool bForceTarget = bInitializeExposure || !Params.bAutoExposure
+		|| Params.MinEV100 >= Params.MaxEV100 || Params.AdaptSpeedUp < 0.0f || Params.AdaptSpeedDown < 0.0f;
+	Maho::FExposureAdvancedGpuParams ExposureAdvancedBlock{};
+	FillExposureAdvancedParams(bForceTarget, ExposureAdvancedBlock);
+	if (!RHI->UploadBuffer(Blocks.ExposureAdvanced,
+			std::as_bytes(std::span<const Maho::FExposureAdvancedGpuParams>(&ExposureAdvancedBlock, 1))))
+	{
+		MAHO_LOG_ERROR("PostProcess", "the ExposureAdvanced parameter block upload failed");
+		return FFrameParamBlocks{};
+	}
+
+	Maho::FColorGradingGpuParams ColorGradingBlock{};
+	FillColorGradingParams(ColorGradingBlock);
+	if (!RHI->UploadBuffer(Blocks.ColorGrading,
+			std::as_bytes(std::span<const Maho::FColorGradingGpuParams>(&ColorGradingBlock, 1))))
+	{
+		MAHO_LOG_ERROR("PostProcess", "the ColorGrading parameter block upload failed");
+		return FFrameParamBlocks{};
+	}
 	return Blocks;
 }
 
@@ -2136,15 +2546,26 @@ void FPostProcessModule::TransitionBuffer(Maho::IRHICommandList& List,
 }
 
 void FPostProcessModule::RecordBloom(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-	Maho::FRHITextureHandle Scene)
+	Maho::FRHIBufferHandle BloomAdvancedBlock, Maho::FRHITextureHandle Scene)
 {
+	const bool bPhysical = Params.bEnablePhysicalBloom && PrefilterPhysicalPipeline.IsValid()
+		&& UpsamplePhysicalPipeline.IsValid();
 	// ── Pass 1: prefilter (soft knee + Karis average), full resolution -> half resolution ───────
 	{
 		const Maho::ERHITextureState Old = bBloomDownRead[0] ? Maho::ERHITextureState::ShaderRead
 															: Maho::ERHITextureState::Undefined;
 		List.TransitionTexture(BloomDown[0], Old, Maho::ERHITextureState::StorageWrite);
-		List.BindComputePipeline(PrefilterPipeline);
+		List.BindComputePipeline(bPhysical ? PrefilterPhysicalPipeline : PrefilterPipeline);
 		List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+		if (bPhysical)
+		{
+			List.BindUniformBuffer(Maho::KBloomAdvancedUniformBinding, BloomAdvancedBlock);
+			// The physical prefilter reads the PREVIOUS frame's exposure for its threshold. The adapt
+			// pass left the row in ShaderRead; on the very first frame the creation seed is already
+			// ShaderRead (see EnsureStaticResources).
+			TransitionBuffer(List, ExposureBuffer, ExposureState, Maho::ERHIBufferState::ShaderRead);
+			List.BindStorageBuffer(Maho::KPostProcessExposureReadSlot, ExposureBuffer);
+		}
 		List.BindSampledTexture(0, Scene, Maho::ERHISamplerType::LinearClamp);
 		List.BindStorageTexture(0, BloomDown[0]);
 		List.Dispatch((BloomWidth[0] + 7u) / 8u, (BloomHeight[0] + 7u) / 8u, 1u);
@@ -2182,16 +2603,23 @@ void FPostProcessModule::RecordBloom(Maho::IRHICommandList& List, Maho::FRHIBuff
 		const Maho::ERHITextureState Old = bBloomUpRead[Mip] ? Maho::ERHITextureState::ShaderRead
 															: Maho::ERHITextureState::Undefined;
 		List.TransitionTexture(BloomUp[Mip], Old, Maho::ERHITextureState::StorageWrite);
-		List.BindComputePipeline(UpsamplePipeline);
+		List.BindComputePipeline(bPhysical ? UpsamplePhysicalPipeline : UpsamplePipeline);
 		List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+		if (bPhysical)
+		{
+			List.BindUniformBuffer(Maho::KBloomAdvancedUniformBinding, BloomAdvancedBlock);
+		}
 		List.BindSampledTexture(0, Coarse, Maho::ERHISamplerType::LinearClamp);
 		List.BindSampledTexture(1, BloomDown[Mip], Maho::ERHISamplerType::LinearClamp);
 		List.BindStorageTexture(0, BloomUp[Mip]);
-		// The push is the ONE float `UpsamplePush.block` declares: the offset AND the size are the
-		// generated numbers, so a second member in that block cannot be silently truncated here.
-		List.PushComputeConstants(UpsamplePipeline,
-			Maho::PostProcessDetail::KUpsamplePushOffset_LevelWeight, Maho::KUpsamplePushConstantBytes,
-			&Weight);
+		if (!bPhysical)
+		{
+			// The push is the ONE float `UpsamplePush.block` declares: the offset AND the size are the
+			// generated numbers, so a second member in that block cannot be silently truncated here.
+			List.PushComputeConstants(UpsamplePipeline,
+				Maho::PostProcessDetail::KUpsamplePushOffset_LevelWeight,
+				Maho::KUpsamplePushConstantBytes, &Weight);
+		}
 		List.Dispatch((BloomWidth[Mip] + 7u) / 8u, (BloomHeight[Mip] + 7u) / 8u, 1u);
 		List.TransitionTexture(BloomUp[Mip], Maho::ERHITextureState::StorageWrite,
 			Maho::ERHITextureState::ShaderRead);
@@ -2201,14 +2629,20 @@ void FPostProcessModule::RecordBloom(Maho::IRHICommandList& List, Maho::FRHIBuff
 }
 
 void FPostProcessModule::RecordExposure(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-	Maho::FRHITextureHandle Scene)
+	Maho::FRHIBufferHandle ExposureAdvancedBlock, Maho::FRHITextureHandle Scene)
 {
+	const bool bUe = Params.bUseUeEyeAdaptation && HistogramUePipeline.IsValid()
+		&& AdaptUePipeline.IsValid();
 	// ── The histogram: one shared-memory tile per 16x16 pixels ──────────────────────────────────
 	if (Params.bAutoExposure)
 	{
 		TransitionBuffer(List, HistogramBuffer, HistogramState, Maho::ERHIBufferState::StorageReadWrite);
-		List.BindComputePipeline(HistogramPipeline);
+		List.BindComputePipeline(bUe ? HistogramUePipeline : HistogramPipeline);
 		List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+		if (bUe)
+		{
+			List.BindUniformBuffer(Maho::KExposureAdvancedUniformBinding, ExposureAdvancedBlock);
+		}
 		List.BindSampledTexture(0, Scene, Maho::ERHISamplerType::NearestClamp);
 		List.BindStorageBuffer(Maho::KPostProcessHistogramSlot, HistogramBuffer);
 		List.Dispatch((Width + 15u) / 16u, (Height + 15u) / 16u, 1u);
@@ -2219,8 +2653,12 @@ void FPostProcessModule::RecordExposure(Maho::IRHICommandList& List, Maho::FRHIB
 	// ── The adaptation: percentile rejection -> target exposure -> log-space eye adaptation ─────
 	TransitionBuffer(List, HistogramBuffer, HistogramState, Maho::ERHIBufferState::StorageReadWrite);
 	TransitionBuffer(List, ExposureBuffer, ExposureState, Maho::ERHIBufferState::StorageReadWrite);
-	List.BindComputePipeline(AdaptPipeline);
+	List.BindComputePipeline(bUe ? AdaptUePipeline : AdaptPipeline);
 	List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+	if (bUe)
+	{
+		List.BindUniformBuffer(Maho::KExposureAdvancedUniformBinding, ExposureAdvancedBlock);
+	}
 	List.BindStorageBuffer(Maho::KPostProcessHistogramSlot, HistogramBuffer);
 	List.BindStorageBuffer(Maho::KPostProcessExposureSlot, ExposureBuffer);
 	List.Dispatch(1, 1, 1);
@@ -2234,8 +2672,8 @@ void FPostProcessModule::RecordExposure(Maho::IRHICommandList& List, Maho::FRHIB
 
 Maho::FRHIPipelineHandle FPostProcessModule::EnsureFullscreenPipeline(
 	std::span<FFullscreenPipeline> Cache, Maho::ERHIFormat ColorFormat,
-	const Maho::FProgramId& FragmentProgram, std::uint32_t SampledCount, std::uint32_t StorageBufferCount,
-	const char* DebugName)
+	const Maho::FProgramId& FragmentProgram, std::uint32_t UniformBindingCount,
+	std::uint32_t SampledCount, std::uint32_t StorageBufferCount, const char* DebugName)
 {
 	for (const FFullscreenPipeline& Variant : Cache)
 	{
@@ -2289,7 +2727,7 @@ Maho::FRHIPipelineHandle FPostProcessModule::EnsureFullscreenPipeline(
 	Desc.DepthFormat                = Maho::ERHIFormat::Unknown;
 	Desc.PushConstantBytes          = 0;
 	// Both fullscreen stages (tone map / FXAA) read the `PostProcessBlock` at `binding 0` and nothing else.
-	Desc.UniformBindingCount        = Maho::KPostProcessUniformBindingCount;
+	Desc.UniformBindingCount        = UniformBindingCount;
 	Desc.SampledTextureBindingCount = SampledCount;
 	Desc.StorageBufferBindingCount  = StorageBufferCount;
 	Desc.bDepthTest                 = false;
@@ -2309,11 +2747,12 @@ Maho::FRHIPipelineHandle FPostProcessModule::EnsureFullscreenPipeline(
 }
 
 void FPostProcessModule::RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-	Maho::FRHITextureHandle Scene, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat,
-	Maho::FRHITextureHandle Bloom)
+	Maho::FRHIBufferHandle BloomAdvancedBlock, Maho::FRHITextureHandle Scene,
+	Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat, Maho::FRHITextureHandle Bloom)
 {
 	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
-		std::span<FFullscreenPipeline>(ToneMapVariants), TargetFormat, KToneMapFragmentProgram, 2u,
+		std::span<FFullscreenPipeline>(ToneMapVariants), TargetFormat, KToneMapFragmentProgram,
+		Maho::KPostProcessAdvancedUniformBindingCount, 2u,
 		Maho::KPostProcessToneMapStorageBufferCount, "PostProcess.ToneMap");
 	if (!Pipeline.IsValid())
 	{
@@ -2342,8 +2781,57 @@ void FPostProcessModule::RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBu
 	List.BeginRendering(Info);
 	List.BindPipeline(Pipeline);
 	List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+	List.BindUniformBuffer(Maho::KBloomAdvancedUniformBinding, BloomAdvancedBlock);
 	List.BindSampledTexture(0, Scene, Maho::ERHISamplerType::LinearClamp);
 	List.BindSampledTexture(1, Bloom, Maho::ERHISamplerType::LinearClamp);
+	List.BindStorageBuffer(Maho::KPostProcessExposureReadSlot, ExposureBuffer);
+	List.SetViewport(0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height));
+	List.SetScissor(0, 0, Width, Height);
+	List.Draw(3);
+	List.EndRendering();
+	++Stats.ToneMapPasses;
+}
+
+void FPostProcessModule::RecordToneMapLut(Maho::IRHICommandList& List,
+	Maho::FRHIBufferHandle Block, Maho::FRHIBufferHandle BloomAdvancedBlock,
+	Maho::FRHITextureHandle Scene, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat,
+	Maho::FRHITextureHandle Bloom)
+{
+	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
+		std::span<FFullscreenPipeline>(ToneMapLutVariants), TargetFormat, KToneMapLutFragmentProgram,
+		Maho::KPostProcessAdvancedUniformBindingCount, 3u,
+		Maho::KPostProcessToneMapStorageBufferCount, "PostProcess.ToneMapLut");
+	if (!Pipeline.IsValid())
+	{
+		List.FailRecording();
+		return;
+	}
+
+	const Maho::ERHITextureState Old = (Target == LdrIntermediate) ? IntermediateState
+																  : Maho::ERHITextureState::ColorAttachment;
+	if (Target == LdrIntermediate)
+	{
+		List.TransitionTexture(Target, Old, Maho::ERHITextureState::ColorAttachment);
+	}
+
+	Maho::FRHIRenderingColorAttachment Color{};
+	Color.Texture    = Target;
+	Color.LoadOp     = Maho::ERHILoadOp::Clear;
+	Color.StoreOp    = Maho::ERHIStoreOp::Store;
+	Color.ClearValue = Maho::FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+	Maho::FRHIRenderingInfo Info{};
+	Info.RenderArea       = Maho::FRHIExtent2D{ Width, Height };
+	Info.ColorAttachments = std::span<const Maho::FRHIRenderingColorAttachment>(&Color, 1);
+	List.BeginRendering(Info);
+	List.BindPipeline(Pipeline);
+	List.BindUniformBuffer(Maho::KPostProcessUniformBinding, Block);
+	List.BindUniformBuffer(Maho::KBloomAdvancedUniformBinding, BloomAdvancedBlock);
+	List.BindSampledTexture(0, Scene, Maho::ERHISamplerType::LinearClamp);
+	List.BindSampledTexture(1, Bloom, Maho::ERHISamplerType::LinearClamp);
+	// The 32^3 LUT: sampled slot 2 (binding 6). The sampler is LinearClamp; the value is already
+	// device-encoded (sRGB), so the fragment must not encode it a second time.
+	List.BindSampledTexture(2, ColorGradingLut, Maho::ERHISamplerType::LinearClamp);
 	List.BindStorageBuffer(Maho::KPostProcessExposureReadSlot, ExposureBuffer);
 	List.SetViewport(0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height));
 	List.SetScissor(0, 0, Width, Height);
@@ -2359,12 +2847,33 @@ void FPostProcessModule::RecordToneMap(Maho::IRHICommandList& List, Maho::FRHIBu
 	++Stats.ToneMapPasses;
 }
 
+void FPostProcessModule::RecordCombineLut(Maho::IRHICommandList& List,
+	Maho::FRHIBufferHandle ColorGradingBlock)
+{
+	if (!CombineLutPipeline.IsValid() || !ColorGradingLut.IsValid())
+	{
+		List.FailRecording();
+		return;
+	}
+	List.TransitionTexture(ColorGradingLut, ColorGradingLutState, Maho::ERHITextureState::StorageWrite);
+	List.BindComputePipeline(CombineLutPipeline);
+	List.BindUniformBuffer(Maho::KColorGradingUniformBinding, ColorGradingBlock);
+	List.BindStorageTexture(0, ColorGradingLut);
+	List.Dispatch(8u, 8u, 8u);
+	List.TransitionTexture(ColorGradingLut, Maho::ERHITextureState::StorageWrite,
+		Maho::ERHITextureState::ShaderRead);
+	ColorGradingLutState = Maho::ERHITextureState::ShaderRead;
+	bColorGradingLutValid = true;
+	bColorGradingLutDirty = false;
+	ColorGradingLutKey = MakeColorGradingKey(Params);
+}
+
 void FPostProcessModule::RecordFxaa(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
 	Maho::FRHITextureHandle Source, Maho::FRHITextureHandle Target, Maho::ERHIFormat TargetFormat)
 {
 	const Maho::FRHIPipelineHandle Pipeline = EnsureFullscreenPipeline(
-		std::span<FFullscreenPipeline>(FxaaVariants), TargetFormat, KFxaaFragmentProgram, 1u, 0u,
-		"PostProcess.FXAA");
+		std::span<FFullscreenPipeline>(FxaaVariants), TargetFormat, KFxaaFragmentProgram,
+		Maho::KPostProcessUniformBindingCount, 1u, 0u, "PostProcess.FXAA");
 	if (!Pipeline.IsValid())
 	{
 		List.FailRecording();
@@ -2531,7 +3040,11 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTsr(Maho::IRHICommandList& Lis
 	Slot.bTsrHistoryValid = true;
 	ActiveHistorySlot     = HistorySlot;
 	++Stats.TsrPasses;
-	if (bHasInternal)
+	// WAVE 2C: a reconstruction happened when an internal image was supplied OR the frame declared a
+	// low-resolution internal extent different from the output (a host that passes its low-res SceneColor
+	// as the internal image without filling `TsrInternalColor`). At 100% with no internal image this
+	// stays 0, preserving `MotionVectorTsrTests`' exact assertion.
+	if (bHasInternal || (Desc.TsrInternalWidth > 0u && Desc.TsrInternalWidth != Width))
 	{
 		++Stats.TsrReconstructionPasses;
 	}
@@ -2542,8 +3055,7 @@ Maho::FRHITextureHandle FPostProcessModule::RecordTsr(Maho::IRHICommandList& Lis
 	return WriteTexture;
 }
 
-bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, Maho::FRHIBufferHandle Block,
-	Maho::FRHIBufferHandle TaaBlock, Maho::FRHIBufferHandle TsrBlock,
+bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, const FFrameParamBlocks& Blocks,
 	const Maho::FPostProcessFrameDesc& Desc)
 {
 	// 0) The temporal stage: TSR when the caller asked for it, otherwise TAA, otherwise nothing. The two are
@@ -2556,7 +3068,7 @@ bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, Maho::FRHIBuff
 	const std::uint32_t HistorySlot = FindHistoryViewSlotIndex(Desc.HistoryViewId);
 	if (ShouldRunTsr(Desc))
 	{
-		if (const Maho::FRHITextureHandle Resolved = RecordTsr(List, TsrBlock, Desc, HistorySlot);
+		if (const Maho::FRHITextureHandle Resolved = RecordTsr(List, Blocks.Tsr, Desc, HistorySlot);
 			Resolved.IsValid())
 		{
 			Scene = Resolved;
@@ -2564,7 +3076,7 @@ bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, Maho::FRHIBuff
 	}
 	else if (ShouldRunTaa(Desc))
 	{
-		if (const Maho::FRHITextureHandle Resolved = RecordTaa(List, TaaBlock, Desc, HistorySlot);
+		if (const Maho::FRHITextureHandle Resolved = RecordTaa(List, Blocks.Taa, Desc, HistorySlot);
 			Resolved.IsValid())
 		{
 			Scene = Resolved;
@@ -2582,23 +3094,53 @@ bool FPostProcessModule::RecordChain(Maho::IRHICommandList& List, Maho::FRHIBuff
 	// 1) Bloom: prefilter -> 4 downsamples -> 4 tent upsamples (9 dispatches).
 	if (bBloom)
 	{
-		RecordBloom(List, Block, Scene);
+		RecordBloom(List, Blocks.Main, Blocks.BloomAdvanced, Scene);
 	}
 
 	// 2) Auto exposure: histogram -> adaptation (the exposure ends up `ShaderRead` for the draw).
-	RecordExposure(List, Block, Scene);
+	RecordExposure(List, Blocks.Main, Blocks.ExposureAdvanced, Scene);
+
+	// WAVE 2C: the ACES 3D LUT is baked lazily, ONCE per parameter change / resize / initialise. The
+	// dirty flag and the exact key both have to agree: a rejected frame rolls the key back with the
+	// texture's claimed contents, so the next frame rebakes instead of trusting a lost dispatch.
+	const bool bUseLut = Params.bUseAcesColorGradingLut && ColorGradingLut.IsValid()
+		&& CombineLutPipeline.IsValid();
+	if (bUseLut)
+	{
+		const bool bKeyStale = !bColorGradingLutValid
+			|| !ColorGradingKeyEquals(ColorGradingLutKey, MakeColorGradingKey(Params));
+		if (bColorGradingLutDirty || bKeyStale)
+		{
+			RecordCombineLut(List, Blocks.ColorGrading);
+		}
+	}
 
 	// 3) Tone map: the composite + grade + sRGB into the intermediate (or straight into the target).
 	const Maho::FRHITextureHandle Bloom = bBloom ? BloomUp[0] : BlackFallback;
 	if (bFxaa)
 	{
-		RecordToneMap(List, Block, Scene, LdrIntermediate, Maho::ERHIFormat::R8G8B8A8_UNorm, Bloom);
+		if (bUseLut)
+		{
+			RecordToneMapLut(List, Blocks.Main, Blocks.BloomAdvanced, Scene, LdrIntermediate,
+				Maho::ERHIFormat::R8G8B8A8_UNorm, Bloom);
+		}
+		else
+		{
+			RecordToneMap(List, Blocks.Main, Blocks.BloomAdvanced, Scene, LdrIntermediate,
+				Maho::ERHIFormat::R8G8B8A8_UNorm, Bloom);
+		}
 		// 4) FXAA over the graded LDR image.
-		RecordFxaa(List, Block, LdrIntermediate, Desc.LdrColor, Desc.LdrFormat);
+		RecordFxaa(List, Blocks.Main, LdrIntermediate, Desc.LdrColor, Desc.LdrFormat);
+	}
+	else if (bUseLut)
+	{
+		RecordToneMapLut(List, Blocks.Main, Blocks.BloomAdvanced, Scene, Desc.LdrColor, Desc.LdrFormat,
+			Bloom);
 	}
 	else
 	{
-		RecordToneMap(List, Block, Scene, Desc.LdrColor, Desc.LdrFormat, Bloom);
+		RecordToneMap(List, Blocks.Main, Blocks.BloomAdvanced, Scene, Desc.LdrColor, Desc.LdrFormat,
+			Bloom);
 	}
 	++Stats.Frames;
 	return true;
@@ -2641,14 +3183,16 @@ bool FPostProcessModule::RecordPostProcess(Maho::IRHI& Rhi, Maho::IRHICommandLis
 	// the per-view "this slot's history has never been written" state inside `AcquireParamBlocks`.
 	const FFrameParamBlocks Blocks = AcquireParamBlocks(Desc,
 		bExposureNeedsInit || Desc.bResetExposure, Params.Taa.bResetHistory || Desc.bResetTaaHistory);
-	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
+	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid()
+		|| !Blocks.BloomAdvanced.IsValid() || !Blocks.ExposureAdvanced.IsValid()
+		|| !Blocks.ColorGrading.IsValid())
 	{
 		return false;
 	}
 	CurrentFrame = Desc;
 	bFrameValid  = true;
 	(void)Rhi;
-	return RecordChain(List, Blocks.Main, Blocks.Taa, Blocks.Tsr, Desc);
+	return RecordChain(List, Blocks, Desc);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -2675,6 +3219,11 @@ void FPostProcessModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
 				Saved.IntermediateState = Maho::ERHITextureState::Undefined;
 				Saved.Stats.TsrInternalWidth = TsrInternalWidth;
 				Saved.Stats.TsrInternalHeight = TsrInternalHeight;
+				// The LUT texture survived the resize, but any bake the failed frame recorded must be
+				// redone: force the next LUT-path frame through the dirty branch.
+				Saved.bColorGradingLutDirty = true;
+				Saved.bColorGradingLutValid = false;
+				Saved.ColorGradingLutState = Maho::ERHITextureState::Undefined;
 			}
 			// Roll the per-`HistoryViewId` slot table back too: textures the failed frame created are
 			// destroyed, a snapshotted slot whose handles were evicted / resized is dropped instead of
@@ -2733,7 +3282,9 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 	// the colour targets by NAME but has no notion of a depth / velocity buffer.
 	const FFrameParamBlocks Blocks = AcquireParamBlocks(Desc,
 		bExposureNeedsInit || Desc.bResetExposure, Params.Taa.bResetHistory || Desc.bResetTaaHistory);
-	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid())
+	if (!Blocks.Main.IsValid() || !Blocks.Taa.IsValid() || !Blocks.Tsr.IsValid()
+		|| !Blocks.BloomAdvanced.IsValid() || !Blocks.ExposureAdvanced.IsValid()
+		|| !Blocks.ColorGrading.IsValid())
 	{
 		RDG.FailFrame();
 		return;
@@ -2758,7 +3309,7 @@ void FPostProcessModule::SetupFramePasses(Maho::IRDGBuilder& RDG, const Maho::FF
 				Frame.SceneColor = Scene;
 				Frame.LdrColor   = Ldr;
 				CurrentFrame     = Frame;
-				if (!RecordChain(Context.CommandList, Blocks.Main, Blocks.Taa, Blocks.Tsr, Frame))
+				if (!RecordChain(Context.CommandList, Blocks, Frame))
 					Context.CommandList.FailRecording();
 			};
 		});

@@ -604,3 +604,9 @@ maho_add_contract_test("LocalVsm.SpotLightShadow"         Private/LocalVsmAndTra
 maho_add_contract_test("Translucent.DepthSortBlendRefract" Private/LocalVsmAndTranslucentTests.cpp)
 maho_add_contract_test("Translucent.WaterBeerLambertAndFog" Private/LocalVsmAndTranslucentTests.cpp)
 maho_add_contract_test("Wave2B.OffSwitchByteEquivalence"   Private/LocalVsmAndTranslucentTests.cpp)
+# ── Wave 2C: physical Bloom / UE histogram exposure / ACES 32^3 LUT / true low-resolution TSR / AAA preset ──
+maho_add_contract_test("PostProcess.PhysicalBloomEnergyAndSpread" Private/PostProcessAcesBloomTsrTests.cpp)
+maho_add_contract_test("PostProcess.HistogramAutoExposureConvergence" Private/PostProcessAcesBloomTsrTests.cpp)
+maho_add_contract_test("PostProcess.AcesFilmicLutCurveAndRolloff" Private/PostProcessAcesBloomTsrTests.cpp)
+maho_add_contract_test("PostProcess.TsrLowResUpscale67To100" Private/PostProcessAcesBloomTsrTests.cpp)
+maho_add_contract_test("PostProcess.QualityPresetAaaEndToEnd" Private/PostProcessAcesBloomTsrTests.cpp)

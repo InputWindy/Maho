@@ -30,6 +30,26 @@ FPostProcessParams MakeTaaParams(EAntiAliasingType TemporalType)
 	return Params;
 }
 
+// True low-resolution TSR is the ONE configuration that decouples the internal render extent from
+// the output extent (50% / 67% / 75% / 100%). Everything else keeps the historical same-extent path.
+[[nodiscard]] bool IsTsrLowResolution(const FSceneViewBudget& Views) noexcept
+{
+	return Views.TemporalAA && Views.TemporalAAType == EAntiAliasingType::Tsr
+		&& Views.RenderScale < 0.9999f;
+}
+
+// The internal render extent for one camera: `PostProcessTsrInternalExtent` when TSR is rendering
+// below 100%, otherwise the output extent verbatim.
+[[nodiscard]] FPostProcessExtent ResolveInternalExtent(const FSceneViewBudget& Views,
+	const GpuScene::FView& Camera) noexcept
+{
+	if (IsTsrLowResolution(Views))
+	{
+		return PostProcessTsrInternalExtent(Camera.Width, Camera.Height, Views.RenderScale);
+	}
+	return FPostProcessExtent{ Camera.Width, Camera.Height };
+}
+
 // Validate the screen-space occlusion contract before any evaluator or
 // publication exists. Every raw parameter is checked, enabled or not, so an
 // invalid value can never be carried into a later enable.
@@ -512,6 +532,10 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
 		(Budget.TemporalAA && Budget.TemporalAAType!=EAntiAliasingType::Taa &&
 			Budget.TemporalAAType!=EAntiAliasingType::Tsr) ||
+		!std::isfinite(Budget.RenderScale) ||
+		Budget.RenderScale<KPostProcessTsrMinRenderScale || Budget.RenderScale>KPostProcessTsrMaxRenderScale ||
+		(Budget.RenderScale<1.0f && (!Budget.TemporalAA ||
+			Budget.TemporalAAType!=EAntiAliasingType::Tsr)) ||
 		!ValidOcclusion(Budget.ScreenSpaceOcclusion) ||
 		(Budget.ScreenSpaceOcclusion.Gtao.Enabled && (!Budget.MaxPixels || !Budget.SurfaceResolve)) ||
 		(Budget.ScreenSpaceOcclusion.ContactShadows.Enabled &&
@@ -712,7 +736,29 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			Error = "Temporal AA post-process service missing";
 			return false;
 		}
-		const FPostProcessParams Params = MakeTaaParams(Budget.TemporalAAType);
+		const FPostProcessParams Params = [&Budget]()
+		{
+			if (Budget.bUsePostProcessParamsOverride)
+			{
+				FPostProcessParams Override = Budget.PostProcessParamsOverride;
+				// The budget is the single authority for the render scale and the AA mode: a caller
+				// cannot publish a TSR resolve at a scale the raster passes never rendered at.
+				Override.Tsr.RenderScale = Budget.RenderScale;
+				Override.AntiAliasingType = Budget.TemporalAAType;
+				return Override;
+			}
+			if (Budget.bUseQualityPresetPostProcess)
+			{
+				FPostProcessParams Preset{};
+				ApplyQualityPresetToPostProcess(Budget.QualityPreset, Budget.RenderScale, Preset);
+				Preset.Tsr.RenderScale = Budget.RenderScale;
+				Preset.AntiAliasingType = Budget.TemporalAAType;
+				return Preset;
+			}
+			// The historical baseline, byte for byte: a budget that never opts into an override or a
+			// quality preset publishes exactly the old `MakeTaaParams` block.
+			return MakeTaaParams(Budget.TemporalAAType);
+		}();
 		if (!PostProcess->IsInitialized())
 		{
 			FPostProcessConfig Config;
@@ -873,8 +919,16 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 		if (Request.Inspect && !SceneDevice->Inspect(Builder,Frame.Geometry,T,Frame.Scene,Failure)) return false;
 		for (std::size_t I=0; I<Request.Cameras.size(); ++I)
 		{
-			auto Camera = Request.Cameras[I];
-			Camera.TextureView = T.View;
+			auto OutputCamera = Request.Cameras[I];
+			OutputCamera.TextureView = T.View;
+			// True low-resolution TSR: every spatial / lighting / atmosphere / motion pass below runs
+			// at the internal extent, so the rasterizer, HZB, G-buffer, light grid, GTAO, contact
+			// shadows, direct + indirect lighting, the atmosphere compose and the motion-vector export
+			// all pay for the smaller pixel count. The temporal resolve + LDR output stay full size.
+			const FPostProcessExtent InternalExtent = ResolveInternalExtent(Views, OutputCamera);
+			GpuScene::FView Camera = OutputCamera;
+			Camera.Width = InternalExtent.Width;
+			Camera.Height = InternalExtent.Height;
 			const FSceneViewTiming Timing(Builder,Camera.View);
 			auto& V = Frame.Vertices[I];
 			if (!Factories[I]->RecordView(Builder,Slot,Frame.Scene,Frame.Geometry,T,Camera,Request.InspectViews,V,Failure) ||
@@ -956,7 +1010,7 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 							if (Views.SkyAtmosphere || Views.VolumetricFog)
 							{
 								FRDGTextureHandle Color{}, ExportDepth{};
-								if (!RecordAtmosphere(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I,
+								if (!RecordAtmosphere(Builder,Slot,Camera,OutputCamera,Depth,Indirect,Request,Frame,I,
 									Color,ExportDepth)) return false;
 								if (Views.ForwardTranslucent && Request.TranslucentInput)
 								{
@@ -965,9 +1019,9 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 										Color,ExportDepth,OutColor)) return false;
 									Color = OutColor;
 								}
-								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,
+								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
 									Request,Frame,I,Color,ExportDepth)) return false;
-							}
+								}
 							else if (Views.TemporalAA || (Views.ForwardTranslucent && Request.TranslucentInput))
 							{
 								FRDGTextureHandle Color{}, ExportDepth{};
@@ -980,9 +1034,9 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 										Color,ExportDepth,OutColor)) return false;
 									Color = OutColor;
 								}
-								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,
+								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
 									Request,Frame,I,Color,ExportDepth)) return false;
-							}
+								}
 						}
 					}
 					if (Views.ScreenSpaceReflections.AnyEnabled())
@@ -1021,7 +1075,8 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 }
 
 bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const GpuScene::FView& Camera,
-	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request,
+	const GpuScene::FView& OutputCamera, const GpuScene::FDepthFrame& Depth,
+	const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request,
 	FSceneSubmission& Frame, std::size_t ViewIndex, FRDGTextureHandle ExportedColor, FRDGTextureHandle ExportedDepth)
 {
 	if (!FrameExport || !MotionVectorExport || !PostProcess)
@@ -1039,9 +1094,13 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	// recorded: a rejected graph rolls this transaction back instead of
 	// leaking the frame into the next history lookup.
 	PostProcess->TrackFrame(Graph,Slot);
+	// `bLowRes` = the caller rendered the internal evidence at a smaller extent than the output. The
+	// temporal history and the LDR output are always the full output extent; only the scene colour,
+	// depth and velocity handed to the resolve are the low-resolution images.
+	const bool bLowRes = Camera.Width != OutputCamera.Width || Camera.Height != OutputCamera.Height;
 	FRHITextureDesc LdrDesc;
-	LdrDesc.Width = Camera.Width;
-	LdrDesc.Height = Camera.Height;
+	LdrDesc.Width = OutputCamera.Width;
+	LdrDesc.Height = OutputCamera.Height;
 	LdrDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
 	LdrDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
 	LdrDesc.DebugName = "Scene.Taa.Ldr";
@@ -1081,7 +1140,8 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	const bool Stored = Previous!=TaaPrevious.end() && Previous->second.bValid;
 	const bool Cut = std::ranges::find(Request.CameraCuts,Camera.View)!=Request.CameraCuts.end();
 	const bool Reset = Request.ResetTaaHistory || Cut || !Stored ||
-		Previous->second.Width!=Camera.Width || Previous->second.Height!=Camera.Height;
+		Previous->second.Width!=OutputCamera.Width || Previous->second.Height!=OutputCamera.Height ||
+		Previous->second.InternalWidth!=Camera.Width || Previous->second.InternalHeight!=Camera.Height;
 	const FMat4 PrevViewProj = Stored ? Previous->second.ViewProj : ViewProj;
 	const FVec2 PrevJitter = Stored ? Previous->second.JitterPixels : Camera.JitterPixels;
 	// Publish this frame's pair only through the submission; Submit commits it
@@ -1089,8 +1149,10 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	auto& TaaPublication = Frame.TaaViews[ViewIndex];
 	TaaPublication.ViewProj = ViewProj;
 	TaaPublication.JitterPixels = Camera.JitterPixels;
-	TaaPublication.Width = Camera.Width;
-	TaaPublication.Height = Camera.Height;
+	TaaPublication.Width = OutputCamera.Width;
+	TaaPublication.Height = OutputCamera.Height;
+	TaaPublication.InternalWidth = Camera.Width;
+	TaaPublication.InternalHeight = Camera.Height;
 	TaaPublication.bValid = true;
 	// Per-pixel screen velocity for the resolve in this same graph. The
 	// visibility buffer and the scene table publish the winning instance of
@@ -1105,7 +1167,8 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 			MotionCamera,VelocityTexture,Failure))
 		return false;
 	const FTaaCaptureFn Capture = Request.TaaCapture;
-	const std::uint32_t Width = Camera.Width, Height = Camera.Height, View = Camera.View;
+	const std::uint32_t Width = OutputCamera.Width, Height = OutputCamera.Height, View = Camera.View;
+	const std::uint32_t InternalWidth = Camera.Width, InternalHeight = Camera.Height;
 	IRHI* const Device = &Rhi;
 	IPostProcessService* const Service = PostProcess;
 	if (!Graph.AddPass("PostProcess.Taa",[=](IRDGPassBuilder& B)->FRDGExecuteFn
@@ -1118,6 +1181,15 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 			{
 				FPostProcessFrameDesc Desc{};
 				Desc.SceneColor = C.GetRHITexture(HdrColor);
+				if (bLowRes)
+				{
+					// True low-resolution input: `HdrColor` is the internal-extent scene colour, the
+					// depth / velocity are the internal-extent buffers, and the output extent is the
+					// (full-size) `LdrColor`. TSR reconstructs the full extent from these three.
+					Desc.TsrInternalColor = C.GetRHITexture(HdrColor);
+					Desc.TsrInternalWidth = InternalWidth;
+					Desc.TsrInternalHeight = InternalHeight;
+				}
 				Desc.DepthTexture = C.GetRHITexture(DepthTexture);
 				Desc.VelocityTexture = C.GetRHITexture(VelocityTexture);
 				Desc.LdrColor = C.GetRHITexture(LdrColor);
@@ -1137,7 +1209,11 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 				}
 				if (Capture)
 				{
-					const FRHITextureHandle TaaColor = Service->GetTaaColorTexture();
+					// The observation is the FULL-resolution resolved colour (the TSR history when
+					// TSR owns the resolve, the TAA history otherwise) plus the full-resolution LDR.
+					const FRHITextureHandle TaaColor =
+						(Service->GetParams().AntiAliasingType == EAntiAliasingType::Tsr)
+						? Service->GetTsrColorTexture() : Service->GetTaaColorTexture();
 					const FTaaCapture Observation{View,Width,Height,TaaColor,C.GetRHITexture(LdrColor)};
 					if (!TaaColor.IsValid() || !Capture(C.CommandList,Observation))
 						C.CommandList.FailRecording();
@@ -1225,7 +1301,8 @@ bool FRenderScenePipeline::RecordTranslucent(IRDGBuilder& Graph, std::size_t Slo
 }
 
 bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot,
-	const GpuScene::FView& Camera, const GpuScene::FDepthFrame& Depth,
+	const GpuScene::FView& Camera, const GpuScene::FView& OutputCamera,
+	const GpuScene::FDepthFrame& Depth,
 	const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request, FSceneSubmission& Frame,
 	std::size_t ViewIndex, FRDGTextureHandle& OutColor, FRDGTextureHandle& OutDepth)
 {
@@ -1539,8 +1616,14 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		for (const auto& Camera : Request.Cameras)
 		{
 			if (!Camera.View || !Seen.insert(Camera.View).second) return Fail("Invalid or duplicate view identifier");
-			if (Views.MaxPixels && (!Camera.Width || !Camera.Height || U64(Camera.Width)*Camera.Height>Views.MaxPixels))
-				return Fail("Invalid raster extent or pixel budget exceeded");
+			if (Views.MaxPixels)
+			{
+				const FPostProcessExtent Internal = ResolveInternalExtent(Views, Camera);
+				if (!Camera.Width || !Camera.Height ||
+					U64(Camera.Width)*Camera.Height>Views.MaxPixels ||
+					U64(Internal.Width)*Internal.Height>Views.MaxPixels)
+					return Fail("Invalid raster extent or pixel budget exceeded");
+			}
 			Out.ViewIds.push_back(Camera.View);
 		}
 		Out.Vertices.resize(Out.ViewIds.size());
@@ -1625,11 +1708,14 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 	if (Views.MaxPixels)
 		for (const auto& Camera : Request.Cameras)
 		{
-			if (!AccumulateScenePlan(Out.Planned,GpuScene::DepthPlan(Camera.Width,Camera.Height,
+			// The raster / depth / surface passes run at the internal extent when TSR renders below
+			// 100%, so their declaration counts are derived from that extent too.
+			const FPostProcessExtent Internal = ResolveInternalExtent(Views, Camera);
+			if (!AccumulateScenePlan(Out.Planned,GpuScene::DepthPlan(Internal.Width,Internal.Height,
 				Views.Occlusion,Request.InspectViews,Views.RasterType,Views.Clusters)))
 				return Fail("Depth graph declaration count overflow");
 			if (Views.SurfaceResolve && !AccumulateScenePlan(Out.Planned,
-				GpuScene::SurfacePlan(Camera.Width,Camera.Height,Views.ShadowVisibility,Request.InspectViews)))
+				GpuScene::SurfacePlan(Internal.Width,Internal.Height,Views.ShadowVisibility,Request.InspectViews)))
 				return Fail("Surface graph declaration count overflow");
 		}
 	if (!GeometryStream.Prepare(Generation,Out.CompletedBefore,Limits.Geometry.Batch,Error))
