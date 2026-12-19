@@ -1,0 +1,7 @@
+block MotionVectorDeformedParams as mvParams cppprefix MotionVectorDeformedParams binding 0;
+
+mat4 CurrViewProj;     # this frame's UNJITTERED Projection * View
+mat4 CurrInvViewProj;  # inverse of this frame's UNJITTERED Projection * View
+mat4 PrevViewProj;     # the previous frame's UNJITTERED Projection * View
+vec4 ExtentAndJitter;  # xy = (Width, Height), zw = this frame's jitter in pixels
+uvec4 Meta;            # xy = scene snapshot lo/hi, z = camera cut, w = spare

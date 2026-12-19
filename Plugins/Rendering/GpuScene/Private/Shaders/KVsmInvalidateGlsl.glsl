@@ -109,6 +109,11 @@ void main() {
     const uint geometry=vInvalidations[base];
     const uint flags=vInvalidations[base+1u];
     if ((flags&3u)==0u) return;
+    // R[2] carries an optional local bounds expansion margin as float bits.
+    // Existing scene records leave it zero; WPO / skinning casters use it to
+    // invalidate every page the deformed geometry can reach.
+    const float pad=uintBitsToFloat(vInvalidations[base+2u]);
+    const bool padValid=pad>0.0 && !isnan(pad) && !isinf(pad);
     const uint level=lane;
 
     VsInvTransform t;
@@ -124,6 +129,10 @@ void main() {
     vec3 lo,hi;
     bool tiny;
     const bool root=vsInvRoot(geometry,lo,hi,tiny);
+    if (padValid && root) {
+        lo-=vec3(pad);
+        hi+=vec3(pad);
+    }
     uvec2 first,last;
     if (!root) {
         // A corrupt root cannot give an exact footprint: keep the complete

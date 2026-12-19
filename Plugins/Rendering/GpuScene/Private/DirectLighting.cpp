@@ -1,6 +1,7 @@
 /// Same-graph surface and light consumption. See docs/ue_distill/
 /// {RenderDirectLighting,RenderShadowReception,RenderSubmission}.md.
 #include "DirectPasses.h"
+#include "VertexDeformPublication.h"
 
 namespace Maho::GpuScene
 {
@@ -557,6 +558,21 @@ public:
 		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
 		bool Inspect,FDirectFrame& Out,std::string& Error) override
 	{
+		return RecordImpl(G,Slot,Camera,Source,Table,Grid,Receiver,nullptr,Inspect,Out,Error);
+	}
+
+	bool RecordWithDeform(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FVertexDeformFrame& Deform,bool Inspect,FDirectFrame& Out,std::string& Error) override
+	{
+		return RecordImpl(G,Slot,Camera,Source,Table,Grid,Receiver,&Deform,Inspect,Out,Error);
+	}
+
+	bool RecordImpl(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FVertexDeformFrame* Deform,bool Inspect,FDirectFrame& Out,std::string& Error)
+	{
+		const bool DeformActive = Deform && Deform->ActiveInstances != 0u;
 		Out = {};
 		Error.clear();
 		FDirectPending P;
@@ -603,6 +619,17 @@ public:
 		F.Live = Grid.Live;
 		F.Revision = Grid.Revision;
 		F.TileCapacity = Grid.TileCapacity;
+		if (DeformActive)
+		{
+			if (!Detail::VertexDeform::MatchesVertexDeform(G,*Deform) ||
+				Deform->Recording->SceneSnapshot!=Source.SceneSnapshot ||
+				Deform->Recording->GeometrySnapshot!=Source.GeometrySnapshot)
+				return Reject("Direct lighting deformation does not belong to this depth publication");
+			// The deformed VSM caster program occupies binding 18, which the
+			// textured raster variant uses for its texture table.
+			if (Vsm.Pages && Source.TextureSnapshot)
+				return Reject("Deformed VSM does not support textured casters");
+		}
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Direct readback ring full");
 		FVsmCacheKey Key;
 		FVsmInvalidations Invalidations;
@@ -624,7 +651,7 @@ public:
 			const auto SceneRec = Source.Recording->Inputs->Scene;
 			bool Full = !Vsm.StaticCache || !VsmHistory ||
 				!Key.SameExceptSceneContent(LastVsmKey);
-			U32 Count = 0;
+			U32 SceneCount = 0;
 			if (!Full)
 			{
 				if (!SceneRec)
@@ -635,15 +662,16 @@ public:
 				}
 				else
 				{
-					Count = static_cast<U32>(SceneRec->VsmInvalidations.size());
+					SceneCount = static_cast<U32>(SceneRec->VsmInvalidations.size());
 					if (Source.SceneContentRevision!=SceneRec->ContentRevision ||
-						SceneRec->ForceFullInvalidation || Count>KVsmMaxInvalidations)
+						SceneRec->ForceFullInvalidation || SceneCount>KVsmMaxInvalidations)
 						Full = true;
 					else if (Source.SceneContentRevision==LastVsmSceneContent)
 					{
-						// The revision did not advance, so no record can belong
-						// to this frame.
-						if (Count) Full = true;
+						// The revision did not advance, so no scene record can
+						// belong to this frame. Deformation records are still
+						// valid because the rigid transforms did not change.
+						if (SceneCount) Full = true;
 					}
 					else if (Source.SceneContentRevision!=LastVsmSceneContent+1)
 					{
@@ -652,6 +680,11 @@ public:
 					}
 				}
 			}
+			const U32 DeformCount = DeformActive
+				? static_cast<U32>(Deform->VsmInvalidations.size()) : 0u;
+			const U64 TotalCount = U64(SceneCount)+DeformCount;
+			if (!Full && TotalCount>KVsmMaxInvalidations) Full = true;
+			const U32 Count = static_cast<U32>(TotalCount);
 			F.Vsm.InvalidateCache = Full;
 			F.Vsm.CacheSerial = ++VsmSerial;
 			Invalidations.Buffer = G.ImportExternalBuffer(VsmInvalidationDesc.DebugName,
@@ -662,15 +695,32 @@ public:
 			{
 				std::vector<U32> Words(4u+KVsmInvalidationRecordWords*Count);
 				Words[0] = Count;
-				for (U32 I=0; I<Count; ++I)
+				U32 RecordIndex = 0;
+				if (SceneRec)
 				{
-					const auto& E = SceneRec->VsmInvalidations[I];
-					U32* R = Words.data()+4u+KVsmInvalidationRecordWords*I;
-					R[0] = E.Geometry;
-					R[1] = E.Flags;
-					R[2] = 0;
-					R[3] = 0;
-					for (U32 J=0; J<12; ++J) R[4+J] = std::bit_cast<U32>(E.Row[J]);
+					for (const auto& E : SceneRec->VsmInvalidations)
+					{
+						U32* R = Words.data()+4u+KVsmInvalidationRecordWords*RecordIndex++;
+						R[0] = E.Geometry;
+						R[1] = E.Flags;
+						R[2] = 0;
+						R[3] = 0;
+						for (U32 J=0; J<12; ++J) R[4+J] = std::bit_cast<U32>(E.Row[J]);
+					}
+				}
+				if (DeformActive)
+				{
+					for (const auto& E : Deform->VsmInvalidations)
+					{
+						U32* R = Words.data()+4u+KVsmInvalidationRecordWords*RecordIndex++;
+						R[0] = E.Geometry;
+						// Dynamic-only: a deformed caster must never dirty the
+						// persistent static slice.
+						R[1] = 2u;
+						R[2] = std::bit_cast<U32>(E.BoundsPad);
+						R[3] = 0;
+						for (U32 J=0; J<12; ++J) R[4+J] = std::bit_cast<U32>(E.Row[J]);
+					}
 				}
 				U64 Position{};
 				if (!InvalidationUpload.Open(Slot,UploadTicket) ||
@@ -683,9 +733,20 @@ public:
 				}
 				Invalidations.Count = Count;
 			}
+			if (DeformActive && !Passes.Virtual.DeformedReady)
+			{
+				auto* Render = GetRenderService();
+				auto* Library = GetShaderProgramLibrary();
+				if (!Render || !Library || !Library->IsLibraryLoaded())
+					return Reject("Deformed VSM requires renderer and shader library");
+				const FComputePrograms Build{*Render,*Library,sizeof(Lights::FGridWork),Error};
+				if (!Passes.Virtual.InitializeDeformed(Build))
+					return Reject("Deformed VSM pipeline initialization failed");
+			}
 			P.InvalidationTicket = UploadTicket;
 		}
-		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations) || !Capture(G,P))
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations,
+			DeformActive?Deform:nullptr) || !Capture(G,P))
 			return Reject("Direct graph or readback recording failed");
 		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
 			Grid.Recording,Receiver.Recording,F});

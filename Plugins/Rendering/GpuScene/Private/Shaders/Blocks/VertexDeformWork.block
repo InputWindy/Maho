@@ -1,0 +1,6 @@
+block VertexDeformWorkPush as vdWork pushconstant cppprefix VertexDeformWork;
+
+uint ActiveInstances;
+uint TotalVertices;
+uint SlotCapacity;
+uint Reserved;

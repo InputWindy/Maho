@@ -5,7 +5,7 @@ maho_add_plugin(
 		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
 		Public/GpuScene/IVirtualShadowMap.h Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
 		Public/GpuScene/IFrameExport.h Public/GpuScene/IMotionVectorExport.h
-		Public/GpuScene/IScreenSpaceOcclusion.h
+		Public/GpuScene/IScreenSpaceOcclusion.h Public/GpuScene/IVertexDeform.h
 	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
 		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
 		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
@@ -15,7 +15,7 @@ maho_add_plugin(
 		Private/IndirectLighting.cpp Private/IndirectPasses.h Private/IndirectPublication.h
 		Private/FrameExport.cpp Private/MotionVectorExport.cpp
 		Private/ScreenSpaceOcclusionPublication.h Private/ScreenSpaceOcclusionPasses.h
-		Private/ScreenSpaceOcclusion.cpp
+		Private/ScreenSpaceOcclusion.cpp Private/VertexDeformPublication.h Private/VertexDeform.cpp
 	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
 	PRIVATE_DEPS ShaderProgram.Interfaces
 )
@@ -128,4 +128,14 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/IndirectOcclusionWork.block
 	Private/Shaders/Blocks/IndirectAo.block
 	Private/Shaders/Blocks/IndirectShadowTerms.block
-	Private/Shaders/Blocks/IndirectContact.block)
+	Private/Shaders/Blocks/IndirectContact.block
+	Private/Shaders/Blocks/VertexDeformSource.block
+	Private/Shaders/Blocks/VertexDeformInstances.block
+	Private/Shaders/Blocks/VertexDeformBones.block
+	Private/Shaders/Blocks/VertexDeformOutput.block
+	Private/Shaders/Blocks/VertexDeformWork.block
+	Private/Shaders/Blocks/VertexDeformRead18.block
+	Private/Shaders/Blocks/VertexDeformGeoDirectory.block
+	Private/Shaders/Blocks/VertexDeformGeoTable.block
+	Private/Shaders/Blocks/VertexDeformGeoPool.block
+	Private/Shaders/Blocks/MotionVectorDeformedParams.block)

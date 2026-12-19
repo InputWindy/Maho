@@ -10,6 +10,7 @@
 #include <GpuScene/IFrameExport.h>
 #include <GpuScene/IMotionVectorExport.h>
 #include <GpuScene/IScreenSpaceOcclusion.h>
+#include <GpuScene/IVertexDeform.h>
 #include "SceneScatter.h"
 
 namespace Maho::GpuScene
@@ -430,6 +431,7 @@ std::unique_ptr<IIndirectLighting> MakeIndirectLighting();
 std::unique_ptr<IFrameExport> MakeFrameExport();
 std::unique_ptr<IMotionVectorExport> MakeMotionVectorExport();
 std::unique_ptr<IScreenSpaceOcclusion> MakeScreenSpaceOcclusion();
+std::unique_ptr<IVertexDeform> MakeVertexDeform();
 
 class FGpuSceneModule final : public IModule, public IGpuScene
 {
@@ -450,6 +452,7 @@ public:
 	{
 		return MakeScreenSpaceOcclusion();
 	}
+	std::unique_ptr<IVertexDeform> CreateVertexDeform() override { return MakeVertexDeform(); }
 };
 } // namespace Maho::GpuScene
 

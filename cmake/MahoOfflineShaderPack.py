@@ -670,6 +670,74 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     programs.append(("GpuScene.Indirect.ComposeOcclusion", STAGE_COMPUTE,
                      "#version 450\n" + compose_occlusion))
 
+    # ── 3b. GPU skinning + foliage wind WPO deformation ──
+    # The compute kernel binds source 12, instances 13, bones 14 and the
+    # unified output store 15. Every later consumer reads that store at
+    # binding 18 through the shared VertexDeformRead accessor.
+    vertex_deform_read = scene_part("VertexDeformRead", "VertexDeformRead18")
+    vertex_deform_common = scene_part("VertexDeformCommon")
+    vertex_deform_skinwpo = (
+        vertex_deform_common
+        + scene_part("VertexDeformCompute", "VertexDeformSource", "VertexDeformInstances",
+                     "VertexDeformBones", "VertexDeformOutput", "VertexDeformWork")
+    )
+    programs.append(("GpuScene.VertexDeform.SkinWpo", STAGE_COMPUTE,
+                     "#version 450\n" + vertex_deform_skinwpo))
+
+    # Deformed visibility: the vertex and software programs read current local
+    # positions from the deformation store. The fragment program is unchanged
+    # and only the non-textured graphics pipeline is paired with it.
+    depth_common_deformed = (depth_work + vertex_factory + vertex_task + view_transform
+                              + scene_part("DepthTarget", "DepthTarget") + scene_part("DepthLayout")
+                              + vertex_deform_read + scene_part("DepthCommon"))
+    depth_vertex_deformed = ("#define VD_DEFORM\n" + depth_common_deformed + depth_route
+                             + scene_part("DepthVertex"))
+    programs.append(("GpuScene.Depth.VertexDeformed", STAGE_VERTEX,
+                     "#version 450\n" + depth_vertex_deformed))
+    depth_software_deformed = ("#define VD_DEFORM\n" + visibility_atomic + depth_common_deformed
+                               + depth_compute + "#define DR_SOFTWARE\n" + depth_cover
+                               + scene_part("DepthSoftware"))
+    programs.append(("GpuScene.Depth.SoftwareDeformed", STAGE_COMPUTE,
+                     "#version 450\n" + depth_software_deformed))
+
+    # Deformed motion vectors: scene 12, tasks 13, depth 14, GPAG directory 15,
+    # table 16, pool 17 and the deformation store 18.
+    geometry_fetch_deformed = splice_blocks(
+        glsl("Plugins/Rendering/GeometryGpu/Private/Shaders/KGeometryFetchGlsl.glsl").partition("\n")[2],
+        [(blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/VertexDeformGeoDirectory.generated.h"), None),
+         (blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/VertexDeformGeoTable.generated.h"), None),
+         (blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/VertexDeformGeoPool.generated.h"), None)],
+    )
+    motion_vector_deformed = (
+        "#define VD_DEFORM\n"
+        + scene_part("SceneAddress", "MotionVectorScene")
+        + scene_part("SceneRead")
+        + geometry_fetch_deformed
+        + scene_part("VertexLayout")
+        + scene_part("VertexTask", "MotionVectorTasks")
+        + scene_part("Visibility")
+        + scene_block("MotionVectorDepth") + "\n"
+        + scene_part("VisibilityRead")
+        + vertex_deform_read
+        + scene_part("MotionVectorDeformed", "MotionVectorDeformedParams")
+    )
+    programs.append(("GpuScene.MotionVector.ExportDeformed", STAGE_COMPUTE,
+                     "#version 450\n" + motion_vector_deformed))
+
+    # Deformed VSM caster cull/raster bind the deformation store at 18. The
+    # cull expands root and cluster bounds by the per-instance margin.
+    vsm_cull_deformed = ("#define VD_DEFORM\n#define SH_TRACING\n#define VSM_CULL\n" + vsm_caster
+                         + scene_part("ViewQueue", "ShadowQueue") + vertex_deform_read
+                         + scene_part("VsmCull"))
+    programs.append(("GpuScene.Vsm.CullDeformed", STAGE_COMPUTE,
+                     "#version 450\n" + vsm_cull_deformed))
+    vsm_raster_deformed = ("#define VD_DEFORM\n"
+                           + "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                           + vsm_caster + depth_grid + scene_block("VsmPool") + "\n"
+                           + vertex_deform_read + scene_part("VsmRaster"))
+    programs.append(("GpuScene.Vsm.RasterDeformed", STAGE_COMPUTE,
+                     "#version 450\n" + vsm_raster_deformed))
+
     # ── 4. Atmosphere (11 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")

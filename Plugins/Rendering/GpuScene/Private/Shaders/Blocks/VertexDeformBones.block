@@ -1,0 +1,3 @@
+block VertexDeformBones buffer readonly binding 14 cppprefix VertexDeformBones;
+
+uint Words[] as vdBones;

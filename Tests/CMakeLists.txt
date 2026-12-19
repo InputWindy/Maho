@@ -568,3 +568,9 @@ maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Priva
 
 # ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
 maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
+
+# ── Wave 2D: GPU skinning (4-bone LBS) and foliage wind WPO ──────────────────────────────────────
+maho_add_contract_test("GpuScene.GpuSkinningLbsPrecision"      Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.FoliageWindWpoPhaseAndNormal" Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.DeformedMotionVectorAndTaaAntiGhosting" Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.VsmDeformedDynamicZeroStaticRedraw" Private/GpuSkinningWpoTests.cpp)
