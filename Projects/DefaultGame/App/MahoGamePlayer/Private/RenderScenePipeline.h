@@ -11,6 +11,7 @@
 #include <GpuScene/IIndirectLighting.h>
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/IScreenSpaceOcclusion.h>
+#include <GpuScene/ISurfaceMaterial.h>
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/ViewStreaming.h>
 #include <PostProcess/IPostProcess.h>
@@ -255,6 +256,9 @@ struct FSceneSubmission
 	GpuScene::FSkySource Sky;
 	std::vector<GpuScene::FIndirectFrame> IndirectLights;
 	std::vector<GpuScene::FScreenSpaceOcclusionFrame> ScreenSpaceOcclusions;
+	// Material GBuffer publications of this submission's cameras, in camera
+	// order. Empty when PbrMaterial is disabled.
+	std::vector<GpuScene::FMaterialGBufferFrame> Materials;
 	// Immutable receipt routing, indexed in this submission's camera order.
 	std::vector<std::uint32_t> RasterLanes;
 	bool AdditionalConsumers{};
@@ -278,6 +282,7 @@ struct FSceneFeedback
 	std::vector<GpuScene::FDirectResult> DirectLights;
 	std::vector<GpuScene::FIndirectResult> IndirectLights;
 	std::vector<GpuScene::FScreenSpaceOcclusionResult> ScreenSpaceOcclusions;
+	std::vector<GpuScene::FMaterialGBufferResult> MaterialResults;
 	TextureGpu::FStreamStats TextureSelection;
 };
 
@@ -339,6 +344,11 @@ struct FSceneViewBudget
 	FFroxelFogConfig FroxelFog{};
 	/// Temporal reprojection inside the Froxel volume (single-view frames).
 	bool VolumetricFogTemporal = true;
+	/// Compact PBR material GBuffer shading. Off by default so an existing
+	/// frame stays byte-for-byte identical (no material evaluator, no pass, no
+	/// allocation). Appended after every existing field so positional aggregate
+	/// initializers keep their field order.
+	GpuScene::FPbrShadingDesc PbrMaterial{};
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -408,6 +418,7 @@ private:
 	std::vector<std::unique_ptr<GpuScene::IDirectLighting>> DirectEvaluators;
 	std::vector<std::unique_ptr<GpuScene::IIndirectLighting>> IndirectEvaluators;
 	std::vector<std::unique_ptr<GpuScene::IScreenSpaceOcclusion>> OcclusionEvaluators;
+	std::vector<std::unique_ptr<GpuScene::ISurfaceMaterial>> MaterialEvaluators;
 	GpuScene::FSkySource DeploymentSky, SubmittedSky;
 	struct FDepthBinding
 	{

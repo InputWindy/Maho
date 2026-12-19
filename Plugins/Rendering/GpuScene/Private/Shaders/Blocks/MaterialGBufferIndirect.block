@@ -1,0 +1,5 @@
+block MaterialGBufferIndirect buffer readonly binding 16 cppprefix MaterialGBufferIndirect;
+
+# Indirect.EvaluateMaterial (5 SSBO): surface, surface report, report,
+# irradiance and the compact Material GBuffer.
+uvec4 Words[] as mGBuffer;

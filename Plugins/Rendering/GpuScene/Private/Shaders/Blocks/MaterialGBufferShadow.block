@@ -1,0 +1,5 @@
+block MaterialGBufferShadow buffer readonly binding 19 cppprefix MaterialGBufferShadow;
+
+# Shadow.ApplyMaterial (8 SSBO): the compact Material GBuffer consumed after
+# the shadow trace has filled the per-slot 16-bit occlusion.
+uvec4 Words[] as mGBuffer;

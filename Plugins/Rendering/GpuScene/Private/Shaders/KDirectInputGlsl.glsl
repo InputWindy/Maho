@@ -14,6 +14,10 @@ void lgFault(uint bits) { atomicOr(dlReport[15],bits); }
 bool dlPublication() {
     uint pixels=lgWork.Width*lgWork.Height;
     uint tiles=lgTileCount().x*lgTileCount().y;
+#ifdef DL_WITH_MATERIAL
+    // The compact material GBuffer carries two uvec4 per pixel.
+    if (pixels>uint(mGBuffer.length())/2u) return false;
+#endif
     if (lgWork.HighWater>uint(lgTable.length())/LG_ROW || lgWork.Live>lgWork.HighWater ||
         lgTile(tiles)>uint(lgGrid.length()) || pixels>uint(dlSurface.length())/8u ||
         lgGrid[0]!=1u || dlSurfaceReport[0]!=1u || lgGrid[15]!=0u || dlSurfaceReport[10]!=0u)

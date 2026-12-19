@@ -54,6 +54,15 @@ struct FMaterial
 	U32 VertexTintSlot = 255, TangentSlot = 255, OutlineNormalSlot = 255;
 	bool TangentSlotAuthored{};
 	std::array<FTextureRef,KTextureRoles> Textures{};
+	/// Appended after every existing field so the legacy 52-word material row
+	/// stays byte-identical. See docs/ue_distill/RenderGpuScenePbrMaterial_UE56_DISTILL.md.
+	float Roughness = 0.6f, Metallic = 0.0f, Specular = 0.5f;
+	FVec3 Emissive{0,0,0};
+	float EmissiveIntensity = 1.0f;
+	U32 ShadingModelType = 0; // 0 DefaultLit, 2 SubsurfaceFoliage, 5 Unlit (MaterialTypes.h)
+	float ClearCoat = 0.0f, ClearCoatRoughness = 0.1f;
+	FVec3 SubsurfaceColor{0.5f,0.5f,0.5f};
+	float SubsurfaceOpacity = 1.0f;
 };
 
 struct FBinding
@@ -190,6 +199,7 @@ class IIndirectLighting;
 class IFrameExport;
 class IMotionVectorExport;
 class IScreenSpaceOcclusion;
+class ISurfaceMaterial;
 
 class IGpuSceneV16
 {
@@ -212,6 +222,9 @@ public:
 	/// Appended after every existing factory method. See
 	/// GpuScene/IScreenSpaceOcclusion.h.
 	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceOcclusion> CreateScreenSpaceOcclusion() = 0;
+	/// Appended after every existing factory method so old callers and the
+	/// plugin ABI keep their positions. See GpuScene/ISurfaceMaterial.h.
+	[[nodiscard]] virtual std::unique_ptr<ISurfaceMaterial> CreateSurfaceMaterial() = 0;
 };
 using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene

@@ -1,0 +1,6 @@
+block MaterialGBufferPrepare buffer readonly binding 17 cppprefix MaterialGBufferPrepare;
+
+# Shadow.PrepareMaterial (8 SSBO): the same compact Material GBuffer, placed at
+# the binding DirectTerms occupies in the legacy prepare pass. The material
+# prepare writes no DirectTerms because Direct.EvaluateMaterial owns them.
+uvec4 Words[] as mGBuffer;

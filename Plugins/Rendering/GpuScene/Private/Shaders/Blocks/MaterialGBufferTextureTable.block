@@ -1,0 +1,5 @@
+block MaterialGBufferTextureTable buffer readonly binding 17 cppprefix MaterialGBufferTextureTable;
+
+# The exact TEX8 table ABI the surface texture consumer reads. Only the
+# Material.ShadeTextures variant declares this block.
+uint Words[] as vtTable;

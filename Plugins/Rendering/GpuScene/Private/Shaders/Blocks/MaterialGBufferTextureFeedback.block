@@ -1,0 +1,5 @@
+block MaterialGBufferTextureFeedback buffer binding 18 cppprefix MaterialGBufferTextureFeedback;
+
+# TEX8 feedback ring. The material consumer reports residency exactly like the
+# surface consumer; a fault lands in vtFault and is mirrored into the report.
+uint Words[] as vtFeedback;

@@ -126,3 +126,46 @@ bool gsTexture(GsSection s,uint role,out GsTexture o) {
     o=GsTexture(r.x,r.y,r.zw);
     return r.x!=~0u;
 }
+
+// Appended after every existing accessor so the legacy 52-word material row
+// and its readers stay byte-identical. The compact PBR row is located by
+// header word 11 (MaterialPbrOffset); zero means the table was not published.
+struct GsMaterialPbr {
+    float roughness;
+    float metallic;
+    float specular;
+    uint shadingModelType;
+    vec3 emissive;
+    float emissiveIntensity;
+    float clearCoat;
+    float clearCoatRoughness;
+    vec3 subsurfaceColor;
+    float subsurfaceOpacity;
+};
+
+GsMaterialPbr gsMaterialPbr(uint materialIndex) {
+    GsMaterialPbr o;
+    o.roughness=0.6;
+    o.metallic=0.0;
+    o.specular=0.5;
+    o.shadingModelType=0u;
+    o.emissive=vec3(0.0);
+    o.emissiveIntensity=1.0;
+    o.clearCoat=0.0;
+    o.clearCoatRoughness=0.1;
+    o.subsurfaceColor=vec3(0.5);
+    o.subsurfaceOpacity=1.0;
+    if (gsTable[11]==0u || materialIndex>=gsTable[7]) return o;
+    const uint a=gsTable[11]+materialIndex*16u;
+    o.roughness=uintBitsToFloat(gsTable[a+0u]);
+    o.metallic=uintBitsToFloat(gsTable[a+1u]);
+    o.specular=uintBitsToFloat(gsTable[a+2u]);
+    o.shadingModelType=gsTable[a+3u];
+    o.emissive=uintBitsToFloat(uvec3(gsTable[a+4u],gsTable[a+5u],gsTable[a+6u]));
+    o.emissiveIntensity=uintBitsToFloat(gsTable[a+7u]);
+    o.clearCoat=uintBitsToFloat(gsTable[a+8u]);
+    o.clearCoatRoughness=uintBitsToFloat(gsTable[a+9u]);
+    o.subsurfaceColor=uintBitsToFloat(uvec3(gsTable[a+10u],gsTable[a+11u],gsTable[a+12u]));
+    o.subsurfaceOpacity=uintBitsToFloat(gsTable[a+13u]);
+    return o;
+}

@@ -1,0 +1,4 @@
+block MaterialGBufferTempRead buffer readonly binding 13 cppprefix MaterialGBufferTempRead;
+
+# The same five-uvec4 records Material.Resolve produced, read by Material.Shade.
+uvec4 Words[] as mTemp;

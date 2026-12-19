@@ -1,0 +1,39 @@
+block MaterialGBufferWorkPush as vfWork pushconstant cppprefix MaterialGBufferWork;
+
+# The material passes reuse the exact 128 B depth camera push layout so the
+# shared vertex, scene, visibility and surface-gradient helpers compile
+# unchanged. The three depth-only history fields are replaced by the two
+# runtime shading descriptors and one reserved word; Phase stays so the shared
+# surface publication check has its witness.
+uint SceneLo;
+uint SceneHi;
+uint GeometryLo;
+uint GeometryHi;
+uint TextureLo;
+uint TextureHi;
+uint Count;
+uint Capacity;
+uint View;
+uint Inspect;
+float EyeX;
+float EyeY;
+float EyeZ;
+float RightX;
+float RightY;
+float RightZ;
+float UpX;
+float UpY;
+float UpZ;
+float ForwardX;
+float ForwardY;
+float ForwardZ;
+float ScaleX;
+float ScaleY;
+float DepthA;
+float DepthB;
+uint Extent;
+uint Phase;
+uint PackedJitter;
+float NormalMapStrength;
+float MaxEmissiveValue;
+uint Reserved;

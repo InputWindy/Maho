@@ -5,6 +5,7 @@
 
 #include "IndirectPublication.h"
 #include <GpuScene/IScreenSpaceOcclusion.h>
+#include "SurfaceMaterialPublication.h"
 
 namespace Maho::GpuScene::Detail::Indirect
 {
@@ -24,6 +25,10 @@ using namespace Vertex;
 #include "IndirectAo.generated.h"
 #include "IndirectShadowTerms.generated.h"
 #include "IndirectContact.generated.h"
+#include "MaterialGBufferIndirect.generated.h"
+#include "MaterialGBufferIndirectAo.generated.h"
+#include "MaterialGBufferCompose.generated.h"
+#include "MaterialGBufferComposeOcclusion.generated.h"
 
 struct FIndirectWork
 {
@@ -91,6 +96,14 @@ static_assert(KIndirectSurfaceBinding==KStorageBufferBindingBase &&
 static_assert(KIndirectAoBinding==KStorageBufferBindingBase+4 &&
 	KIndirectShadowTermsBinding==KStorageBufferBindingBase+5 &&
 	KIndirectContactBinding==KStorageBufferBindingBase+6);
+// Material-aware indirect variants keep every pass at or below 8 SSBOs:
+// EvaluateMaterial 5, EvaluateMaterialOcclusion 6, ComposeMaterial 6 and
+// ComposeMaterialOcclusion 8.
+static_assert(KMaterialGBufferIndirectBinding==KStorageBufferBindingBase+4 &&
+	KMaterialGBufferIndirectAoBinding==KStorageBufferBindingBase+5 &&
+	KMaterialGBufferComposeBinding==KStorageBufferBindingBase+5 &&
+	KMaterialGBufferComposeOcclusionBinding==KStorageBufferBindingBase+7 &&
+	KMaxStorageBufferBindings>=8 && KMaterialGBufferWords==8);
 static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWords==8 &&
 	KDirectVersion==1 && KDirectHeaderWords==32 && KDirectPixelWords==4 &&
 	KIndirectVersion==1 && KIndirectHeaderWords==32 && KIndirectPixelWords==4);
@@ -98,32 +111,52 @@ static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWord
 struct FIndirectPasses
 {
 	FRHIComputePipelineHandle Evaluate, Compose, EvaluateOcclusion, ComposeOcclusion;
+	FRHIComputePipelineHandle EvaluateMaterial, ComposeMaterial, EvaluateMaterialOcclusion,
+		ComposeMaterialOcclusion;
 
 	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,std::string& Error)
 	{
 		const FComputePrograms Build{Render,Library,KIndirectWorkBlockBytes,Error};
 		if (!Build("GpuScene.Indirect.Evaluate",4,false,Evaluate) ||
-			!Build("GpuScene.Indirect.Compose",5,false,Compose)) return false;
+			!Build("GpuScene.Indirect.Compose",5,false,Compose) ||
+			!Build("GpuScene.Indirect.EvaluateMaterial",5,false,EvaluateMaterial) ||
+			!Build("GpuScene.Indirect.ComposeMaterial",6,false,ComposeMaterial)) return false;
 		const FComputePrograms BuildOcclusion{Render,Library,KIndirectOcclusionWorkBlockBytes,Error};
 		return BuildOcclusion("GpuScene.Indirect.EvaluateOcclusion",5,false,EvaluateOcclusion) &&
-			BuildOcclusion("GpuScene.Indirect.ComposeOcclusion",7,false,ComposeOcclusion);
+			BuildOcclusion("GpuScene.Indirect.ComposeOcclusion",7,false,ComposeOcclusion) &&
+			BuildOcclusion("GpuScene.Indirect.EvaluateMaterialOcclusion",6,false,EvaluateMaterialOcclusion) &&
+			BuildOcclusion("GpuScene.Indirect.ComposeMaterialOcclusion",8,false,ComposeMaterialOcclusion);
 	}
 
 	bool Add(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
 		FIndirectFrame& F) const
 	{
-		return AddInternal(G,Receiver,Visible,F,nullptr);
+		return AddInternal(G,Receiver,Visible,F,nullptr,nullptr);
 	}
 
 	bool AddWithOcclusion(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
 		const FScreenSpaceOcclusionFrame& Occlusion,FIndirectFrame& F) const
 	{
-		return AddInternal(G,Receiver,Visible,F,&Occlusion);
+		return AddInternal(G,Receiver,Visible,F,&Occlusion,nullptr);
+	}
+
+	bool AddWithMaterial(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
+		const FMaterialGBufferFrame& Material,FIndirectFrame& F) const
+	{
+		return AddInternal(G,Receiver,Visible,F,nullptr,&Material);
+	}
+
+	bool AddWithMaterialOcclusion(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
+		const FScreenSpaceOcclusionFrame& Occlusion,const FMaterialGBufferFrame& Material,
+		FIndirectFrame& F) const
+	{
+		return AddInternal(G,Receiver,Visible,F,&Occlusion,&Material);
 	}
 
 private:
 	bool AddInternal(IRDGBuilder& G,const FSurfaceFrame& Receiver,const FDirectFrame& Visible,
-		FIndirectFrame& F,const FScreenSpaceOcclusionFrame* Occlusion) const
+		FIndirectFrame& F,const FScreenSpaceOcclusionFrame* Occlusion,
+		const FMaterialGBufferFrame* Material) const
 	{
 		const bool UseAo = Occlusion && Occlusion->Desc.Gtao.Enabled;
 		const bool UseContact = Occlusion && Occlusion->Desc.ContactShadows.Enabled;
@@ -152,6 +185,36 @@ private:
 		const FIndirectOcclusionWork OcclusionWork{Work,UseAo?1u:0u,UseContact?1u:0u,
 			Bits(Occlusion?Occlusion->Desc.Gtao.BentNormalWeight:0.0f),0u};
 		const U32 Groups = (Pixels+63u)/64u;
+		if (Material)
+		{
+			if (!Material->GBuffer.IsValid()) return false;
+			if (UseAo)
+			{
+				const FKernel Sky{EvaluateMaterialOcclusion,
+					{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance,Occlusion->AoPixels,Material->GBuffer},
+					6,(1u<<2)|(1u<<3),{},{},Groups};
+				if (!Sky.Add(G,"Indirect.EvaluateMaterial",OcclusionWork)) return false;
+			}
+			else
+			{
+				const FKernel Sky{EvaluateMaterial,
+					{Receiver.Pixels,Receiver.Report,F.Report,F.Irradiance,Material->GBuffer},
+					5,(1u<<2)|(1u<<3),{},{},Groups};
+				if (!Sky.Add(G,"Indirect.EvaluateMaterial",Work)) return false;
+			}
+			if (UseContact)
+			{
+				const FKernel Sum{ComposeMaterialOcclusion,
+					{F.Irradiance,Visible.ShadowPixels,Visible.ShadowReport,F.Report,F.Pixels,
+					 Visible.ShadowTerms,Occlusion->ContactPixels,Material->GBuffer},
+					8,(1u<<3)|(1u<<4),{},{},Groups};
+				return Sum.Add(G,"Indirect.ComposeMaterial",OcclusionWork);
+			}
+			const FKernel Sum{ComposeMaterial,
+				{F.Irradiance,Visible.ShadowPixels,Visible.ShadowReport,F.Report,F.Pixels,Material->GBuffer},
+				6,(1u<<3)|(1u<<4),{},{},Groups};
+			return Sum.Add(G,"Indirect.ComposeMaterial",Work);
+		}
 		if (UseAo)
 		{
 			const FKernel Sky{EvaluateOcclusion,

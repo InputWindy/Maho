@@ -1,0 +1,5 @@
+block MaterialGBufferDirect buffer readonly binding 18 cppprefix MaterialGBufferDirect;
+
+# Direct.EvaluateMaterial (7 SSBO): the compact Material GBuffer produced by
+# Material.Resolve/Material.Shade in this graph.
+uvec4 Words[] as mGBuffer;

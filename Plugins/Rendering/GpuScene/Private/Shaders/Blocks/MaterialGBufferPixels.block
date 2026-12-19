@@ -1,0 +1,5 @@
+block MaterialGBufferPixels buffer readonly binding 18 cppprefix MaterialGBufferPixels;
+
+# Masked-surface pixels, eight words per pixel. Material.Resolve reads the
+# coverage flag at word 6 after Surface.Shade has published them.
+uint Words[] as mSurfacePixels;

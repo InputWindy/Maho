@@ -1,0 +1,5 @@
+block MaterialGBufferCompose buffer readonly binding 17 cppprefix MaterialGBufferCompose;
+
+# Indirect.ComposeMaterial (6 SSBO): the compact Material GBuffer consumed for
+# its emissive after direct + indirect light have been summed.
+uvec4 Words[] as mGBuffer;

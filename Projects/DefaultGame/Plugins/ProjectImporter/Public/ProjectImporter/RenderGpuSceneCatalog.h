@@ -118,6 +118,19 @@ inline GpuScene::ETextureRoleType TextureRole(std::string_view Field)
 		Raster.TangentSlot = M.TangentSlot;
 		Raster.TangentSlotAuthored = M.bTangentSlotAuthored;
 		Raster.OutlineNormalSlot = M.OutlineNormalSlot;
+		// PBR scalar surface. Specular keeps its engine default (0.5 -> F0 0.04).
+		Raster.Roughness = M.Roughness;
+		Raster.Metallic = M.Metallic;
+		Raster.Emissive = M.Emissive;
+		Raster.EmissiveIntensity = M.EmissiveIntensity;
+		Raster.ShadingModelType = M.ShadingModelType;
+		if (M.ShadingModelType == 2u)
+		{
+			// SubsurfaceFoliage transmits its own base color. OpacityLevel is
+			// the authored subsurface coverage (ProjectImporterTypes.h:350-351).
+			Raster.SubsurfaceColor = {M.BaseColor.X, M.BaseColor.Y, M.BaseColor.Z};
+			Raster.SubsurfaceOpacity = M.OpacityLevel;
+		}
 	}
 	for (const auto& B : Index.TextureBindings)
 	{

@@ -5,6 +5,7 @@
 
 #include "DirectPublication.h"
 #include "VirtualShadowMap.h"
+#include "SurfaceMaterialPublication.h"
 
 namespace Maho::GpuScene::Detail::Direct
 {
@@ -24,6 +25,9 @@ using namespace Vertex;
 #include "ShadowQueue.generated.h"
 #include "ShadowTarget.generated.h"
 #include "ShadowRead.generated.h"
+#include "MaterialGBufferDirect.generated.h"
+#include "MaterialGBufferPrepare.generated.h"
+#include "MaterialGBufferShadow.generated.h"
 
 static_assert(KDirectSurfaceBinding==KStorageBufferBindingBase &&
 	KLightTableBinding==KStorageBufferBindingBase+1 && KDirectGridBinding==KStorageBufferBindingBase+2 &&
@@ -38,6 +42,13 @@ static_assert(KSurfaceVersion==1 && KSurfaceHeaderWords==32 && KSurfacePixelWord
 static_assert(KShadowDifferentialsBinding==KStorageBufferBindingBase+6 &&
 	KShadowOutputBinding==KStorageBufferBindingBase+7 && KShadowQueueBinding==KStorageBufferBindingBase+4 &&
 	KShadowTargetBinding==KStorageBufferBindingBase+5 && KShadowReadBinding==KStorageBufferBindingBase+6);
+// Material-aware direct passes: EvaluateMaterial binds the compact GBuffer at
+// 18 (7 SSBOs), ApplyMaterial at 19 (8 SSBOs) and PrepareMaterial reuses the
+// Direct.Terms slot at 17 so it stays at the 8 SSBO ceiling.
+static_assert(KMaterialGBufferDirectBinding==KStorageBufferBindingBase+6 &&
+	KMaterialGBufferPrepareBinding==KStorageBufferBindingBase+5 &&
+	KMaterialGBufferShadowBinding==KStorageBufferBindingBase+7 &&
+	KMaxStorageBufferBindings>=8 && KMaterialGBufferWords==8);
 static_assert(KShadowHeaderWords==32 && KShadowWitnessWords==32 && KShadowMaxWitnesses==1024 &&
 	KShadowLightWords==12 && KShadowPixelWords==15 && KSurfaceDifferentialWords==8 &&
 	KViewVersion==1 && KViewHeaderWords==32 && KViewDemandWords==12 && KMaxWords/KRow<=(1u<<25));
@@ -45,6 +56,7 @@ static_assert(KShadowHeaderWords==32 && KShadowWitnessWords==32 && KShadowMaxWit
 struct FDirectPasses
 {
 	FRHIComputePipelineHandle Evaluate, Consume, Prepare, Trace, TraceTextures, Apply;
+	FRHIComputePipelineHandle EvaluateMaterial, PrepareMaterial, ApplyMaterial;
 	FVirtualShadowMap Virtual;
 
 	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,bool Shadows,bool UseVsm,std::string& Error)
@@ -52,17 +64,25 @@ struct FDirectPasses
 		// LightGridPasses pins every offset against the same push block.
 		const FComputePrograms Build{Render,Library,sizeof(Lights::FGridWork),Error};
 		if (!Build("GpuScene.Direct.Consume",3,false,Consume)) return false;
-		if (!Shadows) return Build("GpuScene.Direct.Evaluate",6,false,Evaluate);
-		return Build("GpuScene.Shadow.Prepare",8,false,Prepare) &&
+		if (!Shadows)
+			return Build("GpuScene.Direct.Evaluate",6,false,Evaluate) &&
+				Build("GpuScene.Direct.EvaluateMaterial",7,false,EvaluateMaterial);
+		// The material shadow path evaluates the unoccluded PBR terms through
+		// EvaluateMaterial before PrepareMaterial records the request bitmap.
+		return Build("GpuScene.Direct.EvaluateMaterial",7,false,EvaluateMaterial) &&
+			Build("GpuScene.Shadow.Prepare",8,false,Prepare) &&
+			Build("GpuScene.Shadow.PrepareMaterial",8,false,PrepareMaterial) &&
 			(UseVsm ? Virtual.Initialize(Build) :
 				(Build("GpuScene.Shadow.Trace",6,false,Trace) &&
 				 Build("GpuScene.Shadow.TraceTextures",8,true,TraceTextures))) &&
-			Build("GpuScene.Shadow.Apply",7,false,Apply);
+			Build("GpuScene.Shadow.Apply",7,false,Apply) &&
+			Build("GpuScene.Shadow.ApplyMaterial",8,false,ApplyMaterial);
 	}
 
 	bool Add(IRDGBuilder& G,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
 		bool Shadows,FDirectFrame& F,const FVirtualShadowMapCache& VsmCache,
-		const FVsmInvalidations& VsmInvalidations) const
+		const FVsmInvalidations& VsmInvalidations,bool Material=false,
+		const FMaterialGBufferFrame* MaterialFrame=nullptr) const
 	{
 		const U32 Pixels = F.Width*F.Height;
 		const auto Memory = ERHIMemoryUsage::GpuOnly;
@@ -100,6 +120,49 @@ struct FDirectPasses
 		auto Work = Grid.Recording->Work;
 		Work.Inspect = F.Inspect?1u:0u;
 		const U32 Groups = (Pixels+63u)/64u;
+		if (Material)
+		{
+			// Material path. EvaluateMaterial owns the unoccluded PBR terms and
+			// the Direct report in both modes. When shadows are enabled
+			// PrepareMaterial records the request bitmap from the same PBR
+			// response (without touching DirectTerms/DirectReport counts) and
+			// ApplyMaterial applies the per-slot 16-bit occlusion to the
+			// surface term while leaving foliage transmission on its own
+			// documented contract boundary.
+			if (!MaterialFrame || !MaterialFrame->GBuffer.IsValid()) return false;
+			const FKernel Incident{EvaluateMaterial,
+				{Receiver.Pixels,Grid.Table,Grid.Grid,Receiver.Report,F.Report,F.Terms,MaterialFrame->GBuffer},
+				7,(1u<<4)|(1u<<5),{},{},Groups};
+			const FKernel Sum{Consume,{F.Terms,F.Pixels,F.Report},3,(1u<<1)|(1u<<2),{},{},Groups};
+			if (!Shadows)
+				return Incident.Add(G,"Direct.EvaluateMaterial",Work) && Sum.Add(G,"Direct.Consume",Work);
+			const FKernel PrepareKernel{PrepareMaterial,
+				{Receiver.Pixels,Grid.Table,Grid.Grid,Receiver.Report,F.Report,MaterialFrame->GBuffer,
+				 Receiver.Differentials,F.Shadow},
+				8,(1u<<4)|(1u<<7),{},{},((std::max)(Pixels,F.HighWater)+63u)/64u};
+			const auto& MaterialInputs = *Grid.Recording->Source->Inputs;
+			FKernel Rays{Trace,{MaterialInputs.Scene->Table,MaterialInputs.Directory,MaterialInputs.Table,
+				MaterialInputs.Pool,MaterialInputs.Culling,F.Shadow},6,1u<<5,{},{},Groups};
+			if (F.TextureSnapshot)
+			{
+				Rays.Pipeline = TraceTextures;
+				Rays.Buffers[6] = MaterialInputs.TextureTable;
+				Rays.Buffers[7] = MaterialInputs.Feedback;
+				Rays.Count = 8;
+				Rays.Writes |= 1u<<7;
+				Rays.Atlas = MaterialInputs.Atlas;
+			}
+			const FKernel Visible{ApplyMaterial,
+				{Receiver.Pixels,Grid.Table,Grid.Grid,Receiver.Report,F.ShadowReport,F.ShadowTerms,F.Shadow,
+				 MaterialFrame->GBuffer},8,(1u<<4)|(1u<<5),{},{},Groups};
+			const FKernel Final{Consume,{F.ShadowTerms,F.ShadowPixels,F.ShadowReport},3,(1u<<1)|(1u<<2),{},{},Groups};
+			return Incident.Add(G,"Direct.EvaluateMaterial",Work) &&
+				PrepareKernel.Add(G,"Shadow.PrepareMaterial",Work) && Sum.Add(G,"Direct.Consume",Work) &&
+				(F.Vsm.Budget.Pages
+					? Virtual.Add(G,MaterialInputs,Work,F,VsmCache,VsmInvalidations)
+					: Rays.Add(G,"Shadow.Trace",Work)) &&
+				Visible.Add(G,"Shadow.ApplyMaterial",Work) && Final.Add(G,"Shadow.Consume",Work);
+		}
 		FKernel Incident{Evaluate,{Receiver.Pixels,Grid.Table,Grid.Grid,Receiver.Report,F.Report,F.Terms},
 			6,(1u<<4)|(1u<<5),{},{},Groups};
 		const FKernel Sum{Consume,{F.Terms,F.Pixels,F.Report},3,(1u<<1)|(1u<<2),{},{},Groups};

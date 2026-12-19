@@ -99,3 +99,91 @@ void dlAdd(inout DlSum sum,vec3 term,inout uint count) {
     sum=DlSum(t,c);
     ++count;
 }
+
+#ifdef DL_WITH_MATERIAL
+// Per-light PBR response. The light geometry, radius, cone, distance falloff
+// and double-float position difference are the exact ones in dlTerm above;
+// only the cosine/albedo/BRDF response is replaced by the UE 5.6 BxDF
+// (ShadingModels.ush:247-341,399-614,821-833). The BxDF supplies N.L exactly
+// once, so the light radiance here is deliberately NOT multiplied by the
+// cosine. The early-outs and flag side effects are copied one-to-one from
+// dlTerm so Shadow.PrepareMaterial and Shadow.ApplyMaterial derive identical
+// flags, request bits and contribution counts.
+struct DlPbrTerm
+{
+    vec3 Surface;
+    vec3 Transmission;
+};
+
+DlPbrTerm dlPbrBxDF(uint row,bool local,vec3 point,vec3 V,MatGBufferData mat,inout uint flags) {
+    DlPbrTerm result;
+    result.Surface=vec3(0.0);
+    result.Transmission=vec3(0.0);
+    bool resolved=(lgTable[row]&8u)!=0u;
+    vec3 axis=lgVec(row+28u);
+    vec3 L;
+    vec3 radiance;
+    if (local) {
+        // Avoid losing a small emitter separation to the intermediate camera
+        // translation (same two-limb subtraction as dlTerm).
+        vec3 eye=vec3(lgWork.EyeX,lgWork.EyeY,lgWork.EyeZ);
+        SurfacePair center=surfacePair(lgVec(row+12u),-eye);
+        precise vec3 delta=surfaceSubtract(center,SurfacePair(point,vec3(0.0))).hi;
+        if (!lgFinite(delta)) { lgFault(32u); return result; }
+        float scale=lgMax(abs(delta));
+        float radius=uintBitsToFloat(lgTable[row+15u]);
+        if (scale>radius) return result;
+        if (scale==0.0) {
+            flags|=DL_COINCIDENT;
+            if (!resolved) flags|=DL_UNRESOLVED;
+            return result;
+        }
+        vec3 offset=delta/scale;
+        float dist=length(offset);
+        float ratio=(scale/radius)*dist;
+        if (ratio>=1.0) return result;
+        float cone=lgTable[row+1u]==2u?dlCone(row,-offset):1.0;
+        if (cone==0.0) return result;
+        if (!resolved) { flags|=DL_UNRESOLVED; return result; }
+        float source=uintBitsToFloat(lgTable[row+19u]);
+        float unit=max(source,scale);
+        float d=(scale/unit)*dist;
+        float r=source/unit;
+        float inv=1.0/(d*d+r*r);
+        float q=ratio*ratio;
+        float window=1.0-q*q;
+        float attenuation=((window*window*cone)*inv)/unit/unit;
+        L=offset/dist;
+        radiance=lgVec(row+20u)*(uintBitsToFloat(lgTable[row+32u])*attenuation);
+    } else {
+        if (!resolved) { flags|=DL_UNRESOLVED; return result; }
+        L=-axis;
+        radiance=lgVec(row+20u)*uintBitsToFloat(lgTable[row+32u]);
+    }
+    if (!lgFinite(radiance) || any(lessThan(radiance,vec3(0.0)))) { lgFault(64u); return result; }
+    // Unlit returns zero direct light (its only output is the indirect
+    // compose emissive term). The loop and its flag side effects still ran.
+    if (mat.ShadingModelType==5u) return result;
+    const bool energy=(mat.MaterialFlags&MAT_GBUFFER_FLAG_ENERGY_CONSERVATION)!=0u;
+    PbrLighting lighting;
+    if (mat.ShadingModelType==2u) {
+        lighting=pbrTwoSidedFoliageBxDF(mat.ShadingWorldNormal,V,L,mat.BaseColor,mat.Metallic,
+            mat.Specular,mat.Roughness,vec3(mat.Custom1,mat.Custom2,mat.Custom3),mat.Custom0,energy);
+    } else if ((mat.MaterialFlags&MAT_GBUFFER_FLAG_CLEAR_COAT)!=0u && mat.Custom0>0.0) {
+        lighting=pbrClearCoatBxDF(mat.ShadingWorldNormal,V,L,mat.BaseColor,mat.Metallic,
+            mat.Specular,mat.Roughness,mat.Custom0,mat.Custom1,energy);
+    } else {
+        lighting=pbrDefaultLitBxDF(mat.ShadingWorldNormal,V,L,mat.BaseColor,mat.Metallic,
+            mat.Specular,mat.Roughness,energy);
+    }
+    result.Surface=(lighting.Diffuse+lighting.Specular)*radiance;
+    result.Transmission=lighting.Transmission*radiance;
+    return result;
+}
+
+// Unoccluded PBR contribution for one light (surface + foliage transmission).
+vec3 dlPbrTerm(uint row,bool local,vec3 point,vec3 V,MatGBuffer mat,inout uint flags) {
+    const DlPbrTerm term=dlPbrBxDF(row,local,point,V,matUnpackGBuffer(mat),flags);
+    return term.Surface+term.Transmission;
+}
+#endif
