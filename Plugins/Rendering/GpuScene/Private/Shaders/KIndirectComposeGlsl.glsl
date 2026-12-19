@@ -13,6 +13,10 @@ bool ilPublication() {
         ilReport[25]>ilReport[24] || ilReport[23]!=ilShadowReport[16] ||
         ilReport[24]!=ilShadowReport[17] || ilReport[23]!=ilShadowReport[25] ||
         ilShadowReport[24]>ilReport[24]) return false;
+#ifdef IL_WITH_MATERIAL
+    // The compact material GBuffer carries two uvec4 per pixel.
+    if (ilSize()>uint(mGBuffer.length())/2u) return false;
+#endif
 #ifdef IL_WITH_CONTACT
     if (ilWork.ContactEnabled==0u || uint(ilContact.length())<ilSize() ||
         uint(ilShadowTerms.length())<8u*ilSize()) return false;
@@ -54,7 +58,25 @@ vec3 ilCompose(uint a,out uint flags) {
         return vec3(0.0);
     }
     if (!covered) return vec3(0.0);
+    // glslangValidator 1.4.357 crashes on a `precise` vector that is later
+    // combined with the material GBuffer decode; the material path only has a
+    // lower-bound contract (direct + indirect <= composed), so it uses plain
+    // precision. The legacy branch keeps its exact precise add.
+#ifdef IL_WITH_MATERIAL
+    vec3 combined=direct+sky;
+#else
     precise vec3 combined=direct+sky;
+#endif
+#ifdef IL_WITH_MATERIAL
+    // Emissive is added after lighting and is never multiplied by AO or any
+    // BRDF (UE BasePassPixelShader.usf:1741-1769). Pixels without a valid
+    // normal stay exactly zero, matching the receiver contract above.
+    if ((flags&32u)!=0u) {
+        const MatGBuffer MaterialRaw=MatGBuffer(mGBuffer[2u*(a/4u)],mGBuffer[2u*(a/4u)+1u]);
+        if (matGBufferCovered(MaterialRaw))
+            combined+=matUnpackGBuffer(MaterialRaw).Emissive;
+    }
+#endif
     if (!ilEnergy(combined)) {
         ilFault(32u);
         return vec3(0.0);

@@ -670,6 +670,120 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     programs.append(("GpuScene.Indirect.ComposeOcclusion", STAGE_COMPUTE,
                      "#version 450\n" + compose_occlusion))
 
+    # PBR material GBuffer (Wave 2M). The material programs reuse the depth
+    # camera push layout; the three depth-only history words become the two
+    # runtime shading descriptors and one reserved word, so every shared
+    # vertex/scene/surface-gradient helper stays byte-identical.
+    material_work = (visibility + vertex_layout + scene_part("VertexDomain", "MaterialGBufferWork")
+                     + scene_part("DepthExtent"))
+    material_resolve = (material_work + vertex_factory + vertex_attributes + surface_source
+                        + view_transform + scene_part("DepthCommon") + surface_gradient
+                        + surface_sample + surface_flags
+                        + scene_part("SurfaceMaterialResolve", "MaterialGBufferPixels",
+                                     "MaterialGBufferTemp"))
+    material_shade = (material_work + scene_read
+                      + scene_part("SurfaceMaterialShadeBlocks", "MaterialGBufferTempRead",
+                                   "MaterialGBufferReport", "MaterialGBufferOutput", "SurfaceSourceAlt")
+                      + surface_production + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+                      + scene_part("SurfaceMaterialShadeMain"))
+    material_shade_textures = (material_work + scene_read
+                               + scene_part("SurfaceMaterialShadeTexturesBlocks", "MaterialGBufferTempRead",
+                                            "MaterialGBufferReport", "MaterialGBufferOutput", "SurfaceSourceAlt",
+                                            "MaterialGBufferTextureTable", "MaterialGBufferTextureFeedback")
+                               + surface_production + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+                               + texture_address_plain + texture_sample_plain + "#define VF_WITH_TEXTURES\n"
+                               + scene_part("SurfaceMaterialShadeMain"))
+    for name, body in (("Resolve", material_resolve), ("Shade", material_shade),
+                       ("ShadeTextures", material_shade_textures)):
+        programs.append((f"GpuScene.Material.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Material-aware direct lighting (Wave 2M). Every new program is assembled
+    # independently; the legacy programs above keep their exact source text.
+    # KDirectInputGlsl has three splice slots (surface report, report and the
+    # third binding-17 buffer). The material prepare replaces that third slot
+    # with the compact Material GBuffer so it stays at 8 SSBOs and writes no
+    # DirectTerms; Direct.EvaluateMaterial owns the unoccluded terms/report.
+    def direct_material_input(block: str) -> str:
+        source = glsl("Plugins/Rendering/GpuScene/Private/Shaders/KDirectInputGlsl.glsl")
+        version, _, body = source.partition("\n")
+        if version != "#version 450":
+            raise RuntimeError("DirectInputMaterial: incompatible GLSL version")
+        spliced = splice_blocks(body, [
+            (scene_block("DirectSurfaceReport"), None),
+            (scene_block("DirectReport"), None),
+            (scene_block(block), None),
+        ])
+        return (scene_part("LightCommon", "DirectSurface", "LightTable", "DirectGrid", "LightWork")
+                + spliced + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+                + scene_part("LightRead") + surface_pair + scene_part("DirectLight"))
+
+    def direct_material_prefix(block: str) -> str:
+        return (scene_part("LightCommon", "DirectSurface", "LightTable", "DirectGrid", "LightWork")
+                + scene_block(block) + "\n"
+                + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+                + scene_part("DirectInput", "DirectSurfaceReport", "DirectReport", "DirectTerms")
+                + scene_part("LightRead") + surface_pair + scene_part("DirectLight"))
+
+    direct_evaluate_material = (
+        "#define DL_WITH_MATERIAL\n" + direct_material_prefix("MaterialGBufferDirect") + direct_loop)
+    direct_prepare_material = (
+        "#define DL_WITH_MATERIAL\n#define SH_PREPARE\n#define SH_VISIBILITY\n"
+        + direct_material_input("MaterialGBufferPrepare")
+        + scene_block("ShadowDifferentials") + "\n"
+        + scene_part("ShadowLayout", "ShadowOutput") + shadow_light)
+    direct_apply_material = (
+        "#define DL_WITH_MATERIAL\n#define SH_VISIBILITY\n"
+        + direct_material_prefix("MaterialGBufferShadow")
+        + scene_part("ShadowLayout", "ShadowRead") + shadow_light)
+    for name, body in (
+        ("GpuScene.Direct.EvaluateMaterial", direct_evaluate_material),
+        ("GpuScene.Shadow.PrepareMaterial", direct_prepare_material),
+        ("GpuScene.Shadow.ApplyMaterial", direct_apply_material),
+    ):
+        programs.append((name, STAGE_COMPUTE, "#version 450\n" + body))
+
+    # Material-aware indirect lighting. EvaluateMaterial reads the compact
+    # GBuffer and returns the PBR diffuse/multi-bounce plus hemisphere
+    # environment specular; ComposeMaterial adds the material emissive after
+    # direct + indirect light. The AO and contact variants only add their
+    # existing extra bindings, keeping every program at or below 8 SSBOs.
+    indirect_evaluate_material = (
+        "#define IL_WITH_MATERIAL\n"
+        + scene_part("IndirectCommon", "IndirectWork", "IndirectReport")
+        + scene_block("MaterialGBufferIndirect") + "\n"
+        + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+        + scene_part("IndirectEvaluate", "IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance"))
+    indirect_evaluate_material_ao = (
+        "#define IL_WITH_MATERIAL\n#define IL_WITH_AO\n"
+        + scene_part("IndirectCommon", "IndirectOcclusionWork", "IndirectReport")
+        + scene_block("IndirectAo") + "\n"
+        + scene_block("MaterialGBufferIndirectAo") + "\n"
+        + scene_part("MaterialGBuffer") + scene_part("PbrBrdf")
+        + scene_part("IndirectEvaluate", "IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance"))
+    indirect_compose_material = (
+        "#define IL_WITH_MATERIAL\n"
+        + scene_part("IndirectCommon", "IndirectWork", "IndirectResult")
+        + scene_block("MaterialGBufferCompose") + "\n"
+        + scene_part("MaterialGBuffer")
+        + scene_part("IndirectCompose", "IndirectRead", "IndirectShadow",
+                     "IndirectShadowReport", "IndirectPixels"))
+    indirect_compose_material_contact = (
+        "#define IL_WITH_MATERIAL\n#define IL_WITH_CONTACT\n"
+        + scene_part("IndirectCommon", "IndirectOcclusionWork", "IndirectResult")
+        + scene_block("IndirectShadowTerms") + "\n"
+        + scene_block("IndirectContact") + "\n"
+        + scene_block("MaterialGBufferComposeOcclusion") + "\n"
+        + scene_part("MaterialGBuffer")
+        + scene_part("IndirectCompose", "IndirectRead", "IndirectShadow",
+                     "IndirectShadowReport", "IndirectPixels"))
+    for name, body in (
+        ("GpuScene.Indirect.EvaluateMaterial", indirect_evaluate_material),
+        ("GpuScene.Indirect.EvaluateMaterialOcclusion", indirect_evaluate_material_ao),
+        ("GpuScene.Indirect.ComposeMaterial", indirect_compose_material),
+        ("GpuScene.Indirect.ComposeMaterialOcclusion", indirect_compose_material_contact),
+    ):
+        programs.append((name, STAGE_COMPUTE, "#version 450\n" + body))
+
     # ── 4. Atmosphere (11 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
     at_lut = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereLut.generated.h")

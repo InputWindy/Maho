@@ -1,0 +1,5 @@
+block MaterialGBufferComposeOcclusion buffer readonly binding 19 cppprefix MaterialGBufferComposeOcclusion;
+
+# Indirect.ComposeMaterialOcclusion (8 SSBO): the compact Material GBuffer
+# follows the contact-shadow inputs at 19.
+uvec4 Words[] as mGBuffer;

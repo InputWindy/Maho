@@ -86,6 +86,9 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 	bool StreamOnly{}, StreamViews{}, Trim{}, RasterDepth{}, Occlusion{};
 	VF::ERasterType RasterType = VF::ERasterType::Hardware;
 	bool LightGrid{}, ExplicitTileLimit{}, SurfaceResolve{}, DirectLighting{}, ShadowVisibility{}, IndirectLighting{};
+	// Compact PBR material GBuffer shading for the GpuScene view path. The
+	// second flag disables the Kulla-Conty energy compensation switch.
+	bool PbrMaterial{}, PbrNoEnergyConservation{};
 	U32 SurfaceSamples{}, SurfaceFirst{};
 	U32 LightSlots{}, LightsPerTile{};
 	VF::FVsmBudget Vsm;
@@ -304,6 +307,10 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 			// path; the raster depth frame is what FrameExport publishes.
 			if ((TaaDependent && !Taa) ||
 				(Taa && (!IndirectLighting || !RasterDepth || !StreamViews))) return false;
+			if (!Flag("pbr-material",PbrMaterial) ||
+				!Flag("pbr-no-energy-conservation",PbrNoEnergyConservation)) return false;
+			if ((PbrNoEnergyConservation && !PbrMaterial) ||
+				(PbrMaterial && (!SurfaceResolve || !DirectLighting || !IndirectLighting))) return false;
 		}
 		const auto* Command = Sweep.Enabled ? "--inspect-view-culling" : "--inspect-vertex-factory";
 		if (!Limit("texture-pages",TexturePages) || !Limit("cluster-capacity",Capacity) ||
@@ -612,6 +619,29 @@ struct FReport : FSceneReport
 		return Error.empty();
 	}
 
+	// Compact PBR material publication. Material.ShadeTextures is an
+	// additional virtual-texture consumer writing the same feedback as the
+	// legacy surface, so its requests join this view's request balance.
+	bool Material(std::ostream& Out,const VF::FMaterialGBufferFrame& Frame,
+		const VF::FMaterialGBufferResult& M,U64& Requests)
+	{
+		ReadbackBytes += Frame.ReadbackBytes;
+		Requests += M.TextureRequests;
+		Out << std::format(
+			R"(,"material":{{"version":{},"view":{},"width":{},"height":{},"sceneSnapshot":{},"geometrySnapshot":{},)"
+			R"("textureSnapshot":{},"fault":{},"covered":{},"background":{},"normalMapped":{},"ormSampled":{},)"
+			R"("emissiveLit":{},"foliagePixels":{},"clearCoatPixels":{},"textureSamples":{},"textureRequests":{},)"
+			R"("textureMisses":{},"readbackBytes":{},"gbufferWords":{},"roleSamples":)",
+			M.Version,M.View,M.Width,M.Height,M.SceneSnapshot,M.GeometrySnapshot,M.TextureSnapshot,M.Fault,
+			M.Covered,M.Background,M.NormalMapped,M.OrmSampled,M.EmissiveLit,M.FoliagePixels,M.ClearCoatPixels,
+			M.TextureSamples,M.TextureRequests,M.TextureMisses,Frame.ReadbackBytes,M.GBuffer.size());
+		Words(Out,M.RoleSamples);
+		Out << R"(,"header":)";
+		Words(Out,M.Header);
+		Out << '}';
+		return Error.empty();
+	}
+
 	bool Views(std::ostream& Out,const FAttempt& Frame,const FSceneFeedback& Result)
 	{
 		const bool Accepted = Frame.Work.Receipt.Epoch!=0;
@@ -654,6 +684,8 @@ struct FReport : FSceneReport
 				!EmitLightGrid(Out,Frame.Work.LightGrids[I],Result.LightGrids[I],*this)) OK = false;
 			if (Accepted && Options.SurfaceResolve &&
 				!Surface(Out,Frame.Work.Surfaces[I],Result.Surfaces[I],TotalSamples)) OK = false;
+			if (Accepted && Options.PbrMaterial &&
+				!Material(Out,Frame.Work.Materials[I],Result.MaterialResults[I],TotalSamples)) OK = false;
 			if (Accepted && Options.DirectLighting &&
 				!EmitDirectLight(Out,Frame.Work.DirectLights[I],Result.DirectLights[I],*this)) OK = false;
 			if (Accepted && Options.ShadowVisibility &&
@@ -1317,11 +1349,35 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			Device.bShaderBufferInt64Atomics,Device.bShaderImageInt64Atomics,O.Occlusion,static_cast<U32>(O.RasterType));
 	}
 	if (Ready && O.StreamViews)
-		Ready = Pipeline.EnableViews({O.Sweep.PerFrame,O.Capacity,O.Sweep.Limits,O.Trim,true,O.Pixels(),O.MaskSamples,
-			O.Occlusion,O.LightSlots,O.LightsPerTile,O.RasterType,O.SurfaceResolve,O.SurfaceSamples,O.DirectLighting,
-			O.ShadowVisibility,O.IndirectLighting,O.Vsm,O.Taa,O.TaaExposureScale,O.TaaPhases},
-			Report.Error,
+	{
+		// Name every budget field instead of relying on a positional
+		// aggregate; the PBR material descriptor is appended at the end.
+		FSceneViewBudget ViewBudget;
+		ViewBudget.MaxViews = O.Sweep.PerFrame;
+		ViewBudget.Clusters = O.Capacity;
+		ViewBudget.Limits = O.Sweep.Limits;
+		ViewBudget.Trim = O.Trim;
+		ViewBudget.AllowInspection = true;
+		ViewBudget.MaxPixels = O.Pixels();
+		ViewBudget.MaskSamples = O.MaskSamples;
+		ViewBudget.Occlusion = O.Occlusion;
+		ViewBudget.LightSlots = O.LightSlots;
+		ViewBudget.LightsPerTile = O.LightsPerTile;
+		ViewBudget.RasterType = O.RasterType;
+		ViewBudget.SurfaceResolve = O.SurfaceResolve;
+		ViewBudget.SurfaceSamples = O.SurfaceSamples;
+		ViewBudget.DirectLighting = O.DirectLighting;
+		ViewBudget.ShadowVisibility = O.ShadowVisibility;
+		ViewBudget.IndirectLighting = O.IndirectLighting;
+		ViewBudget.Vsm = O.Vsm;
+		ViewBudget.TemporalAA = O.Taa;
+		ViewBudget.ExposureScale = O.TaaExposureScale;
+		ViewBudget.TaaJitterPhases = O.TaaPhases;
+		ViewBudget.PbrMaterial.Enabled = O.PbrMaterial;
+		ViewBudget.PbrMaterial.EnergyConservation = !O.PbrNoEnergyConservation;
+		Ready = Pipeline.EnableViews(ViewBudget,Report.Error,
 			[&](const auto& Frame,U64 Completed,const auto& D){ Report.Decision(Frame,Completed,D); });
+	}
 	if (Ready && O.SurfaceResolve)
 		Report.Registry << std::format(
 			R"("surfaceResolve":{{"version":{},"headerWords":{},"pixelWords":{},"sampleWords":{},)"

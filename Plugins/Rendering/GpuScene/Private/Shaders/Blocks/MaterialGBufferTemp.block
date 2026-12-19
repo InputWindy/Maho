@@ -1,0 +1,5 @@
+block MaterialGBufferTemp buffer binding 19 cppprefix MaterialGBufferTemp;
+
+# Five uvec4 per pixel. Material.Resolve clears every pixel and then writes
+# the covered rows: identity, normal, tangent, UV and both UV derivatives.
+uvec4 Words[] as mTemp;

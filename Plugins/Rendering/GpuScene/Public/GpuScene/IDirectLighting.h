@@ -4,6 +4,7 @@
 
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/ISurfaceResolve.h>
+#include <GpuScene/ISurfaceMaterial.h>
 #include <GpuScene/IVirtualShadowMap.h>
 
 namespace Maho::GpuScene
@@ -47,6 +48,18 @@ inline constexpr U32 KShadowPixelWords = 15; // followed by requested bitsets an
 	// Reset, prepare and consume plus the persistent VSM cache passes.
 	if (ShadowVisibility && Vsm.Pages) return {14,0,22};
 	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
+}
+
+/// Shadowed material lighting evaluates the unoccluded PBR terms once more (so
+/// the per-light shadow request bitmap, visibility split and report counters
+/// all come from the same material response) and therefore adds one pass.
+/// All buffers are the existing publications; the material GBuffer is an
+/// input owned by the material pass.
+[[nodiscard]] inline constexpr FRDGPlan DirectMaterialPlan(bool ShadowVisibility=false,FVsmBudget Vsm={})
+{
+	FRDGPlan Plan = DirectPlan(ShadowVisibility,Vsm);
+	if (ShadowVisibility) ++Plan.Passes;
+	return Plan;
 }
 
 namespace Detail::Direct { struct FDirectRecording; }
@@ -135,5 +148,15 @@ public:
 	/// Consume exactly once before publishing history and stream decisions.
 	[[nodiscard]] virtual bool Consume(const FDirectFrame& Frame,FDirectResult& Out,std::string& Error) = 0;
 	[[nodiscard]] virtual bool Close() = 0;
+	/// Material-aware direct lighting. Null material or a disabled descriptor
+	/// delegates to the unchanged Record above. Otherwise every per-light term
+	/// is the full UE 5.6 BxDF response evaluated from the compact material
+	/// GBuffer; Surface and Material must be the untouched publications of the
+	/// same camera and graph. Appended after every existing virtual so old
+	/// vtable positions are preserved.
+	[[nodiscard]] virtual bool RecordWithMaterial(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
+		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
+		const FSurfaceFrame& Surface,const FMaterialGBufferFrame* Material,
+		const FPbrShadingDesc& Shading,bool Inspect,FDirectFrame& Out,std::string& Error) = 0;
 };
 } // namespace Maho::GpuScene

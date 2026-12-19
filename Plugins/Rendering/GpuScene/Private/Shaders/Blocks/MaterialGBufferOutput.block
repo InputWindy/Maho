@@ -1,0 +1,5 @@
+block MaterialGBufferOutput buffer binding 15 cppprefix MaterialGBufferOutput;
+
+# Two uvec4 (32 B) per pixel. Covered pixels carry the packed PBR surface;
+# background pixels are eight zero words.
+uvec4 Words[] as mGBuffer;

@@ -153,11 +153,11 @@ struct FLayout
 		static_assert(KTextureRoles==8);
 		if (!Capacity || Capacity>KMaxWords/KChange ||
 			C.Instances.size()>KMaxWords/4 || C.Geometries.size()>KMaxWords/4 ||
-			C.Materials.size()>KMaxWords/52 || C.BindingSets.size()>KMaxWords/4) return false;
+			C.Materials.size()>KMaxWords/68 || C.BindingSets.size()>KMaxWords/4) return false;
 		const U32 RowWords = ((Capacity+63)/64)*64*KRow;
 		const U32 Limit = KMaxWords-RowWords;
 		if (16+4*(C.Instances.size()+C.Geometries.size()+C.BindingSets.size())+
-			52*C.Materials.size()>Limit) return false;
+			68*C.Materials.size()>Limit) return false;
 
 		auto& W = Initial;
 		W = {KSceneVersion,Capacity,0,Num(C.Instances),16,Num(C.Geometries),0,Num(C.Materials),0,
@@ -188,7 +188,10 @@ struct FLayout
 		for (const auto& M : C.Materials)
 		{
 			for (float V : {M.AlphaCutoff,M.OpacityLevel,M.BaseColor.X,M.BaseColor.Y,M.BaseColor.Z,
-				M.BaseColor.W,M.UvTiling.X,M.UvTiling.Y,M.UvSubRect.X,M.UvSubRect.Y,M.UvSubRect.Z,M.UvSubRect.W})
+				M.BaseColor.W,M.UvTiling.X,M.UvTiling.Y,M.UvSubRect.X,M.UvSubRect.Y,M.UvSubRect.Z,M.UvSubRect.W,
+				M.Roughness,M.Metallic,M.Specular,M.Emissive.X,M.Emissive.Y,M.Emissive.Z,M.EmissiveIntensity,
+				M.ClearCoat,M.ClearCoatRoughness,M.SubsurfaceColor.X,M.SubsurfaceColor.Y,M.SubsurfaceColor.Z,
+				M.SubsurfaceOpacity})
 				if (!std::isfinite(V)) return false;
 			WriteRaster(W,M);
 			for (const auto T : M.Textures)
@@ -242,6 +245,18 @@ struct FLayout
 				W.push_back(Base+6*Index);
 			}
 			if (std::find(Used.begin(),Used.end(),false)!=Used.end()) return false;
+		}
+		// The legacy 52-word material rows are unchanged. The appended 16-word
+		// PBR row is reached through header word 11 and shares the same limit.
+		if (W.size()>Limit || 16*C.Materials.size()>Limit-W.size()) return false;
+		W[11] = Num(W);
+		for (const auto& M : C.Materials)
+		{
+			W.insert(W.end(),{Bits(M.Roughness),Bits(M.Metallic),Bits(M.Specular),M.ShadingModelType,
+				Bits(M.Emissive.X),Bits(M.Emissive.Y),Bits(M.Emissive.Z),Bits(M.EmissiveIntensity),
+				Bits(M.ClearCoat),Bits(M.ClearCoatRoughness),
+				Bits(M.SubsurfaceColor.X),Bits(M.SubsurfaceColor.Y),Bits(M.SubsurfaceColor.Z),
+				Bits(M.SubsurfaceOpacity),0,0});
 		}
 		W[2] = Num(W);
 		TableWords = Num(W)+RowWords;

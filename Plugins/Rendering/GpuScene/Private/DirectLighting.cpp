@@ -17,6 +17,11 @@ struct FDirectPending
 	U64 TermOffset{}, PixelOffset{}, ShadowOffset{}, ReportOffset{}, VisibleTermOffset{}, VisiblePixelOffset{};
 	U32 Casters{}, SceneSlots{};
 	U64 MetaOffset{}, DepthOffset{}, PageMetaOffset{};
+	// True for frames recorded through RecordWithMaterial. The material path
+	// derives its shadow request bitmap, contribution counts and both reports
+	// from the PBR response, and leaves foliage transmission on its documented
+	// unshadowed contract boundary.
+	bool Material{};
 	// Upload lane owned by this frame's Vsm.Invalidations copy. Retired when
 	// the accepted frame is consumed; a rejected frame never installs it.
 	PageStreaming::FTransferTicket InvalidationTicket;
@@ -279,9 +284,16 @@ bool CheckShadowHeader(const FDirectPending& P,const FDirectResult& R,const FDir
 		return Fail(Error,"Shadow hierarchy traversal counts invalid");
 	// Only the energy and its positive counts may change between evaluations.
 	// An accepted masked hit terminates one ray. Transparent hits do not.
+	// Material mode keeps foliage transmission outside the surface visibility,
+	// so a fully blocked light may retain a positive contribution; the
+	// material relation is R-Hits <= S <= R instead of the exact legacy
+	// equality (the count still comes from the same PBR response).
+	const bool MaterialCounts = P.Material
+		? (S.Contributions>R.Contributions || S.Contributions+H[17]<R.Contributions)
+		: (S.Contributions+H[17]!=R.Contributions);
 	if (!std::equal(R.Header.begin(),R.Header.begin()+24,S.Header.begin()) ||
 		R.DirectionalTests!=S.DirectionalTests || R.LocalTests!=S.LocalTests ||
-		S.Lit>R.Lit || S.Contributions+H[17]!=R.Contributions || H[17]>H[16] ||
+		S.Lit>R.Lit || MaterialCounts || H[17]>H[16] ||
 		H[16]>R.Contributions || H[19]>H[18] || (!Vsm && H[18]-H[19]>H[17]) ||
 		(!H[16] && H[18]) || (!P.Casters && (H[17] || H[18])))
 		return Fail(Error,"Shadow receiver or light counts invalid");
@@ -376,7 +388,14 @@ bool CheckShadowPixels(const FDirectPending& P,const FDirectResult& R,const FDir
 			Hits += U32(Occlusion==65535u);
 		}
 		if (R.HighWater&1u && Factor[F-1u]>>16u) return false;
-		if (Requested>Before[7] || After[7]+Hits!=Before[7]) return false;
+		// Material transmission is deliberately not multiplied by surface
+		// visibility, so the blocked count no longer removes exactly the
+		// before-minus-after contributions. The request bitmap and both
+		// contribution counts still come from the same PBR response.
+		const bool MaterialCounts = P.Material
+			? (After[7]>Before[7] || After[7]+Hits<Before[7])
+			: (After[7]+Hits!=Before[7]);
+		if (Requested>Before[7] || MaterialCounts) return false;
 		Rays += Requested;
 		Blocked += Hits;
 	}
@@ -557,6 +576,25 @@ public:
 		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
 		bool Inspect,FDirectFrame& Out,std::string& Error) override
 	{
+		return RecordInternal(G,Slot,Camera,Source,Table,Grid,Receiver,nullptr,Inspect,Out,Error);
+	}
+
+	bool RecordWithMaterial(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FMaterialGBufferFrame* Material,const FPbrShadingDesc& Shading,
+		bool Inspect,FDirectFrame& Out,std::string& Error) override
+	{
+		if (!Material || !Shading.Enabled)
+			return Record(G,Slot,Camera,Source,Table,Grid,Receiver,Inspect,Out,Error);
+		return RecordInternal(G,Slot,Camera,Source,Table,Grid,Receiver,Material,Inspect,Out,Error);
+	}
+
+private:
+	bool RecordInternal(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FMaterialGBufferFrame* MaterialFrame,bool Inspect,FDirectFrame& Out,
+		std::string& Error)
+	{
 		Out = {};
 		Error.clear();
 		FDirectPending P;
@@ -575,6 +613,9 @@ public:
 		if (!Lights::MatchesGrid(G,Slot,Camera,Source,Table,Grid) ||
 			!Surface::MatchesSurface(G,Slot,Camera,Source,Receiver))
 			return Reject("Direct lighting requires matching depth, light table, grid and surface publications");
+		if (MaterialFrame && (!MaterialFrame->Desc.Enabled ||
+			!Detail::Material::MatchesMaterial(G,Slot,Camera,Source,Receiver,*MaterialFrame)))
+			return Reject("Direct lighting requires a matching material GBuffer publication");
 
 		if (ShadowSlots)
 		{
@@ -599,6 +640,7 @@ public:
 		F.Width = Source.Width;
 		F.Height = Source.Height;
 		F.Inspect = Inspect;
+		P.Material = MaterialFrame != nullptr;
 		F.HighWater = Grid.HighWater;
 		F.Live = Grid.Live;
 		F.Revision = Grid.Revision;
@@ -685,7 +727,8 @@ public:
 			}
 			P.InvalidationTicket = UploadTicket;
 		}
-		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations) || !Capture(G,P))
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations,
+			MaterialFrame!=nullptr,MaterialFrame) || !Capture(G,P))
 			return Reject("Direct graph or readback recording failed");
 		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
 			Grid.Recording,Receiver.Recording,F});
@@ -719,6 +762,7 @@ public:
 		return true;
 	}
 
+public:
 	bool Ready(const FDirectFrame& F) const override
 	{
 		return Current() && F.Readback.Index<Pending.size() && Ring.Ready(F.Readback) &&

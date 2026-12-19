@@ -568,3 +568,14 @@ maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Priva
 
 # ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
 maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
+
+# ── Wave 2M: GPU-driven full PBR material shading ─────────────────────────────────────────────────
+# The six cases drive the real Vulkan headless device through the compact
+# Material GBuffer publication and the UE 5.6 PBR BxDF direct/indirect paths,
+# each verified against the CPU double-precision oracle.
+maho_add_contract_test("GpuScenePbrMaterial.LegacyByteIdentical"              Private/GpuScenePbrMaterialTests.cpp)
+maho_add_contract_test("GpuScenePbrMaterial.AlbedoTextureModulation"          Private/GpuScenePbrMaterialTests.cpp)
+maho_add_contract_test("GpuScenePbrMaterial.NormalMapPerturbation"            Private/GpuScenePbrMaterialTests.cpp)
+maho_add_contract_test("GpuScenePbrMaterial.MetallicRoughnessEnergyConservation" Private/GpuScenePbrMaterialTests.cpp)
+maho_add_contract_test("GpuScenePbrMaterial.EmissiveAndUnlit"                 Private/GpuScenePbrMaterialTests.cpp)
+maho_add_contract_test("GpuScenePbrMaterial.TwoSidedFoliageAndClearCoat"      Private/GpuScenePbrMaterialTests.cpp)

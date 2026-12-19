@@ -1,0 +1,4 @@
+block MaterialGBufferReport buffer binding 14 cppprefix MaterialGBufferReport;
+
+# Fixed 32-word header, reset by Material.Reset before Material.Shade.
+uint Words[] as mReport;

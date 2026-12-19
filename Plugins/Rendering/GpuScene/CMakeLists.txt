@@ -5,7 +5,7 @@ maho_add_plugin(
 		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
 		Public/GpuScene/IVirtualShadowMap.h Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
 		Public/GpuScene/IFrameExport.h Public/GpuScene/IMotionVectorExport.h
-		Public/GpuScene/IScreenSpaceOcclusion.h
+		Public/GpuScene/IScreenSpaceOcclusion.h Public/GpuScene/ISurfaceMaterial.h
 	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
 		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
 		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
@@ -16,6 +16,7 @@ maho_add_plugin(
 		Private/FrameExport.cpp Private/MotionVectorExport.cpp
 		Private/ScreenSpaceOcclusionPublication.h Private/ScreenSpaceOcclusionPasses.h
 		Private/ScreenSpaceOcclusion.cpp
+		Private/SurfaceMaterialPublication.h Private/SurfaceMaterialPasses.h Private/SurfaceMaterial.cpp
 	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
 	PRIVATE_DEPS ShaderProgram.Interfaces
 )
@@ -128,4 +129,19 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/IndirectOcclusionWork.block
 	Private/Shaders/Blocks/IndirectAo.block
 	Private/Shaders/Blocks/IndirectShadowTerms.block
-	Private/Shaders/Blocks/IndirectContact.block)
+	Private/Shaders/Blocks/IndirectContact.block
+	Private/Shaders/Blocks/MaterialGBufferWork.block
+	Private/Shaders/Blocks/MaterialGBufferPixels.block
+	Private/Shaders/Blocks/MaterialGBufferTemp.block
+	Private/Shaders/Blocks/MaterialGBufferTempRead.block
+	Private/Shaders/Blocks/MaterialGBufferReport.block
+	Private/Shaders/Blocks/MaterialGBufferOutput.block
+	Private/Shaders/Blocks/MaterialGBufferTextureTable.block
+	Private/Shaders/Blocks/MaterialGBufferTextureFeedback.block
+	Private/Shaders/Blocks/MaterialGBufferDirect.block
+	Private/Shaders/Blocks/MaterialGBufferPrepare.block
+	Private/Shaders/Blocks/MaterialGBufferShadow.block
+	Private/Shaders/Blocks/MaterialGBufferIndirect.block
+	Private/Shaders/Blocks/MaterialGBufferIndirectAo.block
+	Private/Shaders/Blocks/MaterialGBufferCompose.block
+	Private/Shaders/Blocks/MaterialGBufferComposeOcclusion.block)

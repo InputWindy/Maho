@@ -16,6 +16,10 @@ struct FIndirectPending
 	FIndirectFrame Frame;
 	FRHIFrameReceipt Receipt;
 	U64 IrradianceOffset{}, PixelOffset{};
+	// True for material-aware frames: indirect and compose use the PBR
+	// response and the compose pass adds material emissive, so the legacy
+	// ambient/direct union relation no longer bounds CombinedLit exactly.
+	bool Material{};
 };
 
 bool ValidSource(const FSkySource& Sky)
@@ -29,7 +33,7 @@ bool ValidSource(const FSkySource& Sky)
 	return true;
 }
 
-bool DecodeHeader(const FIndirectFrame& F,FIndirectResult& R,std::string& Error)
+bool DecodeHeader(const FIndirectFrame& F,FIndirectResult& R,std::string& Error,bool Material=false)
 {
 	const auto& H = R.Header;
 	R.Version = H[0];
@@ -57,12 +61,14 @@ bool DecodeHeader(const FIndirectFrame& F,FIndirectResult& R,std::string& Error)
 		R.TextureSnapshot!=F.TextureSnapshot || R.Revision!=F.Revision || H[14]>1 || R.Sky!=F.Sky || H[31])
 		return Fail(Error,"Indirect lighting publication mismatch");
 	// Non-negative energy makes the set of lit receivers the union
-	// of the sets from the two inputs, with no cancellation.
+	// of the sets from the two inputs, with no cancellation. Material frames
+	// additionally carry emissive, which can light a pixel with no direct or
+	// indirect contribution, so that union bound is relaxed for them only.
 	const U32 Pixels = F.Width*F.Height;
 	if (R.EvaluatedPixels!=Pixels || R.ComposedPixels!=Pixels || R.Covered>Pixels ||
 		R.Consumed!=R.Covered || R.WithNormal>R.Covered || R.CombinedLit>R.WithNormal ||
 		R.DirectLit>R.CombinedLit || R.IndirectLit>R.CombinedLit ||
-		R.CombinedLit>R.DirectLit+R.IndirectLit || (!R.Sky.Present && R.IndirectLit))
+		(!Material && R.CombinedLit>R.DirectLit+R.IndirectLit) || (!R.Sky.Present && R.IndirectLit))
 		return Fail(Error,"Indirect receiver or composition counts invalid");
 	return true;
 }
@@ -177,6 +183,29 @@ public:
 		const FDirectFrame& Visible,const FSkySource& Sky,const FScreenSpaceOcclusionFrame* Occlusion,
 		bool Inspect,FIndirectFrame& Out,std::string& Error) override
 	{
+		return RecordInternal(G,Slot,Camera,Source,Table,Grid,Receiver,Visible,Sky,Occlusion,nullptr,
+			Inspect,Out,Error);
+	}
+
+	bool RecordWithMaterial(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FDirectFrame& Visible,const FSkySource& Sky,const FScreenSpaceOcclusionFrame* Occlusion,
+		const FMaterialGBufferFrame* Material,const FPbrShadingDesc& Shading,
+		bool Inspect,FIndirectFrame& Out,std::string& Error) override
+	{
+		if (!Material || !Shading.Enabled)
+			return RecordWithOcclusion(G,Slot,Camera,Source,Table,Grid,Receiver,Visible,Sky,Occlusion,
+				Inspect,Out,Error);
+		return RecordInternal(G,Slot,Camera,Source,Table,Grid,Receiver,Visible,Sky,Occlusion,Material,
+			Inspect,Out,Error);
+	}
+
+private:
+	bool RecordInternal(IRDGBuilder& G,std::size_t Slot,const FView& Camera,const FDepthFrame& Source,
+		const FLightFrame& Table,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
+		const FDirectFrame& Visible,const FSkySource& Sky,const FScreenSpaceOcclusionFrame* Occlusion,
+		const FMaterialGBufferFrame* MaterialFrame,bool Inspect,FIndirectFrame& Out,std::string& Error)
+	{
 		Out = {};
 		Error.clear();
 		FIndirectPending P;
@@ -194,6 +223,9 @@ public:
 		if (!Visible.Shadow.IsValid() ||
 			!Direct::MatchesDirect(G,Slot,Camera,Source,Table,Grid,Receiver,Visible))
 			return Reject("Indirect lighting requires matching surface and shadow publications");
+		if (MaterialFrame && (!MaterialFrame->Desc.Enabled ||
+			!Detail::Material::MatchesMaterial(G,Slot,Camera,Source,Receiver,*MaterialFrame)))
+			return Reject("Indirect lighting requires a matching material GBuffer publication");
 
 		bool UseOcclusion = false;
 		if (Occlusion && Occlusion->Desc.AnyEnabled())
@@ -219,9 +251,13 @@ public:
 		F.Height = Visible.Height;
 		F.Sky = Sky;
 		F.Inspect = Inspect;
+		P.Material = MaterialFrame != nullptr;
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Indirect readback ring full");
-		if (!(UseOcclusion ? Passes.AddWithOcclusion(G,Receiver,Visible,*Occlusion,F)
-			: Passes.Add(G,Receiver,Visible,F)) || !Capture(G,P))
+		if (!(MaterialFrame
+			? (UseOcclusion ? Passes.AddWithMaterialOcclusion(G,Receiver,Visible,*Occlusion,*MaterialFrame,F)
+				: Passes.AddWithMaterial(G,Receiver,Visible,*MaterialFrame,F))
+			: (UseOcclusion ? Passes.AddWithOcclusion(G,Receiver,Visible,*Occlusion,F)
+				: Passes.Add(G,Receiver,Visible,F))) || !Capture(G,P))
 			return Reject("Indirect graph or readback recording failed");
 		F.Recording = std::make_shared<const FIndirectRecording>(FIndirectRecording{Visible.Recording,F});
 		Pending[F.Readback.Index] = P;
@@ -236,6 +272,7 @@ public:
 		return true;
 	}
 
+public:
 	bool Ready(const FIndirectFrame& F) const override
 	{
 		return Current() && F.Readback.Index<Pending.size() && Ring.Ready(F.Readback) &&
@@ -259,7 +296,7 @@ private:
 			return Ring.Read(F.Readback,std::as_writable_bytes(std::span(Data)),Offset);
 		};
 		if (!Read(R.Header,0)) return Fail(Error,"Indirect header readback failed");
-		if (!DecodeHeader(F,R,Error)) return false;
+		if (!DecodeHeader(F,R,Error,P.Material)) return false;
 		if (!F.Inspect) return true;
 		const U64 Words = U64(F.Width)*F.Height*KIndirectPixelWords;
 		R.Irradiance.resize(Words);

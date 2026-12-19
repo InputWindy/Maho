@@ -100,5 +100,17 @@ public:
 		const FSurfaceFrame& Surface,const FDirectFrame& Direct,const FSkySource& Sky,
 		const FScreenSpaceOcclusionFrame* Occlusion,bool Inspect,FIndirectFrame& Out,
 		std::string& Error) = 0;
+	/// Material-aware indirect lighting. Null material or a disabled descriptor
+	/// delegates to RecordWithOcclusion above. Otherwise the sky irradiance and
+	/// the hemisphere environment radiance are multiplied by the UE 5.6
+	/// diffuse/multi-bounce and EnvBRDF response of the compact material
+	/// GBuffer, and the compose pass adds that material's emissive after
+	/// lighting. Appended after every existing virtual so old vtable positions
+	/// are preserved.
+	[[nodiscard]] virtual bool RecordWithMaterial(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
+		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
+		const FSurfaceFrame& Surface,const FDirectFrame& Direct,const FSkySource& Sky,
+		const FScreenSpaceOcclusionFrame* Occlusion,const FMaterialGBufferFrame* Material,
+		const FPbrShadingDesc& Shading,bool Inspect,FIndirectFrame& Out,std::string& Error) = 0;
 };
 } // namespace Maho::GpuScene

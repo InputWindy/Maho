@@ -78,3 +78,21 @@ vec3 shTerm(uint pixel,uint row,vec3 term) {
     return term*visibility;
 #endif
 }
+
+#if defined(DL_WITH_MATERIAL) && !defined(SH_PREPARE)
+// Visibility of one light for the material apply pass. The request bitmap is
+// written by Shadow.PrepareMaterial from the same PBR response, so a light
+// that did not request a shadow (normal map moved an originally back-facing
+// pixel into the light, or an Unlit/zero-response light) returns 1.0 instead
+// of reporting the legacy request mismatch. A requested slot still validates
+// the light table identity and applies the 16-bit occlusion.
+float shMaterialVisibility(uint pixel,uint row) {
+    uint slot=row/LG_ROW;
+    uint a=shRequest(pixel)+(slot>>5u);
+    uint bit=1u<<(slot&31u);
+    if ((shBuffer[a]&bit)==0u) return 1.0;
+    if (!shMatch(row,slot)) { lgFault(8u); return 1.0; }
+    uint occlusion=(shBuffer[shFactor(pixel)+(slot>>1u)]>>(16u*(slot&1u)))&0xffffu;
+    return 1.0-float(occlusion)/65535.0;
+}
+#endif

@@ -231,7 +231,7 @@ bool MatchesShadow(const GpuScene::FVertexResult& V,const GpuScene::FDepthResult
 // owns the irradiance used by the compose pass. Match both against
 // this receipt, including when a newer sky is already in flight.
 bool MatchesIndirect(const GpuScene::FDirectResult& L,const GpuScene::FIndirectResult& E,
-	const GpuScene::FSkySource& Sky,bool Inspect)
+	const GpuScene::FSkySource& Sky,bool Inspect,bool Material)
 {
 	using namespace GpuScene;
 	const U64 Count = U64(L.Width)*L.Height;
@@ -254,7 +254,11 @@ bool MatchesIndirect(const GpuScene::FDirectResult& L,const GpuScene::FIndirectR
 			const float Direct = std::bit_cast<float>(Input[C]);
 			const float Indirect = std::bit_cast<float>(SkyPixel[C]);
 			const float Sum = std::bit_cast<float>(Output[C]);
-			if (!std::isfinite(Sum) || Sum!=Direct+Indirect) return false;
+			// Material frames add the GBuffer emissive after lighting, so the
+			// composed value is the direct+indirect lower bound plus an
+			// arbitrary non-negative emissive. Legacy frames keep exact equality.
+			if (!std::isfinite(Sum) || Sum<Direct+Indirect || (!Material && Sum!=Direct+Indirect))
+				return false;
 		}
 	}
 	return true;
@@ -513,6 +517,10 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(bAtmosphere && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
 		(Budget.VolumetricFog && !Budget.FroxelFog.bEnable) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
+		(Budget.PbrMaterial.Enabled && (!Budget.SurfaceResolve || !Budget.DirectLighting ||
+			!Budget.IndirectLighting || !Budget.MaxPixels ||
+			!std::isfinite(Budget.PbrMaterial.NormalMapStrength) || Budget.PbrMaterial.NormalMapStrength<0.0f ||
+			!std::isfinite(Budget.PbrMaterial.MaxEmissiveValue) || Budget.PbrMaterial.MaxEmissiveValue<0.0f)) ||
 		!Budget.Clusters || (TextureDevice && Budget.Clusters>GpuScene::KVertexCapacity/Budget.MaxViews))
 	{
 		Error = "Invalid scene view configuration or shared texture feedback bound";
@@ -592,6 +600,15 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			if (!Indirect || !Indirect->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error))
 			{
 				if (Error.empty()) Error = "Indirect lighting initialization failed";
+				return false;
+			}
+		}
+		if (Budget.PbrMaterial.Enabled)
+		{
+			auto& Material = MaterialEvaluators.emplace_back(Service->CreateSurfaceMaterial());
+			if (!Material || !Material->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error))
+			{
+				if (Error.empty()) Error = "Surface material initialization failed";
 				return false;
 			}
 		}
@@ -739,6 +756,8 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	OcclusionEvaluators.clear();
 	for (auto& Indirect : IndirectEvaluators) if (Indirect && !Indirect->Close()) Lanes = false;
 	IndirectEvaluators.clear();
+	for (auto& Material : MaterialEvaluators) if (Material && !Material->Close()) Lanes = false;
+	MaterialEvaluators.clear();
 	DeploymentSky = SubmittedSky = {};
 	for (auto& Direct : DirectEvaluators) if (Direct && !Direct->Close()) Lanes = false;
 	DirectEvaluators.clear();
@@ -851,6 +870,12 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 					auto& S = Frame.Surfaces[I];
 					if (!Resolvers[I]->Record(Builder,Slot,Camera,Depth,Request.InspectViews,S,Failure,
 						Request.SurfaceFirstPixel)) return false;
+					// The compact material GBuffer is a separate publication after
+					// SurfaceResolve and before direct/indirect lighting. With
+					// PbrMaterial disabled no evaluator exists and no pass is recorded.
+					if (Views.PbrMaterial.Enabled &&
+						!MaterialEvaluators[I]->Record(Builder,Slot,Camera,Depth,S,Views.PbrMaterial,
+							Request.InspectViews,Frame.Materials[I],Failure)) return false;
 					if (Request.SurfaceConsumers && !Request.SurfaceConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
 						T,Camera,V,Depth,Views.LightSlots ? &Frame.Lights : nullptr,
 						Views.LightSlots ? &Frame.LightGrids[I] : nullptr,S,Failure)) return false;
@@ -864,18 +889,27 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 					{
 						auto& Direct = Frame.DirectLights[I];
 						const auto& Grid = Frame.LightGrids[I];
-						if (!DirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
-								Request.InspectViews,Direct,Failure) ||
+						const bool SummedDirect = Views.PbrMaterial.Enabled
+							? DirectEvaluators[I]->RecordWithMaterial(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+								&Frame.Materials[I],Views.PbrMaterial,Request.InspectViews,Direct,Failure)
+							: DirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+								Request.InspectViews,Direct,Failure);
+						if (!SummedDirect ||
 							(Request.DirectConsumers && !Request.DirectConsumers(Builder,Slot,Frame.Scene,Frame.Geometry,
 								T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Failure))) return false;
 						if (Views.IndirectLighting)
 						{
 							auto& Indirect = Frame.IndirectLights[I];
-							const bool Summed = Views.ScreenSpaceOcclusion.AnyEnabled()
-								? IndirectEvaluators[I]->RecordWithOcclusion(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
-									Direct,Frame.Sky,&Frame.ScreenSpaceOcclusions[I],Request.InspectViews,Indirect,Failure)
-								: IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
-									Frame.Sky,Request.InspectViews,Indirect,Failure);
+							const bool Summed = Views.PbrMaterial.Enabled
+								? IndirectEvaluators[I]->RecordWithMaterial(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+									Direct,Frame.Sky,
+									Views.ScreenSpaceOcclusion.AnyEnabled() ? &Frame.ScreenSpaceOcclusions[I] : nullptr,
+									&Frame.Materials[I],Views.PbrMaterial,Request.InspectViews,Indirect,Failure)
+								: (Views.ScreenSpaceOcclusion.AnyEnabled()
+									? IndirectEvaluators[I]->RecordWithOcclusion(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,
+										Direct,Frame.Sky,&Frame.ScreenSpaceOcclusions[I],Request.InspectViews,Indirect,Failure)
+									: IndirectEvaluators[I]->Record(Builder,Slot,Camera,Depth,Frame.Lights,Grid,S,Direct,
+										Frame.Sky,Request.InspectViews,Indirect,Failure));
 							if (!Summed ||
 								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
 									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)))
@@ -1321,6 +1355,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		if (Views.MaxPixels) RouteDepths(Out);
 		if (Views.LightSlots) Out.LightGrids.resize(Out.ViewIds.size());
 		if (Views.SurfaceResolve) Out.Surfaces.resize(Out.ViewIds.size());
+		if (Views.PbrMaterial.Enabled) Out.Materials.resize(Out.ViewIds.size());
 		if (Views.DirectLighting) Out.DirectLights.resize(Out.ViewIds.size());
 		if (Views.IndirectLighting)
 		{
@@ -1365,7 +1400,11 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		!AccumulateScenePlan(Out.Planned,GpuScene::KVertexViewPlan,Out.Vertices.size()) ||
 		(Views.LightSlots && (!AccumulateScenePlan(Out.Planned,GpuScene::LightScenePlan(Views.LightSlots)) ||
 			!AccumulateScenePlan(Out.Planned,GpuScene::LightGridPlan(),Out.LightGrids.size()))) ||
-		!AccumulateScenePlan(Out.Planned,GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
+		!AccumulateScenePlan(Out.Planned,Views.PbrMaterial.Enabled
+			? GpuScene::DirectMaterialPlan(Views.ShadowVisibility,Views.Vsm)
+			: GpuScene::DirectPlan(Views.ShadowVisibility,Views.Vsm),Out.DirectLights.size()) ||
+		(Views.PbrMaterial.Enabled &&
+			!AccumulateScenePlan(Out.Planned,GpuScene::MaterialPlan(true),Out.Materials.size())) ||
 		!AccumulateScenePlan(Out.Planned,GpuScene::IndirectPlan(),Out.IndirectLights.size()) ||
 		(Views.ScreenSpaceOcclusion.AnyEnabled() &&
 			!AccumulateScenePlan(Out.Planned,GpuScene::ScreenSpaceOcclusionPlan(Views.ScreenSpaceOcclusion),
@@ -1466,6 +1505,7 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 		Frame.DirectLights.size()!=(Views.DirectLighting?Frame.ViewIds.size():0) ||
 		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
 		Frame.ScreenSpaceOcclusions.size()!=(Views.ScreenSpaceOcclusion.AnyEnabled()?Frame.ViewIds.size():0) ||
+		Frame.Materials.size()!=(Views.PbrMaterial.Enabled?Frame.ViewIds.size():0) ||
 		(Views.TemporalAA && Frame.TaaViews.size()!=Frame.ViewIds.size()) ||
 		((Views.SkyAtmosphere || Views.VolumetricFog) && Frame.AtmosphereViews.size()!=Frame.ViewIds.size()) ||
 		Frame.RasterLanes.size()!=Frame.Depths.size() ||
@@ -1476,6 +1516,10 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 	}
 	for (std::size_t I=0; I<Frame.Vertices.size(); ++I)
 		if (!Factories[I]->Ready(Frame.Vertices[I]) ||
+			(Views.PbrMaterial.Enabled &&
+				(Frame.Materials[I].Desc!=Views.PbrMaterial ||
+				 !MaterialEvaluators[I]->Ready(Frame.Materials[I]) ||
+				 !MaterialEvaluators[I]->Matches(Frame.Materials[I],Frame.Receipt))) ||
 			(Views.ScreenSpaceOcclusion.AnyEnabled() &&
 				(!OcclusionEvaluators[I]->Ready(Frame.ScreenSpaceOcclusions[I]) ||
 				 !OcclusionEvaluators[I]->Matches(Frame.ScreenSpaceOcclusions[I],Frame.Receipt))) ||
@@ -1518,6 +1562,9 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 	Feedback.Surfaces.resize(Frame.Surfaces.size());
 	for (std::size_t I=0; I<Frame.Surfaces.size(); ++I)
 		Check(Resolvers[I]->Consume(Frame.Surfaces[I],Feedback.Surfaces[I],Reason));
+	Feedback.MaterialResults.resize(Frame.Materials.size());
+	for (std::size_t I=0; I<Frame.Materials.size(); ++I)
+		Check(MaterialEvaluators[I]->Consume(Frame.Materials[I],Feedback.MaterialResults[I],Reason));
 	Feedback.DirectLights.resize(Frame.DirectLights.size());
 	for (std::size_t I=0; I<Frame.DirectLights.size(); ++I)
 		Check(DirectEvaluators[I]->Consume(Frame.DirectLights[I],Feedback.DirectLights[I],Reason));
@@ -1625,7 +1672,8 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 				Samples += L.ShadowHeader[21];
 			}
 			if (Views.IndirectLighting && (Frame.IndirectLights[I].Inspect!=Frame.DirectLights[I].Inspect ||
-				!MatchesIndirect(Out.DirectLights[I],Out.IndirectLights[I],Frame.Sky,Frame.IndirectLights[I].Inspect)))
+				!MatchesIndirect(Out.DirectLights[I],Out.IndirectLights[I],Frame.Sky,
+					Frame.IndirectLights[I].Inspect,Views.PbrMaterial.Enabled)))
 			{
 				Error = "Indirect light source or composite disagrees with shadowed receivers";
 				return false;
@@ -1648,6 +1696,26 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 					Error = "Screen-space occlusion disagrees with the view publications";
 					return false;
 				}
+			}
+			if (Views.PbrMaterial.Enabled)
+			{
+				const auto& M = Out.MaterialResults[I];
+				const auto& B = Frame.Materials[I];
+				if (B.Desc!=Views.PbrMaterial || B.View!=D.View || B.Width!=D.Width || B.Height!=D.Height ||
+					B.SceneSnapshot!=D.SceneSnapshot || B.GeometrySnapshot!=D.GeometrySnapshot ||
+					B.TextureSnapshot!=D.TextureSnapshot || B.Inspect!=Frame.Depths[I].Inspect ||
+					M.Version!=GpuScene::KMaterialGBufferVersion || M.Fault || M.View!=D.View ||
+					M.Width!=D.Width || M.Height!=D.Height || M.SceneSnapshot!=D.SceneSnapshot ||
+					M.GeometrySnapshot!=D.GeometrySnapshot || M.TextureSnapshot!=D.TextureSnapshot ||
+					M.Covered!=S.Covered || U64(M.Background)+M.Covered!=U64(D.Width)*D.Height)
+				{
+					Error = "Material GBuffer disagrees with the view publications";
+					return false;
+				}
+				// The material pass samples the same virtual textures with
+				// feedback, so its requests join the view's request balance.
+				Samples += M.TextureRequests;
+				SurfaceMisses += M.TextureMisses;
 			}
 			Samples += S.TextureRequests;
 			SurfaceMisses += S.TextureMisses;

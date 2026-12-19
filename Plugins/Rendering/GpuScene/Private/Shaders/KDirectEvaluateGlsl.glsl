@@ -14,6 +14,26 @@ vec3 dlContribution(uint pixel,uint row,bool local,vec3 point,vec3 normal,inout 
 #endif
 }
 
+#ifdef DL_WITH_MATERIAL
+// Material response for one light. The surface (diffuse + specular) term is
+// scaled by the light's surface visibility; foliage transmission keeps its
+// own contract boundary (no independent transmission shadow exists yet, see
+// docs/ue_distill/RenderGpuScenePbrMaterial_UE56_DISTILL.md section 6).
+vec3 dlPbrContribution(uint pixel,uint row,bool local,vec3 point,vec3 V,MatGBufferData mat,inout uint flags) {
+    const DlPbrTerm term=dlPbrBxDF(row,local,point,V,mat,flags);
+#ifdef SH_PREPARE
+    // PrepareMaterial only records the request bitmap from the same PBR
+    // response; Direct.EvaluateMaterial owns DirectTerms/DirectReport.
+    return shTerm(pixel,row,term.Surface+term.Transmission);
+#elif defined(SH_VISIBILITY)
+    float visibility=shMaterialVisibility(pixel,row);
+    return term.Surface*visibility+term.Transmission;
+#else
+    return term.Surface+term.Transmission;
+#endif
+}
+#endif
+
 uint dlEvaluate(uint pixel,out vec3 sun,out vec3 local,out uint count) {
     sun=vec3(0.0);
     local=vec3(0.0);
@@ -38,12 +58,31 @@ uint dlEvaluate(uint pixel,out vec3 sun,out vec3 local,out uint count) {
     }
     // A18 has already corrected the winding of mirrored geometry.
     if ((flags&2u)==0u) normal=-normal;
+#ifdef DL_WITH_MATERIAL
+    // The compact material GBuffer is the surface of record for shading. Its
+    // normal already contains the normal-map perturbation and the two-sided
+    // facing flip; Unlit pixels still walk the complete light loop so their
+    // flags, grid-domain test and counters match the legacy path.
+    const MatGBuffer MaterialRaw=MatGBuffer(mGBuffer[2u*pixel],mGBuffer[2u*pixel+1u]);
+    if ((MaterialRaw.Data1.w&MAT_GBUFFER_FLAG_COVERED)==0u) {
+        lgFault(16u);
+        return flags;
+    }
+    const MatGBufferData Material=matUnpackGBuffer(MaterialRaw);
+    const float PointLength=length(point);
+    const vec3 ViewDir=(PointLength>0.0 && !isinf(PointLength) && !isnan(PointLength))
+        ? -point/PointLength : vec3(0.0,0.0,1.0);
+#endif
     DlSum direct=DlSum(vec3(0.0),vec3(0.0));
     DlSum nearby=DlSum(vec3(0.0),vec3(0.0));
     for (uint i=0u;i<lgGrid[16];++i) {
         uint row,hash;
         if (!lgResolve(LG_DIRECTIONAL,i,row,hash)) continue;
+#ifdef DL_WITH_MATERIAL
+        dlAdd(direct,dlPbrContribution(pixel,row,false,point,ViewDir,Material,flags),count);
+#else
         dlAdd(direct,dlContribution(pixel,row,false,point,normal,flags),count);
+#endif
     }
     uint tests=0u;
     if (lgGrid[18]+lgGrid[19]!=0u) {
@@ -70,7 +109,11 @@ uint dlEvaluate(uint pixel,out vec3 sun,out vec3 local,out uint count) {
                 if (type==0u || type==4u) continue;
             } else if (!lgResolve(LG_LOCAL,lgLocalIndex(range,j),row,hash)) continue;
             ++tests;
+#ifdef DL_WITH_MATERIAL
+            dlAdd(nearby,dlPbrContribution(pixel,row,true,point,ViewDir,Material,flags),count);
+#else
             dlAdd(nearby,dlContribution(pixel,row,true,point,normal,flags),count);
+#endif
         }
     }
     sun=direct.total;
@@ -100,8 +143,13 @@ void main() {
                 for (uint k=1u;k<=14u;++k) shBuffer[k]=lgGrid[k];
             }
 #endif
+            // PrepareMaterial shares the Direct report with Direct.EvaluateMaterial;
+            // the evaluate pass owns the header and counts. Only its faults are
+            // merged here.
+#if !(defined(DL_WITH_MATERIAL) && defined(SH_PREPARE))
             dlReport[0]=DL_VERSION;
             for (uint k=1u;k<=14u;++k) dlReport[k]=lgGrid[k];
+#endif
             if (dlReady==0u) lgFault(1u);
         }
     }
@@ -122,6 +170,7 @@ void main() {
 #elif defined(SH_VISIBILITY)
         if (dlReady!=0u && shBuffer[shPixel(pixel)+11u]!=flags) lgFault(16u);
 #endif
+#if !(defined(DL_WITH_MATERIAL) && defined(SH_PREPARE))
         uint a=pixel*8u;
         for (uint k=0u;k<3u;++k) {
             dlTerms[a+k]=floatBitsToUint(sun[k]);
@@ -129,12 +178,15 @@ void main() {
         }
         dlTerms[a+3u]=flags;
         dlTerms[a+7u]=count;
+#endif
     }
     barrier();
+#if !(defined(DL_WITH_MATERIAL) && defined(SH_PREPARE))
     if (lane<8u && dlCounts[lane]!=0u) atomicAdd(dlReport[16u+lane],dlCounts[lane]);
     if (lane>=10u && lane<13u && dlCounts[lane]!=0u) {
         uint a=26u+2u*(lane-10u);
         uint old=atomicAdd(dlReport[a],dlCounts[lane]);
         if (dlCounts[lane]>~old) atomicAdd(dlReport[a+1u],1u);
     }
+#endif
 }

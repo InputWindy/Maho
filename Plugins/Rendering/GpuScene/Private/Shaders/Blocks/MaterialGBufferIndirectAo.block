@@ -1,0 +1,5 @@
+block MaterialGBufferIndirectAo buffer readonly binding 17 cppprefix MaterialGBufferIndirectAo;
+
+# Indirect.EvaluateMaterialOcclusion (6 SSBO): the GTAO bent normal/AO buffer
+# occupies binding 16; the compact Material GBuffer follows at 17.
+uvec4 Words[] as mGBuffer;
