@@ -12,6 +12,7 @@
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/IScreenSpaceOcclusion.h>
 #include <GpuScene/ISurfaceResolve.h>
+#include <GpuScene/ITranslucentPass.h>
 #include <GpuScene/ViewStreaming.h>
 #include <PostProcess/IPostProcess.h>
 #include <Render/IRender.h>
@@ -232,6 +233,9 @@ struct FSceneRequest
 	bool ResetVolumetricFogHistory = false;
 	/// Optional observation of the post-atmosphere/fog HDR colour and depth.
 	FAtmosphereCaptureFn AtmosphereCapture;
+	/// Optional sorted forward translucency / Single Layer Water submission.
+	/// Absent leaves the frame on the pre-existing path with no extra pass.
+	std::optional<GpuScene::FTranslucentSceneInput> TranslucentInput;
 };
 
 struct FSceneSubmission
@@ -264,6 +268,8 @@ struct FSceneSubmission
 	// Atmosphere/fog publications of this submission's cameras, committed to
 	// the cross-frame table only when the receipt is accepted.
 	std::vector<FAtmosphereViewState> AtmosphereViews;
+	// Sorted forward translucent publications of this submission's cameras.
+	std::vector<GpuScene::FTranslucentPassFrame> TranslucentViews;
 };
 
 struct FSceneFeedback
@@ -339,6 +345,11 @@ struct FSceneViewBudget
 	FFroxelFogConfig FroxelFog{};
 	/// Temporal reprojection inside the Froxel volume (single-view frames).
 	bool VolumetricFogTemporal = true;
+	/// Sorted forward translucency / Single Layer Water. Off by default so an
+	/// existing frame is byte-for-byte identical (no pass, no alloc, no plan).
+	bool ForwardTranslucent = false;
+	/// The translucent lane's capacities and optional shading switches.
+	GpuScene::FTranslucentPassConfig Translucent{};
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -387,7 +398,16 @@ private:
 		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex,
 		FRDGTextureHandle ExportedColor, FRDGTextureHandle ExportedDepth);
 	bool RecordAtmosphere(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
-		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex);
+		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex,
+		FRDGTextureHandle& OutColor, FRDGTextureHandle& OutDepth);
+	/// Creates the HDR colour + depth export pair for one view and runs FrameExport.
+	bool RecordFrameExport(IRDGBuilder&, const GpuScene::FView&, const GpuScene::FDepthFrame&,
+		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex,
+		FRDGTextureHandle& OutColor, FRDGTextureHandle& OutDepth);
+	/// Runs the sorted forward translucent / water lane over the exported colour.
+	bool RecordTranslucent(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const FSceneRequest&,
+		FSceneSubmission&, std::size_t ViewIndex, FRDGTextureHandle ColorIn, FRDGTextureHandle DepthIn,
+		FRDGTextureHandle& OutColor);
 	void RouteDepths(FSceneSubmission&) const;
 	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);
 
@@ -408,6 +428,7 @@ private:
 	std::vector<std::unique_ptr<GpuScene::IDirectLighting>> DirectEvaluators;
 	std::vector<std::unique_ptr<GpuScene::IIndirectLighting>> IndirectEvaluators;
 	std::vector<std::unique_ptr<GpuScene::IScreenSpaceOcclusion>> OcclusionEvaluators;
+	std::vector<std::unique_ptr<GpuScene::ITranslucentPass>> TranslucentPasses;
 	GpuScene::FSkySource DeploymentSky, SubmittedSky;
 	struct FDepthBinding
 	{

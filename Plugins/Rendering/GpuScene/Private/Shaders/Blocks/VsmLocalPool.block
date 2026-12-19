@@ -1,0 +1,3 @@
+block VsmLocalPool buffer binding 16 cppprefix VsmLocalPool;
+
+uint Words[] as vlDepth;

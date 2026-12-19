@@ -568,3 +568,10 @@ maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Priva
 
 # ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
 maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
+
+# ── Wave 2B: local Point/Spot virtual shadow maps and sorted forward translucency / water ───────
+maho_add_contract_test("LocalVsm.PointLightShadow"        Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("LocalVsm.SpotLightShadow"         Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Translucent.DepthSortBlendRefract" Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Translucent.WaterBeerLambertAndFog" Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Wave2B.OffSwitchByteEquivalence"   Private/LocalVsmAndTranslucentTests.cpp)

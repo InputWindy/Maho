@@ -1,0 +1,3 @@
+block TranslucentWork as tlWork pushconstant cppprefix TranslucentWork;
+
+uint ItemIndex;  # sorted item index addressed by the fragment stage

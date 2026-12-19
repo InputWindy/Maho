@@ -1,0 +1,4 @@
+block TranslucentCopyWork as tlCopyWork pushconstant cppprefix TranslucentCopyWork;
+
+uint Width;
+uint Height;

@@ -3,6 +3,8 @@
 
 #include <GpuScene/IGpuScene.h>
 
+#include <bit>
+
 namespace Maho::GpuScene
 {
 inline constexpr U32 KVsmVersion = 2;
@@ -58,6 +60,90 @@ inline constexpr U32 KVsmPageListCursor = 224;
 inline constexpr U32 KVsmPageListCount = 225;
 inline constexpr U32 KVsmPageListCandidates = 226;
 
+// ---------------------------------------------------------------------------
+// Local-light (Point / Spot) virtual shadow maps. Independent buffers and
+// page tables; the directional constants and layouts above stay untouched.
+// UE 5.6.1 VirtualShadowMapArray.h / VirtualShadowMapDefinitions.h and
+// RadiusLightComponent LocalLightSceneProxy semantics.
+// ---------------------------------------------------------------------------
+inline constexpr U32 KVsmLocalVersion = 1;
+inline constexpr U32 KVsmLocalHeaderWords = 64;
+inline constexpr U32 KVsmLocalMaxLights = 16;
+inline constexpr U32 KVsmLocalMaxFaces = 64;
+inline constexpr U32 KVsmLocalPageSize = 128;
+inline constexpr U32 KVsmLocalPageWords = KVsmLocalPageSize*KVsmLocalPageSize;
+inline constexpr U32 KVsmLocalMipLevels = 4;
+// Page table per face: 8x8 + 4x4 + 2x2 + 1x1 = 85 entries.
+inline constexpr U32 KVsmLocalFacePages = 64+16+4+1;
+inline constexpr U32 KVsmLocalLightWords = 16;
+inline constexpr U32 KVsmLocalFaceWords = 24;
+inline constexpr U32 KVsmLocalLightBase = KVsmLocalHeaderWords;
+inline constexpr U32 KVsmLocalFaceBase = KVsmLocalLightBase+KVsmLocalMaxLights*KVsmLocalLightWords;
+inline constexpr U32 KVsmLocalTableBase = KVsmLocalFaceBase+KVsmLocalMaxFaces*KVsmLocalFaceWords;
+inline constexpr U32 KVsmLocalTableEnd = KVsmLocalTableBase+KVsmLocalMaxFaces*KVsmLocalFacePages;
+inline constexpr U32 KVsmLocalTaskWords = 5;
+inline constexpr U32 KVsmLocalPoolSlices = 2;
+inline constexpr U32 KVsmLocalPageMetaHeaderWords = 256;
+inline constexpr U32 KVsmLocalPageMetaPageWords = 4;
+// Local table entry bits mirror the directional table contract:
+// bit31 valid mapping, bit30 this-level physical page (not an LOD alias),
+// bit29 request, bit28 coarse ancestor request, bit27 static dirty,
+// bit26 dynamic dirty, bits20..25 LODOffset, bits0..19 physical page index.
+inline constexpr U32 KVsmLocalTableValid = 0x80000000u;
+inline constexpr U32 KVsmLocalTableWrite = 0x40000000u;
+inline constexpr U32 KVsmLocalTableResident = KVsmLocalTableValid|KVsmLocalTableWrite;
+inline constexpr U32 KVsmLocalTableIndex = (1u<<20u)-1u;
+inline constexpr U32 KVsmLocalTableRequest = 1u<<29u;
+inline constexpr U32 KVsmLocalTableAncestor = 1u<<28u;
+inline constexpr U32 KVsmLocalTableDirtyStatic = 1u<<27u;
+inline constexpr U32 KVsmLocalTableDirtyDynamic = 1u<<26u;
+inline constexpr U32 KVsmLocalTableDirtyAny = KVsmLocalTableDirtyDynamic|KVsmLocalTableDirtyStatic;
+inline constexpr U32 KVsmLocalPageMetaValid = 1;
+inline constexpr U32 KVsmLocalPageMetaDirtyDynamic = 2;
+inline constexpr U32 KVsmLocalPageMetaDirtyStatic = 8;
+// Header word indices of the local meta buffer.
+inline constexpr U32 KVsmLocalHeaderVersion = 0;
+inline constexpr U32 KVsmLocalHeaderFault = 1;
+inline constexpr U32 KVsmLocalHeaderPages = 2;
+inline constexpr U32 KVsmLocalHeaderClusters = 3;
+inline constexpr U32 KVsmLocalHeaderLights = 4;
+inline constexpr U32 KVsmLocalHeaderFaces = 5;
+inline constexpr U32 KVsmLocalHeaderRequests = 6;
+inline constexpr U32 KVsmLocalHeaderMapped = 7;
+inline constexpr U32 KVsmLocalHeaderStaticDirty = 8;
+inline constexpr U32 KVsmLocalHeaderDynamicDirty = 9;
+inline constexpr U32 KVsmLocalHeaderStaticHits = 10;
+inline constexpr U32 KVsmLocalHeaderOverflow = 11;
+inline constexpr U32 KVsmLocalHeaderTasks = 12;
+inline constexpr U32 KVsmLocalHeaderAncestors = 13;
+inline constexpr U32 KVsmLocalHeaderSkippedLights = 14;
+inline constexpr U32 KVsmLocalHeaderRasterWrites = 16;
+inline constexpr U32 KVsmLocalHeaderRasterRejects = 17;
+inline constexpr U32 KVsmLocalHeaderNormalBias = 37;
+inline constexpr U32 KVsmLocalHeaderFilterType = 38;
+inline constexpr U32 KVsmLocalHeaderFinalize = 44;
+inline constexpr U32 KVsmLocalHeaderCacheFlags = 45;
+inline constexpr U32 KVsmLocalHeaderNewRequests = 46;
+inline constexpr U32 KVsmLocalHeaderHits = 47;
+inline constexpr U32 KVsmLocalHeaderInvalidated = 48;
+inline constexpr U32 KVsmLocalHeaderRetained = 49;
+inline constexpr U32 KVsmLocalHeaderSerialLo = 50;
+inline constexpr U32 KVsmLocalHeaderSerialHi = 51;
+inline constexpr U32 KVsmLocalHeaderNewPages = 52;
+inline constexpr U32 KVsmLocalHeaderStaticDirtyAlt = 53;
+inline constexpr U32 KVsmLocalHeaderDynamicDirtyAlt = 57;
+inline constexpr U32 KVsmLocalHeaderStaticHitAlt = 58;
+inline constexpr U32 KVsmLocalHeaderMergedPages = 60;
+// Light snapshot in the persistent local PageMeta header, used to detect
+// position/direction/radius/type changes exactly across frames.
+inline constexpr U32 KVsmLocalPageMetaLightSnapshot = 0;
+inline constexpr U32 KVsmLocalPageMetaLightSnapshotWords = 12;
+inline constexpr U32 KVsmLocalPageMetaLightCount = 192;
+inline constexpr U32 KVsmLocalPageMetaFaceCount = 193;
+// One local light snapshot: type, source slot, world position xyz,
+// direction xyz, radius, tanHalf, cosOuter, face count.
+inline constexpr U32 KVsmLocalSnapshotWords = 12;
+
 [[nodiscard]] inline constexpr U32 VsmNextPowerOfTwo(U32 Value)
 {
 	U32 Power = 1;
@@ -69,6 +155,69 @@ inline constexpr U32 KVsmPageListCandidates = 226;
 [[nodiscard]] inline constexpr U64 KVsmPageMetaWords(U32 Pages)
 {
 	return KVsmPageMetaHeaderWords+U64(KVsmPageMetaPageWords)*Pages+2ull*VsmNextPowerOfTwo(Pages);
+}
+
+/// Local page-table mip geometry (level 0: 8x8 pages, level 3: 1x1).
+[[nodiscard]] inline constexpr U32 VsmLocalMipPageCount(U32 Mip)
+{
+	return Mip==0u?64u:Mip==1u?16u:Mip==2u?4u:Mip==3u?1u:0u;
+}
+
+/// First entry of a mip inside one face's 85-entry page table.
+[[nodiscard]] inline constexpr U32 VsmLocalMipOffset(U32 Mip)
+{
+	return Mip==0u?0u:Mip==1u?64u:Mip==2u?80u:Mip==3u?84u:KVsmLocalFacePages;
+}
+
+/// Pages per axis at one local mip (8, 4, 2, 1).
+[[nodiscard]] inline constexpr U32 VsmLocalMipDimPages(U32 Mip)
+{
+	return Mip<KVsmLocalMipLevels?(8u>>Mip):0u;
+}
+
+/// Virtual texels per axis at one local mip (1024, 512, 256, 128).
+[[nodiscard]] inline constexpr U32 VsmLocalMipResolution(U32 Mip)
+{
+	return VsmLocalMipDimPages(Mip)*KVsmLocalPageSize;
+}
+
+[[nodiscard]] inline constexpr U64 KVsmLocalPageMetaWords(U32 Pages)
+{
+	return KVsmLocalPageMetaHeaderWords+U64(KVsmLocalPageMetaPageWords)*Pages;
+}
+
+/// UE 5.6 VirtualShadowMapPageMarking / ProjectionCommon cube face selection.
+/// Maho world handedness (+X right, +Y up, -Z forward) is irrelevant here:
+/// only the absolute dominant axis and its sign choose the face.
+[[nodiscard]] inline U32 VsmLocalCubeFaceIndex(const FVec3& Dir)
+{
+	const float X = Dir.X<0?-Dir.X:Dir.X, Y = Dir.Y<0?-Dir.Y:Dir.Y, Z = Dir.Z<0?-Dir.Z:Dir.Z;
+	if (X>=Y && X>=Z) return Dir.X>=0?0u:1u;
+	if (Y>=Z) return Dir.Y>=0?2u:3u;
+	return Dir.Z>=0?4u:5u;
+}
+
+/// Right-handed cube face basis: OutU x OutV == OutW, with OutW pointing
+/// from the light to the receiver. Faces +X/-X/+Y/-Y/+Z/-Z are 0..5.
+inline void VsmLocalCubeFaceBasis(U32 Face,FVec3& OutU,FVec3& OutV,FVec3& OutW)
+{
+	switch (Face)
+	{
+	case 0: OutW = {1,0,0}; OutU = {0,0,-1}; OutV = {0,1,0}; break;
+	case 1: OutW = {-1,0,0}; OutU = {0,0,1}; OutV = {0,1,0}; break;
+	case 2: OutW = {0,1,0}; OutU = {1,0,0}; OutV = {0,0,-1}; break;
+	case 3: OutW = {0,-1,0}; OutU = {1,0,0}; OutV = {0,0,1}; break;
+	case 4: OutW = {0,0,1}; OutU = {1,0,0}; OutV = {0,1,0}; break;
+	default: OutW = {0,0,-1}; OutU = {-1,0,0}; OutV = {0,1,0}; break;
+	}
+}
+
+/// Monotonic local depth key shared with the shaders: positive inverse
+/// depth Near/z in (0,1]; zero stays reserved for an empty texel.
+[[nodiscard]] inline U32 VsmLocalDepthKey(float Near,float Z)
+{
+	if (!(Z>0.0f) || !(Near>0.0f)) return 0u;
+	return std::bit_cast<U32>(Near/Z);
 }
 
 enum class EVsmFilterType : U32
@@ -97,11 +246,34 @@ struct FVsmBudget
 	/// exact per-frame redraw baseline used for equivalence tests/diagnostics.
 	bool StaticCache = true;
 
+	/// Local Point/Spot VSM is entirely opt-in. All local buffers, passes and
+	/// the VS_FLAG_LOCAL_VSM cache-flag bit stay untouched while this is false.
+	bool LocalLightShadows = false;
+	U32 LocalPages = 0;
+	U32 LocalClusters = 0;
+	float LocalNormalBias = 0.5f;
+
 	[[nodiscard]] constexpr U64 MetaWords() const { return KVsmTableEnd+U64(KVsmTaskWords)*Clusters; }
 	[[nodiscard]] constexpr U64 DepthWords() const { return U64(KVsmPoolSlices)*KVsmPageWords*Pages; }
+	[[nodiscard]] constexpr U64 LocalMetaWords() const
+	{
+		return KVsmLocalTableEnd+U64(KVsmLocalTaskWords)*LocalClusters;
+	}
+	[[nodiscard]] constexpr U64 LocalDepthWords() const
+	{
+		return U64(KVsmLocalPoolSlices)*KVsmLocalPageWords*LocalPages;
+	}
+	[[nodiscard]] constexpr U64 LocalCaptureBytes(bool Inspect) const
+	{
+		if (!LocalLightShadows || !LocalPages) return 0;
+		return 4*(Inspect ? LocalMetaWords()+LocalDepthWords()+KVsmLocalPageMetaWords(LocalPages)
+			: KVsmLocalHeaderWords);
+	}
 	[[nodiscard]] constexpr U64 CaptureBytes(bool Inspect) const
 	{
-		return Pages ? 4*(Inspect ? KVsmTableEnd+DepthWords()+KVsmPageMetaWords(Pages) : KVsmHeaderWords) : 0;
+		const U64 Directional = Pages ? 4*(Inspect ? KVsmTableEnd+DepthWords()+KVsmPageMetaWords(Pages)
+			: KVsmHeaderWords) : 0;
+		return Directional+LocalCaptureBytes(Inspect);
 	}
 	[[nodiscard]] bool operator==(const FVsmBudget&) const noexcept = default;
 };
@@ -118,7 +290,41 @@ struct FVsmFrame
 	U64 CacheSerial{};
 	/// True when the host invalidated the persistent cache for this frame.
 	bool InvalidateCache{};
+	// Local-light VSM graph handles. All default-invalid when local shadows
+	// are disabled, so no local buffer is allocated for pre-existing frames.
+	FRDGBufferHandle LocalMeta, LocalDepth, LocalArguments, LocalPageMeta;
+	/// True when the host invalidated the persistent local static cache.
+	bool LocalInvalidateCache{};
 	[[nodiscard]] bool operator==(const FVsmFrame&) const noexcept = default;
+};
+
+struct FVsmLocalReport
+{
+	/// Header word meanings are documented by KVsmLocalHeader* constants:
+	/// 0 version, 1 fault, 2 physical pages, 3 task clusters, 4 active
+	/// shadow-casting local lights, 5 active faces, 6 primary requests,
+	/// 7 mapped pages, 8/53 static dirty, 9/57 dynamic dirty, 10/58 static
+	/// hits, 11 overflow pages, 12 tasks, 13 ancestor requests, 14 skipped
+	/// lights, 16 raster writes, 17 raster rejections, 37 normal bias,
+	/// 38 filter type, 44 completion finalization, 45 cache flags, 46 new
+	/// requests, 47 cache hits, 48 invalidated pages, 49 retained pages,
+	/// 50..51 frame serial, 52 newly allocated pages, 60 merged pages.
+	std::array<U32,KVsmLocalHeaderWords> Header{};
+	/// Inspection only. Meta includes header, light/face records, the complete
+	/// local page table and compacted tasks. Depth is both persistent slices.
+	std::vector<U32> Meta, Depth, PageMeta;
+	U32 Fault{};
+	U32 LocalLights{};
+	U32 LocalFaces{};
+	U32 MappedPages{};
+	U32 OverflowPages{};
+	U32 RequestedPages{};
+	U32 CacheHits{};
+	U32 StaticDirtyPages{};
+	U32 DynamicDirtyPages{};
+	U32 MergedPages{};
+	U32 SkippedLights{};
+	U32 Tasks{};
 };
 
 struct FVsmReport
@@ -141,5 +347,7 @@ struct FVsmReport
 	// entry. Physical pages are the complete persistent pool. PageMeta is
 	// header, physical page metadata and the eviction list.
 	std::vector<U32> Meta, Depth, PageMeta;
+	/// Local Point/Spot VSM report. Empty when LocalLightShadows is disabled.
+	FVsmLocalReport Local;
 };
 } // namespace Maho::GpuScene

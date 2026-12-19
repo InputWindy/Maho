@@ -500,6 +500,9 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		!std::isfinite(Budget.Vsm.SmrtSourceAngleDegrees) || Budget.Vsm.SmrtSourceAngleDegrees<0 ||
 		Budget.Vsm.SmrtSourceAngleDegrees>60 ||
 		(Budget.IndirectLighting && !Budget.ShadowVisibility) ||
+		(Budget.ForwardTranslucent && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
+		(Budget.ForwardTranslucent && (!Budget.Translucent.MaxVertices || !Budget.Translucent.MaxIndices ||
+			!Budget.Translucent.MaxItems)) ||
 		(Budget.TemporalAA && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
 		(Budget.TemporalAA && (!std::isfinite(Budget.ExposureScale) || Budget.ExposureScale<0.0f ||
 			Budget.TaaJitterPhases<1 || Budget.TaaJitterPhases>KPostProcessMaxJitterPhases)) ||
@@ -604,6 +607,15 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 				return false;
 			}
 		}
+		if (Budget.ForwardTranslucent)
+		{
+			auto& Translucent = TranslucentPasses.emplace_back(Service->CreateTranslucentPass());
+			if (!Translucent || !Translucent->Initialize(Budget.Translucent,Error))
+			{
+				if (Error.empty()) Error = "Forward translucency initialization failed";
+				return false;
+			}
+		}
 	}
 	if (bAtmosphere)
 	{
@@ -644,7 +656,7 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		Atmosphere->SetParams(Budget.AtmosphereParams);
 		Atmosphere->SetHeightFogParams(Budget.HeightFog);
 	}
-	if (Budget.TemporalAA || bAtmosphere)
+	if (Budget.TemporalAA || bAtmosphere || Budget.ForwardTranslucent)
 	{
 		GpuScene::FFrameExportDesc Export;
 		Export.ExposureScale = Budget.ExposureScale;
@@ -735,6 +747,8 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	RestorePostParameters = false;
 	PreviousPostParameters = {};
 	TaaPrevious.clear();
+	for (auto& Translucent : TranslucentPasses) if (Translucent && !Translucent->Close()) Lanes = false;
+	TranslucentPasses.clear();
 	for (auto& Occlusion : OcclusionEvaluators) if (Occlusion && !Occlusion->Close()) Lanes = false;
 	OcclusionEvaluators.clear();
 	for (auto& Indirect : IndirectEvaluators) if (Indirect && !Indirect->Close()) Lanes = false;
@@ -882,12 +896,34 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 								return false;
 							if (Views.SkyAtmosphere || Views.VolumetricFog)
 							{
-								if (!RecordAtmosphere(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I))
-									return false;
+								FRDGTextureHandle Color{}, ExportDepth{};
+								if (!RecordAtmosphere(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I,
+									Color,ExportDepth)) return false;
+								if (Views.ForwardTranslucent && Request.TranslucentInput)
+								{
+									FRDGTextureHandle OutColor{};
+									if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
+										Color,ExportDepth,OutColor)) return false;
+									Color = OutColor;
+								}
+								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,
+									Request,Frame,I,Color,ExportDepth)) return false;
 							}
-							else if (Views.TemporalAA &&
-								!RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I,{},{}))
-								return false;
+							else if (Views.TemporalAA || (Views.ForwardTranslucent && Request.TranslucentInput))
+							{
+								FRDGTextureHandle Color{}, ExportDepth{};
+								if (!RecordFrameExport(Builder,Camera,Depth,Indirect,Request,Frame,I,
+									Color,ExportDepth)) return false;
+								if (Views.ForwardTranslucent && Request.TranslucentInput)
+								{
+									FRDGTextureHandle OutColor{};
+									if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
+										Color,ExportDepth,OutColor)) return false;
+									Color = OutColor;
+								}
+								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,Depth,Indirect,
+									Request,Frame,I,Color,ExportDepth)) return false;
+							}
 						}
 					}
 				}
@@ -912,6 +948,7 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 		Failure = "Temporal AA resources are not initialized";
 		return false;
 	}
+	(void)Indirect; // the exported colour already carries the indirect composite
 	if (ViewIndex>=Frame.TaaViews.size() || ViewIndex>=Frame.Vertices.size())
 	{
 		Failure = "Temporal AA view publication is not prepared";
@@ -933,32 +970,16 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	VelocityDesc.Format = ERHIFormat::R16G16_SFloat;
 	VelocityDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
 	VelocityDesc.DebugName = "Scene.Taa.Velocity";
-	FRDGTextureHandle HdrColor = ExportedColor;
-	FRDGTextureHandle DepthTexture = ExportedDepth;
-	// A caller that already ran the shared FrameExport (the atmosphere path)
-	// hands both targets in; TAA then owns only its LDR + velocity targets.
-	const bool bExported = HdrColor.IsValid() && DepthTexture.IsValid();
-	if (!bExported)
+	const FRDGTextureHandle HdrColor = ExportedColor;
+	const FRDGTextureHandle DepthTexture = ExportedDepth;
+	if (!HdrColor.IsValid() || !DepthTexture.IsValid())
 	{
-		FRHITextureDesc ColorDesc;
-		ColorDesc.Width = Camera.Width;
-		ColorDesc.Height = Camera.Height;
-		ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
-		ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
-		ColorDesc.DebugName = "Scene.Taa.HdrColor";
-		FRHITextureDesc DepthDesc;
-		DepthDesc.Width = Camera.Width;
-		DepthDesc.Height = Camera.Height;
-		DepthDesc.Format = ERHIFormat::R32_SFloat;
-		DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
-		DepthDesc.DebugName = "Scene.Taa.Depth";
-		HdrColor = Graph.CreateTransientTexture(ColorDesc);
-		DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+		Failure = "Temporal AA requires the exported colour and depth targets";
+		return false;
 	}
 	const auto LdrColor = Graph.CreateTransientTexture(LdrDesc);
 	const auto VelocityTexture = Graph.CreateTransientTexture(VelocityDesc);
-	if (!HdrColor.IsValid() || !DepthTexture.IsValid() || !LdrColor.IsValid() ||
-		!VelocityTexture.IsValid())
+	if (!LdrColor.IsValid() || !VelocityTexture.IsValid())
 	{
 		Failure = "Temporal AA transient texture budget exhausted";
 		return false;
@@ -990,11 +1011,6 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	TaaPublication.Width = Camera.Width;
 	TaaPublication.Height = Camera.Height;
 	TaaPublication.bValid = true;
-	// The export reads the exact Depth / Indirect publications of this
-	// camera and scales the linear irradiance to a binary16-safe range.
-	if (!bExported && !FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,
-		Views.ExposureScale,Failure))
-		return false;
 	// Per-pixel screen velocity for the resolve in this same graph. The
 	// visibility buffer and the scene table publish the winning instance of
 	// every pixel, so covered pixels carry their exact world-space motion and
@@ -1054,10 +1070,83 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 	return true;
 }
 
+bool FRenderScenePipeline::RecordFrameExport(IRDGBuilder& Graph, const GpuScene::FView& Camera,
+	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect,
+	const FSceneRequest&, FSceneSubmission&, std::size_t, FRDGTextureHandle& OutColor,
+	FRDGTextureHandle& OutDepth)
+{
+	if (!FrameExport)
+	{
+		Failure = "Frame export resources are not initialized";
+		return false;
+	}
+	FRHITextureDesc ColorDesc;
+	ColorDesc.Width = Camera.Width;
+	ColorDesc.Height = Camera.Height;
+	ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+	ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "Scene.Taa.HdrColor";
+	FRHITextureDesc DepthDesc;
+	DepthDesc.Width = Camera.Width;
+	DepthDesc.Height = Camera.Height;
+	DepthDesc.Format = ERHIFormat::R32_SFloat;
+	DepthDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
+	DepthDesc.DebugName = "Scene.Taa.Depth";
+	const auto Color = Graph.CreateTransientTexture(ColorDesc);
+	const auto DepthTexture = Graph.CreateTransientTexture(DepthDesc);
+	if (!Color.IsValid() || !DepthTexture.IsValid())
+	{
+		Failure = "Frame export transient texture budget exhausted";
+		return false;
+	}
+	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,Color,DepthTexture,Views.ExposureScale,Failure))
+		return false;
+	OutColor = Color;
+	OutDepth = DepthTexture;
+	return true;
+}
+
+bool FRenderScenePipeline::RecordTranslucent(IRDGBuilder& Graph, std::size_t Slot,
+	const GpuScene::FView& Camera, const FSceneRequest& Request, FSceneSubmission& Frame,
+	std::size_t ViewIndex, FRDGTextureHandle ColorIn, FRDGTextureHandle DepthIn,
+	FRDGTextureHandle& OutColor)
+{
+	if (!Views.ForwardTranslucent || !Request.TranslucentInput || ViewIndex>=TranslucentPasses.size() ||
+		ViewIndex>=Frame.TranslucentViews.size())
+	{
+		Failure = "Translucent view publication is not prepared";
+		return false;
+	}
+	if (!ColorIn.IsValid() || !DepthIn.IsValid())
+	{
+		Failure = "Translucent pass requires an exported colour and depth";
+		return false;
+	}
+	FRHITextureDesc ColorDesc;
+	ColorDesc.Width = Camera.Width;
+	ColorDesc.Height = Camera.Height;
+	ColorDesc.Format = ERHIFormat::R16G16B16A16_SFloat;
+	ColorDesc.Usage = ERHITextureUsage::Storage | ERHITextureUsage::ColorAttachment
+		| ERHITextureUsage::Sampled;
+	ColorDesc.DebugName = "Scene.Translucent.Color";
+	const auto Color = Graph.CreateTransientTexture(ColorDesc);
+	if (!Color.IsValid())
+	{
+		Failure = "Translucent transient texture budget exhausted";
+		return false;
+	}
+	auto& Publication = Frame.TranslucentViews[ViewIndex];
+	if (!TranslucentPasses[ViewIndex]->Record(Graph,Slot,Camera,ColorIn,DepthIn,Color,*Request.TranslucentInput,
+		Publication,Failure))
+		return false;
+	OutColor = Color;
+	return true;
+}
+
 bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot,
 	const GpuScene::FView& Camera, const GpuScene::FDepthFrame& Depth,
 	const GpuScene::FIndirectFrame& Indirect, const FSceneRequest& Request, FSceneSubmission& Frame,
-	std::size_t ViewIndex)
+	std::size_t ViewIndex, FRDGTextureHandle& OutColor, FRDGTextureHandle& OutDepth)
 {
 	if (!Atmosphere || !Atmosphere->IsInitialized() || !FrameExport)
 	{
@@ -1260,9 +1349,8 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 		Failure = "Atmosphere pass recording failed";
 		return false;
 	}
-	if (Views.TemporalAA
-		&& !RecordTaa(Graph,Slot,Camera,Depth,Indirect,Request,Frame,ViewIndex,FoggedHdr,DepthTexture))
-		return false;
+	OutColor = FoggedHdr;
+	OutDepth = DepthTexture;
 	return true;
 }
 
@@ -1337,6 +1425,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			Out.ScreenSpaceOcclusions.resize(Out.ViewIds.size());
 		if (Views.TemporalAA) Out.TaaViews.resize(Out.ViewIds.size());
 		if (Views.SkyAtmosphere || Views.VolumetricFog) Out.AtmosphereViews.resize(Out.ViewIds.size());
+		if (Views.ForwardTranslucent) Out.TranslucentViews.resize(Out.ViewIds.size());
 		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
 			Request.SurfaceConsumers || Request.DirectConsumers || Request.IndirectConsumers || Request.Consumers;
 		Out.Batch = Flow.Next();
@@ -1370,10 +1459,12 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		(Views.ScreenSpaceOcclusion.AnyEnabled() &&
 			!AccumulateScenePlan(Out.Planned,GpuScene::ScreenSpaceOcclusionPlan(Views.ScreenSpaceOcclusion),
 				Out.ScreenSpaceOcclusions.size())) ||
-		((AtmospherePasses || Views.TemporalAA) &&
+		((AtmospherePasses || Views.TemporalAA || Views.ForwardTranslucent) &&
 			(!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
 			 !AccumulateScenePlan(Out.Planned,FRDGPlan{0,ExportTextures,ExportPasses},
 				Out.IndirectLights.size()))) ||
+		(Views.ForwardTranslucent &&
+			!AccumulateScenePlan(Out.Planned,GpuScene::TranslucentPlan(),Out.IndirectLights.size())) ||
 		(Views.TemporalAA &&
 			!AccumulateScenePlan(Out.Planned,GpuScene::MotionVectorPlan(),Out.IndirectLights.size())) ||
 		!AccumulateScenePlan(Out.Planned,Request.ConsumerPlan))

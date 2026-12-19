@@ -45,8 +45,15 @@ inline constexpr U32 KShadowPixelWords = 15; // followed by requested bitsets an
 [[nodiscard]] inline constexpr FRDGPlan DirectPlan(bool ShadowVisibility=false,FVsmBudget Vsm={})
 {
 	// Reset, prepare and consume plus the persistent VSM cache passes.
-	if (ShadowVisibility && Vsm.Pages) return {14,0,22};
-	return ShadowVisibility?FRDGPlan{8,0,7}:FRDGPlan{4,0,4};
+	FRDGPlan Plan = (ShadowVisibility && Vsm.Pages) ? FRDGPlan{14,0,22}
+		: (ShadowVisibility ? FRDGPlan{8,0,7} : FRDGPlan{4,0,4});
+	// Local Point/Spot VSM is opt-in and adds only its own buffers/passes.
+	if (Vsm.LocalLightShadows && Vsm.LocalPages)
+	{
+		Plan.Buffers += 6;
+		Plan.Passes += 12;
+	}
+	return Plan;
 }
 
 namespace Detail::Direct { struct FDirectRecording; }

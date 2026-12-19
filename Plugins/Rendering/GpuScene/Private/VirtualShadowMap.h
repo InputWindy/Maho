@@ -145,7 +145,8 @@ struct FVirtualShadowMap
 		if (!V.Meta.IsValid() || !V.Depth.IsValid() || !V.PageMeta.IsValid() || !V.Arguments.IsValid() ||
 			!Upload.Buffer.IsValid())
 			return false;
-		const U32 CacheFlags = (V.Budget.StaticCache?1u:0u)|(V.InvalidateCache?2u:0u);
+		const U32 CacheFlags = (V.Budget.StaticCache?1u:0u)|(V.InvalidateCache?2u:0u)|
+			(V.Budget.LocalLightShadows?4u:0u);
 		const U32 SerialLo = static_cast<U32>(V.CacheSerial);
 		const U32 SerialHi = static_cast<U32>(V.CacheSerial>>32);
 		const bool FillInvalidations = Upload.Count==0;
