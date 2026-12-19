@@ -96,10 +96,15 @@ maho_add_plugin(
 		Public/Atmosphere/IAtmosphere.h
 		Private/AtmosphereMath.h
 		Private/AtmosphereShaders.h
+		Private/AtmosphereIbl.h
 		# Shader sources: pure GLSL, embedded at build time into `Shaders/<VarName>.glsl.h` (see the
 		# `maho_embed_shaders` call below). Listed for IDE grouping only.
 		Private/Shaders/KApplyFogFragmentBody.glsl
 		Private/Shaders/KAerialPerspectiveBody.glsl
+		Private/Shaders/KAtmosphereIblCaptureBody.glsl
+		Private/Shaders/KAtmosphereIblDiffuseShBody.glsl
+		Private/Shaders/KAtmosphereIblDownsampleBody.glsl
+		Private/Shaders/KAtmosphereIblPrefilterBody.glsl
 		Private/Shaders/KFroxelIntegrateBody.glsl
 		Private/Shaders/KFroxelScatterBody.glsl
 		Private/Shaders/KFroxelSpatialBody.glsl
@@ -121,10 +126,12 @@ maho_add_plugin(
 		# run-time text search. HEADERS is IDE grouping only -- the generation is attached by
 		# the `maho_generate_ubo_layout(...)` call at the bottom of this file.
 		Private/Shaders/Blocks/AtmosphereFrame.block
+		Private/Shaders/Blocks/AtmosphereIbl.block
 		Private/Shaders/Blocks/AtmosphereLut.block
 		Private/Shaders/Blocks/AtmosphereVolume.block
 	SOURCES
 		Private/AtmosphereModule.cpp
+		Private/AtmosphereIbl.cpp
 	INTERFACE_DEPS
 		Math
 		RHI.Interfaces
@@ -183,4 +190,7 @@ maho_generate_ubo_layout(TARGET Atmosphere
 		# The LUT-bake block (`FAtmosphereLutUniforms`, 112 B) the three LUT kernels declare at slot 0.
 		Private/Shaders/Blocks/AtmosphereLut.block
 		# The Wave 2B.2 volume block (`FAtmosphereVolumeGpuParams`, 112 B) at slot 1.
-		Private/Shaders/Blocks/AtmosphereVolume.block)
+		Private/Shaders/Blocks/AtmosphereVolume.block
+		# The Wave 2A real-time sky IBL SSBO (`FAtmosphereIblGpuBuffer`, 160 B, `buffer` std430 at
+		# binding 12 == KStorageBufferBindingBase).
+		Private/Shaders/Blocks/AtmosphereIbl.block)

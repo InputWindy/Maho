@@ -1,0 +1,3 @@
+block SsrTemporalDepth buffer readonly binding 14 cppprefix SsrTemporalDepth;
+
+uint Words[] as temporalDepth;

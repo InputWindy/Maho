@@ -1,0 +1,3 @@
+block ReflectionPyramid buffer readonly binding 13 cppprefix ReflectionPyramid;
+
+uint Words[] as reflectPyramid;

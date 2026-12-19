@@ -1,0 +1,3 @@
+block ReflectionDepth buffer readonly binding 12 cppprefix ReflectionDepth;
+
+uint Words[] as reflectDepth;

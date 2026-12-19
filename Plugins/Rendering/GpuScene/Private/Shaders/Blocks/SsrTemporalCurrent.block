@@ -1,0 +1,3 @@
+block SsrTemporalCurrent buffer readonly binding 12 cppprefix SsrTemporalCurrent;
+
+uint Words[] as temporalCurrent;

@@ -1,0 +1,3 @@
+block SsrOutput buffer writeonly binding 18 cppprefix SsrOutput;
+
+uint Words[] as ssrOut;

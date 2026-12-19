@@ -11,6 +11,7 @@
 #include <GpuScene/IIndirectLighting.h>
 #include <GpuScene/ILightGrid.h>
 #include <GpuScene/IScreenSpaceOcclusion.h>
+#include <GpuScene/IScreenSpaceReflections.h>
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/ViewStreaming.h>
 #include <PostProcess/IPostProcess.h>
@@ -264,6 +265,9 @@ struct FSceneSubmission
 	// Atmosphere/fog publications of this submission's cameras, committed to
 	// the cross-frame table only when the receipt is accepted.
 	std::vector<FAtmosphereViewState> AtmosphereViews;
+	// Screen-space reflections / SSGI publications of this submission's
+	// cameras in camera order. Empty when both mechanisms are disabled.
+	std::vector<GpuScene::FScreenSpaceReflectionsFrame> ScreenSpaceReflections;
 };
 
 struct FSceneFeedback
@@ -278,6 +282,7 @@ struct FSceneFeedback
 	std::vector<GpuScene::FDirectResult> DirectLights;
 	std::vector<GpuScene::FIndirectResult> IndirectLights;
 	std::vector<GpuScene::FScreenSpaceOcclusionResult> ScreenSpaceOcclusions;
+	std::vector<GpuScene::FScreenSpaceReflectionsResult> ScreenSpaceReflections;
 	TextureGpu::FStreamStats TextureSelection;
 };
 
@@ -339,6 +344,16 @@ struct FSceneViewBudget
 	FFroxelFogConfig FroxelFog{};
 	/// Temporal reprojection inside the Froxel volume (single-view frames).
 	bool VolumetricFogTemporal = true;
+	/// Hi-Z screen-space reflections with a specular IBL fallback and single
+	/// bounce screen-space diffuse indirect. Off by default: no evaluator, no
+	/// pass, no allocation and every pre-existing frame stays byte identical.
+	/// Appended after every existing field so aggregate initializers keep their
+	/// order.
+	GpuScene::FScreenSpaceReflectionsDesc ScreenSpaceReflections{};
+	/// Real-time sky IBL produced by the Atmosphere service (SH9, prefiltered
+	/// GGX cubemap, split-sum BRDF LUT). Off by default: the Atmosphere config
+	/// keeps its default-off IBL and no extra resource is created.
+	FAtmosphereIblConfig AtmosphereIbl{};
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -390,6 +405,16 @@ private:
 		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex);
 	void RouteDepths(FSceneSubmission&) const;
 	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);
+	// The screen-space reflection descriptor of this frame: the caller's IBL
+	// configuration plus, when the Atmosphere IBL is enabled, the service's
+	// persistent SH / prefilter cubemap / BRDF LUT handles. With no caller IBL
+	// and no Atmosphere IBL, the analytic sky fallback from `Sky` is used.
+	GpuScene::FScreenSpaceReflectionsDesc ReflectionDesc(
+		const std::optional<GpuScene::FSkySource>& Sky) const;
+	// Updates the Atmosphere LUTs and the sky IBL in one pass. Only used when
+	// the IBL is enabled without the sky/fog passes (an atmosphere frame calls
+	// the same update inside Atmosphere.Compose).
+	bool RecordAtmosphereIbl(IRDGBuilder&, std::size_t Slot);
 
 	IRHI& Rhi;
 	IRenderService& Render;
@@ -441,5 +466,9 @@ private:
 	const FSceneRequest* Input{};
 	FSceneSubmission* Current{};
 	std::string Failure;
+	std::vector<std::unique_ptr<GpuScene::IScreenSpaceReflections>> ReflectionEvaluators;
+	// Last accepted camera per view: the reflection temporal history projects
+	// this frame's world positions with the previous camera's matrices.
+	std::map<U32,GpuScene::FView> ReflectionPrevious;
 };
 } // namespace Maho

@@ -1,0 +1,12 @@
+block SsrTemporalWork as ssrTemporalParams cppprefix SsrTemporalWork binding 0;
+
+vec4 PrevRight;      # previous frame camera right axis
+vec4 PrevUp;         # previous frame camera up axis
+vec4 PrevForward;    # previous frame camera forward axis
+vec4 PrevCameraPos;  # previous frame camera world position
+vec4 PrevProjection; # x ScaleX, y ScaleY, z DepthA, w DepthB of the previous camera
+vec4 PrevJitterNdc;  # xy = +2 * PrevJitterPixels / Extent
+vec4 CameraPos;      # current frame camera world position
+vec4 CurrentProjection; # x ScaleX, y ScaleY, z DepthA, w DepthB of the current camera
+vec4 Params;         # x BlendWeight, y DepthThreshold, z ResetHistory, w HistoryValid
+uvec4 Extent;        # x Width, y Height, z View, w reserved

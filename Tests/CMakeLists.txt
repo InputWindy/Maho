@@ -568,3 +568,23 @@ maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Priva
 
 # ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
 maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
+
+# ── Wave 2A: real-time sky IBL, Hi-Z SSR and single-bounce SSGI ───────────────────────────────────
+maho_add_contract_test("GpuScene.IblShAndPrefilter"          Private/ScreenSpaceReflectionsGiTests.cpp)
+maho_add_contract_test("GpuScene.SsrMirrorHitAndIblFallback" Private/ScreenSpaceReflectionsGiTests.cpp)
+maho_add_contract_test("GpuScene.SsgiColorBleedBounce"       Private/ScreenSpaceReflectionsGiTests.cpp)
+maho_add_contract_test("GpuScene.SsrSsgiDisabledEquivalence" Private/ScreenSpaceReflectionsGiTests.cpp)
+
+# The off-switch equivalence case drives the project-side scene pipeline, whose
+# implementation is not part of the host executable the case links against.
+target_sources(MahoEngineContractTests PRIVATE
+	"${CMAKE_SOURCE_DIR}/Projects/DefaultGame/App/MahoGamePlayer/Private/RenderScenePipeline.cpp")
+
+# ── Wave 2A / MSVC Debug COFF section limit ──────────────────────────────────────────────────────
+#
+# `ScreenSpaceReflectionsGiTests.cpp` compiles four device-level Wave 2A cases in one translation
+# unit; in `runtime-debug` the COMDAT section count of that object exceeds the classic COFF limit
+# (MSVC `error C1128`, "number of sections exceeded object file format limit: compile with /bigobj").
+# `/bigobj` raises the object-file section limit; it suppresses no diagnostic, so R5/R6 are untouched.
+set_source_files_properties(Private/ScreenSpaceReflectionsGiTests.cpp PROPERTIES
+	COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")

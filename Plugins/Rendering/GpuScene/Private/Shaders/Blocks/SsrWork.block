@@ -1,0 +1,20 @@
+block SsrWork as ssrParams cppprefix SsrWork binding 0;
+
+vec4 Right;             # camera right axis in world space
+vec4 Up;                # camera up axis
+vec4 Forward;           # camera forward axis (the DepthRaster forward-positive convention)
+vec4 CameraPos;         # xyz world camera position from the depth publication
+vec4 Projection;        # x ScaleX, y ScaleY, z DepthA, w DepthB of the depth publication
+vec4 JitterNdc;         # xy = +2 * JitterPixels / Extent
+vec4 MaterialBaseColor; # rgb default base color, w unused
+vec4 MaterialDefaults;  # x default roughness, y default metallic, z default specular, w normal bias
+vec4 SkyUpper;          # rgb analytic upper-hemisphere radiance, w unused
+vec4 SkyLower;          # rgb analytic lower-hemisphere radiance, w unused
+vec4 SsrParams;         # x MaxRoughness, y Intensity, z Thickness, w SlopeCompareToleranceScale
+vec4 SsrParams2;        # x MaxMip, y IblIntensity, z reserved, w reserved
+uvec4 Extent;           # x Width, y Height, z NumRays, w NumSteps
+uvec4 ViewInfo;         # x View, y PyramidLevels, z FrameIndex, w CountCovered
+uvec4 Flags;            # x MaterialBufferValid, y HasCubemap, z HasBrdfLut, w HasSkySh
+uvec4 Flags2;           # x AnalyticSkyPresent, yzw reserved
+uvec4 SnapLo;           # scene, geometry, texture, revision (low words)
+uvec4 SnapHi;           # scene, geometry, texture, revision (high words)

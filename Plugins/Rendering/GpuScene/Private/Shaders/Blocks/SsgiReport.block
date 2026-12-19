@@ -1,0 +1,3 @@
+block SsgiReport buffer binding 18 cppprefix SsgiReport;
+
+uint Words[] as ssgiReport;

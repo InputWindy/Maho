@@ -190,6 +190,7 @@ class IIndirectLighting;
 class IFrameExport;
 class IMotionVectorExport;
 class IScreenSpaceOcclusion;
+class IScreenSpaceReflections;
 
 class IGpuSceneV16
 {
@@ -212,6 +213,9 @@ public:
 	/// Appended after every existing factory method. See
 	/// GpuScene/IScreenSpaceOcclusion.h.
 	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceOcclusion> CreateScreenSpaceOcclusion() = 0;
+	/// Appended after every existing factory method. See
+	/// GpuScene/IScreenSpaceReflections.h.
+	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceReflections> CreateScreenSpaceReflections() = 0;
 };
 using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene

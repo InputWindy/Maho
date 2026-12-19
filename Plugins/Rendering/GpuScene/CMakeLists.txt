@@ -5,7 +5,7 @@ maho_add_plugin(
 		Public/GpuScene/ILightScene.h Public/GpuScene/ILightGrid.h Public/GpuScene/ISurfaceResolve.h
 		Public/GpuScene/IVirtualShadowMap.h Public/GpuScene/IDirectLighting.h Public/GpuScene/IIndirectLighting.h
 		Public/GpuScene/IFrameExport.h Public/GpuScene/IMotionVectorExport.h
-		Public/GpuScene/IScreenSpaceOcclusion.h
+		Public/GpuScene/IScreenSpaceOcclusion.h Public/GpuScene/IScreenSpaceReflections.h
 	SOURCES Private/GpuSceneModule.cpp Private/ScenePublication.h Private/SceneScatter.h Private/VertexFactory.cpp
 		Private/VertexDispatch.h Private/ViewCulling.h Private/DepthRaster.cpp Private/DepthPasses.h Private/DepthHistory.h Private/DepthBins.h
 		Private/DepthPublication.h Private/LightScene.cpp Private/LightPublication.h
@@ -16,6 +16,8 @@ maho_add_plugin(
 		Private/FrameExport.cpp Private/MotionVectorExport.cpp
 		Private/ScreenSpaceOcclusionPublication.h Private/ScreenSpaceOcclusionPasses.h
 		Private/ScreenSpaceOcclusion.cpp
+		Private/ScreenSpaceReflectionsPublication.h Private/ScreenSpaceReflectionsPasses.h
+		Private/ScreenSpaceReflections.cpp
 	INTERFACE_DEPS Math GeometryGpu.Interfaces TextureGpu.Interfaces
 	PRIVATE_DEPS ShaderProgram.Interfaces
 )
@@ -128,4 +130,26 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/IndirectOcclusionWork.block
 	Private/Shaders/Blocks/IndirectAo.block
 	Private/Shaders/Blocks/IndirectShadowTerms.block
-	Private/Shaders/Blocks/IndirectContact.block)
+	Private/Shaders/Blocks/IndirectContact.block
+	Private/Shaders/Blocks/SsrWork.block
+	Private/Shaders/Blocks/SsgiWork.block
+	Private/Shaders/Blocks/SsrTemporalWork.block
+	Private/Shaders/Blocks/ReflectionDepth.block
+	Private/Shaders/Blocks/ReflectionPyramid.block
+	Private/Shaders/Blocks/ReflectionSurface.block
+	Private/Shaders/Blocks/ReflectionRadiance.block
+	Private/Shaders/Blocks/ReflectionMaterial.block
+	Private/Shaders/Blocks/SsrSkySh.block
+	Private/Shaders/Blocks/SsrOutput.block
+	Private/Shaders/Blocks/SsrReport.block
+	Private/Shaders/Blocks/SsgiOutput.block
+	Private/Shaders/Blocks/SsgiReport.block
+	Private/Shaders/Blocks/SsrResetReport.block
+	Private/Shaders/Blocks/SsrTemporalCurrent.block
+	Private/Shaders/Blocks/SsrTemporalHistory.block
+	Private/Shaders/Blocks/SsrTemporalDepth.block
+	Private/Shaders/Blocks/SsrTemporalSurface.block
+	Private/Shaders/Blocks/SsrTemporalPrevDepth.block
+	Private/Shaders/Blocks/SsrTemporalHistoryOut.block
+	Private/Shaders/Blocks/SsrTemporalOutput.block
+	Private/Shaders/Blocks/SsrTemporalPrevDepthOut.block)

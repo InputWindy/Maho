@@ -1,0 +1,3 @@
+block SsrResetReport buffer binding 12 cppprefix SsrResetReport;
+
+uint Words[] as ssrResetWords;
