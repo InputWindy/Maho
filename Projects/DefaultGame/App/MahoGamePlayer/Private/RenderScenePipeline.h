@@ -18,6 +18,8 @@
 #include <TextureGpu/TextureStream.h>
 #include <ProjectImporter/RenderGpuSceneWorld.h>
 
+#include "QualityPreset.h"
+
 #include <map>
 #include <optional>
 
@@ -156,6 +158,10 @@ struct FTaaViewState
 	FVec2 JitterPixels{};
 	std::uint32_t Width{}, Height{};
 	bool bValid{};
+	// APPENDED for the true low-resolution TSR path: the output extent is `Width x Height`, while the
+	// evidence the resolve reconstructed from was rendered at `InternalWidth x InternalHeight`. A
+	// change of EITHER pair invalidates the history (a resolution change is a cut in effect).
+	std::uint32_t InternalWidth{}, InternalHeight{};
 };
 
 /// One view's last ACCEPTED atmosphere publication (camera projection plus the
@@ -339,6 +345,25 @@ struct FSceneViewBudget
 	FFroxelFogConfig FroxelFog{};
 	/// Temporal reprojection inside the Froxel volume (single-view frames).
 	bool VolumetricFogTemporal = true;
+	/// True low-resolution TSR: the raster / depth / HZB / light-grid / surface / screen-space
+	/// occlusion / direct / indirect / atmosphere / motion-vector passes render at
+	/// `PostProcessTsrInternalExtent(Camera.Width, Camera.Height, RenderScale)` and only the temporal
+	/// resolve + LDR output stay at the full camera extent. `1.0` (the default) is the historical
+	/// full-resolution path, byte for byte. A scale below 1.0 requires `TemporalAA` and
+	/// `TemporalAAType == Tsr`.
+	float RenderScale = 1.0f;
+	/// When set, `PostProcessParamsOverride` (rather than the historical `MakeTaaParams`) is published
+	/// to `IPostProcessService::SetParams`. `Default` callers leave it false and keep the exact old
+	/// parameters.
+	bool bUsePostProcessParamsOverride = false;
+	/// The complete override block; `Tsr.RenderScale` and `AntiAliasingType` are synchronised to the
+	/// budget's own `RenderScale` / `TemporalAAType` when it is applied.
+	FPostProcessParams PostProcessParamsOverride{};
+	/// Quality-preset handshake: `Aaa` asks the pipeline for the full cinematic post-process block
+	/// (built from `ApplyQualityPresetToPostProcess`) instead of `MakeTaaParams`. Default false.
+	bool bUseQualityPresetPostProcess = false;
+	/// The preset whose post-process block is built when `bUseQualityPresetPostProcess` is set.
+	EQualityPresetType QualityPreset = EQualityPresetType::Default;
 };
 
 enum class ESceneSubmissionType { Submitted, Rejected, Failed };
@@ -383,10 +408,12 @@ private:
 	void ReleaseResources(IRHI&) override;
 	void SetupPasses(IRDGBuilder&, const FFrameAdvance&) override;
 	bool Record(IRDGBuilder&, std::size_t Slot, const FSceneRequest&, FSceneSubmission&);
-	bool RecordTaa(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
+	bool RecordTaa(IRDGBuilder&, std::size_t Slot, const GpuScene::FView& Camera,
+		const GpuScene::FView& OutputCamera, const GpuScene::FDepthFrame&,
 		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex,
 		FRDGTextureHandle ExportedColor, FRDGTextureHandle ExportedDepth);
-	bool RecordAtmosphere(IRDGBuilder&, std::size_t Slot, const GpuScene::FView&, const GpuScene::FDepthFrame&,
+	bool RecordAtmosphere(IRDGBuilder&, std::size_t Slot, const GpuScene::FView& Camera,
+		const GpuScene::FView& OutputCamera, const GpuScene::FDepthFrame&,
 		const GpuScene::FIndirectFrame&, const FSceneRequest&, FSceneSubmission&, std::size_t ViewIndex);
 	void RouteDepths(FSceneSubmission&) const;
 	bool AcceptFeedback(const FSceneSubmission&, FSceneFeedback&, std::string&);

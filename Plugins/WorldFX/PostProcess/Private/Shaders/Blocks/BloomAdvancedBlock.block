@@ -1,0 +1,32 @@
+# =============================================================================================
+# BloomAdvancedBlock.block -- THE single source of truth for the WAVE 2C physically-based Bloom
+# controls: `BloomAdvancedBlock as uBloomAdv` at `set 0, binding 1`, std140, two vec4 rows.
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/BloomAdvancedBlock.block)` emits
+#
+#   KBloomAdvancedBinding           1 -- the descriptor slot the shader declares
+#   KBloomAdvancedBlockBytes       32 -- the whole block (two vec4 rows)
+#   KBloomAdvancedOffset_Control    0 / Span 16
+#   KBloomAdvancedOffset_Reserved  16 / Span 16
+#   KBloomAdvancedBlockGlsl         the declaration, every member `layout(offset = N)`
+#
+# WHY A NEW BLOCK AND NOT A FIELD IN `PostProcessBlock`:
+#   The 224-byte `uPost` block is a FROZEN ABI that every pre-existing consumer and regression suite
+#   pins with `static_assert`/`offsetof`. The physical Bloom needs three facts the legacy block does not
+#   carry (and must not grow to carry): the scatter of the convex tent upsample, the energy-conserving
+#   composite fraction, and whether the threshold is applied in the eye-adapted domain. They live in
+#   their own row, bound at `binding 1` exactly like `LensBlock`, so the prefilter / upsample / tone-map
+#   composite can read them without touching one byte of `uPost`.
+#
+# CONTROL ROW
+#   x = BloomScatter               0 .. 1, convex upsample weight (`0` fine only, `1` coarse only)
+#   y = composite fraction         `clamp(BloomIntensity, 0, 1)` -- the energy-conserving split
+#                                  `Scene * (1 - f) + Bloom * f` (UE `BloomFinalizeApplyConstants.usf`)
+#   z = physical Bloom enabled      0 / 1 (selects the energy-conserving composite in the tone map)
+#   w = exposure-aware threshold    0 / 1 (`Luminance(scene) * Exposure`, UE `PostProcessBloom.usf:58-66`)
+# =============================================================================================
+block BloomAdvancedBlock as uBloomAdv cppprefix BloomAdvanced glslprefix uBloomAdv binding 1;
+
+vec4 Control;   # x = scatter, y = composite fraction, z = physical bloom enabled, w = exposure-aware threshold
+vec4 Reserved;  # reserved for a future Bloom control (kept 16-byte aligned)

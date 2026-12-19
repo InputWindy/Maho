@@ -1,0 +1,43 @@
+# =============================================================================================
+# ColorGradingBlock.block -- THE single source of truth for the WAVE 2C ACES + 32^3 3D LUT bake:
+# `ColorGradingBlock as uColorGrading` at `set 0, binding 0`, std140, nine vec4 rows (144 B).
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/ColorGradingBlock.block)` emits
+#
+#   KColorGradingBinding           0 -- the descriptor slot the shader declares
+#   KColorGradingBlockBytes      144 -- the whole block (nine vec4 rows)
+#   KColorGradingOffset_<Field>      -- per-field std140 byte offset
+#   KColorGradingSpan_<Field>        -- per-field byte span
+#   KColorGradingBlockGlsl           the declaration, every member `layout(offset = N)`
+#
+# WHY A NEW BLOCK: `PostProcess.CombineLUT` is a compute kernel that is NOT the legacy per-pixel chain.
+# It bakes UE 5.6's `PostProcessCombineLUTs.usf` order -- LogToLin, Bradford WhiteBalance, sRGB_2_AP1,
+# ExpandGamut, AP1 ColorCorrect, BlueCorrect, the complete AP0/AP1 `FilmToneMap`, BlueCorrectInv,
+# AP1_2_sRGB and LinearToSrgb -- into a 32x32x32 RGBA16F texture. The legacy `uPost` block carries the
+# display-linear AgX/ACES/Reinhard and ASC-CDL weights; those are a DIFFERENT colour model and cannot
+# carry the AP1 grading + film inputs. This block owns the bake inputs, and the tone-map fragment only
+# samples the baked texture (it never re-derives the grading).
+#
+# FIELD ROWS (UE `PostProcessCombineLUTs.cpp:156-202` / `Scene.cpp:372-416` defaults)
+#   WhiteBalance : x = WhiteTemp (Kelvin), y = WhiteTint, z = bIsTemperatureWhiteBalance (1 = true), w = reserved
+#   Saturation   : AP1 ColorCorrect saturation, rgb = per-channel, w = global multiplier
+#   Contrast     : AP1 ColorCorrect contrast,   rgb = per-channel, w = global multiplier
+#   Gamma        : AP1 ColorCorrect gamma,      rgb = per-channel, w = global multiplier
+#   Gain         : AP1 ColorCorrect gain,       rgb = per-channel, w = global multiplier
+#   Offset       : AP1 ColorCorrect offset,     rgb = per-channel, w = global additive offset
+#   Film         : x = slope, y = toe, z = shoulder, w = black clip
+#   FilmExtra    : x = white clip, y = BlueCorrection, z = ExpandGamut, w = ToneCurveAmount
+#   Misc         : x = LutSize (32), y = output device (0 = sRGB), z = reserved, w = reserved
+# =============================================================================================
+block ColorGradingBlock as uColorGrading cppprefix ColorGrading glslprefix uColorGrading binding 0;
+
+vec4 WhiteBalance;  # x = WhiteTemp, y = WhiteTint, z = bIsTemperatureWhiteBalance, w = reserved
+vec4 Saturation;    # AP1 ColorCorrect saturation (rgb = per-channel, w = global)
+vec4 Contrast;      # AP1 ColorCorrect contrast
+vec4 Gamma;         # AP1 ColorCorrect gamma
+vec4 Gain;          # AP1 ColorCorrect gain
+vec4 Offset;        # AP1 ColorCorrect offset
+vec4 Film;          # x = slope, y = toe, z = shoulder, w = black clip
+vec4 FilmExtra;     # x = white clip, y = BlueCorrection, z = ExpandGamut, w = ToneCurveAmount
+vec4 Misc;          # x = LUT size, y = output device (0 = sRGB), z = reserved, w = reserved

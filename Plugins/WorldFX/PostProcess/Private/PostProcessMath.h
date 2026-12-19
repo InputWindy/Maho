@@ -894,4 +894,427 @@ inline constexpr float KAgxMaxLog2 = 8.0f;
 	return (((Focal * Focal) / (FStop * (std::max)(LimitMm, 1.0e-6f))) + Focal) * 0.001f;
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// WAVE 2C: the UE 5.6 post-processing CPU mirrors (physical Bloom, exact histogram exposure, ACES LUT)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+//
+// Every function here is the CPU half of a GLSL function in `KPostProcessMathGlsl.glsl`, so a
+// device-less test can grade the exact arithmetic the GPU runs. The sources (all UE 5.6, relative):
+//   `Engine/Shaders/Private/PostProcessHistogramCommon.ush:128-219`
+//   `Engine/Shaders/Private/TonemapCommon.ush:105-310,529-610`
+//   `Engine/Shaders/Private/ACES/ACESCommon.ush:17-299`
+//   `Engine/Shaders/Private/GammaCorrectionCommon.ush:80-110`
+//   `Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessEyeAdaptation.cpp:489-517`
+
+/// @brief The ACES AP1 luma weights (`AP1_RGB2Y`).
+inline constexpr float KPostProcessAp1Luma[3] = { 0.2722287168f, 0.6740817658f, 0.0536895174f };
+
+/// @brief `sRGB_2_AP1 = XYZ_2_AP1 * D65_2_D60_CAT * sRGB_2_XYZ` (row-major, `M * v`).
+inline constexpr float KPostProcessSrgbToAp1[3][3] = {
+	{ 0.6130974024f, 0.3395231461f, 0.0473794514f },
+	{ 0.0701937225f, 0.9163538791f, 0.0134523986f },
+	{ 0.0206155929f, 0.1095697729f, 0.8698146341f } };
+
+/// @brief `AP1_2_sRGB = XYZ_2_sRGB * D60_2_D65_CAT * AP1_2_XYZ` (row-major, `M * v`).
+inline constexpr float KPostProcessAp1ToSrgb[3][3] = {
+	{ 1.7050509926f, -0.6217921205f, -0.0832588722f },
+	{ -0.1302564175f, 1.1408047365f, -0.0105483190f },
+	{ -0.0240033568f, -0.1289689761f, 1.1529723328f } };
+
+/// @brief `AP0_2_AP1` (`ACESCommon.ush`).
+inline constexpr float KPostProcessAp0ToAp1[3][3] = {
+	{ 1.4514393161f, -0.2365107469f, -0.2149285693f },
+	{ -0.0765537734f, 1.1762296998f, -0.0996759264f },
+	{ 0.0083161484f, -0.0060324498f, 0.9977163014f } };
+
+/// @brief `AP1_2_AP0` (`ACESCommon.ush`).
+inline constexpr float KPostProcessAp1ToAp0[3][3] = {
+	{ 0.6954522414f, 0.1406786965f, 0.1638690622f },
+	{ 0.0447945634f, 0.8596711185f, 0.0955343182f },
+	{ -0.0055258826f, 0.0040252103f, 1.0015006723f } };
+
+/// @brief `XYZ_2_AP1` (`ACESCommon.ush`).
+inline constexpr float KPostProcessXyzToAp1[3][3] = {
+	{ 1.6410233797f, -0.3248032942f, -0.2364246952f },
+	{ -0.6636628587f, 1.6153315917f, 0.0167563477f },
+	{ 0.0117218943f, -0.0082844420f, 0.9883948585f } };
+
+/// @brief `sRGB_2_XYZ` (`ACESCommon.ush`).
+inline constexpr float KPostProcessSrgbToXyz[3][3] = {
+	{ 0.4123907993f, 0.3575843394f, 0.1804807884f },
+	{ 0.2126390059f, 0.7151686788f, 0.0721923154f },
+	{ 0.0193308187f, 0.1191947798f, 0.9505321522f } };
+
+/// @brief `XYZ_2_sRGB` (`ACESCommon.ush`).
+inline constexpr float KPostProcessXyzToSrgb[3][3] = {
+	{ 3.2409699419f, -1.5373831776f, -0.4986107603f },
+	{ -0.9692436363f, 1.8759675015f, 0.0415550574f },
+	{ 0.0556300797f, -0.2039769589f, 1.0569715142f } };
+
+/// @brief `D65_2_D60_CAT` (Bradford) from `ACESCommon.ush`.
+inline constexpr float KPostProcessD65ToD60[3][3] = {
+	{ 1.0130349146f, 0.0061052578f, -0.0149709436f },
+	{ 0.0076982301f, 0.9981633521f, -0.0050320385f },
+	{ -0.0028413174f, 0.0046851567f, 0.9245061375f } };
+
+/// @brief `D60_2_D65_CAT` (Bradford) from `ACESCommon.ush`.
+inline constexpr float KPostProcessD60ToD65[3][3] = {
+	{ 0.9872240087f, -0.0061132286f, 0.0159532883f },
+	{ -0.0075983718f, 1.0018614847f, 0.0053300358f },
+	{ 0.0030725771f, -0.0050959615f, 1.0816806031f } };
+
+/// @brief `LogToLin(L) = exp2((L - 444/1023) * 14) * 0.18` (UE `GammaCorrectionCommon.ush:80-95`).
+[[nodiscard]] inline FVec3 LogToLin(const FVec3& LogColor) noexcept
+{
+	const auto Channel = [](float Value) noexcept
+	{
+		return std::exp2((Value - (444.0f / 1023.0f)) * 14.0f) * 0.18f;
+	};
+	return FVec3{ Channel(LogColor.X), Channel(LogColor.Y), Channel(LogColor.Z) };
+}
+
+/// @brief `LinToLog(x) = saturate(log2(x) / 14 - log2(0.18) / 14 + 444/1023)`.
+[[nodiscard]] inline FVec3 LinToLog(const FVec3& LinearColor) noexcept
+{
+	const auto Channel = [](float Value) noexcept
+	{
+		const float Encoded = (std::log2((std::max)(Value, 1.0e-20f)) / 14.0f)
+			- (std::log2(0.18f) / 14.0f) + (444.0f / 1023.0f);
+		return (std::max)(0.0f, (std::min)(Encoded, 1.0f));
+	};
+	return FVec3{ Channel(LinearColor.X), Channel(LinearColor.Y), Channel(LinearColor.Z) };
+}
+
+// ── The ACES RRT helpers (`ACESCommon.ush:146-299`) ──────────────────────────────────────────────
+
+[[nodiscard]] inline float AcesRgbToSaturation(const FVec3& Rgb) noexcept
+{
+	const float MinRgb = (std::min)((std::min)(Rgb.X, Rgb.Y), Rgb.Z);
+	const float MaxRgb = (std::max)((std::max)(Rgb.X, Rgb.Y), Rgb.Z);
+	return ((std::max)(MaxRgb, 1.0e-10f) - (std::max)(MinRgb, 1.0e-10f))
+		/ (std::max)(MaxRgb, 1.0e-2f);
+}
+
+[[nodiscard]] inline float AcesRgbToYc(const FVec3& Rgb, float RadiusWeight = 1.75f) noexcept
+{
+	const float Chroma = std::sqrt((std::max)(0.0f,
+		Rgb.Z * (Rgb.Z - Rgb.Y) + Rgb.Y * (Rgb.Y - Rgb.X) + Rgb.X * (Rgb.X - Rgb.Z)));
+	return (Rgb.Z + Rgb.Y + Rgb.X + RadiusWeight * Chroma) / 3.0f;
+}
+
+[[nodiscard]] inline float AcesSigmoidShaper(float X) noexcept
+{
+	const float T = (std::max)(1.0f - std::fabs(0.5f * X), 0.0f);
+	const float Sign = (X > 0.0f) ? 1.0f : ((X < 0.0f) ? -1.0f : 0.0f);
+	return 0.5f * (1.0f + Sign * (1.0f - T * T));
+}
+
+[[nodiscard]] inline float AcesGlowForward(float YcIn, float GlowGainIn, float GlowMid) noexcept
+{
+	if (YcIn <= (2.0f / 3.0f) * GlowMid)
+	{
+		return GlowGainIn;
+	}
+	if (YcIn >= 2.0f * GlowMid)
+	{
+		return 0.0f;
+	}
+	return GlowGainIn * ((GlowMid / (std::max)(YcIn, 1.0e-8f)) - 0.5f);
+}
+
+[[nodiscard]] inline float AcesRgbToHue(const FVec3& Rgb) noexcept
+{
+	float Hue = 0.0f;
+	if (!(Rgb.X == Rgb.Y && Rgb.Y == Rgb.Z))
+	{
+		const float KDegree = 180.0f / 3.14159265358979323846f;
+		Hue = KDegree * std::atan2(1.7320508075688772f * (Rgb.Y - Rgb.Z),
+			2.0f * Rgb.X - Rgb.Y - Rgb.Z);
+	}
+	if (Hue < 0.0f)
+	{
+		Hue += 360.0f;
+	}
+	return (std::max)(0.0f, (std::min)(Hue, 360.0f));
+}
+
+[[nodiscard]] inline float AcesCenterHue(float Hue, float CenterHue) noexcept
+{
+	float Centered = Hue - CenterHue;
+	if (Centered < -180.0f)
+	{
+		Centered += 360.0f;
+	}
+	else if (Centered > 180.0f)
+	{
+		Centered -= 360.0f;
+	}
+	return Centered;
+}
+
+/// @brief UE 5.6 `FilmToneMap` in AP1 (`TonemapCommon.ush:105-220`), with the AP0 glow/red modifiers.
+///
+/// The five film segments are the SAME arithmetic the legacy `PostProcessFilmCurve` wraps; what this
+/// version adds is the part the legacy wrapper never had: the input is ALREADY AP1 (no sRGB conversion),
+/// the RRT glow/red modifiers run in AP0 before the pre-desaturation, and the output stays AP1. The LUT
+/// bake calls this once per texel and then converts to the display gamut / device encoding itself.
+[[nodiscard]] inline FVec3 FilmToneMapAP1(const FVec3& LinearColor, float FilmSlope, float FilmToe,
+	float FilmShoulder, float FilmBlackClip, float FilmWhiteClip) noexcept
+{
+	const float Slope = (std::max)(FilmSlope, 1.0e-3f);
+	const float Toe = (std::max)(0.0f, (std::min)(FilmToe, 1.0f));
+	const float Shoulder = (std::max)(0.0f, (std::min)(FilmShoulder, 1.0f));
+	const float BlackClip = (std::max)(0.0f, (std::min)(FilmBlackClip, 1.0f));
+	const float WhiteClip = (std::max)(0.0f, (std::min)(FilmWhiteClip, 1.0f));
+
+	// AP1 -> AP0, glow, red modifier, back to AP1 (UE `TonemapCommon.ush:153-199`).
+	FVec3 ColorAP0 = Multiply3x3(KPostProcessAp1ToAp0, LinearColor);
+	const float Saturation = AcesRgbToSaturation(ColorAP0);
+	const float YcIn = AcesRgbToYc(ColorAP0, 1.75f);
+	const float Shaper = AcesSigmoidShaper((Saturation - 0.4f) / 0.2f);
+	const float AddedGlow = 1.0f + AcesGlowForward(YcIn, 0.05f * Shaper, 0.08f);
+	ColorAP0 = ColorAP0 * AddedGlow;
+
+	{
+		const float Hue = AcesRgbToHue(ColorAP0);
+		const float Centered = AcesCenterHue(Hue, 0.0f);
+		const float Inner = (std::max)(0.0f, (std::min)(1.0f - std::fabs(2.0f * Centered / 135.0f), 1.0f));
+		const float HueWeight = Inner * Inner * (3.0f - 2.0f * Inner) * Inner * Inner * (3.0f - 2.0f * Inner);
+		ColorAP0.X += HueWeight * Saturation * (0.03f - ColorAP0.X) * (1.0f - 0.82f);
+	}
+
+	FVec3 Working = Multiply3x3(KPostProcessAp0ToAp1, ColorAP0);
+	Working = FVec3{ (std::max)(Working.X, 0.0f), (std::max)(Working.Y, 0.0f),
+		(std::max)(Working.Z, 0.0f) };
+	{
+		const float Luma = Working.X * KPostProcessAp1Luma[0] + Working.Y * KPostProcessAp1Luma[1]
+			+ Working.Z * KPostProcessAp1Luma[2];
+		Working = FVec3{ Luma + (Working.X - Luma) * 0.96f, Luma + (Working.Y - Luma) * 0.96f,
+			Luma + (Working.Z - Luma) * 0.96f };
+	}
+
+	const float ToeScale = (std::max)(1.0f + BlackClip - Toe, 1.0e-4f);
+	const float ShoulderScale = (std::max)(1.0f + WhiteClip - Shoulder, 1.0e-4f);
+	const float InMatch = 0.18f;
+	const float OutMatch = 0.18f;
+	float ToeMatch = 0.0f;
+	if (Toe > 0.8f)
+	{
+		ToeMatch = (1.0f - Toe - OutMatch) / Slope + std::log10(InMatch);
+	}
+	else
+	{
+		const float Bt = (OutMatch + BlackClip) / ToeScale - 1.0f;
+		const float Ratio = (1.0f + Bt) / (std::max)(1.0f - Bt, 1.0e-6f);
+		ToeMatch = std::log10(InMatch)
+			- 0.5f * std::log((std::max)(Ratio, 1.0e-6f)) * (ToeScale / Slope);
+	}
+	const float StraightMatch = (1.0f - Toe) / Slope - ToeMatch;
+	const float ShoulderMatch = Shoulder / Slope - StraightMatch;
+
+	const auto Channel = [=](float Value) noexcept
+	{
+		const float LogColor = std::log10((std::max)(Value, 1.0e-8f));
+		const float Straight = Slope * (LogColor + StraightMatch);
+		const float ToeColor = -BlackClip + (2.0f * ToeScale)
+			/ (1.0f + std::exp((-2.0f * Slope / ToeScale) * (LogColor - ToeMatch)));
+		const float ShoulderColor = (1.0f + WhiteClip) - (2.0f * ShoulderScale)
+			/ (1.0f + std::exp((2.0f * Slope / ShoulderScale) * (LogColor - ShoulderMatch)));
+		const float ToeSelected = (LogColor < ToeMatch) ? ToeColor : Straight;
+		const float ShoulderSelected = (LogColor > ShoulderMatch) ? ShoulderColor : Straight;
+		const float RawT = (LogColor - ToeMatch) / (ShoulderMatch - ToeMatch);
+		float T = (std::max)(0.0f, (std::min)(RawT, 1.0f));
+		T = (ShoulderMatch < ToeMatch) ? (1.0f - T) : T;
+		T = (3.0f - 2.0f * T) * T * T;
+		return ToeSelected + (ShoulderSelected - ToeSelected) * T;
+	};
+	FVec3 Tone = FVec3{ Channel(Working.X), Channel(Working.Y), Channel(Working.Z) };
+	{
+		const float Luma = Tone.X * KPostProcessAp1Luma[0] + Tone.Y * KPostProcessAp1Luma[1]
+			+ Tone.Z * KPostProcessAp1Luma[2];
+		Tone = FVec3{ Luma + (Tone.X - Luma) * 0.93f, Luma + (Tone.Y - Luma) * 0.93f,
+			Luma + (Tone.Z - Luma) * 0.93f };
+	}
+	return FVec3{ (std::max)(Tone.X, 0.0f), (std::max)(Tone.Y, 0.0f), (std::max)(Tone.Z, 0.0f) };
+}
+
+/// @overload -- the film segments read from `Params` (same clamps the GPU block applies).
+[[nodiscard]] inline FVec3 FilmToneMapAP1(const FVec3& LinearColor,
+	const FPostProcessParams& Params) noexcept
+{
+	return FilmToneMapAP1(LinearColor, Params.FilmSlope, Params.FilmToe, Params.FilmShoulder,
+		Params.FilmBlackClip, Params.FilmWhiteClip);
+}
+
+/// @brief The energy-conserving Bloom composite: `Scene * (1 - f) + Bloom * f`, `f` clamped to `[0,1]`.
+[[nodiscard]] inline FVec3 PhysicalBloomBlend(const FVec3& Scene, const FVec3& Bloom,
+	float Fraction) noexcept
+{
+	const float F = (std::max)(0.0f, (std::min)(Fraction, 1.0f));
+	return FVec3{ Scene.X * (1.0f - F) + Bloom.X * F, Scene.Y * (1.0f - F) + Bloom.Y * F,
+		Scene.Z * (1.0f - F) + Bloom.Z * F };
+}
+
+/// @brief UE 5.6 `ExponentialUpM/DownM` (`PostProcessEyeAdaptation.cpp:489-505`).
+///
+/// `StartTime = StartDistance / max(Speed, 0.001)`, `M = (1/60) / ((1 - exp2(-(1/60) * Speed)) * StartTime)`.
+/// A zero speed has `1 - exp2(0) == 0`; the reference would divide by zero, so this returns `1` for the
+/// degenerate case (the exponential branch already has `Factor == 0` there, so M is never observable).
+[[nodiscard]] inline float UeEyeAdaptationM(float Speed, float StartDistance) noexcept
+{
+	const float FrameTimeEps = 1.0f / 60.0f;
+	const float SafeSpeed = (std::max)(Speed, 0.0f);
+	const float StartTime = (std::max)(StartDistance, 0.0f) / (std::max)(SafeSpeed, 0.001f);
+	const float Factor = 1.0f - std::exp2(-FrameTimeEps * SafeSpeed);
+	const float Denom = Factor * StartTime;
+	if (!(Denom > 1.0e-8f))
+	{
+		return 1.0f;
+	}
+	const float M = FrameTimeEps / Denom;
+	return std::isfinite(M) ? M : 1.0f;
+}
+
+/// @brief The two adjacent histogram buckets and their fractional weights (UE `Histogram.usf:155-181`).
+struct FUeHistogramContribution
+{
+	std::uint32_t Bucket0 = 0;
+	std::uint32_t Bucket1 = 0;
+	float Weight0 = 0.0f;
+	float Weight1 = 0.0f;
+};
+
+/// @brief The two-bucket fractional histogram distribution of one luminance.
+[[nodiscard]] inline FUeHistogramContribution UeHistogramWeights(float LuminanceValue, float MinLog,
+	float MaxLog, std::uint32_t BinCount, float BlackBucketInfluence) noexcept
+{
+	FUeHistogramContribution Result;
+	if (BinCount == 0u)
+	{
+		return Result;
+	}
+	const float Span = (std::max)(MaxLog - MinLog, 1.0e-4f);
+	float Position = 0.0f;
+	if (LuminanceValue > 0.0f && std::isfinite(LuminanceValue))
+	{
+		Position = (std::max)(0.0f, (std::min)((std::log2(LuminanceValue) - MinLog) / Span, 1.0f));
+	}
+	const float F = Position * static_cast<float>(BinCount - 1u);
+	Result.Bucket0 = (std::min)(static_cast<std::uint32_t>((std::max)(F, 0.0f)), BinCount - 1u);
+	Result.Bucket1 = (std::min)(Result.Bucket0 + 1u, BinCount - 1u);
+	Result.Weight1 = F - static_cast<float>(Result.Bucket0);
+	Result.Weight0 = 1.0f - Result.Weight1;
+	if (Result.Bucket0 == 0u)
+	{
+		Result.Weight0 *= (std::max)(0.0f, (std::min)(BlackBucketInfluence, 1.0f));
+	}
+	return Result;
+}
+
+/// @brief The fixed-point weight the GPU histogram atomically adds (`round(weight * 256)`).
+[[nodiscard]] inline std::uint32_t UeHistogramFixedWeight(float Weight) noexcept
+{
+	const float Clamped = (std::max)(0.0f, (std::min)(Weight, 1.0f));
+	return static_cast<std::uint32_t>(std::lround(Clamped * 256.0f));
+}
+
+/// @brief UE 5.6 pixel-percentile `log2` luminance (`PostProcessHistogramCommon.ush:128-156`).
+///
+/// The weights are `uint` histogram accumulators. The window `[LowPercent, HighPercent]` is a fraction
+/// of the TOTAL weight and is clipped bin by bin: the low end removes `min(v, MinFraction)` from each
+/// bin and carries the remainder, the high end does the same. The bucket representative is `i/(N-1)`,
+/// NOT `(i+0.5)/N` -- that exact point is what keeps the exposure on UE's curve.
+[[nodiscard]] inline bool UeHistogramAverageLogLuminance(std::span<const std::uint32_t> Bins,
+	float MinLog, float MaxLog, float LowPercent, float HighPercent, float& OutAverageLogLuminance) noexcept
+{
+	OutAverageLogLuminance = 0.0f;
+	if (Bins.empty())
+	{
+		return false;
+	}
+	double Total = 0.0;
+	for (const std::uint32_t Value : Bins)
+	{
+		Total += static_cast<double>(Value);
+	}
+	if (!(Total > 0.0))
+	{
+		return false;
+	}
+	const float ClampedLow = (std::max)(0.0f, (std::min)(LowPercent, 1.0f));
+	const float ClampedHigh = (std::max)(0.0f, (std::min)(HighPercent, 1.0f));
+	double MinFraction = static_cast<double>(ClampedLow) * Total;
+	double MaxFraction = static_cast<double>(ClampedHigh) * Total;
+	double SumLog = 0.0;
+	double SumWeight = 0.0;
+	const std::uint32_t Count = static_cast<std::uint32_t>(Bins.size());
+	const float Span = (std::max)(MaxLog - MinLog, 1.0e-4f);
+	for (std::uint32_t Index = 0u; Index < Count; ++Index)
+	{
+		double Value = static_cast<double>(Bins[Index]);
+		const double LowSub = (std::min)(Value, MinFraction);
+		Value -= LowSub;
+		MinFraction -= LowSub;
+		MaxFraction -= LowSub;
+		Value = (std::min)(Value, MaxFraction);
+		MaxFraction -= Value;
+		const float Position = static_cast<float>(Index) / static_cast<float>((std::max)(Count - 1u, 1u));
+		const double LogLum = static_cast<double>(MinLog) + static_cast<double>(Position)
+			* static_cast<double>(Span);
+		SumLog += LogLum * Value;
+		SumWeight += Value;
+	}
+	if (!(SumWeight > 0.0))
+	{
+		return false;
+	}
+	OutAverageLogLuminance = static_cast<float>(SumLog / (std::max)(1.0e-4, SumWeight));
+	return true;
+}
+
+/// @overload -- reads the histogram window and percentiles from `Params`.
+[[nodiscard]] inline bool UeHistogramAverageLogLuminance(std::span<const std::uint32_t> Bins,
+	const FPostProcessParams& Params, float& OutAverageLogLuminance) noexcept
+{
+	return UeHistogramAverageLogLuminance(Bins, Params.MinLogLuminance, Params.MaxLogLuminance,
+		Params.LowPercent, Params.HighPercent, OutAverageLogLuminance);
+}
+
+/// @brief UE 5.6 asymmetric eye adaptation (`PostProcessHistogramCommon.ush:176-219`).
+///
+/// `|LogDiff| > StartDistance` uses the LINEAR branch (the eye has not reached the transition point, so
+/// exposure moves `dt * Speed` stops, no overshoot); otherwise the EXPONENTIAL branch uses the 2-based
+/// factor `1 - exp2(-dt * Speed)` multiplied by the CPU-solved derivative modifier `M`. `ForceTarget`
+/// snaps (camera cut / manual / invalid window) -- it is the same condition as the old `Timing.y`.
+[[nodiscard]] inline float UeComputeEyeAdaptation(float OldExposure, float TargetExposure,
+	float DeltaTimeSeconds, float SpeedUp, float SpeedDown, float StartDistance, float MUp, float MDown,
+	bool bForceTarget) noexcept
+{
+	const float OldLog = std::log2((std::max)(OldExposure, 1.0e-6f));
+	const float TargetLog = std::log2((std::max)(TargetExposure, 1.0e-6f));
+	const float LogDiff = TargetLog - OldLog;
+	const float Speed = (LogDiff > 0.0f) ? (std::max)(SpeedUp, 0.0f) : (std::max)(SpeedDown, 0.0f);
+	const float M = (LogDiff > 0.0f) ? MUp : MDown;
+	const float Delta = (std::max)(DeltaTimeSeconds, 0.0f);
+
+	const float ExpFactor = 1.0f - std::exp2(-Delta * Speed);
+	const float ExpLog = OldLog + LogDiff * ExpFactor * M;
+	const float Offset = Delta * Speed;
+	const float LinLog = (OldLog < TargetLog) ? (std::min)(TargetLog, OldLog + Offset)
+		: (std::max)(TargetLog, OldLog - Offset);
+	const float AdaptedLog = (std::fabs(LogDiff) > StartDistance) ? LinLog : ExpLog;
+	const float Adapted = std::exp2(AdaptedLog);
+	return bForceTarget ? TargetExposure : Adapted;
+}
+
+/// @overload -- the MUp/MDown modifiers are solved from `Params` exactly as the GPU block upload does.
+[[nodiscard]] inline float UeComputeEyeAdaptation(float OldExposure, float TargetExposure,
+	float DeltaTimeSeconds, const FPostProcessParams& Params, bool bForceTarget) noexcept
+{
+	const float StartDistance = (std::max)(Params.EyeAdaptationStartDistance, 0.0f);
+	return UeComputeEyeAdaptation(OldExposure, TargetExposure, DeltaTimeSeconds, Params.AdaptSpeedUp,
+		Params.AdaptSpeedDown, StartDistance, UeEyeAdaptationM(Params.AdaptSpeedUp, StartDistance),
+		UeEyeAdaptationM(Params.AdaptSpeedDown, StartDistance), bForceTarget);
+}
+
 } // namespace Maho::PostProcessDetail

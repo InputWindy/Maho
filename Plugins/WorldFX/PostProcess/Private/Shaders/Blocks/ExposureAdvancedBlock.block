@@ -1,0 +1,36 @@
+# =============================================================================================
+# ExposureAdvancedBlock.block -- THE single source of truth for the WAVE 2C UE 5.6 histogram
+# auto-exposure controls: `ExposureAdvancedBlock as uExpAdv` at `set 0, binding 1`, std140, two vec4
+# rows.
+#
+# `maho_generate_ubo_layout(TARGET PostProcess BLOCKS
+#     Private/Shaders/Blocks/ExposureAdvancedBlock.block)` emits
+#
+#   KExposureAdvancedBinding           1 -- the descriptor slot the shader declares
+#   KExposureAdvancedBlockBytes       32 -- the whole block (two vec4 rows)
+#   KExposureAdvancedOffset_Adapt      0 / Span 16
+#   KExposureAdvancedOffset_Misc      16 / Span 16
+#   KExposureAdvancedBlockGlsl         the declaration, every member `layout(offset = N)`
+#
+# WHY A NEW BLOCK: the 224-byte `uPost` block is FROZEN. The UE 5.6 adaptation needs the two derivatives
+# `MUp` / `MDown` the CPU solves from `AutoExposureSpeedUp/Down` and `StartDistance` (UE
+# `PostProcessEyeAdaptation.cpp:489-505`), the linear/exponential switch distance and the black-bucket
+# influence -- none of which belong in `uPostAdaptation` (whose `z`/`w` are the legacy natural-log
+# speeds). The new histogram and adaptation kernels read `uPost` at slot 0 and this block at slot 1.
+#
+# ADAPT ROW (UE `PostProcessEyeAdaptation.cpp:503-517`)
+#   x = MUp                        derivative modifier for the exponential "getting brighter" branch
+#   y = MDown                      derivative modifier for the exponential "getting darker" branch
+#   z = StartDistance              stop distance at which the linear branch takes over (default 1.5)
+#   w = BlackHistogramBucketInfluence   weight of histogram bucket 0 (default 0.0)
+#
+# MISC ROW
+#   x = ForceTarget                0 / 1: snap straight to the target (first frame / cut / manual / invalid)
+#   y = UseUeMode                  0 / 1: the UE 5.6 two-bucket histogram + exp2 adaptation is armed
+#   z = Reserved0
+#   w = Reserved1
+# =============================================================================================
+block ExposureAdvancedBlock as uExpAdv cppprefix ExposureAdvanced glslprefix uExpAdv binding 1;
+
+vec4 Adapt;  # x = MUp, y = MDown, z = StartDistance, w = BlackHistogramBucketInfluence
+vec4 Misc;   # x = ForceTarget, y = UseUeMode, z = Reserved0, w = Reserved1

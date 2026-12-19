@@ -50,10 +50,11 @@
 # header-only `.Interfaces` targets here is a forward reference the configure order already satisfies.
 
 # ── GLSL source separation (docs/MAHO_SHADER_SOURCE_SEPARATION_PLAN.md, contract 1.1) ────────────
-# The 18 shaders of this plugin are pure `.glsl` files under `Private/Shaders/` and
-# `Public/PostProcess/Shaders/`. The FILE STEM IS THE C++ VARIABLE NAME (`KTransmittanceBody.glsl` ->
-# `inline constexpr const char* KTransmittanceBody`), and `maho_embed_shaders(TARGET PostProcess)` below
-# generates `Shaders/<VarName>.glsl.h` into the build tree at build time. The C++ side is unchanged
+# The 24 shaders of this plugin are pure `.glsl` files under `Private/Shaders/` and
+# `Public/PostProcess/Shaders/` (18 pre-WAVE-2C + 6 WAVE 2C). The FILE STEM IS THE C++ VARIABLE NAME
+# (`KTransmittanceBody.glsl` -> `inline constexpr const char* KTransmittanceBody`), and
+# `maho_embed_shaders(TARGET PostProcess)` below generates `Shaders/<VarName>.glsl.h` into the build
+# tree at build time. The C++ side is unchanged
 # apart from the `#include` PATH (the old short names became the variable names), and the declared
 # TYPE stays the default `const char*` because every part table here views one of these as a
 # `std::string_view` and the legacy oracles still `std::char_traits<char>::length(KX)` them --
@@ -131,6 +132,13 @@ maho_add_plugin(
 		Private/Shaders/KToneMapFragmentBody.glsl
 		Private/Shaders/KTsrComputeBody.glsl
 		Private/Shaders/KUpsampleTentGlsl.glsl
+		# WAVE 2C: physical Bloom, UE 5.6 histogram auto-exposure, ACES 32^3 LUT bake + LUT tone map.
+		Private/Shaders/KBloomPrefilterPhysicalBody.glsl
+		Private/Shaders/KBloomUpsamplePhysicalBody.glsl
+		Private/Shaders/KHistogramUeBody.glsl
+		Private/Shaders/KExposureAdaptUeBody.glsl
+		Private/Shaders/KCombineLutBody.glsl
+		Private/Shaders/KToneMapLutFragmentBody.glsl
 		Public/PostProcess/Shaders/KPostProcessGlsl.glsl
 		Public/PostProcess/Shaders/KPostProcessLensGlsl.glsl
 		Public/PostProcess/Shaders/KPostProcessMathGlsl.glsl
@@ -155,6 +163,10 @@ maho_add_plugin(
 		Private/Shaders/Blocks/HistogramBuffer.block
 		Private/Shaders/Blocks/ExposureBuffer.block
 		Private/Shaders/Blocks/ExposureReadBuffer.block
+		# WAVE 2C: three NEW blocks (the eight above stay byte-identical).
+		Private/Shaders/Blocks/BloomAdvancedBlock.block
+		Private/Shaders/Blocks/ExposureAdvancedBlock.block
+		Private/Shaders/Blocks/ColorGradingBlock.block
 	SOURCES
 		Private/PostProcessModule.cpp
 	INTERFACE_DEPS
@@ -168,7 +180,7 @@ maho_add_plugin(
 		Log.Interfaces
 )
 
-# Generate `Shaders/<VarName>.glsl.h` for the 18 kernels above. The generated headers are reached
+# Generate `Shaders/<VarName>.glsl.h` for the 24 kernels above. The generated headers are reached
 # from this plugin's own `Public/` and `Private/` headers, so the function also exports the build-side
 # include directory through `PostProcess.Interfaces`: that is what lets a consuming target resolve
 # `#include "Shaders/<VarName>.glsl.h"` out of its own `-I` list. `const char*` (the default) is
@@ -227,4 +239,9 @@ maho_generate_ubo_layout(TARGET PostProcess
 		Private/Shaders/Blocks/HistogramBuffer.block
 		# The 16 B exposure row: read-write at slot 13 (adapt) and `readonly` at slot 12 (tone map).
 		Private/Shaders/Blocks/ExposureBuffer.block
-		Private/Shaders/Blocks/ExposureReadBuffer.block)
+		Private/Shaders/Blocks/ExposureReadBuffer.block
+		# WAVE 2C: the physical-Bloom controls (binding 1), the exact histogram controls (binding 1) and
+		# the ACES LUT bake inputs (binding 0, no `uPost` in that pipeline).
+		Private/Shaders/Blocks/BloomAdvancedBlock.block
+		Private/Shaders/Blocks/ExposureAdvancedBlock.block
+		Private/Shaders/Blocks/ColorGradingBlock.block)

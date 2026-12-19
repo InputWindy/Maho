@@ -4,14 +4,19 @@
 #include "VertexFactoryInspection.h"
 #include "GeometryDemandOptions.h"
 #include "LightInspection.h"
+#include "QualityPreset.h"
 
 #include <PostProcess/IPostProcess.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Maho::Inspection
@@ -23,6 +28,118 @@ namespace VF = GpuScene;
 using FDemand = GeometryGpu::FDemand;
 using FClosure = GeometryGpu::FClosure;
 constexpr U32 KReferenceView = 1; // Installed-cut inspection without a camera.
+
+// ── Minimal, dependency-free PNG writer for the full-resolution TAA/TSR LDR readback ─────────────
+//
+// The inspection host has raw RGBA8 bytes and needs a standard PNG a human can open; the repository's
+// only PNG writer lives inside RenderKit's swapchain capture and is not reachable from this host. A
+// stored (uncompressed) zlib stream is a valid PNG and keeps this writer tiny and exact.
+[[nodiscard]] std::uint32_t PngCrc32(const std::uint8_t* Data, std::size_t Size) noexcept
+{
+	std::uint32_t Crc = 0xFFFFFFFFu;
+	for (std::size_t Index = 0; Index < Size; ++Index)
+	{
+		Crc ^= static_cast<std::uint32_t>(Data[Index]);
+		for (int Bit = 0; Bit < 8; ++Bit)
+		{
+			Crc = (Crc & 1u) ? (0xEDB88320u ^ (Crc >> 1u)) : (Crc >> 1u);
+		}
+	}
+	return Crc ^ 0xFFFFFFFFu;
+}
+
+[[nodiscard]] std::uint32_t PngAdler32(const std::uint8_t* Data, std::size_t Size) noexcept
+{
+	std::uint32_t A = 1u;
+	std::uint32_t B = 0u;
+	for (std::size_t Index = 0; Index < Size; ++Index)
+	{
+		A = (A + Data[Index]) % 65521u;
+		B = (B + A) % 65521u;
+	}
+	return (B << 16u) | A;
+}
+
+void AppendU32BigEndian(std::vector<std::uint8_t>& Out, std::uint32_t Value)
+{
+	Out.push_back(static_cast<std::uint8_t>((Value >> 24u) & 0xFFu));
+	Out.push_back(static_cast<std::uint8_t>((Value >> 16u) & 0xFFu));
+	Out.push_back(static_cast<std::uint8_t>((Value >> 8u) & 0xFFu));
+	Out.push_back(static_cast<std::uint8_t>(Value & 0xFFu));
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>& Out, const char* Type,
+	std::span<const std::uint8_t> Data)
+{
+	AppendU32BigEndian(Out, static_cast<std::uint32_t>(Data.size()));
+	const std::size_t TypeOffset = Out.size();
+	for (int Index = 0; Index < 4; ++Index)
+	{
+		Out.push_back(static_cast<std::uint8_t>(Type[Index]));
+	}
+	Out.insert(Out.end(), Data.begin(), Data.end());
+	const std::uint32_t Crc = PngCrc32(Out.data() + TypeOffset, 4u + Data.size());
+	AppendU32BigEndian(Out, Crc);
+}
+
+[[nodiscard]] std::vector<std::uint8_t> EncodeRgba8Png(std::uint32_t Width, std::uint32_t Height,
+	std::span<const std::byte> Rgba)
+{
+	std::vector<std::uint8_t> Png;
+	if (Width == 0u || Height == 0u
+		|| Rgba.size() < static_cast<std::size_t>(Width) * static_cast<std::size_t>(Height) * 4u)
+	{
+		return Png;
+	}
+	const std::uint8_t* Pixels = reinterpret_cast<const std::uint8_t*>(Rgba.data());
+	const std::size_t RowBytes = static_cast<std::size_t>(Width) * 4u;
+	std::vector<std::uint8_t> Raw;
+	Raw.reserve((RowBytes + 1u) * static_cast<std::size_t>(Height));
+	for (std::uint32_t Row = 0; Row < Height; ++Row)
+	{
+		Raw.push_back(0u); // filter type 0 (None)
+		const std::uint8_t* Source = Pixels + (static_cast<std::size_t>(Row) * RowBytes);
+		Raw.insert(Raw.end(), Source, Source + RowBytes);
+	}
+
+	std::vector<std::uint8_t> Zlib;
+	Zlib.push_back(0x78u);
+	Zlib.push_back(0x01u); // deflate, 32 KiB window, no preset dictionary
+	std::size_t Offset = 0;
+	do
+	{
+		const std::size_t Remaining = Raw.size() - Offset;
+		const std::size_t Chunk = (std::min<std::size_t>)(Remaining, 65535u);
+		const bool bFinal = Offset + Chunk >= Raw.size();
+		Zlib.push_back(bFinal ? 1u : 0u);
+		Zlib.push_back(static_cast<std::uint8_t>(Chunk & 0xFFu));
+		Zlib.push_back(static_cast<std::uint8_t>((Chunk >> 8u) & 0xFFu));
+		const std::size_t Inverse = (~Chunk) & 0xFFFFu;
+		Zlib.push_back(static_cast<std::uint8_t>(Inverse & 0xFFu));
+		Zlib.push_back(static_cast<std::uint8_t>((Inverse >> 8u) & 0xFFu));
+		Zlib.insert(Zlib.end(), Raw.begin() + static_cast<std::ptrdiff_t>(Offset),
+			Raw.begin() + static_cast<std::ptrdiff_t>(Offset + Chunk));
+		Offset += Chunk;
+	} while (Offset < Raw.size());
+	AppendU32BigEndian(Zlib, PngAdler32(Raw.data(), Raw.size()));
+
+	static constexpr std::uint8_t KSignature[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au,
+		0x1Au, 0x0Au };
+	Png.insert(Png.end(), KSignature, KSignature + 8);
+
+	std::vector<std::uint8_t> Header;
+	AppendU32BigEndian(Header, Width);
+	AppendU32BigEndian(Header, Height);
+	Header.push_back(8u); // bit depth
+	Header.push_back(6u); // colour type RGBA
+	Header.push_back(0u); // compression
+	Header.push_back(0u); // filter
+	Header.push_back(0u); // interlace
+	AppendPngChunk(Png, "IHDR", Header);
+	AppendPngChunk(Png, "IDAT", Zlib);
+	AppendPngChunk(Png, "IEND", {});
+	return Png;
+}
 
 // Apply caller-provided changes to the isolated ECS and the last camera
 // batch after convergence. Retain camera IDs across movement and resize.
@@ -96,6 +213,13 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 	U32 TaaPhases = KPostProcessDefaultJitterPhases;
 	float TaaExposureScale = 1.0f;
 	std::string TaaDump;
+	// WAVE 2C: quality preset + true low-resolution TSR. Default = the exact pre-2C baseline.
+	EQualityPresetType QualityPreset = EQualityPresetType::Default;
+	bool bQualityPresetGiven = false;
+	float TsrRenderScale = 1.0f;
+	bool bRenderScaleGiven = false;
+	float ExplicitRenderScale = 1.0f;
+	std::string TaaLdrDump;
 	std::string SceneDir;
 	FViewSweep Sweep;
 	FDepthMotion Motion;
@@ -126,17 +250,44 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 		Sweep.Enabled = Line.Has("inspect-view-culling");
 		if (Sweep.Enabled)
 		{
+			// WAVE 2C: parse the quality preset BEFORE the flag validations below, so `--quality-preset=aaa`
+			// acts exactly as if the caller had passed every mechanism flag it enables (raster depth,
+			// occlusion, light grid, surface resolve, direct / indirect lighting, shadow visibility, TAA).
+			if (Line.Has("quality-preset"))
+			{
+				++Extras;
+				if (!ParseQualityPreset(Line.Get("quality-preset"),QualityPreset)) return false;
+				bQualityPresetGiven = true;
+			}
+			if (Line.Has("render-scale"))
+			{
+				++Extras;
+				const auto Text = Line.Get("render-scale");
+				const auto* End = Text.data()+Text.size();
+				const auto [Ptr,Ec] = std::from_chars(Text.data(),End,ExplicitRenderScale);
+				if (Ec!=std::errc{} || Ptr!=End || !std::isfinite(ExplicitRenderScale) ||
+					ExplicitRenderScale<KPostProcessTsrMinRenderScale ||
+					ExplicitRenderScale>KPostProcessTsrMaxRenderScale) return false;
+				bRenderScaleGiven = true;
+			}
+			const bool AaaPreset = QualityPreset == EQualityPresetType::Aaa;
+			const auto FlagAuto = [&](std::string_view Key,bool& Value)
+			{
+				const bool Present = Flag(Key,Value);
+				Value = Value || AaaPreset;
+				return Present || AaaPreset;
+			};
 			if (!Flag("stream-views",StreamViews) || !Flag("sweep-only",Sweep.SweepOnly) || !Limit("width",Sweep.Width) ||
 				!Limit("height",Sweep.Height) || !Limit("views-per-frame",Sweep.PerFrame) ||
 				!Limit("instance-capacity",Sweep.Limits.Instances) || !Limit("part-capacity",Sweep.Limits.Parts) ||
 				!Limit("scratch-words",Sweep.Limits.ScratchWords)) return false;
 			if (Sweep.SweepOnly) StreamOnly = true;
 			if (StreamViews && (StreamOnly || Line.Has("demands") || Line.Has("hold-page") ||
-				!Flag("trim",Trim) || !Limit("switch-after",SwitchAfter) || !Flag("raster-depth",RasterDepth))) return false;
+				!Flag("trim",Trim) || !Limit("switch-after",SwitchAfter) || !FlagAuto("raster-depth",RasterDepth))) return false;
 			if (RasterDepth && (U64(Sweep.Width)*Sweep.Height>UINT32_MAX || !Limit("mask-samples",MaskSamples) ||
-				!Flag("occlusion",Occlusion) || !Flag("light-grid",LightGrid) ||
-				!Flag("resolve-surface",SurfaceResolve) || !Flag("direct-light",DirectLighting) ||
-				!Flag("shadow-visibility",ShadowVisibility) || !Flag("indirect-light",IndirectLighting) ||
+				!FlagAuto("occlusion",Occlusion) || !FlagAuto("light-grid",LightGrid) ||
+				!FlagAuto("resolve-surface",SurfaceResolve) || !FlagAuto("direct-light",DirectLighting) ||
+				!FlagAuto("shadow-visibility",ShadowVisibility) || !FlagAuto("indirect-light",IndirectLighting) ||
 				!Flag("cycle-sky",Motion.CycleSky))) return false;
 			if ((Motion.CycleSky && !IndirectLighting) || (IndirectLighting && !ShadowVisibility)) return false;
 			if (ShadowVisibility && !DirectLighting) return false;
@@ -249,7 +400,14 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 					if (Motion.CyclingLight.empty()) return false;
 				}
 			}
-			if (Occlusion && (!Flag("camera-cut",Motion.CameraCut) || !Motion.Parse(Line,Extras))) return false;
+			if (Occlusion)
+			{
+				const bool CameraCut = Flag("camera-cut",Motion.CameraCut);
+				// The AAA preset auto-enables occlusion; a camera cut is an inspection option, not a
+				// prerequisite for AAA.
+				if (!AaaPreset && !CameraCut) return false;
+				if (!Motion.Parse(Line,Extras)) return false;
+			}
 			if (Line.Has("demand-capacity"))
 			{
 				++Extras;
@@ -272,8 +430,8 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 					return false;
 			}
 			const bool TaaDependent = Line.Has("taa-frames") || Line.Has("taa-phases") ||
-				Line.Has("taa-exposure-scale") || Line.Has("taa-dump");
-			if (!Flag("taa",Taa)) return false;
+				Line.Has("taa-exposure-scale") || Line.Has("taa-dump") || Line.Has("taa-ldr-dump");
+			if (!FlagAuto("taa",Taa)) return false;
 			if (Line.Has("taa-frames"))
 			{
 				++Extras;
@@ -300,10 +458,28 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 				TaaDump = Line.Get("taa-dump");
 				if (TaaDump.empty()) return false;
 			}
+			if (Line.Has("taa-ldr-dump"))
+			{
+				++Extras;
+				TaaLdrDump = Line.Get("taa-ldr-dump");
+				if (TaaLdrDump.empty()) return false;
+			}
 			// The accumulation loop lives on the converged view-streaming
 			// path; the raster depth frame is what FrameExport publishes.
 			if ((TaaDependent && !Taa) ||
 				(Taa && (!IndirectLighting || !RasterDepth || !StreamViews))) return false;
+		}
+		// WAVE 2C: resolve the TSR render scale and (for AAA) the UE 5.6 prime jitter period. The
+		// baseline path never reaches the AAA branch and keeps the historical phase count.
+		if (QualityPreset == EQualityPresetType::Aaa)
+		{
+			TsrRenderScale = ResolveTsrRenderScale(QualityPreset,
+				bRenderScaleGiven ? std::optional<float>(ExplicitRenderScale) : std::nullopt);
+			TaaPhases = PostProcessTsrJitterPhases(TsrRenderScale);
+		}
+		else if (bRenderScaleGiven)
+		{
+			TsrRenderScale = ResolveTsrRenderScale(QualityPreset, ExplicitRenderScale);
 		}
 		const auto* Command = Sweep.Enabled ? "--inspect-view-culling" : "--inspect-vertex-factory";
 		if (!Limit("texture-pages",TexturePages) || !Limit("cluster-capacity",Capacity) ||
@@ -355,8 +531,10 @@ struct FReport : FSceneReport
 	U32 PeakViewHighWater{}, PeakViewAttempts{}, PeakViewClusters{};
 	U64 PeakViewBatchBytes{};
 	FRHIBufferHandle TaaReadBuffer;
+	FRHIBufferHandle TaaLdrReadBuffer;
 	U32 TaaCapturedView{}, TaaCapturedWidth{}, TaaCapturedHeight{};
 	bool TaaCaptured{};
+	bool TaaLdrCaptured{};
 
 	bool WriteTaaDump(IRHI& Rhi)
 	{
@@ -376,6 +554,29 @@ struct FReport : FSceneReport
 		const bool Written = std::fwrite(Bytes.data(),1,Bytes.size(),File)==Bytes.size();
 		const bool Closed = std::fclose(File)==0;
 		if (!Written || !Closed) return Fail("TAA dump write failed");
+		return true;
+	}
+
+	bool WriteTaaLdrDump(IRHI& Rhi)
+	{
+		if (!Options.Taa || Options.TaaLdrDump.empty()) return true;
+		if (!TaaLdrCaptured || !TaaLdrReadBuffer.IsValid() || !TaaCapturedWidth || !TaaCapturedHeight)
+			return Fail("TAA LDR dump was not captured by the selected frame");
+		if (TaaCapturedWidth!=Options.Sweep.Width || TaaCapturedHeight!=Options.Sweep.Height)
+			return Fail("TAA LDR capture extent differs from the configured view");
+		std::vector<std::byte> Bytes(static_cast<std::size_t>(
+			U64(TaaCapturedWidth)*TaaCapturedHeight*4ull));
+		if (!Rhi.ReadbackBuffer(TaaLdrReadBuffer,std::as_writable_bytes(std::span(Bytes))))
+			return Fail("TAA LDR dump readback failed");
+		const std::vector<std::uint8_t> Png = EncodeRgba8Png(TaaCapturedWidth,TaaCapturedHeight,Bytes);
+		if (Png.empty()) return Fail("TAA LDR PNG encode failed");
+		std::filesystem::path Path(Options.TaaLdrDump);
+		std::FILE* File = nullptr;
+		if (!OpenSceneDump(std::filesystem::path(Options.SceneDir),Path,File))
+			return Fail("TaaLdrDumpRequiresNewFileOutsideScene");
+		const bool Written = std::fwrite(Png.data(),1,Png.size(),File)==Png.size();
+		const bool Closed = std::fclose(File)==0;
+		if (!Written || !Closed) return Fail("TAA LDR dump write failed");
 		return true;
 	}
 
@@ -1012,8 +1213,20 @@ private:
 		for (std::size_t I=0; I<Count; ++I)
 		{
 			auto& Camera = Sweep.Cameras[First+I];
+			// True low-resolution TSR: the projection jitter is applied at the INPUT resolution, so the
+			// Halton sequence is generated in the internal-extent pixel domain (67% -> ceil(W*0.67) x
+			// ceil(H*0.67)). The 100% baseline keeps the camera extent byte for byte.
+			U32 JitterWidth = Camera.View.Width, JitterHeight = Camera.View.Height;
+			if (Report.Options.QualityPreset == EQualityPresetType::Aaa
+				&& Report.Options.TsrRenderScale < 0.9999f)
+			{
+				const FPostProcessExtent Internal = PostProcessTsrInternalExtent(Camera.View.Width,
+					Camera.View.Height, Report.Options.TsrRenderScale);
+				JitterWidth = Internal.Width;
+				JitterHeight = Internal.Height;
+			}
 			Camera.View.JitterPixels = PostProcessHaltonJitter(Frame,Report.Options.TaaPhases,
-				Camera.View.Width,Camera.View.Height);
+				JitterWidth,JitterHeight);
 			if (!Camera.View.Matrices(Camera.Rotation,Camera.Projection))
 				return Report.Fail("Invalid camera after temporal jitter");
 		}
@@ -1164,18 +1377,33 @@ private:
 				if (Request.InspectViews) Request.SurfaceFirstPixel = Report.Options.SurfaceFirst;
 				// Capture only the final selected frame. Production frames
 				// record no transfer and never block on a readback.
-				if (Report.Options.Taa && !Report.Options.TaaDump.empty() &&
+				if (Report.Options.Taa &&
+					(!Report.Options.TaaDump.empty() || !Report.Options.TaaLdrDump.empty()) &&
 					Type==EFetchType::Inspection && Stage=="selected")
 				{
 					const auto Buffer = Report.TaaReadBuffer;
-					Request.TaaCapture = [this,Buffer](IRHICommandList& List,const FTaaCapture& C)->bool
+					const auto LdrBuffer = Report.TaaLdrReadBuffer;
+					Request.TaaCapture = [this,Buffer,LdrBuffer](IRHICommandList& List,const FTaaCapture& C)->bool
 					{
-						if (!Buffer.IsValid()) return false;
-						List.TransitionTexture(C.Color,ERHITextureState::ShaderRead,
-							ERHITextureState::TransferSrc);
-						List.CopyTextureToBuffer(C.Color,Buffer);
-						List.TransitionTexture(C.Color,ERHITextureState::TransferSrc,
-							ERHITextureState::ShaderRead);
+						if (Buffer.IsValid())
+						{
+							if (!C.Color.IsValid()) return false;
+							List.TransitionTexture(C.Color,ERHITextureState::ShaderRead,
+								ERHITextureState::TransferSrc);
+							List.CopyTextureToBuffer(C.Color,Buffer);
+							List.TransitionTexture(C.Color,ERHITextureState::TransferSrc,
+								ERHITextureState::ShaderRead);
+						}
+						if (LdrBuffer.IsValid())
+						{
+							if (!C.Ldr.IsValid()) return false;
+							List.TransitionTexture(C.Ldr,ERHITextureState::ColorAttachment,
+								ERHITextureState::TransferSrc);
+							List.CopyTextureToBuffer(C.Ldr,LdrBuffer);
+							List.TransitionTexture(C.Ldr,ERHITextureState::TransferSrc,
+								ERHITextureState::ColorAttachment);
+							Report.TaaLdrCaptured = true;
+						}
 						Report.TaaCapturedView = C.View;
 						Report.TaaCapturedWidth = C.Width;
 						Report.TaaCapturedHeight = C.Height;
@@ -1317,11 +1545,41 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			Device.bShaderBufferInt64Atomics,Device.bShaderImageInt64Atomics,O.Occlusion,static_cast<U32>(O.RasterType));
 	}
 	if (Ready && O.StreamViews)
-		Ready = Pipeline.EnableViews({O.Sweep.PerFrame,O.Capacity,O.Sweep.Limits,O.Trim,true,O.Pixels(),O.MaskSamples,
-			O.Occlusion,O.LightSlots,O.LightsPerTile,O.RasterType,O.SurfaceResolve,O.SurfaceSamples,O.DirectLighting,
-			O.ShadowVisibility,O.IndirectLighting,O.Vsm,O.Taa,O.TaaExposureScale,O.TaaPhases},
+	{
+		// Named-field construction: the quality preset appends fields after `TemporalAAType`, so a
+		// positional aggregate initialiser would silently leave `TemporalAAType`, `RenderScale` and the
+		// post-process override at their defaults.
+		FSceneViewBudget Views;
+		Views.MaxViews = O.Sweep.PerFrame;
+		Views.Clusters = O.Capacity;
+		Views.Limits = O.Sweep.Limits;
+		Views.Trim = O.Trim;
+		Views.AllowInspection = true;
+		Views.MaxPixels = O.Pixels();
+		Views.MaskSamples = O.MaskSamples;
+		Views.Occlusion = O.Occlusion;
+		Views.LightSlots = O.LightSlots;
+		Views.LightsPerTile = O.LightsPerTile;
+		Views.RasterType = O.RasterType;
+		Views.SurfaceResolve = O.SurfaceResolve;
+		Views.SurfaceSamples = O.SurfaceSamples;
+		Views.DirectLighting = O.DirectLighting;
+		Views.ShadowVisibility = O.ShadowVisibility;
+		Views.IndirectLighting = O.IndirectLighting;
+		Views.Vsm = O.Vsm;
+		Views.TemporalAA = O.Taa;
+		Views.ExposureScale = O.TaaExposureScale;
+		Views.TaaJitterPhases = O.TaaPhases;
+		if (O.QualityPreset == EQualityPresetType::Aaa)
+		{
+			// The one-click AAA linkage: sky/aerial perspective + froxel fog + GTAO + contact shadows
+			// + low-resolution TSR (19 phases at 67%) + the complete AAA post-process override.
+			ApplyQualityPresetToSceneBudget(O.QualityPreset, O.TsrRenderScale, Views);
+		}
+		Ready = Pipeline.EnableViews(Views,
 			Report.Error,
 			[&](const auto& Frame,U64 Completed,const auto& D){ Report.Decision(Frame,Completed,D); });
+	}
 	if (Ready && O.SurfaceResolve)
 		Report.Registry << std::format(
 			R"("surfaceResolve":{{"version":{},"headerWords":{},"pixelWords":{},"sampleWords":{},)"
@@ -1371,13 +1629,30 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 		Report.TaaReadBuffer = Rhi.CreateBuffer(Desc);
 		if (!Report.TaaReadBuffer.IsValid()) Ready = Report.Fail("TAA readback buffer creation failed");
 	}
+	if (Ready && O.Taa && !O.TaaLdrDump.empty())
+	{
+		FRHIBufferDesc Desc;
+		Desc.SizeBytes = U64(O.Sweep.Width)*O.Sweep.Height*4ull;
+		Desc.Usage = ERHIBufferUsage::TransferDst;
+		Desc.Memory = ERHIMemoryUsage::GpuToCpu;
+		Desc.DebugName = "Inspection.TaaLdrReadback";
+		Report.TaaLdrReadBuffer = Rhi.CreateBuffer(Desc);
+		if (!Report.TaaLdrReadBuffer.IsValid())
+			Ready = Report.Fail("TAA LDR readback buffer creation failed");
+	}
 	bool OK = Ready && Check.Run();
 	if (!OK) Rhi.WaitIdle();
 	if (OK && O.Taa && !O.TaaDump.empty()) OK = Report.WriteTaaDump(Rhi);
+	if (OK && O.Taa && !O.TaaLdrDump.empty()) OK = Report.WriteTaaLdrDump(Rhi);
 	if (Report.TaaReadBuffer.IsValid())
 	{
 		Rhi.DestroyBuffer(Report.TaaReadBuffer);
 		Report.TaaReadBuffer = {};
+	}
+	if (Report.TaaLdrReadBuffer.IsValid())
+	{
+		Rhi.DestroyBuffer(Report.TaaLdrReadBuffer);
+		Report.TaaLdrReadBuffer = {};
 	}
 	bool Closed = true;
 	for (const auto& Device : Report.Factories)
@@ -1411,11 +1686,22 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			F.Rejected,F.Decisions,F.Batches,F.PeakCachedPages);
 	}
 	if (O.Taa)
+	{
 		Report.Details += std::format(
 			R"("taa":{{"frames":{},"phases":{},"exposureScale":{},"captureView":{},"captureWidth":{},)"
-			R"("captureHeight":{},"captured":{}}},)",
+			R"("captureHeight":{},"captured":{})",
 			O.TaaFrames,O.TaaPhases,O.TaaExposureScale,Report.TaaCapturedView,Report.TaaCapturedWidth,
 			Report.TaaCapturedHeight,Report.TaaCaptured);
+		if (O.QualityPreset == EQualityPresetType::Aaa)
+		{
+			const FPostProcessExtent Internal = PostProcessTsrInternalExtent(O.Sweep.Width,O.Sweep.Height,
+				O.TsrRenderScale);
+			Report.Details += std::format(
+				R"(,"qualityPreset":"aaa","renderScale":{},"internalWidth":{},"internalHeight":{},"ldrCaptured":{})",
+				O.TsrRenderScale,Internal.Width,Internal.Height,Report.TaaLdrCaptured);
+		}
+		Report.Details += "},";
+	}
 	return (OK && Report.Frames && (O.StreamViews || (Report.Rejected==(O.StreamOnly ? 1u : 2u) &&
 		(O.StreamOnly || Report.TotalReused))) && !Pipeline.Geometry().IO().Failed &&
 		!Pipeline.Textures().IO().Failed && Report.Submissions.good() && Report.Timings.good() &&

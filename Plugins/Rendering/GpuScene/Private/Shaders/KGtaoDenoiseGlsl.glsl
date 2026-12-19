@@ -38,7 +38,7 @@ void main() {
         ready=ok?1u:0u;
         if (!ok && occGroup()==0u && occReport.length()>=13u) atomicOr(occReport[12],OC_FAULT_INPUT);
     }
-    occReady=ready;
+    if (lane==0u) occReady=ready;
     barrier();
     if (occReady==0u) {
         if (pixel<pixels && occAoOut.length()>=4u*pixels) {
