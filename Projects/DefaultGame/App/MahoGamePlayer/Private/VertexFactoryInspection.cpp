@@ -471,7 +471,10 @@ struct FOptions : GeometryOptions::FGeometryDemandOptions
 			// path; the raster depth frame is what FrameExport publishes.
 			if ((TaaDependent && !Taa) ||
 				(Taa && (!IndirectLighting || !RasterDepth || !StreamViews))) return false;
-			if (!Flag("pbr-material",PbrMaterial) ||
+			// `pbr-material` is auto-enabled by `--quality-preset=aaa` (the preset opens the
+			// PbrMaterial budget), so the inspection's own `O.PbrMaterial` must match; otherwise the
+			// material texture requests would not be counted and the feedback check would fail.
+			if (!FlagAuto("pbr-material",PbrMaterial) ||
 				!Flag("pbr-no-energy-conservation",PbrNoEnergyConservation)) return false;
 			if ((PbrNoEnergyConservation && !PbrMaterial) ||
 				(PbrMaterial && (!SurfaceResolve || !DirectLighting || !IndirectLighting))) return false;
@@ -1610,6 +1613,9 @@ bool Inspect(IRHI& Rhi,IRenderService& Render,FTaskSystem& Tasks,FReport& Report
 			// + low-resolution TSR (19 phases at 67%) + the complete AAA post-process override.
 			ApplyQualityPresetToSceneBudget(O.QualityPreset, O.TsrRenderScale, Views);
 		}
+		// The AAA preset resets EnergyConservation to true, so the explicit diagnostic opt-out must
+		// be re-applied after it; the default path keeps the value assigned above.
+		if (O.PbrNoEnergyConservation) Views.PbrMaterial.EnergyConservation = false;
 		Ready = Pipeline.EnableViews(Views,
 			Report.Error,
 			[&](const auto& Frame,U64 Completed,const auto& D){ Report.Decision(Frame,Completed,D); });

@@ -460,7 +460,13 @@ int RunSceneInspection(int Argc,char** Argv,const FCommandLine& Line,const std::
 		if (!Atmosphere) return Fail("AtmosphereServiceMissing");
 		if (!Atmosphere->IsInitialized())
 		{
-			if (!Atmosphere->Initialize(FAtmosphereConfig{})) return Fail("AtmosphereInitFailed");
+			// `--quality-preset=aaa` arms the Atmosphere IBL budget (`ApplyQualityPresetToSceneBudget`)
+			// and the pipeline rejects a live service that lacks the requested IBL, so the preset's
+			// pre-initialised service must be configured with IBL enabled. Non-AAA paths never enter
+			// this branch and keep the default-off startup config byte-for-byte.
+			FAtmosphereConfig AtmosConfig{};
+			AtmosConfig.Ibl.bEnable = true;
+			if (!Atmosphere->Initialize(AtmosConfig)) return Fail("AtmosphereInitFailed");
 			AtmosphereStarted = true;
 		}
 	}

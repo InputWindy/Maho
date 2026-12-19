@@ -152,7 +152,7 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/MaterialGBufferIndirect.block
 	Private/Shaders/Blocks/MaterialGBufferIndirectAo.block
 	Private/Shaders/Blocks/MaterialGBufferCompose.block
-	Private/Shaders/Blocks/MaterialGBufferComposeOcclusion.block)
+	Private/Shaders/Blocks/MaterialGBufferComposeOcclusion.block
 	Private/Shaders/Blocks/SsrWork.block
 	Private/Shaders/Blocks/SsgiWork.block
 	Private/Shaders/Blocks/SsrTemporalWork.block
@@ -199,4 +199,8 @@ maho_generate_ubo_layout(TARGET GpuScene BLOCKS
 	Private/Shaders/Blocks/VertexDeformGeoDirectory.block
 	Private/Shaders/Blocks/VertexDeformGeoTable.block
 	Private/Shaders/Blocks/VertexDeformGeoPool.block
-	Private/Shaders/Blocks/MotionVectorDeformedParams.block)
+	Private/Shaders/Blocks/MotionVectorDeformedParams.block
+	Private/Shaders/Blocks/FrameExportReflectionSsr.block
+	Private/Shaders/Blocks/FrameExportReflectionSsgi.block
+	Private/Shaders/Blocks/FrameExportReflectionMaterial.block
+	Private/Shaders/Blocks/FrameExportReflectionWork.block)

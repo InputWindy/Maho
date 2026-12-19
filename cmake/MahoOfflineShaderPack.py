@@ -652,6 +652,24 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     # the exposure scale. The storage images are supplied by the caller.
     frame_export = scene_part("FrameExport", "FrameExportDepth", "FrameExportPixels", "FrameExportWork")
     programs.append(("GpuScene.Frame.Export", STAGE_COMPUTE, "#version 450\n" + frame_export))
+    # HDR export with the Wave 2A SSR/SSGI composite folded into the same pass:
+    # the static Frame.Export program above stays byte-identical, and the
+    # pipeline selects this variant only when both the PBR material GBuffer and
+    # an SSR/SSGI signal are present.
+    frame_export_reflection = (
+        scene_part("MaterialGBuffer")
+        + scene_part(
+            "FrameExportReflection",
+            "FrameExportDepth",
+            "FrameExportPixels",
+            "FrameExportReflectionSsr",
+            "FrameExportReflectionSsgi",
+            "FrameExportReflectionMaterial",
+            "FrameExportReflectionWork",
+        )
+    )
+    programs.append(("GpuScene.Frame.ExportReflection", STAGE_COMPUTE,
+                     "#version 450\n" + frame_export_reflection))
 
     # Per-pixel screen velocity for temporal AA/TSR. The scene table (slot 0 of
     # the storage-buffer group), the vertex task queue (slot 1) and the
@@ -833,8 +851,9 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     reflection_common = scene_part("ScreenSpaceReflectionsCommon", "ReflectionDepth",
                                    "ReflectionPyramid", "ReflectionSurface", "ReflectionRadiance",
                                    "ReflectionMaterial")
-    reflection_ssr_trace = reflection_common + scene_part("SsrTrace", "SsrWork", "SsrSkySh",
-                                                          "SsrOutput", "SsrReport")
+    reflection_ssr_trace = (reflection_common + scene_part("MaterialGBuffer")
+                            + scene_part("SsrTrace", "SsrWork", "SsrSkySh",
+                                         "SsrOutput", "SsrReport"))
     programs.append(("GpuScene.Ssr.Trace", STAGE_COMPUTE,
                      "#version 450\n" + reflection_ssr_trace))
     reflection_ssgi_trace = reflection_common + scene_part("SsgiTrace", "SsgiWork", "SsgiOutput",

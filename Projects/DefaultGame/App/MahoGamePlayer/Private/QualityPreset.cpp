@@ -163,6 +163,16 @@ void ApplyQualityPresetToSceneBudget(EQualityPresetType Preset, float RenderScal
 	Budget.ScreenSpaceOcclusion.Gtao.Enabled           = true;
 	Budget.ScreenSpaceOcclusion.ContactShadows.Enabled = true;
 
+	// Wave 2M PBR MaterialGBuffer + Wave 2A real-time IBL / SSR / SSGI: the
+	// material publication feeds the reflection material contract and the
+	// SSR/SSGI composite folds into the exported HDR colour. Each default-off
+	// mechanism is opted into only by this preset.
+	Budget.PbrMaterial.Enabled                         = true;
+	Budget.PbrMaterial.EnergyConservation              = true;
+	Budget.AtmosphereIbl.bEnable                       = true;
+	Budget.ScreenSpaceReflections.Ssr.Enabled          = true;
+	Budget.ScreenSpaceReflections.Ssgi.Enabled         = true;
+
 	// True low-resolution TSR at the resolved scale, with the UE 5.6 prime jitter period.
 	Budget.TemporalAA       = true;
 	Budget.TemporalAAType   = EAntiAliasingType::Tsr;

@@ -2466,13 +2466,17 @@ bool FAtmosphereModule::RecordApplyFog(Maho::IRHI& Rhi, Maho::IRHICommandList& L
 void FAtmosphereModule::TrackFrame(Maho::IRDGBuilder& Graph, std::size_t Slot)
 {
 	if (bTrackingFrame) return;
-	Graph.OnFrameSubmitted([this, Saved = static_cast<FAtmosphereSubmission&>(*this)]
+	// The IBL owns its own layout-tracking flags, so it takes part in the same frame transaction
+	// as the LUT / Froxel flags in `FAtmosphereSubmission`: a rejected graph must restore both.
+	const auto IblTracking = SkyIbl.SnapshotTracking();
+	Graph.OnFrameSubmitted([this, Saved = static_cast<FAtmosphereSubmission&>(*this), IblTracking]
 		(const Maho::FRHIFrameReceipt& Receipt) mutable
 	{
 		bTrackingFrame = false;
 		if (!Receipt.Epoch)
 		{
 			static_cast<FAtmosphereSubmission&>(*this) = Saved;
+			SkyIbl.RestoreTracking(IblTracking);
 		}
 	});
 	AdmittedSlot = Slot;

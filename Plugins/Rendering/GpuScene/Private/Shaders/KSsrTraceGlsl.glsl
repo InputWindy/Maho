@@ -78,6 +78,29 @@ void ssrReadMaterial(uint pixel, out vec3 baseColor, out float roughness, out fl
     metallic = ssrParams.MaterialDefaults.y;
     if (ssrParams.Flags.x != 0u) {
         uint m = 8u * pixel;
+        if (ssrParams.Flags2.y != 0u) {
+            // Wave 2M compact Material GBuffer: sRGB8 BaseColor + AO, byte packed
+            // Metallic/Specular/Roughness/ShadingModel, octahedral normal and the
+            // Data1.w flag word whose bit 0 is the covered mask. Decode through the
+            // shared KMaterialGBufferGlsl codec so this reader can never drift from
+            // the producer ABI (ISurfaceMaterial.h). Uncovered records keep the
+            // explicit defaults above.
+            const MatGBuffer Material = MatGBuffer(
+                uvec4(reflectMaterial[m], reflectMaterial[m + 1u],
+                    reflectMaterial[m + 2u], reflectMaterial[m + 3u]),
+                uvec4(reflectMaterial[m + 4u], reflectMaterial[m + 5u],
+                    reflectMaterial[m + 6u], reflectMaterial[m + 7u]));
+            if (matGBufferCovered(Material)) {
+                const MatGBufferData Decoded = matUnpackGBuffer(Material);
+                if (ssrFinite(Decoded.BaseColor) && ssrFinite(Decoded.Roughness) &&
+                    ssrFinite(Decoded.Metallic)) {
+                    baseColor = clamp(Decoded.BaseColor, vec3(0.0), vec3(1.0));
+                    roughness = clamp(Decoded.Roughness, 0.0, 1.0);
+                    metallic = clamp(Decoded.Metallic, 0.0, 1.0);
+                }
+            }
+            return;
+        }
         vec3 recordColor = vec3(uintBitsToFloat(reflectMaterial[m]),
                                 uintBitsToFloat(reflectMaterial[m + 1u]),
                                 uintBitsToFloat(reflectMaterial[m + 2u]));

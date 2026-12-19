@@ -911,11 +911,10 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 	// including the optional readback. No atlas is bound in textureless worlds.
 	const auto Use = [&](IRDGBuilder& Builder,const TextureGpu::FTextureFrame& T)
 	{
-		// An atmosphere frame updates the IBL inside Atmosphere.Compose. When
-		// only the IBL is enabled there is no such pass, so one pass updates
-		// the LUTs and the IBL before any reflection consumer is recorded.
-		if (Views.AtmosphereIbl.bEnable && !(Views.SkyAtmosphere || Views.VolumetricFog) &&
-			!RecordAtmosphereIbl(Builder,Slot)) return false;
+		// Refresh the LUTs and the sky IBL in one pass before any reflection
+		// consumer is recorded. Atmosphere.Compose reuses those LUTs for sky and
+		// fog and no longer re-bakes them when the IBL is enabled.
+		if (Views.AtmosphereIbl.bEnable && !RecordAtmosphereIbl(Builder,Slot)) return false;
 		if (Request.Inspect && !SceneDevice->Inspect(Builder,Frame.Geometry,T,Frame.Scene,Failure)) return false;
 		for (std::size_t I=0; I<Request.Cameras.size(); ++I)
 		{
@@ -1007,36 +1006,6 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 								(Request.IndirectConsumers && !Request.IndirectConsumers(Builder,Slot,Frame.Scene,
 									Frame.Geometry,T,Camera,V,Depth,Frame.Lights,Grid,S,Direct,Indirect,Failure)))
 								return false;
-							if (Views.SkyAtmosphere || Views.VolumetricFog)
-							{
-								FRDGTextureHandle Color{}, ExportDepth{};
-								if (!RecordAtmosphere(Builder,Slot,Camera,OutputCamera,Depth,Indirect,Request,Frame,I,
-									Color,ExportDepth)) return false;
-								if (Views.ForwardTranslucent && Request.TranslucentInput)
-								{
-									FRDGTextureHandle OutColor{};
-									if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
-										Color,ExportDepth,OutColor)) return false;
-									Color = OutColor;
-								}
-								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
-									Request,Frame,I,Color,ExportDepth)) return false;
-								}
-							else if (Views.TemporalAA || (Views.ForwardTranslucent && Request.TranslucentInput))
-							{
-								FRDGTextureHandle Color{}, ExportDepth{};
-								if (!RecordFrameExport(Builder,Camera,Depth,Indirect,Request,Frame,I,
-									Color,ExportDepth)) return false;
-								if (Views.ForwardTranslucent && Request.TranslucentInput)
-								{
-									FRDGTextureHandle OutColor{};
-									if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
-										Color,ExportDepth,OutColor)) return false;
-									Color = OutColor;
-								}
-								if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
-									Request,Frame,I,Color,ExportDepth)) return false;
-								}
 						}
 					}
 					if (Views.ScreenSpaceReflections.AnyEnabled())
@@ -1052,6 +1021,16 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 						GpuScene::FScreenSpaceReflectionsDesc Desc = ReflectionDesc(Request.Sky);
 						Desc.Ssr.FrameIndex = static_cast<U32>(Frame.Frame);
 						Desc.Ssgi.FrameIndex = static_cast<U32>(Frame.Frame);
+						// Link the Wave 2M compact Material GBuffer of this same
+						// view into 2A's material contract. The packed flag keeps
+						// the legacy eight-float ABI untouched for every caller
+						// that leaves PbrMaterial disabled.
+						if (Views.PbrMaterial.Enabled && I < Frame.Materials.size())
+						{
+							Desc.Material.MaterialBuffer = Frame.Materials[I].GBuffer;
+							Desc.Material.MaterialBufferValid = true;
+							Desc.Material.PackedMaterialGBuffer = true;
+						}
 						if (std::ranges::find(Request.CameraCuts,Camera.View) != Request.CameraCuts.end())
 						{
 							Desc.Ssr.ResetHistory = true;
@@ -1060,6 +1039,44 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 						if (!ReflectionEvaluators[I]->Record(Builder,Slot,Camera,PreviousCamera,
 							HasPreviousCamera,Depth,S,Frame.DirectLights[I].Pixels,Desc,Request.InspectViews,
 							Frame.ScreenSpaceReflections[I],Failure)) return false;
+					}
+					// Atmosphere, translucency and TSR consume the exported HDR
+					// colour after the reflection composite, so that colour
+					// already carries Direct + Indirect + SSR + SSGI. The sky IBL
+					// was refreshed by the pass recorded before the view loop.
+					if (Views.IndirectLighting)
+					{
+						const auto& Indirect = Frame.IndirectLights[I];
+						if (Views.SkyAtmosphere || Views.VolumetricFog)
+						{
+							FRDGTextureHandle Color{}, ExportDepth{};
+							if (!RecordAtmosphere(Builder,Slot,Camera,OutputCamera,Depth,Indirect,Request,Frame,I,
+								Color,ExportDepth)) return false;
+							if (Views.ForwardTranslucent && Request.TranslucentInput)
+							{
+								FRDGTextureHandle OutColor{};
+								if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
+									Color,ExportDepth,OutColor)) return false;
+								Color = OutColor;
+							}
+							if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
+								Request,Frame,I,Color,ExportDepth)) return false;
+						}
+						else if (Views.TemporalAA || (Views.ForwardTranslucent && Request.TranslucentInput))
+						{
+							FRDGTextureHandle Color{}, ExportDepth{};
+							if (!RecordFrameExport(Builder,Camera,Depth,Indirect,Request,Frame,I,
+								Color,ExportDepth)) return false;
+							if (Views.ForwardTranslucent && Request.TranslucentInput)
+							{
+								FRDGTextureHandle OutColor{};
+								if (!RecordTranslucent(Builder,Slot,Camera,Request,Frame,I,
+									Color,ExportDepth,OutColor)) return false;
+								Color = OutColor;
+							}
+							if (Views.TemporalAA && !RecordTaa(Builder,Slot,Camera,OutputCamera,Depth,Indirect,
+								Request,Frame,I,Color,ExportDepth)) return false;
+						}
 					}
 				}
 			}
@@ -1229,7 +1246,7 @@ bool FRenderScenePipeline::RecordTaa(IRDGBuilder& Graph, std::size_t Slot, const
 
 bool FRenderScenePipeline::RecordFrameExport(IRDGBuilder& Graph, const GpuScene::FView& Camera,
 	const GpuScene::FDepthFrame& Depth, const GpuScene::FIndirectFrame& Indirect,
-	const FSceneRequest&, FSceneSubmission&, std::size_t, FRDGTextureHandle& OutColor,
+	const FSceneRequest&, FSceneSubmission& Frame, std::size_t ViewIndex, FRDGTextureHandle& OutColor,
 	FRDGTextureHandle& OutDepth)
 {
 	if (!FrameExport)
@@ -1256,8 +1273,12 @@ bool FRenderScenePipeline::RecordFrameExport(IRDGBuilder& Graph, const GpuScene:
 		Failure = "Frame export transient texture budget exhausted";
 		return false;
 	}
-	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,Color,DepthTexture,Views.ExposureScale,Failure))
-		return false;
+	const auto Reflection = FrameReflection(Frame,ViewIndex);
+	const bool Ok = Reflection.AnyEnabled()
+		? FrameExport->RecordWithReflection(Graph,Camera,Depth,Indirect,Reflection,Color,DepthTexture,
+			Views.ExposureScale,Failure)
+		: FrameExport->Record(Graph,Camera,Depth,Indirect,Color,DepthTexture,Views.ExposureScale,Failure);
+	if (!Ok) return false;
 	OutColor = Color;
 	OutDepth = DepthTexture;
 	return true;
@@ -1347,7 +1368,13 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 		Failure = "Atmosphere transient texture budget exhausted";
 		return false;
 	}
-	if (!FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure))
+	(void)OutputCamera; // the TSR output extent is consumed by RecordTaa after translucency
+	const auto Reflection = FrameReflection(Frame,ViewIndex);
+	const bool Ok = Reflection.AnyEnabled()
+		? FrameExport->RecordWithReflection(Graph,Camera,Depth,Indirect,Reflection,HdrColor,DepthTexture,
+			Views.ExposureScale,Failure)
+		: FrameExport->Record(Graph,Camera,Depth,Indirect,HdrColor,DepthTexture,Views.ExposureScale,Failure);
+	if (!Ok)
 		return false;
 
 	FMat4 Rotation, Projection;
@@ -1460,23 +1487,16 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 			return [=](const FRDGPassContext& C)
 			{
 				(void)LocalLights;
-				// The ApplyFog shader always carries the SkyViewLut binding; even a fog-only frame
-				// must leave that image in ShaderRead or Vulkan validation reports the draw. The LUT
-				// bake is the plugin's own transition authority, so it runs whenever either switch is on.
-				if (bSky || bFog)
+				// The LUTs and the sky IBL were refreshed by the earlier
+				// Atmosphere.Ibl pass when the IBL is enabled. Without IBL this
+				// compose pass keeps the original one-pass LUT bake.
+				if ((bSky || bFog) && !bIbl)
 				{
 					if (!Service->UpdatePrecomputedLuts(*Device,C.CommandList))
 					{
 						C.CommandList.FailRecording();
 						return;
 					}
-				}
-				// The sky IBL samples the LUTs just baked above and must be
-				// complete before any reflection consumer records its pass.
-				if (bIbl && !Service->UpdateSkyIbl(*Device,C.CommandList))
-				{
-					C.CommandList.FailRecording();
-					return;
 				}
 				if (bSky && !Service->RenderAerialPerspectiveVolume(Desc,*Device,C.CommandList))
 				{
@@ -1569,6 +1589,28 @@ bool FRenderScenePipeline::RecordAtmosphereIbl(IRDGBuilder& Graph, std::size_t S
 		return false;
 	}
 	return true;
+}
+
+GpuScene::FFrameExportReflection FRenderScenePipeline::FrameReflection(
+	const FSceneSubmission& Frame, std::size_t ViewIndex) const
+{
+	GpuScene::FFrameExportReflection Out;
+	if (!Views.PbrMaterial.Enabled || !Views.ScreenSpaceReflections.AnyEnabled() ||
+		ViewIndex>=Frame.ScreenSpaceReflections.size() || ViewIndex>=Frame.Materials.size()) return Out;
+	const auto& Reflection = Frame.ScreenSpaceReflections[ViewIndex];
+	const auto& Material = Frame.Materials[ViewIndex];
+	// Only the real Wave 2M publication can feed the packed codec; a legacy
+	// eight-float buffer or a disabled material leaves the export untouched.
+	if (!Reflection.Desc.Material.MaterialBufferValid || !Reflection.Desc.Material.PackedMaterialGBuffer ||
+		!Material.GBuffer.IsValid() || (!Reflection.Desc.Ssr.Enabled && !Reflection.Desc.Ssgi.Enabled))
+		return Out;
+	Out.SsrPixels = Reflection.SsrPixels;
+	Out.SsgiPixels = Reflection.SsgiPixels;
+	Out.MaterialGBuffer = Material.GBuffer;
+	Out.SsrEnabled = Reflection.Desc.Ssr.Enabled;
+	Out.SsgiEnabled = Reflection.Desc.Ssgi.Enabled;
+	Out.PackedMaterial = true;
+	return Out;
 }
 
 void FRenderScenePipeline::SetupPasses(IRDGBuilder& Graph, const FFrameAdvance& Adv)
@@ -1693,7 +1735,7 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			!AccumulateScenePlan(Out.Planned,
 				GpuScene::ScreenSpaceReflectionsPlan(ReflectionDesc(Request.Sky)),
 				Out.ScreenSpaceReflections.size())) ||
-		(Views.AtmosphereIbl.bEnable && !AtmospherePasses &&
+		(Views.AtmosphereIbl.bEnable &&
 			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,0,1},1)) ||
 		((AtmospherePasses || Views.TemporalAA || Views.ForwardTranslucent) &&
 			(!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
@@ -2031,6 +2073,12 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 				Expected.Ssr.ResetHistory = B.Desc.Ssr.ResetHistory;
 				Expected.Ssgi.FrameIndex = B.Desc.Ssgi.FrameIndex;
 				Expected.Ssgi.ResetHistory = B.Desc.Ssgi.ResetHistory;
+				if (Views.PbrMaterial.Enabled && I < Frame.Materials.size())
+				{
+					Expected.Material.MaterialBuffer = Frame.Materials[I].GBuffer;
+					Expected.Material.MaterialBufferValid = true;
+					Expected.Material.PackedMaterialGBuffer = true;
+				}
 				const U64 Pixels = U64(D.Width)*D.Height;
 				const U64 SsrWords = B.Desc.Ssr.Enabled?Pixels*GpuScene::KSsrPixelWords:0;
 				const U64 SsgiWords = B.Desc.Ssgi.Enabled?Pixels*GpuScene::KSsgiPixelWords:0;

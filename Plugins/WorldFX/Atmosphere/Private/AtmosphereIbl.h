@@ -137,6 +137,35 @@ public:
 		return Stats;
 	}
 
+	/// @brief The record-time tracking that changes when `Update` records work.
+	///
+	/// `Update` advances `bCaptureShaderRead` / `bPrefilterShaderRead` (and the one-time BRDF
+	/// upload) as it records the layout transitions that make those flags true on the GPU. A frame
+	/// whose command buffers never reach the queue (a rejected graph) must roll these flags back
+	/// with the rest of the Atmosphere submission state; otherwise the next frame records
+	/// `ShaderRead -> StorageWrite` barriers for images the GPU still holds in `UNDEFINED`, and the
+	/// first sampled cube in that command buffer fails descriptor image-layout validation.
+	struct FAtmosphereIblTracking
+	{
+		bool bBrdfLutUploaded = false;
+		bool bCaptureShaderRead = false;
+		bool bPrefilterShaderRead = false;
+		FAtmosphereIblStats Stats{};
+	};
+
+	[[nodiscard]] FAtmosphereIblTracking SnapshotTracking() const noexcept
+	{
+		return { bBrdfLutUploaded, bCaptureShaderRead, bPrefilterShaderRead, Stats };
+	}
+
+	void RestoreTracking(const FAtmosphereIblTracking& Tracking) noexcept
+	{
+		bBrdfLutUploaded    = Tracking.bBrdfLutUploaded;
+		bCaptureShaderRead  = Tracking.bCaptureShaderRead;
+		bPrefilterShaderRead = Tracking.bPrefilterShaderRead;
+		Stats               = Tracking.Stats;
+	}
+
 private:
 	/// @brief Acquires the four SPIR-V programs by their offline ids and asks the renderer for their
 	///        compute pipelines. Fails (returning false) on the first missing program / pipeline.

@@ -468,10 +468,14 @@ private:
 	// and no Atmosphere IBL, the analytic sky fallback from `Sky` is used.
 	GpuScene::FScreenSpaceReflectionsDesc ReflectionDesc(
 		const std::optional<GpuScene::FSkySource>& Sky) const;
-	// Updates the Atmosphere LUTs and the sky IBL in one pass. Only used when
-	// the IBL is enabled without the sky/fog passes (an atmosphere frame calls
-	// the same update inside Atmosphere.Compose).
+	// Updates the Atmosphere LUTs and the sky IBL in one pass. The pass is
+	// recorded before the reflection consumer whenever the IBL is enabled.
 	bool RecordAtmosphereIbl(IRDGBuilder&, std::size_t Slot);
+	// Fold this view's 2M Material GBuffer and 2A SSR/SSGI publications into
+	// the FrameExport pass. Empty unless the PBR material and the screen-space
+	// reflection composite are both enabled for the view.
+	[[nodiscard]] GpuScene::FFrameExportReflection FrameReflection(
+		const FSceneSubmission&, std::size_t ViewIndex) const;
 
 	IRHI& Rhi;
 	IRenderService& Render;

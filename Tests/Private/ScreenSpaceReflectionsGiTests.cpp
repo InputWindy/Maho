@@ -9,6 +9,7 @@
 #include <Atmosphere/IAtmosphere.h>
 #include <GeometryBuilder/GeometryPages.h>
 #include <GpuScene/IScreenSpaceReflections.h>
+#include <GpuScene/ISurfaceMaterial.h>
 #include <ProjectImporter/IProjectImporter.h>
 #include <ProjectImporter/RenderGpuSceneWorld.h>
 #include <ProjectImporter/RenderSceneDeployment.h>
@@ -545,10 +546,15 @@ struct FReflectionDevice final
 	FView PreviousCamera{};
 	bool HasPreviousCamera{};
 	bool WithAtmosphereIbl{};
+	bool UsePackedMaterial{};
+	FRHIBufferHandle MaterialBuffer{};
+	FRHIBufferDesc MaterialDesc{};
 
-	bool Begin(Test::FCaseContext& Context, const FScreenSpaceReflectionsDesc& InDesc, bool UseAtmosphere)
+	bool Begin(Test::FCaseContext& Context, const FScreenSpaceReflectionsDesc& InDesc, bool UseAtmosphere,
+		bool PackedMaterial = false)
 	{
 		WithAtmosphereIbl = UseAtmosphere;
+		UsePackedMaterial = PackedMaterial;
 		Desc = InDesc;
 		if (!Device.Enable(Context, 8, DirectDevice::Sheet(), false, 2)) return false;
 		if (UseAtmosphere)
@@ -572,6 +578,36 @@ struct FReflectionDevice final
 			Desc.Ibl.BrdfLut = Atmosphere->GetBrdfLut();
 			Desc.Ibl.SpecularMipCount = Atmosphere->GetSpecularPrefilterMipCount();
 			Desc.Ibl.Intensity = 1.0f;
+		}
+		if (UsePackedMaterial)
+		{
+			// A synthetic Wave 2M compact Material GBuffer: red metal, roughness
+			// 5/255, covered. The values are intentionally far from the FSsr
+			// defaults so the decode path is observable in the SSR result.
+			const U32 Pixels = Eye.Width*Eye.Height;
+			MaterialDesc = FRHIBufferDesc{4ull*Pixels*KMaterialGBufferWords,
+				ERHIBufferUsage::Storage|ERHIBufferUsage::TransferDst, ERHIMemoryUsage::CpuToGpu,
+				"PbrReflection.Material"};
+			MaterialBuffer = Device.Rhi->CreateBuffer(MaterialDesc);
+			if (!MaterialBuffer.IsValid()) return false;
+			std::vector<U32> Words(8ull*Pixels);
+			for (U32 I = 0u; I < Pixels; ++I)
+			{
+				U32* W = Words.data()+8ull*I;
+				// packUnorm4x8(LinearToSrgb(BaseColor.rgb), AO = 1)
+				W[0] = 255u|(0u<<8)|(0u<<16)|(255u<<24);
+				// packUnorm4x8(Metallic = 1, Specular = 0.5, Roughness = 5/255,
+				// ShadingModelType = 0)
+				W[1] = 255u|(128u<<8)|(5u<<16)|(0u<<24);
+				W[7] = 1u; // MAT_GBUFFER_FLAG_COVERED
+			}
+			if (!Device.Rhi->UploadBuffer(MaterialBuffer,
+					std::as_bytes(std::span<const U32>(Words)))) return false;
+			// Re-baseline the one-time upload so the frame loop stays graded.
+			Device.Waits = Device.Rhi->GetWaitIdleCount();
+			Device.Writes = Device.Rhi->GetBlockingUploadCount();
+			Device.Reads = Device.Rhi->GetReadbackCount();
+			++Device.ConsumerPlan.Buffers;
 		}
 		auto* Gpu = GetService<IGpuScene>();
 		Reflection = Gpu->CreateScreenSpaceReflections();
@@ -603,6 +639,15 @@ struct FReflectionDevice final
 					}).IsValid()) return false;
 			}
 			FScreenSpaceReflectionsDesc Current = Desc;
+			if (UsePackedMaterial)
+			{
+				const auto Imported = G.ImportExternalBuffer("PbrReflection.Material",MaterialBuffer,
+					MaterialDesc,ERHIBufferState::ShaderRead);
+				if (!Imported.IsValid()) return false;
+				Current.Material.MaterialBuffer = Imported;
+				Current.Material.MaterialBufferValid = true;
+				Current.Material.PackedMaterialGBuffer = true;
+			}
 			Current.Ssr.FrameIndex = FrameIndex;
 			Current.Ssgi.FrameIndex = FrameIndex;
 			FView Previous{};
@@ -625,6 +670,8 @@ struct FReflectionDevice final
 	{
 		MAHO_TEST_CHECK(Context, !Reflection || Reflection->Close());
 		Reflection.reset();
+		if (MaterialBuffer.IsValid() && Device.Rhi != nullptr) Device.Rhi->DestroyBuffer(MaterialBuffer);
+		MaterialBuffer = {};
 		if (Atmosphere != nullptr) Atmosphere->Shutdown();
 		Atmosphere = nullptr;
 		Device.Close(Context);
@@ -1088,6 +1135,10 @@ struct FPipelineSnapshot
 	FRDGPlan Planned{};
 	bool ReflectionsEmpty{};
 	U32 ReflectionResults{};
+	bool MaterialsEmpty{};
+	U32 MaterialResults{};
+	U32 MaterialCovered{};
+	std::vector<U32> ReflectionSsrPixels, ReflectionSsgiPixels;
 	std::vector<U32> DepthHeader, Depth, Visibility, Pyramid;
 	std::vector<U32> SurfaceHeader, SurfacePixels, SurfaceSamples;
 	std::vector<U32> DirectHeader, DirectTerms, DirectPixels, ShadowReport, ShadowTerms, ShadowPixels;
@@ -1130,6 +1181,14 @@ bool RunPipelineOnce(FPipelineDevice& Device, const FSceneViewBudget& Budget, FP
 		Snap.Planned = Submission.Planned;
 		Snap.ReflectionsEmpty = Feedback.ScreenSpaceReflections.empty();
 		Snap.ReflectionResults = static_cast<U32>(Feedback.ScreenSpaceReflections.size());
+		Snap.MaterialsEmpty = Feedback.MaterialResults.empty();
+		Snap.MaterialResults = static_cast<U32>(Feedback.MaterialResults.size());
+		Snap.MaterialCovered = Feedback.MaterialResults.empty()?0u:Feedback.MaterialResults[0].Covered;
+		if (!Feedback.ScreenSpaceReflections.empty())
+		{
+			Snap.ReflectionSsrPixels = Feedback.ScreenSpaceReflections[0].SsrPixels;
+			Snap.ReflectionSsgiPixels = Feedback.ScreenSpaceReflections[0].SsgiPixels;
+		}
 		Snap.DepthHeader.assign(D.Header.begin(), D.Header.end());
 		Snap.Depth = D.Depth;
 		Snap.Visibility = D.Visibility;
@@ -1258,9 +1317,161 @@ void SsrSsgiDisabledEquivalence(Test::FCaseContext& Context)
 		MAHO_TEST_CHECK(Context, Device.Rhi->GetValidationWarningCount() == 0u);
 	}
 }
+// ── 5) Wave 2M MaterialGBuffer + Wave 2A SSR/SSGI + Wave 2C AAA linkage ─────
+
+void PbrMaterialReflectionLinkage(Test::FCaseContext& Context)
+{
+	// (a) The Default preset is a pure no-op for the PBR / IBL / SSR / SSGI
+	// switches: a fresh budget keeps every mechanism off and an explicitly
+	// armed budget keeps its values untouched.
+	{
+		FSceneViewBudget Fresh{};
+		MAHO_TEST_CHECK(Context, !Fresh.PbrMaterial.Enabled && !Fresh.AtmosphereIbl.bEnable &&
+			!Fresh.ScreenSpaceReflections.Ssr.Enabled && !Fresh.ScreenSpaceReflections.Ssgi.Enabled);
+		const FSceneViewBudget Copy = Fresh;
+		ApplyQualityPresetToSceneBudget(EQualityPresetType::Default, 1.0f, Fresh);
+		MAHO_TEST_CHECK(Context, !Fresh.PbrMaterial.Enabled &&
+			Fresh.PbrMaterial.EnergyConservation==Copy.PbrMaterial.EnergyConservation &&
+			!Fresh.AtmosphereIbl.bEnable &&
+			Fresh.ScreenSpaceReflections.Ssr.Enabled==Copy.ScreenSpaceReflections.Ssr.Enabled &&
+			Fresh.ScreenSpaceReflections.Ssgi.Enabled==Copy.ScreenSpaceReflections.Ssgi.Enabled);
+		FSceneViewBudget Armed{};
+		Armed.PbrMaterial.Enabled = true;
+		Armed.PbrMaterial.EnergyConservation = false;
+		Armed.AtmosphereIbl.bEnable = true;
+		Armed.ScreenSpaceReflections.Ssr.Enabled = true;
+		Armed.ScreenSpaceReflections.Ssgi.Enabled = true;
+		const FSceneViewBudget Before = Armed;
+		ApplyQualityPresetToSceneBudget(EQualityPresetType::Default, 1.0f, Armed);
+		MAHO_TEST_CHECK(Context, Armed.PbrMaterial.Enabled==Before.PbrMaterial.Enabled &&
+			Armed.PbrMaterial.EnergyConservation==Before.PbrMaterial.EnergyConservation &&
+			Armed.AtmosphereIbl.bEnable==Before.AtmosphereIbl.bEnable &&
+			Armed.ScreenSpaceReflections.Ssr.Enabled==Before.ScreenSpaceReflections.Ssr.Enabled &&
+			Armed.ScreenSpaceReflections.Ssgi.Enabled==Before.ScreenSpaceReflections.Ssgi.Enabled);
+	}
+
+	// (b) The AAA preset arms PBR + sky IBL + SSR + SSGI in one switch.
+	{
+		FSceneViewBudget Budget{};
+		ApplyQualityPresetToSceneBudget(EQualityPresetType::Aaa, 0.67f, Budget);
+		MAHO_TEST_CHECK(Context, Budget.PbrMaterial.Enabled && Budget.PbrMaterial.EnergyConservation);
+		MAHO_TEST_CHECK(Context, Budget.AtmosphereIbl.bEnable);
+		MAHO_TEST_CHECK(Context, Budget.ScreenSpaceReflections.Ssr.Enabled &&
+			Budget.ScreenSpaceReflections.Ssgi.Enabled);
+	}
+
+	// (c) PackedMaterialGBuffer=true decodes the Wave 2M compact GBuffer before
+	// the SSR trace. The synthetic red metal is far from the FSsr defaults, so
+	// the decoded run must differ from the non-packed default run. Both runs
+	// require finite output and finish with zero validation errors and leaks.
+	const FView View = StageView();
+	const FScreenSpaceReflectionsDesc Probe = [] {
+		FScreenSpaceReflectionsDesc D;
+		D.Ssr.Enabled = true;
+		D.Ssr.NumRays = 4;
+		D.Ssr.NumSteps = 16;
+		D.Ssr.MaxRoughness = 0.7f;
+		D.Ssr.Intensity = 1.0f;
+		D.Ssr.Thickness = 0.5f;
+		D.Ssr.TemporalFilter = false;
+		D.Ssgi.Enabled = true;
+		D.Ssgi.NumRays = 8;
+		D.Ssgi.NumSteps = 16;
+		D.Ssgi.MaxRayDistance = 20.0f;
+		D.Ssgi.TemporalFilter = false;
+		D.Material.DefaultRoughness = 0.25f;
+		D.Material.DefaultMetallic = 0.0f;
+		D.Material.DefaultSpecular = 0.5f;
+		D.Ibl.Intensity = 1.0f;
+		D.Ibl.AnalyticSky.Present = true;
+		D.Ibl.AnalyticSky.Color = { 0.08f, 0.16f, 0.80f };
+		D.Ibl.AnalyticSky.Lower = { 0.01f, 0.01f, 0.02f };
+		D.Ibl.AnalyticSky.Intensity = 1.0f;
+		return D;
+	}();
+	const FBatch Batch{ Session, true, { FloorChange(), WallChange() } };
+	std::vector<U32> PackedSsr;
+	{
+		FReflectionDevice F;
+		F.Device.Sources = { StageSun(Unit(FVec3{ 0.0f, 0.0f, 1.0f }), FVec3{ 1.0f, 0.30f, 0.10f }, 8.0f) };
+		MAHO_TEST_REQUIRE_MSG(Context, F.Begin(Context, Probe, false, true), F.Device.Error);
+		MAHO_TEST_REQUIRE_MSG(Context, F.RunStage(Batch, View), F.Device.Error);
+		MAHO_TEST_REQUIRE(Context, !F.ReflectResult.Fault &&
+			F.ReflectResult.SsrPixels.size() == 4ull * 17u * 17u &&
+			F.ReflectResult.SsgiPixels.size() == 4ull * 17u * 17u);
+		MAHO_TEST_CHECK(Context, F.ReflectResult.SsrHits > 0u);
+		bool AllFinite = true;
+		for (const U32 Word : F.ReflectResult.SsrPixels)
+			AllFinite = AllFinite && Finite(std::bit_cast<float>(Word));
+		for (const U32 Word : F.ReflectResult.SsgiPixels)
+			AllFinite = AllFinite && Finite(std::bit_cast<float>(Word));
+		MAHO_TEST_CHECK_MSG(Context, AllFinite, "packed MaterialGBuffer SSR/SSGI output is not finite");
+		PackedSsr = F.ReflectResult.SsrPixels;
+		F.CloseStage(Context);
+	}
+	{
+		FReflectionDevice F;
+		F.Device.Sources = { StageSun(Unit(FVec3{ 0.0f, 0.0f, 1.0f }), FVec3{ 1.0f, 0.30f, 0.10f }, 8.0f) };
+		MAHO_TEST_REQUIRE_MSG(Context, F.Begin(Context, Probe, false, false), F.Device.Error);
+		MAHO_TEST_REQUIRE_MSG(Context, F.RunStage(Batch, View), F.Device.Error);
+		MAHO_TEST_CHECK(Context, F.ReflectResult.SsrPixels.size() == PackedSsr.size());
+		bool Diff = false;
+		if (F.ReflectResult.SsrPixels.size() == PackedSsr.size())
+			for (U32 I = 0u; I < PackedSsr.size(); ++I)
+				if (F.ReflectResult.SsrPixels[I] != PackedSsr[I]) { Diff = true; break; }
+		MAHO_TEST_CHECK_MSG(Context, Diff, "packed MaterialGBuffer did not change the SSR result");
+		F.CloseStage(Context);
+	}
+
+	// (d) The project pipeline links the same-frame Material GBuffer into the
+	// reflection descriptor and folds SSR/SSGI into the HDR export. This is a
+	// real device run with inspection readbacks, validation and leak checks.
+	{
+		FPipelineDevice Device;
+		MAHO_TEST_REQUIRE_MSG(Context, Device.Start(Context, true), Device.Error);
+		auto* Atmos = GetAtmosphere();
+		MAHO_TEST_REQUIRE_MSG(Context, Atmos != nullptr, "Atmosphere service missing");
+		FAtmosphereConfig Config;
+		Config.Ibl.bEnable = true;
+		Config.Ibl.SpecularCubeSize = 64;
+		MAHO_TEST_REQUIRE_MSG(Context, Atmos->Initialize(Config), "Atmosphere initialization failed");
+		FSceneViewBudget Budget;
+		MAHO_TEST_REQUIRE(Context, Device.MakeViewBudget(Budget));
+		Budget.PbrMaterial.Enabled = true;
+		Budget.PbrMaterial.EnergyConservation = true;
+		Budget.ScreenSpaceReflections.Ssr.Enabled = true;
+		Budget.ScreenSpaceReflections.Ssr.NumSteps = 16;
+		Budget.ScreenSpaceReflections.Ssgi.Enabled = true;
+		Budget.AtmosphereIbl = Config.Ibl;
+		Budget.SkyAtmosphere = true;
+		Budget.VolumetricFog = false;
+		FPipelineSnapshot Linked;
+		std::string LinkError;
+		MAHO_TEST_REQUIRE_MSG(Context, RunPipelineOnce(Device, Budget, Linked, LinkError), LinkError);
+		MAHO_TEST_CHECK(Context, !Linked.ReflectionsEmpty && Linked.ReflectionResults == 1u);
+		MAHO_TEST_CHECK(Context, !Linked.MaterialsEmpty && Linked.MaterialResults == 1u &&
+			Linked.MaterialCovered > 0u);
+		MAHO_TEST_CHECK(Context, Linked.ReflectionSsrPixels.size() == 4ull * 64u * 64u &&
+			Linked.ReflectionSsgiPixels.size() == 4ull * 64u * 64u);
+		bool AllFinite = true;
+		for (const U32 Word : Linked.ReflectionSsrPixels)
+			AllFinite = AllFinite && Finite(std::bit_cast<float>(Word));
+		for (const U32 Word : Linked.ReflectionSsgiPixels)
+			AllFinite = AllFinite && Finite(std::bit_cast<float>(Word));
+		MAHO_TEST_CHECK_MSG(Context, AllFinite, "pipeline linked SSR/SSGI output is not finite");
+		Atmos->Shutdown();
+		Device.Render->Shutdown();
+		MAHO_TEST_CHECK(Context, Device.Rhi->GetLiveResourceCount() == 0u);
+		Device.Rhi->ShutdownDevice();
+		MAHO_TEST_CHECK(Context, Device.Rhi->GetLastReclaimedLeakCount() == 0u);
+		MAHO_TEST_CHECK(Context, Device.Rhi->GetValidationErrorCount() == 0u);
+		MAHO_TEST_CHECK(Context, Device.Rhi->GetValidationWarningCount() == 0u);
+	}
+}
 } // namespace
 
 MAHO_TEST_CASE("GpuScene.IblShAndPrefilter", IblShAndPrefilter)
 MAHO_TEST_CASE("GpuScene.SsrMirrorHitAndIblFallback", SsrMirrorHitAndIblFallback)
 MAHO_TEST_CASE("GpuScene.SsgiColorBleedBounce", SsgiColorBleedBounce)
 MAHO_TEST_CASE("GpuScene.SsrSsgiDisabledEquivalence", SsrSsgiDisabledEquivalence)
+MAHO_TEST_CASE("GpuScene.PbrMaterialReflectionLinkage", PbrMaterialReflectionLinkage)

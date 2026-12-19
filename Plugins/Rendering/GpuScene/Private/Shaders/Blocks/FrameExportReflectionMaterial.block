@@ -1,0 +1,5 @@
+block FrameExportReflectionMaterial buffer readonly binding 16 cppprefix FrameExportReflectionMaterial;
+
+# Wave 2M compact Material GBuffer: eight words per pixel, the exact
+# ISurfaceMaterial.h / KMaterialGBufferGlsl.glsl layout.
+uint Words[] as feMaterial;

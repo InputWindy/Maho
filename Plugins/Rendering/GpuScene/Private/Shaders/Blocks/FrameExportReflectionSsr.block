@@ -1,0 +1,5 @@
+block FrameExportReflectionSsr buffer readonly binding 14 cppprefix FrameExportReflectionSsr;
+
+# Wave 2A SSR publication: four words per pixel (indirect specular RGB and the
+# SSR coverage alpha).
+uint Words[] as feSsr;

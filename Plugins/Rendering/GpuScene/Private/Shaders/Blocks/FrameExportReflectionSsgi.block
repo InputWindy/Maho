@@ -1,0 +1,5 @@
+block FrameExportReflectionSsgi buffer readonly binding 15 cppprefix FrameExportReflectionSsgi;
+
+# Wave 2A SSGI publication: four words per pixel (diffuse irradiance RGB and the
+# screen-space AO alpha).
+uint Words[] as feSsgi;

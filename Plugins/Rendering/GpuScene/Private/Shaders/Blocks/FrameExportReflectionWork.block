@@ -1,0 +1,8 @@
+block FrameExportReflectionPush as feReflectionWork pushconstant cppprefix FrameExportReflectionWork;
+
+# The composite export work: extent, exposure and the additive masks. Bit 0 is
+# the SSR term, bit 1 the SSGI term and bit 2 the Wave 2M packed material codec.
+uint Width;
+uint Height;
+float ExposureScale;
+uint Flags;

@@ -586,6 +586,7 @@ maho_add_contract_test("GpuScene.IblShAndPrefilter"          Private/ScreenSpace
 maho_add_contract_test("GpuScene.SsrMirrorHitAndIblFallback" Private/ScreenSpaceReflectionsGiTests.cpp)
 maho_add_contract_test("GpuScene.SsgiColorBleedBounce"       Private/ScreenSpaceReflectionsGiTests.cpp)
 maho_add_contract_test("GpuScene.SsrSsgiDisabledEquivalence" Private/ScreenSpaceReflectionsGiTests.cpp)
+maho_add_contract_test("GpuScene.PbrMaterialReflectionLinkage" Private/ScreenSpaceReflectionsGiTests.cpp)
 
 # The off-switch equivalence case drives the project-side scene pipeline, whose
 # implementation is not part of the host executable the case links against.

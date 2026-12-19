@@ -548,7 +548,9 @@ public:
 			Work.Extent = {Width,Height,Desc.Ssr.NumRays,Desc.Ssr.NumSteps};
 			Work.ViewInfo = {Depth.View,PyramidLevels,Desc.Ssr.FrameIndex,1u};
 			Work.Flags = {MaterialValidFlag,HasCube?1u:0u,HasBrdf?1u:0u,HasSkySh?1u:0u};
-			Work.Flags2 = {Analytic?1u:0u,0u,0u,0u};
+			// Flags2.y selects the Wave 2M compact Material GBuffer codec for
+			// the material record instead of the legacy eight-float contract.
+			Work.Flags2 = {Analytic?1u:0u,Desc.Material.PackedMaterialGBuffer?1u:0u,0u,0u};
 			Work.SnapLo = {Lo(Depth.SceneSnapshot),Lo(Depth.GeometrySnapshot),Lo(Depth.TextureSnapshot),
 				RevisionLo};
 			Work.SnapHi = {Hi(Depth.SceneSnapshot),Hi(Depth.GeometrySnapshot),Hi(Depth.TextureSnapshot),0u};
@@ -647,7 +649,7 @@ public:
 			Work.Extent = {Width,Height,Desc.Ssgi.NumRays,Desc.Ssgi.NumSteps};
 			Work.ViewInfo = {Depth.View,PyramidLevels,Desc.Ssgi.FrameIndex,SsrEnabled?0u:1u};
 			Work.Flags = {MaterialValidFlag,0u,0u,0u};
-			Work.Flags2 = {0u,0u,0u,0u};
+			Work.Flags2 = {0u,Desc.Material.PackedMaterialGBuffer?1u:0u,0u,0u};
 			Work.SnapLo = {Lo(Depth.SceneSnapshot),Lo(Depth.GeometrySnapshot),Lo(Depth.TextureSnapshot),
 				RevisionLo};
 			Work.SnapHi = {Hi(Depth.SceneSnapshot),Hi(Depth.GeometrySnapshot),Hi(Depth.TextureSnapshot),0u};

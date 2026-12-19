@@ -43,6 +43,12 @@ struct FSsrMaterialInput
 {
 	FRDGBufferHandle MaterialBuffer{};
 	bool MaterialBufferValid = false;
+	/// When set, MaterialBuffer is the Wave 2M compact 8xU32 Material GBuffer
+	/// (ISurfaceMaterial.h / KMaterialGBufferGlsl.glsl layout: sRGB8 BaseColor
+	/// + AO, byte-packed Metallic/Specular/Roughness/ShadingModel, flagged
+	/// coverage bit 0) instead of the legacy eight-float FSsrMaterialInput
+	/// contract. The default false keeps that original contract byte for byte.
+	bool PackedMaterialGBuffer = false;
 	float DefaultRoughness = 0.25f;
 	float DefaultMetallic = 0.0f;
 	FVec3 DefaultBaseColor{0.8f, 0.8f, 0.8f};
@@ -51,6 +57,7 @@ struct FSsrMaterialInput
 	[[nodiscard]] constexpr bool operator==(const FSsrMaterialInput& Other) const noexcept
 	{
 		return MaterialBuffer==Other.MaterialBuffer && MaterialBufferValid==Other.MaterialBufferValid &&
+			PackedMaterialGBuffer==Other.PackedMaterialGBuffer &&
 			DefaultRoughness==Other.DefaultRoughness && DefaultMetallic==Other.DefaultMetallic &&
 			DefaultBaseColor.X==Other.DefaultBaseColor.X &&
 			DefaultBaseColor.Y==Other.DefaultBaseColor.Y &&
