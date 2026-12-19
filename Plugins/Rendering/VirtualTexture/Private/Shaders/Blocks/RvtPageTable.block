@@ -1,0 +1,12 @@
+# =============================================================================================
+# RvtPageTable.block -- the single declarative source of truth for the page-table storage
+# buffer of `VirtualTexture.SampleAndFeedback` (set 0, binding 12).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS ...)` emits
+# `GeneratedUboLayout/RvtPageTable.generated.h`; the GLSL declaration is spliced at the
+# corresponding `//@MAHO_UBO_BLOCK@` marker in `KRvtSampleFeedbackCompute.glsl` by
+# `cmake/MahoOfflineShaderPack.py`.
+# =============================================================================================
+block RvtPageTable as uPageTable buffer readonly binding 12 cppprefix RvtPageTable;
+
+uint Words[];   # per-mip header offsets followed by the row-major page entries of every mip

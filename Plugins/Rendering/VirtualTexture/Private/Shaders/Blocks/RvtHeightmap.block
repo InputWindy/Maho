@@ -1,0 +1,12 @@
+# =============================================================================================
+# RvtHeightmap.block -- the single declarative source of truth for the heightmap storage buffer
+# of `VirtualTexture.BakePage` (set 0, binding 12).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS ...)` emits
+# `GeneratedUboLayout/RvtHeightmap.generated.h`; the GLSL declaration is spliced at the
+# corresponding `//@MAHO_UBO_BLOCK@` marker in `KRvtBakePageCompute.glsl` by
+# `cmake/MahoOfflineShaderPack.py`. Nothing in the shader body hard-codes the member offsets.
+# =============================================================================================
+block RvtHeightmap as uHeightmap buffer readonly binding 12 cppprefix RvtHeightmap;
+
+uint Words[];   # two uint16 height samples packed per uint32 word, row-major

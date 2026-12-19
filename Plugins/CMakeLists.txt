@@ -26,10 +26,12 @@ add_subdirectory(Rendering/GeometryGpu)
 add_subdirectory(Rendering/TextureGpu)
 add_subdirectory(Rendering/GpuScene)
 add_subdirectory(Rendering/Material)
+add_subdirectory(Rendering/VirtualTexture)
 
 # 4. WorldFX (physical atmosphere & HDR post-processing)
 add_subdirectory(WorldFX/Atmosphere)
 add_subdirectory(WorldFX/PostProcess)
+add_subdirectory(WorldFX/Terrain)
 
 # 5. World top + Rendering top
 add_subdirectory(World/Components)

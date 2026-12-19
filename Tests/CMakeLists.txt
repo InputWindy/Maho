@@ -61,7 +61,7 @@ add_custom_command(OUTPUT "${_rdg_probe}"
 target_sources(MahoEngineContractTests PRIVATE "${_rdg_probe}")
 
 # Loaded anonymously by the simulation suite. Do not link the backend import library.
-add_dependencies(MahoEngineContractTests PhysicsPhysX SceneMirror)
+add_dependencies(MahoEngineContractTests PhysicsPhysX SceneMirror VirtualTexture Terrain)
 
 target_compile_features(MahoEngineContractTests PRIVATE cxx_std_20)
 
@@ -101,6 +101,8 @@ target_link_libraries(MahoEngineContractTests PRIVATE
 	Render.Interfaces
 	ShaderProgram.Interfaces
 	Material.Interfaces
+	VirtualTexture.Interfaces
+	Terrain.Interfaces
 	RenderKit.Interfaces
 	Atmosphere.Interfaces
 	PostProcess.Interfaces
@@ -568,3 +570,8 @@ maho_add_contract_test("PostProcess.TaaDynamicAntiGhostingAndDisocclusion" Priva
 
 # ── Wave 1D: physical sky aerial perspective and Froxel volumetric fog ────────────────────────────
 maho_add_contract_test("Atmosphere.SkyAndVolumetricFogDevice" Private/AtmosphereVolumetricFogTests.cpp)
+
+# ── Wave 3A: Nanite terrain tile border locking / heightfield + Runtime Virtual Texture ──────────
+maho_add_contract_test("Terrain.NaniteTileBorderLockingAndHeightfield" Private/NaniteTerrainRvtTests.cpp)
+maho_add_contract_test("VirtualTexture.RvtFeedbackBakeLruAndBlendDevice" Private/NaniteTerrainRvtTests.cpp)
+maho_add_contract_test("Terrain.DisabledZeroRegression" Private/NaniteTerrainRvtTests.cpp)

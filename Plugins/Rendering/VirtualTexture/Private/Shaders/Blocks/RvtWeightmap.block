@@ -1,0 +1,12 @@
+# =============================================================================================
+# RvtWeightmap.block -- the single declarative source of truth for the layer-weight storage
+# buffer of `VirtualTexture.BakePage` (set 0, binding 13).
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS ...)` emits
+# `GeneratedUboLayout/RvtWeightmap.generated.h`; the GLSL declaration is spliced at the
+# corresponding `//@MAHO_UBO_BLOCK@` marker in `KRvtBakePageCompute.glsl` by
+# `cmake/MahoOfflineShaderPack.py`.
+# =============================================================================================
+block RvtWeightmap as uWeightmap buffer readonly binding 13 cppprefix RvtWeightmap;
+
+uint Words[];   # four uint8 layer weights packed per uint32 word, layer-major

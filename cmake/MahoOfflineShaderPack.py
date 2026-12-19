@@ -852,6 +852,28 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         ),
     ))
 
+    # ── VirtualTexture (2 programs) ──
+    rvt = "Plugins/Rendering/VirtualTexture"
+    def rvt_part(rel: str, blocks: list[str]) -> str:
+        source = glsl(f"{rvt}/{rel}")
+        version, _, body = source.partition("\n")
+        if version != "#version 450":
+            raise RuntimeError(f"{rel}: incompatible GLSL version")
+        return splice_blocks(body, [
+            (blk(f"{rvt}/GeneratedUboLayout/{block}.generated.h"), None)
+            for block in blocks
+        ])
+    programs.append((
+        "VirtualTexture.BakePage", STAGE_COMPUTE,
+        "#version 450\n" + rvt_part("Private/Shaders/KRvtBakePageCompute.glsl",
+            ["RvtBakeParams", "RvtHeightmap", "RvtWeightmap", "RvtLayerParams"]),
+    ))
+    programs.append((
+        "VirtualTexture.SampleAndFeedback", STAGE_COMPUTE,
+        "#version 450\n" + rvt_part("Private/Shaders/KRvtSampleFeedbackCompute.glsl",
+            ["RvtSampleParams", "RvtPageTable", "RvtQueries", "RvtOutputs", "RvtFeedback"]),
+    ))
+
     return programs
 
 

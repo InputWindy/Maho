@@ -77,6 +77,7 @@ add_custom_command(
 		SceneRenderer
 		Atmosphere
 		PostProcess
+		VirtualTexture
 	COMMENT "[Maho] Packing offline ShaderLibrary.bin (rev=${MAHO_SHADER_REVISION_HEX})"
 	VERBATIM
 )

@@ -1,0 +1,22 @@
+# =============================================================================================
+# RvtOutputs.block -- the single declarative source of truth for the sample-output storage
+# buffer of `VirtualTexture.SampleAndFeedback` (set 0, binding 14).
+#
+# The record is std430 and 48 B. `FRvtGpuSampleOutput` in `Public/VirtualTexture/RvtTypes.h` is
+# the CPU mirror and pins every offset against the generated constants. The shader only writes
+# this buffer, hence `writeonly`.
+# =============================================================================================
+struct RvtGpuSampleOutput
+{
+  vec3 BaseColor;
+  float Roughness;
+  vec3 WorldNormal;
+  float Specular;
+  float WorldHeight;
+  float BlendWeight;
+  uint PageStatus;
+  uint Pad;
+};
+block RvtOutputs as uOutputs buffer writeonly binding 14 cppprefix RvtOutputs;
+
+RvtGpuSampleOutput Outputs[];
