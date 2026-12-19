@@ -1,0 +1,24 @@
+# =============================================================================================
+# RvtQueries.block -- the single declarative source of truth for the sample-query storage
+# buffer of `VirtualTexture.SampleAndFeedback` (set 0, binding 13).
+#
+# The record is std430 and 64 B: `vec3` fields are aligned to 16, so each `vec3` is followed by
+# its explicit pad. `FRvtGpuSampleQuery` in `Public/VirtualTexture/RvtTypes.h` is the CPU mirror
+# and pins every offset against the generated constants.
+# =============================================================================================
+struct RvtGpuSampleQuery
+{
+  vec3 WorldPos;
+  float Pad0;
+  vec3 PropNormal;
+  float Pad1;
+  vec3 PropBaseColor;
+  float PropRoughness;
+  float PropSpecular;
+  float BlendMask;
+  uint RequestedMip;
+  uint Pad2;
+};
+block RvtQueries as uQueries buffer readonly binding 13 cppprefix RvtQueries;
+
+RvtGpuSampleQuery Queries[];

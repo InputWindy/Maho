@@ -6,6 +6,7 @@
 
 #include <numeric>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -110,6 +111,10 @@ struct FPositions
 struct FOwnership
 {
 	std::unordered_map<U32, U32> Owner;
+	/// Position IDs locked by an external tenant (for example the shared
+	/// border of a neighbouring terrain tile). They are treated as owned by
+	/// nobody, exactly like a cross-group seam, at every reduction level.
+	std::unordered_set<U32> ExternalLocks;
 
 	void Add(const FCluster& Cluster, U32 Group)
 	{
@@ -120,12 +125,19 @@ struct FOwnership
 		}
 	}
 
+	/// Record the external lock set once per pass. Duplicates are harmless.
+	void AddExternalLocks(std::span<const U32> Locks)
+	{
+		for (U32 Id : Locks) ExternalLocks.insert(Id);
+	}
+
 	[[nodiscard]] FIndices Locks(const FHierarchy& H, const FIndices& Children) const
 	{
 		FIndices Output;
 		for (U32 I : Children)
 			for (const auto& V : H.Clusters[I].Vertices)
-				if (Owner.at(V.PositionId) == KNone) Output.push_back(V.PositionId);
+				if (Owner.at(V.PositionId) == KNone || ExternalLocks.contains(V.PositionId))
+					Output.push_back(V.PositionId);
 		std::sort(Output.begin(), Output.end());
 		Output.erase(std::unique(Output.begin(), Output.end()), Output.end());
 		return Output;
@@ -519,7 +531,9 @@ inline bool Metrics(const FHierarchy& H, const FReductionGroup& G, const FIndice
 // Replay accepted replacements by creation pass. The pass starts with
 // exactly one live owner for each child. Every replaced cluster leaves
 // the cut once, and all remaining owners at the end must be listed roots.
-inline bool Audit(FHierarchy& H)
+// The external lock set is replayed identically to Generate(), so a
+// tampered border chain or attribute fails the certificate.
+inline bool Audit(FHierarchy& H, const FBuildOptions& Options = {})
 {
 	FPositions Positions;
 	if (!Positions.Initialize(H)) return false;
@@ -535,6 +549,7 @@ inline bool Audit(FHierarchy& H)
 		U32 End = First + 1;
 		while (End < H.Groups.size() && LevelOf(End) == Level) ++End;
 		FOwnership Owners;
+		Owners.AddExternalLocks(Options.ExternalLockedPositions);
 		FIndices Next;
 		for (U32 Id : Cut)
 		{

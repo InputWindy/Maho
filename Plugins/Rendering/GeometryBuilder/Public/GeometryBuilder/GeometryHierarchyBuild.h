@@ -457,6 +457,7 @@ inline bool Generate(FHierarchy& H, const FBuildOptions& Options = {})
 		std::vector<FJob> Jobs;
 		if (!MakeGroups(H, Cut, Adj, Variant, Jobs)) return false;
 		FOwnership Owners;
+		Owners.AddExternalLocks(Options.ExternalLockedPositions);
 		for (U32 J = 0; J < Jobs.size(); ++J)
 			for (U32 I : Jobs[J].Group.Children) Owners.Add(H.Clusters[I], J);
 		if (!Dispatch(H, Owners, Jobs, Options)) return false;

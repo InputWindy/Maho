@@ -5,6 +5,9 @@
 
 #include <GeometryBuilder/GeometryHierarchyValidation.h>
 
+#include <algorithm>
+#include <vector>
+
 namespace Maho::GeometryBuilder::Hierarchy
 {
 [[nodiscard]] inline bool Identity(const FVirtualResourceId& Leaves, const FBuildOptions& Options,
@@ -20,6 +23,19 @@ namespace Maho::GeometryBuilder::Hierarchy
 	// enabled path appends an explicit marker so GHIE identities and cache
 	// keys can never alias each other.
 	if (Options.bPreserveArea) Settings.AppendU32(1u);
+	// The external lock set is part of the graph contract: two otherwise
+	// identical leaf sets with different tile-border lock lists must never
+	// share an identity. Default options stay byte-identical to the historic
+	// stream because nothing is appended for an empty list.
+	if (!Options.ExternalLockedPositions.empty())
+	{
+		std::vector<std::uint32_t> Sorted = Options.ExternalLockedPositions;
+		std::sort(Sorted.begin(), Sorted.end());
+		Sorted.erase(std::unique(Sorted.begin(), Sorted.end()), Sorted.end());
+		Settings.AppendU32(KExternalLockIdentityTag);
+		Settings.AppendU32(static_cast<std::uint32_t>(Sorted.size()));
+		for (const std::uint32_t Position : Sorted) Settings.AppendU32(Position);
+	}
 	FVirtualResourceId Id{ KProducerType, KVersion, {} };
 	if (!BinaryData::BuildDerivedKey({ "Maho.Geometry.Hierarchy", KVersion,
 		"SharedEdgeGrowth.AttributeQEM.ConvexWitness.v6", "LE.IEEE754.f32.f64",
@@ -229,7 +245,7 @@ inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceR
 		}
 		else if (!ReadGroup(Page, Layout, H, Count)) return false;
 	}
-	return H.Nodes.size() == Count && Audit(H);
+	return H.Nodes.size() == Count && Audit(H, Options);
 }
 
 inline bool Decode(const FVirtualResourceReader& Leaves, const FVirtualResourceReader& Reader, FHierarchy& H)

@@ -10,11 +10,21 @@ namespace Maho::GeometryBuilder::Hierarchy
 inline constexpr std::uint32_t KProducerType = 0x45494847; // GHIE
 inline constexpr std::uint32_t KVersion = 1;
 
+/// Explicit tag for the optional external-lock list in the hierarchy identity
+/// hasher. Default options never emit it, so their byte stream is unchanged.
+inline constexpr std::uint32_t KExternalLockIdentityTag = 0x4558544Cu;
+
 /// Optional hierarchy build policy. The default reproduces the established
 /// GHIE bytes and BuildKey exactly.
 struct FBuildOptions
 {
 	bool bPreserveArea = false;
+	/// Position IDs whose topology and attributes must survive every reduction
+	/// unchanged. Terrain tiles use this to lock the vertices shared with a
+	/// neighbouring tile (UE 5.6 Cluster.cpp:541-558, MeshSimplify.cpp:59-66):
+	/// the set is treated as an external owner, so every level locks the same
+	/// position chain and the root keeps the tile border bit-for-bit.
+	std::vector<std::uint32_t> ExternalLockedPositions{};
 };
 
 struct FNode

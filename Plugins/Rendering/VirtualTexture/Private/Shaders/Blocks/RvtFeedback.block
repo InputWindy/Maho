@@ -1,0 +1,12 @@
+# =============================================================================================
+# RvtFeedback.block -- the single declarative source of truth for the feedback storage buffer
+# of `VirtualTexture.SampleAndFeedback` (set 0, binding 15).
+#
+# No `readonly` / `writeonly`: the counter is updated with `atomicAdd` and the request array is
+# read by the CPU consumer. The fixed header is one word (`Counter`); `Requests[]` begins at
+# offset 4 and is unbounded in the shader.
+# =============================================================================================
+block RvtFeedback as uFeedback buffer binding 15 cppprefix RvtFeedback;
+
+uint Counter;     # atomic allocation counter, reset by the CPU before every sample dispatch
+uint Requests[];  # packed feedback requests, capacity uSample.uFeedbackInfo.x

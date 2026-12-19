@@ -1,0 +1,25 @@
+# =============================================================================================
+# RvtSampleParams.block -- the single declarative source of truth for
+# VirtualTexture.SampleAndFeedback UBO 0.
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS Private/Shaders/Blocks/RvtSampleParams.block)`
+# emits `GeneratedUboLayout/RvtSampleParams.generated.h`, spliced at the `//@MAHO_UBO_BLOCK@` marker
+# in `KRvtSampleFeedbackCompute.glsl`. `FRvtSampleParamBlock` in `Private/RvtShaders.h` is the CPU
+# mirror and pins every offset with static_assert.
+#
+# Binding 0 matches the Set 0 uniform slots (IRHI.h: KMaxUniformBindings == 4, UBO 0..3).
+# =============================================================================================
+block RvtSampleParamsBlock as uSample cppprefix RvtSample glslprefix u binding 0;
+
+vec4 VolumeOrigin;    # xyz = RVT volume origin
+vec4 VolumeAxisX;     # xyz = horizontal axis X, w = SizeXZ.x
+vec4 VolumeAxisZ;     # xyz = horizontal axis Z, w = SizeXZ.y
+vec4 VolumeHeight;    # x = MinY, y = HeightRange
+vec4 VolumeSnap;      # xy = half-texel snap offset (0 when bSnapHalfTexel is false)
+vec4 PageTableInfo;   # x = virtual pages X, y = virtual pages Y, z = mip count, w = reserved
+vec4 AtlasInfo;       # x = physical page size, y = tile size, z = border texels, w = reserved
+vec4 AtlasSize;       # xy = atlas extent in pixels
+vec4 FallbackColor;   # rgb = fallback base colour
+vec4 FallbackParams;  # x = fallback roughness, y = fallback specular, z = fallback world height, w = reserved
+vec4 FeedbackInfo;    # x = feedback capacity, y = space id, z = bEnableRvt, w = bEnableRvtBlend
+vec4 BlendInfo;       # x = BlendWidth, y = BlendContrast, z = sample count, w = reserved

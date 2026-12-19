@@ -1,0 +1,21 @@
+# =============================================================================================
+# RvtBakeParams.block -- the single declarative source of truth for VirtualTexture.BakePage UBO 0.
+#
+# `maho_generate_ubo_layout(TARGET VirtualTexture BLOCKS Private/Shaders/Blocks/RvtBakeParams.block)`
+# emits, at BUILD time, `GeneratedUboLayout/RvtBakeParams.generated.h`:
+#     KRvtBakeOffset_<Field> / KRvtBakeSpan_<Field> / KRvtBakeBlockBytes / KRvtBakeBlockGlsl
+# The GLSL declaration is spliced by MahoOfflineShaderPack.py at the `//@MAHO_UBO_BLOCK@` marker in
+# `KRvtBakePageCompute.glsl`. `FRvtBakeParamBlock` in `Private/RvtShaders.h` is the CPU mirror; every
+# field offset is pinned against the generated constants with static_assert.
+#
+# Binding 0 matches the Set 0 uniform slots (IRHI.h: KMaxUniformBindings == 4, UBO 0..3).
+# =============================================================================================
+block RvtBakeParamsBlock as uBake cppprefix RvtBake glslprefix u binding 0;
+
+vec4 TargetOffset;   # xy = physical page origin in atlas pixels, z = page size (tile + 2*border), w = tile size
+vec4 VirtualUv;      # xy = virtual UV minimum of the page, zw = virtual UV size
+vec4 Border;         # xy = border UV expansion per axis, z = border texels
+vec4 Heightmap;      # x = heightmap width, y = heightmap height, z = layer count
+vec4 VolumeHeight;   # x = MinY, y = HeightRange, z = world size X, w = world size Z
+vec4 AxisX;          # xyz = horizontal axis X, w = quad size (world metres per heightmap cell)
+vec4 AxisZ;          # xyz = horizontal axis Z

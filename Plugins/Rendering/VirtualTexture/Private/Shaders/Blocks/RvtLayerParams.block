@@ -1,0 +1,21 @@
+# =============================================================================================
+# RvtLayerParams.block -- the single declarative source of truth for the per-layer parameter
+# storage buffer of `VirtualTexture.BakePage` (set 0, binding 14).
+#
+# The record is std430: `vec3 BaseColor` at offset 0 (12 B, aligned to 16), then five floats at
+# offsets 12..28; 32 B per element, 512 B for the 16-layer table. `FRvtGpuLayerParam` in
+# `Public/VirtualTexture/RvtTypes.h` is the CPU mirror and pins every offset against the
+# generated constants, so a reorder of this record is a build failure.
+# =============================================================================================
+struct RvtGpuLayerParam
+{
+  vec3 BaseColor;
+  float Roughness;
+  float Specular;
+  float HeightBias;
+  float NormalStrength;
+  float TilingScale;
+};
+block RvtLayerParams as uLayers buffer readonly binding 14 cppprefix RvtLayerParams;
+
+RvtGpuLayerParam Layers[16];   # one record per splat layer, KRvtMaxLayers entries
