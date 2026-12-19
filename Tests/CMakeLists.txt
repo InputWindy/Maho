@@ -598,3 +598,9 @@ target_sources(MahoEngineContractTests PRIVATE
 # `/bigobj` raises the object-file section limit; it suppresses no diagnostic, so R5/R6 are untouched.
 set_source_files_properties(Private/ScreenSpaceReflectionsGiTests.cpp PROPERTIES
 	COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
+# ── Wave 2B: local Point/Spot virtual shadow maps and sorted forward translucency / water ───────
+maho_add_contract_test("LocalVsm.PointLightShadow"        Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("LocalVsm.SpotLightShadow"         Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Translucent.DepthSortBlendRefract" Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Translucent.WaterBeerLambertAndFog" Private/LocalVsmAndTranslucentTests.cpp)
+maho_add_contract_test("Wave2B.OffSwitchByteEquivalence"   Private/LocalVsmAndTranslucentTests.cpp)

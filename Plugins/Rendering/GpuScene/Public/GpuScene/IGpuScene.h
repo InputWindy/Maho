@@ -201,6 +201,7 @@ class IMotionVectorExport;
 class IScreenSpaceOcclusion;
 class ISurfaceMaterial;
 class IScreenSpaceReflections;
+class ITranslucentPass;
 
 class IGpuSceneV16
 {
@@ -229,6 +230,9 @@ public:
 	/// Appended after every existing factory method. See
 	/// GpuScene/IScreenSpaceReflections.h.
 	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceReflections> CreateScreenSpaceReflections() = 0;
+	/// Appended after every existing factory method. See
+	/// GpuScene/ITranslucentPass.h.
+	[[nodiscard]] virtual std::unique_ptr<ITranslucentPass> CreateTranslucentPass() = 0;
 };
 using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene

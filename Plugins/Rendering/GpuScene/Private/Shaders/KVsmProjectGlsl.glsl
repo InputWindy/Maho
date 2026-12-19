@@ -364,6 +364,22 @@ void main() {
     for (uint word=0u;word<shWords();++word) {
         uint bits=shBuffer[request+word];
         if (bits==0u) continue;
+        // VS_FLAG_LOCAL_VSM = 4u: leave Point/Spot request bits to
+        // VsmLocal.Project. The flag-off path below is unchanged.
+        if ((vMeta[45u]&4u)!=0u) {
+            uint local=0u,remaining=bits;
+            while (remaining!=0u) {
+                uint bit=uint(findLSB(remaining));
+                remaining&=remaining-1u;
+                uint slot=32u*word+bit;
+                if (slot<lgWork.HighWater) {
+                    uint type=shBuffer[shLight(slot)+1u];
+                    if (type==1u || type==2u) local|=1u<<bit;
+                }
+            }
+            bits&=~local;
+            if (bits==0u) continue;
+        }
         bool ok=light!=0u && word==(light-1u)/32u && bits==(1u<<((light-1u)&31u));
         float visibility=0.0;
         if (ok) {

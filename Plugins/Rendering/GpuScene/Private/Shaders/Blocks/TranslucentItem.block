@@ -1,0 +1,17 @@
+block TranslucentItem as tlItem buffer readonly cppprefix TranslucentItem binding 12;
+
+struct TTranslucentItem
+{
+    vec4 BaseColor;  # rgb = BaseColor; a = Opacity
+    vec4 Emissive;  # rgb = Emissive; a = spare
+    vec4 Surface;  # x = IOR, y = refraction strength, z = roughness, w = F0
+    vec4 WaterAbsorption;  # rgb = water absorption (1/m); w = water IOR
+    vec4 WaterScattering;  # rgb = water scattering (1/m); w = water refraction strength
+    vec4 WaterSurface;  # x = water roughness, y = water F0, z = refraction depth fade (m), w = underwater color scale
+    uint SurfaceType;  # 0 = standard, 1 = water
+    uint BlendType;  # 0 = alpha, 1 = premultiplied, 2 = additive, 3 = modulate
+    uint TwoSided;  # 1 = cull none
+    uint CameraUnderWater;  # 1 = underwater view
+};
+
+TTranslucentItem Items[];

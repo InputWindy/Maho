@@ -1,0 +1,3 @@
+block VsmLocalPageMeta buffer binding 13 cppprefix VsmLocalPageMeta;
+
+uint Words[] as vlPageMeta;

@@ -54,8 +54,13 @@ void main() {
     uint light=0u;
     for (uint slot=0u;slot<lgWork.HighWater;++slot) {
         uint row=shLight(slot);
-        if ((shBuffer[row]&3u)!=3u || shBuffer[row+1u]==4u) continue;
-        if (light!=0u || shBuffer[row+1u]!=0u || shBuffer[row+11u]!=slot) {
+        uint type=shBuffer[row+1u];
+        if ((shBuffer[row]&3u)!=3u || type==4u) continue;
+        // VS_FLAG_LOCAL_VSM = 4u: Point/Spot casters are served by
+        // GpuScene.VsmLocal.*. Without the flag the original behavior is
+        // byte-for-byte identical, including the unsupported-light fault.
+        if ((vMeta[45u]&4u)!=0u && (type==1u || type==2u)) continue;
+        if (light!=0u || type!=0u || shBuffer[row+11u]!=slot) {
             vsFault(2u);
             return;
         }

@@ -1,0 +1,3 @@
+block VsmLocalLights buffer readonly binding 14 cppprefix VsmLocalLights;
+
+uint Words[] as vlLightTable;

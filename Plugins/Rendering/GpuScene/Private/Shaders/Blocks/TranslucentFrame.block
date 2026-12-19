@@ -1,0 +1,22 @@
+block TranslucentFrame as tlFrame uniform cppprefix TranslucentFrame binding 0;
+
+mat4 ViewProj;  # unjittered Projection * LookAt(Camera.Position, Camera.Target, +Y)
+mat4 ViewRotation;  # translation-free FView::Matrices rotation (world -> view)
+vec4 CameraPosition;  # xyz = world camera position; w = spare
+vec4 DepthParams;  # x = DepthA, y = DepthB, z = NearZ, w = FarZ (Maho reverse-Z)
+vec4 Ambient;  # rgb = ambient irradiance; w = spare
+vec4 SunColorIntensity;  # rgb = SunColor; w = SunIntensity
+vec4 SunDirection;  # xyz = light travel direction (UE light axis); w = spare
+vec4 FogDensityParams;  # x = FogDensity, y = FogHeightFalloff, z = FogBaseHeight, w = StartDistance
+vec4 FogInscattering;  # rgb = FogInscatteringColor; w = MaxOpacity
+vec4 FogSunDirection;  # xyz = light travel direction; w = SunInscatteringExponent
+vec4 FogSunInscattering;  # rgb = SunInscatteringColor; w = VolumetricFogMaxDistance
+vec4 AerialPerspectiveColor;  # rgb = AP color; w = AerialPerspectiveDistanceScale
+vec4 AerialPerspectiveExtinction;  # rgb = AP extinction (1/m); w = spare
+vec4 FroxelZParams;  # x/y/z = UE volume Z params; w = 1 / FroxelGridDepth
+vec4 ApZParams;  # x/y/z = UE AP Z params; w = 1 / ApGridDepth
+vec4 FogFlags;  # x = height, y = apply AP, z = use 3D Froxel, w = use 3D AP
+vec4 Viewport;  # x = width, y = height, z = 1/width, w = 1/height
+vec4 ViewForward;  # xyz = camera forward (for the UE volumetric exclusion)
+vec4 PassFlags;  # x = refraction enabled, y = water enabled, z = fog enabled, w = spare
+vec4 JitterPixels;  # xy = FView::JitterPixels; the vertex stage applies +2*Jitter/Size NDC

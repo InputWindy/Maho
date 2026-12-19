@@ -22,6 +22,7 @@ struct FDirectPending
 	// from the PBR response, and leaves foliage transmission on its documented
 	// unshadowed contract boundary.
 	bool Material{};
+	U64 LocalMetaOffset{}, LocalDepthOffset{}, LocalPageMetaOffset{};
 	// Upload lane owned by this frame's Vsm.Invalidations copy. Retired when
 	// the accepted frame is consumed; a rejected frame never installs it.
 	PageStreaming::FTransferTicket InvalidationTicket;
@@ -243,7 +244,9 @@ bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& 
 		V[39]!=B.SmrtRayCount || V[40]!=B.SmrtSamplesPerRay ||
 		Float(V[41])!=B.SmrtRayLengthScale || Float(V[42])!=B.SmrtExtrapolateMaxSlope ||
 		Float(V[43])!=B.SmrtTexelDitherScale || Float(V[44])!=B.SmrtSourceAngleDegrees ||
-		(V[45]&~3u) || V[KVsmHeaderDepthDeltaW]==0x80000000u ||
+		(V[45]&~(3u|(B.LocalLightShadows?4u:0u))) ||
+		(((V[45]&4u)!=0u)!=B.LocalLightShadows) ||
+		V[KVsmHeaderDepthDeltaW]==0x80000000u ||
 		((V[45]&3u)!=1u && V[KVsmHeaderDepthDeltaW]) ||
 		!std::isfinite(Float(V[KVsmHeaderDepthDeltaW])) ||
 		V[7]>V[2] || V[48]>V[2] || V[52]>V[46] ||
@@ -256,10 +259,136 @@ bool CheckVsmHeader(const FDirectPending& P,const FDirectResult& R,std::string& 
 		bool(V[45]&1u)!=B.StaticCache ||
 		(!(V[45]&1u) && (V[47] || V[49] || V[7]!=V[52])) ||
 		Pair(V[50],V[51])!=P.Frame.Vsm.CacheSerial ||
-		(!V[4] && (V[6] || H[16])) || (!V[7] && (V[9] || H[16])) ||
+		(!V[4] && V[6]) || (!V[7] && V[9]) ||
 		!std::equal(V.begin()+12,V.begin()+16,H.begin()+18) ||
 		!std::all_of(H.begin()+24,H.end(),[](U32 X){ return X==0; }))
 		return Fail(Error,"VSM publication or page, task and coverage counts invalid");
+	return true;
+}
+
+bool CheckVsmLocalHeader(const FDirectPending& P,const FDirectResult& R,std::string& Error)
+{
+	const auto& B = P.Frame.Vsm.Budget;
+	const auto& L = R.Vsm.Local;
+	const auto& H = L.Header;
+	if (H[KVsmLocalHeaderFault]) return Fail(Error,std::format(
+		"Local VSM fault {} in view {} ({} lights, {} faces, {} mapped, {} overflow)",
+		H[KVsmLocalHeaderFault],R.View,H[KVsmLocalHeaderLights],H[KVsmLocalHeaderFaces],
+		H[KVsmLocalHeaderMapped],H[KVsmLocalHeaderOverflow]));
+	if (H[KVsmLocalHeaderVersion]!=KVsmLocalVersion ||
+		H[KVsmLocalHeaderPages]!=B.LocalPages || H[KVsmLocalHeaderClusters]!=B.LocalClusters ||
+		H[KVsmLocalHeaderLights]>KVsmLocalMaxLights || H[KVsmLocalHeaderFaces]>KVsmLocalMaxFaces ||
+		H[KVsmLocalHeaderMapped]>H[KVsmLocalHeaderPages] ||
+		H[KVsmLocalHeaderTasks]>H[KVsmLocalHeaderClusters] ||
+		H[KVsmLocalHeaderStaticDirty]>H[KVsmLocalHeaderPages] ||
+		H[KVsmLocalHeaderDynamicDirty]>H[KVsmLocalHeaderPages] ||
+		H[KVsmLocalHeaderMergedPages]>H[KVsmLocalHeaderPages] ||
+		Float(H[KVsmLocalHeaderNormalBias])!=B.LocalNormalBias ||
+		H[KVsmLocalHeaderFilterType]!=static_cast<U32>(B.FilterType) ||
+		H[KVsmLocalHeaderCacheFlags]&~3u ||
+		bool(H[KVsmLocalHeaderCacheFlags]&1u)!=B.StaticCache ||
+		Pair(H[KVsmLocalHeaderSerialLo],H[KVsmLocalHeaderSerialHi])!=P.Frame.Vsm.CacheSerial ||
+		H[KVsmLocalHeaderNewRequests]!=H[KVsmLocalHeaderRequests] ||
+		H[KVsmLocalHeaderStaticDirtyAlt]!=H[KVsmLocalHeaderStaticDirty] ||
+		H[KVsmLocalHeaderDynamicDirtyAlt]!=H[KVsmLocalHeaderDynamicDirty])
+		return Fail(Error,"Local VSM publication or page counts invalid");
+	return true;
+}
+
+bool DecodeLocalMip(U32 Rem,U32& Mip,U32& PageX,U32& PageY)
+{
+	if (Rem<64u) { Mip=0; PageX=Rem%8u; PageY=Rem/8u; return true; }
+	if (Rem<80u) { Mip=1; PageX=(Rem-64u)%4u; PageY=(Rem-64u)/4u; return true; }
+	if (Rem<84u) { Mip=2; PageX=(Rem-80u)%2u; PageY=(Rem-80u)/2u; return true; }
+	if (Rem<KVsmLocalFacePages) { Mip=3; PageX=0; PageY=0; return true; }
+	return false;
+}
+
+bool CheckVsmLocalTable(const FDirectPending& P,const FDirectResult& R,std::string& Error)
+{
+	const auto& L = R.Vsm.Local;
+	const auto& B = P.Frame.Vsm.Budget;
+	const U32 Capacity = L.Header[KVsmLocalHeaderPages];
+	const auto Detail = [&](const char* Reason)
+	{
+		Error = std::format("Local VSM inspection invalid: {}",Reason);
+		return false;
+	};
+	if (L.Meta.size()!=B.LocalMetaWords() || L.Depth.size()!=B.LocalDepthWords() ||
+		L.PageMeta.size()!=KVsmLocalPageMetaWords(B.LocalPages) ||
+		!std::equal(L.Header.begin(),L.Header.end(),L.Meta.begin()))
+		return Detail("sizes or header mirror");
+	std::vector<U32> Owners(Capacity,KInvalid);
+	U32 Mapped{};
+	for (U32 I=KVsmLocalTableBase; I<KVsmLocalTableEnd; ++I)
+	{
+		const U32 Entry = L.Meta[I];
+		if (!Entry) continue;
+		if (!(Entry&KVsmLocalTableValid)) return Detail("entry without valid bit");
+		const U32 Face = (I-KVsmLocalTableBase)/KVsmLocalFacePages;
+		const U32 Rem = (I-KVsmLocalTableBase)%KVsmLocalFacePages;
+		U32 Mip{},PX{},PY{};
+		if (!DecodeLocalMip(Rem,Mip,PX,PY) || Face>=KVsmLocalMaxFaces)
+			return Detail("face/mip index");
+		const U32 Offset = (Entry>>20u)&63u;
+		const U32 Page = Entry&KVsmLocalTableIndex;
+		if (Offset>=KVsmLocalMipLevels-Mip || Page>=Capacity)
+			return Detail("LOD offset or page index");
+		const bool Write = (Entry&KVsmLocalTableWrite)!=0u;
+		if (Write!=(Offset==0u)) return Detail("write alias flag");
+		if (!Write)
+		{
+			const U32 ParentX = PX>>Offset;
+			const U32 ParentY = PY>>Offset;
+			const U32 Target = KVsmLocalTableBase+Face*KVsmLocalFacePages+
+				VsmLocalMipOffset(Mip+Offset)+
+				ParentY*VsmLocalMipDimPages(Mip+Offset)+ParentX;
+			const U32 Source = L.Meta[Target];
+			if ((Source&KVsmLocalTableResident)!=KVsmLocalTableResident ||
+				(Source&KVsmLocalTableIndex)!=Page)
+				return Detail("alias parent mapping");
+		}
+		else
+		{
+			if (Owners[Page]!=KInvalid) return Detail("duplicate page owner");
+			Owners[Page]=I;
+			++Mapped;
+		}
+	}
+	if (Mapped!=L.Header[KVsmLocalHeaderMapped])
+		return Detail(std::format("mapped count (table {} header {} req {} hits {} new {} anc {} tasks {} sd {} dd {})",
+			Mapped,L.Header[KVsmLocalHeaderMapped],L.Header[KVsmLocalHeaderRequests],
+			L.Header[KVsmLocalHeaderHits],L.Header[KVsmLocalHeaderNewPages],
+			L.Header[KVsmLocalHeaderAncestors],L.Header[KVsmLocalHeaderTasks],
+			L.Header[KVsmLocalHeaderStaticDirty],L.Header[KVsmLocalHeaderDynamicDirty]).c_str());
+	U32 Valid{};
+	for (U32 Pg=0; Pg<Capacity; ++Pg)
+	{
+		const U32* Meta = L.PageMeta.data()+KVsmLocalPageMetaHeaderWords+
+			KVsmLocalPageMetaPageWords*Pg;
+		if (!(Meta[0]&KVsmLocalPageMetaValid))
+		{
+			if (Owners[Pg]!=KInvalid) return Detail("unowned valid page");
+			continue;
+		}
+		++Valid;
+		const U32 Owner = Meta[1];
+		if (Owner>=KVsmLocalTableEnd-KVsmLocalTableBase || Owners[Pg]==KInvalid)
+			return Detail("page owner range");
+		const U32 Address = KVsmLocalTableBase+Owner;
+		if (Owners[Pg]!=Address) return Detail("page owner address");
+		const U32 Entry = L.Meta[Address];
+		if ((Entry&KVsmLocalTableResident)!=KVsmLocalTableResident ||
+			(Entry&KVsmLocalTableIndex)!=Pg)
+			return Detail("page entry identity");
+		if (((Meta[0]&KVsmLocalPageMetaDirtyDynamic)!=0u)!=
+			((Entry&KVsmLocalTableDirtyDynamic)!=0u))
+			return Detail("dynamic dirty mirror");
+		if (((Meta[0]&KVsmLocalPageMetaDirtyStatic)!=0u)!=
+			((Entry&KVsmLocalTableDirtyStatic)!=0u))
+			return Detail("static dirty mirror");
+	}
+	if (Valid!=Mapped) return Detail("valid page count");
 	return true;
 }
 
@@ -276,7 +405,8 @@ bool CheckShadowHeader(const FDirectPending& P,const FDirectResult& R,const FDir
 	const U64 Probes = Pair(H[24],H[25]), Visits = Pair(H[26],H[27]);
 	const U64 Blocks = ViewBlockCount(P.SceneSlots);
 	const U64 Rays = H[16], Blocked = H[17];
-	const bool Vsm = P.Frame.Vsm.Budget.Pages!=0;
+	const bool Vsm = P.Frame.Vsm.Budget.Pages!=0 ||
+		(P.Frame.Vsm.Budget.LocalLightShadows && P.Frame.Vsm.Budget.LocalPages!=0);
 	if (!Vsm && (Blocked>Rays || P.Casters>P.SceneSlots || Blocks>KMaxWords/KViewBlockWords ||
 		Probes<(Rays-Blocked)*Blocks+Blocked || Probes>Rays*Blocks*KViewBlockNodes ||
 		Visits<Blocked || Visits>Probes || Visits>Rays*P.Casters ||
@@ -400,8 +530,11 @@ bool CheckShadowPixels(const FDirectPending& P,const FDirectResult& R,const FDir
 		Blocked += Hits;
 	}
 	if (Rays!=H[16] || Blocked!=H[17]) return false;
-	if (!P.Frame.Vsm.Budget.Pages) return CheckMaskWitnesses(P,R,Rows,Stride);
+	const bool DirectionalVsm = P.Frame.Vsm.Budget.Pages!=0;
+	const bool LocalVsm = P.Frame.Vsm.Budget.LocalLightShadows && P.Frame.Vsm.Budget.LocalPages!=0;
+	if (!DirectionalVsm && !LocalVsm) return CheckMaskWitnesses(P,R,Rows,Stride);
 	if (!std::all_of(R.Shadow.data()+KShadowHeaderWords,Lights,[](U32 X){ return X==0; })) return false;
+	if (!DirectionalVsm) return true;
 	const U32 Light = R.Vsm.Header[4];
 	if (!Light) return !Rays;
 	const auto* Source = Lights+(Light-1)*KShadowLightWords;
@@ -423,6 +556,11 @@ class FDirectLighting final : public IDirectLighting
 	U64 LastVsmSceneContent{};
 	bool VsmHistory{};
 	U64 VsmSerial{};
+	// Local Point/Spot VSM persistent cache and independent history.
+	FVsmLocalCache LocalCache;
+	FVsmCacheKey LastLocalKey;
+	U64 LastLocalSceneContent{};
+	bool LocalHistory{};
 	// Per-bounds invalidation upload: a persistent GpuOnly record buffer fed
 	// by a small Upload ring when the accepted scene publication carries
 	// local caster invalidations. Both are destroyed in Close().
@@ -472,16 +610,29 @@ public:
 			(Budget.Pages && (!ShadowLightSlots || !Budget.Clusters || Budget.MetaWords()>KMaxWords ||
 			 Budget.DepthWords()>KMaxWords || !Hardware->GetCapabilities().bShaderBufferInt64Atomics)))
 			return Fail(Error,"Invalid VSM page or cluster budget, projection or 64-bit arithmetic support");
-		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Budget.Pages!=0,Error)) return false;
+		const bool LocalVsm = Budget.LocalLightShadows && Budget.LocalPages!=0;
+		if (Budget.LocalLightShadows && (!Budget.LocalPages || !Budget.LocalClusters || !ShadowLightSlots ||
+			!std::isfinite(Budget.LocalNormalBias) || Budget.LocalNormalBias<0 ||
+			Budget.LocalMetaWords()>KMaxWords || Budget.LocalDepthWords()>KMaxWords))
+			return Fail(Error,"Invalid local VSM page, cluster, normal-bias or capacity budget");
+		if (!Passes.Initialize(*Render,*Library,ShadowLightSlots!=0,Budget.Pages!=0,LocalVsm,Error))
+			return false;
 		if (Budget.Pages && !Cache.Initialize(*Hardware,Budget))
 			return Fail(Error,"VSM page cache allocation failed");
+		if (LocalVsm && !LocalCache.Initialize(*Hardware,Budget))
+		{
+			Cache.Release(Hardware);
+			return Fail(Error,"Local VSM page cache allocation failed");
+		}
 
 		const U32 Frames = Lo(Hardware->GetFramesInFlight());
 		Pending.resize(Frames);
 		const U64 Bytes = FeedbackBytes(MaxPixels,ShadowLightSlots,AllowInspection)+Budget.CaptureBytes(AllowInspection);
-		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,Budget.Pages?10u:ShadowLightSlots?7u:3u,Bytes}))
+		const U32 Copies = (Budget.Pages?10u:ShadowLightSlots?7u:3u)+(LocalVsm?3u:0u);
+		if (!Ring.Initialize(*Hardware,ETransfer::Readback,{Frames,Copies,Bytes}))
 		{
 			Cache.Release(Hardware);
+			LocalCache.Release(Hardware);
 			return Fail(Error,"Direct readback allocation failed");
 		}
 		if (Budget.Pages)
@@ -497,6 +648,7 @@ public:
 				ReleaseVsmInvalidations(Hardware);
 				(void)Ring.Close();
 				Cache.Release(Hardware);
+				LocalCache.Release(Hardware);
 				return Fail(Error,"VSM invalidation upload allocation failed");
 			}
 		}
@@ -510,6 +662,9 @@ public:
 		VsmSerial = 0;
 		LastVsmKey = {};
 		LastVsmSceneContent = 0;
+		LocalHistory = false;
+		LastLocalKey = {};
+		LastLocalSceneContent = 0;
 		return true;
 	}
 
@@ -519,6 +674,7 @@ public:
 		if (!InvalidationUpload.Close()) return false;
 		ReleaseVsmInvalidations(Current()?Rhi:nullptr);
 		Cache.Release(Current()?Rhi:nullptr);
+		LocalCache.Release(Current()?Rhi:nullptr);
 		Pending.clear();
 		Passes = {};
 		Limit = ShadowSlots = 0;
@@ -527,6 +683,9 @@ public:
 		VsmSerial = 0;
 		LastVsmKey = {};
 		LastVsmSceneContent = 0;
+		LocalHistory = false;
+		LastLocalKey = {};
+		LastLocalSceneContent = 0;
 		Rhi = nullptr;
 		return true;
 	}
@@ -566,7 +725,24 @@ private:
 				(F.Inspect && (!Ring.Capture(F.Readback,G,{F.Vsm.Depth},4*Vsm.DepthWords(),P.DepthOffset) ||
 					!Ring.Capture(F.Readback,G,{F.Vsm.PageMeta},4*KVsmPageMetaWords(Vsm.Pages),P.PageMetaOffset))))
 				return false;
-			F.ReadbackBytes += Vsm.CaptureBytes(F.Inspect);
+			F.ReadbackBytes += 4ull*(F.Inspect?KVsmTableEnd+Vsm.DepthWords()+
+				KVsmPageMetaWords(Vsm.Pages):KVsmHeaderWords);
+		}
+		const bool LocalVsm = Vsm.LocalLightShadows && Vsm.LocalPages!=0;
+		if (LocalVsm)
+		{
+			const U64 Bytes = 4ull*(F.Inspect?Vsm.LocalMetaWords():KVsmLocalHeaderWords);
+			if (!Ring.Capture(F.Readback,G,{F.Vsm.LocalMeta},Bytes,P.LocalMetaOffset)) return false;
+			F.ReadbackBytes += Bytes;
+			if (F.Inspect)
+			{
+				if (!Ring.Capture(F.Readback,G,{F.Vsm.LocalDepth},4ull*Vsm.LocalDepthWords(),P.LocalDepthOffset) ||
+					!Ring.Capture(F.Readback,G,{F.Vsm.LocalPageMeta},
+						4ull*KVsmLocalPageMetaWords(Vsm.LocalPages),P.LocalPageMetaOffset))
+					return false;
+				F.ReadbackBytes += 4ull*Vsm.LocalDepthWords()+
+					4ull*KVsmLocalPageMetaWords(Vsm.LocalPages);
+			}
 		}
 		return Ring.Record(F.Readback,G);
 	}
@@ -646,9 +822,10 @@ private:
 		F.Revision = Grid.Revision;
 		F.TileCapacity = Grid.TileCapacity;
 		if (!Ring.Open(Slot,F.Readback)) return Reject("Direct readback ring full");
+		const bool LocalVsm = Vsm.LocalLightShadows && Vsm.LocalPages!=0;
 		FVsmCacheKey Key;
 		FVsmInvalidations Invalidations;
-		if (Vsm.Pages)
+		if (Vsm.Pages || LocalVsm)
 		{
 			Key.Scene = Source.Recording->Inputs->Scene->Session;
 			Key.SceneContent = Source.SceneContentRevision;
@@ -661,6 +838,9 @@ private:
 			Key.NearBits = std::bit_cast<U32>(Camera.NearZ);
 			Key.FarBits = std::bit_cast<U32>(Camera.FarZ);
 			Key.Budget = Vsm;
+			F.Vsm.CacheSerial = ++VsmSerial;
+			if (Vsm.Pages)
+			{
 			// Only a content or projection change invalidates. The per-frame
 			// snapshots and the camera position are deliberately absent.
 			const auto SceneRec = Source.Recording->Inputs->Scene;
@@ -695,7 +875,6 @@ private:
 				}
 			}
 			F.Vsm.InvalidateCache = Full;
-			F.Vsm.CacheSerial = ++VsmSerial;
 			Invalidations.Buffer = G.ImportExternalBuffer(VsmInvalidationDesc.DebugName,
 				VsmInvalidations,VsmInvalidationDesc,ERHIBufferState::ShaderRead);
 			if (!Invalidations.Buffer.IsValid())
@@ -726,8 +905,18 @@ private:
 				Invalidations.Count = Count;
 			}
 			P.InvalidationTicket = UploadTicket;
+			}
+			if (LocalVsm)
+			{
+				// The local cache has no per-bounds invalidation upload in Part A;
+				// any scene-content or light/camera budget change rebuilds it.
+				const bool Full = !Vsm.StaticCache || !LocalHistory ||
+					!Key.SameExceptSceneContent(LastLocalKey) ||
+					Source.SceneContentRevision!=LastLocalSceneContent;
+				F.Vsm.LocalInvalidateCache = Full;
+			}
 		}
-		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations,
+		if (!Passes.Add(G,Grid,Receiver,ShadowSlots!=0,F,Cache,Invalidations,LocalCache,
 			MaterialFrame!=nullptr,MaterialFrame) || !Capture(G,P))
 			return Reject("Direct graph or readback recording failed");
 		F.Recording = std::make_shared<const FDirectRecording>(FDirectRecording{
@@ -736,8 +925,10 @@ private:
 		Out = F;
 		Recording = true;
 		const bool VsmEnabled = Vsm.Pages!=0;
+		const bool LocalEnabled = LocalVsm;
 		const U64 SceneContent = Source.SceneContentRevision;
-		G.OnFrameSubmitted([this,Index=F.Readback.Index,Key,SceneContent,VsmEnabled,Inspect](const FRHIFrameReceipt& Receipt)
+		G.OnFrameSubmitted([this,Index=F.Readback.Index,Key,SceneContent,VsmEnabled,LocalEnabled,Inspect](
+			const FRHIFrameReceipt& Receipt)
 		{
 			Recording = false;
 			if (Receipt.Epoch)
@@ -752,11 +943,19 @@ private:
 					VsmHistory = true;
 					Cache.Submitted(Inspect);
 				}
+				if (LocalEnabled)
+				{
+					LastLocalKey = Key;
+					LastLocalSceneContent = SceneContent;
+					LocalHistory = true;
+					LocalCache.Submitted(Inspect);
+				}
 			}
 			else
 			{
 				Pending[Index] = {};
 				if (VsmEnabled) VsmHistory = false;
+				if (LocalEnabled) LocalHistory = false;
 			}
 		});
 		return true;
@@ -804,6 +1003,12 @@ private:
 			if (Error.empty()) Error = "VSM header readback failed";
 			return false;
 		}
+		const bool LocalVsm = F.Vsm.Budget.LocalLightShadows && F.Vsm.Budget.LocalPages!=0;
+		if (LocalVsm && (!Read(R.Vsm.Local.Header,P.LocalMetaOffset) || !CheckVsmLocalHeader(P,R,Error)))
+		{
+			if (Error.empty()) Error = "Local VSM header readback failed";
+			return false;
+		}
 		if (R.ShadowHeader[15])
 			return Fail(Error,std::format("Shadow trace fault {} in view {}",R.ShadowHeader[15],R.View));
 		FDirectResult S;
@@ -819,6 +1024,19 @@ private:
 			if (!Read(R.Vsm.Meta,P.MetaOffset) || !Read(R.Vsm.Depth,P.DepthOffset) ||
 				!Read(R.Vsm.PageMeta,P.PageMetaOffset) || !CheckVsmTable(R.Vsm))
 				return Fail(Error,"VSM inspection table, metadata or depth invalid");
+		}
+		if (LocalVsm)
+		{
+			R.Vsm.Local.Meta.resize(static_cast<std::size_t>(F.Vsm.Budget.LocalMetaWords()));
+			R.Vsm.Local.Depth.resize(static_cast<std::size_t>(F.Vsm.Budget.LocalDepthWords()));
+			R.Vsm.Local.PageMeta.resize(static_cast<std::size_t>(
+				KVsmLocalPageMetaWords(F.Vsm.Budget.LocalPages)));
+			if (!Read(R.Vsm.Local.Meta,P.LocalMetaOffset) ||
+				!Read(R.Vsm.Local.Depth,P.LocalDepthOffset) ||
+				!Read(R.Vsm.Local.PageMeta,P.LocalPageMetaOffset))
+				return Fail(Error,"Local VSM inspection table, metadata or depth read failed");
+			if (!CheckVsmLocalTable(P,R,Error))
+				return !Error.empty()?false:Fail(Error,"Local VSM inspection table, metadata or depth invalid");
 		}
 		R.Shadow.resize(ShadowWords(F.Width*F.Height,F.HighWater,true));
 		if (!Read(R.Shadow,P.ShadowOffset) ||
@@ -837,6 +1055,7 @@ public:
 		if (!Ready(F))
 		{
 			if (F.Vsm.Budget.Pages) VsmHistory = false;
+			if (F.Vsm.Budget.LocalLightShadows && F.Vsm.Budget.LocalPages) LocalHistory = false;
 			return Fail(Error,"Direct feedback stale or pending");
 		}
 		FDirectResult R;
@@ -857,12 +1076,16 @@ public:
 			// A failed validation must never let the next frame trust the
 			// cache history this frame committed on the GPU.
 			if (F.Vsm.Budget.Pages) VsmHistory = false;
+			if (F.Vsm.Budget.LocalLightShadows && F.Vsm.Budget.LocalPages) LocalHistory = false;
 			R.Pixels.clear();
 			R.Terms.clear();
 			R.Shadow.clear();
 			R.Vsm.Meta.clear();
 			R.Vsm.Depth.clear();
 			R.Vsm.PageMeta.clear();
+			R.Vsm.Local.Meta.clear();
+			R.Vsm.Local.Depth.clear();
+			R.Vsm.Local.PageMeta.clear();
 			R.ShadowTerms.clear();
 			R.ShadowPixels.clear();
 		}

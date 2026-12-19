@@ -1,0 +1,11 @@
+block TranslucentVertex as tlVertices buffer readonly cppprefix TranslucentVertex binding 13;
+
+struct TTranslucentVertex
+{
+    vec4 Position;  # xyz = world position; w = 1
+    vec4 Normal;  # xyz = world normal; w = 0
+    vec4 Uv;  # xy = texture coordinate; zw = spare
+    vec4 Color;  # rgba = vertex tint (white = untinted)
+};
+
+TTranslucentVertex Vertices[];

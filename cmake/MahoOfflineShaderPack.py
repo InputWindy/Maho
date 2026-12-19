@@ -597,6 +597,48 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
     )
     programs.append(("GpuScene.Vsm.Merge", STAGE_COMPUTE, "#version 450\n" + vsm_merge))
 
+    # Local Point/Spot VSM. The face/page buffers are independent of the
+    # directional clipmap. Common helpers are shared by the receiver and
+    # caster programs; the target aliases keep the same vlMeta/vlDepth names
+    # at binding 16/17 that the caster passes use.
+    vsl_meta = vsm_work + scene_part("VsmLocalCommon", "VsmLocalMeta")
+    vsl_receiver = ("#define VSL_RECEIVER\n" + vsm_work
+                    + scene_part("ShadowLayout", "VsmLocalShadow")
+                    + scene_part("VsmLocalCommon", "VsmLocalMeta"))
+    vsl_local_caster = (vertex_layout + vsm_work + vertex_factory + geometry_index
+                        + view_transform)
+    vsl_setup = (vsl_receiver + scene_block("VsmLocalLights") + "\n"
+                 + scene_block("VsmLocalCache") + "\n" + scene_part("VsmLocalSetup"))
+    vsl_mark = vsl_receiver + scene_part("VsmLocalMark")
+    vsl_project = vsl_receiver + scene_block("VsmLocalDepth") + "\n" + scene_part("VsmLocalProject")
+    vsl_allocate = vsl_meta + scene_block("VsmLocalPageMeta") + "\n" + scene_part("VsmLocalAllocate")
+    vsl_propagate = vsl_meta + scene_part("VsmLocalPropagate")
+    vsl_clear = (vsl_meta + scene_block("VsmLocalPageMeta") + "\n"
+                 + scene_block("VsmLocalDepth") + "\n" + scene_part("VsmLocalClear"))
+    vsl_cull = (vsl_local_caster + scene_part("VsmLocalCommon", "VsmLocalCullTarget")
+                + scene_part("VsmLocalCull"))
+    vsl_seal = vsl_meta + scene_block("VsmLocalArgs") + "\n" + scene_part("VsmLocalSeal")
+    vsl_raster = ("#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                  + vsl_local_caster + depth_grid + scene_block("VsmLocalPool") + "\n"
+                  + scene_part("VsmLocalCommon", "VsmLocalTarget"))
+    vsl_merge = (vsl_meta + scene_block("VsmLocalPageMeta") + "\n"
+                 + scene_block("VsmLocalDepth") + "\n" + scene_part("VsmLocalMerge"))
+    for name, body in (
+        ("Setup", vsl_setup),
+        ("Mark", vsl_mark),
+        ("Allocate", vsl_allocate),
+        ("Propagate", vsl_propagate),
+        ("Clear", vsl_clear),
+        ("Cull", vsl_cull),
+        ("Seal", vsl_seal),
+        ("Raster", vsl_raster + scene_part("VsmLocalRaster")),
+        ("RasterTextures", vsl_raster + "#define VF_WITH_TEXTURES\n" + texture_sample
+         + scene_part("VsmLocalRaster")),
+        ("Merge", vsl_merge),
+        ("Project", vsl_project),
+    ):
+        programs.append((f"GpuScene.VsmLocal.{name}", STAGE_COMPUTE, "#version 450\n" + body))
+
     # Indirect and shadowed direct irradiance share the same resolved surface.
     for name, report, buffers in (
         ("Evaluate", "IndirectReport", ("IndirectSurface", "IndirectSurfaceReport", "IndirectIrradiance")),
@@ -1010,6 +1052,41 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
             glsl("Plugins/WorldFX/PostProcess/Private/Shaders/KLensComputeBody.glsl"),
             [(pp_lens, "0")],
         ),
+    ))
+
+    # ── 6. GpuScene sorted forward translucency / Single Layer Water ──
+    tl_frame = blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/TranslucentFrame.generated.h")
+    tl_item = blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/TranslucentItem.generated.h")
+    tl_vertex = blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/TranslucentVertex.generated.h")
+    tl_work = blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/TranslucentWork.generated.h")
+    tl_copy_work = blk("Plugins/Rendering/GpuScene/GeneratedUboLayout/TranslucentCopyWork.generated.h")
+
+    def tl_part(rel: str) -> str:
+        version, _, body = glsl(rel).partition("\n")
+        if version != "#version 450":
+            raise RuntimeError(f"{rel}: incompatible GLSL version")
+        return body
+
+    programs.append((
+        "GpuScene.Translucent.Copy",
+        STAGE_COMPUTE,
+        "#version 450\n" + splice_blocks(
+            tl_part("Plugins/Rendering/GpuScene/Private/Shaders/KTranslucentCopyGlsl.glsl"),
+            [(tl_copy_work, None)]),
+    ))
+    programs.append((
+        "GpuScene.Translucent.Vert",
+        STAGE_VERTEX,
+        "#version 450\n" + splice_blocks(
+            tl_part("Plugins/Rendering/GpuScene/Private/Shaders/KTranslucentVertGlsl.glsl"),
+            [(tl_frame, None), (tl_vertex, None)]),
+    ))
+    programs.append((
+        "GpuScene.Translucent.Frag",
+        STAGE_FRAGMENT,
+        "#version 450\n" + splice_blocks(
+            tl_part("Plugins/Rendering/GpuScene/Private/Shaders/KTranslucentFragGlsl.glsl"),
+            [(tl_frame, None), (tl_item, None), (tl_work, None)]),
     ))
 
     return programs
