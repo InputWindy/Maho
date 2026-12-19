@@ -76,7 +76,6 @@ struct FDirectPasses
 			Build("GpuScene.Shadow.Prepare",8,false,Prepare) &&
 			Build("GpuScene.Shadow.PrepareMaterial",8,false,PrepareMaterial) &&
 			(UseVsm ? Virtual.Initialize(Build) :
-			(UseVsm ? Virtual.Initialize(Build) :
 				(LocalVsm || (Build("GpuScene.Shadow.Trace",6,false,Trace) &&
 				 Build("GpuScene.Shadow.TraceTextures",8,true,TraceTextures)))) &&
 			(!LocalVsm || Local.Initialize(Build)) &&
@@ -87,7 +86,8 @@ struct FDirectPasses
 	bool Add(IRDGBuilder& G,const FLightGridFrame& Grid,const FSurfaceFrame& Receiver,
 		bool Shadows,FDirectFrame& F,const FVirtualShadowMapCache& VsmCache,
 		const FVsmInvalidations& VsmInvalidations,const FVsmLocalCache& LocalCache,
-		bool Material=false,const FMaterialGBufferFrame* MaterialFrame=nullptr) const
+		const FVertexDeformFrame* Deform=nullptr,bool Material=false,
+		const FMaterialGBufferFrame* MaterialFrame=nullptr) const
 	{
 		const U32 Pixels = F.Width*F.Height;
 		const auto& Inputs = *Grid.Recording->Source->Inputs;
@@ -175,7 +175,7 @@ struct FDirectPasses
 			return Incident.Add(G,"Direct.EvaluateMaterial",Work) &&
 				PrepareKernel.Add(G,"Shadow.PrepareMaterial",Work) && Sum.Add(G,"Direct.Consume",Work) &&
 				(F.Vsm.Budget.Pages
-					? Virtual.Add(G,MaterialInputs,Work,F,VsmCache,VsmInvalidations)
+					? Virtual.Add(G,MaterialInputs,Work,F,VsmCache,VsmInvalidations,Deform)
 					: (LocalVsm || Rays.Add(G,"Shadow.Trace",Work))) &&
 				// Local Point/Spot VSM runs after the directional producer and
 				// before Shadow.ApplyMaterial consumes the shared visibility buffer.
@@ -217,7 +217,7 @@ struct FDirectPasses
 		const FKernel Final{Consume,{F.ShadowTerms,F.ShadowPixels,F.ShadowReport},3,(1u<<1)|(1u<<2),{},{},Groups};
 		const auto Producer = [&]() -> bool
 		{
-			if (F.Vsm.Budget.Pages) return Virtual.Add(G,Inputs,Work,F,VsmCache,VsmInvalidations);
+			if (F.Vsm.Budget.Pages) return Virtual.Add(G,Inputs,Work,F,VsmCache,VsmInvalidations,Deform);
 			// Local-only shadow mode must not fall back to ray tracing.
 			if (LocalVsm) return true;
 			return Rays.Add(G,"Shadow.Trace",Work);

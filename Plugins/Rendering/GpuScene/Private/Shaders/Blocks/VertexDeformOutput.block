@@ -1,0 +1,3 @@
+block VertexDeformOutput buffer binding 15 cppprefix VertexDeformOutput;
+
+uint Words[] as vdOutput;

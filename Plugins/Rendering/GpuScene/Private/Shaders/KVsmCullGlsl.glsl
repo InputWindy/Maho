@@ -75,11 +75,28 @@ uint vsOverlaps(VcTransform t,vec3 lo,vec3 hi,uint levels,bool dynamic) {
     return mask;
 }
 
+#ifdef VD_DEFORM
+// Deformed casters expand the GPAG root and cluster bounds by the
+// per-instance margin recorded in the deformation publication (UE
+// InstanceDataManager.cpp:31-56,609-633).
+uint vsOverlapsPadded(VcTransform t,vec3 lo,vec3 hi,uint levels,bool dynamic,float pad) {
+    if (pad>0.0 && !isnan(pad) && !isinf(pad)) {
+        lo-=vec3(pad);
+        hi+=vec3(pad);
+    }
+    return vsOverlaps(t,lo,hi,levels,dynamic);
+}
+#endif
+
 // The slot map binds each scene incarnation to the completed View.Tree
 // expansion mask. The hierarchy's terminal boxes are indexed in parallel;
 // part ownership and replacement must both agree with that mask.
 void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint maps,
-                 uint groups,uint leaf,uint partId,uint levels,bool dynamic) {
+                 uint groups,uint leaf,uint partId,uint levels,bool dynamic
+#ifdef VD_DEFORM
+                 ,float pad
+#endif
+                 ) {
     if (partId>=gDirectory[d+23u]) { vsFault(VS_GPAG_ERROR); return; }
     uint part=gcParts(d)+4u*partId;
     uint group=gDirectory[part];
@@ -87,7 +104,12 @@ void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint map
         if (group>=gDirectory[d+22u]) { vsFault(VS_GPAG_ERROR); return; }
         if (vQueue[groups+group]==0u) return;
     }
-    uint overlap=vsOverlaps(t,vcVector(leaf),vcVector(leaf+4u),levels,dynamic);
+    uint overlap;
+#ifdef VD_DEFORM
+    overlap=vsOverlapsPadded(t,vcVector(leaf),vcVector(leaf+4u),levels,dynamic,pad);
+#else
+    overlap=vsOverlaps(t,vcVector(leaf),vcVector(leaf+4u),levels,dynamic);
+#endif
     if (overlap==0u) return;
     uint pageId=gDirectory[part+1u],range=gDirectory[part+2u];
     uint start=range&65535u,count=range>>16u;
@@ -104,7 +126,12 @@ void vsVisitPart(GsInstance i,VcTransform t,GeometryResource ref,uint d,uint map
         if (gDirectory[row]!=pageId || gDirectory[row+1u]!=k || gDirectory[row+4u]!=group ||
             (finer!=~0u && finer>=gDirectory[d+22u])) { vsFault(VS_GPAG_ERROR); return; }
         if (finer!=~0u && vQueue[groups+finer]!=0u) continue;
-        uint mask=vsOverlaps(t,vcVector(row+8u),vcVector(row+12u),overlap,dynamic);
+        uint mask;
+#ifdef VD_DEFORM
+        mask=vsOverlapsPadded(t,vcVector(row+8u),vcVector(row+12u),overlap,dynamic,pad);
+#else
+        mask=vsOverlaps(t,vcVector(row+8u),vcVector(row+12u),overlap,dynamic);
+#endif
         if (mask==0u) continue;
         uint n=vsCount(9u,1u);
         if (n>=vMeta[3]) { vsFault(VS_TASK_OVERFLOW); return; }
@@ -138,7 +165,16 @@ void main() {
     // Nothing is rasterized when no dynamic dirty page exists; a pure static
     // dirty page always also carries the dynamic dirty bit. Static casters are
     // skipped entirely when the static layer has no work (zero static redraw).
+    // Instances that exist in the deformation store always use the dynamic
+    // slice, matching UE ShouldCacheInstanceAsStatic for skinned/WPO meshes.
+#ifdef VD_DEFORM
+    bool dynamic=(id.z&GS_DYNAMIC)!=0u;
+    uint vdBase,vdCount;
+    float vdPad=0.0;
+    if (vdLookup(slot,vdBase,vdCount,vdPad)) dynamic=true;
+#else
     const bool dynamic=(id.z&GS_DYNAMIC)!=0u;
+#endif
     if (vMeta[57u]==0u) return;
     if (!dynamic && vMeta[53u]==0u) return;
     GeometryResource ref=GeometryResource(i.geometry,i.geometryGeneration,vfInstallation());
@@ -160,11 +196,20 @@ void main() {
         lo=min(lo,vcVector(s));
         hi=max(hi,vcVector(s+4u));
     }
-    uint levels=vsOverlaps(t,lo,hi,vMeta[5],dynamic);
+    uint levels;
+#ifdef VD_DEFORM
+    levels=vsOverlapsPadded(t,lo,hi,vMeta[5],dynamic,vdPad);
+#else
+    levels=vsOverlaps(t,lo,hi,vMeta[5],dynamic);
+#endif
     if (levels==0u) return;
     for (uint k=lane;k<4u*nodes;k+=gl_WorkGroupSize.x) {
         uint s=tree+16u*k;
         uint part=gDirectory[s+12u];
-        if (part!=~0u) vsVisitPart(i,t,ref,d,maps,groups,s,part,levels,dynamic);
+        if (part!=~0u) vsVisitPart(i,t,ref,d,maps,groups,s,part,levels,dynamic
+#ifdef VD_DEFORM
+            ,vdPad
+#endif
+            );
     }
 }

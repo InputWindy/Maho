@@ -610,3 +610,8 @@ maho_add_contract_test("PostProcess.HistogramAutoExposureConvergence" Private/Po
 maho_add_contract_test("PostProcess.AcesFilmicLutCurveAndRolloff" Private/PostProcessAcesBloomTsrTests.cpp)
 maho_add_contract_test("PostProcess.TsrLowResUpscale67To100" Private/PostProcessAcesBloomTsrTests.cpp)
 maho_add_contract_test("PostProcess.QualityPresetAaaEndToEnd" Private/PostProcessAcesBloomTsrTests.cpp)
+# ── Wave 2D: GPU skinning (4-bone LBS) and foliage wind WPO ──────────────────────────────────────
+maho_add_contract_test("GpuScene.GpuSkinningLbsPrecision"      Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.FoliageWindWpoPhaseAndNormal" Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.DeformedMotionVectorAndTaaAntiGhosting" Private/GpuSkinningWpoTests.cpp)
+maho_add_contract_test("GpuScene.VsmDeformedDynamicZeroStaticRedraw" Private/GpuSkinningWpoTests.cpp)

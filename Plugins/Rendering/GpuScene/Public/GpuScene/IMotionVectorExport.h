@@ -15,6 +15,7 @@
 #pragma once
 
 #include <GpuScene/IFrameExport.h>
+#include <GpuScene/IVertexDeform.h>
 
 namespace Maho::GpuScene
 {
@@ -38,6 +39,10 @@ struct FMotionVectorCamera
 	/// A cut frame has no valid previous view: every pixel publishes zero instead
 	/// of a meaningless reprojection (UE 5.6 VelocityRendering.cpp:475-502).
 	bool bCameraCut = false;
+	/// Forward current UNJITTERED `Projection * View`. Only RecordDeformed uses
+	/// it to project deformed current vertices for exact perspective-correct
+	/// barycentrics; Record keeps its depth-reconstruction path untouched.
+	FMat4 CurrViewProj{};
 };
 
 /// One transient uniform buffer (the two matrices and the jitter/meta row) and
@@ -68,6 +73,14 @@ public:
 	[[nodiscard]] virtual bool Record(IRDGBuilder& Graph,const FView& Camera,const FSceneFrame& Scene,
 		const FVertexFrame& Vertex,const FDepthFrame& Depth,const FMotionVectorCamera& MotionCamera,
 		FRDGTextureHandle VelocityOut,std::string& Error) = 0;
+	/// Deformed variant. Geometry supplies the GPAG directory/table/pool at
+	/// storage slots 3..5 and Deform supplies the deformed vertex store at slot
+	/// 6 (bindings 15..18). MotionCamera.CurrViewProj must be finite. The
+	/// original Record path is untouched.
+	[[nodiscard]] virtual bool RecordDeformed(IRDGBuilder& Graph,const FView& Camera,
+		const FSceneFrame& Scene,const GeometryGpu::FGeometryFrame& Geometry,
+		const FVertexFrame& Vertex,const FDepthFrame& Depth,const FMotionVectorCamera& MotionCamera,
+		const FVertexDeformFrame& Deform,FRDGTextureHandle VelocityOut,std::string& Error) = 0;
 	[[nodiscard]] virtual bool Close() = 0;
 };
 } // namespace Maho::GpuScene

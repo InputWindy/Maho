@@ -28,6 +28,7 @@ using namespace Vertex;
 #include "DepthOrderTarget.generated.h"
 #include "DepthOrder.generated.h"
 #include "DepthVisibility.generated.h"
+#include "VertexDeformRead18.generated.h"
 
 struct FOrder
 {
@@ -47,6 +48,9 @@ static_assert(KDepthTasksBinding==KStorageBufferBindingBase && KDepthProductsBin
 	KDepthSealTargetBinding==KStorageBufferBindingBase && KDepthSealArgumentsBinding==KStorageBufferBindingBase+1);
 static_assert(KDepthVisibilityBinding==KDepthTargetBinding && KDepthVisibilityBlockBytes==0 &&
 	KDepthTargetBlockBytes==0 && KVisibilityWords==2 && KDepthVersion==2);
+static_assert(KVertexDeformRead18Binding==KStorageBufferBindingBase+6 &&
+	KVertexDeformRead18BlockBytes==0,
+	"the deformed vertex store is the seventh storage buffer (binding 18)");
 static_assert(KSceneTableBinding==KStorageBufferBindingBase && KDepthOrderTasksBinding==KStorageBufferBindingBase+1 &&
 	KDepthOrderTargetBinding==KStorageBufferBindingBase+2 && KDepthOrderGroup==128 &&
 	KDepthOrderBlockBytes==sizeof(FOrder) &&
@@ -96,7 +100,10 @@ struct FDepthPasses
 {
 	FRHIComputePipelineHandle Command, Order, Reduce, Classification;
 	FRHIComputePipelineHandle Bin, Seal, Software, SoftwareTextures;
+	FRHIComputePipelineHandle SoftwareDeformed;
 	FRHIPipelineHandle Solid, Textured;
+	FRHIPipelineHandle SolidDeformed;
+	bool DeformedReady{};
 
 	bool Initialize(IRenderService& Render,IShaderProgramLibrary& Library,bool Occlusion,
 		bool Binned,std::string& Error)
@@ -143,6 +150,43 @@ struct FDepthPasses
 		Desc.DebugName = "Depth.RasterTextures";
 		Textured = Render.GetOrCreateGraphicsPipeline(Desc);
 		return (Solid.IsValid() && Textured.IsValid()) || Fail(Error,"Storage-only graphics pipeline unavailable");
+	}
+
+	/// Lazily build the deformed variants so the non-deformed path pays no
+	/// pipeline or shader-program cost. The vertex program reads the current
+	/// local position from binding 18; the fragment program is unchanged.
+	bool InitializeDeformed(IRenderService& Render,IShaderProgramLibrary& Library,bool Binned,std::string& Error)
+	{
+		if (DeformedReady) return true;
+		const auto Program = [&](std::string_view Name,EShaderStageType Stage,FWords& Spirv)
+		{
+			FProgramKey Key;
+			return (Library.AcquireProgramForDevice(FProgramId::FromName(Name),Stage,{},Spirv,&Key,&Error) &&
+				!Spirv.empty() && Key.IsValid()) || Fail(Error,std::format("Could not acquire {}: {}",Name,Error));
+		};
+		FWords VS, FS;
+		if (!Program("GpuScene.Depth.VertexDeformed",EShaderStageType::Vertex,VS) ||
+			!Program("GpuScene.Depth.Fragment",EShaderStageType::Fragment,FS)) return false;
+		FRHIGraphicsPipelineDesc Desc;
+		Desc.VertexSpirv = VS;
+		Desc.FragmentSpirv = FS;
+		Desc.ColorFormat = Desc.DepthFormat = ERHIFormat::Unknown;
+		Desc.bDepthTest = Desc.bDepthWrite = false;
+		Desc.DepthCompareOp = ERHICompareOp::Always;
+		Desc.CullMode = ERHICullMode::None; // each face resolves its own material
+		Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+		Desc.PushConstantBytes = KDepthWorkBlockBytes;
+		Desc.StorageBufferBindingCount = 7;
+		Desc.DebugName = "Depth.RasterDeformed";
+		SolidDeformed = Render.GetOrCreateGraphicsPipeline(Desc);
+		if (!SolidDeformed.IsValid()) return Fail(Error,"Deformed storage-only graphics pipeline unavailable");
+		if (Binned)
+		{
+			const FComputePrograms Build{Render,Library,KDepthWorkBlockBytes,Error};
+			if (!Build("GpuScene.Depth.SoftwareDeformed",7,false,SoftwareDeformed)) return false;
+		}
+		DeformedReady = true;
+		return true;
 	}
 
 	static bool Reset(IRDGBuilder& G,FRDGBufferHandle Target,U64 Bytes)
@@ -301,6 +345,58 @@ struct FDepthPasses
 		const FKernel Raster{Tex.Snapshot?SoftwareTextures:Software,Buffers,Count,0xa0u,
 			Args,Atlas,1,Offset+KCommandBytes};
 		return Raster.Add(G,"Depth.Software",Work);
+	}
+
+	// Deformed visibility: same draw/software commands as Draw, but the
+	// vertex and software programs read current local positions from
+	// Deform.Data (binding 18, slot 6) and the storage count is seven.
+	bool DrawDeformed(IRDGBuilder& G,FDepthWork Work,const FSceneFrame& Scene,
+		const GeometryGpu::FGeometryFrame& Geo,const FVertexFrame& V,FRDGBufferHandle Indices,
+		FRDGBufferHandle Args,FRDGBufferHandle Target,FRDGBufferHandle Deform,
+		U32 SubPixelPrecisionBits) const
+	{
+		const bool Binned = Work.Base.Count!=0;
+		if (Binned)
+		{
+			const FKernel Route{Bin,{Scene.Table,Geo.Directory,Geo.Table,Geo.Pool,V.Tasks,Target},
+				6,1u<<5,V.Arguments};
+			const FKernel Finalize{Seal,{Target,Args},2,3};
+			if (!Route.Add(G,"Depth.Bin",Work) || !Finalize.Add(G,"Depth.Seal",Work)) return false;
+		}
+		Work.HistoryLo = Work.Width()<=KBinAxisLimit && Work.Height()<=KBinAxisLimit?SubPixelPrecisionBits:0u;
+		const std::array<FRDGBufferHandle,8> Buffers{Scene.Table,Geo.Directory,Geo.Table,Geo.Pool,V.Tasks,
+			Target,Deform,{}};
+		const U32 Count = 7u;
+		const U64 Offset = Binned?BinCommandOffset(Work.Phase):
+			(Work.Phase==KReference?0:KCommandBytes*Work.Phase);
+		const auto Name = Work.Phase==KPost?"Depth.PostDeformed":
+			Work.Phase==KReference?"Depth.ReferenceDeformed":"Depth.DrawDeformed";
+		if (!G.AddPass(Name,[=](IRDGPassBuilder& P)->FRDGExecuteFn
+		{
+			for (U32 I=0; I<Count; ++I)
+			{
+				if (I==5) P.WriteBuffer(Buffers[I]);
+				else P.ReadBuffer(Buffers[I]);
+			}
+			P.ReadBuffer(Indices,EState::IndexInput);
+			P.ReadBuffer(Args,EState::IndirectRead);
+			return [=](const FRDGPassContext& C)
+			{
+				auto& L = C.CommandList;
+				L.BeginRendering({{Work.Width(),Work.Height()},{},nullptr});
+				L.SetViewport(0,0,float(Work.Width()),float(Work.Height()));
+				L.SetScissor(0,0,Work.Width(),Work.Height());
+				L.BindPipeline(SolidDeformed);
+				L.BindIndexBuffer(C.GetRHIBuffer(Indices));
+				L.PushConstants(SolidDeformed,0,sizeof(Work),&Work);
+				for (U32 I=0; I<Count; ++I) L.BindStorageBuffer(I,C.GetRHIBuffer(Buffers[I]));
+				L.DrawIndexedIndirect(C.GetRHIBuffer(Args),Offset,1);
+				L.EndRendering();
+			};
+		}).IsValid()) return false;
+		if (!Binned) return true;
+		const FKernel Raster{SoftwareDeformed,Buffers,Count,0xa0u,Args,{},1,Offset+KCommandBytes};
+		return Raster.Add(G,"Depth.SoftwareDeformed",Work);
 	}
 
 	bool BuildPyramid(IRDGBuilder& G,FRDGBufferHandle Target,FRDGBufferHandle Pyramid,U32 Width,U32 Height) const

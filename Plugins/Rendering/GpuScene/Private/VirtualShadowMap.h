@@ -111,6 +111,8 @@ struct FVirtualShadowMap
 {
 	FRHIComputePipelineHandle Setup, Mark, PageUpdate, Count, PageList, Allocate, Propagate,
 		Clear, Cull, Seal, Raster, RasterTextures, Merge, Project, Invalidate;
+	FRHIComputePipelineHandle CullDeformed, RasterDeformed;
+	bool DeformedReady{};
 
 	bool Initialize(const FComputePrograms& Build)
 	{
@@ -131,8 +133,21 @@ struct FVirtualShadowMap
 			Build("GpuScene.Vsm.Merge",3,false,Merge);
 	}
 
+	/// Build the deformed caster pipelines lazily: an instance without
+	/// deformation never pays for them. Both bind the deformation store as the
+	/// seventh storage buffer (binding 18).
+	bool InitializeDeformed(const FComputePrograms& Build)
+	{
+		if (DeformedReady) return true;
+		if (!Build("GpuScene.Vsm.CullDeformed",7,false,CullDeformed) ||
+			!Build("GpuScene.Vsm.RasterDeformed",7,false,RasterDeformed)) return false;
+		DeformedReady = true;
+		return true;
+	}
+
 	bool Add(IRDGBuilder& G,const Vertex::FViewRecording& Inputs,const Lights::FGridWork& Work,
-		FDirectFrame& F,const FVirtualShadowMapCache& Cache,const FVsmInvalidations& Upload) const
+		FDirectFrame& F,const FVirtualShadowMapCache& Cache,const FVsmInvalidations& Upload,
+		const FVertexDeformFrame* Deform = nullptr) const
 	{
 		using namespace Vertex;
 		auto& V = F.Vsm;
@@ -198,11 +213,22 @@ struct FVirtualShadowMap
 		const FKernel Map{Allocate,{V.Meta,V.PageMeta},2,3,{},{},TableGroups};
 		const FKernel Fallback{Propagate,{V.Meta},1,1,{},{},TableGroups};
 		const FKernel InitializeDepth{Clear,{V.Meta,V.PageMeta,V.Depth},3,1u<<2,{},{},V.Budget.Pages};
-		const FKernel Select{Cull,{Inputs.Scene->Table,Inputs.Directory,Inputs.Table,Inputs.Pool,Inputs.Culling,V.Meta},
+		const bool Deformed = Deform && Deform->ActiveInstances != 0u;
+		if (Deformed && F.TextureSnapshot) return false;
+		FKernel Select{Cull,{Inputs.Scene->Table,Inputs.Directory,Inputs.Table,Inputs.Pool,Inputs.Culling,V.Meta},
 			6,1u<<5,{},{},(std::max)(1u,Inputs.Scene->HighWater)};
 		const FKernel Arguments{Seal,{V.Meta,V.Arguments},2,3};
 		FKernel Draw{Raster,{Inputs.Scene->Table,Inputs.Directory,Inputs.Table,Inputs.Pool,V.Depth,V.Meta},
 			6,(1u<<4)|(1u<<5),V.Arguments};
+		if (Deformed)
+		{
+			Select.Pipeline = CullDeformed;
+			Select.Buffers[6] = Deform->Data;
+			Select.Count = 7;
+			Draw.Pipeline = RasterDeformed;
+			Draw.Buffers[6] = Deform->Data;
+			Draw.Count = 7;
+		}
 		if (F.TextureSnapshot)
 		{
 			Draw.Pipeline = RasterTextures;

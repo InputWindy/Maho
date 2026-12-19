@@ -202,6 +202,7 @@ class IScreenSpaceOcclusion;
 class ISurfaceMaterial;
 class IScreenSpaceReflections;
 class ITranslucentPass;
+class IVertexDeform;
 
 class IGpuSceneV16
 {
@@ -233,6 +234,9 @@ public:
 	/// Appended after every existing factory method. See
 	/// GpuScene/ITranslucentPass.h.
 	[[nodiscard]] virtual std::unique_ptr<ITranslucentPass> CreateTranslucentPass() = 0;
+	/// Appended after every existing factory method. See
+	/// GpuScene/IVertexDeform.h.
+	[[nodiscard]] virtual std::unique_ptr<IVertexDeform> CreateVertexDeform() = 0;
 };
 using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene

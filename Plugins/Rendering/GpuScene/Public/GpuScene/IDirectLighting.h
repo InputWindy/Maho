@@ -6,6 +6,7 @@
 #include <GpuScene/ISurfaceResolve.h>
 #include <GpuScene/ISurfaceMaterial.h>
 #include <GpuScene/IVirtualShadowMap.h>
+#include <GpuScene/IVertexDeform.h>
 
 namespace Maho::GpuScene
 {
@@ -150,6 +151,14 @@ public:
 	[[nodiscard]] virtual bool Record(IRDGBuilder& Graph,std::size_t Slot,const FView& Camera,
 		const FDepthFrame& Depth,const FLightFrame& Lights,const FLightGridFrame& Grid,
 		const FSurfaceFrame& Surface,bool Inspect,FDirectFrame& Out,std::string& Error) = 0;
+	/// Deformed variant. When Deform.ActiveInstances is zero this behaves as
+	/// Record. Otherwise the deformed casters also enter the per-bounds
+	/// invalidation list as dynamic-only records, and VSM cull/raster use the
+	/// deformed vertex store. The existing Record path is untouched.
+	[[nodiscard]] virtual bool RecordWithDeform(IRDGBuilder& Graph,std::size_t Slot,
+		const FView& Camera,const FDepthFrame& Depth,const FLightFrame& Lights,
+		const FLightGridFrame& Grid,const FSurfaceFrame& Surface,
+		const FVertexDeformFrame& Deform,bool Inspect,FDirectFrame& Out,std::string& Error) = 0;
 	[[nodiscard]] virtual bool Ready(const FDirectFrame& Frame) const = 0;
 	[[nodiscard]] virtual bool Matches(const FDirectFrame& Frame,const FRHIFrameReceipt& Receipt) const = 0;
 	/// Consume exactly once before publishing history and stream decisions.

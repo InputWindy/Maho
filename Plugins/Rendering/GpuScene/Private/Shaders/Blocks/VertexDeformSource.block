@@ -1,0 +1,3 @@
+block VertexDeformSource buffer readonly binding 12 cppprefix VertexDeformSource;
+
+uint Words[] as vdSource;

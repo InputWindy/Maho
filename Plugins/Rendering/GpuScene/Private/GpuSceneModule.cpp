@@ -13,6 +13,7 @@
 #include <GpuScene/ISurfaceMaterial.h>
 #include <GpuScene/IScreenSpaceReflections.h>
 #include <GpuScene/ITranslucentPass.h>
+#include <GpuScene/IVertexDeform.h>
 #include "SceneScatter.h"
 
 namespace Maho::GpuScene
@@ -436,6 +437,7 @@ std::unique_ptr<IScreenSpaceOcclusion> MakeScreenSpaceOcclusion();
 std::unique_ptr<ISurfaceMaterial> MakeSurfaceMaterial();
 std::unique_ptr<IScreenSpaceReflections> MakeScreenSpaceReflections();
 std::unique_ptr<ITranslucentPass> MakeTranslucentPass();
+std::unique_ptr<IVertexDeform> MakeVertexDeform();
 
 class FGpuSceneModule final : public IModule, public IGpuScene
 {
@@ -468,6 +470,7 @@ public:
 	{
 		return MakeTranslucentPass();
 	}
+	std::unique_ptr<IVertexDeform> CreateVertexDeform() override { return MakeVertexDeform(); }
 };
 } // namespace Maho::GpuScene
 

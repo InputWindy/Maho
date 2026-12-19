@@ -1,0 +1,3 @@
+block VertexDeformGeoDirectory buffer readonly binding 15 cppprefix VertexDeformGeoDirectory;
+
+uint Words[] as gDirectory;

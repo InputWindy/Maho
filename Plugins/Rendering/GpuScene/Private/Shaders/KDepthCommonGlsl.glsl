@@ -72,11 +72,31 @@ vec4 drProjectNoJitter(VcTransform t,vec3 point,out DrProjection projection) {
     return drProjectBase(t,point,projection,false);
 }
 
+#ifdef VD_DEFORM
+// Deformed visibility uses the current local position from the deformed
+// vertex store and falls back to the GPAG rest position for every other
+// instance. The non-deformed composition compiles the original body.
+bool drLocalPosition(VfCluster c,uint vertex,out vec3 p) {
+    if (vdFetchDeformedLocal(c.mesh,c.scene.slot,vertex,p)) return true;
+    uvec3 bits;
+    if (!geoPosition(c.mesh,vertex,bits)) return false;
+    p=uintBitsToFloat(bits);
+    return true;
+}
+#endif
+
 bool drClip(VfCluster c,uint vertex,out vec4 clip) {
+#ifdef VD_DEFORM
+    vec3 p;
+    if (!drLocalPosition(c,vertex,p)) return false;
+    DrProjection projection;
+    clip=drProject(vcTransform(c.scene),p,projection);
+#else
     uvec3 bits;
     if (!geoPosition(c.mesh,vertex,bits)) return false;
     DrProjection projection;
     clip=drProject(vcTransform(c.scene),uintBitsToFloat(bits),projection);
+#endif
     return !any(isnan(clip)) && !any(isinf(clip));
 }
 
@@ -102,9 +122,16 @@ vec4 drProject(VcTransform t,mat3 view,vec3 point,out DrProjection projection) {
 }
 
 bool drClip(VfCluster c,VcTransform t,mat3 view,uint vertex,out vec4 clip) {
+#ifdef VD_DEFORM
+    vec3 p;
+    if (!drLocalPosition(c,vertex,p)) return false;
+    DrProjection projection;
+    clip=drProject(t,view,p,projection);
+#else
     uvec3 bits;
     if (!geoPosition(c.mesh,vertex,bits)) return false;
     DrProjection projection;
     clip=drProject(t,view,uintBitsToFloat(bits),projection);
+#endif
     return !any(isnan(clip)) && !any(isinf(clip));
 }

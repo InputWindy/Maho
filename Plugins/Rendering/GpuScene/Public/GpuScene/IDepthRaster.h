@@ -4,6 +4,7 @@
 #pragma once
 
 #include <GpuScene/IVertexFactory.h>
+#include <GpuScene/IVertexDeform.h>
 
 namespace Maho::GpuScene
 {
@@ -257,6 +258,15 @@ public:
 	[[nodiscard]] virtual bool Record(IRDGBuilder& Graph,std::size_t FrameSlot,const FSceneFrame& Scene,
 		const GeometryGpu::FGeometryFrame& Geometry,const TextureGpu::FTextureFrame& Texture,
 		const FView& Camera,const FVertexFrame& Vertices,bool Inspect,FDepthFrame& Out,std::string& Error,
+		U64 Sequence=0) = 0;
+	/// Deformed variant. When Deform.ActiveInstances is zero this behaves as
+	/// Record. Otherwise the vertex fetch reads the current local position from
+	/// Deform.Data at binding 18 (slot 6). The existing Record path is never
+	/// touched and remains zero-overhead when no deformation is supplied.
+	[[nodiscard]] virtual bool RecordDeformed(IRDGBuilder& Graph,std::size_t FrameSlot,
+		const FSceneFrame& Scene,const GeometryGpu::FGeometryFrame& Geometry,
+		const TextureGpu::FTextureFrame& Texture,const FView& Camera,const FVertexFrame& Vertices,
+		const FVertexDeformFrame& Deform,bool Inspect,FDepthFrame& Out,std::string& Error,
 		U64 Sequence=0) = 0;
 	[[nodiscard]] virtual bool Ready(const FDepthFrame& Frame) const = 0;
 	/// Consume once after actual completion. A failed consumer invalidates

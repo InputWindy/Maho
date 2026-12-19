@@ -196,6 +196,11 @@ void main() {
     VfCluster c=VfCluster(i,mesh,vfDisplay(),gcClusters(mesh.directory)+20u*id);
     if (lane==0u) vsCount(10u,mesh.faces);
     VcTransform t=vcTransform(i);
+#ifdef VD_DEFORM
+    uint vdBase,vdCount;
+    float vdPad=0.0;
+    const bool vdActive=vdLookup(i.slot,vdBase,vdCount,vdPad);
+#endif
     for (uint j=lane;j<mesh.faces;j+=gl_WorkGroupSize.x) {
         VfFace face;
         if (vfTriangle(c,j,face)!=0u) { vsFault(VS_FETCH_ERROR); return; }
@@ -203,13 +208,27 @@ void main() {
         if (raster.blendModeType>VF_MASKED) continue;
         vec3 relative[3];
         for (uint k=0u;k<3u;++k) {
+#ifdef VD_DEFORM
+            vec3 local;
+            if (!vdActive || !vdFetchDeformedLocal(mesh,i.slot,face.words[2u+k],local)) {
+                uvec3 bits;
+                if (!geoPosition(mesh,face.words[2u+k],bits)) { vsFault(VS_FETCH_ERROR); return; }
+                local=uintBitsToFloat(bits);
+            }
+            precise vec3 position=t.axes*local+t.translation;
+#else
             uvec3 bits;
             if (!geoPosition(mesh,face.words[2u+k],bits)) { vsFault(VS_FETCH_ERROR); return; }
             precise vec3 position=t.axes*uintBitsToFloat(bits)+t.translation;
+#endif
             relative[k]=position;
         }
         uint levels=mask;
+#ifdef VD_DEFORM
+        const bool dynamic=(c.scene.flags&GS_DYNAMIC)!=0u || vdActive;
+#else
         const bool dynamic=(c.scene.flags&GS_DYNAMIC)!=0u;
+#endif
         while (levels!=0u) {
             uint level=uint(findLSB(levels));
             levels&=levels-1u;

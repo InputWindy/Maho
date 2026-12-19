@@ -2,6 +2,7 @@
 /// dimensions, raster commands and optionally all levels of the real HZB.
 #include "DepthHistory.h"
 #include "DepthPublication.h"
+#include "VertexDeformPublication.h"
 
 namespace Maho::GpuScene
 {
@@ -314,6 +315,102 @@ private:
 		return true;
 	}
 
+	// Same graph ordering as RenderView; only the two draw sites switch to
+	// the deformed pipelines that read the deformation publication at slot 6.
+	bool RenderViewDeformed(IRDGBuilder& G,const FSceneFrame& S,const GeometryGpu::FGeometryFrame& Geo,
+		const FVertexFrame& V,FDepthWork Work,FDepthPending& P,const FVertexDeformFrame& Deform)
+	{
+		auto& F = P.Frame;
+		const auto Memory = ERHIMemoryUsage::GpuOnly;
+		const auto Usage = EUsage::Storage|EUsage::TransferSrc;
+		const U32 Pixels = F.Width*F.Height;
+		const bool Binned = F.RasterType!=ERasterType::Hardware;
+		const U64 PixelBytes = VisibilityBytes(Pixels);
+		const U64 Prefix = TargetBytes(Pixels,F.Capacity,F.Inspect,P.Samples,Temporal);
+		const U64 ControlPrefix = TargetBytes(Pixels,F.Capacity,false,0);
+		const U64 Extra = BinBytes(Binned?F.Capacity:0);
+		const U64 Bytes = Prefix+Extra;
+		const U64 PyramidBytes = 4*FDepthLayout(F.Width,F.Height).Words;
+		const U64 CommandBytes = ArgumentBytes(Binned,Temporal,F.Inspect);
+		F.Depth = G.CreateTransientBuffer({Bytes,Usage|EUsage::TransferDst,Memory,"Depth.Target"});
+		F.Arguments = G.CreateTransientBuffer({CommandBytes,Usage|EUsage::Indirect,Memory,"Depth.Command"});
+		F.Pyramid = G.CreateTransientBuffer({PyramidBytes,Usage,Memory,"Depth.Furthest"});
+		const auto Indices = G.CreateTransientBuffer({KDepthClusterIndices*4,EUsage::Storage|EUsage::Index,
+			Memory,"Depth.Corners"});
+		if (!F.Depth.IsValid() || !F.Arguments.IsValid() || !F.Pyramid.IsValid() || !Indices.IsValid() ||
+			!Passes.Reset(G,F.Depth,Bytes) || !Passes.Prepare(G,Work,V,Indices,F.Arguments,F.Depth) ||
+			!Passes.Rank(G,S,V,F)) return false;
+
+		const auto Draw = [&](FRDGBufferHandle Target)
+		{
+			return Passes.DrawDeformed(G,Work,S,Geo,V,Indices,F.Arguments,Target,Deform.Data,
+				Caps.SubPixelPrecisionBits);
+		};
+		FInspection InspectionData;
+		if (F.Sequence)
+		{
+			auto Previous = V.Products;
+			if (F.HistorySlot!=KInvalid)
+				Previous = InspectionData.History = History.Import(G,F.HistorySlot);
+			if (!Previous.IsValid() ||
+				!Passes.Classify(G,History.Predict(F,Work),S,Geo,V,F,Previous) || !Draw(F.Depth)) return false;
+
+			auto First = F.Pyramid;
+			if (F.Inspect)
+			{
+				const auto Copy = EUsage::TransferSrc|EUsage::TransferDst;
+				First = InspectionData.Pyramid = G.CreateTransientBuffer({PyramidBytes,Usage,Memory,"Depth.First"});
+				InspectionData.Main = G.CreateTransientBuffer({PixelBytes,Copy,Memory,"Depth.Main"});
+				const U64 ControlBytes = ControlPrefix+Extra;
+				InspectionData.Reference = G.CreateTransientBuffer({ControlBytes,Copy|EUsage::Storage,
+					Memory,"Depth.Reference"});
+				if (!First.IsValid() || !InspectionData.Main.IsValid() || !InspectionData.Reference.IsValid() ||
+					!Passes.Reset(G,InspectionData.Reference,ControlBytes) ||
+					!Passes.Snapshot(G,F.Depth,InspectionData.Main,InspectionData.Reference,PixelBytes,F.Capacity)) return false;
+			}
+			Work.Phase = KPost;
+			if (!Passes.BuildPyramid(G,F.Depth,First,F.Width,F.Height) ||
+				!Passes.Classify(G,Work,S,Geo,V,F,First)) return false;
+		}
+		if (!Draw(F.Depth) || !Passes.BuildPyramid(G,F.Depth,F.Pyramid,F.Width,F.Height)) return false;
+		if (F.Sequence)
+		{
+			const auto Output = History.Import(G,F.OutputSlot);
+			if (!Output.IsValid() || !Passes.Save(G,F.Pyramid,Output,PyramidBytes)) return false;
+			if (F.Inspect)
+			{
+				Work.Phase = KReference;
+				Work.Base.Inspect = 0;
+				Work.Samples = 0;
+				if (!Draw(InspectionData.Reference)) return false;
+			}
+		}
+
+		U64 Offset{};
+		const auto Capture = [&](FRDGBufferHandle Buffer,U64 Size,U64& At)
+		{
+			return Ring.Capture(F.Readback,G,{Buffer},Size,At);
+		};
+		if (!Capture(F.Depth,F.Inspect?Bytes:KStatusBytes,Offset) ||
+			(F.Inspect && !Capture(F.Pyramid,PyramidBytes,P.PyramidOffset))) return false;
+		if (Binned)
+		{
+			P.Bins.HeaderOffset = Prefix;
+			if (!F.Inspect && !Ring.Capture(F.Readback,G,{F.Depth,Prefix},
+				BinCount(F.Sequence!=0,false)*KBinHeaderBytes,P.Bins.HeaderOffset)) return false;
+		}
+		if (F.Sequence && F.Inspect &&
+			(!Capture(InspectionData.Main,PixelBytes,P.MainOffset) ||
+			 !Capture(InspectionData.Pyramid,PyramidBytes,P.FirstPyramidOffset) ||
+			 !Capture(InspectionData.Reference,ControlPrefix+Extra,P.ReferenceOffset) ||
+			 (InspectionData.History.IsValid() && !Capture(InspectionData.History,PyramidBytes,P.HistoryOffset))))
+			return false;
+		P.Bins.ControlOffset = P.ReferenceOffset+ControlPrefix;
+		if (!Capture(F.Arguments,CommandBytes,P.CommandOffset) || !Ring.Record(F.Readback,G)) return false;
+		F.ReadbackBytes = P.CommandOffset+CommandBytes;
+		return true;
+	}
+
 public:
 	bool Record(IRDGBuilder& G,std::size_t Slot,const FSceneFrame& Scene,
 		const GeometryGpu::FGeometryFrame& Geometry,const TextureGpu::FTextureFrame& Texture,
@@ -377,6 +474,95 @@ public:
 				return Reject("Depth history slots busy");
 		}
 		if (!RenderView(G,Scene,Geometry,Texture,Vertices,Work,P))
+			return Reject("Depth graph or status transfer failed");
+		F.Recording = std::make_shared<const FDepthRecording>(FDepthRecording{Vertices.Recording,F,Work});
+		Pending[F.Readback.Index] = P;
+		Out = F;
+		Recording = true;
+		G.OnFrameSubmitted([this,Index=F.Readback.Index](const FRHIFrameReceipt& Receipt)
+		{
+			Recording = false;
+			auto& Lane = Pending[Index];
+			if (!Receipt.Epoch) Lane = {};
+			else if (Lane.Frame.Sequence) History.Submit(Lane.Frame,Lane.History,Receipt);
+		});
+		return true;
+	}
+
+	bool RecordDeformed(IRDGBuilder& G,std::size_t Slot,const FSceneFrame& Scene,
+		const GeometryGpu::FGeometryFrame& Geometry,const TextureGpu::FTextureFrame& Texture,
+		const FView& Camera,const FVertexFrame& Vertices,const FVertexDeformFrame& Deform,bool Inspect,
+		FDepthFrame& Out,std::string& Error,U64 Sequence) override
+	{
+		if (Deform.ActiveInstances==0u)
+			return Record(G,Slot,Scene,Geometry,Texture,Camera,Vertices,Inspect,Out,Error,Sequence);
+		Out = {};
+		Error.clear();
+		FDepthPending P;
+		auto& F = P.Frame;
+		const auto Reject = [&](const char* Reason)
+		{
+			G.FailFrame();
+			(void)Ring.Cancel(F.Readback);
+			return Fail(Error,Reason);
+		};
+		FMat4 R, Projection;
+		if (!Current() || Recording || Slot>=Pending.size() || (Inspect && !Inspection) ||
+			!Camera.Matrices(R,Projection) || Camera.Width>Caps.MaxRasterWidth || Camera.Height>Caps.MaxRasterHeight ||
+			Camera.Width>0xffffu || Camera.Height>0xffffu ||
+			U64(Camera.Width)*Camera.Height>Limit)
+			return Reject("Invalid raster camera, device, slot or extent");
+		if (Mode!=ERasterType::Hardware && (Camera.Width>KBinAxisLimit || Camera.Height>KBinAxisLimit))
+			return Reject("Raster subpixel viewport exceeded");
+		if (!Detail::VertexDeform::MatchesVertexDeformScope(G,Deform,Scene,Geometry))
+			return Reject("Deformed raster requires this graph's deformation publication");
+		// The deformed visibility path uses the non-textured graphics program
+		// and the full (untemporal) depth route: the occlusion classifier and
+		// the texture variant still work on the rest bounds and the 8-slot
+		// layout, so they are not mixed with deformation here.
+		if (Texture.Snapshot)
+			return Reject("Deformed raster does not support textured visibility");
+		if (Sequence!=0)
+			return Reject("Deformed raster requires the untemporal full visibility path");
+		if (!MatchView(G,Slot,Scene,Geometry,Texture,Camera,Vertices))
+			return Reject("Raster requires the original view and matching graph publications");
+		if (Temporal!=(Sequence!=0) || !Vertices.Capacity || Vertices.Capacity>RasterLimit)
+			return Reject("Depth sequence or raster task capacity mismatch");
+		for (const auto& Lane : Pending)
+			if (Lane.History.Consumed) return Reject("Depth confirmation outstanding");
+		if (!Ring.Open(Slot,F.Readback)) return Reject("Depth feedback ring full");
+		if (!Passes.DeformedReady)
+		{
+			auto* Render = GetRenderService();
+			auto* Library = GetShaderProgramLibrary();
+			if (!Render || !Library || !Library->IsLibraryLoaded())
+				return Reject("Deformed raster requires renderer and shader library");
+			if (!Passes.InitializeDeformed(*Render,*Library,Mode!=ERasterType::Hardware,Error))
+				return Reject("Deformed raster pipeline initialization failed");
+		}
+		F.SceneSnapshot = Scene.Snapshot;
+		F.GeometrySnapshot = Geometry.Snapshot;
+		F.TextureSnapshot = Texture.Snapshot;
+		F.SceneContentRevision = Scene.ContentRevision;
+		F.GeometryContentRevision = Geometry.ContentRevision;
+		F.TextureContentRevision = Texture.ContentRevision;
+		F.View = Camera.View;
+		F.Width = Camera.Width;
+		F.Height = Camera.Height;
+		F.Inspect = Inspect;
+		F.RasterType = Mode;
+		F.Capacity = Vertices.Capacity;
+		F.Sequence = Sequence;
+		P.Samples = Inspect?SampleLimit:0;
+		FDepthWork Work{
+			{Lo(Scene.Snapshot),Hi(Scene.Snapshot),Lo(Geometry.Snapshot),Hi(Geometry.Snapshot),
+			 Lo(Texture.Snapshot),Hi(Texture.Snapshot),static_cast<U32>(Mode),F.Capacity,F.View,Inspect?1u:0u},
+			Camera.Position,{R.At(0,0),R.At(1,0),R.At(2,0)},{R.At(0,1),R.At(1,1),R.At(2,1)},
+			{-R.At(0,2),-R.At(1,2),-R.At(2,2)},Projection.At(0,0),Projection.At(1,1),
+			Projection.At(2,2),Projection.At(3,2),
+			(F.Width&0xffffu)|(F.Height<<16u),P.Samples};
+		Work.PackedJitter = PackJitterPixels(Camera.JitterPixels);
+		if (!RenderViewDeformed(G,Scene,Geometry,Vertices,Work,P,Deform))
 			return Reject("Depth graph or status transfer failed");
 		F.Recording = std::make_shared<const FDepthRecording>(FDepthRecording{Vertices.Recording,F,Work});
 		Pending[F.Readback.Index] = P;
