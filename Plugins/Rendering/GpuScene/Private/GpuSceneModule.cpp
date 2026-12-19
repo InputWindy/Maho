@@ -11,6 +11,7 @@
 #include <GpuScene/IMotionVectorExport.h>
 #include <GpuScene/IScreenSpaceOcclusion.h>
 #include <GpuScene/ISurfaceMaterial.h>
+#include <GpuScene/IScreenSpaceReflections.h>
 #include "SceneScatter.h"
 
 namespace Maho::GpuScene
@@ -432,6 +433,7 @@ std::unique_ptr<IFrameExport> MakeFrameExport();
 std::unique_ptr<IMotionVectorExport> MakeMotionVectorExport();
 std::unique_ptr<IScreenSpaceOcclusion> MakeScreenSpaceOcclusion();
 std::unique_ptr<ISurfaceMaterial> MakeSurfaceMaterial();
+std::unique_ptr<IScreenSpaceReflections> MakeScreenSpaceReflections();
 
 class FGpuSceneModule final : public IModule, public IGpuScene
 {
@@ -455,6 +457,10 @@ public:
 	std::unique_ptr<ISurfaceMaterial> CreateSurfaceMaterial() override
 	{
 		return MakeSurfaceMaterial();
+	}
+	std::unique_ptr<IScreenSpaceReflections> CreateScreenSpaceReflections() override
+	{
+		return MakeScreenSpaceReflections();
 	}
 };
 } // namespace Maho::GpuScene

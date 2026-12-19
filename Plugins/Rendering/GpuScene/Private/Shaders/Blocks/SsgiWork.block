@@ -1,0 +1,16 @@
+block SsgiWork as ssgiParams cppprefix SsgiWork binding 0;
+
+vec4 Right;          # camera right axis in world space
+vec4 Up;             # camera up axis
+vec4 Forward;        # camera forward axis (forward-positive depth convention)
+vec4 CameraPos;      # xyz world camera position
+vec4 Projection;     # x ScaleX, y ScaleY, z DepthA, w DepthB
+vec4 JitterNdc;      # xy = +2 * JitterPixels / Extent
+vec4 SsgiParams;     # x Intensity, y Thickness, z SlopeCompareToleranceScale, w MaxRayDistance
+vec4 SsgiParams2;    # x MaxRadiance, y normal bias, z reserved, w reserved
+uvec4 Extent;        # x Width, y Height, z NumRays, w NumSteps
+uvec4 ViewInfo;      # x View, y PyramidLevels, z FrameIndex, w CountCovered
+uvec4 Flags;         # x MaterialBufferValid, yzw reserved
+uvec4 Flags2;        # x AnalyticSkyPresent, yzw reserved
+uvec4 SnapLo;        # scene, geometry, texture, revision (low words)
+uvec4 SnapHi;        # scene, geometry, texture, revision (high words)

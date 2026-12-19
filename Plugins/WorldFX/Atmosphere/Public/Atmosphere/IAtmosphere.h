@@ -115,6 +115,7 @@ namespace Maho
 namespace AtmosphereDetail
 {
 #include "AtmosphereFrame.generated.h"
+#include "AtmosphereIbl.generated.h"
 #include "AtmosphereLut.generated.h"
 #include "AtmosphereVolume.generated.h"
 
@@ -1298,6 +1299,43 @@ struct FAerialPerspectiveMapping
 	float Weight = 0.0f;
 };
 
+/// @brief The Wave 2A real-time sky IBL configuration (appended to `FAtmosphereConfig`).
+///
+/// The IBL turns the plugin's existing `SkyViewLUT` into the products an image-based lighting path
+/// consumes: a GGX-prefiltered specular cubemap (roughness -> mip), a 9-coefficient (3-band) diffuse
+/// irradiance SH, and the 128x32 split-sum BRDF LUT. Every default is OFF: `bEnable == false` means
+/// zero extra textures, zero buffers, zero pipelines and an `UpdateSkyIbl` that returns `true`
+/// immediately, so the pre-Wave-2A frame is byte-for-byte unchanged.
+struct FAtmosphereIblConfig
+{
+	/// @brief Creates and updates the IBL resources. `false` (the default) = zero-cost.
+	bool bEnable = false;
+	/// @brief Specular cubemap face size, clamped to a power of two in `32..256` (`64` -> 7 mips).
+	std::uint32_t SpecularCubeSize = 64;
+	/// @brief Split-sum Preintegrated GF LUT extent (UE `SystemTextures.cpp:603-615`: 128x32).
+	std::uint32_t BrdfLutWidth  = 128;
+	std::uint32_t BrdfLutHeight = 32;
+	/// @brief Replaces the captured lower hemisphere with `LowerHemisphereColor` when set.
+	bool  bLowerHemisphereSolid = false;
+	/// @brief The linear HDR colour `bLowerHemisphereSolid` substitutes.
+	FVec3 LowerHemisphereColor{ 0.05f, 0.05f, 0.05f };
+	/// @brief Scales the captured sky radiance (the analogue of UE `SkyLightCaptureParameters`'s
+	///        colour multiplier).
+	float Intensity = 1.0f;
+};
+
+/// @brief Readiness / counters of the real-time sky IBL (`GetIblStats`).
+struct FAtmosphereIblStats
+{
+	std::uint32_t CubeSize = 0;
+	std::uint32_t MipCount = 0;
+	std::uint32_t UpdateCount = 0;
+	std::uint32_t BrdfLutWidth = 0;
+	std::uint32_t BrdfLutHeight = 0;
+	bool bBrdfLutUploaded = false;
+	bool bShValid = false;
+};
+
 /// @brief Everything `IAtmosphereService::Initialize` needs.
 struct FAtmosphereConfig
 {
@@ -1334,7 +1372,47 @@ struct FAtmosphereConfig
 
 	/// @brief The Camera Aerial Perspective volume (appended: default-constructed = enabled).
 	FAerialPerspectiveConfig AerialPerspective{};
+
+	/// @brief The Wave 2A real-time sky IBL (appended LAST: default-off, zero resources when disabled).
+	FAtmosphereIblConfig Ibl{};
 };
+
+/// @brief The CPU mirror of the IBL SSBO (`AtmosphereIbl.block`, `buffer`, std430, `binding = 12`).
+///
+/// `OutIrradianceEnvMapSH[0..6]` is the EXACT UE 5.6 packing `GetSkySHDiffuse`
+/// (`ReflectionEnvironmentShared.ush:84-103`) evaluates; `[7]` is the per-channel average irradiance in
+/// `.xyz` with the "SH is valid" flag in `.w`. The two trailing rows are the constant capture
+/// parameters: `CaptureParams` = `(intensity, lower-hemisphere solid, mip count, cube size)` and
+/// `LowerHemisphereColor` = the override colour. Keeping the SH rows at OFFSET 0 is the public bridge:
+/// a consumer that only wants the lighting binds this buffer and declares its own 8x`vec4` block.
+struct FAtmosphereIblGpuBuffer
+{
+	FVec4 OutIrradianceEnvMapSH[8]{
+		FVec4{ 0.0f, 0.0f, 0.0f, 0.0f }, FVec4{ 0.0f, 0.0f, 0.0f, 0.0f },
+		FVec4{ 0.0f, 0.0f, 0.0f, 0.0f }, FVec4{ 0.0f, 0.0f, 0.0f, 0.0f },
+		FVec4{ 0.0f, 0.0f, 0.0f, 0.0f }, FVec4{ 0.0f, 0.0f, 0.0f, 0.0f },
+		FVec4{ 0.0f, 0.0f, 0.0f, 0.0f }, FVec4{ 0.0f, 0.0f, 0.0f, 0.0f } };
+	FVec4 CaptureParams{ 0.0f, 0.0f, 0.0f, 0.0f };
+	FVec4 LowerHemisphereColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+};
+
+static_assert(sizeof(FAtmosphereIblGpuBuffer) == AtmosphereDetail::KIblBlockBytes,
+	"FAtmosphereIblGpuBuffer must be EXACTLY the generated std430 block: the .block file is the single "
+	"source of truth for the IBL SSBO's field list, order and byte size");
+static_assert(offsetof(FAtmosphereIblGpuBuffer, OutIrradianceEnvMapSH)
+		== AtmosphereDetail::KIblOffset_OutIrradianceEnvMapSH,
+	"OutIrradianceEnvMapSH: the C++ offsetof must equal the generated std430 offset");
+static_assert(offsetof(FAtmosphereIblGpuBuffer, CaptureParams)
+		== AtmosphereDetail::KIblOffset_CaptureParams,
+	"CaptureParams: the C++ offsetof must equal the generated std430 offset");
+static_assert(offsetof(FAtmosphereIblGpuBuffer, LowerHemisphereColor)
+		== AtmosphereDetail::KIblOffset_LowerHemisphereColor,
+	"LowerHemisphereColor: the C++ offsetof must equal the generated std430 offset");
+static_assert(sizeof(FAtmosphereIblGpuBuffer::OutIrradianceEnvMapSH)
+		== AtmosphereDetail::KIblSpan_OutIrradianceEnvMapSH,
+	"OutIrradianceEnvMapSH: the C++ array's byte span must equal `vec4 OutIrradianceEnvMapSH[8]`");
+static_assert(AtmosphereDetail::KIblBinding == KStorageBufferBindingBase,
+	"the IBL SSBO must be declared at the slot `BindStorageBuffer(0, ...)` binds (KStorageBufferBindingBase)");
 
 /// @brief One frame's camera / sun / fog / cascade state, shared by the sky, fog and Froxel passes.
 struct FAtmosphereFrameDesc
@@ -1931,6 +2009,41 @@ public:
 	/// @brief The CPU mirror of the AP volume's distance mapping (UE `SkyAtmosphereCommon.ush:65-108`).
 	[[nodiscard]] virtual FAerialPerspectiveMapping ComputeAerialPerspectiveMappingCpu(
 		float DistanceMeters, const FAerialPerspectiveConfig& Config) const = 0;
+
+	// ── Wave 2A (appended): the real-time sky IBL ──────────────────────────────────────────────
+	//
+	// Appended after `ComputeAerialPerspectiveMappingCpu` on purpose: `IAtmosphereService` is a vtable
+	// ABI every pre-built consumer dispatches through, so a new virtual may only ever be added at the
+	// very END.
+
+	/// @brief Turns `SkyViewLUT` into the specular prefilter cube, the diffuse irradiance SH and the
+	///        split-sum BRDF LUT.
+	///
+	/// Call AFTER `UpdatePrecomputedLuts` (it samples a `SkyViewLut` that is in `ShaderRead`), before
+	/// the frame's lighting passes consume `GetSpecularPrefilterCubemap` / `GetSkyIrradianceShBuffer`.
+	/// When `Config.Ibl.bEnable == false` this returns `true` and records NOTHING: the default-off
+	/// path creates no resource, no pipeline and no pass. The caller owns the submit; the plugin owns
+	/// the barriers and leaves every texture in `ShaderRead` and the SH SSBO in `ShaderRead`.
+	[[nodiscard]] virtual bool UpdateSkyIbl(IRHI& RHI, IRHICommandList& List) = 0;
+
+	/// @brief The IBL SSBO: 8 `float4` at offset 0. `[0..6]` = the packed UE 3-band SH diffuse
+	///        constants `GetSkySHDiffuse` evaluates; `[7].xyz` = average irradiance, `[7].w` = valid
+	///        (1 after the first successful `UpdateSkyIbl`). See `FAtmosphereIblGpuBuffer`.
+	[[nodiscard]] virtual FRHIBufferHandle GetSkyIrradianceShBuffer() const noexcept = 0;
+
+	/// @brief The GGX-prefiltered `TextureCube` (`R16G16B16A16_SFloat`, full mip chain), or an invalid
+	///        handle when the IBL is disabled.
+	[[nodiscard]] virtual FRHITextureHandle GetSpecularPrefilterCubemap() const noexcept = 0;
+
+	/// @brief The split-sum preintegrated GF LUT (`Texture2D`, `R16G16_SFloat`, x = NoV,
+	///        y = Roughness, `A` in R and `B` in G), or an invalid handle when the IBL is disabled.
+	[[nodiscard]] virtual FRHITextureHandle GetBrdfLut() const noexcept = 0;
+
+	/// @brief The prefilter cubemap's mip count (`floor(log2(SpecularCubeSize)) + 1`, `0` when off).
+	[[nodiscard]] virtual std::uint32_t GetSpecularPrefilterMipCount() const noexcept = 0;
+
+	/// @brief The IBL's readiness / counters.
+	[[nodiscard]] virtual FAtmosphereIblStats GetIblStats() const noexcept = 0;
 };
 
 /// @brief Anonymous cross-DLL lookup of the atmosphere service (`nullptr` when not installed).

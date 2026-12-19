@@ -1,0 +1,3 @@
+block SsrTemporalHistoryOut buffer writeonly binding 17 cppprefix SsrTemporalHistoryOut;
+
+uint Words[] as temporalHistoryOut;

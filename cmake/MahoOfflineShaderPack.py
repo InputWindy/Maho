@@ -783,6 +783,32 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         ("GpuScene.Indirect.ComposeMaterialOcclusion", indirect_compose_material_contact),
     ):
         programs.append((name, STAGE_COMPUTE, "#version 450\n" + body))
+    # Screen-space reflections: reset, SSR/SSGI traces and the shared temporal
+    # filter. The common part declares the read-only depth, HZB, surface,
+    # radiance and material blocks at slots 12..16; each trace adds its own
+    # parameter uniform block and outputs. SSR samples the cubemap and BRDF LUT
+    # at bindings 4 and 5.
+    reflection_common = scene_part("ScreenSpaceReflectionsCommon", "ReflectionDepth",
+                                   "ReflectionPyramid", "ReflectionSurface", "ReflectionRadiance",
+                                   "ReflectionMaterial")
+    reflection_ssr_trace = reflection_common + scene_part("SsrTrace", "SsrWork", "SsrSkySh",
+                                                          "SsrOutput", "SsrReport")
+    programs.append(("GpuScene.Ssr.Trace", STAGE_COMPUTE,
+                     "#version 450\n" + reflection_ssr_trace))
+    reflection_ssgi_trace = reflection_common + scene_part("SsgiTrace", "SsgiWork", "SsgiOutput",
+                                                           "SsgiReport")
+    programs.append(("GpuScene.Ssgi.Trace", STAGE_COMPUTE,
+                     "#version 450\n" + reflection_ssgi_trace))
+    reflection_temporal = scene_part("SsrTemporal", "SsrTemporalWork", "SsrTemporalCurrent",
+                                     "SsrTemporalHistory", "SsrTemporalDepth",
+                                     "SsrTemporalSurface", "SsrTemporalPrevDepth",
+                                     "SsrTemporalHistoryOut", "SsrTemporalOutput",
+                                     "SsrTemporalPrevDepthOut")
+    programs.append(("GpuScene.Ssr.Temporal", STAGE_COMPUTE,
+                     "#version 450\n" + reflection_temporal))
+    reflection_reset = scene_part("SsrReset", "SsrResetReport")
+    programs.append(("GpuScene.Ssr.Reset", STAGE_COMPUTE,
+                     "#version 450\n" + reflection_reset))
 
     # ── 4. Atmosphere (11 programs) ──
     at_frame = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereFrame.generated.h")
@@ -855,6 +881,26 @@ def build_program_list(src_root: Path, build_root: Path) -> list[tuple[str, int,
         STAGE_FRAGMENT,
         "#version 450\n" + at_consumer_prefix + glsl("Plugins/WorldFX/Atmosphere/Private/Shaders/KApplyFogFragmentBody.glsl"),
     ))
+
+    # The Wave 2A real-time sky IBL: capture -> cube-mip downsample -> GGX prefilter -> diffuse SH.
+    # Every body declares the SAME generated `AtmosphereIblBuffer` SSBO (`buffer`, std430, binding 12)
+    # at its `//@MAHO_UBO_BLOCK@` marker; the physics snippet is `KAtmosphereLutGlsl` (the SkyView UV
+    # mapping the capture calls), NOT the consumer prefix (these kernels do not declare the frozen
+    # frame block).
+    at_ibl = blk("Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereIbl.generated.h")
+
+    def at_ibl_prog(pid: str, body_rel: str):
+        body = splice_blocks(glsl(body_rel), [(at_ibl, None)])
+        programs.append((pid, STAGE_COMPUTE, "#version 450\n" + at_lut_glsl + body))
+
+    at_ibl_prog("Atmosphere.Ibl.SkyCapture",
+                "Plugins/WorldFX/Atmosphere/Private/Shaders/KAtmosphereIblCaptureBody.glsl")
+    at_ibl_prog("Atmosphere.Ibl.DownsampleCube",
+                "Plugins/WorldFX/Atmosphere/Private/Shaders/KAtmosphereIblDownsampleBody.glsl")
+    at_ibl_prog("Atmosphere.Ibl.PrefilterSpecular",
+                "Plugins/WorldFX/Atmosphere/Private/Shaders/KAtmosphereIblPrefilterBody.glsl")
+    at_ibl_prog("Atmosphere.Ibl.DiffuseSh",
+                "Plugins/WorldFX/Atmosphere/Private/Shaders/KAtmosphereIblDiffuseShBody.glsl")
 
     # ── 5. PostProcess (11 programs) ──
     pp_blk = blk("Plugins/WorldFX/PostProcess/GeneratedUboLayout/PostProcessBlock.generated.h")

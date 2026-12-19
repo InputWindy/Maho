@@ -1,0 +1,3 @@
+block SsrTemporalOutput buffer writeonly binding 18 cppprefix SsrTemporalOutput;
+
+uint Words[] as temporalOutput;

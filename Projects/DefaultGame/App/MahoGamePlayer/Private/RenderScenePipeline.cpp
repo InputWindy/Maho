@@ -514,6 +514,9 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		(Budget.ScreenSpaceOcclusion.ContactShadows.Enabled &&
 			(!Budget.MaxPixels || !Budget.SurfaceResolve || !Budget.LightSlots ||
 			 !Budget.DirectLighting || !Budget.ShadowVisibility)) ||
+		(Budget.ScreenSpaceReflections.AnyEnabled() &&
+			(!Budget.MaxPixels || !Budget.SurfaceResolve || !Budget.DirectLighting)) ||
+		(Budget.AtmosphereIbl.bEnable && !Budget.MaxViews) ||
 		(bAtmosphere && (!Budget.IndirectLighting || !Budget.MaxPixels)) ||
 		(Budget.VolumetricFog && !Budget.FroxelFog.bEnable) ||
 		(Budget.SurfaceSamples && (!Budget.SurfaceResolve || !Budget.AllowInspection)) ||
@@ -621,8 +624,17 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 				return false;
 			}
 		}
+		if (Budget.ScreenSpaceReflections.AnyEnabled())
+		{
+			auto& Reflection = ReflectionEvaluators.emplace_back(Service->CreateScreenSpaceReflections());
+			if (!Reflection || !Reflection->Initialize(Budget.MaxPixels,Budget.AllowInspection,Error))
+			{
+				if (Error.empty()) Error = "Screen-space reflections initialization failed";
+				return false;
+			}
+		}
 	}
-	if (bAtmosphere)
+	if (bAtmosphere || Budget.AtmosphereIbl.bEnable)
 	{
 		Atmosphere = GetAtmosphere();
 		if (!Atmosphere)
@@ -636,6 +648,7 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 			Config.Params = Budget.AtmosphereParams;
 			Config.Fog = Budget.HeightFog;
 			Config.Froxel = Budget.FroxelFog;
+			if (Budget.AtmosphereIbl.bEnable) Config.Ibl = Budget.AtmosphereIbl;
 			if (!Atmosphere->Initialize(Config))
 			{
 				Atmosphere = nullptr;
@@ -648,10 +661,11 @@ bool FRenderScenePipeline::EnableViews(FSceneViewBudget Budget, std::string& Err
 		{
 			const FAtmosphereConfig Live = Atmosphere->GetConfig();
 			if ((Budget.SkyAtmosphere && !Live.AerialPerspective.bEnable) ||
-				(Budget.VolumetricFog && !Live.Froxel.bEnable))
+				(Budget.VolumetricFog && !Live.Froxel.bEnable) ||
+				(Budget.AtmosphereIbl.bEnable && !Live.Ibl.bEnable))
 			{
 				Atmosphere = nullptr;
-				Error = "Atmosphere service lacks the requested sky or fog volume";
+				Error = "Atmosphere service lacks the requested sky, fog or IBL";
 				return false;
 			}
 			PreviousAtmosphereParams = Atmosphere->GetParams();
@@ -715,6 +729,12 @@ void FRenderScenePipeline::ReleaseResources(IRHI&)
 	GeometryStream.Shutdown();
 	TextureStream.Shutdown();
 	bool Lanes = true;
+	// The reflection lanes own their history buffers, dummy resources and
+	// readback ring. Release them before the atmosphere they may sample.
+	for (auto& Reflection : ReflectionEvaluators)
+		if (Reflection && !Reflection->Close()) Lanes = false;
+	ReflectionEvaluators.clear();
+	ReflectionPrevious.clear();
 	// The atmosphere service owns LUTs, Froxel volumes and their history. Only
 	// a service this pipeline initialized may be shut down; a pre-existing one
 	// gets the parameters it was running with restored.
@@ -831,6 +851,11 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 	// including the optional readback. No atlas is bound in textureless worlds.
 	const auto Use = [&](IRDGBuilder& Builder,const TextureGpu::FTextureFrame& T)
 	{
+		// An atmosphere frame updates the IBL inside Atmosphere.Compose. When
+		// only the IBL is enabled there is no such pass, so one pass updates
+		// the LUTs and the IBL before any reflection consumer is recorded.
+		if (Views.AtmosphereIbl.bEnable && !(Views.SkyAtmosphere || Views.VolumetricFog) &&
+			!RecordAtmosphereIbl(Builder,Slot)) return false;
 		if (Request.Inspect && !SceneDevice->Inspect(Builder,Frame.Geometry,T,Frame.Scene,Failure)) return false;
 		for (std::size_t I=0; I<Request.Cameras.size(); ++I)
 		{
@@ -923,6 +948,28 @@ bool FRenderScenePipeline::Record(IRDGBuilder& Graph, std::size_t Slot,
 								!RecordTaa(Builder,Slot,Camera,Depth,Indirect,Request,Frame,I,{},{}))
 								return false;
 						}
+					}
+					if (Views.ScreenSpaceReflections.AnyEnabled())
+					{
+						GpuScene::FView PreviousCamera{};
+						bool HasPreviousCamera = false;
+						if (const auto It = ReflectionPrevious.find(Camera.View); It != ReflectionPrevious.end() &&
+							It->second.Width==Camera.Width && It->second.Height==Camera.Height)
+						{
+							PreviousCamera = It->second;
+							HasPreviousCamera = true;
+						}
+						GpuScene::FScreenSpaceReflectionsDesc Desc = ReflectionDesc(Request.Sky);
+						Desc.Ssr.FrameIndex = static_cast<U32>(Frame.Frame);
+						Desc.Ssgi.FrameIndex = static_cast<U32>(Frame.Frame);
+						if (std::ranges::find(Request.CameraCuts,Camera.View) != Request.CameraCuts.end())
+						{
+							Desc.Ssr.ResetHistory = true;
+							Desc.Ssgi.ResetHistory = true;
+						}
+						if (!ReflectionEvaluators[I]->Record(Builder,Slot,Camera,PreviousCamera,
+							HasPreviousCamera,Depth,S,Frame.DirectLights[I].Pixels,Desc,Request.InspectViews,
+							Frame.ScreenSpaceReflections[I],Failure)) return false;
 					}
 				}
 			}
@@ -1233,6 +1280,7 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 
 	const bool bSky = Views.SkyAtmosphere;
 	const bool bFog = Views.VolumetricFog;
+	const bool bIbl = Views.AtmosphereIbl.bEnable;
 	const FAtmosphereCaptureFn Capture = Request.AtmosphereCapture;
 	const std::uint32_t Width = Camera.Width, Height = Camera.Height, View = Camera.View;
 	IRHI* const Device = &Rhi;
@@ -1256,6 +1304,13 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 						C.CommandList.FailRecording();
 						return;
 					}
+				}
+				// The sky IBL samples the LUTs just baked above and must be
+				// complete before any reflection consumer records its pass.
+				if (bIbl && !Service->UpdateSkyIbl(*Device,C.CommandList))
+				{
+					C.CommandList.FailRecording();
+					return;
 				}
 				if (bSky && !Service->RenderAerialPerspectiveVolume(Desc,*Device,C.CommandList))
 				{
@@ -1297,6 +1352,57 @@ bool FRenderScenePipeline::RecordAtmosphere(IRDGBuilder& Graph, std::size_t Slot
 	if (Views.TemporalAA
 		&& !RecordTaa(Graph,Slot,Camera,Depth,Indirect,Request,Frame,ViewIndex,FoggedHdr,DepthTexture))
 		return false;
+	return true;
+}
+
+GpuScene::FScreenSpaceReflectionsDesc FRenderScenePipeline::ReflectionDesc(
+	const std::optional<GpuScene::FSkySource>& Sky) const
+{
+	GpuScene::FScreenSpaceReflectionsDesc Desc = Views.ScreenSpaceReflections;
+	if (Views.AtmosphereIbl.bEnable && Atmosphere)
+	{
+		// The capture already applies the IBL intensity exactly once, so the
+		// reflection consumer keeps its own multiplier neutral.
+		Desc.Ibl.SkyShBuffer = Atmosphere->GetSkyIrradianceShBuffer();
+		Desc.Ibl.SpecularCubemap = Atmosphere->GetSpecularPrefilterCubemap();
+		Desc.Ibl.BrdfLut = Atmosphere->GetBrdfLut();
+		Desc.Ibl.SpecularMipCount = Atmosphere->GetSpecularPrefilterMipCount();
+		Desc.Ibl.Intensity = 1.0f;
+	}
+	else if (!Desc.Ibl.SkyShBuffer.IsValid() && !Desc.Ibl.SpecularCubemap.IsValid() &&
+		!Desc.Ibl.BrdfLut.IsValid() && !Desc.Ibl.AnalyticSky.Present)
+	{
+		// No caller-provided IBL: the pipeline's automatic sky fallback.
+		Desc.Ibl.AnalyticSky = Sky ? *Sky : DeploymentSky;
+	}
+	return Desc;
+}
+
+bool FRenderScenePipeline::RecordAtmosphereIbl(IRDGBuilder& Graph, std::size_t Slot)
+{
+	if (!Atmosphere || !Atmosphere->IsInitialized())
+	{
+		Failure = "Atmosphere IBL resources are not initialized";
+		return false;
+	}
+	// Same transaction as Atmosphere.Compose: a rejected graph restores the
+	// module's LUT / IBL state instead of leaking this frame into the next.
+	Atmosphere->TrackFrame(Graph,Slot);
+	IRHI* const Device = &Rhi;
+	IAtmosphereService* const Service = Atmosphere;
+	if (!Graph.AddPass("Atmosphere.Ibl",[=](IRDGPassBuilder&)->FRDGExecuteFn
+		{
+			return [=](const FRDGPassContext& C)
+			{
+				if (!Service->UpdatePrecomputedLuts(*Device,C.CommandList) ||
+					!Service->UpdateSkyIbl(*Device,C.CommandList))
+					C.CommandList.FailRecording();
+			};
+		}).IsValid())
+	{
+		Failure = "Atmosphere IBL pass recording failed";
+		return false;
+	}
 	return true;
 }
 
@@ -1370,6 +1476,8 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		}
 		if (Views.ScreenSpaceOcclusion.AnyEnabled())
 			Out.ScreenSpaceOcclusions.resize(Out.ViewIds.size());
+		if (Views.ScreenSpaceReflections.AnyEnabled())
+			Out.ScreenSpaceReflections.resize(Out.ViewIds.size());
 		if (Views.TemporalAA) Out.TaaViews.resize(Out.ViewIds.size());
 		if (Views.SkyAtmosphere || Views.VolumetricFog) Out.AtmosphereViews.resize(Out.ViewIds.size());
 		Out.AdditionalConsumers = Request.ViewConsumers || Request.DepthConsumers || Request.LightConsumers ||
@@ -1409,6 +1517,12 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 		(Views.ScreenSpaceOcclusion.AnyEnabled() &&
 			!AccumulateScenePlan(Out.Planned,GpuScene::ScreenSpaceOcclusionPlan(Views.ScreenSpaceOcclusion),
 				Out.ScreenSpaceOcclusions.size())) ||
+		(Views.ScreenSpaceReflections.AnyEnabled() &&
+			!AccumulateScenePlan(Out.Planned,
+				GpuScene::ScreenSpaceReflectionsPlan(ReflectionDesc(Request.Sky)),
+				Out.ScreenSpaceReflections.size())) ||
+		(Views.AtmosphereIbl.bEnable && !AtmospherePasses &&
+			!AccumulateScenePlan(Out.Planned,FRDGPlan{0,0,1},1)) ||
 		((AtmospherePasses || Views.TemporalAA) &&
 			(!AccumulateScenePlan(Out.Planned,GpuScene::FrameExportPlan(),Out.IndirectLights.size()) ||
 			 !AccumulateScenePlan(Out.Planned,FRDGPlan{0,ExportTextures,ExportPasses},
@@ -1485,6 +1599,12 @@ ESceneSubmissionType FRenderScenePipeline::Submit(const FSceneRequest& Request,
 			PreviousViews.emplace(D.View,FDepthBinding{Out.RasterLanes[I],D.Width,D.Height,Out.Scene.Session,D.Sequence});
 		}
 	}
+	if (Views.ScreenSpaceReflections.AnyEnabled())
+	{
+		ReflectionPrevious.clear();
+		for (std::size_t I=0; I<Request.Cameras.size(); ++I)
+			ReflectionPrevious.emplace(Out.ViewIds[I],Request.Cameras[I]);
+	}
 	return E::Submitted;
 }
 
@@ -1506,6 +1626,7 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 		Frame.IndirectLights.size()!=(Views.IndirectLighting?Frame.ViewIds.size():0) ||
 		Frame.ScreenSpaceOcclusions.size()!=(Views.ScreenSpaceOcclusion.AnyEnabled()?Frame.ViewIds.size():0) ||
 		Frame.Materials.size()!=(Views.PbrMaterial.Enabled?Frame.ViewIds.size():0) ||
+		Frame.ScreenSpaceReflections.size()!=(Views.ScreenSpaceReflections.AnyEnabled()?Frame.ViewIds.size():0) ||
 		(Views.TemporalAA && Frame.TaaViews.size()!=Frame.ViewIds.size()) ||
 		((Views.SkyAtmosphere || Views.VolumetricFog) && Frame.AtmosphereViews.size()!=Frame.ViewIds.size()) ||
 		Frame.RasterLanes.size()!=Frame.Depths.size() ||
@@ -1523,6 +1644,9 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 			(Views.ScreenSpaceOcclusion.AnyEnabled() &&
 				(!OcclusionEvaluators[I]->Ready(Frame.ScreenSpaceOcclusions[I]) ||
 				 !OcclusionEvaluators[I]->Matches(Frame.ScreenSpaceOcclusions[I],Frame.Receipt))) ||
+			(Views.ScreenSpaceReflections.AnyEnabled() &&
+				(!ReflectionEvaluators[I]->Ready(Frame.ScreenSpaceReflections[I]) ||
+				 !ReflectionEvaluators[I]->Matches(Frame.ScreenSpaceReflections[I],Frame.Receipt))) ||
 			(Views.IndirectLighting && (Frame.IndirectLights[I].Sky!=Frame.Sky ||
 				!IndirectEvaluators[I]->Ready(Frame.IndirectLights[I]) ||
 				!IndirectEvaluators[I]->Matches(Frame.IndirectLights[I],Frame.Receipt))) ||
@@ -1575,6 +1699,10 @@ bool FRenderScenePipeline::Consume(const FSceneSubmission& Frame, FSceneFeedback
 	for (std::size_t I=0; I<Frame.ScreenSpaceOcclusions.size(); ++I)
 		Check(OcclusionEvaluators[I]->Consume(Frame.ScreenSpaceOcclusions[I],
 			Feedback.ScreenSpaceOcclusions[I],Reason));
+	Feedback.ScreenSpaceReflections.resize(Frame.ScreenSpaceReflections.size());
+	for (std::size_t I=0; I<Frame.ScreenSpaceReflections.size(); ++I)
+		Check(ReflectionEvaluators[I]->Consume(Frame.ScreenSpaceReflections[I],
+			Feedback.ScreenSpaceReflections[I],Reason));
 	Out = std::move(Feedback);
 	// No history changes during readback. Seal every lane against this
 	// receipt before advancing streaming. Reject the entire set on failure.
@@ -1716,6 +1844,32 @@ bool FRenderScenePipeline::AcceptFeedback(const FSceneSubmission& Frame, FSceneF
 				// feedback, so its requests join the view's request balance.
 				Samples += M.TextureRequests;
 				SurfaceMisses += M.TextureMisses;
+			}
+			if (Views.ScreenSpaceReflections.AnyEnabled())
+			{
+				const auto& R = Out.ScreenSpaceReflections[I];
+				const auto& B = Frame.ScreenSpaceReflections[I];
+				GpuScene::FScreenSpaceReflectionsDesc Expected = ReflectionDesc(B.Desc.Ibl.AnalyticSky);
+				Expected.Ssr.FrameIndex = B.Desc.Ssr.FrameIndex;
+				Expected.Ssr.ResetHistory = B.Desc.Ssr.ResetHistory;
+				Expected.Ssgi.FrameIndex = B.Desc.Ssgi.FrameIndex;
+				Expected.Ssgi.ResetHistory = B.Desc.Ssgi.ResetHistory;
+				const U64 Pixels = U64(D.Width)*D.Height;
+				const U64 SsrWords = B.Desc.Ssr.Enabled?Pixels*GpuScene::KSsrPixelWords:0;
+				const U64 SsgiWords = B.Desc.Ssgi.Enabled?Pixels*GpuScene::KSsgiPixelWords:0;
+				if (B.Desc!=Expected || B.View!=D.View || B.Width!=D.Width || B.Height!=D.Height ||
+					B.SceneSnapshot!=D.SceneSnapshot || B.GeometrySnapshot!=D.GeometrySnapshot ||
+					B.TextureSnapshot!=D.TextureSnapshot || B.Inspect!=Frame.Depths[I].Inspect ||
+					R.Version!=GpuScene::KScreenSpaceReflectionsVersion || R.Fault || R.View!=D.View ||
+					R.Width!=D.Width || R.Height!=D.Height || R.SceneSnapshot!=D.SceneSnapshot ||
+					R.GeometrySnapshot!=D.GeometrySnapshot || R.TextureSnapshot!=D.TextureSnapshot ||
+					R.Revision!=0 || R.Covered!=S.Covered ||
+					(B.Inspect && (R.SsrPixels.size()!=SsrWords || R.SsgiPixels.size()!=SsgiWords)) ||
+					(!B.Inspect && (!R.SsrPixels.empty() || !R.SsgiPixels.empty())))
+				{
+					Error = "Screen-space reflections disagree with the view publications";
+					return false;
+				}
 			}
 			Samples += S.TextureRequests;
 			SurfaceMisses += S.TextureMisses;

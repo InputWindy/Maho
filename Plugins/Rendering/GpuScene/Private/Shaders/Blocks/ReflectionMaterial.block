@@ -1,0 +1,3 @@
+block ReflectionMaterial buffer readonly binding 16 cppprefix ReflectionMaterial;
+
+uint Words[] as reflectMaterial;

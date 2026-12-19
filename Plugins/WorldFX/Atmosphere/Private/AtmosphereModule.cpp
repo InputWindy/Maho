@@ -28,6 +28,7 @@
 // include would silence every one of those `static_assert`s without anyone noticing; the kernels themselves
 // are acquired as precompiled SPIR-V by id below.
 #include "AtmosphereShaders.h"
+#include "AtmosphereIbl.h"
 
 #include <Atmosphere/IAtmosphere.h>
 #include <Core/Module/Module.h>
@@ -296,6 +297,30 @@ public:
 		Maho::IRHI& Rhi, Maho::IRHICommandList& List) override;
 	[[nodiscard]] Maho::FAerialPerspectiveMapping ComputeAerialPerspectiveMappingCpu(
 		float DistanceMeters, const Maho::FAerialPerspectiveConfig& ApConfig) const override;
+
+	// ── Wave 2A: the real-time sky IBL (delegates to `AtmosphereDetail::FAtmosphereIbl`) ──────
+	[[nodiscard]] bool UpdateSkyIbl(Maho::IRHI& Rhi, Maho::IRHICommandList& List) override;
+	[[nodiscard]] Maho::FRHIBufferHandle GetSkyIrradianceShBuffer() const noexcept override
+	{
+		return SkyIbl.GetIrradianceShBuffer();
+	}
+	[[nodiscard]] Maho::FRHITextureHandle GetSpecularPrefilterCubemap() const noexcept override
+	{
+		return SkyIbl.GetPrefilterCubemap();
+	}
+	[[nodiscard]] Maho::FRHITextureHandle GetBrdfLut() const noexcept override
+	{
+		return SkyIbl.GetBrdfLut();
+	}
+	[[nodiscard]] std::uint32_t GetSpecularPrefilterMipCount() const noexcept override
+	{
+		return SkyIbl.GetPrefilterMipCount();
+	}
+	[[nodiscard]] Maho::FAtmosphereIblStats GetIblStats() const noexcept override
+	{
+		return SkyIbl.GetStats();
+	}
+
 	[[nodiscard]] bool BuildGpuFrame(const Maho::FAtmosphereFrameDesc& Desc,
 		Maho::FAtmosphereGpuFrame& OutFrame) const override;
 
@@ -560,6 +585,10 @@ private:
 	Maho::FRHIComputePipelineHandle FroxelIntegratePipeline{};
 	Maho::FRHIComputePipelineHandle AerialPerspectivePipeline{};
 
+	/// @brief Wave 2A: the real-time sky IBL's GPU resources + update chain. It owns everything the
+	///        IBL creates; default-off means it owns NOTHING.
+	Maho::AtmosphereDetail::FAtmosphereIbl SkyIbl;
+
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> SkyVariants{};
 	std::array<FFullscreenPipeline, KAtmospherePipelineVariants> FogVariants{};
 
@@ -810,6 +839,14 @@ void FAtmosphereModule::NormalizeConfig(const Maho::FAtmosphereConfig& InConfig)
 	Config.AerialPerspective.DepthSliceLengthKm =
 		(std::max)(InConfig.AerialPerspective.DepthSliceLengthKm, 0.001f);
 
+	// The real-time sky IBL: the cubemap is a power of two in `32..256` (the mip chain is `N >> m`),
+	// the LUT extents follow the class's own bounds and the intensity is non-negative.
+	Config.Ibl.SpecularCubeSize = Maho::AtmosphereDetail::NormalizeIblCubeSize(
+		InConfig.Ibl.SpecularCubeSize);
+	Config.Ibl.BrdfLutWidth = (std::max)(8u, (std::min)(InConfig.Ibl.BrdfLutWidth, 512u));
+	Config.Ibl.BrdfLutHeight = (std::max)(8u, (std::min)(InConfig.Ibl.BrdfLutHeight, 512u));
+	Config.Ibl.Intensity = (std::max)(InConfig.Ibl.Intensity, 0.0f);
+
 	Params = InConfig.Params;
 	Fog    = InConfig.Fog;
 }
@@ -898,6 +935,16 @@ bool FAtmosphereModule::EnsureGpuResources()
 		if (!SkyViewLut.IsValid())
 		{
 			MAHO_LOG_ERROR("Atmosphere", "the sky-view LUT creation failed");
+			return false;
+		}
+	}
+	// ── Wave 2A: the real-time sky IBL. DEFAULT-OFF: when `Config.Ibl.bEnable` is false this branch
+	//    is never entered, so the IBL creates NO texture, NO buffer and NO pipeline.
+	if (Config.Ibl.bEnable && !SkyIbl.IsInitialized())
+	{
+		if (!SkyIbl.Initialize(*RHI, *Render, Config.Ibl))
+		{
+			MAHO_LOG_ERROR("Atmosphere", "the real-time sky IBL initialization failed");
 			return false;
 		}
 	}
@@ -1321,6 +1368,10 @@ bool FAtmosphereModule::IsInitialized() const noexcept
 
 void FAtmosphereModule::ReleaseGpuResources(Maho::IRHI& Rhi)
 {
+	// Wave 2A: the IBL owns its own cubemaps / LUT / SSBO / staging buffer; this is its ONLY teardown
+	// (idempotent, and it also clears its pipeline handles from the renderer's PSO cache).
+	SkyIbl.Shutdown(Rhi);
+
 	// IDEMPOTENT: every handle is checked, destroyed once and cleared, so the features' `ReleaseResources`
 	// and this module's `Shutdown` can both call it in either order.
 	if (TransmittanceLut.IsValid())
@@ -2009,6 +2060,28 @@ bool FAtmosphereModule::UpdatePrecomputedLuts(Maho::IRHI& Rhi, Maho::IRHICommand
 
 	bLutDirty = false;
 	return true;
+}
+
+bool FAtmosphereModule::UpdateSkyIbl(Maho::IRHI& Rhi, Maho::IRHICommandList& List)
+{
+	// DEFAULT-OFF: no IBL config => no GPU work, no resource, no pipeline. This is the zero-cost
+	// contract every pre-Wave-2A caller relies on.
+	if (!Config.Ibl.bEnable)
+	{
+		return true;
+	}
+	if (!bInitialized || !SkyIbl.IsInitialized() || !SkyViewLut.IsValid())
+	{
+		return false;
+	}
+	// The capture samples `SkyViewLut` through the `sampler2D` binding, so it must be in ShaderRead --
+	// `UpdatePrecomputedLuts` leaves it there; a caller that skipped it is refused rather than
+	// sampling an unwritten LUT.
+	if (!bSkyViewShaderRead)
+	{
+		return false;
+	}
+	return SkyIbl.Update(Rhi, List, SkyViewLut);
 }
 
 bool FAtmosphereModule::RenderAerialPerspectiveVolume(const Maho::FAtmosphereFrameDesc& FrameDesc,

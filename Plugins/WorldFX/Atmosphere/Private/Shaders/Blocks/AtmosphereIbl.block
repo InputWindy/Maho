@@ -1,0 +1,38 @@
+# =============================================================================================
+# AtmosphereIbl.block -- THE single source of truth for the real-time sky IBL SSBO.
+#
+# `maho_generate_ubo_layout(TARGET Atmosphere BLOCKS Private/Shaders/Blocks/AtmosphereIbl.block)`
+# turns this file into, at BUILD time,
+#
+#   <build>/Plugins/WorldFX/Atmosphere/GeneratedUboLayout/AtmosphereIbl.generated.h
+#     KIblOffset_<Field> / KIblSpan_<Field> / KIblBlockBytes / KIblBinding / KIblSet / KIblBlockGlsl
+#
+# and `Public/Atmosphere/IAtmosphere.h` pins the CPU mirror `FAtmosphereIblGpuBuffer` against those
+# offsets with `static_assert`, so a reorder is a BUILD failure in every translation unit that includes
+# the public header.
+#
+# WHY ONE `buffer` BLOCK (and not a uniform / push-constant block):
+#   - The 8 `vec4` irradiance coefficients ARE the public bridge to the SSR/SSGI consumer: the SSR
+#     shader binds `GetSkyIrradianceShBuffer()` as an SSBO and indexes `[0..6]` with the exact UE 5.6
+#     `GetSkySHDiffuse` packing (`ReflectionEnvironmentShared.ush:84-103`). They must sit at OFFSET 0,
+#     so `OutIrradianceEnvMapSH[8]` is the first member.
+#   - The capture configuration (intensity / lower-hemisphere override) is constant for a given
+#     `Initialize` and is read by the capture kernel. Keeping it behind the same binding means the IBL
+#     has ONE descriptor (`set 0, binding 12`, the `KStorageBufferBindingBase` slot) and no uniform ring.
+#   - The value is 160 bytes (`8*16 + 16 + 16`), allocated once and uploaded once; the SH kernel
+#     overwrites ONLY the first 128 bytes, so consumers never observe a moving handle.
+#
+# LAYOUT (std430, binding = 12 == KStorageBufferBindingBase + 0):
+#   [  0..128)  vec4 OutIrradianceEnvMapSH[8]  UE 3-band SH diffuse packing + average irradiance
+#   [128..144)  vec4 CaptureParams             x = intensity, y = lower hemisphere solid (0/1),
+#                                               z = specular mip count, w = cube size (texels)
+#   [144..160)  vec4 LowerHemisphereColor      rgb = lower-hemisphere override colour
+#
+# Every kernel of the IBL chain declares this block at the same binding; the three kernels that only
+# READ it keep the same declaration (a second binding would double the descriptor cost for nothing).
+# =============================================================================================
+block AtmosphereIblBuffer as uIbl buffer binding 12 cppprefix Ibl;
+
+vec4 OutIrradianceEnvMapSH[8];  # [0..6] packed UE SH9 diffuse constants; [7] average irradiance RGB + valid=1
+vec4 CaptureParams;             # x = intensity, y = lower hemisphere solid (0/1), z = mip count, w = cube size
+vec4 LowerHemisphereColor;      # rgb = lower-hemisphere override colour

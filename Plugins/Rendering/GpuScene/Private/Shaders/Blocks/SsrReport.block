@@ -1,0 +1,3 @@
+block SsrReport buffer binding 19 cppprefix SsrReport;
+
+uint Words[] as ssrReport;

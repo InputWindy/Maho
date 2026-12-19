@@ -200,6 +200,7 @@ class IFrameExport;
 class IMotionVectorExport;
 class IScreenSpaceOcclusion;
 class ISurfaceMaterial;
+class IScreenSpaceReflections;
 
 class IGpuSceneV16
 {
@@ -225,6 +226,9 @@ public:
 	/// Appended after every existing factory method so old callers and the
 	/// plugin ABI keep their positions. See GpuScene/ISurfaceMaterial.h.
 	[[nodiscard]] virtual std::unique_ptr<ISurfaceMaterial> CreateSurfaceMaterial() = 0;
+	/// Appended after every existing factory method. See
+	/// GpuScene/IScreenSpaceReflections.h.
+	[[nodiscard]] virtual std::unique_ptr<IScreenSpaceReflections> CreateScreenSpaceReflections() = 0;
 };
 using IGpuScene = IGpuSceneV16;
 } // namespace Maho::GpuScene
